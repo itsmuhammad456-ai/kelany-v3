@@ -16,6 +16,7 @@ import { CashPage } from './pages/CashPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
 import { AdminPage, HousekeepingPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
+import { SettingsPage } from './pages/SettingsPage';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('kelany_lang') as Lang) || 'ar');
@@ -192,6 +193,7 @@ export default function App() {
       {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} />}
       {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={setActiveRoute} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
     </Layout>
   );
