@@ -74,12 +74,12 @@ export function getAuthUserByToken(db: DatabaseSync, token: string): AuthUser | 
 }
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  // Security: tokens are accepted only via the Authorization header.
+  // Query-string tokens leak into logs, browser history and referrers.
   const authHeader = req.headers.authorization;
   let token = '';
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
-  } else if (typeof req.query.token === 'string') {
-    token = req.query.token.trim();
   }
 
   if (!token) {
