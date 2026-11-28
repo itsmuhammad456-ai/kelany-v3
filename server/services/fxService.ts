@@ -200,6 +200,65 @@ export function convertAmount(amount: number, rate: number): number {
   return roundMoney(amount * rate);
 }
 
+export type ConversionResult = {
+  amount: number;
+  rate: number;
+  source: string;
+  fetchedAt: string;
+  stale: boolean;
+  staleHours?: number;
+  unknown?: boolean;
+};
+
+/**
+ * Convert an amount from one currency to another. Tries a direct rate
+ * first, then crosses via the hotel base currency (from -> base, then
+ * base -> to). Returns unknown when no rate is known for either leg.
+ * This is what keeps a payment in EGP from ever being subtracted 1:1
+ * from a USD due: every conversion goes through a real rate.
+ */
+export async function convertAmountToCurrency(
+  db: DatabaseSync,
+  propertyId: number,
+  amount: number,
+  from: string,
+  to: string
+): Promise<ConversionResult> {
+  const fromU = from.toUpperCase();
+  const toU = to.toUpperCase();
+  if (fromU === toU) {
+    return { amount: roundMoney(amount), rate: 1, source: '—', fetchedAt: '', stale: false };
+  }
+  const direct = await getExchangeRate(db, propertyId, fromU, toU);
+  if (direct.rate !== null && direct.rate !== undefined) {
+    return {
+      amount: convertAmount(amount, direct.rate),
+      rate: direct.rate,
+      source: direct.source,
+      fetchedAt: direct.fetchedAt || '',
+      stale: direct.stale,
+      staleHours: direct.staleHours
+    };
+  }
+  const base = getBaseCurrency(db, propertyId);
+  if (fromU !== base && toU !== base) {
+    const leg1 = await getExchangeRate(db, propertyId, fromU, base);
+    const leg2 = await getExchangeRate(db, propertyId, base, toU);
+    if (leg1.rate !== null && leg1.rate !== undefined && leg2.rate !== null && leg2.rate !== undefined) {
+      const crossRate = leg1.rate * leg2.rate;
+      return {
+        amount: convertAmount(amount, crossRate),
+        rate: crossRate,
+        source: `${leg1.source} + ${leg2.source} (عبر ${base})`,
+        fetchedAt: leg1.fetchedAt || leg2.fetchedAt || '',
+        stale: leg1.stale || leg2.stale,
+        staleHours: Math.max(leg1.staleHours ?? 0, leg2.staleHours ?? 0)
+      };
+    }
+  }
+  return { amount: 0, rate: 0, source: '', fetchedAt: '', stale: true, unknown: true };
+}
+
 // ===== Half-day =====
 
 export function getHalfDayPercent(db: DatabaseSync, propertyId: number): number {
