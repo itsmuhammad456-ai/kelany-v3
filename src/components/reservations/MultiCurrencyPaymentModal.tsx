@@ -72,6 +72,13 @@ export interface ServicesSummary {
 }
 
 const FALLBACK_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
+const ALL_PAYMENT_METHODS = [
+  { code: 'CASH', ar: 'نقدي', en: 'Cash' },
+  { code: 'CARD', ar: 'بطاقة ائتمان', en: 'Card' },
+  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', en: 'Bank Transfer' },
+  { code: 'CHEQUE', ar: 'شيك', en: 'Cheque' },
+  { code: 'CORPORATE_AR', ar: 'آجل شركات', en: 'Corporate AR' }
+];
 
 interface MultiCurrencyPaymentModalProps {
   open: boolean;
@@ -98,6 +105,8 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
 
   const [parts, setParts] = useState<PaymentPart[]>([]);
   const [currencies, setCurrencies] = useState<string[]>(FALLBACK_CURRENCIES);
+  // Payment methods enabled in Settings (hotel policy); default = all.
+  const [enabledMethods, setEnabledMethods] = useState<string[]>(ALL_PAYMENT_METHODS.map((m) => m.code));
   const [financials, setFinancials] = useState<BookingFinancialsFull | null>(null);
   const [services, setServices] = useState<ServicesSummary | null>(null);
   const [finLoading, setFinLoading] = useState(false);
@@ -227,6 +236,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       })
       .catch(() => { /* keep the balanceDue prop as fallback */ })
       .finally(() => { if (openedForRef.current === token) setFinLoading(false); });
+    apiFetch<{ paymentMethods?: string[] }>('/api/settings')
+      .then((d) => { if (openedForRef.current === token && Array.isArray(d.paymentMethods) && d.paymentMethods.length > 0) setEnabledMethods(d.paymentMethods); })
+      .catch(() => { /* keep all methods */ });
     apiFetch<{ baseCurrency: string; rates: Array<{ from: string }> }>('/api/fx/rates/all')
       .then(res => {
         if (openedForRef.current !== token) return;
@@ -545,11 +557,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'طريقة الدفع' : 'Method'}</label>
                     <select value={p.paymentMethod} onChange={e => updatePart(p.key, 'paymentMethod', e.target.value)} className="input py-1.5 text-xs">
-                      <option value="CASH">{ar ? 'نقدي' : 'Cash'}</option>
-                      <option value="CARD">{ar ? 'بطاقة ائتمان' : 'Card'}</option>
-                      <option value="BANK_TRANSFER">{ar ? 'تحويل بنكي' : 'Bank Transfer'}</option>
-                      <option value="CHEQUE">{ar ? 'شيك' : 'Cheque'}</option>
-                      <option value="CORPORATE_AR">{ar ? 'آجل شركات' : 'Corporate AR'}</option>
+                      {ALL_PAYMENT_METHODS.filter((m) => enabledMethods.includes(m.code)).map((m) => (
+                        <option key={m.code} value={m.code}>{ar ? m.ar : m.en}</option>
+                      ))}
                     </select>
                   </div>
                   <div>
