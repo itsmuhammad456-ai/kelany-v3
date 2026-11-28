@@ -22,6 +22,8 @@ interface CalStay {
   adults: number;
   half_day_before?: number; half_day_after?: number; half_day_amount?: number;
   effectiveCheckInDate?: string; effectiveCheckOutDate?: string;
+  suite_id?: number | null; suite_mode?: string;
+  suite_name_ar?: string; suite_name_en?: string;
 }
 
 /** Effective occupied range: half-day before arrival blocks the previous day, after departure blocks one extra day. */
@@ -496,6 +498,7 @@ export const CalendarPage: React.FC<{
                           <div className="px-2 py-1 h-full flex flex-col justify-center overflow-hidden">
                             <div className="font-semibold truncate leading-tight">
                               {clipped && '…'}{ar ? (stay.full_name_ar || stay.full_name) : stay.full_name}
+                              {stay.suite_id && <span className="ms-1 px-1 py-0.5 rounded bg-white/25 text-[10px] font-bold">{stay.suite_mode === 'WHOLE' ? (ar ? 'سويت كامل' : 'Whole suite') : (ar ? 'سويت' : 'Suite')}</span>}
                               {hasHalfDay(stay) && <span className="ms-1 px-1 py-0.5 rounded bg-white/25 text-[10px] font-bold">{ar ? 'نصف يوم' : 'Half-day'}</span>}
                             </div>
                             <div className="opacity-80 truncate">{stay.booking_number}</div>
