@@ -77,6 +77,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [editIn, setEditIn] = useState('');
   const [editOut, setEditOut] = useState('');
   const [stayReason, setStayReason] = useState('');
+  const [cancelFee, setCancelFee] = useState('');
   const [stayBusy, setStayBusy] = useState(false);
   const [stayErr, setStayErr] = useState('');
 
@@ -170,6 +171,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     setEditIn(stay.check_in_date);
     setEditOut(stay.check_out_date);
     setStayReason('');
+    setCancelFee('');
     setStayErr('');
   };
 
@@ -184,7 +186,13 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       } else if (action === 'checkout') {
         await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' });
       } else if (action === 'cancel') {
-        await apiFetch(`/api/reservations/stays/${stay.id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: stayReason || 'Cancelled by user' }) });
+        await apiFetch(`/api/reservations/stays/${stay.id}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: stayReason || 'Cancelled by user',
+            cancellationFee: cancelFee === '' ? undefined : Number(cancelFee)
+          })
+        });
       } else if (action === 'edit') {
         await apiFetch(`/api/reservations/stays/${stay.id}`, {
           method: 'PATCH',
@@ -484,6 +492,34 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               <div>
                 <label className="label">{ar ? 'السبب / ملاحظة' : 'Reason / Note'}</label>
                 <input type="text" value={stayReason} onChange={e => setStayReason(e.target.value)} className="input" />
+              </div>
+            )}
+
+            {stayModal.action === 'cancel' && (
+              <div>
+                <label className="label">{ar ? 'رسوم الإلغاء (اختياري)' : 'Cancellation fee (optional)'}</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={cancelFee}
+                  onChange={e => setCancelFee(e.target.value)}
+                  placeholder={ar ? 'اتركه فارغاً للتطبيق التلقائي: ليلة واحدة إذا كان الوصول اليوم أو غداً، وبدون رسوم قبل ذلك' : 'Leave empty for auto: one night if check-in is today or tomorrow, no fee before that'}
+                  className="input"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {ar
+                    ? 'إذا كان الوصول اليوم أو غداً، الرسوم التلقائية = سعر ليلة واحدة، وتظهر في الفاتورة والرصيد.'
+                    : 'Auto fee is one night if check-in is today or tomorrow, and it posts to the folio and balance.'}
+                </p>
+              </div>
+            )}
+
+            {stayModal.action === 'checkin' && (stayModal.booking.financials.depositExpected ?? 0) > 0 && stayModal.booking.financials.depositStatus !== 'PAID' && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
+                {ar
+                  ? `العربون غير مكتمل: مدفوع ${fmtMoney(stayModal.booking.financials.depositPaid || 0, cur)} من ${fmtMoney(stayModal.booking.financials.depositExpected ?? 0, cur)} — سجّل الدفعة أولاً قبل تسجيل الوصول.`
+                  : `Deposit incomplete: ${fmtMoney(stayModal.booking.financials.depositPaid || 0, cur)} paid of ${fmtMoney(stayModal.booking.financials.depositExpected ?? 0, cur)} — record the payment first.`}
               </div>
             )}
 
