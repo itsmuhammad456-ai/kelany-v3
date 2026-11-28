@@ -12,6 +12,7 @@ import {
   type BookingRow, type StaySummary
 } from '../components/reservations/BookingCard';
 import { BookingDetailsDrawer } from '../components/reservations/BookingDetailsDrawer';
+import { BookingEditModal } from '../components/reservations/BookingEditModal';
 import { MultiCurrencyPaymentModal, type CashBoxOption } from '../components/reservations/MultiCurrencyPaymentModal';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
@@ -67,6 +68,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardGroupId, setWizardGroupId] = useState<number | null>(null);
   const [paymentBooking, setPaymentBooking] = useState<BookingRow | null>(null);
+  const [editBooking, setEditBooking] = useState<BookingRow | null>(null);
   const [printBooking, setPrintBooking] = useState<BookingRow | null>(null);
 
   const [stayModal, setStayModal] = useState<{
@@ -373,6 +375,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   onOpenDetails={(bk) => setDetailsBookingId(bk.id)}
                   onStayAction={openStayAction}
                   onOpenPayment={(bk) => setPaymentBooking(bk)}
+                  onOpenEdit={(bk) => setEditBooking(bk)}
                   onPrint={(bk) => setPrintBooking(bk)}
                 />
               ))}
@@ -409,6 +412,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                           <div className="inline-flex items-center gap-1">
                             <button onClick={() => setDetailsBookingId(b.id)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Eye className="w-3.5 h-3.5" /></button>
                             <button onClick={() => setPaymentBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-emerald-600"><CreditCard className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setEditBooking(b)} title={ar ? 'تعديل الحجز' : 'Edit Booking'} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-blue-600"><Edit3 className="w-3.5 h-3.5" /></button>
                             <button onClick={() => setPrintBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Printer className="w-3.5 h-3.5" /></button>
                           </div>
                         </td>
@@ -432,8 +436,26 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         onClose={() => setDetailsBookingId(null)}
         onStayAction={openStayAction}
         onOpenPayment={(bk) => setPaymentBooking(bk)}
+        onOpenEdit={(bk) => setEditBooking(bk)}
         onPrint={(bk) => setPrintBooking(bk)}
       />
+
+      {/* Booking Edit Modal */}
+      {editBooking && (
+        <BookingEditModal
+          open={true}
+          lang={lang}
+          baseCurrency={cur}
+          bookingId={editBooking.id}
+          bookingNumber={editBooking.booking_number}
+          ratePlans={meta.ratePlans}
+          bookingSources={meta.bookingSources}
+          corporateAccounts={meta.corporateAccounts}
+          groups={groups}
+          onClose={() => setEditBooking(null)}
+          onSaved={() => { loadBookings(); setDetailsRefresh(r => r + 1); }}
+        />
+      )}
 
       {/* Multi-Currency Payment Modal */}
       {paymentBooking && (
@@ -446,6 +468,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           stayId={paymentBooking.stays[0]?.id}
           balanceDue={paymentBooking.financials.balanceDue}
           cashBoxes={cashBoxes}
+          canOverrideFx={user.permissions.includes('payments.fx_override')}
           onClose={() => setPaymentBooking(null)}
           onSuccess={() => { loadBookings(); setDetailsRefresh(r => r + 1); }}
         />
