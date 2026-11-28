@@ -148,7 +148,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [discountType, setDiscountType] = useState<'NONE' | 'PERCENT' | 'FIXED'>('NONE');
   const [discountValue, setDiscountValue] = useState('');
   const [depositExpected, setDepositExpected] = useState('');
-  const [taxExempt, setTaxExempt] = useState(false);
+  // Tax / service charge are OPT-IN: off by default. Initial value comes
+  // from the booking itself (a booking that had tax keeps it).
+  const [applyTax, setApplyTax] = useState(false);
   const [bookingSourceId, setBookingSourceId] = useState<number | null>(null);
   const [corporateAccountId, setCorporateAccountId] = useState<number | null>(null);
   const [bookingGroupId, setBookingGroupId] = useState<number | null>(null);
@@ -185,7 +187,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         setDiscountType((b.discount_type as typeof discountType) || 'NONE');
         setDiscountValue(b.discount_value ? String(b.discount_value) : '');
         setDepositExpected(b.deposit_expected ? String(b.deposit_expected) : '');
-        setTaxExempt(Boolean(b.tax_exempt));
+        setApplyTax(!Boolean(b.tax_exempt));
         setBookingSourceId(b.booking_source_id ?? null);
         setCorporateAccountId(b.corporate_account_id ?? null);
         setBookingGroupId(b.booking_group_id ?? null);
@@ -212,7 +214,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         setStays(drafts);
         setOriginal(JSON.stringify({
           currency: b.currency, discountType: b.discount_type, discountValue: b.discount_value,
-          depositExpected: b.deposit_expected, taxExempt: Boolean(b.tax_exempt),
+          depositExpected: b.deposit_expected, applyTax: !Boolean(b.tax_exempt),
           halfDayMode: b.half_day_mode,
           stays: drafts.map(s => ({ roomId: s.roomId, checkInDate: s.checkInDate, checkOutDate: s.checkOutDate, halfDay: s.halfDay }))
         }));
@@ -300,7 +302,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
     discountType,
     discountValue: discountValue === '' ? 0 : Number(discountValue),
     depositExpected: depositExpected === '' ? undefined : Number(depositExpected),
-    taxExempt,
+    taxExempt: !applyTax,
     ratePlanId,
     halfDayMode,
     stays: stays.map(s => {
@@ -342,14 +344,14 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
     }, 500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, detail, bookingId, stays, currency, discountType, discountValue, depositExpected, taxExempt, ratePlanId, halfDayMode]);
+  }, [open, detail, bookingId, stays, currency, discountType, discountValue, depositExpected, applyTax, ratePlanId, halfDayMode]);
 
   /** True when dates, room or price changed vs. the loaded snapshot — reason is then required. */
   const materialChanged = useMemo(() => {
     if (!original) return false;
     try {
-      const o = JSON.parse(original) as { currency: string; discountType: string; discountValue: number; depositExpected: number; taxExempt: boolean; halfDayMode: string; stays: Array<{ roomId: number; checkInDate: string; checkOutDate: string; halfDay: string }> };
-      if (currency !== o.currency || discountType !== o.discountType || String(discountValue || '') !== String(o.discountValue || '') || String(depositExpected || '') !== String(o.depositExpected || '') || taxExempt !== o.taxExempt || halfDayMode !== o.halfDayMode) return true;
+      const o = JSON.parse(original) as { currency: string; discountType: string; discountValue: number; depositExpected: number; applyTax: boolean; halfDayMode: string; stays: Array<{ roomId: number; checkInDate: string; checkOutDate: string; halfDay: string }> };
+      if (currency !== o.currency || discountType !== o.discountType || String(discountValue || '') !== String(o.discountValue || '') || String(depositExpected || '') !== String(o.depositExpected || '') || applyTax !== o.applyTax || halfDayMode !== o.halfDayMode) return true;
       if (stays.length !== o.stays.length) return true;
       return stays.some((s, i) => {
         const os = o.stays[i];
@@ -357,7 +359,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         return s.roomId !== os.roomId || s.checkInDate !== os.checkInDate || s.checkOutDate !== os.checkOutDate || s.halfDay !== os.halfDay || s.nightlyRateOverride !== '';
       });
     } catch { return false; }
-  }, [original, currency, discountType, discountValue, depositExpected, taxExempt, halfDayMode, stays]);
+  }, [original, currency, discountType, discountValue, depositExpected, applyTax, halfDayMode, stays]);
 
   const handleSave = async () => {
     if (savedFinancials) { onClose(); return; }
@@ -391,7 +393,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           discountType,
           discountValue: discountValue === '' ? 0 : Number(discountValue),
           depositExpected: dep,
-          taxExempt,
+          taxExempt: !applyTax,
           notes,
           bookingSourceId,
           corporateAccountId,
@@ -541,9 +543,12 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                       <option value="BOTH">{ar ? 'نصف يوم قبل الوصول وبعد المغادرة' : 'Half-day before + after'}</option>
                     </select>
                   </div>
-                  <label className="flex items-center gap-2 pb-2 cursor-pointer">
-                    <input type="checkbox" checked={taxExempt} onChange={e => setTaxExempt(e.target.checked)} />
-                    <span className="font-semibold">{ar ? 'إعفاء ضريبي' : 'Tax Exempt'}</span>
+                  <label className="flex items-start gap-2 pb-2 cursor-pointer">
+                    <input type="checkbox" checked={applyTax} onChange={e => setApplyTax(e.target.checked)} className="mt-0.5" />
+                    <span>
+                      <span className="font-semibold block">{ar ? 'إضافة الضريبة ورسوم الخدمة' : 'Add tax & service charge'}</span>
+                      <span className="text-[11px] text-slate-500 block">{ar ? 'غير مفعّلة افتراضياً — تُحسب حسب نسب الفندق وتظهر في المعاينة.' : 'Off by default — calculated from the hotel rates and shown in the preview.'}</span>
+                    </span>
                   </label>
                 </div>
                 <div>
