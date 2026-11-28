@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Trash2, RotateCcw } from 'lucide-react';
+import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Trash2, RotateCcw, Home } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -65,7 +65,62 @@ interface Meta {
   roomStats?: Array<{ status: string; c: number }>;
 }
 
-type Tab = 'rooms' | 'types' | 'buildings' | 'pricing';
+// Composite suite: a parent unit of child rooms. Each child keeps its own
+// price and can be booked individually; the whole suite has its own price
+// and is bookable ONLY when every child room is free.
+interface SuiteChild {
+  room_id: number;
+  room_number: string;
+  room_type_id: number;
+  room_type_name_ar: string;
+  room_type_name_en: string;
+  status: string;
+  bathroom_type: string;
+  effective_rate: number;
+  max_adults: number;
+  max_children: number;
+  available?: boolean;
+}
+interface SuiteRow {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  building_id: number | null;
+  floor_id: number | null;
+  building_name_ar?: string;
+  floor_name_ar?: string;
+  whole_rate: number;
+  max_adults: number;
+  max_children: number;
+  description_ar: string;
+  description_en: string;
+  is_active: number;
+  children: SuiteChild[];
+  status: 'FREE' | 'PARTIAL' | 'FULL';
+  available: boolean;
+  blockedRooms: string[];
+}
+
+const BATHROOM_AR: Record<string, string> = {
+  PRIVATE: 'حمام خاص',
+  SHARED: 'حمام مشترك',
+  EXTERNAL: 'حمام خارجي'
+};
+
+const SUITE_STATUS_AR: Record<string, string> = {
+  FREE: 'متاح كاملاً',
+  PARTIAL: 'مشغول جزئياً',
+  FULL: 'محجوز بالكامل'
+};
+
+const SUITE_STATUS_CLS: Record<string, string> = {
+  FREE: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  PARTIAL: 'bg-amber-100 text-amber-800 border-amber-200',
+  FULL: 'bg-rose-100 text-rose-800 border-rose-200'
+};
+
+type Tab = 'rooms' | 'types' | 'buildings' | 'pricing' | 'suites';
 
 function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   return (
@@ -90,6 +145,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const cur = property?.currency || 'EGP';
   const [rooms, setRooms] = useState<RoomRow[]>([]);
   const [meta, setMeta] = useState<Meta>({ buildings: [], floors: [], roomTypes: [], ratePlans: [] });
+  const [suites, setSuites] = useState<SuiteRow[]>([]);
   const [tab, setTab] = useState<Tab>('rooms');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -107,19 +163,27 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [floorModal, setFloorModal] = useState<{ id?: number; building_id: number; floor_number: string; name_ar: string; name_en: string } | null>(null);
   const [planModal, setPlanModal] = useState<{ id?: number; name_ar: string; name_en: string; meal_plan: string; room_type_id: string; multiplier: string; fixed_rate: string; start_date: string; end_date: string; is_active: boolean } | null>(null);
   const [statusModal, setStatusModal] = useState<{ room: RoomRow; status: string; reason: string } | null>(null);
+  const [suiteModal, setSuiteModal] = useState<{ id?: number; name_ar: string; name_en: string; building_id: number; floor_id: number; whole_rate: string; max_adults: number; max_children: number; description_ar: string; description_en: string; roomIds: number[] } | null>(null);
+  const [addChildModal, setAddChildModal] = useState<{ suite: SuiteRow; roomId: string } | null>(null);
 
   const load = async () => {
     try {
-      const [rRes, mRes] = await Promise.all([
+      const [rRes, mRes, sRes] = await Promise.all([
         apiFetch<{ rooms: RoomRow[] }>('/api/rooms'),
-        apiFetch<Meta>('/api/rooms/meta')
+        apiFetch<Meta>('/api/rooms/meta'),
+        apiFetch<{ suites: SuiteRow[] }>('/api/rooms/suites')
       ]);
       setRooms(rRes.rooms);
       setMeta(mRes);
+      setSuites(sRes.suites || []);
     } catch (e: unknown) {
       setError((e as Error).message);
     }
   };
+
+  // Rooms that do not belong to any suite yet (a room belongs to one suite max).
+  const roomsInSuites = useMemo(() => new Set(suites.flatMap(s => s.children.map(c => c.room_id))), [suites]);
+  const freeRoomsForSuite = rooms.filter(r => r.is_active && !roomsInSuites.has(r.id));
 
   useEffect(() => { load(); }, [refreshSignal]);
 
@@ -243,6 +307,63 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
   };
 
+  const saveSuite = async () => {
+    if (!suiteModal) return;
+    if (!suiteModal.name_ar.trim() || !suiteModal.name_en.trim()) { setError(ar ? 'اسم السويت مطلوب بالعربية والإنجليزية' : 'Suite name is required in Arabic and English'); return; }
+    if (Number(suiteModal.whole_rate) <= 0) { setError(ar ? 'سعر السويت الكامل يجب أن يكون أكبر من صفر' : 'Whole-suite price must be greater than zero'); return; }
+    if (!suiteModal.id && suiteModal.roomIds.length < 2) { setError(ar ? 'اختر غرفتين على الأقل للسويت' : 'Select at least 2 rooms for the suite'); return; }
+    setSaving(true);
+    setError('');
+    try {
+      if (suiteModal.id) {
+        await apiFetch(`/api/rooms/suites/${suiteModal.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            nameAr: suiteModal.name_ar, nameEn: suiteModal.name_en,
+            buildingId: suiteModal.building_id, floorId: suiteModal.floor_id,
+            wholeRate: Number(suiteModal.whole_rate),
+            maxAdults: suiteModal.max_adults, maxChildren: suiteModal.max_children,
+            descriptionAr: suiteModal.description_ar, descriptionEn: suiteModal.description_en
+          })
+        });
+      } else {
+        await apiFetch('/api/rooms/suites', {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: suiteModal.name_ar, nameEn: suiteModal.name_en,
+            buildingId: suiteModal.building_id, floorId: suiteModal.floor_id,
+            wholeRate: Number(suiteModal.whole_rate),
+            maxAdults: suiteModal.max_adults, maxChildren: suiteModal.max_children,
+            descriptionAr: suiteModal.description_ar, descriptionEn: suiteModal.description_en,
+            roomIds: suiteModal.roomIds
+          })
+        });
+      }
+      setSuiteModal(null);
+      load();
+    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+  };
+
+  const addSuiteRoom = async () => {
+    if (!addChildModal || !addChildModal.roomId) return;
+    setSaving(true);
+    setError('');
+    try {
+      await apiFetch(`/api/rooms/suites/${addChildModal.suite.id}/rooms`, { method: 'POST', body: JSON.stringify({ roomId: Number(addChildModal.roomId) }) });
+      setAddChildModal(null);
+      load();
+    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+  };
+
+  const removeSuiteRoom = async (suite: SuiteRow, roomId: number, roomNumber: string) => {
+    const ok = window.confirm(ar ? `ستتم إزالة الغرفة #${roomNumber} من السويت "${suite.name_ar}". متابعة؟` : `Room #${roomNumber} will be removed from suite "${suite.name_en}". Continue?`);
+    if (!ok) return;
+    try {
+      await apiFetch(`/api/rooms/suites/${suite.id}/rooms/${roomId}`, { method: 'DELETE' });
+      load();
+    } catch (e: unknown) { setError((e as Error).message); }
+  };
+
   const applyStatus = async () => {
     if (!statusModal) return;
     setSaving(true);
@@ -272,6 +393,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
 
   const tabs: Array<{ key: Tab; label: string; icon: React.ReactNode }> = [
     { key: 'rooms', label: ar ? 'الغرف' : 'Rooms', icon: <BedDouble className="w-4 h-4" /> },
+    { key: 'suites', label: ar ? 'الأجنحة المركبة' : 'Composite Suites', icon: <Home className="w-4 h-4" /> },
     { key: 'types', label: ar ? 'أنواع الغرف والأسعار' : 'Room Types & Prices', icon: <Tag className="w-4 h-4" /> },
     { key: 'buildings', label: ar ? 'المباني والطوابق' : 'Buildings & Floors', icon: <Building2 className="w-4 h-4" /> },
     { key: 'pricing', label: ar ? 'خطط الأسعار الموسمية' : 'Seasonal Rate Plans', icon: <Layers className="w-4 h-4" /> }
@@ -297,6 +419,14 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               className="btn-primary text-xs flex items-center gap-1"
             >
               <Plus className="w-4 h-4" /> {ar ? 'إضافة غرفة' : 'Add Room'}
+            </button>
+          )}
+          {tab === 'suites' && (
+            <button
+              onClick={() => setSuiteModal({ name_ar: '', name_en: '', building_id: meta.buildings[0]?.id || 0, floor_id: meta.floors[0]?.id || 0, whole_rate: '', max_adults: 4, max_children: 2, description_ar: '', description_en: '', roomIds: [] })}
+              className="btn-primary text-xs flex items-center gap-1"
+            >
+              <Plus className="w-4 h-4" /> {ar ? 'إضافة سويت' : 'Add Suite'}
             </button>
           )}
           {tab === 'types' && (
@@ -421,6 +551,96 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
         </div>
       )}
 
+      {/* ===== Composite suites tab ===== */}
+      {tab === 'suites' && (
+        <div className="space-y-3">
+          <p className="text-[11px] text-slate-500">
+            {ar
+              ? 'السويت المركب: وحدة أب تضم غرفتين أو أكثر. كل غرفة بسعرها الخاص وتُحجز منفردة إذا كانت فاضية، والسويت الكامل بسعره الخاص ولا يُحجز إلا إذا كانت كل غرفه فاضية في نفس التواريخ. لو غرفة واحدة محجوزة، باقي الغرف تتحجز منفردة عادي لكن السويت الكامل يتقفل. تغيير سعر السويت يطبَّق على الحجوزات الجديدة فقط.'
+              : 'A composite suite is a parent unit of 2+ rooms. Each room has its own price and is bookable individually when free; the whole suite has its own price and is bookable only when every child room is free for the dates. If one room is booked, the others stay bookable individually but the whole suite closes. Price changes apply to new bookings only.'}
+          </p>
+          {suites.length === 0 && <div className="p-8 text-center text-xs text-slate-500 border border-dashed rounded-xl">{ar ? 'لا توجد أجنحة مركبة بعد — أنشئ سويت من الزر أعلاه' : 'No composite suites yet — create one from the button above'}</div>}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {suites.map(s => {
+              const roomsSum = s.children.reduce((acc, c) => acc + (c.effective_rate || 0), 0);
+              return (
+                <div key={s.id} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <Home className="w-4 h-4 text-violet-500" />
+                        <span className="font-extrabold text-base">{ar ? s.name_ar : s.name_en}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 font-bold">{s.code}</span>
+                      </div>
+                      <div className="text-slate-500 mt-0.5">{s.building_name_ar || ''} {s.floor_name_ar ? `• ${s.floor_name_ar}` : ''} • {ar ? `السعة: ${s.max_adults} بالغ، ${s.max_children} طفل` : `Capacity: ${s.max_adults} adults, ${s.max_children} children`}</div>
+                      {s.description_ar && <div className="text-slate-500 mt-0.5">{ar ? s.description_ar : (s.description_en || s.description_ar)}</div>}
+                    </div>
+                    <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${SUITE_STATUS_CLS[s.status]}`}>
+                      {ar ? (SUITE_STATUS_AR[s.status] || s.status) : s.status}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-900/30 text-center">
+                      <div className="text-slate-500 text-[11px]">{ar ? 'سعر السويت الكامل / ليلة' : 'Whole Suite / Night'}</div>
+                      <div className="font-extrabold text-base text-violet-700 dark:text-violet-300">{fmtMoney(s.whole_rate, cur)}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 text-center">
+                      <div className="text-slate-500 text-[11px]">{ar ? 'مجموع أسعار الغرف / ليلة' : 'Sum of Room Prices / Night'}</div>
+                      <div className="font-extrabold text-base">{fmtMoney(roomsSum, cur)}</div>
+                      <div className="text-[10px] text-emerald-600 font-bold">{ar ? `وفّر ${fmtMoney(Math.max(roomsSum - s.whole_rate, 0), cur)} بالحجز الكامل` : `Save ${fmtMoney(Math.max(roomsSum - s.whole_rate, 0), cur)} booking whole`}</div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {s.children.map(c => (
+                      <div key={c.room_id} className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-extrabold">#{c.room_number}</span>
+                          <span className="text-slate-500 truncate">{ar ? c.room_type_name_ar : c.room_type_name_en}</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 font-bold">{ar ? (BATHROOM_AR[c.bathroom_type] || c.bathroom_type) : c.bathroom_type}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-bold text-emerald-600">{fmtMoney(c.effective_rate, cur)} <span className="text-[10px] font-normal text-slate-400">{ar ? '/ ليلة' : '/ night'}</span></span>
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${c.status === 'AVAILABLE' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{ar ? (STATUS_AR[c.status] || c.status) : c.status}</span>
+                          <button
+                            onClick={() => removeSuiteRoom(s, c.room_id, c.room_number)}
+                            title={ar ? 'إزالة الغرفة من السويت' : 'Remove room from suite'}
+                            className="px-1.5 py-1 rounded border border-rose-200 text-rose-600 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {s.blockedRooms.length > 0 && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                      {ar ? `غرف محجوزة في الفترة الحالية: ${s.blockedRooms.join('، ')} — السويت الكامل غير متاح، لكن باقي الغرف تُحجز منفردة.` : `Booked in the current period: ${s.blockedRooms.join(', ')} — the whole suite is unavailable, but the other rooms can be booked individually.`}
+                    </p>
+                  )}
+
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setSuiteModal({ id: s.id, name_ar: s.name_ar, name_en: s.name_en, building_id: s.building_id || meta.buildings[0]?.id || 0, floor_id: s.floor_id || meta.floors[0]?.id || 0, whole_rate: String(s.whole_rate), max_adults: s.max_adults, max_children: s.max_children, description_ar: s.description_ar || '', description_en: s.description_en || '', roomIds: s.children.map(c => c.room_id) })}
+                      className="flex-1 px-2 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" /> {ar ? 'تعديل السويت والسعر' : 'Edit Suite & Price'}
+                    </button>
+                    <button
+                      onClick={() => setAddChildModal({ suite: s, roomId: freeRoomsForSuite[0] ? String(freeRoomsForSuite[0].id) : '' })}
+                      className="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold cursor-pointer"
+                    >
+                      + {ar ? 'إضافة غرفة' : 'Add Room'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* ===== Room types tab ===== */}
       {tab === 'types' && (
         <div className="space-y-3">
@@ -524,6 +744,97 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       )}
 
       {/* ===== Popups ===== */}
+      {suiteModal && (
+        <ModalShell title={suiteModal.id ? (ar ? `تعديل السويت: ${suiteModal.name_ar}` : `Edit Suite: ${suiteModal.name_en}`) : (ar ? 'إضافة سويت مركب جديد' : 'Add New Composite Suite')} onClose={() => setSuiteModal(null)}>
+          <div className="grid grid-cols-2 gap-3">
+            <div><label className="label">{ar ? 'الاسم (عربي) *' : 'Name (Arabic) *'}</label><input value={suiteModal.name_ar} onChange={e => setSuiteModal({ ...suiteModal, name_ar: e.target.value })} className="input" /></div>
+            <div><label className="label">{ar ? 'الاسم (إنجليزي) *' : 'Name (English) *'}</label><input value={suiteModal.name_en} onChange={e => setSuiteModal({ ...suiteModal, name_en: e.target.value })} className="input" dir="ltr" /></div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">{ar ? 'المبنى' : 'Building'}</label>
+              <select value={suiteModal.building_id} onChange={e => { const bid = Number(e.target.value); const firstFloor = floorsFor(bid)[0]; setSuiteModal({ ...suiteModal, building_id: bid, floor_id: firstFloor ? firstFloor.id : suiteModal.floor_id }); }} className="input">
+                {meta.buildings.map(b => <option key={b.id} value={b.id}>{b.name_ar}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label">{ar ? 'الطابق' : 'Floor'}</label>
+              <select value={suiteModal.floor_id} onChange={e => setSuiteModal({ ...suiteModal, floor_id: Number(e.target.value) })} className="input">
+                {floorsFor(suiteModal.building_id).map(f => <option key={f.id} value={f.id}>{f.name_ar}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="label">{ar ? 'سعر السويت الكامل / ليلة *' : 'Whole Suite Price / Night *'}</label>
+              <input type="number" step="0.01" min={0} value={suiteModal.whole_rate} onChange={e => setSuiteModal({ ...suiteModal, whole_rate: e.target.value })} className="input" />
+            </div>
+            <div>
+              <label className="label">{ar ? 'بالغين (حد أقصى)' : 'Max Adults'}</label>
+              <input type="number" min={1} value={suiteModal.max_adults} onChange={e => setSuiteModal({ ...suiteModal, max_adults: Number(e.target.value) })} className="input" />
+            </div>
+            <div>
+              <label className="label">{ar ? 'أطفال (حد أقصى)' : 'Max Children'}</label>
+              <input type="number" min={0} value={suiteModal.max_children} onChange={e => setSuiteModal({ ...suiteModal, max_children: Number(e.target.value) })} className="input" />
+            </div>
+          </div>
+          <div>
+            <label className="label">{ar ? 'وصف (عربي)' : 'Description (Arabic)'}</label>
+            <input value={suiteModal.description_ar} onChange={e => setSuiteModal({ ...suiteModal, description_ar: e.target.value })} className="input" />
+          </div>
+          {!suiteModal.id && (
+            <div>
+              <label className="label">{ar ? 'غرف السويت (اختر غرفتين على الأقل — الغرف غير المنتمية لسويت آخر)' : 'Suite Rooms (pick at least 2 — rooms not in another suite)'}</label>
+              <div className="grid grid-cols-2 gap-1.5 max-h-44 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl p-2">
+                {freeRoomsForSuite.map(r => {
+                  const picked = suiteModal.roomIds.includes(r.id);
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setSuiteModal({ ...suiteModal, roomIds: picked ? suiteModal.roomIds.filter(x => x !== r.id) : [...suiteModal.roomIds, r.id] })}
+                      className={`px-2.5 py-1.5 rounded-lg border text-start cursor-pointer text-[11px] font-semibold ${picked ? 'bg-violet-600 text-white border-violet-600' : 'border-slate-200 dark:border-slate-700'}`}
+                    >
+                      #{r.room_number} • {ar ? r.room_type_name_ar : r.room_type_name_en} • {fmtMoney(r.effective_rate, cur)}
+                    </button>
+                  );
+                })}
+                {freeRoomsForSuite.length === 0 && <span className="text-slate-400 text-[11px]">{ar ? 'لا توجد غرف حرة غير منتمية لسويت — أضف غرفة جديدة أولاً' : 'No free rooms outside a suite — add a room first'}</span>}
+              </div>
+              {suiteModal.roomIds.length > 0 && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {ar
+                    ? `مجموع أسعار الغرف المختارة: ${fmtMoney(freeRoomsForSuite.filter(r => suiteModal.roomIds.includes(r.id)).reduce((a, r) => a + (r.effective_rate || 0), 0), cur)} / ليلة — سعر السويت الكامل عادة أقل من المجموع لتشجيع الحجز الكامل.`
+                    : `Sum of selected room prices: ${fmtMoney(freeRoomsForSuite.filter(r => suiteModal.roomIds.includes(r.id)).reduce((a, r) => a + (r.effective_rate || 0), 0), cur)} / night — the whole-suite price is usually below the sum to encourage whole bookings.`}
+                </p>
+              )}
+            </div>
+          )}
+          {suiteModal.id && <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">{ar ? 'تغيير سعر السويت الكامل يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر أي حجز أو دفعة سابقة. لإضافة أو إزالة غرف استخدم أزرار بطاقة السويت.' : 'Changing the whole-suite price applies to new bookings only — it never changes an old booking or payment. Add or remove rooms from the suite card buttons.'}</p>}
+          <div className="flex justify-end gap-2 pt-1">
+            <button onClick={() => setSuiteModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
+            <button onClick={saveSuite} disabled={saving} className="btn-primary">{saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : (ar ? 'حفظ' : 'Save')}</button>
+          </div>
+        </ModalShell>
+      )}
+
+      {addChildModal && (
+        <ModalShell title={ar ? `إضافة غرفة إلى السويت: ${addChildModal.suite.name_ar}` : `Add Room to Suite: ${addChildModal.suite.name_en}`} onClose={() => setAddChildModal(null)}>
+          <div>
+            <label className="label">{ar ? 'اختر غرفة حرة (غير منتمية لسويت آخر)' : 'Pick a free room (not in another suite)'}</label>
+            <select value={addChildModal.roomId} onChange={e => setAddChildModal({ ...addChildModal, roomId: e.target.value })} className="input">
+              {freeRoomsForSuite.map(r => <option key={r.id} value={r.id}>#{r.room_number} • {ar ? r.room_type_name_ar : r.room_type_name_en} • {fmtMoney(r.effective_rate, cur)} / {ar ? 'ليلة' : 'night'}</option>)}
+            </select>
+            {freeRoomsForSuite.length === 0 && <p className="text-[11px] text-slate-500 mt-1">{ar ? 'لا توجد غرف حرة — أضف غرفة جديدة أولاً من تبويب الغرف.' : 'No free rooms — add a new room first from the Rooms tab.'}</p>}
+          </div>
+          <p className="text-[11px] text-slate-500">{ar ? 'الغرفة المضافة تحتفظ بسعرها الخاص وتُحجز منفردة، وتدخل في حساب توافر السويت الكامل.' : 'The added room keeps its own price, stays bookable individually, and counts toward whole-suite availability.'}</p>
+          <div className="flex justify-end gap-2 pt-1">
+            <button onClick={() => setAddChildModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
+            <button onClick={addSuiteRoom} disabled={saving || !addChildModal.roomId} className="btn-primary">{saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : (ar ? 'إضافة' : 'Add')}</button>
+          </div>
+        </ModalShell>
+      )}
+
       {roomModal && (
         <ModalShell title={roomModal.id ? (ar ? `تعديل الغرفة #${roomModal.room_number}` : `Edit Room #${roomModal.room_number}`) : (ar ? 'إضافة غرفة جديدة' : 'Add New Room')} onClose={() => setRoomModal(null)}>
           <div>
@@ -549,6 +860,26 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             <select value={roomModal.room_type_id} onChange={e => setRoomModal({ ...roomModal, room_type_id: Number(e.target.value) })} className="input">
               {meta.roomTypes.map(t => <option key={t.id} value={t.id}>{t.name_ar} ({fmtMoney(t.base_rate, cur)})</option>)}
             </select>
+          </div>
+          <div>
+            <label className="label">{ar ? 'نوع الحمام' : 'Bathroom Type'}</label>
+            <select
+              value={(rooms.find(r => r.id === roomModal.id) as unknown as { bathroom_type?: string } | undefined)?.bathroom_type || 'PRIVATE'}
+              onChange={async e => {
+                if (!roomModal.id) return;
+                try {
+                  await apiFetch(`/api/rooms/${roomModal.id}`, { method: 'PATCH', body: JSON.stringify({ bathroomType: e.target.value }) });
+                  load();
+                } catch (err: unknown) { setError((err as Error).message); }
+              }}
+              className="input"
+              disabled={!roomModal.id}
+            >
+              <option value="PRIVATE">{ar ? 'حمام خاص (داخل الغرفة)' : 'Private (inside the room)'}</option>
+              <option value="SHARED">{ar ? 'حمام مشترك' : 'Shared bathroom'}</option>
+              <option value="EXTERNAL">{ar ? 'حمام خارجي (خارج الغرفة)' : 'External bathroom (outside the room)'}</option>
+            </select>
+            {!roomModal.id && <p className="text-[11px] text-slate-500 mt-1">{ar ? 'الغرف الجديدة تبدأ بحمام خاص — عدّل نوع الحمام بعد إنشاء الغرفة.' : 'New rooms start with a private bathroom — change the type after creating the room.'}</p>}
           </div>
           <div>
             <label className="label">{ar ? 'سعر خاص للغرفة (اختياري — اتركه فارغاً لاستخدام سعر النوع)' : 'Room Price Override (optional — leave empty to use the type price)'}</label>
