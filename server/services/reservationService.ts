@@ -344,6 +344,87 @@ export function splitSuiteRate(wholeRate: number, childCount: number): number[] 
   return rates;
 }
 
+/**
+ * Distribute a suite-level amount across child rooms, proportional to
+ * their split nightly rates, to the cent — the parts sum exactly to the
+ * total (remainder on the last room). Used so tax / service are computed
+ * ONCE on the whole-suite total, never per room.
+ */
+function distributeAmount(total: number, weights: number[]): number[] {
+  const weightSum = weights.reduce((a, w) => a + w, 0);
+  if (weightSum <= 0 || weights.length === 0) return weights.map(() => 0);
+  const parts = weights.map((w) => Math.floor((roundMoney(total) * w) / weightSum * 100) / 100);
+  const remainder = roundMoney(roundMoney(total) - roundMoney(parts.reduce((a, p) => a + p, 0)));
+  if (parts.length > 0) parts[parts.length - 1] = roundMoney(parts[parts.length - 1] + remainder);
+  return parts;
+}
+
+export interface SuitePricingPerRoom {
+  roomId: number;
+  nightlyRate: number;
+  subtotalRoom: number;
+  taxAmount: number;
+  serviceChargeAmount: number;
+  totalRoomAmount: number;
+}
+
+export interface SuitePricing {
+  nights: number;
+  suiteRate: number;
+  subtotalRoom: number;
+  taxAmount: number;
+  serviceChargeAmount: number;
+  totalRoomAmount: number;
+  perRoom: SuitePricingPerRoom[];
+}
+
+/**
+ * Whole-suite pricing, computed ONCE on the suite total — this is the fix
+ * for the "3,500 suite charged ~4,200/4,410" bug. Previously every child
+ * stay ran calculateStayPricing on its own, so tax (14%) + service (12%)
+ * were added per room and the wizard showed only the tax-inclusive total
+ * labelled as "nights total", with no breakdown anywhere. Now:
+ *   subtotal = whole_rate x nights (exactly the suite price),
+ *   tax      = 14% of that subtotal, service = 12% of that subtotal,
+ *   total    = subtotal + tax + service,
+ * and the three amounts are distributed across the child stays so the
+ * per-stay rows still sum exactly to the suite-level figures.
+ */
+export function calculateWholeSuitePricing(
+  db: DatabaseSync,
+  propertyId: number,
+  suiteId: number,
+  checkInDate: string,
+  checkOutDate: string,
+  taxExempt = false
+): SuitePricing {
+  const suite = getSuiteWithChildren(db, propertyId, suiteId);
+  if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+  if (suite.children.length === 0) throw new ReservationError('SUITE_EMPTY', 'السويت لا يضم أي غرف', 400);
+  const nights = validateDateRange(checkInDate, checkOutDate);
+  const prop = db
+    .prepare('SELECT tax_rate, service_charge_rate FROM properties WHERE id = ?')
+    .get(propertyId) as { tax_rate: number; service_charge_rate: number };
+  const suiteRate = roundMoney(suite.whole_rate);
+  const subtotal = roundMoney(suiteRate * nights);
+  const taxAmount = taxExempt ? 0 : roundMoney((subtotal * prop.tax_rate) / 100);
+  const serviceChargeAmount = taxExempt ? 0 : roundMoney((subtotal * prop.service_charge_rate) / 100);
+  const totalAmount = roundMoney(subtotal + taxAmount + serviceChargeAmount);
+  const splitRates = splitSuiteRate(suiteRate, suite.children.length);
+  const subParts = distributeAmount(subtotal, splitRates);
+  const taxParts = distributeAmount(taxAmount, splitRates);
+  const svcParts = distributeAmount(serviceChargeAmount, splitRates);
+  const perRoom: SuitePricingPerRoom[] = suite.children.map((c, i) => ({
+    roomId: c.room_id,
+    nightlyRate: splitRates[i],
+    subtotalRoom: subParts[i],
+    taxAmount: taxParts[i],
+    serviceChargeAmount: svcParts[i],
+    totalRoomAmount: roundMoney(subParts[i] + taxParts[i] + svcParts[i])
+  }));
+  return { nights, suiteRate, subtotalRoom: subtotal, taxAmount, serviceChargeAmount, totalRoomAmount: totalAmount, perRoom };
+}
+
 export function calculateStayPricing(
   db: DatabaseSync,
   propertyId: number,
@@ -472,7 +553,6 @@ export function createBooking(
   // client — splits the suite nightly rate across the children.
   const suiteMode: SuiteMode = params.suiteMode || 'NONE';
   let suite: SuiteRow | undefined;
-  let suiteSplitRates: number[] = [];
   if (params.suiteId) {
     suite = getSuiteWithChildren(db, params.propertyId, params.suiteId);
     if (!suite || !suite.is_active) {
@@ -501,7 +581,6 @@ export function createBooking(
       first.halfDayBefore ?? modeFlags0.before,
       first.halfDayAfter ?? modeFlags0.after
     );
-    suiteSplitRates = splitSuiteRate(suite.whole_rate, suite.children.length);
   }
 
   const bookingNumber = nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
@@ -537,6 +616,22 @@ export function createBooking(
   const bookingId = Number(bkRes.lastInsertRowid);
   const createdStays: Array<Record<string, unknown>> = [];
 
+  // Whole-suite pricing is computed ONCE on the suite total (see
+  // calculateWholeSuitePricing): the suite nightly price is exactly
+  // whole_rate, tax/service are computed once on that total and then
+  // distributed across the child stays — never priced per room.
+  const suitePricing =
+    suiteMode === 'WHOLE' && suite && params.stays.length > 0
+      ? calculateWholeSuitePricing(
+          db,
+          params.propertyId,
+          suite.id,
+          params.stays[0].checkInDate,
+          params.stays[0].checkOutDate,
+          Boolean(params.taxExempt)
+        )
+      : null;
+
   params.stays.forEach((st, idx) => {
     validateDateRange(st.checkInDate, st.checkOutDate);
     const hdBefore = st.halfDayBefore ?? modeFlags.before;
@@ -547,22 +642,32 @@ export function createBooking(
       .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
       .get(st.roomId) as { id: number; room_type_id: number; room_number: string; status: string };
 
-    // Whole-suite stays are priced from the suite rate (server-split),
-    // never from the room type rate or a client-supplied override.
-    const suiteRateOverride =
-      suiteMode === 'WHOLE' && suite
-        ? suiteSplitRates[suite.children.findIndex((c) => c.room_id === st.roomId)] ?? undefined
-        : st.nightlyRateOverride;
-    const pricing = calculateStayPricing(
-      db,
-      params.propertyId,
-      st.roomId,
-      suiteMode === 'WHOLE' ? null : (st.ratePlanId ?? params.ratePlanId ?? null),
-      st.checkInDate,
-      st.checkOutDate,
-      suiteRateOverride,
-      Boolean(params.taxExempt)
-    );
+    // Whole-suite stays take their amounts from the suite-level pricing
+    // (server-computed, never from the room type rate or a client override).
+    const suitePerRoom =
+      suitePricing && suiteMode === 'WHOLE'
+        ? suitePricing.perRoom.find((p) => p.roomId === st.roomId)
+        : undefined;
+    const pricing = suitePerRoom
+      ? {
+          nights: suitePricing!.nights,
+          mealPlan: 'RO',
+          nightlyRate: suitePerRoom.nightlyRate,
+          subtotalRoom: suitePerRoom.subtotalRoom,
+          serviceCharge: suitePerRoom.serviceChargeAmount,
+          taxAmount: suitePerRoom.taxAmount,
+          totalRoomAmount: suitePerRoom.totalRoomAmount
+        }
+      : calculateStayPricing(
+          db,
+          params.propertyId,
+          st.roomId,
+          st.ratePlanId ?? params.ratePlanId ?? null,
+          st.checkInDate,
+          st.checkOutDate,
+          st.nightlyRateOverride,
+          Boolean(params.taxExempt)
+        );
 
     // Half-day amount is priced off the nightly rate and stored separately:
     // total_room_amount stays nights-only so existing pricing/journal logic
@@ -1450,6 +1555,24 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   const halfDayTotal = roundMoney(chargesRow.half_day_posted + plannedHalfDay);
   const servicesTotal = roundMoney(chargesRow.services_posted);
 
+  // Room breakdown before tax/service, from the stays themselves (they keep
+  // their priced amounts through check-in/check-out, so this stays correct
+  // after posting — the folio ROOM charge equals the stay total). This is
+  // what the wizard review, card and invoice show, so every view agrees:
+  // roomsSubtotal + taxAmount + serviceChargeAmount (+ half-day, services)
+  // = grossTotal before discount.
+  const stayBreakdownRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(subtotal_room), 0) AS rooms_subtotal,
+              COALESCE(SUM(tax_amount), 0) AS tax_total,
+              COALESCE(SUM(service_charge_amount), 0) AS service_total
+       FROM stays WHERE booking_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')`
+    )
+    .get(bookingId) as { rooms_subtotal: number; tax_total: number; service_total: number };
+  const roomsSubtotal = roundMoney(stayBreakdownRow.rooms_subtotal);
+  const taxAmount = roundMoney(stayBreakdownRow.tax_total);
+  const serviceChargeAmount = roundMoney(stayBreakdownRow.service_total);
+
   // grossTotal = everything posted + everything planned (rooms + half-day).
   const grossTotal = roundMoney(totalCharges + plannedUnpostedRoomAmount);
   // Booking discount applies to the gross total (percent of gross, or a
@@ -1498,6 +1621,9 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     currency,
     baseCurrency,
     roomTotal,
+    roomsSubtotal,
+    taxAmount,
+    serviceChargeAmount,
     servicesTotal,
     halfDayTotal,
     grossTotal,
@@ -2108,6 +2234,38 @@ export function updateBooking(
     }
   }
 
+  // Whole-suite save: re-apply the suite-level pricing to every CONFIRMED
+  // suite stay, so the saved amounts match the preview exactly. Tax and
+  // service are computed once on the whole-suite total and distributed
+  // across the child stays — never priced per room. (updateStayCore prices
+  // per stay; for a suite that would drift by cents from the suite total.)
+  if (booking.suite_mode === 'WHOLE' && booking.suite_id) {
+    const liveStays = db
+      .prepare(
+        `SELECT id, room_id, check_in_date, check_out_date FROM stays
+         WHERE booking_id = ? AND suite_id = ? AND status = 'CONFIRMED' ORDER BY id ASC`
+      )
+      .all(params.bookingId, booking.suite_id) as Array<{ id: number; room_id: number; check_in_date: string; check_out_date: string }>;
+    if (liveStays.length > 0) {
+      const suitePricing = calculateWholeSuitePricing(
+        db,
+        pid,
+        booking.suite_id,
+        liveStays[0].check_in_date,
+        liveStays[0].check_out_date,
+        Boolean(params.taxExempt ?? booking.tax_exempt === 1)
+      );
+      for (const ls of liveStays) {
+        const per = suitePricing.perRoom.find((p) => p.roomId === ls.room_id);
+        if (!per) continue;
+        db.prepare(
+          `UPDATE stays SET nightly_rate = ?, subtotal_room = ?, tax_amount = ?,
+           service_charge_amount = ?, total_room_amount = ?, updated_at = datetime('now') WHERE id = ?`
+        ).run(per.nightlyRate, per.subtotalRoom, per.taxAmount, per.serviceChargeAmount, per.totalRoomAmount, ls.id);
+      }
+    }
+  }
+
   // Deposit must fit the recomputed total after all stay changes.
   const financials = getBookingFinancialSummary(db, params.bookingId);
   const depositExpected = params.depositExpected !== undefined ? roundMoney(params.depositExpected) : roundMoney(booking.deposit_expected);
@@ -2236,6 +2394,21 @@ export function previewBookingEdit(
     total: number;
   }> = [];
 
+  // Whole-suite edit preview: price the suite ONCE on its whole rate
+  // (same as createBooking) so the preview matches the save exactly.
+  // All suite stays share dates after the propagation above.
+  const previewSuitePricing =
+    previewSuiteId && (booking as { suite_mode?: string }).suite_mode === 'WHOLE' && targetEntries.length > 0
+      ? calculateWholeSuitePricing(
+          db,
+          pid,
+          previewSuiteId,
+          targetEntries[0].checkInDate ?? existingStays[0]?.check_in_date ?? '',
+          targetEntries[0].checkOutDate ?? existingStays[0]?.check_out_date ?? '',
+          taxExempt
+        )
+      : null;
+
   for (const entry of targetEntries) {
     const old = entry.id ? staysById.get(entry.id) : undefined;
     if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
@@ -2253,25 +2426,35 @@ export function previewBookingEdit(
       | { room_number: string }
       | undefined;
     if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
-    // Same override rule as updateStayCore: unchanged room + no override
-    // keeps the stored nightly rate; a changed room reprices from the
-    // room type / rate plan.
-    const override =
-      entry.nightlyRateOverride !== undefined
-        ? entry.nightlyRateOverride
-        : old && roomId === old.room_id
-          ? old.nightly_rate
-          : undefined;
-    const pricing = calculateStayPricing(
-      db,
-      pid,
-      roomId,
-      entry.ratePlanId !== undefined ? entry.ratePlanId : (params.ratePlanId ?? booking.rate_plan_id ?? old?.rate_plan_id ?? null),
-      checkIn,
-      checkOut,
-      override,
-      taxExempt
-    );
+    // Whole-suite stays take their amounts from the suite-level pricing
+    // (computed once above); every other stay is priced per room.
+    const suitePerRoom = previewSuitePricing?.perRoom.find((p) => p.roomId === roomId);
+    const pricing = suitePerRoom
+      ? {
+          nights: previewSuitePricing!.nights,
+          nightlyRate: suitePerRoom.nightlyRate,
+          subtotalRoom: suitePerRoom.subtotalRoom,
+          taxAmount: suitePerRoom.taxAmount,
+          serviceCharge: suitePerRoom.serviceChargeAmount,
+          totalRoomAmount: suitePerRoom.totalRoomAmount
+        }
+      : // Same override rule as updateStayCore: unchanged room + no override
+        // keeps the stored nightly rate; a changed room reprices from the
+        // room type / rate plan.
+        calculateStayPricing(
+          db,
+          pid,
+          roomId,
+          entry.ratePlanId !== undefined ? entry.ratePlanId : (params.ratePlanId ?? booking.rate_plan_id ?? old?.rate_plan_id ?? null),
+          checkIn,
+          checkOut,
+          entry.nightlyRateOverride !== undefined
+            ? entry.nightlyRateOverride
+            : old && roomId === old.room_id
+              ? old.nightly_rate
+              : undefined,
+          taxExempt
+        );
     const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
     const hdAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
     roomsSubtotal = roundMoney(roomsSubtotal + pricing.subtotalRoom);
