@@ -207,6 +207,12 @@ export function createBooking(
     throw new ReservationError('STAYS_REQUIRED', 'At least one room stay is required');
   }
 
+  // Deposit must be a non-negative amount. The upper bound (<= total) is
+  // checked after pricing, once the total planned room amount is known.
+  if (params.depositExpected !== undefined && params.depositExpected !== null && Number(params.depositExpected) < 0) {
+    throw new ReservationError('INVALID_DEPOSIT', 'Deposit expected cannot be negative');
+  }
+
   // Ensure no duplicate rooms with overlapping dates inside the same request payload
   for (let i = 0; i < params.stays.length; i++) {
     for (let j = i + 1; j < params.stays.length; j++) {
@@ -324,6 +330,18 @@ export function createBooking(
 
     createdStays.push({ id: stayId, stayNumber, roomNumber: room.room_number, ...pricing });
   });
+
+  // Deposit cannot exceed the total planned room amount for the booking.
+  const totalPlanned = roundMoney(
+    createdStays.reduce((sum, s) => sum + Number((s as { totalRoomAmount?: number }).totalRoomAmount || 0), 0)
+  );
+  const depositExpected = roundMoney(params.depositExpected || 0);
+  if (depositExpected > totalPlanned + 0.01) {
+    throw new ReservationError(
+      'DEPOSIT_EXCEEDS_TOTAL',
+      `Deposit expected (${depositExpected}) cannot exceed the total planned amount (${totalPlanned})`
+    );
+  }
 
   writeAuditLog(db, {
     propertyId: params.propertyId,
@@ -533,6 +551,18 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
   }
 
+  // Deposit enforcement: a stay cannot check in while its booking still
+  // has an unpaid deposit. Only approved, settled payments count — a
+  // pending-approval payment does not unlock check-in.
+  const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
+  if (depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
+    throw new ReservationError(
+      'DEPOSIT_REQUIRED',
+      `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
+      409
+    );
+  }
+
   db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
   db.prepare("UPDATE rooms SET status = 'OCCUPIED' WHERE id = ?").run(stay.room_id);
   db.prepare(
@@ -679,6 +709,140 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
   return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY' };
 }
 
+export function cancelStay(
+  db: DatabaseSync,
+  propertyId: number,
+  stayId: number,
+  user: AuthUser,
+  reason?: string,
+  cancellationFeeOverride?: number
+) {
+  const stay = db
+    .prepare(
+      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(stayId, propertyId) as
+    | {
+        id: number;
+        booking_id: number;
+        booking_number: string;
+        stay_number: string;
+        room_id: number;
+        room_number: string;
+        check_in_date: string;
+        check_out_date: string;
+        nightly_rate: number;
+        primary_guest_id: number;
+        status: string;
+      }
+    | undefined;
+
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
+    throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
+  }
+  if (stay.status === 'CANCELLED') {
+    throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
+  }
+
+  // Cancellation-fee policy (explicit and testable):
+  // - An explicit fee in the request always wins, if >= 0.
+  // - Otherwise: no fee if cancelling more than 1 day before check-in,
+  //   one night's rate if check-in is today or tomorrow.
+  // - No-show handling is the same rule applied at check-in date.
+  let cancellationFee = 0;
+  if (cancellationFeeOverride !== undefined && cancellationFeeOverride !== null) {
+    cancellationFee = roundMoney(Number(cancellationFeeOverride));
+    if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
+  } else {
+    const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
+    cancellationFee = daysUntilCheckIn <= 1 ? roundMoney(stay.nightly_rate) : 0;
+  }
+
+  db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
+  db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+
+  // Post the cancellation fee as a folio charge + balanced journal entry,
+  // so it shows in the guest balance instead of disappearing.
+  if (cancellationFee > 0) {
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: formatDateISO(),
+      sourceModule: 'FRONT_DESK',
+      sourceId: stay.id,
+      referenceNumber: stay.stay_number,
+      description: `رسوم إلغاء إقامة غرفة ${stay.room_number} (${stay.booking_number})`,
+      createdBy: user.id,
+      lines: [
+        {
+          accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'),
+          debit: cancellationFee,
+          credit: 0,
+          description: `رسوم إلغاء ${stay.stay_number}`,
+          partyType: 'GUEST',
+          partyId: stay.primary_guest_id
+        },
+        {
+          accountId: getAccountIdByRole(db, propertyId, 'REV_OTHER'),
+          debit: 0,
+          credit: cancellationFee,
+          description: 'رسوم إلغاء حجز'
+        }
+      ]
+    });
+
+    db.prepare(
+      `INSERT INTO folio_charges (
+        property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+        description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+      ) VALUES (?, ?, ?, ?, 'CANCELLATION_FEE', 'FRONT_DESK', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      propertyId,
+      stay.booking_id,
+      stay.id,
+      stay.primary_guest_id,
+      String(stay.id),
+      `رسوم إلغاء إقامة غرفة ${stay.room_number}`,
+      cancellationFee,
+      cancellationFee,
+      formatDateISO(),
+      je.id,
+      user.id
+    );
+  }
+
+  syncBookingStatus(db, stay.booking_id);
+
+  db.prepare(
+    `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
+     VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
+  ).run(
+    propertyId,
+    stay.booking_id,
+    stay.id,
+    `${reason || 'Cancelled'}${cancellationFee > 0 ? ` — cancellation fee ${cancellationFee}` : ' — no cancellation fee'}`,
+    user.id
+  );
+
+  writeAuditLog(db, {
+    propertyId,
+    userId: user.id,
+    username: user.username,
+    action: 'STAY_CANCELLED',
+    entityType: 'STAY',
+    entityId: stay.id,
+    reason: reason || 'Cancelled',
+    after: { cancellationFee, roomNumber: stay.room_number }
+  });
+
+  broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'CANCELLED', cancellationFee });
+  return { stayId: stay.id, status: 'CANCELLED', cancellationFee };
+}
+
 export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
   const stays = db.prepare('SELECT status FROM stays WHERE booking_id = ?').all(bookingId) as { status: string }[];
   if (stays.length === 0) return;
@@ -695,6 +859,11 @@ export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
 }
 
 export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
+  const bookingRow = db
+    .prepare('SELECT deposit_expected FROM bookings WHERE id = ?')
+    .get(bookingId) as { deposit_expected: number } | undefined;
+  const depositExpected = roundMoney(bookingRow?.deposit_expected || 0);
+
   const chargesRow = db
     .prepare("SELECT COALESCE(SUM(total_amount), 0) AS total_charges FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'")
     .get(bookingId) as { total_charges: number };
@@ -727,6 +896,13 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // Pending & rejected payments NEVER reduce the guest's official due balance!
   const balanceDue = roundMoney(totalCharges - netCollected);
 
+  // Deposit: expected amount from the booking, paid from approved net collections.
+  // Only approved, settled payments count toward the deposit — pending payments do not.
+  const depositPaid = depositExpected > 0 ? roundMoney(Math.min(Math.max(netCollected, 0), depositExpected)) : 0;
+  const depositRemaining = roundMoney(Math.max(depositExpected - netCollected, 0));
+  const depositStatus =
+    depositExpected <= 0 ? 'NONE' : depositRemaining <= 0.01 ? 'PAID' : depositPaid > 0 ? 'PARTIAL' : 'UNPAID';
+
   return {
     totalCharges,
     plannedUnpostedRoomAmount: roundMoney(stayPlannedRow.planned_rooms),
@@ -736,6 +912,10 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     pendingApprovalAmount: roundMoney(paidRow.pending_approval_paid),
     rejectedAmount: roundMoney(paidRow.rejected_paid),
     netCollected,
-    balanceDue
+    balanceDue,
+    depositExpected,
+    depositPaid,
+    depositRemaining,
+    depositStatus
   };
 }
