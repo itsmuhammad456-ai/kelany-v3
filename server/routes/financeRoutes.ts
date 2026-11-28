@@ -1,7 +1,8 @@
 import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
 import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import {
   AccountingError,
   getAccountIdByRole,
@@ -12,9 +13,263 @@ import {
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
+import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import {
+  convertAmount,
+  fetchLiveRate,
+  getActiveCurrencies,
+  getBaseCurrency,
+  getExchangeRate,
+  getFxStaleHours,
+  getStoredRate
+} from '../services/fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export const financeRouter = Router();
+
+export type ResolvedFx = {
+  currency: string;
+  originalAmount: number;
+  exchangeRate: number;
+  exchangeRateSource: string;
+  exchangeRateAt: string;
+  exchangeRateStale: number;
+  manualRateOverride: number;
+  accountingAmount: number;
+};
+
+/**
+ * Resolve the FX terms for one payment. `amount` (base currency) is only
+ * accepted as a cross-check: when the client sends both originalAmount and
+ * amount, they must agree with the computed accounting amount.
+ * Throws AccountingError with an Arabic message on FX problems.
+ */
+export async function resolvePaymentFx(
+  db: DatabaseSync,
+  propertyId: number,
+  user: { permissions: string[] },
+  body: {
+    currency?: string;
+    originalAmount?: number | string;
+    amount?: number | string;
+    exchangeRate?: number | string;
+    staleRateConfirmed?: boolean;
+  }
+): Promise<ResolvedFx> {
+  const base = getBaseCurrency(db, propertyId);
+  const currency = String(body.currency || base).toUpperCase();
+  const originalAmount = roundMoney(Number(body.originalAmount ?? body.amount ?? 0));
+  if (!(originalAmount > 0)) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة يجب أن يكون أكبر من صفر');
+  }
+
+  if (currency === base) {
+    return {
+      currency,
+      originalAmount,
+      exchangeRate: 1,
+      exchangeRateSource: '—',
+      exchangeRateAt: '',
+      exchangeRateStale: 0,
+      manualRateOverride: 0,
+      accountingAmount: originalAmount
+    };
+  }
+
+  // Manual rate override — restricted permission, sanity-bounded.
+  if (body.exchangeRate !== undefined && body.exchangeRate !== null && body.exchangeRate !== '') {
+    if (!user.permissions.includes('payments.fx_override')) {
+      throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
+    }
+    const rate = Number(body.exchangeRate);
+    if (!Number.isFinite(rate) || rate <= 0) {
+      throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
+    }
+    const lastKnown = getStoredRate(db, propertyId, currency, base);
+    if (lastKnown && (rate < lastKnown.rate * 0.2 || rate > lastKnown.rate * 5)) {
+      throw new AccountingError(
+        'FX_RATE_OUT_OF_RANGE',
+        `سعر الصرف اليدوي (${rate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${lastKnown.rate})`
+      );
+    }
+    const accountingAmount = convertAmount(originalAmount, rate);
+    if (body.originalAmount !== undefined && body.originalAmount !== null && body.amount !== undefined && body.amount !== null) {
+      if (Math.abs(roundMoney(Number(body.amount)) - accountingAmount) > 0.01) {
+        throw new AccountingError('FX_MISMATCH', 'المبلغ بالعملة الأساسية لا يطابق المبلغ الأصلي مضروبًا في سعر الصرف');
+      }
+    }
+    return {
+      currency,
+      originalAmount,
+      exchangeRate: rate,
+      exchangeRateSource: 'MANUAL',
+      exchangeRateAt: new Date().toISOString(),
+      exchangeRateStale: 0,
+      manualRateOverride: 1,
+      accountingAmount
+    };
+  }
+
+  const fx = await getExchangeRate(db, propertyId, currency, base);
+  if (fx.unknown || fx.rate === null || fx.rate === undefined) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `تعذر الحصول على سعر صرف ${currency} إلى ${base} ولا يوجد سعر محفوظ — تحقق من الاتصال أو أدخل السعر يدويًا`
+    );
+  }
+  if (fx.stale && !body.staleRateConfirmed) {
+    const staleHours = getFxStaleHours(db, propertyId);
+    throw new AccountingError(
+      'FX_RATE_STALE',
+      `سعر صرف ${currency} قديم (منذ ${fx.staleHours ?? '?'} ساعة، والحد المسموح ${staleHours} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
+      409
+    );
+  }
+  const accountingAmount = convertAmount(originalAmount, fx.rate);
+  if (body.originalAmount !== undefined && body.originalAmount !== null && body.amount !== undefined && body.amount !== null) {
+    if (Math.abs(roundMoney(Number(body.amount)) - accountingAmount) > 0.01) {
+      throw new AccountingError('FX_MISMATCH', 'المبلغ بالعملة الأساسية لا يطابق المبلغ الأصلي مضروبًا في سعر الصرف');
+    }
+  }
+  return {
+    currency,
+    originalAmount,
+    exchangeRate: fx.rate,
+    exchangeRateSource: fx.source,
+    exchangeRateAt: fx.fetchedAt || '',
+    exchangeRateStale: fx.stale ? 1 : 0,
+    manualRateOverride: 0,
+    accountingAmount
+  };
+}
+
+export type CreatePaymentInput = {
+  propertyId: number;
+  user: AuthedRequest['user'] & { id: number; username: string };
+  body: Record<string, unknown>;
+  fx: ResolvedFx;
+};
+
+/**
+ * Create one payment row (PENDING_APPROVAL) + its approval request.
+ * Shared by POST /payments and POST /payments/split. The caller must
+ * already have resolved FX (resolvePaymentFx) and run inside a
+ * transaction / runIdempotent — this helper does no FX fetching and no
+ * transaction of its own.
+ */
+export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput) {
+  const { propertyId: pid, user, body: b, fx } = input;
+  const amount = fx.accountingAmount;
+  const direction = String(b.direction || 'INBOUND');
+  if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
+    throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
+  }
+  const cashBoxId = Number(b.cashBoxId);
+  const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
+  if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+
+  const bookingId = b.bookingId ? Number(b.bookingId) : null;
+  const bookingRow = bookingId
+    ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+        | { booking_number: string }
+        | undefined)
+    : undefined;
+  if (bookingId && !bookingRow) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
+
+  const paymentNumber = nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
+  const opType =
+    direction === 'REFUND' ? 'REFUND' : direction === 'OUTBOUND' ? 'EXPENSE_PAYMENT' : 'PAYMENT_RECEIPT';
+
+  const notes = String(b.notes || '');
+  const ins = db
+    .prepare(
+      `INSERT INTO payments (
+        property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
+        cash_box_id, payment_method, amount, currency, original_amount, exchange_rate,
+        exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
+        status, gateway_status, gateway_reference, notes, recorded_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+    )
+    .run(
+      pid,
+      paymentNumber,
+      direction,
+      bookingId,
+      b.stayId ? Number(b.stayId) : null,
+      b.guestId ? Number(b.guestId) : null,
+      b.supplierId ? Number(b.supplierId) : null,
+      b.invoiceId ? Number(b.invoiceId) : null,
+      cashBoxId,
+      String(b.paymentMethod || 'CASH'),
+      amount,
+      fx.currency,
+      fx.originalAmount,
+      fx.exchangeRate,
+      fx.exchangeRateSource,
+      fx.exchangeRateAt,
+      fx.exchangeRateStale,
+      fx.manualRateOverride,
+      String(b.paymentMethod || 'CASH') === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
+      String(b.gatewayReference || ''),
+      notes,
+      user.id
+    );
+
+  const paymentId = Number(ins.lastInsertRowid);
+  const approval = createApprovalRequest(db, {
+    propertyId: pid,
+    operationType: opType,
+    entityType: 'PAYMENT',
+    entityId: paymentId,
+    bookingId,
+    guestId: b.guestId ? Number(b.guestId) : null,
+    supplierId: b.supplierId ? Number(b.supplierId) : null,
+    cashBoxId,
+    paymentMethod: String(b.paymentMethod || 'CASH'),
+    amount,
+    currency: getBaseCurrency(db, pid),
+    reason: notes || `${opType} ${paymentNumber}`,
+    payload: {
+      paymentId,
+      direction,
+      expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null
+    },
+    requestedBy: user.id
+  });
+
+  db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(approval.id, paymentId);
+
+  const base = getBaseCurrency(db, pid);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: user.id,
+    username: user.username,
+    action: 'PAYMENT_RECORDED_PENDING',
+    entityType: 'PAYMENT',
+    entityId: paymentId,
+    entityLabel: paymentNumber,
+    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base}) للحجز ${bookingRow?.booking_number || '—'} — بانتظار الاعتماد`,
+    after: { paymentNumber, amount, originalAmount: fx.originalAmount, currency: fx.currency, exchangeRate: fx.exchangeRate, status: 'PENDING_APPROVAL', approvalId: approval.id }
+  });
+
+  broadcastEvent(pid, 'PAYMENT_PENDING', { paymentId, bookingId });
+  const financials = bookingId ? getBookingFinancialSummary(db, bookingId) : null;
+  return {
+    paymentId,
+    paymentNumber,
+    status: 'PENDING_APPROVAL',
+    approvalRequestId: approval.id,
+    approvalRequestNumber: approval.requestNumber,
+    accountingAmount: amount,
+    originalAmount: fx.originalAmount,
+    currency: fx.currency,
+    exchangeRate: fx.exchangeRate,
+    exchangeRateSource: fx.exchangeRateSource,
+    exchangeRateStale: fx.exchangeRateStale,
+    dueAfter: financials ? financials.balanceDue : null,
+    overpayment: financials ? financials.overpayment : null
+  };
+}
 
 // ===== PAYMENTS (PENDING APPROVAL BY DEFAULT) =====
 financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), (req: AuthedRequest, res) => {
@@ -39,101 +294,155 @@ financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), 
   res.json({ payments: rows });
 });
 
-financeRouter.post('/payments', requireAuth, requirePermission('payments.record'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
-    const pid = req.user!.propertyId;
-    const b = req.body || {};
-    const amount = roundMoney(Number(b.amount || 0));
-    if (amount <= 0) {
-      throw new AccountingError('INVALID_AMOUNT', 'Payment amount must be greater than zero');
-    }
-    const direction = b.direction || 'INBOUND';
-    if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
-      throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
-    }
-    const cashBoxId = Number(b.cashBoxId);
+financeRouter.post('/payments', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = req.body || {};
+  // FX is resolved BEFORE the idempotent transaction: the live fetch is
+  // async and runIdempotent's callback is synchronous.
+  const fx = await resolvePaymentFx(db, req.user!.propertyId, req.user!, {
+    currency: b.currency,
+    originalAmount: b.originalAmount,
+    amount: b.amount,
+    exchangeRate: b.exchangeRate,
+    staleRateConfirmed: Boolean(b.staleRateConfirmed)
+  });
+  runIdempotent(req, res, (txDb) => {
+    const out = createPaymentRecord(txDb, { propertyId: req.user!.propertyId, user: req.user!, body: b, fx });
+    return { statusCode: 201, body: out };
+  });
+});
+
+// Split payment: one booking paid in several currencies / methods at once.
+// Every part is validated (FX included) before anything is written, then
+// all parts are created inside one transaction. One Idempotency-Key
+// covers the whole split (runIdempotent wraps the route).
+financeRouter.post('/payments/split', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  const parts = Array.isArray(b.parts) ? b.parts : [];
+  if (parts.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'parts مطلوبة: قائمة أجزاء الدفعة فارغة' });
+    return;
+  }
+  if (!b.bookingId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'bookingId مطلوب للدفع المقسّم' });
+    return;
+  }
+  const staleRateConfirmed = Boolean(b.staleRateConfirmed);
+  // Validate + resolve FX for ALL parts first — no partial writes.
+  const resolved: Array<{ part: Record<string, unknown>; fx: ResolvedFx }> = [];
+  for (const part of parts) {
+    const fx = await resolvePaymentFx(db, pid, req.user!, {
+      currency: part.currency,
+      originalAmount: part.originalAmount,
+      amount: part.amount,
+      exchangeRate: part.exchangeRate,
+      staleRateConfirmed
+    });
+    const cashBoxId = Number(part.cashBoxId);
     const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
     if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
-
-    const paymentNumber = nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
-    const opType =
-      direction === 'REFUND'
-        ? 'REFUND'
-        : direction === 'OUTBOUND'
-        ? 'EXPENSE_PAYMENT'
-        : 'PAYMENT_RECEIPT';
-
-    const ins = db
-      .prepare(
-        `INSERT INTO payments (
-          property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
-          cash_box_id, payment_method, amount, currency, status, gateway_status, gateway_reference, notes, recorded_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
-      )
-      .run(
-        pid,
-        paymentNumber,
-        direction,
-        b.bookingId ? Number(b.bookingId) : null,
-        b.stayId ? Number(b.stayId) : null,
-        b.guestId ? Number(b.guestId) : null,
-        b.supplierId ? Number(b.supplierId) : null,
-        b.invoiceId ? Number(b.invoiceId) : null,
-        cashBoxId,
-        b.paymentMethod || 'CASH',
-        amount,
-        b.currency || 'EGP',
-        b.paymentMethod === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
-        b.gatewayReference || '',
-        b.notes || '',
-        req.user!.id
-      );
-
-    const paymentId = Number(ins.lastInsertRowid);
-    const approval = createApprovalRequest(db, {
-      propertyId: pid,
-      operationType: opType,
-      entityType: 'PAYMENT',
-      entityId: paymentId,
-      bookingId: b.bookingId ? Number(b.bookingId) : null,
-      guestId: b.guestId ? Number(b.guestId) : null,
-      supplierId: b.supplierId ? Number(b.supplierId) : null,
-      cashBoxId,
-      paymentMethod: b.paymentMethod || 'CASH',
-      amount,
-      reason: b.notes || `${opType} ${paymentNumber}`,
-      payload: {
-        paymentId,
-        direction,
-        expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null
-      },
-      requestedBy: req.user!.id
+    resolved.push({ part, fx });
+  }
+  runIdempotent(req, res, (txDb) => {
+    const payments = resolved.map(({ part, fx }) => {
+      const notes = [String(part.notes || '')];
+      if (part.paymentDate) notes.push(`تاريخ الدفع: ${String(part.paymentDate)}`);
+      return createPaymentRecord(txDb, {
+        propertyId: pid,
+        user: req.user!,
+        body: {
+          ...b,
+          bookingId: b.bookingId,
+          stayId: b.stayId ?? part.stayId,
+          guestId: b.guestId ?? part.guestId,
+          cashBoxId: part.cashBoxId,
+          paymentMethod: part.paymentMethod,
+          gatewayReference: part.reference || '',
+          notes: notes.filter(Boolean).join(' — ')
+        },
+        fx
+      });
     });
-
-    db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(approval.id, paymentId);
-
-    writeAuditLog(db, {
-      propertyId: pid,
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'PAYMENT_RECORDED_PENDING',
-      entityType: 'PAYMENT',
-      entityId: paymentId,
-      after: { paymentNumber, amount, status: 'PENDING_APPROVAL', approvalId: approval.id }
-    });
-
-    broadcastEvent(pid, 'PAYMENT_PENDING', { paymentId, bookingId: b.bookingId || null });
+    const totalAccounting = roundMoney(payments.reduce((s, p) => s + p.accountingAmount, 0));
+    const financials = getBookingFinancialSummary(txDb, Number(b.bookingId));
     return {
       statusCode: 201,
-      body: {
-        paymentId,
-        paymentNumber,
-        status: 'PENDING_APPROVAL',
-        approvalRequestId: approval.id,
-        approvalRequestNumber: approval.requestNumber
-      }
+      body: { payments, totalAccounting, dueAfter: financials.balanceDue, overpayment: financials.overpayment }
     };
   });
+});
+
+// ===== FX RATES =====
+financeRouter.get('/fx/rates', requireAuth, async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const from = String(req.query.from || 'USD').toUpperCase();
+  const to = String(req.query.to || base).toUpperCase();
+  const fx = await getExchangeRate(db, pid, from, to);
+  res.json({
+    from,
+    to,
+    rate: fx.rate,
+    source: fx.source,
+    fetchedAt: fx.fetchedAt,
+    stale: fx.stale,
+    staleHours: fx.staleHours ?? null,
+    unknown: Boolean(fx.unknown),
+    baseCurrency: base,
+    activeCurrencies: getActiveCurrencies(db, pid)
+  });
+});
+
+financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const rates = [];
+  for (const from of getActiveCurrencies(db, pid)) {
+    if (from === base) continue;
+    const fx = await getExchangeRate(db, pid, from, base);
+    rates.push({
+      from,
+      to: base,
+      rate: fx.rate,
+      source: fx.source,
+      fetchedAt: fx.fetchedAt,
+      stale: fx.stale,
+      staleHours: fx.staleHours ?? null,
+      unknown: Boolean(fx.unknown)
+    });
+  }
+  res.json({ baseCurrency: base, rates });
+});
+
+financeRouter.post('/fx/refresh', requireAuth, requirePermission('admin.settings', 'payments.record'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const results = [];
+  let anyLive = false;
+  for (const from of getActiveCurrencies(db, pid)) {
+    if (from === base) continue;
+    const live = await fetchLiveRate(from, base, db, pid);
+    if (live) {
+      anyLive = true;
+      results.push({ from, to: base, rate: live.rate, source: live.source, fetchedAt: live.fetchedAt, stale: false });
+    } else {
+      const stored = getStoredRate(db, pid, from, base);
+      results.push({
+        from,
+        to: base,
+        rate: stored?.rate ?? null,
+        source: stored?.source ?? '',
+        fetchedAt: stored?.fetchedAt ?? null,
+        stale: true
+      });
+    }
+  }
+  res.json({ results, offline: !anyLive });
 });
 
 // Explicit Card Gateway / Bank Settlement Confirmation (distinct from Manager Approval!)
