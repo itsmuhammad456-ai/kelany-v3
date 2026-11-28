@@ -7,6 +7,7 @@ import { addDaysISO, formatDateISO } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
   calculateStayPricing,
+  calculateWholeSuitePricing,
   cancelStay,
   checkInStay,
   checkOutStay,
@@ -1044,15 +1045,59 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     .prepare(
       `SELECT r.id, r.room_number, r.status, r.building_id, r.floor_id, r.room_type_id,
               rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en, rt.base_rate,
-              b.name_ar AS building_name_ar, f.name_ar AS floor_name_ar
+              b.name_ar AS building_name_ar, f.name_ar AS floor_name_ar,
+              su.id AS suite_id, su.name_ar AS suite_name_ar, su.name_en AS suite_name_en,
+              su.whole_rate AS suite_whole_rate
        FROM rooms r
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN buildings b ON b.id = r.building_id
        JOIN floors f ON f.id = r.floor_id
+       LEFT JOIN suite_rooms sr ON sr.room_id = r.id AND sr.property_id = r.property_id
+       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = 1
        WHERE r.property_id = ? AND r.is_active = 1
        ORDER BY r.room_number ASC`
     )
     .all(pid);
+
+  // Suites for this range: each suite's children, its occupancy status,
+  // and any whole-suite booking overlapping the range — so the calendar
+  // can group a suite's rooms together and show at a glance whether the
+  // suite is fully booked, partially occupied, or free.
+  const suites = (db.prepare('SELECT * FROM suites WHERE property_id = ? AND is_active = 1 ORDER BY name_ar ASC').all(pid) as Array<{
+    id: number; name_ar: string; name_en: string; whole_rate: number;
+  }>).map((s) => {
+    const children = getSuiteChildren(db, pid, s.id);
+    const childIds = new Set(children.map((c) => c.room_id));
+    const overlapping = (db.prepare(
+      `SELECT DISTINCT s.booking_id, bk.booking_number, g.full_name_ar, g.full_name,
+              MIN(s.check_in_date) AS check_in_date, MAX(s.check_out_date) AS check_out_date
+       FROM stays s
+       JOIN bookings bk ON bk.id = s.booking_id
+       JOIN guests g ON g.id = bk.primary_guest_id
+       WHERE s.property_id = ? AND s.suite_id = ? AND bk.suite_mode = 'WHOLE'
+         AND s.status NOT IN ('CANCELLED','NO_SHOW')
+         AND s.check_in_date <= ? AND s.check_out_date >= ?
+       GROUP BY s.booking_id`
+    ).all(pid, s.id, endDate, startDate) as Array<Record<string, unknown>>).map((b) => ({
+      bookingId: b.booking_id, bookingNumber: b.booking_number,
+      guestNameAr: b.full_name_ar, guestName: b.full_name,
+      checkInDate: b.check_in_date, checkOutDate: b.check_out_date
+    }));
+    // Per-child occupancy in this range (any overlapping non-cancelled stay).
+    const occupiedChildIds = new Set<number>();
+    for (const st of db.prepare(
+      `SELECT room_id FROM stays
+       WHERE property_id = ? AND suite_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
+         AND check_in_date <= ? AND check_out_date >= ?`
+    ).all(pid, s.id, endDate, startDate) as Array<{ room_id: number }>) occupiedChildIds.add(st.room_id);
+    const occupiedCount = children.filter((c) => occupiedChildIds.has(c.room_id)).length;
+    const status = occupiedCount === 0 ? 'FREE' : occupiedCount >= children.length ? 'FULL' : 'PARTIAL';
+    return {
+      id: s.id, nameAr: s.name_ar, nameEn: s.name_en, wholeRate: s.whole_rate,
+      children: children.map((c) => ({ roomId: c.room_id, roomNumber: c.room_number, occupied: occupiedChildIds.has(c.room_id) })),
+      occupiedCount, totalCount: children.length, status, wholeBookings: overlapping
+    };
+  });
 
   const stays = db
     .prepare(
@@ -1082,7 +1127,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     return { ...s, effectiveCheckInDate: effectiveIn, effectiveCheckOutDate: effectiveOut };
   });
 
-  res.json({ rooms, stays: staysWithEffective });
+  res.json({ rooms, stays: staysWithEffective, suites });
 });
 
 pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -1539,8 +1584,42 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
 });
 
 pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
-  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode } = req.body || {};
+  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode, suiteId, suiteMode } = req.body || {};
   const db = getDb();
+  // Whole-suite quote: price the suite ONCE on its whole rate (tax/service
+  // computed once on the suite total, distributed across the rooms) so the
+  // wizard preview matches the saved booking exactly.
+  if (suiteMode === 'WHOLE' && suiteId) {
+    const suitePricing = calculateWholeSuitePricing(
+      db,
+      req.user!.propertyId,
+      Number(suiteId),
+      String(checkInDate),
+      String(checkOutDate),
+      Boolean(taxExempt)
+    );
+    const halfDayCount =
+      halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
+    const halfDayPercent = getHalfDayPercent(db, req.user!.propertyId);
+    const halfDayAmt = halfDayAmount(suitePricing.suiteRate, halfDayPercent, halfDayCount);
+    res.json({
+      nights: suitePricing.nights,
+      mealPlan: 'RO',
+      nightlyRate: suitePricing.suiteRate,
+      subtotalRoom: suitePricing.subtotalRoom,
+      serviceCharge: suitePricing.serviceChargeAmount,
+      taxAmount: suitePricing.taxAmount,
+      totalRoomAmount: suitePricing.totalRoomAmount,
+      suiteMode: 'WHOLE',
+      suiteRate: suitePricing.suiteRate,
+      perRoom: suitePricing.perRoom,
+      halfDayMode: halfDayMode || 'NONE',
+      halfDayCount,
+      halfDayPercent,
+      halfDayAmount: halfDayAmt
+    });
+    return;
+  }
   const pricing = calculateStayPricing(
     db,
     req.user!.propertyId,
