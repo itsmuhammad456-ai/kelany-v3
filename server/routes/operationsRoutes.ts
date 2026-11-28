@@ -23,16 +23,36 @@ opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), (req: Authe
     )
     .all(pid) as Array<{ id: number }>;
 
-  const enriched = items.map((it) => ({
-    ...it,
-    ingredients: db
+  // Cashier stock: how many servings can still be made from the recipe
+  // ingredients on hand (stock_balances in the item's warehouse). Null =
+  // no recipe, so no stock limit. The server still blocks overselling at
+  // order time (NEGATIVE_STOCK_BLOCKED); this is only the display number.
+  const fbWh = db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as
+    | { id: number }
+    | undefined;
+  const enriched = items.map((it) => {
+    const ingredients = db
       .prepare(
         `SELECT ri.*, ii.name_ar, ii.name_en, ii.uom
          FROM recipe_ingredients ri JOIN inventory_items ii ON ii.id = ri.inventory_item_id
          WHERE ri.menu_item_id = ?`
       )
-      .all(it.id)
-  }));
+      .all(it.id) as Array<{ inventory_item_id: number; quantity: number; name_ar: string; name_en: string; uom: string }>;
+    let stockAvailable: number | null = null;
+    if (ingredients.length > 0) {
+      const whId = (it as { warehouse_id?: number | null }).warehouse_id || fbWh?.id || 1;
+      stockAvailable = Infinity;
+      for (const ing of ingredients) {
+        const bal = db
+          .prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?')
+          .get(whId, ing.inventory_item_id) as { quantity: number } | undefined;
+        const servings = Math.floor((bal?.quantity || 0) / Number(ing.quantity || 1));
+        if (servings < stockAvailable) stockAvailable = servings;
+      }
+      if (stockAvailable === Infinity) stockAvailable = 0;
+    }
+    return { ...it, ingredients, stock_available: stockAvailable, low_stock: stockAvailable !== null && stockAvailable <= 5 };
+  });
   res.json({ categories, items: enriched });
 });
 
@@ -255,14 +275,16 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
 opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { orderType, bookingId, stayId, customerName, cashBoxId, items, discountAmount } = req.body || {};
+    const { orderType, bookingId, stayId, customerName, cashBoxId, items, discountAmount, applyTax } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('Order items are required');
     }
 
     // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
-    // it in Settings (pos_tax_enabled). Otherwise orders are tax-free.
+    // it in Settings (pos_tax_enabled) AND the cashier ticked the VAT box
+    // on this order. applyTax absent = old behaviour (tax when enabled).
     const prop = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+    const taxWanted = applyTax === undefined ? true : Boolean(applyTax);
     const defaultWh = db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
 
     let subtotal = 0;
@@ -316,7 +338,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     if (disc < 0) throw new Error('Discount cannot be negative');
     if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
     const netSub = Math.max(0, roundMoney(subtotal - disc));
-    const taxAmount = prop.pos_tax_enabled ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
+    const taxAmount = prop.pos_tax_enabled && taxWanted ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
     const totalAmount = roundMoney(netSub + taxAmount);
 
     let guestId: number | null = null;
