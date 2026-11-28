@@ -27,7 +27,10 @@ interface PaymentPart {
 }
 
 interface FxInfo {
-  rate: number | null;
+  /** Payment currency -> hotel base currency (the accounting rate). */
+  rateToBase: number | null;
+  /** Payment currency -> booking currency (shown in the preview only). */
+  rateToBooking: number | null;
   source: string;
   fetchedAt: string | null;
   stale: boolean;
@@ -58,6 +61,8 @@ export interface BookingFinancialsFull {
   depositStatus: string;
   currency: string;
   baseCurrency: string;
+  pendingApprovalAmountBase?: number;
+  netCollectedBase?: number;
 }
 
 export interface ServicesSummary {
@@ -97,6 +102,10 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   const [services, setServices] = useState<ServicesSummary | null>(null);
   const [finLoading, setFinLoading] = useState(false);
   const [fxInfo, setFxInfo] = useState<Record<number, FxInfo>>({});
+  /** Base -> booking currency rate (fetched once per modal open). The server
+   *  converts every payment to the booking currency through this same leg,
+   *  so the preview must mirror it exactly. */
+  const [baseToBooking, setBaseToBooking] = useState<{ rate: number | null; stale: boolean; unknown: boolean; loading: boolean }>({ rate: null, stale: false, unknown: false, loading: false });
   const [staleConfirmed, setStaleConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -107,33 +116,64 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     key,
     currency,
     originalAmount: amount,
-    exchangeRate: '1',
+    // Never default to 1: the rate is unknown until the server answers,
+    // unless the payment currency is the base currency.
+    exchangeRate: currency === baseCurrency ? '1' : '',
     paymentMethod: 'CASH',
     cashBoxId: defaultBoxId,
     paymentDate: todayStr,
     reference: '',
     notes: '',
     manualRate: false
-  }), [defaultBoxId, todayStr]);
+  }), [defaultBoxId, todayStr, baseCurrency]);
 
-  const fetchRate = useCallback(async (partKey: number, currency: string) => {
+  /**
+   * Fetch both legs for one part: payment currency -> base (accounting)
+   * and payment currency -> booking currency (preview). The booking
+   * equivalent is computed exactly like the server does it: accounting
+   * amount x (base -> booking) rate, so preview and server can never
+   * disagree. A rate is never guessed as 1 for different currencies.
+   */
+  const fetchRate = useCallback(async (partKey: number, currency: string, bookingCur: string) => {
     if (currency === baseCurrency) {
-      setFxInfo(prev => { const next = { ...prev }; delete next[partKey]; return next; });
+      setFxInfo(prev => ({
+        ...prev,
+        [partKey]: {
+          rateToBase: 1, rateToBooking: bookingCur === baseCurrency ? 1 : null,
+          source: '—', fetchedAt: null, stale: false, staleHours: null, unknown: false, loading: false
+        }
+      }));
       setParts(prev => prev.map(p => (p.key === partKey ? { ...p, exchangeRate: '1', manualRate: false } : p)));
       return;
     }
-    setFxInfo(prev => ({ ...prev, [partKey]: { ...(prev[partKey] || { rate: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: false }), loading: true } }));
+    setFxInfo(prev => ({ ...prev, [partKey]: { ...(prev[partKey] || { rateToBase: null, rateToBooking: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: false }), loading: true } }));
     try {
-      const res = await apiFetch<{ rate: number | null; source: string; fetchedAt: string | null; stale: boolean; staleHours: number | null; unknown: boolean }>(
-        `/api/fx/rates?from=${encodeURIComponent(currency)}&to=${encodeURIComponent(baseCurrency)}`
-      );
-      setFxInfo(prev => ({ ...prev, [partKey]: { rate: res.rate, source: res.source || '', fetchedAt: res.fetchedAt, stale: Boolean(res.stale), staleHours: res.staleHours ?? null, unknown: Boolean(res.unknown), loading: false } }));
-      // Auto-fill the rate from the server (only when the user has not typed one by hand).
-      if (res.rate !== null && res.rate !== undefined) {
-        setParts(prev => prev.map(p => (p.key === partKey && !p.manualRate ? { ...p, exchangeRate: String(res.rate) } : p)));
+      const [toBase, toBooking] = await Promise.all([
+        apiFetch<{ rate: number | null; source: string; fetchedAt: string | null; stale: boolean; staleHours: number | null; unknown: boolean }>(
+          `/api/fx/rates?from=${encodeURIComponent(currency)}&to=${encodeURIComponent(baseCurrency)}`
+        ),
+        currency === bookingCur
+          ? Promise.resolve({ rate: 1, source: '—', fetchedAt: null, stale: false, staleHours: null, unknown: false })
+          : apiFetch<{ rate: number | null; source: string; fetchedAt: string | null; stale: boolean; staleHours: number | null; unknown: boolean }>(
+              `/api/fx/rates?from=${encodeURIComponent(currency)}&to=${encodeURIComponent(bookingCur)}`
+            )
+      ]);
+      setFxInfo(prev => ({
+        ...prev,
+        [partKey]: {
+          rateToBase: toBase.rate, rateToBooking: toBooking.rate,
+          source: toBase.source || '', fetchedAt: toBase.fetchedAt,
+          stale: Boolean(toBase.stale || toBooking.stale), staleHours: toBase.staleHours ?? toBooking.staleHours ?? null,
+          unknown: Boolean(toBase.unknown || toBooking.unknown), loading: false
+        }
+      }));
+      // Auto-fill the accounting rate from the server (only when the user
+      // has not typed one by hand).
+      if (toBase.rate !== null && toBase.rate !== undefined) {
+        setParts(prev => prev.map(p => (p.key === partKey && !p.manualRate ? { ...p, exchangeRate: String(toBase.rate) } : p)));
       }
     } catch {
-      setFxInfo(prev => ({ ...prev, [partKey]: { rate: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: true, loading: false } }));
+      setFxInfo(prev => ({ ...prev, [partKey]: { rateToBase: null, rateToBooking: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: true, loading: false } }));
     }
   }, [baseCurrency]);
 
@@ -148,14 +188,42 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     setServices(null);
     setFxInfo({});
     setParts([makePart(1, balanceDue > 0 ? String(balanceDue) : '', baseCurrency)]);
+    setBaseToBooking({ rate: null, stale: false, unknown: false, loading: false });
     setFinLoading(true);
     apiFetch<{ financials: BookingFinancialsFull; services: ServicesSummary }>(`/api/reservations/bookings/${bookingId}/financials`)
       .then(res => {
         if (openedForRef.current !== token) return;
         setFinancials(res.financials);
         setServices(res.services || null);
-        // Sync the default part amount to the server-computed balance when it was still the prop value.
-        setParts(prev => prev.map((p, i) => (i === 0 && (p.originalAmount === '' || p.originalAmount === String(balanceDue)) ? { ...p, originalAmount: res.financials.balanceDue > 0 ? String(res.financials.balanceDue) : '' } : p)));
+        const finCur = res.financials.currency || res.financials.baseCurrency || baseCurrency;
+        // Base -> booking rate (the leg the server uses to value every
+        // payment against the due). Fetched once per modal open.
+        if (finCur === baseCurrency) {
+          setBaseToBooking({ rate: 1, stale: false, unknown: false, loading: false });
+        } else {
+          setBaseToBooking(prev => ({ ...prev, loading: true }));
+          apiFetch<{ rate: number | null; stale: boolean; unknown: boolean }>(`/api/fx/rates?from=${encodeURIComponent(baseCurrency)}&to=${encodeURIComponent(finCur)}`)
+            .then(r => { if (openedForRef.current === token) setBaseToBooking({ rate: r.rate, stale: Boolean(r.stale), unknown: Boolean(r.unknown), loading: false }); })
+            .catch(() => { if (openedForRef.current === token) setBaseToBooking({ rate: null, stale: false, unknown: true, loading: false }); });
+        }
+        // The default part amount is a BOOKING-currency amount, so the
+        // default part currency must be the booking currency — never the
+        // base currency with the booking amount pasted into it (that was
+        // the screenshot bug: 6048 USD due prefilled as "6048 EGP").
+        setParts(prev => prev.map((p, i) => {
+          if (i !== 0) return p;
+          const untouched = p.originalAmount === '' || p.originalAmount === String(balanceDue);
+          if (!untouched) return p;
+          return {
+            ...p,
+            currency: finCur,
+            originalAmount: res.financials.balanceDue > 0 ? String(res.financials.balanceDue) : '',
+            exchangeRate: finCur === baseCurrency ? '1' : ''
+          };
+        }));
+        // Fetch the rates for the (now booking-currency) default part.
+        const first = 1;
+        if (finCur !== baseCurrency) void fetchRate(first, finCur, finCur);
       })
       .catch(() => { /* keep the balanceDue prop as fallback */ })
       .finally(() => { if (openedForRef.current === token) setFinLoading(false); });
@@ -166,7 +234,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
         if (list.length > 0) setCurrencies([...new Set(list)]);
       })
       .catch(() => { /* keep fallback currency list */ });
-  }, [open, bookingId, balanceDue, baseCurrency, makePart]);
+  }, [open, bookingId, balanceDue, baseCurrency, makePart, fetchRate]);
 
   if (!open) return null;
 
@@ -174,7 +242,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   const finCur = financials?.currency || financials?.baseCurrency || baseCurrency;
 
   const addPart = () => {
-    setParts(prev => [...prev, makePart(Date.now(), '', baseCurrency)]);
+    const key = Date.now();
+    setParts(prev => [...prev, makePart(key, '', finCur)]);
+    if (finCur !== baseCurrency) void fetchRate(key, finCur, finCur);
   };
 
   const removePart = (key: number) => {
@@ -185,8 +255,8 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   const updatePart = (key: number, field: keyof PaymentPart, value: string | number | boolean) => {
     if (field === 'currency') {
       const cur = String(value);
-      setParts(prev => prev.map(p => (p.key === key ? { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : p.exchangeRate, manualRate: false } : p)));
-      void fetchRate(key, cur);
+      setParts(prev => prev.map(p => (p.key === key ? { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : '', manualRate: false } : p)));
+      void fetchRate(key, cur, finCur);
       return;
     }
     if (field === 'exchangeRate') {
@@ -196,15 +266,47 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     setParts(prev => prev.map(p => (p.key === key ? { ...p, [field]: value } : p)));
   };
 
+  /** Accounting rate for a part (payment currency -> base). Never 1 for
+   *  different currencies: unknown means "no number yet", not 1. */
+  const partRateToBase = (p: PaymentPart): number | null => {
+    if (p.currency === baseCurrency) return 1;
+    const typed = parseFloat(p.exchangeRate);
+    if (Number.isFinite(typed) && typed > 0) return typed;
+    const fetched = fxInfo[p.key]?.rateToBase;
+    if (typeof fetched === 'number' && fetched > 0) return fetched;
+    return null;
+  };
+
+  /** Value of the part in the HOTEL BASE currency (accounting value). */
   const partAccountingAmount = (p: PaymentPart) => {
     const orig = parseFloat(p.originalAmount) || 0;
-    const rate = parseFloat(p.exchangeRate) || 1;
+    const rate = partRateToBase(p);
+    if (rate === null) return 0;
     return Math.round(orig * rate * 100) / 100;
   };
 
+  /**
+   * Value of the part in the BOOKING currency — the only number that may
+   * ever be subtracted from the due. Mirrors the server exactly:
+   * accounting amount x (base -> booking) rate, or the original amount
+   * when the payment is already in the booking currency.
+   */
+  const partBookingAmount = (p: PaymentPart) => {
+    const orig = parseFloat(p.originalAmount) || 0;
+    if (p.currency === finCur) return Math.round(orig * 100) / 100;
+    if (baseToBooking.rate === null || baseToBooking.rate === undefined) return 0;
+    return Math.round(partAccountingAmount(p) * baseToBooking.rate * 100) / 100;
+  };
+
   const totalPaying = parts.reduce((s, p) => s + partAccountingAmount(p), 0);
-  const remaining = Math.max(0, Math.round((effectiveDue - totalPaying) * 100) / 100);
-  const overpayment = Math.max(0, Math.round((totalPaying - effectiveDue) * 100) / 100);
+  const totalPayingBooking = parts.reduce((s, p) => s + partBookingAmount(p), 0);
+  const remaining = Math.max(0, Math.round((effectiveDue - totalPayingBooking) * 100) / 100);
+  const overpayment = Math.max(0, Math.round((totalPayingBooking - effectiveDue) * 100) / 100);
+  /** Remaining expressed in the (single) payment part's own currency, for the preview line. */
+  const remainingInPayCurrency =
+    parts.length === 1 && totalPayingBooking > 0
+      ? Math.round((remaining * (parseFloat(parts[0].originalAmount) || 0)) / totalPayingBooking * 100) / 100
+      : null;
 
   // A part is stale/unknown when its currency differs from base and the
   // fetched rate is stale, unknown, or still missing after a failed fetch.
@@ -212,7 +314,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     if (p.currency === baseCurrency) return null;
     const info = fxInfo[p.key];
     if (!info) return null;
-    if (info.unknown || info.stale || info.rate === null) return info;
+    if (info.unknown || info.stale || info.rateToBase === null) return info;
     return null;
   };
   const anyFxProblem = parts.some(p => partFxProblem(p) !== null);
@@ -226,10 +328,14 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       if (partAccountingAmount(p) <= 0) { setError(ar ? 'أدخل مبلغاً صحيحاً لكل جزء' : 'Enter valid amount for each part'); return; }
       if (p.currency !== baseCurrency && !p.manualRate) {
         const info = fxInfo[p.key];
-        if (info?.unknown || info?.rate === null || info?.rate === undefined) {
+        if (info?.unknown || info?.rateToBase === null || info?.rateToBase === undefined) {
           setError(ar ? `لا يوجد سعر صرف معروف لـ ${p.currency} — أدخل السعر يدوياً (إن كان لديك الصلاحية) أو اختر عملة أخرى` : `No known exchange rate for ${p.currency}`);
           return;
         }
+      }
+      if (p.currency !== finCur && (baseToBooking.rate === null || baseToBooking.rate === undefined)) {
+        setError(ar ? `تعذّر حساب قيمة الدفعة بعملة الحجز (${finCur}) — تحقق من الاتصال قبل الإرسال` : `Could not value the payment in the booking currency (${finCur})`);
+        return;
       }
     }
     if (anyFxProblem && !staleConfirmed) {
@@ -356,6 +462,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     {ar ? `جزء الدفع #${idx + 1}` : `Payment Part #${idx + 1}`}
                   </span>
                   <div className="flex items-center gap-3">
+                    <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                      ≈ {fmtMoney(partBookingAmount(p), finCur)} {ar ? 'بعملة الحجز' : 'in booking currency'}
+                    </span>
                     <span className="text-xs font-semibold text-blue-600 dark:text-blue-400">
                       {ar ? 'القيمة المحاسبية:' : 'Accounting:'} {fmtMoney(acctAmt, baseCurrency)}
                     </span>
@@ -401,9 +510,14 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                 {p.currency !== baseCurrency && (
                   <div className="text-[11px] space-y-1">
                     {info?.loading && <div className="text-slate-500 flex items-center gap-1"><RefreshCw className="w-3 h-3 animate-spin" /> {ar ? 'جاري جلب سعر الصرف...' : 'Fetching exchange rate...'}</div>}
-                    {info && !info.loading && info.rate !== null && (
+                    {info && !info.loading && info.rateToBase !== null && (
                       <div className="text-slate-500">
-                        {ar ? `المصدر: ${info.source || '—'} • آخر تحديث: ${info.fetchedAt ? info.fetchedAt.slice(0, 19).replace('T', ' ') : '—'}` : `Source: ${info.source || '—'} • Fetched: ${info.fetchedAt || '—'}`}
+                        {ar ? `المصدر: ${info.source || '—'} • آخر تحديث: ${info.fetchedAt ? info.fetchedAt.slice(0, 19).replace('T', ' ') : '—'} • السعر: 1 ${p.currency} = ${info.rateToBase} ${baseCurrency}` : `Source: ${info.source || '—'} • Fetched: ${info.fetchedAt || '—'} • Rate: 1 ${p.currency} = ${info.rateToBase} ${baseCurrency}`}
+                      </div>
+                    )}
+                    {info && !info.loading && info.rateToBooking !== null && p.currency !== finCur && (
+                      <div className="text-slate-500">
+                        {ar ? `ما يعادلها بعملة الحجز: 1 ${p.currency} = ${info.rateToBooking} ${finCur}` : `In booking currency: 1 ${p.currency} = ${info.rateToBooking} ${finCur}`}
                       </div>
                     )}
                     {problem && problem.unknown && (
@@ -418,7 +532,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                         <span>{ar ? `سعر الصرف قديم منذ ${problem.staleHours ?? '?'} ساعة — تحقق قبل الدفع` : `Exchange rate is stale (${problem.staleHours ?? '?'}h old) — verify before paying`}</span>
                       </div>
                     )}
-                    {problem && !problem.unknown && !problem.stale && problem.rate === null && (
+                    {problem && !problem.unknown && !problem.stale && problem.rateToBase === null && (
                       <div className="flex items-start gap-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                         <span>{ar ? 'تعذّر جلب سعر الصرف لهذه العملة' : 'Could not fetch the exchange rate'}</span>
@@ -469,7 +583,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           )}
           {result && (
             <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold">
-              {ar ? `تم الإرسال — المتبقي بعد الدفع: ${fmtMoney(result.dueAfter, baseCurrency)}` : `Submitted — due after: ${fmtMoney(result.dueAfter, baseCurrency)}`}
+              {ar ? `تم الإرسال — المتبقي بعد الدفع: ${fmtMoney(result.dueAfter, finCur)}` : `Submitted — due after: ${fmtMoney(result.dueAfter, finCur)}`}
             </div>
           )}
         </div>
@@ -483,15 +597,21 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
             </div>
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'إجمالي المدفوع الآن' : 'Paying Now'}</div>
-              <div className="font-bold text-emerald-600">{fmtMoney(totalPaying, baseCurrency)}</div>
+              <div className="font-bold text-emerald-600">{fmtMoney(totalPayingBooking, finCur)}</div>
+              <div className="text-[10px] text-slate-400">({fmtMoney(totalPaying, baseCurrency)} {ar ? 'محاسبياً' : 'accounting'})</div>
             </div>
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'المتبقي بعد السداد' : 'Remaining'}</div>
-              <div className={`font-bold ${remaining > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(remaining, baseCurrency)}</div>
+              <div className={`font-bold ${remaining > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(remaining, finCur)}</div>
+              <div className="text-[10px] text-slate-400">
+                {remainingInPayCurrency !== null && parts.length === 1
+                  ? `≈ ${fmtMoney(remainingInPayCurrency, parts[0].currency)}`
+                  : `≈ ${fmtMoney(remaining > 0 && baseToBooking.rate ? Math.round((remaining / baseToBooking.rate) * 100) / 100 : 0, baseCurrency)}`}
+              </div>
             </div>
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'الزيادة / الرصيد الدائن' : 'Overpayment'}</div>
-              <div className={`font-bold ${overpayment > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{fmtMoney(overpayment, baseCurrency)}</div>
+              <div className={`font-bold ${overpayment > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{fmtMoney(overpayment, finCur)}</div>
             </div>
           </div>
 
