@@ -134,7 +134,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // tax unless this box is ticked for the booking.
   const [applyTax, setApplyTax] = useState(false);
   // Configured hotel rates (from /api/settings) — shown in the toggle hint.
-  const [taxRates, setTaxRates] = useState<{ tax: number; service: number } | null>(null);
+  // taxEnabled/serviceEnabled are the hotel-level master switches: when a
+  // hotel never charges tax, the toggle is hidden entirely.
+  const [taxRates, setTaxRates] = useState<{ tax: number; service: number; taxEnabled: boolean; serviceEnabled: boolean } | null>(null);
+  // Hotel default deposit % (Settings → booking) — suggested, not forced.
+  const [depositPercent, setDepositPercent] = useState(0);
   const [depositExpected, setDepositExpected] = useState(0);
   const [notes, setNotes] = useState('');
 
@@ -151,9 +155,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setGroupId(initialGroupId ?? null);
       setCurrency(baseCurrency);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
-      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number } }>('/api/settings')
-        .then(d => setTaxRates({ tax: d.property?.tax_rate ?? 0, service: d.property?.service_charge_rate ?? 0 }))
-        .catch(() => setTaxRates(null));
+      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number } }>('/api/settings')
+        .then(d => {
+          setTaxRates({ tax: d.property?.tax_rate ?? 0, service: d.property?.service_charge_rate ?? 0, taxEnabled: d.taxPolicy?.taxEnabled ?? false, serviceEnabled: d.taxPolicy?.serviceEnabled ?? false });
+          setDepositPercent(d.bookingPolicy?.depositPercent ?? 0);
+        })
+        .catch(() => { setTaxRates(null); setDepositPercent(0); });
     }
   }, [open, initialGroupId, baseCurrency]);
 
@@ -678,7 +685,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 <div>
                   <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
                   <input type="number" step="0.01" value={depositExpected} onChange={e => setDepositExpected(Number(e.target.value))} className="input" />
+                  {depositPercent > 0 && depositExpected === 0 && (
+                    <button type="button" onClick={() => setDepositExpected(Math.round(netTotal * depositPercent) / 100)} className="text-[11px] text-amber-600 font-semibold mt-1">
+                      {ar ? `تطبيق عربون الفندق الافتراضي (${depositPercent}%)` : `Apply hotel default deposit (${depositPercent}%)`}
+                    </button>
+                  )}
                 </div>
+                {(!taxRates || taxRates.taxEnabled || taxRates.serviceEnabled) && (
                 <label className="flex items-start gap-2 pb-2 cursor-pointer">
                   <input type="checkbox" checked={applyTax} onChange={e => setApplyTax(e.target.checked)} className="mt-0.5" />
                   <span>
@@ -698,6 +711,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     </span>
                   </span>
                 </label>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
