@@ -44,6 +44,7 @@ export const PERMISSIONS_SEED = [
   { code: 'payments.view', module: 'payments', name_ar: 'عرض المدفوعات', name_en: 'View Payments' },
   { code: 'payments.record', module: 'payments', name_ar: 'تسجيل دفعة معلقة', name_en: 'Record Pending Payment' },
   { code: 'payments.gateway_settle', module: 'payments', name_ar: 'تأكيد تسوية بوابة الدفع والبنك', name_en: 'Confirm Card/Bank Settlement' },
+  { code: 'payments.fx_override', module: 'payments', name_ar: 'تعديل سعر الصرف يدويًا', name_en: 'Override exchange rate manually' },
   { code: 'approvals.view', module: 'approvals', name_ar: 'عرض مركز الموافقات', name_en: 'View Approval Center' },
   { code: 'approvals.decide', module: 'approvals', name_ar: 'اعتماد أو رفض العمليات المعلقة', name_en: 'Approve / Reject Requests' },
   // Invoices & Accounting & Cash
@@ -100,7 +101,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   ],
   ACCOUNTING_MANAGER: [
     'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
-    'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
+    'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'hr.view', 'reports.view', 'reports.export', 'admin.audit'
   ],
@@ -183,6 +184,13 @@ export function seedDatabase(db: DatabaseSync): void {
 
     const permIds: Record<string, number> = {};
     for (const p of PERMISSIONS_SEED) {
+      // INSERT OR IGNORE: migration 006 may already have created a
+      // permission (payments.fx_override) before the seed runs.
+      const existing = db.prepare('SELECT id FROM permissions WHERE code = ?').get(p.code) as { id: number } | undefined;
+      if (existing) {
+        permIds[p.code] = existing.id;
+        continue;
+      }
       const res = db.prepare(
         'INSERT INTO permissions (code, module, name_ar, name_en) VALUES (?, ?, ?, ?)'
       ).run(p.code, p.module, p.name_ar, p.name_en);
