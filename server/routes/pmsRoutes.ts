@@ -1462,7 +1462,8 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       currency: b.currency || 'EGP',
       discountType: b.discountType || 'NONE',
       discountValue: Number(b.discountValue || 0),
-      taxExempt: Boolean(b.taxExempt),
+      // Tax/service are opt-in: absent means no tax (taxExempt=true).
+      taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : true,
       depositExpected: Number(b.depositExpected || 0),
       notes: b.notes || '',
       halfDayMode: b.halfDayMode,
@@ -1596,7 +1597,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
       Number(suiteId),
       String(checkInDate),
       String(checkOutDate),
-      Boolean(taxExempt)
+      // Tax/service are opt-in: absent means no tax (taxExempt=true).
+      taxExempt !== undefined ? Boolean(taxExempt) : true
     );
     const halfDayCount =
       halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
@@ -1628,7 +1630,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     String(checkInDate),
     String(checkOutDate),
     nightlyRateOverride ? Number(nightlyRateOverride) : undefined,
-    Boolean(taxExempt)
+    // Tax/service are opt-in: absent means no tax (taxExempt=true).
+    taxExempt !== undefined ? Boolean(taxExempt) : true
   );
   const halfDayCount =
     halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
