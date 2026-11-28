@@ -87,6 +87,19 @@ interface EditDetail {
   financials: BookingFinancialsFull;
 }
 
+interface EditPreview {
+  currency: string;
+  old: { totalAmount: number; balanceDue: number; grossTotal: number; discountAmount: number };
+  new: {
+    nights: number; roomsSubtotal: number; taxAmount: number; serviceChargeAmount: number;
+    halfDayTotal: number; servicesTotal: number; grossTotal: number; discountAmount: number;
+    totalAmount: number; netCollected: number; balanceDue: number; overpayment: number;
+    depositExpected: number; depositExceedsTotal: boolean;
+  };
+  diff: number;
+  stays: Array<{ stayId?: number; roomId: number; roomNumber: string; nights: number; nightlyRate: number; subtotal: number; halfDayAmount: number; total: number }>;
+}
+
 interface BookingEditModalProps {
   open: boolean;
   lang: Lang;
@@ -119,6 +132,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [detail, setDetail] = useState<EditDetail | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [preview, setPreview] = useState<EditPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
   const [savedFinancials, setSavedFinancials] = useState<{ financials: BookingFinancialsFull; services?: ServicesSummary } | null>(null);
 
   // Guest / booking fields
@@ -277,6 +293,56 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
     }
     setStays(prev => prev.filter(s => s.key !== key));
   };
+
+  /** Body shared by the live preview and the save — same shape, same math. */
+  const previewBody = () => ({
+    currency,
+    discountType,
+    discountValue: discountValue === '' ? 0 : Number(discountValue),
+    depositExpected: depositExpected === '' ? undefined : Number(depositExpected),
+    taxExempt,
+    ratePlanId,
+    halfDayMode,
+    stays: stays.map(s => {
+      const flags = halfDayToFlags(s.halfDay);
+      return {
+        id: s.id,
+        roomId: s.roomId,
+        checkInDate: s.checkInDate,
+        checkOutDate: s.checkOutDate,
+        adults: s.adults,
+        children: s.children,
+        nightlyRateOverride: s.nightlyRateOverride === '' ? undefined : Number(s.nightlyRateOverride),
+        ratePlanId: s.ratePlanId ?? ratePlanId ?? undefined,
+        halfDayBefore: flags.before,
+        halfDayAfter: flags.after
+      };
+    })
+  });
+
+  // Live total preview: recomputed on the server (same math as the save)
+  // whenever anything price-relevant changes. Debounced, read-only, and
+  // never blocks saving.
+  useEffect(() => {
+    if (!open || !detail || stays.length === 0) return;
+    if (stays.some(s => !s.roomId || !s.checkInDate || !s.checkOutDate || s.checkOutDate <= s.checkInDate)) {
+      setPreview(null);
+      setPreviewError('');
+      return;
+    }
+    setPreviewLoading(true);
+    const timer = setTimeout(() => {
+      apiFetch<EditPreview>(`/api/reservations/bookings/${bookingId}/preview`, {
+        method: 'POST',
+        body: JSON.stringify(previewBody())
+      })
+        .then(p => { setPreview(p); setPreviewError(''); })
+        .catch((e: unknown) => { setPreview(null); setPreviewError((e as Error).message); })
+        .finally(() => setPreviewLoading(false));
+    }, 500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, detail, bookingId, stays, currency, discountType, discountValue, depositExpected, taxExempt, ratePlanId, halfDayMode]);
 
   /** True when dates, room or price changed vs. the loaded snapshot — reason is then required. */
   const materialChanged = useMemo(() => {
@@ -576,6 +642,56 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                 />
                 <p className="text-[11px] text-slate-500 mt-1">{ar ? 'السبب مطلوب عند تغيير التواريخ أو الغرفة أو السعر، ويُسجَّل في سجل التدقيق.' : 'Reason is required when dates, room or price change, and is recorded in the audit log.'}</p>
                 <p className="text-[11px] text-slate-500">{ar ? 'ملاحظة: التعديل لا يمسّ أي دفعة مسجلة.' : 'Note: editing never touches any recorded payment.'}</p>
+              </div>
+
+              {/* Live total preview (server-computed, before saving) */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  {ar ? 'معاينة الإجمالي قبل الحفظ' : 'Live Total Preview (before saving)'}
+                  {previewLoading && <span className="text-[11px] font-normal text-slate-400">{ar ? 'جاري إعادة الحساب...' : 'Recalculating...'}</span>}
+                </div>
+                {previewError ? (
+                  <div className="mt-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{previewError}</span>
+                  </div>
+                ) : preview ? (
+                  <div className="mt-2 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">{ar ? 'الإجمالي الحالي' : 'Current total'}</span>
+                      <span className="font-bold">{fmtMoney(preview.old.totalAmount, preview.currency)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">{ar ? 'الإجمالي الجديد' : 'New total'}</span>
+                      <span className="font-bold text-base">{fmtMoney(preview.new.totalAmount, preview.currency)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">{ar ? 'الفرق' : 'Difference'}</span>
+                      <span className={`font-bold ${preview.diff > 0 ? 'text-rose-600' : preview.diff < 0 ? 'text-emerald-600' : 'text-slate-400'}`}>
+                        {preview.diff > 0 ? '+' : ''}{fmtMoney(preview.diff, preview.currency)}
+                      </span>
+                    </div>
+                    <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1 text-slate-600 dark:text-slate-300">
+                      <div className="flex items-center justify-between"><span>{ar ? `الليالي (${preview.new.nights} ليلة)` : `Nights (${preview.new.nights})`}</span><span>{fmtMoney(preview.new.roomsSubtotal, preview.currency)}</span></div>
+                      {preview.new.halfDayTotal > 0 && <div className="flex items-center justify-between"><span className="text-violet-600 font-semibold">{ar ? 'نصف اليوم' : 'Half-day'}</span><span className="text-violet-600 font-semibold">{fmtMoney(preview.new.halfDayTotal, preview.currency)}</span></div>}
+                      {preview.new.servicesTotal > 0 && <div className="flex items-center justify-between"><span>{ar ? 'الخدمات' : 'Services'}</span><span>{fmtMoney(preview.new.servicesTotal, preview.currency)}</span></div>}
+                      {preview.new.taxAmount > 0 && <div className="flex items-center justify-between"><span>{ar ? 'الضريبة' : 'Tax'}</span><span>{fmtMoney(preview.new.taxAmount, preview.currency)}</span></div>}
+                      {preview.new.serviceChargeAmount > 0 && <div className="flex items-center justify-between"><span>{ar ? 'رسوم الخدمة' : 'Service charge'}</span><span>{fmtMoney(preview.new.serviceChargeAmount, preview.currency)}</span></div>}
+                      {preview.new.discountAmount > 0 && <div className="flex items-center justify-between"><span className="text-emerald-600">{ar ? 'الخصم' : 'Discount'}</span><span className="text-emerald-600">−{fmtMoney(preview.new.discountAmount, preview.currency)}</span></div>}
+                      <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-100"><span>{ar ? 'المستحق بعد التعديل' : 'Balance due after edit'}</span><span>{fmtMoney(preview.new.balanceDue, preview.currency)}</span></div>
+                      <div className="flex items-center justify-between"><span>{ar ? 'المدفوع المعتمد (لا يتغير)' : 'Approved paid (unchanged)'}</span><span>{fmtMoney(preview.new.netCollected, preview.currency)}</span></div>
+                    </div>
+                    {preview.new.depositExceedsTotal && (
+                      <div className="pt-1 text-rose-600 font-semibold flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{ar ? 'تنبيه: العربون المتوقع يتجاوز الإجمالي الجديد — عدّله قبل الحفظ.' : 'Warning: expected deposit exceeds the new total — adjust it before saving.'}</span>
+                      </div>
+                    )}
+                    <p className="text-[11px] text-slate-400">{ar ? 'المعاينة حسابية فقط — لا يُحفظ شيء قبل أن تضغط «حفظ التعديل».' : 'Preview only — nothing is saved until you press Save Changes.'}</p>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-[11px] text-slate-500">{ar ? 'ستظهر المعاينة فور اكتمال بيانات الإقامات.' : 'The preview appears once the stays are complete.'}</p>
+                )}
               </div>
             </>
           )}
