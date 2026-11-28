@@ -211,6 +211,8 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 <span className="font-bold text-slate-800 dark:text-slate-100">#{firstStay.room_number}</span>
                 <span className="text-slate-500 mx-1">•</span>
                 <span className="text-slate-600 dark:text-slate-300">{ar ? firstStay.room_type_name_ar : (firstStay.room_type_name_en || firstStay.room_type_name_ar)}</span>
+                <span className="text-slate-500 mx-1">•</span>
+                <span className="font-bold text-emerald-600">{fmtMoney(firstStay.nightly_rate, currency)}{ar ? ' / ليلة' : ' / night'}</span>
               </div>
             </div>
             <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 shrink-0">
@@ -228,7 +230,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 const sm = STAY_STATUS_META[st.status] || STAY_STATUS_META.CONFIRMED;
                 return (
                   <div key={st.id} className="flex items-center justify-between text-[11px] bg-white dark:bg-slate-900 rounded-lg px-2 py-1 border border-slate-100 dark:border-slate-800">
-                    <span className="font-bold">#{st.room_number} <span className="font-normal text-slate-500">({st.room_type_name_ar})</span></span>
+                    <span className="font-bold">#{st.room_number} <span className="font-normal text-slate-500">({st.room_type_name_ar} • {fmtMoney(st.nightly_rate, currency)}{ar ? '/ليلة' : '/night'})</span></span>
                     <span className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span>
                   </div>
                 );
