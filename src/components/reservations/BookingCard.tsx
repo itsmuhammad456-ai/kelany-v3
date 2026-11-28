@@ -54,6 +54,10 @@ export interface BookingRow {
     pendingApprovalAmount: number;
     rejectedAmount: number;
     balanceDue: number;
+    depositExpected?: number;
+    depositPaid?: number;
+    depositRemaining?: number;
+    depositStatus?: 'NONE' | 'UNPAID' | 'PARTIAL' | 'PAID';
   };
 }
 
@@ -252,6 +256,21 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             <div className="flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 font-medium">
               <Clock className="w-3 h-3" />
               {ar ? `بانتظار موافقة: ${fmtMoney(booking.financials.pendingApprovalAmount, currency)}` : `Pending approval: ${fmtMoney(booking.financials.pendingApprovalAmount, currency)}`}
+            </div>
+          )}
+
+          {(booking.financials.depositExpected || 0) > 0 && (
+            <div
+              className={`flex items-center gap-1 text-[10px] font-bold ${
+                booking.financials.depositStatus === 'PAID'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              <Clock className="w-3 h-3" />
+              {ar
+                ? `العربون: ${fmtMoney(booking.financials.depositPaid || 0, currency)} / ${fmtMoney(booking.financials.depositExpected || 0, currency)}${booking.financials.depositStatus === 'PAID' ? ' — مدفوع' : ` — متبقٍ ${fmtMoney(booking.financials.depositRemaining || 0, currency)}`}`
+                : `Deposit: ${fmtMoney(booking.financials.depositPaid || 0, currency)} / ${fmtMoney(booking.financials.depositExpected || 0, currency)}${booking.financials.depositStatus === 'PAID' ? ' — paid' : ` — remaining ${fmtMoney(booking.financials.depositRemaining || 0, currency)}`}`}
             </div>
           )}
         </div>
