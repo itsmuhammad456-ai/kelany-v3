@@ -1,0 +1,475 @@
+import React, { useEffect, useState } from 'react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check } from 'lucide-react';
+import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
+import { apiFetch } from '../lib/api';
+
+/**
+ * Settings Center — the page that makes Kelany fit ANY hotel.
+ * Every hotel policy lives here and nowhere else: the booking engine,
+ * payments, FX and F&B all read these values from the server, so a hotel
+ * configures itself instead of needing code changes. Every edit happens
+ * in a popup modal (Muhammad's preference). Old bookings keep their
+ * stored amounts — settings only steer FUTURE pricing.
+ */
+type EffectiveSettings = {
+  property: HotelProperty & Record<string, unknown>;
+  settings: Record<string, string>;
+  taxPolicy: { taxEnabled: boolean; taxRate: number; serviceEnabled: boolean; serviceRate: number; cityTaxEnabled: boolean; cityTaxRate: number; posTaxEnabled: boolean };
+  bookingPolicy: { depositPercent: number; depositBlockCheckin: boolean; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
+  fxPolicy: { primary: string; fallback: string; staleHours: number; activeCurrencies: string[]; baseCurrency: string };
+  paymentMethods: string[];
+  approvalRules: Array<{ id: number; operation_type: string; min_amount: number; max_amount: number | null; required_levels: number; approver_role_code: string; second_approver_role_code: string | null; require_sod: number; is_active: number }>;
+  cashBoxes: Array<{ id: number; code: string; name_ar: string; name_en: string; box_type: string; currency: string; current_balance: number; is_active: number }>;
+};
+
+const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP', 'KWD', 'QAR', 'BHD', 'OMR', 'JOD', 'TRY'];
+const TIMEZONES = ['Africa/Cairo', 'Asia/Riyadh', 'Asia/Dubai', 'Asia/Qatar', 'Asia/Kuwait', 'Asia/Bahrain', 'Asia/Muscat', 'Asia/Amman', 'Africa/Tunis', 'Europe/Paris', 'Europe/London', 'Europe/Berlin', 'Asia/Istanbul', 'America/New_York'];
+const PAYMENT_METHODS = [
+  { code: 'CASH', ar: 'نقدي', en: 'Cash' },
+  { code: 'CARD', ar: 'بطاقة', en: 'Card' },
+  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', en: 'Bank Transfer' },
+  { code: 'CHEQUE', ar: 'شيك', en: 'Cheque' },
+  { code: 'CORPORATE_AR', ar: 'آجل شركات', en: 'Corporate AR' }
+];
+const FX_SOURCES = ['open.er-api.com', 'frankfurter'];
+
+const TABS = [
+  { id: 'hotel', ar: 'الفندق', en: 'Hotel', icon: Building2 },
+  { id: 'finance', ar: 'المالية والضرائب', en: 'Finance & Tax', icon: Calculator },
+  { id: 'booking', ar: 'الحجز والإلغاء', en: 'Booking', icon: CalendarClock },
+  { id: 'fx', ar: 'العملات والصرف', en: 'Currencies & FX', icon: Coins },
+  { id: 'payments', ar: 'الدفع والموافقات', en: 'Payments', icon: Wallet },
+  { id: 'ops', ar: 'التشغيل', en: 'Operations', icon: Sparkles },
+  { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck }
+] as const;
+
+export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user: UserSession; onNavigate?: (r: RouteKey) => void }> = ({ lang, property, refreshSignal, user, onNavigate }) => {
+  const ar = lang === 'ar';
+  const canEdit = user.permissions?.includes('admin.settings');
+  const [data, setData] = useState<EffectiveSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [tab, setTab] = useState<string>('hotel');
+  const [modal, setModal] = useState<string | null>(null);
+  const [form, setForm] = useState<Record<string, unknown>>({});
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState('');
+  const [wizard, setWizard] = useState(false);
+  const [wizardStep, setWizardStep] = useState(0);
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const d = await apiFetch<EffectiveSettings>('/api/settings');
+      setData(d);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, [refreshSignal]);
+
+  const p = (data?.property || {}) as Record<string, unknown>;
+  const s = data?.settings || {};
+  const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
+
+  const openModal = (section: string) => {
+    if (!data) return;
+    const base: Record<string, unknown> = {
+      hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
+      finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled },
+      booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren },
+      fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
+      payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock }
+    }[section] || {};
+    setForm(base);
+    setModal(section);
+  };
+
+  const save = async (body: Record<string, unknown>) => {
+    setSaving(true);
+    setError('');
+    try {
+      const d = await apiFetch<EffectiveSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+      setData(d);
+      setSavedMsg(ar ? 'تم حفظ الإعدادات بنجاح — تسري على الحجوزات الجديدة فقط، والحجوزات القديمة تحتفظ بقيمها.' : 'Settings saved — they apply to new bookings only; old bookings keep their stored values.');
+      setModal(null);
+      setWizard(false);
+      setTimeout(() => setSavedMsg(''), 6000);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveModal = async () => {
+    if (!modal) return;
+    const body: Record<string, unknown> = {};
+    const settings: Record<string, unknown> = {};
+    if (modal === 'booking') {
+      Object.assign(body, {
+        deposit_percent: Number(form.deposit_percent ?? 0), deposit_block_checkin: form.deposit_block_checkin ? 1 : 0,
+        cancel_free_days: Number(form.cancel_free_days ?? 1), cancel_fee_nights: Number(form.cancel_fee_nights ?? 1),
+        no_show_fee_nights: Number(form.no_show_fee_nights ?? 1),
+        half_day_checkin_time: form.half_day_checkin_time, half_day_checkout_time: form.half_day_checkout_time,
+        default_adults: Number(form.default_adults ?? 2), default_children: Number(form.default_children ?? 0)
+      });
+      settings.half_day_percent = String(Number(form.half_day_percent ?? 50));
+    } else if (modal === 'fx') {
+      settings.active_currencies = String(form.active_currencies || '');
+      settings.fx_stale_hours = String(Number(form.fx_stale_hours ?? 24));
+      Object.assign(body, { fx_source_primary: form.fx_source_primary, fx_source_fallback: form.fx_source_fallback });
+    } else if (modal === 'payments') {
+      settings.payment_methods_enabled = JSON.stringify((form.payment_methods_enabled as string[]) || []);
+      Object.assign(body, {
+        require_gateway_settlement_for_card: form.require_gateway_settlement_for_card ? 1 : 0,
+        enable_separation_of_duties: form.enable_separation_of_duties ? 1 : 0,
+        allow_negative_stock: form.allow_negative_stock ? 1 : 0
+      });
+    } else {
+      for (const [k, v] of Object.entries(form)) body[k] = v;
+    }
+    if (Object.keys(settings).length > 0) body.settings = settings;
+    await save(body);
+  };
+
+  const saveRule = async (ruleId: number, patch: Record<string, unknown>) => {
+    await save({ approvalRules: [{ id: ruleId, ...patch }] });
+  };
+
+  // ---- Onboarding wizard (first-run setup for a new hotel) ----
+  const wizardForm = form;
+  const openWizard = () => {
+    setForm({
+      name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar',
+      check_in_time: p.check_in_time, check_out_time: p.check_out_time,
+      tax_enabled: data?.taxPolicy.taxEnabled, tax_rate: data?.taxPolicy.taxRate, service_charge_enabled: data?.taxPolicy.serviceEnabled, service_charge_rate: data?.taxPolicy.serviceRate,
+      deposit_percent: data?.bookingPolicy.depositPercent, half_day_percent: data?.bookingPolicy.halfDayPercent
+    });
+    setWizardStep(0);
+    setWizard(true);
+  };
+  const finishWizard = async () => {
+    await save({
+      name_ar: form.name_ar, name_en: form.name_en, currency: form.currency, timezone: form.timezone,
+      default_language: form.default_language, check_in_time: form.check_in_time, check_out_time: form.check_out_time,
+      tax_enabled: form.tax_enabled ? 1 : 0, tax_rate: Number(form.tax_rate ?? 0),
+      service_charge_enabled: form.service_charge_enabled ? 1 : 0, service_charge_rate: Number(form.service_charge_rate ?? 0),
+      deposit_percent: Number(form.deposit_percent ?? 0),
+      settings: { half_day_percent: String(Number(form.half_day_percent ?? 50)), onboarding_completed: '1' }
+    });
+  };
+
+  if (loading) return <div className="p-6 text-sm">{ar ? 'جاري تحميل الإعدادات...' : 'Loading settings...'}</div>;
+  if (!data) return <div className="p-6 text-sm text-rose-600">{error || (ar ? 'تعذر تحميل الإعدادات' : 'Could not load settings')}</div>;
+  if (!canEdit) return <div className="p-6 text-sm">{ar ? 'هذه الصفحة تحتاج صلاحية إعدادات الفندق (admin.settings).' : 'This page requires the admin.settings permission.'}</div>;
+
+  const onboardingDone = s.onboarding_completed !== '0';
+  const row = (label: string, value: React.ReactNode) => (
+    <div className="flex items-center justify-between gap-3 py-2 border-b border-slate-100 dark:border-slate-800 last:border-0 text-sm">
+      <span className="text-slate-500">{label}</span>
+      <span className="font-semibold text-end">{value}</span>
+    </div>
+  );
+  const boolBadge = (v: boolean) => (
+    <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${v ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'}`}>
+      {v ? (ar ? 'مفعّل' : 'On') : (ar ? 'متوقف' : 'Off')}
+    </span>
+  );
+  const inputCls = 'w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:ring-2 focus:ring-amber-500 focus:outline-none';
+  const field = (label: string, control: React.ReactNode) => (
+    <label className="block text-xs">
+      <span className="block font-semibold mb-1">{label}</span>
+      {control}
+    </label>
+  );
+  const checkField = (label: string, hint: string, key: string) => (
+    <label className="flex items-start gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer">
+      <input type="checkbox" checked={Boolean(form[key])} onChange={(e) => set(key, e.target.checked)} className="mt-0.5 w-4 h-4 accent-amber-500" />
+      <span><span className="block text-sm font-semibold">{label}</span><span className="block text-[11px] text-slate-500">{hint}</span></span>
+    </label>
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-extrabold flex items-center gap-2"><SettingsIcon className="w-5 h-5 text-amber-500" /> {ar ? 'إعدادات الفندق' : 'Hotel Settings'}</h1>
+          <p className="text-xs text-slate-500">{ar ? 'إعدادات واحدة تناسب أي فندق — غيّرها هنا، وتسري على الحجوزات والدفع والفواتير الجديدة فورًا. الحجوزات القديمة تحتفظ بقيمها.' : 'One settings center for any hotel — changes apply to new bookings, payments and invoices immediately. Old bookings keep their stored values.'}</p>
+        </div>
+        <button onClick={openWizard} className="btn-primary">{ar ? 'معالج إعداد فندق جديد' : 'New hotel setup wizard'}</button>
+      </div>
+
+      {savedMsg && <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2"><Check className="w-4 h-4" /> {savedMsg}</div>}
+      {error && <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 text-xs font-semibold">{error}</div>}
+      {!onboardingDone && (
+        <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold flex items-center justify-between gap-2">
+          <span>{ar ? 'لم تكمل إعداد الفندق بعد — أكمل معالج الإعداد في دقائق.' : 'Hotel setup is not finished yet — complete the setup wizard in minutes.'}</span>
+          <button onClick={openWizard} className="btn-primary !py-1 !px-3 !text-xs">{ar ? 'ابدأ الإعداد' : 'Start setup'}</button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-1.5">
+        {TABS.map((t) => (
+          <button key={t.id} onClick={() => setTab(t.id)} className={`px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 ${tab === t.id ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'}`}>
+            <t.icon className="w-3.5 h-3.5" /> {ar ? t.ar : t.en}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'hotel' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'بيانات الفندق' : 'Hotel profile'}</h2><button onClick={() => openModal('hotel')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
+          {row(ar ? 'الاسم (عربي)' : 'Name (AR)', p.name_ar as string)}
+          {row(ar ? 'الاسم (إنجليزي)' : 'Name (EN)', p.name_en as string)}
+          {row(ar ? 'العملة الأساسية' : 'Base currency', p.currency as string)}
+          {row(ar ? 'المنطقة الزمنية' : 'Timezone', p.timezone as string)}
+          {row(ar ? 'اللغة الافتراضية' : 'Default language', (p.default_language as string) || 'ar')}
+          {row(ar ? 'موعد الدخول' : 'Check-in', p.check_in_time as string)}
+          {row(ar ? 'موعد الخروج' : 'Check-out', p.check_out_time as string)}
+          {row(ar ? 'العنوان' : 'Address', (p.address as string) || '—')}
+          {row(ar ? 'الهاتف' : 'Phone', (p.phone as string) || '—')}
+          {row(ar ? 'البريد' : 'Email', (p.email as string) || '—')}
+          {row(ar ? 'الرقم الضريبي' : 'Tax number', (p.tax_number as string) || '—')}
+        </div>
+      )}
+
+      {tab === 'finance' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'المالية والضرائب' : 'Finance & tax'}</h2><button onClick={() => openModal('finance')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
+          <p className="text-[11px] text-slate-500 mb-2">{ar ? 'الضريبة اختيارية دائمًا: تُحسب فقط إذا فعّلتها هنا واختارها الحجز نفسه. إيقافها هنا يخفيها من كل الحجوزات والفواتير.' : 'Tax is always opt-in: it is charged only when enabled here and the booking opts in. Turning it off hides it from all bookings and invoices.'}</p>
+          {row(ar ? 'الضريبة' : 'Tax', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.taxEnabled)} {data.taxPolicy.taxRate}%</span>)}
+          {row(ar ? 'رسم الخدمة' : 'Service charge', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.serviceEnabled)} {data.taxPolicy.serviceRate}%</span>)}
+          {row(ar ? 'ضريبة المدينة' : 'City tax', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.cityTaxEnabled)} {data.taxPolicy.cityTaxRate}%</span>)}
+          {row(ar ? 'ضريبة المطعم / نقاط البيع' : 'Restaurant / POS tax', boolBadge(data.taxPolicy.posTaxEnabled))}
+        </div>
+      )}
+
+      {tab === 'booking' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'الحجز والإلغاء ونصف اليوم' : 'Booking, cancellation & half-day'}</h2><button onClick={() => openModal('booking')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
+          {row(ar ? 'نسبة العربون الافتراضية' : 'Default deposit %', `${data.bookingPolicy.depositPercent}%`)}
+          {row(ar ? 'منع تسجيل الوصول قبل دفع العربون' : 'Block check-in until deposit paid', boolBadge(data.bookingPolicy.depositBlockCheckin))}
+          {row(ar ? 'إلغاء مجاني قبل الوصول بـ' : 'Free cancellation before arrival by', `${data.bookingPolicy.cancelFreeDays} ${ar ? 'يوم' : 'day(s)'}`)}
+          {row(ar ? 'رسوم الإلغاء داخل المهلة' : 'Cancellation fee inside window', `${data.bookingPolicy.cancelFeeNights} ${ar ? 'ليلة' : 'night(s)'}`)}
+          {row(ar ? 'رسوم عدم الحضور' : 'No-show fee', `${data.bookingPolicy.noShowFeeNights} ${ar ? 'ليلة' : 'night(s)'}`)}
+          {row(ar ? 'نسبة نصف اليوم' : 'Half-day %', `${data.bookingPolicy.halfDayPercent}%`)}
+          {row(ar ? 'دخول نصف اليوم' : 'Half-day check-in', data.bookingPolicy.halfDayCheckinTime)}
+          {row(ar ? 'خروج نصف اليوم' : 'Half-day check-out', data.bookingPolicy.halfDayCheckoutTime)}
+          {row(ar ? 'عدد النزلاء الافتراضي' : 'Default guests', `${data.bookingPolicy.defaultAdults} ${ar ? 'بالغ' : 'adult(s)'} / ${data.bookingPolicy.defaultChildren} ${ar ? 'طفل' : 'child(ren)'}`)}
+        </div>
+      )}
+
+      {tab === 'fx' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'العملات وأسعار الصرف' : 'Currencies & FX'}</h2><button onClick={() => openModal('fx')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
+          {row(ar ? 'عملة الفندق' : 'Hotel currency', data.fxPolicy.baseCurrency)}
+          {row(ar ? 'العملات المفعلة' : 'Active currencies', data.fxPolicy.activeCurrencies.join(', '))}
+          {row(ar ? 'المصدر الأساسي للأسعار' : 'Primary FX source', data.fxPolicy.primary)}
+          {row(ar ? 'المصدر الاحتياطي' : 'Fallback FX source', data.fxPolicy.fallback)}
+          {row(ar ? 'اعتبار السعر قديمًا بعد' : 'Rate stale after', `${data.fxPolicy.staleHours} ${ar ? 'ساعة' : 'hour(s)'}`)}
+        </div>
+      )}
+
+      {tab === 'payments' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'الدفع والموافقات' : 'Payments & approvals'}</h2><button onClick={() => openModal('payments')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
+          {row(ar ? 'طرق الدفع المفعلة' : 'Enabled payment methods', data.paymentMethods.join(', '))}
+          {row(ar ? 'تسوية البطاقات عبر بوابة' : 'Card gateway settlement required', boolBadge(Boolean(p.require_gateway_settlement_for_card)))}
+          {row(ar ? 'فصل المهام (لا يعتمد أحد طلب نفسه)' : 'Separation of duties', boolBadge(Boolean(p.enable_separation_of_duties)))}
+          {row(ar ? 'السماح بمخزون سالب' : 'Allow negative stock', boolBadge(Boolean(p.allow_negative_stock)))}
+          <h3 className="font-extrabold text-sm mt-4 mb-2">{ar ? 'قواعد الاعتماد' : 'Approval rules'}</h3>
+          <div className="space-y-2">
+            {data.approvalRules.map((r) => (
+              <div key={r.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold">{r.operation_type}</div>
+                  <div className="text-slate-500">{ar ? `من ${r.min_amount} — ${r.required_levels} مستوى — المعتمد: ${r.approver_role_code}` : `From ${r.min_amount} — ${r.required_levels} level(s) — Approver: ${r.approver_role_code}`}{r.is_active ? '' : ar ? ' — متوقفة' : ' — inactive'}</div>
+                </div>
+                <button
+                  onClick={() => { setForm({ ruleId: r.id, min_amount: r.min_amount, required_levels: r.required_levels, approver_role_code: r.approver_role_code, is_active: Boolean(r.is_active) }); setModal('rule'); }}
+                  className="btn-secondary !py-1 !px-3 !text-xs"
+                >{ar ? 'تعديل القاعدة' : 'Edit rule'}</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'ops' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <h2 className="font-extrabold text-sm mb-2">{ar ? 'التشغيل: الصناديق' : 'Operations: cash boxes'}</h2>
+          <p className="text-[11px] text-slate-500 mb-2">{ar ? 'الصناديق تُدار من صفحة الخزائن والبنوك. هنا عرض فقط.' : 'Cash boxes are managed from the Cash & Banks page. Read-only here.'}</p>
+          <div className="space-y-2">
+            {data.cashBoxes.map((cb) => (
+              <div key={cb.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between gap-2">
+                <div><div className="font-bold">{ar ? cb.name_ar : cb.name_en} ({cb.code})</div><div className="text-slate-500">{cb.box_type} — {cb.currency}</div></div>
+                <div className="font-bold">{Number(cb.current_balance || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} {cb.currency}</div>
+              </div>
+            ))}
+          </div>
+          {onNavigate && <button onClick={() => onNavigate('cash')} className="btn-secondary mt-3 !text-xs">{ar ? 'فتح الخزائن والبنوك' : 'Open Cash & Banks'}</button>}
+        </div>
+      )}
+
+      {tab === 'roles' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <h2 className="font-extrabold text-sm mb-2">{ar ? 'الأدوار والصلاحيات' : 'Roles & permissions'}</h2>
+          <p className="text-xs text-slate-500 mb-3">{ar ? 'الأدوار والصلاحيات موجودة أصلًا في النظام ولا نعيد بناءها — تُدار من صفحة الإدارة والأمان (المستخدمون)، وهنا تظهر قواعد الاعتماد المرتبطة بالأدوار.' : 'Roles and permissions already exist and are managed from Admin & Security (Users). Approval rules linked to roles are shown under Payments.'}</p>
+          {onNavigate && <button onClick={() => onNavigate('admin')} className="btn-primary !text-xs">{ar ? 'فتح الإدارة والأمان' : 'Open Admin & Security'}</button>}
+        </div>
+      )}
+
+      {/* ===== Edit popup modal ===== */}
+      {modal && modal !== 'rule' && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setModal(null)}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-extrabold">{ar ? 'تعديل الإعدادات' : 'Edit settings'}</h3>
+              <button onClick={() => setModal(null)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="space-y-3">
+              {modal === 'hotel' && (<>
+                {field(ar ? 'اسم الفندق (عربي)' : 'Hotel name (AR)', <input className={inputCls} value={String(form.name_ar ?? '')} onChange={(e) => set('name_ar', e.target.value)} />)}
+                {field(ar ? 'اسم الفندق (إنجليزي)' : 'Hotel name (EN)', <input className={inputCls} value={String(form.name_en ?? '')} onChange={(e) => set('name_en', e.target.value)} />)}
+                {field(ar ? 'العملة الأساسية' : 'Base currency', <select className={inputCls} value={String(form.currency ?? 'EGP')} onChange={(e) => set('currency', e.target.value)}>{CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}</select>)}
+                {field(ar ? 'المنطقة الزمنية' : 'Timezone', <select className={inputCls} value={String(form.timezone ?? 'Africa/Cairo')} onChange={(e) => set('timezone', e.target.value)}>{TIMEZONES.map((z) => <option key={z} value={z}>{z}</option>)}</select>)}
+                {field(ar ? 'اللغة الافتراضية' : 'Default language', <select className={inputCls} value={String(form.default_language ?? 'ar')} onChange={(e) => set('default_language', e.target.value)}><option value="ar">العربية</option><option value="en">English</option></select>)}
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'موعد الدخول' : 'Check-in', <input type="time" className={inputCls} value={String(form.check_in_time ?? '14:00')} onChange={(e) => set('check_in_time', e.target.value)} />)}
+                  {field(ar ? 'موعد الخروج' : 'Check-out', <input type="time" className={inputCls} value={String(form.check_out_time ?? '12:00')} onChange={(e) => set('check_out_time', e.target.value)} />)}
+                </div>
+                {field(ar ? 'العنوان' : 'Address', <input className={inputCls} value={String(form.address ?? '')} onChange={(e) => set('address', e.target.value)} />)}
+                {field(ar ? 'الهاتف' : 'Phone', <input className={inputCls} value={String(form.phone ?? '')} onChange={(e) => set('phone', e.target.value)} />)}
+                {field(ar ? 'البريد' : 'Email', <input className={inputCls} value={String(form.email ?? '')} onChange={(e) => set('email', e.target.value)} />)}
+                {field(ar ? 'الرقم الضريبي' : 'Tax number', <input className={inputCls} value={String(form.tax_number ?? '')} onChange={(e) => set('tax_number', e.target.value)} />)}
+              </>)}
+              {modal === 'finance' && (<>
+                {checkField(ar ? 'تفعيل الضريبة' : 'Enable tax', ar ? 'إذا أوقفتها، لن تُحسب الضريبة في أي حجز ولن تظهر في الفواتير.' : 'When off, no tax is charged on any booking and it never appears on invoices.', 'tax_enabled')}
+                {field(ar ? 'نسبة الضريبة %' : 'Tax rate %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.tax_rate ?? 0)} onChange={(e) => set('tax_rate', Number(e.target.value))} />)}
+                {checkField(ar ? 'تفعيل رسم الخدمة' : 'Enable service charge', ar ? 'نفس قاعدة الضريبة: اختياري ويظهر فقط عند التفعيل.' : 'Same opt-in rule as tax.', 'service_charge_enabled')}
+                {field(ar ? 'نسبة رسم الخدمة %' : 'Service charge %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.service_charge_rate ?? 0)} onChange={(e) => set('service_charge_rate', Number(e.target.value))} />)}
+                {checkField(ar ? 'تفعيل ضريبة المدينة' : 'Enable city tax', '', 'city_tax_enabled')}
+                {field(ar ? 'نسبة ضريبة المدينة %' : 'City tax %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.city_tax_rate ?? 0)} onChange={(e) => set('city_tax_rate', Number(e.target.value))} />)}
+                {checkField(ar ? 'تفعيل ضريبة المطعم / نقاط البيع' : 'Enable restaurant / POS tax', ar ? 'أوامر البوفيه والمطعم تُحسب ضريبتها فقط عند التفعيل.' : 'F&B orders are taxed only when enabled.', 'pos_tax_enabled')}
+              </>)}
+              {modal === 'booking' && (<>
+                {field(ar ? 'نسبة العربون الافتراضية %' : 'Default deposit %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.deposit_percent ?? 0)} onChange={(e) => set('deposit_percent', Number(e.target.value))} />)}
+                {checkField(ar ? 'منع تسجيل الوصول قبل دفع العربون' : 'Block check-in until deposit paid', ar ? 'إذا أوقفتها، يسمح بتسجيل الوصول مع عربون غير مكتمل.' : 'When off, check-in is allowed with an unpaid deposit.', 'deposit_block_checkin')}
+                <div className="grid grid-cols-3 gap-3">
+                  {field(ar ? 'إلغاء مجاني قبل (يوم)' : 'Free cancel before (days)', <input type="number" min={0} max={365} className={inputCls} value={Number(form.cancel_free_days ?? 1)} onChange={(e) => set('cancel_free_days', Number(e.target.value))} />)}
+                  {field(ar ? 'رسوم الإلغاء (ليلة)' : 'Cancel fee (nights)', <input type="number" step="0.5" min={0} max={30} className={inputCls} value={Number(form.cancel_fee_nights ?? 1)} onChange={(e) => set('cancel_fee_nights', Number(e.target.value))} />)}
+                  {field(ar ? 'رسوم عدم الحضور (ليلة)' : 'No-show fee (nights)', <input type="number" step="0.5" min={0} max={30} className={inputCls} value={Number(form.no_show_fee_nights ?? 1)} onChange={(e) => set('no_show_fee_nights', Number(e.target.value))} />)}
+                </div>
+                {field(ar ? 'نسبة نصف اليوم %' : 'Half-day %', <input type="number" step="0.5" min={0} max={100} className={inputCls} value={Number(form.half_day_percent ?? 50)} onChange={(e) => set('half_day_percent', Number(e.target.value))} />)}
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'دخول نصف اليوم' : 'Half-day check-in', <input type="time" className={inputCls} value={String(form.half_day_checkin_time ?? '08:00')} onChange={(e) => set('half_day_checkin_time', e.target.value)} />)}
+                  {field(ar ? 'خروج نصف اليوم' : 'Half-day check-out', <input type="time" className={inputCls} value={String(form.half_day_checkout_time ?? '18:00')} onChange={(e) => set('half_day_checkout_time', e.target.value)} />)}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'بالغون افتراضيًا' : 'Default adults', <input type="number" min={0} max={20} className={inputCls} value={Number(form.default_adults ?? 2)} onChange={(e) => set('default_adults', Number(e.target.value))} />)}
+                  {field(ar ? 'أطفال افتراضيًا' : 'Default children', <input type="number" min={0} max={20} className={inputCls} value={Number(form.default_children ?? 0)} onChange={(e) => set('default_children', Number(e.target.value))} />)}
+                </div>
+              </>)}
+              {modal === 'fx' && (<>
+                {field(ar ? 'العملات المفعلة (مفصولة بفاصلة)' : 'Active currencies (comma separated)', <input className={inputCls} value={String(form.active_currencies ?? '')} onChange={(e) => set('active_currencies', e.target.value)} placeholder="EGP, USD, EUR, SAR" />)}
+                {field(ar ? 'المصدر الأساسي للأسعار' : 'Primary FX source', <select className={inputCls} value={String(form.fx_source_primary ?? 'open.er-api.com')} onChange={(e) => set('fx_source_primary', e.target.value)}>{FX_SOURCES.map((s) => <option key={s} value={s}>{s}</option>)}</select>)}
+                {field(ar ? 'المصدر الاحتياطي' : 'Fallback FX source', <select className={inputCls} value={String(form.fx_source_fallback ?? 'frankfurter')} onChange={(e) => set('fx_source_fallback', e.target.value)}>{FX_SOURCES.map((s) => <option key={s} value={s}>{s}</option>)}</select>)}
+                {field(ar ? 'اعتبار السعر قديمًا بعد (ساعة)' : 'Rate stale after (hours)', <input type="number" min={1} max={720} className={inputCls} value={Number(form.fx_stale_hours ?? 24)} onChange={(e) => set('fx_stale_hours', Number(e.target.value))} />)}
+              </>)}
+              {modal === 'payments' && (<>
+                <div className="space-y-2">
+                  <span className="block text-xs font-semibold">{ar ? 'طرق الدفع المفعلة' : 'Enabled payment methods'}</span>
+                  {PAYMENT_METHODS.map((m) => (
+                    <label key={m.code} className="flex items-center gap-2 text-sm cursor-pointer">
+                      <input type="checkbox" checked={((form.payment_methods_enabled as string[]) || []).includes(m.code)} onChange={(e) => { const cur = ((form.payment_methods_enabled as string[]) || []); set('payment_methods_enabled', e.target.checked ? [...cur, m.code] : cur.filter((c) => c !== m.code)); }} className="w-4 h-4 accent-amber-500" />
+                      {ar ? m.ar : m.en} <span className="text-slate-400 text-xs">({m.code})</span>
+                    </label>
+                  ))}
+                </div>
+                {checkField(ar ? 'تسوية البطاقات عبر بوابة دفع' : 'Card gateway settlement required', '', 'require_gateway_settlement_for_card')}
+                {checkField(ar ? 'فصل المهام (لا يعتمد أحد طلب نفسه)' : 'Separation of duties', '', 'enable_separation_of_duties')}
+                {checkField(ar ? 'السماح بمخزون سالب' : 'Allow negative stock', '', 'allow_negative_stock')}
+              </>)}
+            </div>
+            <div className="flex justify-end gap-2 mt-5">
+              <button onClick={() => setModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button onClick={saveModal} disabled={saving} className="btn-primary">{saving ? '...' : ar ? 'حفظ الإعدادات' : 'Save settings'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== Approval rule popup ===== */}
+      {modal === 'rule' && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setModal(null)}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3"><h3 className="font-extrabold">{ar ? 'تعديل قاعدة اعتماد' : 'Edit approval rule'}</h3><button onClick={() => setModal(null)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button></div>
+            <div className="space-y-3">
+              {field(ar ? 'الحد الأدنى للمبلغ' : 'Minimum amount', <input type="number" min={0} className={inputCls} value={Number(form.min_amount ?? 0)} onChange={(e) => set('min_amount', Number(e.target.value))} />)}
+              {field(ar ? 'عدد المستويات' : 'Required levels', <select className={inputCls} value={Number(form.required_levels ?? 1)} onChange={(e) => set('required_levels', Number(e.target.value))}><option value={1}>1</option><option value={2}>2</option></select>)}
+              {field(ar ? 'دور المعتمد' : 'Approver role', <input className={inputCls} value={String(form.approver_role_code ?? '')} onChange={(e) => set('approver_role_code', e.target.value)} />)}
+              {checkField(ar ? 'القاعدة مفعلة' : 'Rule active', '', 'is_active')}
+            </div>
+            <div className="flex justify-end gap-2 mt-5">
+              <button onClick={() => setModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button onClick={() => saveRule(Number(form.ruleId), { min_amount: Number(form.min_amount ?? 0), required_levels: Number(form.required_levels ?? 1), approver_role_code: String(form.approver_role_code ?? ''), is_active: form.is_active ? 1 : 0 })} disabled={saving} className="btn-primary">{ar ? 'حفظ القاعدة' : 'Save rule'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== Onboarding wizard popup ===== */}
+      {wizard && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-y-auto p-5">
+            <div className="flex items-center justify-between mb-1"><h3 className="font-extrabold">{ar ? 'معالج إعداد فندق جديد' : 'New hotel setup wizard'}</h3><button onClick={() => setWizard(false)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button></div>
+            <p className="text-[11px] text-slate-500 mb-4">{ar ? `الخطوة ${wizardStep + 1} من 4 — كل خطوة اختيارية، ويمكنك تعديلها لاحقًا من الإعدادات.` : `Step ${wizardStep + 1} of 4 — every step is optional and editable later in Settings.`}</p>
+            <div className="space-y-3">
+              {wizardStep === 0 && (<>
+                {field(ar ? 'اسم الفندق (عربي)' : 'Hotel name (AR)', <input className={inputCls} value={String(wizardForm.name_ar ?? '')} onChange={(e) => set('name_ar', e.target.value)} />)}
+                {field(ar ? 'اسم الفندق (إنجليزي)' : 'Hotel name (EN)', <input className={inputCls} value={String(wizardForm.name_en ?? '')} onChange={(e) => set('name_en', e.target.value)} />)}
+                {field(ar ? 'العملة الأساسية' : 'Base currency', <select className={inputCls} value={String(wizardForm.currency ?? 'EGP')} onChange={(e) => set('currency', e.target.value)}>{CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}</select>)}
+                {field(ar ? 'المنطقة الزمنية' : 'Timezone', <select className={inputCls} value={String(wizardForm.timezone ?? 'Africa/Cairo')} onChange={(e) => set('timezone', e.target.value)}>{TIMEZONES.map((z) => <option key={z} value={z}>{z}</option>)}</select>)}
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'موعد الدخول' : 'Check-in', <input type="time" className={inputCls} value={String(wizardForm.check_in_time ?? '14:00')} onChange={(e) => set('check_in_time', e.target.value)} />)}
+                  {field(ar ? 'موعد الخروج' : 'Check-out', <input type="time" className={inputCls} value={String(wizardForm.check_out_time ?? '12:00')} onChange={(e) => set('check_out_time', e.target.value)} />)}
+                </div>
+              </>)}
+              {wizardStep === 1 && (<>
+                {checkField(ar ? 'الفندق يفرض ضريبة' : 'Hotel charges tax', ar ? 'إذا أوقفتها لن تظهر الضريبة في أي حجز.' : 'When off, tax never appears on any booking.', 'tax_enabled')}
+                {field(ar ? 'نسبة الضريبة %' : 'Tax rate %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(wizardForm.tax_rate ?? 0)} onChange={(e) => set('tax_rate', Number(e.target.value))} />)}
+                {checkField(ar ? 'الفندق يفرض رسم خدمة' : 'Hotel charges a service charge', '', 'service_charge_enabled')}
+                {field(ar ? 'نسبة رسم الخدمة %' : 'Service charge %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(wizardForm.service_charge_rate ?? 0)} onChange={(e) => set('service_charge_rate', Number(e.target.value))} />)}
+              </>)}
+              {wizardStep === 2 && (<>
+                {field(ar ? 'نسبة العربون الافتراضية %' : 'Default deposit %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(wizardForm.deposit_percent ?? 0)} onChange={(e) => set('deposit_percent', Number(e.target.value))} />)}
+                {field(ar ? 'نسبة نصف اليوم %' : 'Half-day %', <input type="number" step="0.5" min={0} max={100} className={inputCls} value={Number(wizardForm.half_day_percent ?? 50)} onChange={(e) => set('half_day_percent', Number(e.target.value))} />)}
+                <p className="text-[11px] text-slate-500">{ar ? 'بعد الحفظ، أضف غرفك وأسعارها من صفحة الغرف والمباني (تبويب الأجنحة والأنواع)، ثم ابدأ الحجز.' : 'After saving, add your rooms and prices from Rooms & Property, then start booking.'}</p>
+              </>)}
+              {wizardStep === 3 && (
+                <div className="text-sm space-y-2">
+                  <p>{ar ? 'راجع إعداداتك قبل الحفظ:' : 'Review your settings before saving:'}</p>
+                  {row(ar ? 'الفندق' : 'Hotel', `${wizardForm.name_ar} — ${wizardForm.currency}`)}
+                  {row(ar ? 'الضريبة' : 'Tax', wizardForm.tax_enabled ? `${wizardForm.tax_rate}%` : (ar ? 'متوقفة' : 'Off'))}
+                  {row(ar ? 'رسم الخدمة' : 'Service', wizardForm.service_charge_enabled ? `${wizardForm.service_charge_rate}%` : (ar ? 'متوقف' : 'Off'))}
+                  {row(ar ? 'العربون' : 'Deposit', `${wizardForm.deposit_percent}%`)}
+                  {row(ar ? 'نصف اليوم' : 'Half-day', `${wizardForm.half_day_percent}%`)}
+                </div>
+              )}
+            </div>
+            <div className="flex justify-between gap-2 mt-5">
+              <button onClick={() => (wizardStep === 0 ? setWizard(false) : setWizardStep(wizardStep - 1))} className="btn-secondary">{wizardStep === 0 ? (ar ? 'إلغاء' : 'Cancel') : (ar ? 'رجوع' : 'Back')}</button>
+              {wizardStep < 3
+                ? <button onClick={() => setWizardStep(wizardStep + 1)} className="btn-primary">{ar ? 'التالي' : 'Next'}</button>
+                : <button onClick={finishWizard} disabled={saving} className="btn-primary">{saving ? '...' : ar ? 'حفظ وإنهاء الإعداد' : 'Save & finish setup'}</button>}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
