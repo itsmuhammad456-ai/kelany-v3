@@ -14,6 +14,7 @@ import {
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import { getEnabledPaymentMethods } from '../services/settingsService.ts';
 import {
   convertAmount,
   convertAmountToCurrency,
@@ -207,6 +208,13 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   const cashBoxId = Number(b.cashBoxId);
   const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
   if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  // Payment method must be enabled in Settings (hotel policy) — a
+  // disabled method can never be recorded, even by a direct API call.
+  const method = String(b.paymentMethod || 'CASH');
+  const enabledMethods = getEnabledPaymentMethods(db, pid);
+  if (!enabledMethods.includes(method)) {
+    throw new AccountingError('PAYMENT_METHOD_DISABLED', `طريقة الدفع ${method} غير مفعلة في إعدادات الفندق`, 400);
+  }
 
   const bookingId = b.bookingId ? Number(b.bookingId) : null;
   const bookingRow = bookingId
@@ -763,6 +771,42 @@ financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission(
 });
 
 // ===== ACCOUNTING =====
+/** Chart-of-accounts structure changes are admin-only (SYSTEM_ADMIN / HOTEL_MANAGER). */
+function assertCoaAdmin(req: AuthedRequest): void {
+  const rc = req.user!.roleCode;
+  if (rc !== 'SYSTEM_ADMIN' && rc !== 'HOTEL_MANAGER') {
+    throw new AccountingError('COA_ADMIN_ONLY', 'إدارة دليل الحسابات (إضافة/تعديل/حذف) مقصورة على مدير النظام ومدير الفندق', 403);
+  }
+}
+
+function validateCoaParent(db: DatabaseSync, propertyId: number, parentId: number | null, selfId?: number): void {
+  if (parentId === null || parentId === undefined) return;
+  if (selfId !== undefined && parentId === selfId) {
+    throw new AccountingError('INVALID_PARENT', 'لا يمكن أن يكون الحساب أبًا لنفسه');
+  }
+  const parent = db
+    .prepare('SELECT id, parent_id, is_postable FROM chart_of_accounts WHERE id = ? AND property_id = ?')
+    .get(parentId, propertyId) as { id: number; parent_id: number | null; is_postable: number } | undefined;
+  if (!parent) throw new AccountingError('INVALID_PARENT', 'الحساب الأب غير موجود', 404);
+  if (parent.is_postable) {
+    throw new AccountingError('INVALID_PARENT', 'الحساب الأب يجب أن يكون حسابًا رئيسيًا (غير قابل للترحيل عليه مباشرة)');
+  }
+  // Cycle guard: walk up from the parent; it must never reach selfId.
+  let cursor: number | null = parent.parent_id;
+  const seen = new Set<number>([parentId]);
+  while (cursor !== null && cursor !== undefined) {
+    if (selfId !== undefined && cursor === selfId) {
+      throw new AccountingError('INVALID_PARENT', 'تعيين هذا الأب يخلق دورة في شجرة الحسابات');
+    }
+    if (seen.has(cursor)) break;
+    seen.add(cursor);
+    const row = db.prepare('SELECT parent_id FROM chart_of_accounts WHERE id = ?').get(cursor) as
+      | { parent_id: number | null }
+      | undefined;
+    cursor = row?.parent_id ?? null;
+  }
+}
+
 financeRouter.get('/accounting/coa', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
@@ -774,13 +818,138 @@ financeRouter.get('/accounting/coa', requireAuth, requirePermission('accounting.
 
 financeRouter.post('/accounting/coa', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
   const db = getDb();
-  const { code, nameAr, nameEn, accountType, isPostable } = req.body || {};
-  const r = db
-    .prepare(
-      'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, is_postable) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-    .run(req.user!.propertyId, code, nameAr, nameEn, accountType, isPostable ? 1 : 0);
-  res.status(201).json({ id: Number(r.lastInsertRowid) });
+  const pid = req.user!.propertyId;
+  assertCoaAdmin(req);
+  const { code, nameAr, nameEn, accountType, isPostable, parentId } = req.body || {};
+  const cleanCode = String(code || '').trim();
+  const cleanNameAr = String(nameAr || '').trim();
+  const cleanNameEn = String(nameEn || '').trim();
+  if (!cleanCode || !cleanNameAr || !cleanNameEn) {
+    throw new AccountingError('VALIDATION_ERROR', 'الكود والاسم العربي والاسم الإنجليزي مطلوبة');
+  }
+  if (!['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(String(accountType))) {
+    throw new AccountingError('VALIDATION_ERROR', 'نوع الحساب غير صحيح');
+  }
+  const parent = parentId ? Number(parentId) : null;
+  validateCoaParent(db, pid, parent);
+  const out = withTransaction(db, () => {
+    const r = db
+      .prepare(
+        'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(pid, cleanCode, cleanNameAr, cleanNameEn, accountType, parent, isPostable ? 1 : 0);
+    const id = Number(r.lastInsertRowid);
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'COA_ACCOUNT_CREATED',
+      entityType: 'CHART_OF_ACCOUNTS',
+      entityId: id,
+      after: { code: cleanCode, nameAr: cleanNameAr, accountType, parentId: parent }
+    });
+    return { id };
+  });
+  res.status(201).json(out);
+});
+
+financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  assertCoaAdmin(req);
+  const id = Number(req.params.id);
+  const { nameAr, nameEn, accountType, isPostable, parentId, isActive } = req.body || {};
+  const out = withTransaction(db, () => {
+    const acc = db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
+      | { id: number; code: string; name_ar: string; name_en: string; account_type: string; system_role: string; is_postable: number }
+      | undefined;
+    if (!acc) throw new AccountingError('NOT_FOUND', 'الحساب غير موجود', 404);
+
+    const hasLines = (db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt > 0;
+
+    // Type may only change while the account has never been posted to.
+    if (accountType && accountType !== acc.account_type && hasLines) {
+      throw new AccountingError('ACCOUNT_HAS_ENTRIES', 'لا يمكن تغيير نوع حساب لديه قيود محاسبية', 409);
+    }
+    // A posted-to account cannot become a non-postable header (its balance would vanish from the trial balance).
+    if (isPostable === false && hasLines) {
+      throw new AccountingError('ACCOUNT_HAS_ENTRIES', 'لا يمكن تحويل حساب لديه قيود إلى حساب رئيسي غير قابل للترحيل', 409);
+    }
+    // System-role accounts power the posting engine — they must stay active.
+    if (isActive === false && acc.system_role) {
+      throw new AccountingError('SYSTEM_ACCOUNT', `الحساب ${acc.code} حساب نظام (${acc.system_role}) ولا يمكن إيقافه`, 409);
+    }
+
+    const parent = parentId === null || parentId === undefined || parentId === '' ? null : Number(parentId);
+    validateCoaParent(db, pid, parent, id);
+
+    db.prepare(
+      `UPDATE chart_of_accounts
+       SET name_ar = ?, name_en = ?, account_type = ?, is_postable = ?, parent_id = ?, is_active = ?
+       WHERE id = ? AND property_id = ?`
+    ).run(
+      String(nameAr || '').trim() || acc.name_ar,
+      String(nameEn || '').trim() || acc.name_en,
+      accountType || acc.account_type,
+      isPostable === undefined ? acc.is_postable : isPostable ? 1 : 0,
+      parent,
+      isActive === undefined ? 1 : isActive ? 1 : 0,
+      id,
+      pid
+    );
+    // name_ar / name_en fall back to the existing values when blank.
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'COA_ACCOUNT_UPDATED',
+      entityType: 'CHART_OF_ACCOUNTS',
+      entityId: id,
+      after: { code: acc.code, nameAr, nameEn, accountType, isPostable, parentId: parent, isActive }
+    });
+    return { id, ok: true };
+  });
+  res.json(out);
+});
+
+financeRouter.delete('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  assertCoaAdmin(req);
+  const id = Number(req.params.id);
+  const out = withTransaction(db, () => {
+    const acc = db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
+      | { id: number; code: string; system_role: string }
+      | undefined;
+    if (!acc) throw new AccountingError('NOT_FOUND', 'الحساب غير موجود', 404);
+    if (acc.system_role) {
+      throw new AccountingError('SYSTEM_ACCOUNT', `الحساب ${acc.code} حساب نظام (${acc.system_role}) ولا يمكن حذفه`, 409);
+    }
+    const lineCount = (db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt;
+    if (lineCount > 0) {
+      throw new AccountingError('ACCOUNT_HAS_ENTRIES', `لا يمكن حذف الحساب ${acc.code} — لديه ${lineCount} قيد محاسبي`, 409);
+    }
+    const childCount = (db.prepare('SELECT COUNT(*) AS cnt FROM chart_of_accounts WHERE parent_id = ?').get(id) as { cnt: number }).cnt;
+    if (childCount > 0) {
+      throw new AccountingError('ACCOUNT_HAS_CHILDREN', `لا يمكن حذف الحساب ${acc.code} — لديه ${childCount} حساب فرعي`, 409);
+    }
+    const boxCount = (db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE account_id = ?').get(id) as { cnt: number }).cnt;
+    if (boxCount > 0) {
+      throw new AccountingError('ACCOUNT_IN_USE', `لا يمكن حذف الحساب ${acc.code} — مرتبط بخزينة/حساب بنكي`, 409);
+    }
+    db.prepare('DELETE FROM chart_of_accounts WHERE id = ? AND property_id = ?').run(id, pid);
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'COA_ACCOUNT_DELETED',
+      entityType: 'CHART_OF_ACCOUNTS',
+      entityId: id,
+      after: { code: acc.code }
+    });
+    return { id, ok: true };
+  });
+  res.json(out);
 });
 
 financeRouter.post('/accounting/periods/:id/close', requireAuth, requirePermission('accounting.close_period'), (req: AuthedRequest, res) => {
@@ -805,13 +974,32 @@ financeRouter.post('/accounting/periods/:id/close', requireAuth, requirePermissi
 
 financeRouter.get('/accounting/journals', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
+  const startDate = req.query.startDate ? String(req.query.startDate) : '';
+  const endDate = req.query.endDate ? String(req.query.endDate) : '';
+  const accountId = Number(req.query.accountId || 0);
+  const sourceModule = req.query.sourceModule ? String(req.query.sourceModule) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
+
+  const where = ['je.property_id = ?'];
+  const params: (string | number)[] = [pid];
+  if (startDate) { where.push('je.entry_date >= ?'); params.push(startDate); }
+  if (endDate) { where.push('je.entry_date <= ?'); params.push(endDate); }
+  if (sourceModule) { where.push('je.source_module = ?'); params.push(sourceModule); }
+  if (status) { where.push('je.status = ?'); params.push(status); }
+  if (accountId) {
+    where.push('EXISTS (SELECT 1 FROM journal_lines jl2 WHERE jl2.journal_entry_id = je.id AND jl2.account_id = ?)');
+    params.push(accountId);
+  }
+
   const entries = db
     .prepare(
       `SELECT je.*, u.full_name AS created_by_name
        FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by
-       WHERE je.property_id = ? ORDER BY je.id DESC LIMIT 100`
+       WHERE ${where.join(' AND ')} ORDER BY je.id DESC LIMIT ?`
     )
-    .all(req.user!.propertyId) as Array<{ id: number }>;
+    .all(...params, limit) as Array<{ id: number }>;
 
   const enriched = entries.map((e) => ({
     ...e,
