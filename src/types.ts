@@ -32,6 +32,25 @@ export interface HotelProperty {
   require_gateway_settlement_for_card: number;
   enable_separation_of_duties: number;
   allow_negative_stock: number;
+  // Settings Center (migration 009) — every field optional here because
+  // older cached property objects may not carry them yet.
+  tax_enabled?: number;
+  service_charge_enabled?: number;
+  city_tax_enabled?: number;
+  pos_tax_enabled?: number;
+  deposit_percent?: number;
+  deposit_block_checkin?: number;
+  cancel_free_days?: number;
+  cancel_fee_nights?: number;
+  no_show_fee_nights?: number;
+  half_day_checkin_time?: string;
+  half_day_checkout_time?: string;
+  default_language?: string;
+  default_adults?: number;
+  default_children?: number;
+  fx_source_primary?: string;
+  fx_source_fallback?: string;
+  date_format?: string;
 }
 
 export type RouteKey =
@@ -52,4 +71,5 @@ export type RouteKey =
   | 'housekeeping'
   | 'hr'
   | 'reports'
+  | 'settings'
   | 'admin';
