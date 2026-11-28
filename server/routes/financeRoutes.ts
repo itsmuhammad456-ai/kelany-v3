@@ -16,6 +16,7 @@ import { createApprovalRequest, decideApprovalRequest } from '../services/approv
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import {
   convertAmount,
+  convertAmountToCurrency,
   fetchLiveRate,
   getActiveCurrencies,
   getBaseCurrency,
@@ -36,6 +37,9 @@ export type ResolvedFx = {
   exchangeRateStale: number;
   manualRateOverride: number;
   accountingAmount: number;
+  /** Same payment expressed in the booking's currency (frozen at payment time). */
+  bookingAmount: number;
+  bookingCurrency: string;
 };
 
 /**
@@ -54,6 +58,7 @@ export async function resolvePaymentFx(
     amount?: number | string;
     exchangeRate?: number | string;
     staleRateConfirmed?: boolean;
+    bookingId?: number | string;
   }
 ): Promise<ResolvedFx> {
   const base = getBaseCurrency(db, propertyId);
@@ -62,6 +67,35 @@ export async function resolvePaymentFx(
   if (!(originalAmount > 0)) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة يجب أن يكون أكبر من صفر');
   }
+
+  // The booking's currency decides what the payment is worth against the
+  // due: a payment is NEVER subtracted 1:1 from a due in another currency.
+  const bookingRow = body.bookingId
+    ? (db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(body.bookingId), propertyId) as
+        | { currency: string }
+        | undefined)
+    : undefined;
+  const bookingCurrency = (bookingRow?.currency || base).toUpperCase();
+  const toBookingAmount = async (acctAmt: number): Promise<number> => {
+    if (bookingCurrency === base) return acctAmt;
+    if (currency === bookingCurrency) return originalAmount;
+    const conv = await convertAmountToCurrency(db, propertyId, acctAmt, base, bookingCurrency);
+    if (conv.unknown) {
+      throw new AccountingError(
+        'FX_RATE_UNKNOWN',
+        `تعذر الحصول على سعر صرف ${base} إلى ${bookingCurrency} لحساب قيمة الدفعة مقابل الحجز — تحقق من الاتصال أو أدخل السعر يدويًا`
+      );
+    }
+    if (conv.stale && !body.staleRateConfirmed) {
+      const staleHours = getFxStaleHours(db, propertyId);
+      throw new AccountingError(
+        'FX_RATE_STALE',
+        `سعر صرف ${base} إلى ${bookingCurrency} قديم (منذ ${conv.staleHours ?? '?'} ساعة، والحد المسموح ${staleHours} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
+        409
+      );
+    }
+    return conv.amount;
+  };
 
   if (currency === base) {
     return {
@@ -72,7 +106,9 @@ export async function resolvePaymentFx(
       exchangeRateAt: '',
       exchangeRateStale: 0,
       manualRateOverride: 0,
-      accountingAmount: originalAmount
+      accountingAmount: originalAmount,
+      bookingAmount: await toBookingAmount(originalAmount),
+      bookingCurrency
     };
   }
 
@@ -106,7 +142,9 @@ export async function resolvePaymentFx(
       exchangeRateAt: new Date().toISOString(),
       exchangeRateStale: 0,
       manualRateOverride: 1,
-      accountingAmount
+      accountingAmount,
+      bookingAmount: await toBookingAmount(accountingAmount),
+      bookingCurrency
     };
   }
 
@@ -139,7 +177,9 @@ export async function resolvePaymentFx(
     exchangeRateAt: fx.fetchedAt || '',
     exchangeRateStale: fx.stale ? 1 : 0,
     manualRateOverride: 0,
-    accountingAmount
+    accountingAmount,
+    bookingAmount: await toBookingAmount(accountingAmount),
+    bookingCurrency
   };
 }
 
@@ -187,8 +227,9 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
         property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
         cash_box_id, payment_method, amount, currency, original_amount, exchange_rate,
         exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
+        amount_booking_currency, booking_currency,
         status, gateway_status, gateway_reference, notes, recorded_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -209,6 +250,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       fx.exchangeRateAt,
       fx.exchangeRateStale,
       fx.manualRateOverride,
+      fx.bookingAmount,
+      fx.bookingCurrency,
       String(b.paymentMethod || 'CASH') === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
       String(b.gatewayReference || ''),
       notes,
@@ -248,7 +291,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     entityType: 'PAYMENT',
     entityId: paymentId,
     entityLabel: paymentNumber,
-    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base}) للحجز ${bookingRow?.booking_number || '—'} — بانتظار الاعتماد`,
+    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base} = ${fx.bookingAmount} ${fx.bookingCurrency}) للحجز ${bookingRow?.booking_number || '—'} — بانتظار الاعتماد`,
     after: { paymentNumber, amount, originalAmount: fx.originalAmount, currency: fx.currency, exchangeRate: fx.exchangeRate, status: 'PENDING_APPROVAL', approvalId: approval.id }
   });
 
@@ -263,6 +306,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     accountingAmount: amount,
     originalAmount: fx.originalAmount,
     currency: fx.currency,
+    bookingAmount: fx.bookingAmount,
+    bookingCurrency: fx.bookingCurrency,
     exchangeRate: fx.exchangeRate,
     exchangeRateSource: fx.exchangeRateSource,
     exchangeRateStale: fx.exchangeRateStale,
@@ -304,7 +349,8 @@ financeRouter.post('/payments', requireAuth, requirePermission('payments.record'
     originalAmount: b.originalAmount,
     amount: b.amount,
     exchangeRate: b.exchangeRate,
-    staleRateConfirmed: Boolean(b.staleRateConfirmed)
+    staleRateConfirmed: Boolean(b.staleRateConfirmed),
+    bookingId: b.bookingId
   });
   runIdempotent(req, res, (txDb) => {
     const out = createPaymentRecord(txDb, { propertyId: req.user!.propertyId, user: req.user!, body: b, fx });
@@ -338,7 +384,8 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
       originalAmount: part.originalAmount,
       amount: part.amount,
       exchangeRate: part.exchangeRate,
-      staleRateConfirmed
+      staleRateConfirmed,
+      bookingId: b.bookingId
     });
     const cashBoxId = Number(part.cashBoxId);
     const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
@@ -651,9 +698,13 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     const taxTotal = roundMoney(charges.reduce((s, c) => s + c.tax_amount, 0));
     const subtotal = roundMoney(total - taxTotal);
 
+    // Paid in the booking currency (same rule as the financial summary —
+    // never sum base-currency amounts against a booking-currency total).
     const paidRow = db
       .prepare(
-        "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE booking_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'"
+        `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE p.amount END)), 0) AS paid
+         FROM payments p JOIN bookings bk ON bk.id = p.booking_id
+         WHERE p.booking_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'`
       )
       .get(bookingId) as { paid: number };
     const paid = roundMoney(Math.min(total, paidRow.paid));
