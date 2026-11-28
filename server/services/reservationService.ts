@@ -174,11 +174,15 @@ export function getAvailableRooms(
       `SELECT r.*, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
               rt.base_rate, rt.max_adults, rt.max_children,
               b.name_ar AS building_name_ar, b.name_en AS building_name_en,
-              f.name_ar AS floor_name_ar, f.name_en AS floor_name_en
+              f.name_ar AS floor_name_ar, f.name_en AS floor_name_en,
+              su.id AS suite_id, su.name_ar AS suite_name_ar, su.name_en AS suite_name_en,
+              su.whole_rate AS suite_whole_rate
        FROM rooms r
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN buildings b ON b.id = r.building_id
        JOIN floors f ON f.id = r.floor_id
+       LEFT JOIN suite_rooms sr ON sr.room_id = r.id AND sr.property_id = r.property_id
+       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = 1
        WHERE r.property_id = ? AND r.is_active = 1
          AND r.status NOT IN ('MAINTENANCE','OUT_OF_SERVICE')
          AND r.id NOT IN (
@@ -200,6 +204,144 @@ export function getAvailableRooms(
       excludeStayId ?? null,
       ...(roomTypeId ? [roomTypeId] : [])
     );
+}
+
+export type SuiteMode = 'NONE' | 'WHOLE' | 'ROOMS';
+
+export interface SuiteChild {
+  id: number;
+  room_id: number;
+  room_number: string;
+  room_type_id: number;
+  room_type_name_ar: string;
+  room_type_name_en: string;
+  building_id: number;
+  floor_id: number;
+  status: string;
+  bathroom_type: string;
+  effective_rate: number;
+  max_adults: number;
+  max_children: number;
+  sort_order: number;
+}
+
+export interface SuiteRow {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  building_id: number | null;
+  floor_id: number | null;
+  building_name_ar?: string;
+  floor_name_ar?: string;
+  whole_rate: number;
+  max_adults: number;
+  max_children: number;
+  description_ar: string;
+  description_en: string;
+  is_active: number;
+  children: SuiteChild[];
+}
+
+export function getSuiteChildren(db: DatabaseSync, propertyId: number, suiteId: number): SuiteChild[] {
+  return db
+    .prepare(
+      `SELECT sr.room_id, sr.sort_order, r.room_number, r.room_type_id, r.building_id, r.floor_id,
+              r.status, COALESCE(r.bathroom_type, 'PRIVATE') AS bathroom_type,
+              COALESCE(r.base_rate_override, rt.base_rate) AS effective_rate,
+              rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              rt.max_adults, rt.max_children
+       FROM suite_rooms sr
+       JOIN rooms r ON r.id = sr.room_id
+       JOIN room_types rt ON rt.id = r.room_type_id
+       WHERE sr.property_id = ? AND sr.suite_id = ? AND r.is_active = 1
+       ORDER BY sr.sort_order ASC, r.room_number ASC`
+    )
+    .all(propertyId, suiteId) as unknown as SuiteChild[];
+}
+
+export function getSuiteWithChildren(db: DatabaseSync, propertyId: number, suiteId: number): SuiteRow | undefined {
+  const suite = db
+    .prepare(
+      `SELECT s.*, b.name_ar AS building_name_ar, f.name_ar AS floor_name_ar
+       FROM suites s
+       LEFT JOIN buildings b ON b.id = s.building_id
+       LEFT JOIN floors f ON f.id = s.floor_id
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(suiteId, propertyId) as (Omit<SuiteRow, 'children'> & { children?: SuiteChild[] }) | undefined;
+  if (!suite) return undefined;
+  return { ...suite, children: getSuiteChildren(db, propertyId, suiteId) };
+}
+
+/**
+ * Suite availability for a date range (effective ranges, half-day aware).
+ * A suite is available ONLY when every child room is free; a single
+ * booked child makes the whole suite unavailable, while the other
+ * children stay individually bookable.
+ */
+export function getSuiteAvailability(
+  db: DatabaseSync,
+  propertyId: number,
+  suiteId: number,
+  checkInDate: string,
+  checkOutDate: string,
+  halfDayBefore = false,
+  halfDayAfter = false,
+  excludeStayId?: number
+): { available: boolean; blockedRooms: string[]; children: Array<SuiteChild & { available: boolean }> } {
+  const children = getSuiteChildren(db, propertyId, suiteId);
+  const blockedRooms: string[] = [];
+  const childrenWithAvailability = children.map((c) => {
+    let available = true;
+    try {
+      checkRoomOverlap(db, propertyId, c.room_id, checkInDate, checkOutDate, excludeStayId, halfDayBefore, halfDayAfter);
+    } catch {
+      available = false;
+      blockedRooms.push(c.room_number);
+    }
+    return { ...c, available };
+  });
+  return { available: blockedRooms.length === 0 && children.length > 0, blockedRooms, children: childrenWithAvailability };
+}
+
+export function checkSuiteOverlap(
+  db: DatabaseSync,
+  propertyId: number,
+  suiteId: number,
+  checkInDate: string,
+  checkOutDate: string,
+  halfDayBefore = false,
+  halfDayAfter = false
+): SuiteRow {
+  const suite = getSuiteWithChildren(db, propertyId, suiteId);
+  if (!suite || !suite.is_active) {
+    throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+  }
+  if (suite.children.length === 0) {
+    throw new ReservationError('SUITE_EMPTY', 'Suite has no rooms', 409);
+  }
+  const avail = getSuiteAvailability(db, propertyId, suiteId, checkInDate, checkOutDate, halfDayBefore, halfDayAfter);
+  if (!avail.available) {
+    throw new ReservationError(
+      'OVERLAPPING_BOOKING',
+      `Suite ${suite.name_ar} is not available as a whole: room(s) ${avail.blockedRooms.join(', ')} already booked for these dates (the other rooms can still be booked individually)`,
+      409
+    );
+  }
+  return suite;
+}
+
+/**
+ * Split a whole-suite nightly rate across its child rooms, to the cent,
+ * so the stays sum exactly to the suite rate (remainder on the last stay).
+ */
+export function splitSuiteRate(wholeRate: number, childCount: number): number[] {
+  const per = Math.floor((roundMoney(wholeRate) / childCount) * 100) / 100;
+  const rates = Array.from({ length: childCount }, () => per);
+  const remainder = roundMoney(roundMoney(wholeRate) - roundMoney(per * childCount));
+  if (rates.length > 0) rates[rates.length - 1] = roundMoney(rates[rates.length - 1] + remainder);
+  return rates;
 }
 
 export function calculateStayPricing(
@@ -280,6 +422,9 @@ export function createBooking(
     depositExpected?: number;
     notes?: string;
     halfDayMode?: HalfDayMode;
+    /** Composite suite: WHOLE books every child room at the suite price (server-split); ROOMS books listed rooms individually. */
+    suiteId?: number | null;
+    suiteMode?: SuiteMode;
     stays: StayInput[];
     user: AuthUser;
   }
@@ -321,14 +466,53 @@ export function createBooking(
     }
   }
 
+  // --- Composite suite validation (before anything is written). ---
+  // WHOLE: the stays must be exactly the suite's child rooms, and the
+  // whole suite must be free (every child free). The server — never the
+  // client — splits the suite nightly rate across the children.
+  const suiteMode: SuiteMode = params.suiteMode || 'NONE';
+  let suite: SuiteRow | undefined;
+  let suiteSplitRates: number[] = [];
+  if (params.suiteId) {
+    suite = getSuiteWithChildren(db, params.propertyId, params.suiteId);
+    if (!suite || !suite.is_active) {
+      throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+    }
+  }
+  if (suiteMode === 'WHOLE') {
+    if (!suite) throw new ReservationError('SUITE_NOT_FOUND', 'Suite is required for a whole-suite booking', 400);
+    const childIds = new Set(suite.children.map((c) => c.room_id));
+    const stayIds = new Set(params.stays.map((s) => s.roomId));
+    if (stayIds.size !== childIds.size || [...stayIds].some((id) => !childIds.has(id))) {
+      throw new ReservationError(
+        'SUITE_INCOMPLETE',
+        'حجز السويت الكامل يجب أن يشمل كل غرف السويت',
+        400
+      );
+    }
+    const first = params.stays[0];
+    const modeFlags0 = halfDayFlagsFromMode(params.halfDayMode);
+    checkSuiteOverlap(
+      db,
+      params.propertyId,
+      suite.id,
+      first.checkInDate,
+      first.checkOutDate,
+      first.halfDayBefore ?? modeFlags0.before,
+      first.halfDayAfter ?? modeFlags0.after
+    );
+    suiteSplitRates = splitSuiteRate(suite.whole_rate, suite.children.length);
+  }
+
   const bookingNumber = nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
   const bkRes = db
     .prepare(
       `INSERT INTO bookings (
         property_id, booking_number, booking_group_id, primary_guest_id,
         booking_source_id, corporate_account_id, rate_plan_id, status,
-        currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
+        currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by,
+        suite_id, suite_mode
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -345,7 +529,9 @@ export function createBooking(
       params.taxExempt ? 1 : 0,
       params.notes || '',
       params.halfDayMode || 'NONE',
-      params.user.id
+      params.user.id,
+      suite ? suite.id : null,
+      suiteMode
     );
 
   const bookingId = Number(bkRes.lastInsertRowid);
@@ -361,14 +547,20 @@ export function createBooking(
       .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
       .get(st.roomId) as { id: number; room_type_id: number; room_number: string; status: string };
 
+    // Whole-suite stays are priced from the suite rate (server-split),
+    // never from the room type rate or a client-supplied override.
+    const suiteRateOverride =
+      suiteMode === 'WHOLE' && suite
+        ? suiteSplitRates[suite.children.findIndex((c) => c.room_id === st.roomId)] ?? undefined
+        : st.nightlyRateOverride;
     const pricing = calculateStayPricing(
       db,
       params.propertyId,
       st.roomId,
-      st.ratePlanId ?? params.ratePlanId ?? null,
+      suiteMode === 'WHOLE' ? null : (st.ratePlanId ?? params.ratePlanId ?? null),
       st.checkInDate,
       st.checkOutDate,
-      st.nightlyRateOverride,
+      suiteRateOverride,
       Boolean(params.taxExempt)
     );
 
@@ -385,8 +577,8 @@ export function createBooking(
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
           check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
           tax_amount, service_charge_amount, total_room_amount, half_day_before, half_day_after,
-          half_day_amount, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)`
+          half_day_amount, status, notes, suite_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?)`
       )
       .run(
         params.propertyId,
@@ -394,7 +586,7 @@ export function createBooking(
         stayNumber,
         st.roomId,
         room.room_type_id,
-        st.ratePlanId ?? params.ratePlanId ?? null,
+        suiteMode === 'WHOLE' ? null : (st.ratePlanId ?? params.ratePlanId ?? null),
         pricing.mealPlan,
         st.checkInDate,
         st.checkOutDate,
@@ -408,7 +600,8 @@ export function createBooking(
         hdBefore ? 1 : 0,
         hdAfter ? 1 : 0,
         stayHalfDayAmount,
-        st.notes || ''
+        st.notes || '',
+        suite ? suite.id : null
       );
 
     const stayId = Number(stayRes.lastInsertRowid);
@@ -445,6 +638,8 @@ export function createBooking(
       halfDayBefore: hdBefore,
       halfDayAfter: hdAfter,
       halfDayAmount: stayHalfDayAmount,
+      suiteId: suite ? suite.id : null,
+      suiteMode,
       ...pricing
     });
   });
@@ -978,7 +1173,7 @@ export function cancelStay(
 ) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number
+      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.suite_id, b.suite_mode
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -997,6 +1192,8 @@ export function cancelStay(
         nightly_rate: number;
         primary_guest_id: number;
         status: string;
+        suite_id: number | null;
+        suite_mode: string;
       }
     | undefined;
 
@@ -1007,6 +1204,29 @@ export function cancelStay(
   if (stay.status === 'CANCELLED') {
     throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
   }
+
+  // Whole-suite booking: cancelling one room cancels the whole suite
+  // (the suite is one unit). The cancellation fee is one night of the
+  // WHOLE suite rate — the split nightly rates summed — charged once.
+  const suiteSiblings =
+    stay.suite_mode === 'WHOLE' && stay.suite_id
+      ? (db
+          .prepare(
+            `SELECT s.id, s.stay_number, s.room_id, s.nightly_rate, r.room_number
+             FROM stays s JOIN rooms r ON r.id = s.room_id
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+          )
+          .all(stay.booking_id, stay.suite_id, stay.id) as Array<{
+          id: number;
+          stay_number: string;
+          room_id: number;
+          nightly_rate: number;
+          room_number: string;
+        }>)
+      : [];
+  const suiteNightlyTotal = roundMoney(
+    stay.nightly_rate + suiteSiblings.reduce((sum, s) => sum + (s.nightly_rate || 0), 0)
+  );
 
   // Cancellation-fee policy (explicit and testable):
   // - An explicit fee in the request always wins, if >= 0.
@@ -1019,7 +1239,7 @@ export function cancelStay(
     if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
   } else {
     const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
-    cancellationFee = daysUntilCheckIn <= 1 ? roundMoney(stay.nightly_rate) : 0;
+    cancellationFee = daysUntilCheckIn <= 1 ? suiteNightlyTotal : 0;
   }
 
   db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
@@ -1097,6 +1317,35 @@ export function cancelStay(
     reason: reason || 'Cancelled',
     after: { cancellationFee, roomNumber: stay.room_number }
   });
+
+  // Whole-suite booking: the sibling rooms are cancelled together, with
+  // no additional fee (the fee above already covers the whole suite).
+  for (const sib of suiteSiblings) {
+    db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(sib.id);
+    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
+    db.prepare(
+      `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
+       VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
+    ).run(
+      propertyId,
+      stay.booking_id,
+      sib.id,
+      `تم إلغاء غرفة ${sib.room_number} مع إلغاء السويت الكامل — بدون رسوم إضافية`,
+      user.id
+    );
+    writeArabicAuditLog(db, {
+      propertyId,
+      userId: user.id,
+      username: user.username,
+      action: 'STAY_CANCELLED',
+      entityType: 'STAY',
+      entityId: sib.id,
+      entityLabel: sib.stay_number,
+      messageAr: `تم إلغاء غرفة ${sib.room_number} مع إلغاء السويت الكامل`,
+      reason: reason || 'Cancelled',
+      after: { cancellationFee: 0, roomNumber: sib.room_number }
+    });
+  }
 
   broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'CANCELLED', cancellationFee });
   return { stayId: stay.id, status: 'CANCELLED', cancellationFee };
@@ -1388,6 +1637,8 @@ export function updateBooking(
         corporate_account_id: number | null;
         booking_group_id: number | null;
         rate_plan_id: number | null;
+        suite_id: number | null;
+        suite_mode: string;
       }
     | undefined;
   if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
@@ -1624,6 +1875,16 @@ export function updateBooking(
     for (const entry of params.stays) {
       if (entry.id) {
         const old = staysById.get(entry.id)!;
+        // Whole-suite integrity: the suite's rooms are fixed as a unit.
+        // A single room cannot be swapped out, and the dates of one stay
+        // move the whole suite (propagated below, after this stay is saved).
+        if (booking.suite_mode === 'WHOLE' && entry.roomId !== undefined && entry.roomId !== old.room_id) {
+          throw new ReservationError(
+            'SUITE_ROOM_CHANGE_NOT_ALLOWED',
+            'لا يمكن تبديل غرفة من حجز سويت كامل — ألغِ الحجز وأنشئ حجزاً جديداً',
+            409
+          );
+        }
         const hdBefore = entry.halfDayBefore ?? modeFlags?.before;
         const hdAfter = entry.halfDayAfter ?? modeFlags?.after;
         const hasChange =
@@ -1689,8 +1950,50 @@ export function updateBooking(
             total: old.total_room_amount
           });
         }
+
+        // Whole-suite booking: a date change moves the ENTIRE suite, so
+        // every sibling suite stay is moved to the same dates (and
+        // repriced with its frozen suite split rate). A suite is one unit.
+        if (
+          booking.suite_mode === 'WHOLE' &&
+          booking.suite_id &&
+          (res.targetIn !== old.check_in_date || res.targetOut !== old.check_out_date)
+        ) {
+          const siblings = db
+            .prepare(
+              `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
+               WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+            )
+            .all(params.bookingId, booking.suite_id, entry.id) as Array<StayRow & { room_number: string }>;
+          for (const sib of siblings) {
+            const sibRes = updateStayCore(db, {
+              propertyId: pid,
+              stayId: sib.id,
+              newCheckInDate: res.targetIn,
+              newCheckOutDate: res.targetOut,
+              halfDayBefore: res.targetHdBefore,
+              halfDayAfter: res.targetHdAfter,
+              reason: params.reason,
+              user: params.user
+            });
+            const sibMsg = `تم تعديل تواريخ إقامة السويت الكامل (غرفة ${sib.room_number}) من ${sib.check_in_date} → ${sib.check_out_date} إلى ${sibRes.targetIn} → ${sibRes.targetOut}`;
+            auditAr('STAY_MODIFIED', 'STAY', sib.id, sib.stay_number, sibMsg, {
+              room: sib.room_number,
+              in: sib.check_in_date,
+              out: sib.check_out_date
+            });
+            stayHistoryAr(sib.id, sibMsg, { checkInDate: sib.check_in_date, checkOutDate: sib.check_out_date });
+          }
+        }
       } else {
         // New stay, created like createBooking.
+        if (booking.suite_mode === 'WHOLE') {
+          throw new ReservationError(
+            'SUITE_ADD_ROOM_NOT_ALLOWED',
+            'لا يمكن إضافة غرفة إلى حجز سويت كامل — غرف السويت ثابتة',
+            409
+          );
+        }
         if (!entry.roomId || !entry.checkInDate || !entry.checkOutDate) {
           throw new ReservationError('STAYS_REQUIRED', 'الغرفة وتاريخ الوصول والمغادرة مطلوبة للإقامة الجديدة', 400);
         }
@@ -1784,6 +2087,15 @@ export function updateBooking(
     for (const old of existingStays) {
       if (addedStayIds.has(old.id)) continue;
       if (old.status === 'CONFIRMED' && !listedIds.has(old.id)) {
+        // A whole-suite booking cannot lose a single room: the suite is
+        // one unit — cancel the whole booking instead.
+        if (booking.suite_mode === 'WHOLE' && (old as unknown as { suite_id?: number | null }).suite_id) {
+          throw new ReservationError(
+            'SUITE_REMOVE_ROOM_NOT_ALLOWED',
+            'لا يمكن حذف غرفة واحدة من حجز سويت كامل — ألغِ الحجز كاملاً',
+            409
+          );
+        }
         cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز');
         auditAr(
           'STAY_CANCELLED',
@@ -1884,6 +2196,29 @@ export function previewBookingEdit(
       halfDayBefore: s.half_day_before === 1,
       halfDayAfter: s.half_day_after === 1
     }));
+
+  // Whole-suite booking: a date change moves the ENTIRE suite, so the
+  // preview applies the same dates to every sibling suite stay.
+  const previewSuiteId = (booking as { suite_id?: number | null; suite_mode?: string }).suite_id;
+  if (previewSuiteId && (booking as { suite_mode?: string }).suite_mode === 'WHOLE') {
+    const changed = targetEntries.find((e) => {
+      const o = e.id ? staysById.get(e.id) : undefined;
+      return (
+        o &&
+        ((e.checkInDate !== undefined && e.checkInDate !== o.check_in_date) ||
+          (e.checkOutDate !== undefined && e.checkOutDate !== o.check_out_date))
+      );
+    });
+    if (changed) {
+      for (const e of targetEntries) {
+        const o = e.id ? staysById.get(e.id) : undefined;
+        if (o && (o as unknown as { suite_id?: number | null }).suite_id === previewSuiteId && e.id !== changed.id) {
+          if (changed.checkInDate !== undefined) e.checkInDate = changed.checkInDate;
+          if (changed.checkOutDate !== undefined) e.checkOutDate = changed.checkOutDate;
+        }
+      }
+    }
+  }
 
   let roomsSubtotal = 0;
   let taxTotal = 0;
