@@ -1,0 +1,598 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { type AuthUser, createNotification, writeAuditLog } from '../middleware/auth.ts';
+import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { broadcastEvent } from '../ws.ts';
+
+export class ApprovalError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(code: string, message: string, statusCode = 400) {
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export function getApprovalRule(db: DatabaseSync, propertyId: number, operationType: string, amount: number) {
+  const rule = db
+    .prepare(
+      `SELECT * FROM approval_rules
+       WHERE property_id = ? AND operation_type = ? AND is_active = 1
+         AND min_amount <= ? AND (max_amount IS NULL OR max_amount >= ?)
+       ORDER BY min_amount DESC LIMIT 1`
+    )
+    .get(propertyId, operationType, amount, amount) as
+    | {
+        id: number;
+        required_levels: number;
+        approver_role_code: string;
+        second_approver_role_code: string | null;
+        require_sod: number;
+      }
+    | undefined;
+
+  return (
+    rule || {
+      id: 0,
+      required_levels: 1,
+      approver_role_code: 'HOTEL_MANAGER',
+      second_approver_role_code: null,
+      require_sod: 1
+    }
+  );
+}
+
+export function createApprovalRequest(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    operationType: string;
+    entityType: string;
+    entityId: string | number;
+    bookingId?: number | null;
+    guestId?: number | null;
+    supplierId?: number | null;
+    cashBoxId?: number | null;
+    paymentMethod?: string;
+    amount: number;
+    currency?: string;
+    reason: string;
+    payload: Record<string, unknown>;
+    attachments?: string[];
+    requestedBy: number;
+  }
+) {
+  const rule = getApprovalRule(db, params.propertyId, params.operationType, params.amount);
+  const reqNum = nextSequenceNumber(db, 'approval_requests', 'request_number', 'APR', params.propertyId);
+
+  const res = db
+    .prepare(
+      `INSERT INTO approval_requests (
+        property_id, request_number, operation_type, entity_type, entity_id,
+        booking_id, guest_id, supplier_id, cash_box_id, payment_method,
+        amount, currency, reason, payload_json, attachments_json,
+        status, current_level, required_levels, requested_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?)`
+    )
+    .run(
+      params.propertyId,
+      reqNum,
+      params.operationType,
+      params.entityType,
+      String(params.entityId),
+      params.bookingId ?? null,
+      params.guestId ?? null,
+      params.supplierId ?? null,
+      params.cashBoxId ?? null,
+      params.paymentMethod || '',
+      roundMoney(params.amount),
+      params.currency || 'EGP',
+      params.reason,
+      JSON.stringify(params.payload),
+      JSON.stringify(params.attachments || []),
+      rule.required_levels,
+      params.requestedBy
+    );
+
+  const approvalId = Number(res.lastInsertRowid);
+
+  createNotification(db, {
+    propertyId: params.propertyId,
+    targetRoleCode: rule.approver_role_code,
+    category: 'APPROVAL',
+    severity: 'warning',
+    titleAr: `طلب اعتماد جديد (${reqNum})`,
+    titleEn: `New Approval Request (${reqNum})`,
+    bodyAr: `${params.operationType}: ${params.reason} — المبلغ: ${roundMoney(params.amount)}`,
+    bodyEn: `${params.operationType}: ${params.reason} — Amount: ${roundMoney(params.amount)}`,
+    linkRoute: '/approvals',
+    entityType: 'APPROVAL_REQUEST',
+    entityId: approvalId
+  });
+
+  broadcastEvent(params.propertyId, 'APPROVAL_CREATED', { approvalId, requestNumber: reqNum });
+  return { id: approvalId, requestNumber: reqNum, requiredLevels: rule.required_levels };
+}
+
+export function decideApprovalRequest(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    approvalId: number;
+    decision: 'APPROVED' | 'REJECTED';
+    reason?: string;
+    user: AuthUser;
+  }
+) {
+  const reqRow = db
+    .prepare('SELECT * FROM approval_requests WHERE id = ? AND property_id = ?')
+    .get(params.approvalId, params.propertyId) as
+    | {
+        id: number;
+        property_id: number;
+        request_number: string;
+        operation_type: string;
+        entity_type: string;
+        entity_id: string;
+        booking_id: number | null;
+        guest_id: number | null;
+        supplier_id: number | null;
+        cash_box_id: number | null;
+        payment_method: string;
+        amount: number;
+        currency: string;
+        reason: string;
+        payload_json: string;
+        status: string;
+        current_level: number;
+        required_levels: number;
+        requested_by: number;
+        executed_at: string | null;
+      }
+    | undefined;
+
+  if (!reqRow) {
+    throw new ApprovalError('NOT_FOUND', 'Approval request not found', 404);
+  }
+
+  // Strictly prevent duplicate execution or re-deciding non-pending requests
+  if (reqRow.status !== 'PENDING_APPROVAL') {
+    throw new ApprovalError(
+      'ALREADY_DECIDED',
+      `Approval request ${reqRow.request_number} is already ${reqRow.status} and cannot be modified`,
+      409
+    );
+  }
+
+  if (reqRow.executed_at) {
+    throw new ApprovalError('ALREADY_EXECUTED', 'Approval operation has already been executed', 409);
+  }
+
+  // Enforce Separation of Duties (SoD)
+  const prop = db
+    .prepare('SELECT enable_separation_of_duties, require_gateway_settlement_for_card FROM properties WHERE id = ?')
+    .get(params.propertyId) as { enable_separation_of_duties: number; require_gateway_settlement_for_card: number };
+
+  const rule = getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
+
+  if ((prop.enable_separation_of_duties || rule.require_sod) && reqRow.requested_by === params.user.id) {
+    throw new ApprovalError(
+      'SOD_VIOLATION',
+      'Separation of Duties: requester cannot approve or reject their own request',
+      403
+    );
+  }
+
+  // Verify role authorization for the current approval level
+  const requiredRole =
+    reqRow.current_level === 2 && rule.second_approver_role_code
+      ? rule.second_approver_role_code
+      : rule.approver_role_code;
+  const elevatedRoles = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', requiredRole]);
+  if (requiredRole === 'ACCOUNTING_MANAGER') elevatedRoles.add('ACCOUNTING_MANAGER');
+  if (!elevatedRoles.has(params.user.roleCode)) {
+    throw new ApprovalError(
+      'ROLE_NOT_AUTHORIZED',
+      `Role ${params.user.roleCode} is not authorized to decide level ${reqRow.current_level} (requires ${requiredRole})`,
+      403
+    );
+  }
+
+  if (params.decision === 'REJECTED') {
+    const rejectReason = (params.reason || '').trim();
+    if (!rejectReason) {
+      throw new ApprovalError('REJECTION_REASON_REQUIRED', 'A rejection reason must be provided');
+    }
+
+    db.prepare(
+      `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
+       VALUES (?, ?, 'REJECTED', ?, ?)`
+    ).run(reqRow.id, reqRow.current_level, rejectReason, params.user.id);
+
+    db.prepare(
+      `UPDATE approval_requests
+       SET status = 'REJECTED', final_decision_by = ?, final_decision_at = datetime('now'), rejection_reason = ?
+       WHERE id = ? AND status = 'PENDING_APPROVAL'`
+    ).run(params.user.id, rejectReason, reqRow.id);
+
+    handleRejectionSideEffects(db, reqRow, params.user, rejectReason);
+
+    writeAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'APPROVAL_REJECTED',
+      entityType: 'APPROVAL_REQUEST',
+      entityId: reqRow.id,
+      reason: rejectReason,
+      after: { status: 'REJECTED', operationType: reqRow.operation_type }
+    });
+
+    createNotification(db, {
+      propertyId: params.propertyId,
+      userId: reqRow.requested_by,
+      category: 'APPROVAL',
+      severity: 'error',
+      titleAr: `تم رفض الطلب (${reqRow.request_number})`,
+      titleEn: `Request Rejected (${reqRow.request_number})`,
+      bodyAr: `السبب: ${rejectReason}`,
+      bodyEn: `Reason: ${rejectReason}`,
+      linkRoute: '/approvals',
+      entityType: 'APPROVAL_REQUEST',
+      entityId: reqRow.id
+    });
+
+    broadcastEvent(params.propertyId, 'APPROVAL_DECIDED', { approvalId: reqRow.id, status: 'REJECTED' });
+    return { status: 'REJECTED', executed: false, rejectionReason: rejectReason };
+  }
+
+  // APPROVED
+  db.prepare(
+    `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
+     VALUES (?, ?, 'APPROVED', ?, ?)`
+  ).run(reqRow.id, reqRow.current_level, params.reason || 'Approved', params.user.id);
+
+  if (reqRow.current_level < reqRow.required_levels) {
+    const nextLevel = reqRow.current_level + 1;
+    db.prepare('UPDATE approval_requests SET current_level = ? WHERE id = ?').run(nextLevel, reqRow.id);
+
+    const nextRole = rule.second_approver_role_code || 'ACCOUNTING_MANAGER';
+    createNotification(db, {
+      propertyId: params.propertyId,
+      targetRoleCode: nextRole,
+      category: 'APPROVAL',
+      severity: 'warning',
+      titleAr: `طلب اعتماد مرحلة ${nextLevel} (${reqRow.request_number})`,
+      titleEn: `Level ${nextLevel} Approval Needed (${reqRow.request_number})`,
+      bodyAr: `بانتظار الاعتماد النهائي للمبلغ ${reqRow.amount}`,
+      bodyEn: `Awaiting final approval for ${reqRow.amount}`,
+      linkRoute: '/approvals',
+      entityType: 'APPROVAL_REQUEST',
+      entityId: reqRow.id
+    });
+
+    broadcastEvent(params.propertyId, 'APPROVAL_UPDATED', { approvalId: reqRow.id, currentLevel: nextLevel });
+    return { status: 'PENDING_APPROVAL', currentLevel: nextLevel, executed: false };
+  }
+
+  // Final approval: atomically mark approved & execute ONCE
+  const payload = JSON.parse(reqRow.payload_json || '{}');
+  const executionResult = executeApprovedOperation(db, reqRow, payload, params.user, prop.require_gateway_settlement_for_card === 1);
+
+  const upd = db.prepare(
+    `UPDATE approval_requests
+     SET status = 'APPROVED', final_decision_by = ?, final_decision_at = datetime('now'), executed_at = datetime('now')
+     WHERE id = ? AND status = 'PENDING_APPROVAL' AND executed_at IS NULL`
+  ).run(params.user.id, reqRow.id);
+
+  if (upd.changes !== 1) {
+    throw new ApprovalError('CONCURRENT_APPROVAL', 'Approval state changed concurrently', 409);
+  }
+
+  writeAuditLog(db, {
+    propertyId: params.propertyId,
+    userId: params.user.id,
+    username: params.user.username,
+    action: 'APPROVAL_APPROVED',
+    entityType: 'APPROVAL_REQUEST',
+    entityId: reqRow.id,
+    reason: params.reason || 'Approved',
+    after: { status: 'APPROVED', operationType: reqRow.operation_type, executionResult }
+  });
+
+  createNotification(db, {
+    propertyId: params.propertyId,
+    userId: reqRow.requested_by,
+    category: 'APPROVAL',
+    severity: 'success',
+    titleAr: `تم اعتماد الطلب (${reqRow.request_number})`,
+    titleEn: `Request Approved (${reqRow.request_number})`,
+    bodyAr: `تم تنفيذ العملية بنجاح للمبلغ ${reqRow.amount}`,
+    bodyEn: `Operation executed for ${reqRow.amount}`,
+    linkRoute: '/approvals',
+    entityType: 'APPROVAL_REQUEST',
+    entityId: reqRow.id
+  });
+
+  broadcastEvent(params.propertyId, 'APPROVAL_DECIDED', { approvalId: reqRow.id, status: 'APPROVED' });
+  return { status: 'APPROVED', executed: true, executionResult };
+}
+
+function handleRejectionSideEffects(
+  db: DatabaseSync,
+  reqRow: { entity_type: string; entity_id: string },
+  user: AuthUser,
+  reason: string
+) {
+  if (reqRow.entity_type === 'PAYMENT') {
+    db.prepare(
+      `UPDATE payments
+       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = datetime('now')
+       WHERE id = ? AND status = 'PENDING_APPROVAL'`
+    ).run(reason, user.id, Number(reqRow.entity_id));
+  } else if (reqRow.entity_type === 'INVOICE') {
+    db.prepare(
+      `UPDATE invoices SET status = 'ISSUED' WHERE id = ? AND status = 'VOID_PENDING'`
+    ).run(Number(reqRow.entity_id));
+  }
+}
+
+function executeApprovedOperation(
+  db: DatabaseSync,
+  reqRow: {
+    id: number;
+    property_id: number;
+    request_number: string;
+    operation_type: string;
+    entity_type: string;
+    entity_id: string;
+    booking_id: number | null;
+    guest_id: number | null;
+    supplier_id: number | null;
+    cash_box_id: number | null;
+    payment_method: string;
+    amount: number;
+    reason: string;
+    requested_by: number;
+  },
+  payload: Record<string, unknown>,
+  approver: AuthUser,
+  requireGatewayForCard: boolean
+) {
+  const propertyId = reqRow.property_id;
+  const today = formatDateISO();
+
+  if (reqRow.operation_type === 'PAYMENT_RECEIPT' || reqRow.operation_type === 'REFUND' || reqRow.operation_type === 'EXPENSE_PAYMENT') {
+    const paymentId = Number(reqRow.entity_id);
+    const payment = db
+      .prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?')
+      .get(paymentId, propertyId) as
+      | {
+          id: number;
+          payment_number: string;
+          direction: 'INBOUND' | 'OUTBOUND' | 'REFUND';
+          booking_id: number | null;
+          stay_id: number | null;
+          guest_id: number | null;
+          supplier_id: number | null;
+          invoice_id: number | null;
+          cash_box_id: number;
+          payment_method: string;
+          amount: number;
+          status: string;
+          gateway_status: string;
+        }
+      | undefined;
+
+    if (!payment || payment.status !== 'PENDING_APPROVAL') {
+      throw new ApprovalError('INVALID_PAYMENT_STATE', 'Payment is not in PENDING_APPROVAL state', 409);
+    }
+
+    const cashBox = db
+      .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
+      .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string };
+    if (!cashBox) {
+      throw new ApprovalError('CASH_BOX_MISSING', 'Cash box not found', 404);
+    }
+
+    const isCardNeedingGateway = payment.payment_method === 'CARD' && requireGatewayForCard && payment.direction === 'INBOUND';
+    const receiptNumber = nextSequenceNumber(db, 'payments', 'receipt_number', 'RCP', propertyId);
+
+    // Determine target cash/clearing account & ledger accounts
+    let debitAccId: number;
+    let creditAccId: number;
+    const guestArId = getAccountIdByRole(db, propertyId, 'GUEST_AR');
+
+    if (payment.direction === 'INBOUND') {
+      if (isCardNeedingGateway) {
+        // Card payment approved by manager, held in Card Clearing until gateway settles!
+        debitAccId = getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
+      } else {
+        debitAccId = cashBox.account_id;
+      }
+      creditAccId = guestArId;
+    } else if (payment.direction === 'REFUND') {
+      debitAccId = guestArId;
+      creditAccId = cashBox.account_id;
+    } else {
+      // OUTBOUND expense
+      debitAccId = Number(payload.expenseAccountId || getAccountIdByRole(db, propertyId, 'EXP_MAINTENANCE'));
+      creditAccId = cashBox.account_id;
+    }
+
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: today,
+      sourceModule: 'PAYMENTS',
+      sourceId: payment.id,
+      referenceNumber: receiptNumber,
+      description: `${payment.direction === 'INBOUND' ? 'سند قبض معتمد' : payment.direction === 'REFUND' ? 'رد مبلغ للنزيل' : 'سند صرف معتمد'} - ${payment.payment_number}`,
+      createdBy: payment.id ? reqRow.requested_by : approver.id,
+      approvedBy: approver.id,
+      lines: [
+        {
+          accountId: debitAccId,
+          debit: payment.amount,
+          credit: 0,
+          description: payment.payment_method,
+          partyType: payment.guest_id ? 'GUEST' : '',
+          partyId: payment.guest_id
+        },
+        {
+          accountId: creditAccId,
+          debit: 0,
+          credit: payment.amount,
+          description: receiptNumber,
+          partyType: payment.guest_id ? 'GUEST' : '',
+          partyId: payment.guest_id
+        }
+      ]
+    });
+
+    // Update cash box ONLY if not awaiting card gateway settlement
+    if (!isCardNeedingGateway) {
+      const signed = payment.direction === 'INBOUND' ? payment.amount : -payment.amount;
+      const newBalance = roundMoney(cashBox.current_balance + signed);
+      if (newBalance < 0) {
+        throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${cashBox.name_ar}`, 409);
+      }
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, cashBox.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (
+          property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
+          payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PAYMENT', ?, ?, ?, ?, ?)`
+      ).run(
+        propertyId,
+        cashBox.id,
+        payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
+        payment.amount,
+        signed,
+        newBalance,
+        payment.payment_method,
+        String(payment.id),
+        `${receiptNumber} - ${payment.payment_number}`,
+        je.id,
+        reqRow.requested_by,
+        approver.id
+      );
+    }
+
+    const gatewayStatus = isCardNeedingGateway ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE';
+    db.prepare(
+      `UPDATE payments
+       SET status = 'APPROVED', gateway_status = ?, receipt_number = ?, journal_entry_id = ?,
+           approved_by = ?, approved_at = datetime('now')
+       WHERE id = ?`
+    ).run(gatewayStatus, receiptNumber, je.id, approver.id, payment.id);
+
+    // Update invoice paid_amount if linked and not waiting gateway
+    if (payment.invoice_id && !isCardNeedingGateway && payment.direction === 'INBOUND') {
+      const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
+        | { id: number; total_amount: number; paid_amount: number }
+        | undefined;
+      if (inv) {
+        const newPaid = roundMoney(inv.paid_amount + payment.amount);
+        const newStatus = newPaid >= inv.total_amount ? 'PAID' : 'PARTIALLY_PAID';
+        db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
+      }
+    }
+
+    broadcastEvent(propertyId, 'PAYMENT_APPROVED', { paymentId: payment.id, bookingId: payment.booking_id });
+    return { paymentId: payment.id, receiptNumber, journalEntryId: je.id, gatewayStatus };
+  }
+
+  if (reqRow.operation_type === 'EXCEPTIONAL_DISCOUNT') {
+    const bookingId = Number(payload.bookingId || reqRow.booking_id);
+    const stayId = payload.stayId ? Number(payload.stayId) : null;
+    const discountAmount = roundMoney(reqRow.amount);
+
+    const discAccId = getAccountIdByRole(db, propertyId, 'EXP_DISCOUNT');
+    const guestArId = getAccountIdByRole(db, propertyId, 'GUEST_AR');
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: today,
+      sourceModule: 'APPROVALS',
+      sourceId: reqRow.id,
+      referenceNumber: reqRow.request_number,
+      description: `خصم استثنائي معتمد للحجز #${bookingId}: ${reqRow.reason}`,
+      createdBy: reqRow.requested_by,
+      approvedBy: approver.id,
+      lines: [
+        { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason },
+        { accountId: guestArId, debit: 0, credit: discountAmount, description: `Booking #${bookingId}`, partyType: 'GUEST', partyId: reqRow.guest_id }
+      ]
+    });
+
+    db.prepare(
+      `INSERT INTO folio_charges (
+        property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+        description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+      ) VALUES (?, ?, ?, ?, 'DISCOUNT', 'APPROVALS', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      propertyId,
+      bookingId,
+      stayId,
+      reqRow.guest_id,
+      String(reqRow.id),
+      `خصم استثنائي: ${reqRow.reason}`,
+      -discountAmount,
+      -discountAmount,
+      today,
+      je.id,
+      approver.id
+    );
+
+    return { bookingId, discountAmount, journalEntryId: je.id };
+  }
+
+  if (reqRow.operation_type === 'INVOICE_VOID') {
+    const invoiceId = Number(reqRow.entity_id);
+    db.prepare("UPDATE invoices SET status = 'VOIDED' WHERE id = ? AND property_id = ?").run(invoiceId, propertyId);
+    return { invoiceId, voided: true };
+  }
+
+  if (reqRow.operation_type === 'CASH_ADJUSTMENT') {
+    const cashBoxId = Number(reqRow.cash_box_id);
+    const direction = String(payload.direction || 'DECREASE');
+    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ?').get(cashBoxId) as { id: number; current_balance: number; account_id: number };
+    const signed = direction === 'INCREASE' ? reqRow.amount : -reqRow.amount;
+    const newBal = roundMoney(cb.current_balance + signed);
+    if (newBal < 0) throw new AccountingError('INSUFFICIENT_CASH', 'Cash box cannot go negative');
+
+    const varAcc = getAccountIdByRole(db, propertyId, 'EXP_WASTE');
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: today,
+      sourceModule: 'CASH',
+      sourceId: cashBoxId,
+      referenceNumber: reqRow.request_number,
+      description: `تسوية خزنة معتمدة: ${reqRow.reason}`,
+      createdBy: reqRow.requested_by,
+      approvedBy: approver.id,
+      lines:
+        signed > 0
+          ? [
+              { accountId: cb.account_id, debit: reqRow.amount, credit: 0 },
+              { accountId: varAcc, debit: 0, credit: reqRow.amount }
+            ]
+          : [
+              { accountId: varAcc, debit: reqRow.amount, credit: 0 },
+              { accountId: cb.account_id, debit: 0, credit: reqRow.amount }
+            ]
+    });
+
+    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBoxId);
+    db.prepare(
+      `INSERT INTO cash_box_transactions (
+        property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
+        payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
+      ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, 'CASH', 'APPROVAL', ?, ?, ?, ?, ?)`
+    ).run(propertyId, cashBoxId, reqRow.amount, signed, newBal, String(reqRow.id), reqRow.reason, je.id, reqRow.requested_by, approver.id);
+
+    return { cashBoxId, newBalance: newBal, journalEntryId: je.id };
+  }
+
+  return { approved: true };
+}

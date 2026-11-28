@@ -1,0 +1,75 @@
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import { initDatabase, runMigrations } from './db/connection.ts';
+import { ALL_MIGRATIONS } from './db/migrations/index.ts';
+import { seedDatabase } from './db/seed.ts';
+import { setupWebSocket } from './ws.ts';
+import { authRouter } from './routes/authRoutes.ts';
+import { pmsRouter } from './routes/pmsRoutes.ts';
+import { financeRouter } from './routes/financeRoutes.ts';
+import { opsRouter } from './routes/operationsRoutes.ts';
+import { ReservationError } from './services/reservationService.ts';
+import { ApprovalError } from './services/approvalService.ts';
+import { AccountingError } from './services/accountingService.ts';
+import { InventoryError } from './services/inventoryService.ts';
+
+export function createApp(options?: { dbPath?: string; seed?: boolean }) {
+  const db = initDatabase(options?.dbPath);
+  runMigrations(db, ALL_MIGRATIONS);
+  if (options?.seed !== false) {
+    seedDatabase(db);
+  }
+
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'Kelany Hotel Management System', time: new Date().toISOString() });
+  });
+
+  app.use('/api', authRouter);
+  app.use('/api', pmsRouter);
+  app.use('/api', financeRouter);
+  app.use('/api', opsRouter);
+
+  // Serve built frontend in production if dist/ exists
+  const distDir = path.resolve('./dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api|\/ws).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Global typed domain error handler
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    if (
+      err instanceof ReservationError ||
+      err instanceof ApprovalError ||
+      err instanceof AccountingError ||
+      err instanceof InventoryError
+    ) {
+      res.status(err.statusCode).json({ error: err.code, message: err.message });
+      return;
+    }
+    const status = (err as { statusCode?: number }).statusCode || 400;
+    res.status(status).json({ error: 'SERVER_ERROR', message: err.message || 'Unexpected error' });
+  });
+
+  return app;
+}
+
+const isMainModule =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+
+if (isMainModule) {
+  const port = Number(process.env.PORT || 3001);
+  const app = createApp();
+  const server = http.createServer(app);
+  setupWebSocket(server);
+  server.listen(port, () => {
+    console.log(`[Kelany HMS] Server running on http://localhost:${port}`);
+  });
+}

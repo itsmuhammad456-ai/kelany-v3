@@ -1,0 +1,530 @@
+import { Router } from 'express';
+import path from 'node:path';
+import fs from 'node:fs';
+import { createDatabaseBackup, getDb, withTransaction } from '../db/connection.ts';
+import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
+import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
+import { broadcastEvent } from '../ws.ts';
+
+export const authRouter = Router();
+
+authRouter.post('/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) {
+    res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Username and password are required' });
+    return;
+  }
+  const db = getDb();
+  const user = db
+    .prepare(
+      `SELECT u.*, r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
+       FROM users u JOIN roles r ON r.id = u.role_id
+       WHERE u.username = ? AND u.is_active = 1`
+    )
+    .get(String(username).trim()) as
+    | {
+        id: number;
+        property_id: number;
+        username: string;
+        password_hash: string;
+        full_name: string;
+        role_id: number;
+        role_code: string;
+        role_name_ar: string;
+        role_name_en: string;
+        department: string;
+        preferred_lang: string;
+      }
+    | undefined;
+
+  if (!user || !verifyPassword(String(password), user.password_hash)) {
+    res.status(401).json({ error: 'INVALID_LOGIN', message: 'Invalid username or password' });
+    return;
+  }
+
+  const token = generateToken();
+  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString().replace('T', ' ').slice(0, 19);
+
+  withTransaction(db, () => {
+    db.prepare(
+      `INSERT INTO user_sessions (token, user_id, property_id, ip_address, user_agent, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(token, user.id, user.property_id, req.ip || '', req.headers['user-agent'] || '', expiresAt);
+
+    db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
+    writeAuditLog(db, {
+      propertyId: user.property_id,
+      userId: user.id,
+      username: user.username,
+      action: 'LOGIN',
+      entityType: 'USER',
+      entityId: user.id,
+      ipAddress: req.ip || ''
+    });
+  });
+
+  const perms = db
+    .prepare('SELECT p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id WHERE rp.role_id = ?')
+    .all(user.role_id) as { code: string }[];
+
+  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(user.property_id);
+
+  res.json({
+    token,
+    user: {
+      id: user.id,
+      propertyId: user.property_id,
+      username: user.username,
+      fullName: user.full_name,
+      roleCode: user.role_code,
+      roleNameAr: user.role_name_ar,
+      roleNameEn: user.role_name_en,
+      department: user.department,
+      preferredLang: user.preferred_lang,
+      permissions: perms.map((p) => p.code)
+    },
+    property
+  });
+});
+
+authRouter.post('/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  db.prepare("UPDATE user_sessions SET revoked_at = datetime('now') WHERE token = ?").run(req.sessionToken!);
+  res.json({ ok: true });
+});
+
+authRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
+  res.json({ user: req.user, property });
+});
+
+authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = formatDateISO();
+  const monthPrefix = today.slice(0, 7);
+
+  const roomStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+         SUM(CASE WHEN status = 'OCCUPIED' THEN 1 ELSE 0 END) AS occupied,
+         SUM(CASE WHEN status = 'RESERVED' THEN 1 ELSE 0 END) AS reserved,
+         SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(pid) as Record<string, number>;
+
+  const arrivalsToday = (
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CONFIRMED'")
+      .get(pid, today) as { cnt: number }
+  ).cnt;
+
+  const departuresToday = (
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_IN'")
+      .get(pid, today) as { cnt: number }
+  ).cnt;
+
+  const revToday = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'REVENUE'`
+      )
+      .get(pid, today) as { amt: number }
+  ).amt;
+
+  const revMonth = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND substr(je.entry_date,1,7) = ? AND coa.account_type = 'REVENUE'`
+      )
+      .get(pid, monthPrefix) as { amt: number }
+  ).amt;
+
+  const expMonth = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND substr(je.entry_date,1,7) = ? AND coa.account_type = 'EXPENSE'`
+      )
+      .get(pid, monthPrefix) as { amt: number }
+  ).amt;
+
+  const pendingPayments = (
+    db
+      .prepare("SELECT COALESCE(SUM(amount), 0) AS amt, COUNT(*) AS cnt FROM payments WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
+      .get(pid) as { amt: number; cnt: number }
+  );
+
+  const pendingApprovalsCount = (
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
+      .get(pid) as { cnt: number }
+  ).cnt;
+
+  const receivables = (
+    db
+      .prepare(
+        `SELECT
+           COALESCE((SELECT SUM(total_amount) FROM folio_charges WHERE property_id = ? AND status = 'POSTED'), 0) -
+           COALESCE((SELECT SUM(amount) FROM payments WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'), 0) AS due`
+      )
+      .get(pid, pid) as { due: number }
+  ).due;
+
+  const fbSalesMonth = (
+    db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND substr(created_at,1,7) = ?")
+      .get(pid, monthPrefix) as { amt: number }
+  ).amt;
+
+  const laundrySalesMonth = (
+    db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND substr(received_date,1,7) = ?")
+      .get(pid, monthPrefix) as { amt: number }
+  ).amt;
+
+  const toursSalesMonth = (
+    db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND substr(tour_date,1,7) = ?")
+      .get(pid, monthPrefix) as { amt: number }
+  ).amt;
+
+  const cashTotal = (
+    db
+      .prepare('SELECT COALESCE(SUM(current_balance), 0) AS amt FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+      .get(pid) as { amt: number }
+  ).amt;
+
+  const inventoryValue = (
+    db
+      .prepare('SELECT COALESCE(SUM(quantity * avg_cost), 0) AS amt FROM stock_balances WHERE property_id = ?')
+      .get(pid) as { amt: number }
+  ).amt;
+
+  const lowStockCount = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM inventory_items ii
+         LEFT JOIN (SELECT item_id, SUM(quantity) AS qty FROM stock_balances WHERE property_id = ? GROUP BY item_id) sb ON sb.item_id = ii.id
+         WHERE ii.property_id = ? AND ii.is_active = 1 AND COALESCE(sb.qty, 0) <= ii.reorder_level`
+      )
+      .get(pid, pid) as { cnt: number }
+  ).cnt;
+
+  const openMaintenance = (
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM maintenance_requests WHERE property_id = ? AND status IN ('OPEN','IN_PROGRESS')")
+      .get(pid) as { cnt: number }
+  ).cnt;
+
+  const totalRooms = roomStats.total || 1;
+  const occupancyRate = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
+
+  const recentApprovals = db
+    .prepare(
+      `SELECT ar.*, u.full_name AS requester_name
+       FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
+       WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
+       ORDER BY ar.requested_at DESC LIMIT 8`
+    )
+    .all(pid);
+
+  const cashBoxes = db
+    .prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+    .all(pid);
+
+  res.json({
+    rooms: roomStats,
+    occupancyRate,
+    arrivalsToday,
+    departuresToday,
+    revenueToday: roundMoney(revToday),
+    revenueMonth: roundMoney(revMonth),
+    expensesMonth: roundMoney(expMonth),
+    netOperatingMonth: roundMoney(revMonth - expMonth),
+    receivables: roundMoney(Math.max(0, receivables)),
+    pendingPaymentsAmount: roundMoney(pendingPayments.amt),
+    pendingPaymentsCount: pendingPayments.cnt,
+    pendingApprovalsCount,
+    fbSalesMonth: roundMoney(fbSalesMonth),
+    laundrySalesMonth: roundMoney(laundrySalesMonth),
+    toursSalesMonth: roundMoney(toursSalesMonth),
+    cashTotal: roundMoney(cashTotal),
+    inventoryValue: roundMoney(inventoryValue),
+    lowStockCount,
+    openMaintenance,
+    recentApprovals,
+    cashBoxes
+  });
+});
+
+authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) {
+    res.json({ results: [] });
+    return;
+  }
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const perms = new Set(req.user!.permissions);
+  const like = `%${q}%`;
+  const results: Array<{ type: string; id: number; title: string; subtitle: string; route: string }> = [];
+
+  if (perms.has('guests.view')) {
+    const guests = db
+      .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (full_name LIKE ? OR full_name_ar LIKE ? OR phone LIKE ? OR id_number LIKE ?) LIMIT 5')
+      .all(pid, like, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string; phone: string; id_number: string }>;
+    for (const g of guests) {
+      results.push({ type: 'GUEST', id: g.id, title: g.full_name_ar || g.full_name, subtitle: `${g.phone} ${g.id_number}`, route: '/guests' });
+    }
+  }
+
+  if (perms.has('reservations.view')) {
+    const bks = db
+      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (b.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ?) LIMIT 5')
+      .all(pid, like, like, like) as Array<{ id: number; booking_number: string; status: string; full_name_ar: string; full_name: string }>;
+    for (const b of bks) {
+      results.push({ type: 'BOOKING', id: b.id, title: b.booking_number, subtitle: `${b.full_name_ar || b.full_name} (${b.status})`, route: '/reservations' });
+    }
+  }
+
+  if (perms.has('rooms.view')) {
+    const rms = db
+      .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND room_number LIKE ? LIMIT 5')
+      .all(pid, like) as Array<{ id: number; room_number: string; status: string }>;
+    for (const r of rms) {
+      results.push({ type: 'ROOM', id: r.id, title: `غرفة ${r.room_number}`, subtitle: r.status, route: '/rooms' });
+    }
+  }
+
+  if (perms.has('invoices.view')) {
+    const invs = db
+      .prepare('SELECT id, invoice_number, total_amount, status FROM invoices WHERE property_id = ? AND invoice_number LIKE ? LIMIT 5')
+      .all(pid, like) as Array<{ id: number; invoice_number: string; total_amount: number; status: string }>;
+    for (const i of invs) {
+      results.push({ type: 'INVOICE', id: i.id, title: i.invoice_number, subtitle: `${i.total_amount} (${i.status})`, route: '/accounting' });
+    }
+  }
+
+  if (perms.has('inventory.view')) {
+    const items = db
+      .prepare('SELECT id, sku, name_ar, name_en FROM inventory_items WHERE property_id = ? AND (sku LIKE ? OR name_ar LIKE ? OR name_en LIKE ? OR barcode LIKE ?) LIMIT 5')
+      .all(pid, like, like, like, like) as Array<{ id: number; sku: string; name_ar: string; name_en: string }>;
+    for (const it of items) {
+      results.push({ type: 'ITEM', id: it.id, title: it.name_ar, subtitle: it.sku, route: '/inventory' });
+    }
+  }
+
+  res.json({ results });
+});
+
+authRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const user = req.user!;
+  const rows = db
+    .prepare(
+      `SELECT * FROM notifications
+       WHERE property_id = ? AND (user_id = ? OR target_role_code = ? OR (user_id IS NULL AND target_role_code IS NULL))
+       ORDER BY created_at DESC LIMIT 40`
+    )
+    .all(user.propertyId, user.id, user.roleCode);
+  res.json({ notifications: rows });
+});
+
+authRouter.post('/notifications/read', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const user = req.user!;
+  const { id } = req.body || {};
+  if (id) {
+    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND property_id = ?').run(Number(id), user.propertyId);
+  } else {
+    db.prepare(
+      'UPDATE notifications SET is_read = 1 WHERE property_id = ? AND (user_id = ? OR target_role_code = ?)'
+    ).run(user.propertyId, user.id, user.roleCode);
+  }
+  res.json({ ok: true });
+});
+
+authRouter.get('/settings', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
+  res.json({ property });
+});
+
+authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  withTransaction(db, () => {
+    const before = db.prepare('SELECT * FROM properties WHERE id = ?').get(pid);
+    db.prepare(
+      `UPDATE properties SET
+         name_ar = COALESCE(?, name_ar),
+         name_en = COALESCE(?, name_en),
+         currency = COALESCE(?, currency),
+         tax_rate = COALESCE(?, tax_rate),
+         service_charge_rate = COALESCE(?, service_charge_rate),
+         check_in_time = COALESCE(?, check_in_time),
+         check_out_time = COALESCE(?, check_out_time),
+         address = COALESCE(?, address),
+         phone = COALESCE(?, phone),
+         email = COALESCE(?, email),
+         tax_number = COALESCE(?, tax_number),
+         require_gateway_settlement_for_card = COALESCE(?, require_gateway_settlement_for_card),
+         enable_separation_of_duties = COALESCE(?, enable_separation_of_duties),
+         allow_negative_stock = COALESCE(?, allow_negative_stock),
+         updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      b.name_ar ?? null,
+      b.name_en ?? null,
+      b.currency ?? null,
+      b.tax_rate !== undefined ? Number(b.tax_rate) : null,
+      b.service_charge_rate !== undefined ? Number(b.service_charge_rate) : null,
+      b.check_in_time ?? null,
+      b.check_out_time ?? null,
+      b.address ?? null,
+      b.phone ?? null,
+      b.email ?? null,
+      b.tax_number ?? null,
+      b.require_gateway_settlement_for_card !== undefined ? Number(b.require_gateway_settlement_for_card) : null,
+      b.enable_separation_of_duties !== undefined ? Number(b.enable_separation_of_duties) : null,
+      b.allow_negative_stock !== undefined ? Number(b.allow_negative_stock) : null,
+      pid
+    );
+    const after = db.prepare('SELECT * FROM properties WHERE id = ?').get(pid);
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'SETTINGS_UPDATED',
+      entityType: 'PROPERTY',
+      entityId: pid,
+      before,
+      after
+    });
+  });
+  broadcastEvent(pid, 'SETTINGS_CHANGED', {});
+  res.json({ property: db.prepare('SELECT * FROM properties WHERE id = ?').get(pid) });
+});
+
+authRouter.get('/admin/users', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const users = db
+    .prepare(
+      `SELECT u.id, u.username, u.full_name, u.email, u.phone, u.role_id, u.department, u.is_active, u.last_login_at,
+              r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
+       FROM users u JOIN roles r ON r.id = u.role_id WHERE u.property_id = ? ORDER BY u.id ASC`
+    )
+    .all(req.user!.propertyId);
+  const roles = db.prepare('SELECT * FROM roles ORDER BY id ASC').all();
+  res.json({ users, roles });
+});
+
+authRouter.post('/admin/users', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+  const { username, password, fullName, roleId, department, email, phone } = req.body || {};
+  if (!username || !password || !fullName || !roleId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'username, password, fullName, roleId are required' });
+    return;
+  }
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const pwdHash = hashPassword(String(password));
+  const result = withTransaction(db, () => {
+    const r = db
+      .prepare(
+        `INSERT INTO users (property_id, username, password_hash, full_name, role_id, department, email, phone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(pid, String(username).trim(), pwdHash, String(fullName), Number(roleId), department || 'general', email || '', phone || '');
+    const id = Number(r.lastInsertRowid);
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'USER_CREATED',
+      entityType: 'USER',
+      entityId: id,
+      after: { username, fullName, roleId }
+    });
+    return id;
+  });
+  res.status(201).json({ id: result });
+});
+
+authRouter.patch('/admin/users/:id', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const targetId = Number(req.params.id);
+  const { isActive, roleId, password, fullName } = req.body || {};
+  withTransaction(db, () => {
+    if (isActive !== undefined) {
+      db.prepare('UPDATE users SET is_active = ? WHERE id = ? AND property_id = ?').run(isActive ? 1 : 0, targetId, pid);
+    }
+    if (roleId !== undefined) {
+      db.prepare('UPDATE users SET role_id = ? WHERE id = ? AND property_id = ?').run(Number(roleId), targetId, pid);
+    }
+    if (fullName !== undefined) {
+      db.prepare('UPDATE users SET full_name = ? WHERE id = ? AND property_id = ?').run(String(fullName), targetId, pid);
+    }
+    if (password) {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND property_id = ?').run(hashPassword(String(password)), targetId, pid);
+    }
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'USER_UPDATED',
+      entityType: 'USER',
+      entityId: targetId,
+      after: { isActive, roleId, fullName }
+    });
+  });
+  res.json({ ok: true });
+});
+
+authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const logs = db
+    .prepare('SELECT * FROM audit_logs WHERE property_id = ? ORDER BY id DESC LIMIT 200')
+    .all(req.user!.propertyId);
+  res.json({ logs });
+});
+
+authRouter.get('/admin/backups', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const backups = db.prepare('SELECT * FROM backups WHERE property_id = ? ORDER BY id DESC LIMIT 50').all(req.user!.propertyId);
+  res.json({ backups });
+});
+
+authRouter.post('/admin/backups', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const dir = path.resolve(process.env.KELANY_BACKUP_DIR || './data/backups');
+  const fileName = `kelany-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.db`;
+  const fullPath = path.join(dir, fileName);
+  createDatabaseBackup(fullPath);
+  const stat = fs.statSync(fullPath);
+  const resIns = db
+    .prepare('INSERT INTO backups (property_id, file_name, file_path, size_bytes, created_by, notes) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(pid, fileName, fullPath, stat.size, req.user!.id, req.body?.notes || 'Manual backup');
+  res.status(201).json({ id: Number(resIns.lastInsertRowid), fileName, sizeBytes: stat.size });
+});

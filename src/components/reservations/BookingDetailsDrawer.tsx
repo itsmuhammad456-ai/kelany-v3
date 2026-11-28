@@ -1,0 +1,378 @@
+import React, { useEffect, useState } from 'react';
+import {
+  X, BedDouble, User, CreditCard, History, FileText, LogIn, LogOut,
+  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock
+} from 'lucide-react';
+import type { Lang, UserSession } from '../../types';
+import { apiFetch } from '../../lib/api';
+import { fmtMoney } from '../../i18n';
+import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow, type StaySummary } from './BookingCard';
+
+interface BookingDetailPayload {
+  booking: {
+    id: number;
+    booking_number: string;
+    status: string;
+    currency: string;
+    discount_type: string;
+    discount_value: number;
+    deposit_expected: number;
+    tax_exempt: number;
+    notes: string;
+    created_at: string;
+    full_name: string;
+    full_name_ar: string;
+    phone: string;
+    id_number: string;
+    nationality: string;
+    group_code?: string;
+    group_name?: string;
+  };
+  stays: Array<StaySummary & {
+    discount_amount: number;
+    subtotal_room: number;
+    tax_amount: number;
+    service_charge_amount: number;
+    guests: Array<{ id: number; guest_code: string; full_name: string; full_name_ar: string; phone: string; is_primary: number }>;
+  }>;
+  charges: Array<{ id: number; charge_type: string; description_ar: string; description_en: string; total_amount: number; charge_date: string }>;
+  payments: Array<{
+    id: number; payment_number: string; direction: string; payment_method: string;
+    amount: number; currency: string; status: string; gateway_status: string;
+    cash_box_name_ar: string; cash_box_name_en: string; notes: string; created_at: string;
+  }>;
+  history: Array<{ id: number; action: string; details: string; user_name: string; created_at: string }>;
+  financials: BookingRow['financials'];
+}
+
+interface BookingDetailsDrawerProps {
+  bookingId: number | null;
+  lang: Lang;
+  currency: string;
+  user: UserSession;
+  onClose: () => void;
+  onStayAction: (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => void;
+  onOpenPayment: (booking: BookingRow) => void;
+  onPrint: (booking: BookingRow) => void;
+  refreshKey?: number;
+}
+
+export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
+  bookingId, lang, currency, user, onClose, onStayAction, onOpenPayment, onPrint, refreshKey
+}) => {
+  const ar = lang === 'ar';
+  const [data, setData] = useState<BookingDetailPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState<'overview' | 'stays' | 'finance' | 'history'>('overview');
+
+  const perms = new Set(user.permissions);
+  const canOperate = perms.has('frontdesk.operate');
+  const canEdit = perms.has('reservations.edit');
+  const canCancel = perms.has('reservations.cancel');
+  const canPay = perms.has('payments.record');
+
+  useEffect(() => {
+    if (!bookingId) { setData(null); return; }
+    setLoading(true);
+    apiFetch<BookingDetailPayload>(`/api/reservations/bookings/${bookingId}`)
+      .then(setData)
+      .catch(() => setData(null))
+      .finally(() => setLoading(false));
+  }, [bookingId, refreshKey]);
+
+  if (!bookingId) return null;
+
+  const asBookingRow = (): BookingRow | null => {
+    if (!data) return null;
+    return {
+      ...data.booking,
+      stays: data.stays,
+      financials: data.financials
+    };
+  };
+
+  const sm = data ? (BOOKING_STATUS_META[data.booking.status] || BOOKING_STATUS_META.CONFIRMED) : BOOKING_STATUS_META.CONFIRMED;
+  const totalRoomSum = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + x.total_room_amount, 0) : 0;
+  const totalTax = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.tax_amount || 0), 0) : 0;
+  const totalSvc = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.service_charge_amount || 0), 0) : 0;
+  const totalSub = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.subtotal_room || 0), 0) : 0;
+
+  return (
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex justify-end">
+      <div className="bg-white dark:bg-slate-900 w-full max-w-2xl h-full flex flex-col shadow-2xl border-s border-slate-200 dark:border-slate-800">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          {data ? (
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="font-extrabold text-base text-slate-900 dark:text-white truncate">
+                  {data.booking.full_name_ar || data.booking.full_name}
+                </h3>
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${sm.cls}`}>
+                  {ar ? sm.ar : sm.en}
+                </span>
+              </div>
+              <div className="text-xs text-slate-500 font-mono mt-0.5">
+                {data.booking.booking_number} • {data.booking.created_at.slice(0, 10)}
+              </div>
+            </div>
+          ) : (
+            <div className="font-bold text-sm">{ar ? 'تفاصيل الحجز' : 'Booking Details'}</div>
+          )}
+          <div className="flex items-center gap-2">
+            {data && (
+              <>
+                {canPay && data.booking.status !== 'CANCELLED' && (
+                  <button onClick={() => { const b = asBookingRow(); if (b) onOpenPayment(b); }} className="btn-xs btn-green flex items-center gap-1">
+                    <CreditCard className="w-3.5 h-3.5" /> {ar ? 'دفعة' : 'Pay'}
+                  </button>
+                )}
+                <button onClick={() => { const b = asBookingRow(); if (b) onPrint(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                  <Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}
+                </button>
+              </>
+            )}
+            <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-tabs */}
+        <div className="px-5 pt-2 border-b border-slate-200 dark:border-slate-800 flex gap-4 text-xs font-bold overflow-x-auto">
+          {[
+            { id: 'overview', label: ar ? 'الملخص والنزلاء' : 'Summary & Guests', icon: User },
+            { id: 'stays', label: ar ? `الغرف (${data?.stays.length || 0})` : `Rooms (${data?.stays.length || 0})`, icon: BedDouble },
+            { id: 'finance', label: ar ? 'الحساب والدفعات' : 'Billing & Payments', icon: CreditCard },
+            { id: 'history', label: ar ? 'سجل العمليات' : 'Audit Log', icon: History }
+          ].map(tItem => {
+            const Icon = tItem.icon;
+            const active = tab === tItem.id;
+            return (
+              <button
+                key={tItem.id}
+                onClick={() => setTab(tItem.id as typeof tab)}
+                className={`pb-2.5 flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                  active ? 'border-blue-600 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" /> {tItem.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Content */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {loading || !data ? (
+            <div className="py-12 text-center text-xs text-slate-500">{ar ? 'جاري التحميل...' : 'Loading...'}</div>
+          ) : (
+            <>
+              {tab === 'overview' && (
+                <div className="space-y-4">
+                  {/* Quick financial banner */}
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                      <div className="text-[11px] text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div>
+                      <div className="font-extrabold text-sm text-slate-900 dark:text-white">{fmtMoney(Math.max(data.financials.totalCharges + data.financials.plannedUnpostedRoomAmount, totalRoomSum), currency)}</div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800">
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400">{ar ? 'المدفوع' : 'Paid'}</div>
+                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(data.financials.approvedCollected, currency)}</div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800">
+                      <div className="text-[11px] text-rose-700 dark:text-rose-400">{ar ? 'المتبقي' : 'Balance Due'}</div>
+                      <div className="font-extrabold text-sm text-rose-700 dark:text-rose-300">{fmtMoney(data.financials.balanceDue, currency)}</div>
+                    </div>
+                  </div>
+
+                  {/* Guest card */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                    <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <User className="w-4 h-4 text-blue-500" /> {ar ? 'بيانات النزيل الرئيسي' : 'Primary Guest'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-slate-600 dark:text-slate-300">
+                      <div><span className="text-slate-400">{ar ? 'الاسم:' : 'Name:'}</span> <strong>{data.booking.full_name_ar || data.booking.full_name}</strong></div>
+                      <div><span className="text-slate-400">{ar ? 'الهاتف:' : 'Phone:'}</span> <strong dir="ltr">{data.booking.phone || '—'}</strong></div>
+                      <div><span className="text-slate-400">{ar ? 'رقم الهوية:' : 'ID:'}</span> <strong>{data.booking.id_number || '—'}</strong></div>
+                      <div><span className="text-slate-400">{ar ? 'الجنسية:' : 'Nationality:'}</span> <strong>{data.booking.nationality || '—'}</strong></div>
+                    </div>
+                  </div>
+
+                  {/* Booking Metadata */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                    <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-indigo-500" /> {ar ? 'معلومات الحجز' : 'Booking Metadata'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-slate-600 dark:text-slate-300">
+                      <div><span className="text-slate-400">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{data.booking.currency || currency}</strong></div>
+                      <div><span className="text-slate-400">{ar ? 'إعفاء ضريبي:' : 'Tax Exempt:'}</span> <strong>{data.booking.tax_exempt ? (ar ? 'نعم' : 'Yes') : (ar ? 'لا' : 'No')}</strong></div>
+                      {data.booking.group_code && (
+                        <div className="col-span-2 flex items-center gap-1">
+                          <Layers className="w-3.5 h-3.5 text-indigo-500" />
+                          <span>{ar ? 'المجموعة:' : 'Group:'} <strong>{data.booking.group_name} ({data.booking.group_code})</strong></span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Notes */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5 text-xs">
+                    <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 text-amber-500" /> {ar ? 'الطلبات الخاصة والملاحظات' : 'Special Requests & Notes'}
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                      {data.booking.notes || (ar ? 'لا توجد ملاحظات مسجلة.' : 'No notes recorded.')}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {tab === 'stays' && (
+                <div className="space-y-3">
+                  {data.stays.map(st => {
+                    const sMeta = STAY_STATUS_META[st.status] || STAY_STATUS_META.CONFIRMED;
+                    const bkRow = asBookingRow()!;
+                    return (
+                      <div key={st.id} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-sm">#{st.room_number} — {ar ? st.room_type_name_ar : (st.room_type_name_en || st.room_type_name_ar)}</div>
+                            <div className="text-[11px] text-slate-500 font-mono">{st.stay_number} • {st.meal_plan}</div>
+                          </div>
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${sMeta.cls}`}>{ar ? sMeta.ar : sMeta.en}</span>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 bg-slate-50 dark:bg-slate-800/50 rounded-lg p-2.5 text-[11px]">
+                          <div><span className="text-slate-400 block">{ar ? 'الوصول' : 'Check-in'}</span><strong>{st.check_in_date}</strong></div>
+                          <div><span className="text-slate-400 block">{ar ? 'المغادرة' : 'Check-out'}</span><strong>{st.check_out_date}</strong></div>
+                          <div><span className="text-slate-400 block">{ar ? 'الإجمالي' : 'Total'}</span><strong>{fmtMoney(st.total_room_amount, currency)}</strong></div>
+                        </div>
+
+                        {st.guests && st.guests.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {st.guests.map(g => (
+                              <span key={g.id} className="px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 text-[11px]">
+                                {g.full_name_ar || g.full_name} {g.is_primary ? (ar ? '(رئيسي)' : '(Primary)') : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                          {canOperate && st.status === 'CONFIRMED' && (
+                            <button onClick={() => onStayAction(bkRow, st, 'checkin')} className="btn-xs btn-green flex items-center gap-1">
+                              <LogIn className="w-3.5 h-3.5" /> {ar ? 'تسجيل وصول' : 'Check-in'}
+                            </button>
+                          )}
+                          {canOperate && st.status === 'CHECKED_IN' && (
+                            <button onClick={() => onStayAction(bkRow, st, 'checkout')} className="btn-xs bg-blue-600 text-white flex items-center gap-1">
+                              <LogOut className="w-3.5 h-3.5" /> {ar ? 'تسجيل مغادرة' : 'Check-out'}
+                            </button>
+                          )}
+                          {canEdit && !['CHECKED_OUT', 'CANCELLED'].includes(st.status) && (
+                            <button onClick={() => onStayAction(bkRow, st, 'edit')} className="btn-xs bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 flex items-center gap-1">
+                              <Edit3 className="w-3.5 h-3.5" /> {ar ? 'تعديل / تمديد' : 'Modify'}
+                            </button>
+                          )}
+                          {canCancel && st.status === 'CONFIRMED' && (
+                            <button onClick={() => onStayAction(bkRow, st, 'cancel')} className="btn-xs bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300 flex items-center gap-1">
+                              <XCircle className="w-3.5 h-3.5" /> {ar ? 'إلغاء الغرفة' : 'Cancel Stay'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {tab === 'finance' && (
+                <div className="space-y-4 text-xs">
+                  {/* Pricing breakdown */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="font-bold text-sm">{ar ? 'الأسعار والضرائب والخصومات' : 'Rates, Taxes & Discounts'}</div>
+                    <div className="space-y-1.5 text-slate-600 dark:text-slate-300">
+                      <div className="flex justify-between"><span>{ar ? 'إجمالي الإقامة قبل الضريبة' : 'Room Subtotal'}</span><strong>{fmtMoney(totalSub, currency)}</strong></div>
+                      <div className="flex justify-between"><span>{ar ? 'رسم الخدمة' : 'Service Charge'}</span><strong>{fmtMoney(totalSvc, currency)}</strong></div>
+                      <div className="flex justify-between"><span>{ar ? 'الضريبة' : 'VAT / Tax'}</span><strong>{fmtMoney(totalTax, currency)}</strong></div>
+                      {data.booking.discount_value > 0 && (
+                        <div className="flex justify-between text-emerald-600">
+                          <span>{ar ? `الخصم (${data.booking.discount_type})` : `Discount (${data.booking.discount_type})`}</span>
+                          <strong>-{data.booking.discount_value}{data.booking.discount_type === 'PERCENT' ? '%' : ` ${currency}`}</strong>
+                        </div>
+                      )}
+                      <div className="flex justify-between pt-2 border-t border-slate-200 dark:border-slate-700 font-bold text-sm text-slate-900 dark:text-white">
+                        <span>{ar ? 'إجمالي الغرف' : 'Total Rooms'}</span><span>{fmtMoney(totalRoomSum, currency)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Payments */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-sm">{ar ? 'الدفعات وتوزيع العملات' : 'Payments & Currencies'}</span>
+                      {canPay && data.booking.status !== 'CANCELLED' && (
+                        <button onClick={() => { const b = asBookingRow(); if (b) onOpenPayment(b); }} className="btn-xs btn-green">
+                          + {ar ? 'إضافة دفعة' : 'Add Payment'}
+                        </button>
+                      )}
+                    </div>
+                    {data.payments.length === 0 ? (
+                      <div className="text-slate-500 text-center py-4">{ar ? 'لا توجد دفعات مسجلة' : 'No payments recorded'}</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {data.payments.map(p => (
+                          <div key={p.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-bold flex items-center gap-1.5">
+                                <span className="font-mono">{p.payment_number}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[10px]">{p.payment_method}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 text-[10px]">{p.currency}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">{ar ? p.cash_box_name_ar : p.cash_box_name_en} • {p.notes}</div>
+                            </div>
+                            <div className="text-end shrink-0">
+                              <div className="font-bold text-sm">{fmtMoney(p.amount, currency)}</div>
+                              <div className={`text-[10px] font-bold flex items-center justify-end gap-1 ${
+                                p.status === 'APPROVED' ? 'text-emerald-600' : p.status === 'REJECTED' ? 'text-rose-600' : 'text-amber-600'
+                              }`}>
+                                {p.status === 'APPROVED' ? <CheckCircle2 className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
+                                {p.status}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'history' && (
+                <div className="space-y-2 text-xs">
+                  {data.history.length === 0 ? (
+                    <div className="text-center text-slate-500 py-8">{ar ? 'لا يوجد سجل عمليات' : 'No audit history'}</div>
+                  ) : (
+                    data.history.map(h => (
+                      <div key={h.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+                        <div>
+                          <div className="font-bold text-slate-800 dark:text-slate-100">{h.action}</div>
+                          <div className="text-slate-500 mt-0.5">{h.details}</div>
+                        </div>
+                        <div className="text-end text-[11px] text-slate-400 shrink-0">
+                          <div>{h.user_name || 'System'}</div>
+                          <div>{h.created_at}</div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

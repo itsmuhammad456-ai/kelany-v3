@@ -1,0 +1,207 @@
+import React, { useEffect, useState } from 'react';
+import { Users, Plus, GitMerge, MessageSquarePlus } from 'lucide-react';
+import type { Lang, UserSession } from '../types';
+import { apiFetch } from '../lib/api';
+
+interface GuestRow {
+  id: number;
+  guest_code: string;
+  full_name: string;
+  full_name_ar: string;
+  document_type: string;
+  id_number: string;
+  nationality: string;
+  phone: string;
+  email: string;
+  vip_level: string;
+  total_stays: number;
+}
+
+export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number }> = ({ lang, user, refreshSignal }) => {
+  const [guests, setGuests] = useState<GuestRow[]>([]);
+  const [q, setQ] = useState('');
+  const [selected, setSelected] = useState<{ guest: GuestRow; stays: Array<{ id: number; booking_number: string; room_number: string; check_in_date: string; check_out_date: string; status: string }>; notes: Array<{ id: number; note_type: string; title: string; details: string; created_at: string }>; payments: Array<{ id: number; payment_number: string; amount: number; status: string }> } | null>(null);
+
+  const [fullNameAr, setFullNameAr] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [idNumber, setIdNumber] = useState('');
+  const [nationality, setNationality] = useState('Egyptian');
+  const [phone, setPhone] = useState('');
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteType, setNoteType] = useState('NOTE');
+
+  const [mergeSrc, setMergeSrc] = useState('');
+  const [mergeTgt, setMergeTgt] = useState('');
+  const [mergeReason, setMergeReason] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const canMerge = user.permissions.includes('guests.merge');
+
+  const load = async () => {
+    const res = await apiFetch<{ guests: GuestRow[] }>(`/api/guests?q=${encodeURIComponent(q)}`);
+    setGuests(res.guests);
+  };
+
+  useEffect(() => {
+    load();
+  }, [q, refreshSignal]);
+
+  const openDetail = async (id: number) => {
+    const res = await apiFetch<NonNullable<typeof selected>>(`/api/guests/${id}`);
+    setSelected(res);
+  };
+
+  const createGuest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await apiFetch('/api/guests', {
+        method: 'POST',
+        body: JSON.stringify({ fullName: fullName || fullNameAr, fullNameAr, idNumber, nationality, phone })
+      });
+      setFullName('');
+      setFullNameAr('');
+      setIdNumber('');
+      setPhone('');
+      load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+
+  const addNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selected) return;
+    await apiFetch(`/api/guests/${selected.guest.id}/notes`, {
+      method: 'POST',
+      body: JSON.stringify({ noteType, title: noteTitle })
+    });
+    setNoteTitle('');
+    openDetail(selected.guest.id);
+  };
+
+  const doMerge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await apiFetch('/api/guests/merge', {
+        method: 'POST',
+        body: JSON.stringify({ sourceGuestId: Number(mergeSrc), targetGuestId: Number(mergeTgt), reason: mergeReason })
+      });
+      setMsg(lang === 'ar' ? 'تم دمج ملفات النزلاء بنجاح' : 'Guest profiles merged');
+      setMergeReason('');
+      load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Users className="w-5 h-5 text-amber-500" />
+          <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'ملفات النزلاء وCRM' : 'Guests CRM & Profiles'}</h2>
+        </div>
+        <input
+          type="text"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder={lang === 'ar' ? 'بحث بالاسم، الهوية، الهاتف...' : 'Search name, ID, phone...'}
+          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-64"
+        />
+      </div>
+
+      {msg && <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold">{msg}</div>}
+
+      <form onSubmit={createGuest} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
+        <input type="text" value={fullNameAr} onChange={(e) => setFullNameAr(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالعربية' : 'Arabic Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" required />
+        <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالإنجليزية' : 'English Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <input type="text" value={idNumber} onChange={(e) => setIdNumber(e.target.value)} placeholder={lang === 'ar' ? 'رقم الهوية / الجواز' : 'ID / Passport #'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <input type="text" value={nationality} onChange={(e) => setNationality(e.target.value)} placeholder={lang === 'ar' ? 'الجنسية' : 'Nationality'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={lang === 'ar' ? 'الهاتف' : 'Phone'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <button className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1">
+          <Plus className="w-3.5 h-3.5" /> {lang === 'ar' ? 'إضافة نزيل' : 'Add Guest'}
+        </button>
+      </form>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className={`${selected ? 'lg:col-span-7' : 'lg:col-span-12'} bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto`}>
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-800/70">
+              <tr>
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'الكود' : 'Code'}</th>
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'الاسم' : 'Name'}</th>
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'الهوية' : 'ID Number'}</th>
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'الهاتف' : 'Phone'}</th>
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'الإقامات' : 'Stays'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {guests.map((g) => (
+                <tr key={g.id} onClick={() => openDetail(g.id)} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <td className="p-2.5 font-mono font-bold">{g.guest_code}</td>
+                  <td className="p-2.5 font-semibold">{g.full_name_ar || g.full_name}</td>
+                  <td className="p-2.5 font-mono">{g.id_number}</td>
+                  <td className="p-2.5">{g.phone}</td>
+                  <td className="p-2.5">{g.total_stays}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {selected && (
+          <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
+            <div className="flex justify-between items-center border-b pb-2">
+              <div>
+                <div className="font-extrabold text-sm">{selected.guest.full_name_ar || selected.guest.full_name}</div>
+                <div className="text-slate-500">{selected.guest.guest_code} • {selected.guest.nationality} • {selected.guest.id_number}</div>
+              </div>
+              <button onClick={() => setSelected(null)} className="px-2 py-1 rounded border">✕</button>
+            </div>
+            <div className="font-bold">{lang === 'ar' ? 'الإقامات السابقة والحالية:' : 'Stays History:'}</div>
+            {selected.stays.map((s) => (
+              <div key={s.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between">
+                <span>{s.booking_number} — #{s.room_number}</span>
+                <span>{s.check_in_date} → {s.check_out_date} ({s.status})</span>
+              </div>
+            ))}
+            <form onSubmit={addNote} className="flex gap-2 pt-2">
+              <select value={noteType} onChange={(e) => setNoteType(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800">
+                <option value="NOTE">NOTE</option>
+                <option value="PREFERENCE">PREFERENCE</option>
+                <option value="COMPLAINT">COMPLAINT</option>
+                <option value="REQUEST">REQUEST</option>
+              </select>
+              <input type="text" value={noteTitle} onChange={(e) => setNoteTitle(e.target.value)} placeholder={lang === 'ar' ? 'إضافة ملاحظة أو شكوى أو تفضيل...' : 'Add note/complaint...'} className="flex-1 px-2 py-1 rounded border bg-white dark:bg-slate-800" required />
+              <button className="px-2.5 py-1 rounded bg-slate-900 text-white flex items-center gap-1"><MessageSquarePlus className="w-3.5 h-3.5" /></button>
+            </form>
+            {selected.notes.map((n) => (
+              <div key={n.id} className="p-2 rounded border border-slate-200 dark:border-slate-700">
+                <span className="font-bold text-amber-600">[{n.note_type}]</span> {n.title}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {canMerge && (
+        <form onSubmit={doMerge} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-center gap-2 text-xs">
+          <GitMerge className="w-4 h-4 text-rose-500" />
+          <span className="font-bold">{lang === 'ar' ? 'دمج ملفات مكررة (صلاحية خاصة):' : 'Merge Duplicate Profiles:'}</span>
+          <select value={mergeSrc} onChange={(e) => setMergeSrc(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required>
+            <option value="">{lang === 'ar' ? 'الملف المكرر (المصدر)' : 'Source Duplicate'}</option>
+            {guests.map((g) => <option key={g.id} value={g.id}>{g.guest_code} — {g.full_name_ar}</option>)}
+          </select>
+          <select value={mergeTgt} onChange={(e) => setMergeTgt(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required>
+            <option value="">{lang === 'ar' ? 'الملف الأساسي (الهدف)' : 'Target Primary'}</option>
+            {guests.map((g) => <option key={g.id} value={g.id}>{g.guest_code} — {g.full_name_ar}</option>)}
+          </select>
+          <input type="text" value={mergeReason} onChange={(e) => setMergeReason(e.target.value)} placeholder={lang === 'ar' ? 'سبب الدمج' : 'Merge reason'} className="px-2.5 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+          <button className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{lang === 'ar' ? 'تنفيذ الدمج' : 'Merge'}</button>
+        </form>
+      )}
+    </div>
+  );
+};

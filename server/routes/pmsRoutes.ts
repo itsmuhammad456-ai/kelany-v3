@@ -1,0 +1,944 @@
+import { Router } from 'express';
+import multer from 'multer';
+import path from 'node:path';
+import fs from 'node:fs';
+import { getDb, withTransaction } from '../db/connection.ts';
+import { formatDateISO } from '../utils/crypto.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
+import {
+  calculateStayPricing,
+  checkInStay,
+  checkOutStay,
+  checkRoomOverlap,
+  createBooking,
+  getAvailableRooms,
+  getBookingFinancialSummary,
+  ReservationError,
+  syncBookingStatus,
+  updateStayDatesOrRoom
+} from '../services/reservationService.ts';
+import { nextSequenceNumber } from '../services/accountingService.ts';
+import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
+import { broadcastEvent } from '../ws.ts';
+
+const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
+const upload = multer({
+  dest: path.join(uploadDir, 'ocr'),
+  limits: { fileSize: 10 * 1024 * 1024 }
+});
+
+export const pmsRouter = Router();
+
+// ===== ROOMS & PROPERTY STRUCTURE =====
+pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const buildings = db.prepare('SELECT * FROM buildings WHERE property_id = ?').all(pid);
+  const floors = db.prepare('SELECT * FROM floors WHERE property_id = ? ORDER BY building_id, floor_number').all(pid);
+  const roomTypes = db.prepare('SELECT * FROM room_types WHERE property_id = ?').all(pid);
+  const ratePlans = db.prepare('SELECT * FROM rate_plans WHERE property_id = ? AND is_active = 1').all(pid);
+  const bookingSources = db.prepare('SELECT * FROM booking_sources WHERE property_id = ? AND is_active = 1').all(pid);
+  const corporateAccounts = db.prepare('SELECT * FROM corporate_accounts WHERE property_id = ? AND is_active = 1').all(pid);
+  res.json({ buildings, floors, roomTypes, ratePlans, bookingSources, corporateAccounts });
+});
+
+pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const rooms = db
+    .prepare(
+      `SELECT r.*, rt.code AS room_type_code, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              rt.base_rate, rt.max_adults, rt.max_children,
+              b.name_ar AS building_name_ar, b.name_en AS building_name_en,
+              f.name_ar AS floor_name_ar, f.name_en AS floor_name_en,
+              (SELECT g.full_name_ar || ' (' || bk.booking_number || ')'
+               FROM stays s
+               JOIN bookings bk ON bk.id = s.booking_id
+               JOIN guests g ON g.id = bk.primary_guest_id
+               WHERE s.room_id = r.id AND s.status = 'CHECKED_IN' LIMIT 1) AS current_guest_info
+       FROM rooms r
+       JOIN room_types rt ON rt.id = r.room_type_id
+       JOIN buildings b ON b.id = r.building_id
+       JOIN floors f ON f.id = r.floor_id
+       WHERE r.property_id = ? AND r.is_active = 1
+       ORDER BY r.room_number ASC`
+    )
+    .all(pid);
+  res.json({ rooms });
+});
+
+pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes } = req.body || {};
+  if (!buildingId || !floorId || !roomTypeId || !roomNumber) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Missing required room fields' });
+    return;
+  }
+  const r = db
+    .prepare(
+      `INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, base_rate_override, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(pid, Number(buildingId), Number(floorId), Number(roomTypeId), String(roomNumber).trim(), baseRateOverride ?? null, notes || '');
+  broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: Number(r.lastInsertRowid) });
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manage', 'housekeeping.operate', 'maintenance.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const roomId = Number(req.params.id);
+  const { status, reason } = req.body || {};
+  const allowed = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'];
+  if (!allowed.includes(status)) {
+    res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid room status' });
+    return;
+  }
+  withTransaction(db, () => {
+    const rm = db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
+    if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
+    db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, roomId);
+    db.prepare(
+      'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(pid, roomId, rm.status, status, reason || 'Manual update', req.user!.id);
+  });
+  broadcastEvent(pid, 'ROOMS_CHANGED', { roomId, status });
+  res.json({ ok: true, status });
+});
+
+pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { code, nameAr, nameEn, baseRate, maxAdults, maxChildren } = req.body || {};
+  const r = db
+    .prepare(
+      'INSERT INTO room_types (property_id, code, name_ar, name_en, base_rate, max_adults, max_children) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(pid, code, nameAr, nameEn, Number(baseRate || 0), Number(maxAdults || 2), Number(maxChildren || 1));
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+// ===== GUESTS & CRM =====
+pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const q = String(req.query.q || '').trim();
+  const like = `%${q}%`;
+  const guests = db
+    .prepare(
+      `SELECT g.*,
+              (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays
+       FROM guests g
+       WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
+         AND (? = '' OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.id_number LIKE ? OR g.phone LIKE ? OR g.email LIKE ?)
+       ORDER BY g.id DESC LIMIT 100`
+    )
+    .all(pid, q, like, like, like, like, like);
+  res.json({ guests });
+});
+
+pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const gid = Number(req.params.id);
+  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid);
+  if (!guest) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    return;
+  }
+  const stays = db
+    .prepare(
+      `SELECT s.*, r.room_number, bk.booking_number
+       FROM stays s
+       JOIN stay_guests sg ON sg.stay_id = s.id
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings bk ON bk.id = s.booking_id
+       WHERE sg.guest_id = ? AND s.property_id = ?
+       ORDER BY s.check_in_date DESC`
+    )
+    .all(gid, pid);
+  const notes = db.prepare('SELECT * FROM guest_notes WHERE guest_id = ? ORDER BY created_at DESC').all(gid);
+  const payments = db
+    .prepare('SELECT * FROM payments WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC')
+    .all(gid, pid);
+  res.json({ guest, stays, notes, payments });
+});
+
+pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  if (!b.fullName && !b.fullNameAr) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Guest name is required' });
+    return;
+  }
+  // Duplicate prevention check by ID number or phone
+  if (b.idNumber) {
+    const dup = db
+      .prepare('SELECT id, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+      .get(pid, String(b.idNumber).trim());
+    if (dup && !b.forceCreate) {
+      res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'Guest with same ID number already exists', existingGuest: dup });
+      return;
+    }
+  }
+  const code = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+  const r = db
+    .prepare(
+      `INSERT INTO guests (
+        property_id, guest_code, full_name, full_name_ar, document_type, id_number, nationality,
+        date_of_birth, id_issue_date, id_expiry_date, phone, email, address, company_id, vip_level, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      pid,
+      code,
+      b.fullName || b.fullNameAr,
+      b.fullNameAr || b.fullName,
+      b.documentType || 'NATIONAL_ID',
+      b.idNumber || '',
+      b.nationality || '',
+      b.dateOfBirth || '',
+      b.idIssueDate || '',
+      b.idExpiryDate || '',
+      b.phone || '',
+      b.email || '',
+      b.address || '',
+      b.companyId ?? null,
+      b.vipLevel || 'STANDARD',
+      req.user!.id
+    );
+  const guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
+  res.status(201).json({ guest });
+});
+
+pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const gid = Number(req.params.id);
+  const { noteType, title, details } = req.body || {};
+  const r = db
+    .prepare('INSERT INTO guest_notes (property_id, guest_id, note_type, title, details, created_by) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(req.user!.propertyId, gid, noteType || 'NOTE', title || 'Note', details || '', req.user!.id);
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { sourceGuestId, targetGuestId, reason } = req.body || {};
+  if (!sourceGuestId || !targetGuestId || sourceGuestId === targetGuestId || !reason) {
+    res.status(400).json({ error: 'INVALID_MERGE', message: 'Distinct sourceGuestId, targetGuestId, and reason are required' });
+    return;
+  }
+  withTransaction(db, () => {
+    const src = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(sourceGuestId), pid);
+    const tgt = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(targetGuestId), pid);
+    if (!src || !tgt) throw new ReservationError('NOT_FOUND', 'Guest not found', 404);
+
+    db.prepare('UPDATE bookings SET primary_guest_id = ? WHERE primary_guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    db.prepare('UPDATE OR IGNORE stay_guests SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    db.prepare('DELETE FROM stay_guests WHERE guest_id = ?').run(Number(sourceGuestId));
+    db.prepare('UPDATE payments SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    db.prepare('UPDATE guest_notes SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    db.prepare('UPDATE ocr_documents SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    db.prepare('UPDATE guests SET merged_into_guest_id = ? WHERE id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+
+    db.prepare(
+      'INSERT INTO guest_merge_logs (property_id, source_guest_id, target_guest_id, merged_by, reason, snapshot_json) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(pid, Number(sourceGuestId), Number(targetGuestId), req.user!.id, String(reason), JSON.stringify(src));
+
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'GUEST_MERGED',
+      entityType: 'GUEST',
+      entityId: targetGuestId,
+      reason: String(reason),
+      before: src
+    });
+  });
+  res.json({ ok: true });
+});
+
+// ===== OCR DOCUMENTS =====
+pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.approve'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const canViewPii = req.user!.permissions.includes('ocr.view_pii');
+  const docs = db
+    .prepare(
+      `SELECT o.*, u1.full_name AS scanned_by_name, u2.full_name AS approved_by_name
+       FROM ocr_documents o
+       JOIN users u1 ON u1.id = o.scanned_by
+       LEFT JOIN users u2 ON u2.id = o.approved_by
+       WHERE o.property_id = ? ORDER BY o.created_at DESC LIMIT 50`
+    )
+    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+
+  const sanitized = docs.map((d) => ({
+    ...d,
+    image_url: canViewPii ? `/api/ocr/image/${d.id}` : null
+  }));
+  res.json({ documents: sanitized, canViewPii });
+});
+
+pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const doc = db
+    .prepare('SELECT image_path FROM ocr_documents WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { image_path: string } | undefined;
+  if (!doc || !fs.existsSync(doc.image_path)) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'OCR image not found' });
+    return;
+  }
+  res.sendFile(path.resolve(doc.image_path));
+});
+
+pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.single('image'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const file = req.file;
+  const simulatedRawText = typeof req.body?.rawTextOverride === 'string' ? req.body.rawTextOverride : '';
+
+  if (!file && !simulatedRawText) {
+    res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an ID/Passport image to scan' });
+    return;
+  }
+
+  let extraction;
+  let storedPath = file ? file.path : path.join(uploadDir, 'ocr', `text-${Date.now()}.txt`);
+  if (!file && simulatedRawText) {
+    fs.mkdirSync(path.dirname(storedPath), { recursive: true });
+    fs.writeFileSync(storedPath, simulatedRawText, 'utf8');
+    extraction = parseArabicOrEnglishIdText(simulatedRawText, [82, 85, 88], 85);
+  } else {
+    extraction = await runDocumentOcr(storedPath);
+  }
+
+  // Duplicate check against existing guests
+  const idNum = extraction.fields.idNumber.value;
+  const duplicateGuest = idNum
+    ? db
+        .prepare('SELECT id, guest_code, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+        .get(pid, idNum)
+    : null;
+
+  const ins = db
+    .prepare(
+      `INSERT INTO ocr_documents (
+        property_id, booking_id, document_type, image_path, raw_text, extracted_json,
+        confidence_json, overall_confidence, status, requires_human_review, scanned_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', 1, ?)`
+    )
+    .run(
+      pid,
+      req.body?.bookingId ? Number(req.body.bookingId) : null,
+      extraction.documentType,
+      storedPath,
+      extraction.rawText,
+      JSON.stringify(extraction.fields),
+      JSON.stringify({
+        fullName: extraction.fields.fullName.confidence,
+        idNumber: extraction.fields.idNumber.confidence,
+        nationality: extraction.fields.nationality.confidence,
+        dateOfBirth: extraction.fields.dateOfBirth.confidence,
+        issueDate: extraction.fields.issueDate.confidence,
+        expiryDate: extraction.fields.expiryDate.confidence
+      }),
+      extraction.overallConfidence,
+      req.user!.id
+    );
+
+  const docId = Number(ins.lastInsertRowid);
+  writeAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'OCR_SCANNED',
+    entityType: 'OCR_DOCUMENT',
+    entityId: docId,
+    after: { overallConfidence: extraction.overallConfidence, idNumber: idNum }
+  });
+
+  res.status(201).json({
+    documentId: docId,
+    status: 'PENDING_REVIEW',
+    requiresHumanReview: true,
+    extraction,
+    duplicateGuest
+  });
+});
+
+pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.approve'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const docId = Number(req.params.id);
+  const { decision, correctedFields, linkGuestId, bookingId, notes } = req.body || {};
+
+  if (!['APPROVE', 'REJECT'].includes(decision)) {
+    res.status(400).json({ error: 'INVALID_DECISION', message: 'decision must be APPROVE or REJECT' });
+    return;
+  }
+
+  const outcome = withTransaction(db, () => {
+    const doc = db.prepare('SELECT * FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+      | { id: number; status: string; extracted_json: string; document_type: string; booking_id: number | null }
+      | undefined;
+    if (!doc) throw new ReservationError('NOT_FOUND', 'OCR document not found', 404);
+    if (doc.status !== 'PENDING_REVIEW') {
+      throw new ReservationError('ALREADY_REVIEWED', 'OCR document already reviewed', 409);
+    }
+
+    if (decision === 'REJECT') {
+      db.prepare(
+        "UPDATE ocr_documents SET status = 'REJECTED', reviewed_by = ?, reviewed_at = datetime('now'), notes = ? WHERE id = ?"
+      ).run(req.user!.id, notes || 'Rejected by reviewer', docId);
+      return { status: 'REJECTED' };
+    }
+
+    const fields = correctedFields || {};
+    const fullName = String(fields.fullName || '').trim();
+    const idNumber = String(fields.idNumber || '').trim();
+    if (!fullName || !idNumber) {
+      throw new ReservationError('MISSING_OCR_FIELDS', 'Full name and ID number must be verified before approval');
+    }
+
+    let guestId = linkGuestId ? Number(linkGuestId) : null;
+    if (!guestId) {
+      const existing = db
+        .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+        .get(pid, idNumber) as { id: number } | undefined;
+      if (existing) {
+        guestId = existing.id;
+        db.prepare(
+          `UPDATE guests SET
+             full_name = COALESCE(NULLIF(?, ''), full_name),
+             nationality = COALESCE(NULLIF(?, ''), nationality),
+             date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
+             id_issue_date = COALESCE(NULLIF(?, ''), id_issue_date),
+             id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
+             updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(fullName, fields.nationality || '', fields.dateOfBirth || '', fields.issueDate || '', fields.expiryDate || '', guestId);
+      } else {
+        const gCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+        const gIns = db
+          .prepare(
+            `INSERT INTO guests (
+              property_id, guest_code, full_name, full_name_ar, document_type, id_number,
+              nationality, date_of_birth, id_issue_date, id_expiry_date, phone, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            pid,
+            gCode,
+            fullName,
+            fullName,
+            fields.documentType || doc.document_type,
+            idNumber,
+            fields.nationality || '',
+            fields.dateOfBirth || '',
+            fields.issueDate || '',
+            fields.expiryDate || '',
+            fields.phone || '',
+            req.user!.id
+          );
+        guestId = Number(gIns.lastInsertRowid);
+      }
+    }
+
+    db.prepare(
+      `UPDATE ocr_documents
+       SET status = 'APPROVED', guest_id = ?, booking_id = COALESCE(?, booking_id),
+           corrected_json = ?, reviewed_by = ?, approved_by = ?,
+           reviewed_at = datetime('now'), approved_at = datetime('now'), notes = ?
+       WHERE id = ?`
+    ).run(guestId, bookingId ? Number(bookingId) : null, JSON.stringify(fields), req.user!.id, req.user!.id, notes || '', docId);
+
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'OCR_APPROVED',
+      entityType: 'OCR_DOCUMENT',
+      entityId: docId,
+      after: { guestId, idNumber, fullName }
+    });
+
+    return { status: 'APPROVED', guestId };
+  });
+
+  res.json(outcome);
+});
+
+// ===== RESERVATIONS, GROUPS & CALENDAR =====
+pmsRouter.get('/reservations/availability', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const { checkInDate, checkOutDate, roomTypeId, excludeStayId } = req.query;
+  const rooms = getAvailableRooms(
+    getDb(),
+    req.user!.propertyId,
+    String(checkInDate || ''),
+    String(checkOutDate || ''),
+    roomTypeId ? Number(roomTypeId) : undefined,
+    excludeStayId ? Number(excludeStayId) : undefined
+  );
+  res.json({ rooms });
+});
+
+pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const startDate = String(req.query.startDate || formatDateISO());
+  const endDate = String(req.query.endDate || startDate);
+
+  const rooms = db
+    .prepare(
+      `SELECT r.id, r.room_number, r.status, r.building_id, r.floor_id, r.room_type_id,
+              rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en, rt.base_rate,
+              b.name_ar AS building_name_ar, f.name_ar AS floor_name_ar
+       FROM rooms r
+       JOIN room_types rt ON rt.id = r.room_type_id
+       JOIN buildings b ON b.id = r.building_id
+       JOIN floors f ON f.id = r.floor_id
+       WHERE r.property_id = ? AND r.is_active = 1
+       ORDER BY r.room_number ASC`
+    )
+    .all(pid);
+
+  const stays = db
+    .prepare(
+      `SELECT s.*, bk.booking_number, bk.booking_group_id, g.full_name, g.full_name_ar, g.vip_level
+       FROM stays s
+       JOIN bookings bk ON bk.id = s.booking_id
+       JOIN guests g ON g.id = bk.primary_guest_id
+       WHERE s.property_id = ? AND s.status NOT IN ('CANCELLED','NO_SHOW')
+         AND s.check_in_date <= ? AND s.check_out_date >= ?
+       ORDER BY s.check_in_date ASC`
+    )
+    .all(pid, endDate, startDate);
+
+  res.json({ rooms, stays });
+});
+
+pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const groups = db
+    .prepare(
+      `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name,
+              (SELECT COUNT(*) FROM bookings b WHERE b.booking_group_id = bg.id) AS bookings_count,
+              (SELECT COUNT(*) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS stays_count,
+              (SELECT COALESCE(SUM(s.adults + s.children), 0) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS total_guests,
+              (SELECT MIN(s.check_in_date) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS min_check_in,
+              (SELECT MAX(s.check_out_date) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS max_check_out,
+              (SELECT COALESCE(SUM(s.total_room_amount), 0) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS total_amount,
+              (SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE b.booking_group_id = bg.id AND p.status = 'APPROVED' AND p.direction = 'INBOUND') AS paid_amount
+       FROM booking_groups bg
+       LEFT JOIN corporate_accounts ca ON ca.id = bg.corporate_account_id
+       LEFT JOIN guests g ON g.id = bg.leader_guest_id
+       WHERE bg.property_id = ? ORDER BY bg.id DESC`
+    )
+    .all(req.user!.propertyId);
+  res.json({ groups });
+});
+
+pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const groupId = Number(req.params.id);
+  const group = db
+    .prepare(
+      `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name
+       FROM booking_groups bg
+       LEFT JOIN corporate_accounts ca ON ca.id = bg.corporate_account_id
+       LEFT JOIN guests g ON g.id = bg.leader_guest_id
+       WHERE bg.id = ? AND bg.property_id = ?`
+    )
+    .get(groupId, pid);
+  if (!group) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Group not found' });
+    return;
+  }
+  const bookings = db
+    .prepare(
+      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
+       WHERE bk.property_id = ? AND bk.booking_group_id = ?
+       ORDER BY bk.id DESC`
+    )
+    .all(pid, groupId) as Array<{ id: number }>;
+  const enriched = bookings.map((b) => {
+    const stays = db
+      .prepare(
+        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+         FROM stays s JOIN rooms r ON r.id = s.room_id JOIN room_types rt ON rt.id = s.room_type_id
+         WHERE s.booking_id = ? ORDER BY s.id ASC`
+      )
+      .all(b.id);
+    const financials = getBookingFinancialSummary(db, b.id);
+    return { ...b, stays, financials };
+  });
+  res.json({ group, bookings: enriched });
+});
+
+pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { groupName, corporateAccountId, leaderGuestId, contactPhone, contactEmail, notes } = req.body || {};
+  if (!groupName) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'groupName is required' });
+    return;
+  }
+  const code = nextSequenceNumber(db, 'booking_groups', 'group_code', 'GRP', pid);
+  const r = db
+    .prepare(
+      `INSERT INTO booking_groups (property_id, group_code, group_name, corporate_account_id, leader_guest_id, contact_phone, contact_email, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(pid, code, groupName, corporateAccountId ?? null, leaderGuestId ?? null, contactPhone || '', contactEmail || '', notes || '', req.user!.id);
+  res.status(201).json({ id: Number(r.lastInsertRowid), groupCode: code });
+});
+
+pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const status = req.query.status ? String(req.query.status) : '';
+  const q = req.query.q ? `%${String(req.query.q).trim()}%` : '';
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+
+  const where: string[] = ['bk.property_id = ?'];
+  const params: Array<string | number> = [pid];
+  if (status) {
+    where.push('bk.status = ?');
+    params.push(status);
+  }
+  if (q) {
+    where.push('(bk.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.phone LIKE ? OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = bk.id AND rq.room_number LIKE ?))');
+    params.push(q, q, q, q, q);
+  }
+  if (req.query.sourceId) {
+    where.push('bk.booking_source_id = ?');
+    params.push(Number(req.query.sourceId));
+  }
+  if (req.query.roomTypeId) {
+    where.push('EXISTS (SELECT 1 FROM stays st WHERE st.booking_id = bk.id AND st.room_type_id = ?)');
+    params.push(Number(req.query.roomTypeId));
+  }
+  if (req.query.paymentMethod) {
+    where.push('EXISTS (SELECT 1 FROM payments pm WHERE pm.booking_id = bk.id AND pm.payment_method = ?)');
+    params.push(String(req.query.paymentMethod));
+  }
+  if (req.query.dateFrom) {
+    where.push('EXISTS (SELECT 1 FROM stays sd WHERE sd.booking_id = bk.id AND sd.check_out_date >= ?)');
+    params.push(String(req.query.dateFrom));
+  }
+  if (req.query.dateTo) {
+    where.push('EXISTS (SELECT 1 FROM stays sd2 WHERE sd2.booking_id = bk.id AND sd2.check_in_date <= ?)');
+    params.push(String(req.query.dateTo));
+  }
+  params.push(limit);
+
+  const bookings = db
+    .prepare(
+      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, bg.group_code, bg.group_name,
+              bs.name_ar AS source_name_ar, bs.name_en AS source_name_en,
+              (SELECT GROUP_CONCAT(DISTINCT pm.payment_method) FROM payments pm WHERE pm.booking_id = bk.id AND pm.status != 'REJECTED') AS payment_methods
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       LEFT JOIN booking_groups bg ON bg.id = bk.booking_group_id
+       LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY bk.id DESC LIMIT ?`
+    )
+    .all(...params) as Array<{ id: number }>;
+
+  const enriched = bookings.map((b) => {
+    const stays = db
+      .prepare(
+        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+         FROM stays s
+         JOIN rooms r ON r.id = s.room_id
+         JOIN room_types rt ON rt.id = s.room_type_id
+         WHERE s.booking_id = ? ORDER BY s.id ASC`
+      )
+      .all(b.id);
+    const financials = getBookingFinancialSummary(db, b.id);
+    return { ...b, stays, financials };
+  });
+
+  res.json({ bookings: enriched });
+});
+
+pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.id);
+  const booking = db
+    .prepare(
+      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.id_number, g.nationality,
+              bg.group_code, bg.group_name
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       LEFT JOIN booking_groups bg ON bg.id = bk.booking_group_id
+       WHERE bk.id = ? AND bk.property_id = ?`
+    )
+    .get(bookingId, pid);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+
+  const stays = db
+    .prepare(
+      `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN room_types rt ON rt.id = s.room_type_id
+       WHERE s.booking_id = ?`
+    )
+    .all(bookingId) as Array<{ id: number }>;
+
+  const staysWithGuests = stays.map((st) => ({
+    ...st,
+    guests: db
+      .prepare(
+        `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.phone, sg.is_primary
+         FROM stay_guests sg JOIN guests g ON g.id = sg.guest_id WHERE sg.stay_id = ?`
+      )
+      .all(st.id)
+  }));
+
+  const charges = db
+    .prepare('SELECT * FROM folio_charges WHERE booking_id = ? ORDER BY created_at DESC')
+    .all(bookingId);
+  const payments = db
+    .prepare(
+      `SELECT p.*, cb.name_ar AS cash_box_name_ar, cb.name_en AS cash_box_name_en
+       FROM payments p JOIN cash_boxes cb ON cb.id = p.cash_box_id
+       WHERE p.booking_id = ? ORDER BY p.created_at DESC`
+    )
+    .all(bookingId);
+  const history = db
+    .prepare(
+      `SELECT sh.*, u.full_name AS user_name
+       FROM stay_history sh LEFT JOIN users u ON u.id = sh.performed_by
+       WHERE sh.booking_id = ? ORDER BY sh.created_at DESC`
+    )
+    .all(bookingId);
+  const financials = getBookingFinancialSummary(db, bookingId);
+
+  res.json({ booking, stays: staysWithGuests, charges, payments, history, financials });
+});
+
+pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const b = req.body || {};
+    const out = createBooking(db, {
+      propertyId: req.user!.propertyId,
+      primaryGuestId: Number(b.primaryGuestId),
+      bookingGroupId: b.bookingGroupId ? Number(b.bookingGroupId) : null,
+      bookingSourceId: b.bookingSourceId ? Number(b.bookingSourceId) : null,
+      corporateAccountId: b.corporateAccountId ? Number(b.corporateAccountId) : null,
+      ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
+      currency: b.currency || 'EGP',
+      discountType: b.discountType || 'NONE',
+      discountValue: Number(b.discountValue || 0),
+      taxExempt: Boolean(b.taxExempt),
+      depositExpected: Number(b.depositExpected || 0),
+      notes: b.notes || '',
+      stays: b.stays || [],
+      user: req.user!
+    });
+    return { statusCode: 201, body: out };
+  });
+});
+
+pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const result = withTransaction(db, () =>
+    updateStayDatesOrRoom(db, {
+      propertyId: req.user!.propertyId,
+      stayId: Number(req.params.id),
+      newRoomId: req.body?.roomId ? Number(req.body.roomId) : undefined,
+      newCheckInDate: req.body?.checkInDate,
+      newCheckOutDate: req.body?.checkOutDate,
+      reason: req.body?.reason,
+      user: req.user!
+    })
+  );
+  res.json(result);
+});
+
+pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+  const { stayIdA, stayIdB, reason } = req.body || {};
+  if (!stayIdA || !stayIdB || stayIdA === stayIdB) {
+    res.status(400).json({ error: 'INVALID_SWAP', message: 'Two distinct stay IDs required' });
+    return;
+  }
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  withTransaction(db, () => {
+    const a = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdA), pid) as
+      | { id: number; room_id: number; check_in_date: string; check_out_date: string; status: string }
+      | undefined;
+    const b = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdB), pid) as
+      | { id: number; room_id: number; check_in_date: string; check_out_date: string; status: string }
+      | undefined;
+    if (!a || !b) throw new ReservationError('NOT_FOUND', 'Stay not found', 404);
+
+    // Temporarily verify swap compatibility excluding both stays
+    checkRoomOverlap(db, pid, b.room_id, a.check_in_date, a.check_out_date, a.id);
+    // Notice: if b also overlaps with another stay on a.room_id (other than a itself), reject
+    const otherConflictB = db
+      .prepare(
+        `SELECT id FROM stays WHERE property_id = ? AND room_id = ? AND id NOT IN (?, ?)
+         AND status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
+         AND check_in_date < ? AND check_out_date > ? LIMIT 1`
+      )
+      .get(pid, a.room_id, a.id, b.id, b.check_out_date, b.check_in_date);
+    if (otherConflictB) {
+      throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
+    }
+
+    db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(b.room_id, a.id);
+    db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(a.room_id, b.id);
+    db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
+      'ROOM_SWAPPED',
+      reason || 'Room swap between two stays',
+      req.user!.id,
+      a.id,
+      b.id
+    );
+  });
+  broadcastEvent(pid, 'RESERVATION_CHANGED', { swapped: [stayIdA, stayIdB] });
+  res.json({ ok: true });
+});
+
+pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const stayId = Number(req.params.id);
+  const { guestId, action } = req.body || {};
+  if (action === 'REMOVE') {
+    db.prepare('DELETE FROM stay_guests WHERE stay_id = ? AND guest_id = ?').run(stayId, Number(guestId));
+  } else {
+    db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 0)').run(stayId, Number(guestId));
+  }
+  res.json({ ok: true });
+});
+
+pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => ({
+    body: checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!)
+  }));
+});
+
+pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => ({
+    body: checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!)
+  }));
+});
+
+pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const stayId = Number(req.params.id);
+  const { reason } = req.body || {};
+  withTransaction(db, () => {
+    const stay = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(stayId, pid) as
+      | { id: number; booking_id: number; room_id: number; status: string }
+      | undefined;
+    if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+    if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
+      throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
+    }
+    db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stayId);
+    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+    syncBookingStatus(db, stay.booking_id);
+    db.prepare(
+      'INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(pid, stay.booking_id, stayId, 'CANCELLED', reason || 'Cancelled', req.user!.id);
+  });
+  broadcastEvent(pid, 'RESERVATION_CHANGED', { stayId, status: 'CANCELLED' });
+  res.json({ ok: true });
+});
+
+pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt } = req.body || {};
+  const pricing = calculateStayPricing(
+    getDb(),
+    req.user!.propertyId,
+    Number(roomId),
+    ratePlanId ? Number(ratePlanId) : null,
+    String(checkInDate),
+    String(checkOutDate),
+    nightlyRateOverride ? Number(nightlyRateOverride) : undefined,
+    Boolean(taxExempt)
+  );
+  res.json(pricing);
+});
+
+// ===== FRONT DESK =====
+pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = formatDateISO();
+
+  const baseQuery = `
+    SELECT s.*, r.room_number, r.status AS room_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+           bk.booking_number, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+    FROM stays s
+    JOIN rooms r ON r.id = s.room_id
+    JOIN room_types rt ON rt.id = s.room_type_id
+    JOIN bookings bk ON bk.id = s.booking_id
+    JOIN guests g ON g.id = bk.primary_guest_id
+    WHERE s.property_id = ?
+  `;
+
+  const arrivals = db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
+  const departures = db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today);
+  const inHouse = db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid);
+  const overdue = db
+    .prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`)
+    .all(pid, today, today);
+
+  res.json({ today, arrivals, departures, inHouse, overdue });
+});
+
+pmsRouter.get('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT sh.*, u1.full_name AS outgoing_name, u2.full_name AS incoming_name, cb.name_ar AS cash_box_name_ar
+       FROM shift_handovers sh
+       JOIN users u1 ON u1.id = sh.outgoing_user_id
+       LEFT JOIN users u2 ON u2.id = sh.incoming_user_id
+       LEFT JOIN cash_boxes cb ON cb.id = sh.cash_box_id
+       WHERE sh.property_id = ? ORDER BY sh.created_at DESC LIMIT 30`
+    )
+    .all(req.user!.propertyId);
+  res.json({ handovers: rows });
+});
+
+pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { shiftName, cashBoxId, countedCash, openIssues, notes } = req.body || {};
+  const cb = cashBoxId
+    ? (db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as { current_balance: number } | undefined)
+    : undefined;
+  const expected = cb ? cb.current_balance : 0;
+  const counted = Number(countedCash || 0);
+  const variance = Math.round((counted - expected) * 100) / 100;
+
+  const r = db
+    .prepare(
+      `INSERT INTO shift_handovers (property_id, outgoing_user_id, shift_name, shift_date, cash_box_id, expected_cash, counted_cash, variance, open_issues, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(pid, req.user!.id, shiftName || 'MORNING', formatDateISO(), cashBoxId ? Number(cashBoxId) : null, expected, counted, variance, openIssues || '', notes || '');
+
+  res.status(201).json({ id: Number(r.lastInsertRowid), expectedCash: expected, countedCash: counted, variance });
+});

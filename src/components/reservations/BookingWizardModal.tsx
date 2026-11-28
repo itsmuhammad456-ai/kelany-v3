@@ -1,0 +1,556 @@
+import React, { useEffect, useState } from 'react';
+import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
+import type { Lang } from '../../types';
+import { apiFetch } from '../../lib/api';
+import { fmtMoney } from '../../i18n';
+
+interface RoomOption {
+  id: number;
+  room_number: string;
+  room_type_id: number;
+  room_type_name_ar: string;
+  room_type_name_en: string;
+  base_rate: number;
+  max_adults: number;
+  max_children: number;
+  building_name_ar: string;
+  floor_name_ar: string;
+}
+
+interface GuestOption {
+  id: number;
+  guest_code: string;
+  full_name: string;
+  full_name_ar: string;
+  phone: string;
+  id_number: string;
+}
+
+interface PricingPreview {
+  nights: number;
+  mealPlan: string;
+  nightlyRate: number;
+  subtotalRoom: number;
+  serviceCharge: number;
+  taxAmount: number;
+  totalRoomAmount: number;
+}
+
+interface StayDraft {
+  roomId: number;
+  roomNumber: string;
+  roomTypeName: string;
+  checkInDate: string;
+  checkOutDate: string;
+  adults: number;
+  children: number;
+  nightlyRateOverride?: number;
+  guestIds: number[];
+}
+
+interface BookingWizardModalProps {
+  open: boolean;
+  lang: Lang;
+  baseCurrency: string;
+  ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
+  bookingSources: Array<{ id: number; name_ar: string; name_en: string }>;
+  corporateAccounts: Array<{ id: number; name: string }>;
+  groups: Array<{ id: number; group_code: string; group_name: string }>;
+  initialGroupId?: number | null;
+  onClose: () => void;
+  onCreated: (bookingId: number) => void;
+}
+
+const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
+
+export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
+  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, onClose, onCreated
+}) => {
+  const ar = lang === 'ar';
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const tomorrowStr = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+  const [step, setStep] = useState(1);
+  const [checkIn, setCheckIn] = useState(todayStr);
+  const [checkOut, setCheckOut] = useState(tomorrowStr);
+  const [availRooms, setAvailRooms] = useState<RoomOption[]>([]);
+  const [availLoading, setAvailLoading] = useState(false);
+
+  const [stays, setStays] = useState<StayDraft[]>([]);
+  const [guests, setGuests] = useState<GuestOption[]>([]);
+  const [guestSearch, setGuestSearch] = useState('');
+  const [primaryGuestId, setPrimaryGuestId] = useState<number | null>(null);
+
+  const [ratePlanId, setRatePlanId] = useState<number | null>(null);
+  const [bookingSourceId, setBookingSourceId] = useState<number | null>(null);
+  const [corpId, setCorpId] = useState<number | null>(null);
+  const [groupId, setGroupId] = useState<number | null>(initialGroupId ?? null);
+  const [currency, setCurrency] = useState(baseCurrency);
+  const [discountType, setDiscountType] = useState<'NONE' | 'PERCENT' | 'FIXED'>('NONE');
+  const [discountValue, setDiscountValue] = useState(0);
+  const [taxExempt, setTaxExempt] = useState(false);
+  const [depositExpected, setDepositExpected] = useState(0);
+  const [notes, setNotes] = useState('');
+
+  const [previews, setPreviews] = useState<Record<number, PricingPreview>>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setGroupId(initialGroupId ?? null);
+      setCurrency(baseCurrency);
+      apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
+    }
+  }, [open, initialGroupId, baseCurrency]);
+
+  useEffect(() => {
+    if (!open || stays.length === 0) return;
+    stays.forEach(s => {
+      apiFetch<PricingPreview>('/api/reservations/calculate', {
+        method: 'POST',
+        body: JSON.stringify({
+          roomId: s.roomId,
+          ratePlanId,
+          checkInDate: s.checkInDate,
+          checkOutDate: s.checkOutDate,
+          nightlyRateOverride: s.nightlyRateOverride,
+          taxExempt
+        })
+      })
+        .then(p => setPreviews(prev => ({ ...prev, [s.roomId]: p })))
+        .catch(() => {});
+    });
+  }, [open, stays, ratePlanId, taxExempt]);
+
+  if (!open) return null;
+
+  const searchGuests = (q: string) => {
+    setGuestSearch(q);
+    apiFetch<{ guests: GuestOption[] }>(`/api/guests${q ? `?q=${encodeURIComponent(q)}` : '?limit=40'}`)
+      .then(d => setGuests(d.guests || []))
+      .catch(() => {});
+  };
+
+  const fetchAvailability = async () => {
+    if (checkOut <= checkIn) {
+      setError(ar ? 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول' : 'Check-out must be after check-in');
+      return;
+    }
+    setError('');
+    setAvailLoading(true);
+    try {
+      const res = await apiFetch<{ rooms: RoomOption[] }>(`/api/reservations/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+      setAvailRooms(res.rooms || []);
+      setStays([]);
+      setStep(2);
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setAvailLoading(false);
+    }
+  };
+
+  const toggleRoom = (r: RoomOption) => {
+    setStays(prev => {
+      const exists = prev.find(s => s.roomId === r.id);
+      if (exists) return prev.filter(s => s.roomId !== r.id);
+      return [
+        ...prev,
+        {
+          roomId: r.id,
+          roomNumber: r.room_number,
+          roomTypeName: ar ? r.room_type_name_ar : r.room_type_name_en,
+          checkInDate: checkIn,
+          checkOutDate: checkOut,
+          adults: 1,
+          children: 0,
+          guestIds: []
+        }
+      ];
+    });
+  };
+
+  const updateStay = (roomId: number, patch: Partial<StayDraft>) => {
+    setStays(prev => prev.map(s => (s.roomId === roomId ? { ...s, ...patch } : s)));
+  };
+
+  const toggleStayGuest = (roomId: number, gId: number) => {
+    setStays(prev =>
+      prev.map(s => {
+        if (s.roomId !== roomId) return s;
+        const has = s.guestIds.includes(gId);
+        return { ...s, guestIds: has ? s.guestIds.filter(x => x !== gId) : [...s.guestIds, gId] };
+      })
+    );
+  };
+
+  const rawTotal = stays.reduce((acc, s) => acc + (previews[s.roomId]?.totalRoomAmount || 0), 0);
+  const discountAmt = discountType === 'PERCENT' ? Math.round((rawTotal * discountValue) / 100 * 100) / 100 : discountType === 'FIXED' ? discountValue : 0;
+  const netTotal = Math.max(0, Math.round((rawTotal - discountAmt) * 100) / 100);
+
+  const handleConfirm = async () => {
+    if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+    if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
+    setSaving(true);
+    setError('');
+    try {
+      const res = await apiFetch<{ bookingId: number }>('/api/reservations/bookings', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          primaryGuestId,
+          bookingGroupId: groupId,
+          bookingSourceId,
+          corporateAccountId: corpId,
+          ratePlanId,
+          currency,
+          discountType,
+          discountValue,
+          taxExempt,
+          depositExpected,
+          notes,
+          stays: stays.map(s => ({
+            roomId: s.roomId,
+            checkInDate: s.checkInDate,
+            checkOutDate: s.checkOutDate,
+            ratePlanId,
+            adults: s.adults,
+            children: s.children,
+            nightlyRateOverride: s.nightlyRateOverride,
+            guestIds: s.guestIds
+          }))
+        })
+      });
+      onCreated(res.bookingId);
+      onClose();
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const stepsList = ar
+    ? ['التواريخ', 'الغرف المتاحة', 'توزيع الغرف', 'النزلاء', 'الأسعار والخصم', 'المراجعة', 'التأكيد']
+    : ['Dates', 'Available', 'Rooms', 'Guests', 'Pricing', 'Review', 'Confirm'];
+
+  return (
+    <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{ar ? 'إنشاء حجز جديد' : 'Create New Reservation'}</h3>
+            <p className="text-xs text-slate-500">{ar ? 'التحقق من التوافر والأسعار يتم مباشرة عبر الخادم' : 'Availability and pricing verified live on server'}</p>
+          </div>
+          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
+        </div>
+
+        {/* 7-Step Stepper */}
+        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
+          {stepsList.map((label, idx) => {
+            const num = idx + 1;
+            const active = step === num;
+            const done = step > num;
+            return (
+              <button
+                key={num}
+                disabled={num > 1 && availRooms.length === 0}
+                onClick={() => num <= step && setStep(num)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                  active ? 'bg-blue-600 text-white' : done ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-white dark:bg-slate-800 text-slate-500 border border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <span className="w-4 h-4 rounded-full bg-black/10 flex items-center justify-center text-[10px]">{num}</span>
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Body */}
+        <div className="p-5 overflow-y-auto flex-1 space-y-4">
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+            </div>
+          )}
+
+          {/* Step 1: Dates */}
+          {step === 1 && (
+            <div className="max-w-lg mx-auto py-6 space-y-4">
+              <div className="text-center space-y-1">
+                <CalendarDays className="w-10 h-10 text-blue-500 mx-auto" />
+                <h4 className="font-bold text-base">{ar ? 'حدد تواريخ الإقامة أولاً' : 'Select Stay Dates First'}</h4>
+                <p className="text-xs text-slate-500">{ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة' : 'Only actually available rooms will be shown for this range'}</p>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="label">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</label>
+                  <input type="date" value={checkIn} onChange={e => setCheckIn(e.target.value)} className="input" />
+                </div>
+                <div>
+                  <label className="label">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</label>
+                  <input type="date" value={checkOut} onChange={e => setCheckOut(e.target.value)} className="input" />
+                </div>
+              </div>
+              <button onClick={fetchAvailability} disabled={availLoading} className="btn-primary w-full flex items-center justify-center gap-2">
+                {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
+              </button>
+            </div>
+          )}
+
+          {/* Step 2: Available Rooms */}
+          {step === 2 && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-700 dark:text-slate-300">
+                  {ar ? `الغرف المتاحة من ${checkIn} إلى ${checkOut} (${availRooms.length} غرفة)` : `Available Rooms ${checkIn} → ${checkOut} (${availRooms.length})`}
+                </span>
+                <span className="text-blue-600 font-bold">{ar ? `المختار: ${stays.length}` : `Selected: ${stays.length}`}</span>
+              </div>
+              {availRooms.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 border border-dashed rounded-xl">{ar ? 'لا توجد غرف متاحة في هذه التواريخ' : 'No rooms available for selected dates'}</div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                  {availRooms.map(r => {
+                    const selected = stays.some(s => s.roomId === r.id);
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => toggleRoom(r)}
+                        className={`p-3 rounded-xl border text-start transition-all cursor-pointer ${
+                          selected
+                            ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-900/30 ring-2 ring-blue-500/30'
+                            : 'border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-extrabold text-sm flex items-center gap-1.5"><BedDouble className="w-4 h-4 text-blue-500" /> #{r.room_number}</span>
+                          <span className="text-xs font-bold text-emerald-600">{fmtMoney(r.base_rate, baseCurrency)}</span>
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-300 mt-1">{ar ? r.room_type_name_ar : r.room_type_name_en}</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">{r.building_name_ar} • {r.floor_name_ar}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Step 3: Room Configuration */}
+          {step === 3 && (
+            <div className="space-y-3">
+              <div className="text-xs font-bold text-slate-700 dark:text-slate-300">{ar ? 'تخصيص التواريخ وعدد النزلاء لكل غرفة' : 'Configure dates & occupancy per room'}</div>
+              {stays.map(s => (
+                <div key={s.roomId} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 grid grid-cols-2 sm:grid-cols-5 gap-3 items-end text-xs">
+                  <div>
+                    <div className="font-bold text-sm">#{s.roomNumber}</div>
+                    <div className="text-slate-500">{s.roomTypeName}</div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الوصول' : 'Check-in'}</label>
+                    <input type="date" value={s.checkInDate} onChange={e => updateStay(s.roomId, { checkInDate: e.target.value })} className="input py-1.5 text-xs" />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'المغادرة' : 'Check-out'}</label>
+                    <input type="date" value={s.checkOutDate} onChange={e => updateStay(s.roomId, { checkOutDate: e.target.value })} className="input py-1.5 text-xs" />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'البالغين' : 'Adults'}</label>
+                    <input type="number" min={1} value={s.adults} onChange={e => updateStay(s.roomId, { adults: Number(e.target.value) })} className="input py-1.5 text-xs" />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الأطفال' : 'Children'}</label>
+                    <input type="number" min={0} value={s.children} onChange={e => updateStay(s.roomId, { children: Number(e.target.value) })} className="input py-1.5 text-xs" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Step 4: Guests */}
+          {step === 4 && (
+            <div className="space-y-4 text-xs">
+              <div>
+                <label className="label">{ar ? 'النزيل الرئيسي للحجز *' : 'Primary Guest *'}</label>
+                <div className="relative mb-2">
+                  <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
+                  <input type="text" value={guestSearch} onChange={e => searchGuests(e.target.value)} placeholder={ar ? 'ابحث بالاسم أو الهاتف أو الهوية...' : 'Search guest...'} className="input ps-9" />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+                  {guests.map(g => (
+                    <button key={g.id} type="button" onClick={() => setPrimaryGuestId(g.id)}
+                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : 'border-slate-200 dark:border-slate-700'}`}>
+                      <div className="font-bold">{g.full_name_ar || g.full_name}</div>
+                      <div className="text-[11px] text-slate-500">{g.guest_code} • {g.phone}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {stays.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="font-bold">{ar ? 'تعيين مرافقين لكل غرفة (اختياري)' : 'Assign room guests (optional)'}</div>
+                  {stays.map(s => (
+                    <div key={s.roomId} className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700">
+                      <div className="font-semibold mb-1.5">#{s.roomNumber} ({s.roomTypeName})</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {guests.slice(0, 12).map(g => {
+                          const picked = s.guestIds.includes(g.id);
+                          return (
+                            <button key={g.id} type="button" onClick={() => toggleStayGuest(s.roomId, g.id)}
+                              className={`px-2 py-1 rounded-lg text-[11px] border cursor-pointer ${picked ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'}`}>
+                              {g.full_name_ar || g.full_name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Step 5: Pricing, Currency & Discounts */}
+          {step === 5 && (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="label">{ar ? 'العملة' : 'Currency'}</label>
+                  <select value={currency} onChange={e => setCurrency(e.target.value)} className="input">
+                    {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">{ar ? 'خطة السعر' : 'Rate Plan'}</label>
+                  <select value={ratePlanId ?? ''} onChange={e => setRatePlanId(e.target.value ? Number(e.target.value) : null)} className="input">
+                    <option value="">{ar ? 'السعر الأساسي' : 'Standard Rate'}</option>
+                    {ratePlans.map(rp => <option key={rp.id} value={rp.id}>{ar ? rp.name_ar : rp.name_en} ({rp.meal_plan})</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">{ar ? 'مصدر الحجز' : 'Source'}</label>
+                  <select value={bookingSourceId ?? ''} onChange={e => setBookingSourceId(e.target.value ? Number(e.target.value) : null)} className="input">
+                    <option value="">{ar ? 'مباشر' : 'Direct'}</option>
+                    {bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">{ar ? 'المجموعة' : 'Group'}</label>
+                  <select value={groupId ?? ''} onChange={e => setGroupId(e.target.value ? Number(e.target.value) : null)} className="input">
+                    <option value="">{ar ? 'بدون مجموعة' : 'No Group'}</option>
+                    {groups.map(g => <option key={g.id} value={g.id}>{g.group_name} ({g.group_code})</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="label">{ar ? 'نوع الخصم' : 'Discount Type'}</label>
+                  <select value={discountType} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input">
+                    <option value="NONE">{ar ? 'بدون خصم' : 'None'}</option>
+                    <option value="PERCENT">{ar ? 'نسبة مئوية %' : 'Percentage %'}</option>
+                    <option value="FIXED">{ar ? 'مبلغ ثابت' : 'Fixed Amount'}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">{ar ? 'قيمة الخصم' : 'Discount Value'}</label>
+                  <input type="number" step="0.01" disabled={discountType === 'NONE'} value={discountValue} onChange={e => setDiscountValue(Number(e.target.value))} className="input disabled:opacity-50" />
+                </div>
+                <div>
+                  <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
+                  <input type="number" step="0.01" value={depositExpected} onChange={e => setDepositExpected(Number(e.target.value))} className="input" />
+                </div>
+                <label className="flex items-center gap-2 pb-2 cursor-pointer">
+                  <input type="checkbox" checked={taxExempt} onChange={e => setTaxExempt(e.target.checked)} />
+                  <span className="font-semibold">{ar ? 'إعفاء ضريبي' : 'Tax Exempt'}</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="label">{ar ? 'حساب شركة' : 'Corporate Account'}</label>
+                  <select value={corpId ?? ''} onChange={e => setCorpId(e.target.value ? Number(e.target.value) : null)} className="input">
+                    <option value="">{ar ? 'فردي' : 'Individual'}</option>
+                    {corporateAccounts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">{ar ? 'ملاحظات الحجز' : 'Booking Notes'}</label>
+                  <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className="input" placeholder={ar ? 'طلبات خاصة...' : 'Special requests...'} />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Step 6 & 7: Review & Confirm */}
+          {(step === 6 || step === 7) && (
+            <div className="space-y-4 text-xs">
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="font-bold text-sm">{ar ? 'ملخص الحجز النهائي' : 'Final Reservation Summary'}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div><span className="text-slate-500">{ar ? 'النزيل:' : 'Guest:'}</span> <strong>{guests.find(g => g.id === primaryGuestId)?.full_name_ar || '—'}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'عدد الغرف:' : 'Rooms:'}</span> <strong>{stays.length}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, baseCurrency)}</strong></div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {stays.map(s => {
+                  const p = previews[s.roomId];
+                  return (
+                    <div key={s.roomId} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+                      <div>
+                        <div className="font-bold">#{s.roomNumber} — {s.roomTypeName}</div>
+                        <div className="text-slate-500">{s.checkInDate} → {s.checkOutDate} • {s.adults} {ar ? 'بالغ' : 'A'}, {s.children} {ar ? 'طفل' : 'C'}</div>
+                      </div>
+                      <div className="text-end font-bold">{p ? fmtMoney(p.totalRoomAmount, baseCurrency) : '…'}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
+          <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{fmtMoney(netTotal, baseCurrency)}</span></>}
+          </div>
+          <div className="flex items-center gap-2">
+            {step > 1 && (
+              <button onClick={() => setStep(s => s - 1)} className="btn-secondary text-xs flex items-center gap-1">
+                {ar ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />} {ar ? 'السابق' : 'Back'}
+              </button>
+            )}
+            {step > 1 && step < 7 && (
+              <button
+                onClick={() => {
+                  if (step === 2 && stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
+                  if (step === 4 && !primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+                  setError('');
+                  setStep(s => s + 1);
+                }}
+                className="btn-primary text-xs flex items-center gap-1"
+              >
+                {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+            )}
+            {step === 7 && (
+              <button onClick={handleConfirm} disabled={saving} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

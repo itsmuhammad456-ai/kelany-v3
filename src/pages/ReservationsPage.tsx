@@ -1,0 +1,542 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Plus, Search, LayoutGrid, Table2, CalendarDays, Layers, BookOpen,
+  Filter, ArrowUpDown, X, LogIn, LogOut, Edit3, XCircle, Eye, CreditCard, Printer
+} from 'lucide-react';
+import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
+import { apiFetch } from '../lib/api';
+import { fmtMoney } from '../i18n';
+import { PrintModal } from '../components/PrintModal';
+import {
+  BookingCard, BOOKING_STATUS_META, getBookingTotal,
+  type BookingRow, type StaySummary
+} from '../components/reservations/BookingCard';
+import { BookingDetailsDrawer } from '../components/reservations/BookingDetailsDrawer';
+import { MultiCurrencyPaymentModal, type CashBoxOption } from '../components/reservations/MultiCurrencyPaymentModal';
+import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
+import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
+
+interface ReservationsPageProps {
+  lang: Lang;
+  user: UserSession;
+  property: HotelProperty | null;
+  refreshSignal: number;
+  focusBookingId?: number | null;
+  onClearFocusBooking?: () => void;
+  onNavigate?: (route: RouteKey) => void;
+}
+
+export const ReservationsPage: React.FC<ReservationsPageProps> = ({
+  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate
+}) => {
+  const ar = lang === 'ar';
+  const cur = property?.currency || 'EGP';
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const canCreate = user.permissions.includes('reservations.create');
+
+  const [tab, setTab] = useState<'bookings' | 'groups'>('bookings');
+  const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
+
+  const [bookings, setBookings] = useState<BookingRow[]>([]);
+  const [groups, setGroups] = useState<GroupRow[]>([]);
+  const [cashBoxes, setCashBoxes] = useState<CashBoxOption[]>([]);
+  const [meta, setMeta] = useState<{
+    roomTypes: Array<{ id: number; name_ar: string; name_en: string }>;
+    ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
+    bookingSources: Array<{ id: number; name_ar: string; name_en: string }>;
+    corporateAccounts: Array<{ id: number; name: string }>;
+  }>({ roomTypes: [], ratePlans: [], bookingSources: [], corporateAccounts: [] });
+
+  const [loading, setLoading] = useState(false);
+
+  // Filters & Sort
+  const [search, setSearch] = useState('');
+  const [filterStatus, setFilterStatus] = useState('');
+  const [filterRoomType, setFilterRoomType] = useState('');
+  const [filterSource, setFilterSource] = useState('');
+  const [filterPayMethod, setFilterPayMethod] = useState('');
+  const [filterDateFrom, setFilterDateFrom] = useState('');
+  const [filterDateTo, setFilterDateTo] = useState('');
+  const [quickKpiFilter, setQuickKpiFilter] = useState<'' | 'TODAY_CREATED' | 'ARRIVALS' | 'DEPARTURES' | 'TEMP' | 'CANCELLED'>('');
+  const [sortBy, setSortBy] = useState<'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status'>('created_desc');
+  const [showFilters, setShowFilters] = useState(false);
+
+  // Modals & Drawers
+  const [detailsBookingId, setDetailsBookingId] = useState<number | null>(null);
+  const [detailsRefresh, setDetailsRefresh] = useState(0);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardGroupId, setWizardGroupId] = useState<number | null>(null);
+  const [paymentBooking, setPaymentBooking] = useState<BookingRow | null>(null);
+  const [printBooking, setPrintBooking] = useState<BookingRow | null>(null);
+
+  const [stayModal, setStayModal] = useState<{
+    booking: BookingRow;
+    stay: StaySummary;
+    action: 'checkin' | 'checkout' | 'edit' | 'cancel';
+  } | null>(null);
+  const [editIn, setEditIn] = useState('');
+  const [editOut, setEditOut] = useState('');
+  const [stayReason, setStayReason] = useState('');
+  const [stayBusy, setStayBusy] = useState(false);
+  const [stayErr, setStayErr] = useState('');
+
+  const loadBookings = useCallback(async () => {
+    setLoading(true);
+    try {
+      const p = new URLSearchParams({ limit: '200' });
+      if (filterStatus) p.set('status', filterStatus);
+      if (search.trim()) p.set('q', search.trim());
+      if (filterRoomType) p.set('roomTypeId', filterRoomType);
+      if (filterSource) p.set('sourceId', filterSource);
+      if (filterPayMethod) p.set('paymentMethod', filterPayMethod);
+      if (filterDateFrom) p.set('dateFrom', filterDateFrom);
+      if (filterDateTo) p.set('dateTo', filterDateTo);
+      const res = await apiFetch<{ bookings: BookingRow[] }>(`/api/reservations/bookings?${p}`);
+      setBookings(res.bookings || []);
+    } catch { /* ignore */ } finally {
+      setLoading(false);
+    }
+  }, [filterStatus, search, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo]);
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ groups: GroupRow[] }>('/api/reservations/groups');
+      setGroups(res.groups || []);
+    } catch { /* ignore */ }
+  }, []);
+
+  const loadMeta = useCallback(async () => {
+    const [mRes, cRes] = await Promise.allSettled([
+      apiFetch<typeof meta>('/api/rooms/meta'),
+      apiFetch<{ boxes: CashBoxOption[] }>('/api/cash/boxes')
+    ]);
+    if (mRes.status === 'fulfilled') setMeta(mRes.value);
+    if (cRes.status === 'fulfilled') setCashBoxes(cRes.value.boxes || []);
+  }, []);
+
+  useEffect(() => {
+    loadBookings();
+    loadGroups();
+    loadMeta();
+  }, [refreshSignal, loadBookings, loadGroups, loadMeta]);
+
+  useEffect(() => {
+    if (focusBookingId) {
+      setTab('bookings');
+      setDetailsBookingId(focusBookingId);
+      onClearFocusBooking?.();
+    }
+  }, [focusBookingId, onClearFocusBooking]);
+
+  // KPI computations
+  const kpis = useMemo(() => {
+    const total = bookings.length;
+    const createdToday = bookings.filter(b => b.created_at.slice(0, 10) === todayStr).length;
+    const arrivalsToday = bookings.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED')).length;
+    const departuresToday = bookings.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN')).length;
+    const temp = bookings.filter(b => b.status === 'DRAFT' || b.status === 'CONFIRMED').length;
+    const cancelled = bookings.filter(b => b.status === 'CANCELLED' || b.status === 'NO_SHOW').length;
+    return { total, createdToday, arrivalsToday, departuresToday, temp, cancelled };
+  }, [bookings, todayStr]);
+
+  // Client-side quick KPI filter + Sort
+  const visibleBookings = useMemo(() => {
+    let list = [...bookings];
+    if (quickKpiFilter === 'TODAY_CREATED') list = list.filter(b => b.created_at.slice(0, 10) === todayStr);
+    else if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
+    else if (quickKpiFilter === 'DEPARTURES') list = list.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN'));
+    else if (quickKpiFilter === 'TEMP') list = list.filter(b => b.status === 'DRAFT' || b.status === 'CONFIRMED');
+    else if (quickKpiFilter === 'CANCELLED') list = list.filter(b => b.status === 'CANCELLED' || b.status === 'NO_SHOW');
+
+    list.sort((a, b) => {
+      if (sortBy === 'checkin_asc') {
+        const ai = a.stays[0]?.check_in_date || '9999';
+        const bi = b.stays[0]?.check_in_date || '9999';
+        return ai.localeCompare(bi);
+      }
+      if (sortBy === 'checkout_asc') {
+        const ao = a.stays[0]?.check_out_date || '9999';
+        const bo = b.stays[0]?.check_out_date || '9999';
+        return ao.localeCompare(bo);
+      }
+      if (sortBy === 'status') return a.status.localeCompare(b.status);
+      return b.id - a.id;
+    });
+    return list;
+  }, [bookings, quickKpiFilter, sortBy, todayStr]);
+
+  const openStayAction = (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => {
+    setStayModal({ booking, stay, action });
+    setEditIn(stay.check_in_date);
+    setEditOut(stay.check_out_date);
+    setStayReason('');
+    setStayErr('');
+  };
+
+  const executeStayAction = async () => {
+    if (!stayModal) return;
+    setStayBusy(true);
+    setStayErr('');
+    try {
+      const { stay, action } = stayModal;
+      if (action === 'checkin') {
+        await apiFetch(`/api/reservations/stays/${stay.id}/check-in`, { method: 'POST', idempotent: true, body: '{}' });
+      } else if (action === 'checkout') {
+        await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' });
+      } else if (action === 'cancel') {
+        await apiFetch(`/api/reservations/stays/${stay.id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: stayReason || 'Cancelled by user' }) });
+      } else if (action === 'edit') {
+        await apiFetch(`/api/reservations/stays/${stay.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ checkInDate: editIn, checkOutDate: editOut, reason: stayReason || 'Modified via reservations' })
+        });
+      }
+      setStayModal(null);
+      await loadBookings();
+      setDetailsRefresh(r => r + 1);
+    } catch (e: unknown) {
+      setStayErr((e as Error).message);
+    } finally {
+      setStayBusy(false);
+    }
+  };
+
+  const kpiCards: Array<{ key: typeof quickKpiFilter; label: string; value: number; color: string }> = [
+    { key: '', label: ar ? 'إجمالي الحجوزات' : 'Total', value: kpis.total, color: 'text-slate-900 dark:text-white border-slate-200 dark:border-slate-800' },
+    { key: 'TODAY_CREATED', label: ar ? 'حجوزات اليوم' : 'Booked Today', value: kpis.createdToday, color: 'text-blue-600 border-blue-200 dark:border-blue-900/50' },
+    { key: 'ARRIVALS', label: ar ? 'الوصول اليوم' : 'Arrivals Today', value: kpis.arrivalsToday, color: 'text-emerald-600 border-emerald-200 dark:border-emerald-900/50' },
+    { key: 'DEPARTURES', label: ar ? 'المغادرة اليوم' : 'Departures Today', value: kpis.departuresToday, color: 'text-amber-600 border-amber-200 dark:border-amber-900/50' },
+    { key: 'TEMP', label: ar ? 'مؤكد / مؤقت' : 'Confirmed / Draft', value: kpis.temp, color: 'text-indigo-600 border-indigo-200 dark:border-indigo-900/50' },
+    { key: 'CANCELLED', label: ar ? 'ملغاة / لم يحضر' : 'Cancelled', value: kpis.cancelled, color: 'text-rose-600 border-rose-200 dark:border-rose-900/50' },
+  ];
+
+  return (
+    <div className="space-y-4">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
+            {ar ? 'إدارة الحجوزات والمجموعات' : 'Reservations & Groups'}
+          </h1>
+          <p className="text-xs text-slate-500">
+            {ar ? 'متابعة الإقامات، التوافر الفوري، والدفعات متعددة العملات' : 'Live availability, multi-room stays, and multi-currency billing'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="bg-slate-100 dark:bg-slate-800 p-1 rounded-xl flex items-center text-xs font-bold">
+            <button onClick={() => setTab('bookings')} className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer ${tab === 'bookings' ? 'bg-white dark:bg-slate-900 shadow-xs text-blue-600' : 'text-slate-500'}`}>
+              <BookOpen className="w-3.5 h-3.5" /> {ar ? 'الحجوزات' : 'Bookings'}
+            </button>
+            <button onClick={() => setTab('groups')} className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer ${tab === 'groups' ? 'bg-white dark:bg-slate-900 shadow-xs text-indigo-600' : 'text-slate-500'}`}>
+              <Layers className="w-3.5 h-3.5" /> {ar ? 'المجموعات' : 'Groups'} ({groups.length})
+            </button>
+          </div>
+
+          {onNavigate && (
+            <button onClick={() => onNavigate('calendar')} className="btn-secondary text-xs flex items-center gap-1.5">
+              <CalendarDays className="w-4 h-4 text-blue-500" /> {ar ? 'التقويم' : 'Calendar'}
+            </button>
+          )}
+
+          {canCreate && (
+            <button onClick={() => { setWizardGroupId(null); setWizardOpen(true); }} className="btn-primary text-xs flex items-center gap-1.5 shadow-sm">
+              <Plus className="w-4 h-4" /> {ar ? 'حجز جديد' : 'New Booking'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {tab === 'groups' ? (
+        <GroupsView
+          lang={lang}
+          currency={cur}
+          groups={groups}
+          corporateAccounts={meta.corporateAccounts}
+          user={user}
+          onRefresh={() => { loadGroups(); loadBookings(); }}
+          onOpenBooking={(bid) => setDetailsBookingId(bid)}
+          onCreateBookingForGroup={(gid) => { setWizardGroupId(gid); setWizardOpen(true); }}
+        />
+      ) : (
+        <>
+          {/* 6 KPI Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            {kpiCards.map(k => {
+              const active = quickKpiFilter === k.key;
+              return (
+                <button
+                  key={k.label}
+                  onClick={() => setQuickKpiFilter(active && k.key !== '' ? '' : k.key)}
+                  className={`p-3 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all cursor-pointer ${k.color} ${
+                    active ? 'ring-2 ring-blue-500 shadow-sm' : 'hover:shadow-xs'
+                  }`}
+                >
+                  <div className="text-[11px] text-slate-500 font-medium">{k.label}</div>
+                  <div className="text-xl font-black mt-0.5">{k.value}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Search, Filters & View Switcher */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder={ar ? 'بحث برقم الحجز، اسم النزيل، الهاتف، أو رقم الغرفة...' : 'Search booking #, guest, phone, room #...'}
+                  className="input ps-9 py-2 text-xs"
+                />
+              </div>
+
+              <button onClick={() => setShowFilters(s => !s)} className={`btn-secondary text-xs flex items-center gap-1.5 ${showFilters ? 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300' : ''}`}>
+                <Filter className="w-3.5 h-3.5" /> {ar ? 'فلاتر متقدمة' : 'Filters'}
+              </button>
+
+              <div className="flex items-center gap-1.5 text-xs">
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                <select value={sortBy} onChange={e => setSortBy(e.target.value as typeof sortBy)} className="input py-1.5 text-xs w-auto">
+                  <option value="created_desc">{ar ? 'الأحدث إنشاءً' : 'Newest First'}</option>
+                  <option value="checkin_asc">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</option>
+                  <option value="checkout_asc">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</option>
+                  <option value="status">{ar ? 'الحالة' : 'Status'}</option>
+                </select>
+              </div>
+
+              <div className="bg-slate-100 dark:bg-slate-800 p-1 rounded-xl flex items-center">
+                <button onClick={() => setViewMode('cards')} title={ar ? 'عرض الكروت' : 'Cards'} className={`p-1.5 rounded-lg cursor-pointer ${viewMode === 'cards' ? 'bg-white dark:bg-slate-900 text-blue-600 shadow-xs' : 'text-slate-500'}`}>
+                  <LayoutGrid className="w-4 h-4" />
+                </button>
+                <button onClick={() => setViewMode('table')} title={ar ? 'عرض جدولي' : 'Table'} className={`p-1.5 rounded-lg cursor-pointer ${viewMode === 'table' ? 'bg-white dark:bg-slate-900 text-blue-600 shadow-xs' : 'text-slate-500'}`}>
+                  <Table2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {showFilters && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل الحالات' : 'All Statuses'}</option>
+                  {Object.entries(BOOKING_STATUS_META).map(([k, v]) => (
+                    <option key={k} value={k}>{ar ? v.ar : v.en}</option>
+                  ))}
+                </select>
+                <select value={filterRoomType} onChange={e => setFilterRoomType(e.target.value)} className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل أنواع الغرف' : 'All Room Types'}</option>
+                  {meta.roomTypes.map(rt => <option key={rt.id} value={rt.id}>{ar ? rt.name_ar : rt.name_en}</option>)}
+                </select>
+                <select value={filterSource} onChange={e => setFilterSource(e.target.value)} className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل مصادر الحجز' : 'All Sources'}</option>
+                  {meta.bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
+                </select>
+                <select value={filterPayMethod} onChange={e => setFilterPayMethod(e.target.value)} className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل طرق السداد' : 'All Payment Methods'}</option>
+                  <option value="CASH">{ar ? 'نقدي' : 'Cash'}</option>
+                  <option value="CARD">{ar ? 'بطاقة' : 'Card'}</option>
+                  <option value="BANK_TRANSFER">{ar ? 'تحويل بنكي' : 'Bank Transfer'}</option>
+                  <option value="CORPORATE_AR">{ar ? 'آجل شركات' : 'Corporate'}</option>
+                </select>
+                <input type="date" value={filterDateFrom} onChange={e => setFilterDateFrom(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'من تاريخ' : 'From'} />
+                <input type="date" value={filterDateTo} onChange={e => setFilterDateTo(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'إلى تاريخ' : 'To'} />
+              </div>
+            )}
+          </div>
+
+          {/* Results */}
+          {loading ? (
+            <div className="py-12 text-center text-xs text-slate-500">{ar ? 'جاري تحميل الحجوزات...' : 'Loading bookings...'}</div>
+          ) : visibleBookings.length === 0 ? (
+            <div className="card p-12 text-center text-xs text-slate-500">
+              {ar ? 'لا توجد حجوزات مطابقة لمعايير البحث' : 'No matching reservations found'}
+            </div>
+          ) : viewMode === 'cards' ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+              {visibleBookings.map(b => (
+                <BookingCard
+                  key={b.id}
+                  booking={b}
+                  lang={lang}
+                  currency={cur}
+                  user={user}
+                  onOpenDetails={(bk) => setDetailsBookingId(bk.id)}
+                  onStayAction={openStayAction}
+                  onOpenPayment={(bk) => setPaymentBooking(bk)}
+                  onPrint={(bk) => setPrintBooking(bk)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+              <table className="w-full text-xs text-start">
+                <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="p-3 text-start">{ar ? 'الحجز' : 'Booking'}</th>
+                    <th className="p-3 text-start">{ar ? 'النزيل' : 'Guest'}</th>
+                    <th className="p-3 text-start">{ar ? 'الغرف' : 'Rooms'}</th>
+                    <th className="p-3 text-start">{ar ? 'التواريخ' : 'Dates'}</th>
+                    <th className="p-3 text-start">{ar ? 'الإجمالي' : 'Total'}</th>
+                    <th className="p-3 text-start">{ar ? 'المتبقي' : 'Due'}</th>
+                    <th className="p-3 text-start">{ar ? 'الحالة' : 'Status'}</th>
+                    <th className="p-3 text-end">{ar ? 'إجراءات' : 'Actions'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {visibleBookings.map(b => {
+                    const sm = BOOKING_STATUS_META[b.status] || BOOKING_STATUS_META.CONFIRMED;
+                    const tot = getBookingTotal(b);
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="p-3 font-mono font-bold">{b.booking_number}</td>
+                        <td className="p-3 font-semibold">{b.full_name_ar || b.full_name}</td>
+                        <td className="p-3">{b.stays.map(s => `#${s.room_number}`).join(', ')}</td>
+                        <td className="p-3">{b.stays[0]?.check_in_date} → {b.stays[0]?.check_out_date}</td>
+                        <td className="p-3 font-bold">{fmtMoney(tot, cur)}</td>
+                        <td className={`p-3 font-bold ${b.financials.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(b.financials.balanceDue, cur)}</td>
+                        <td className="p-3"><span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span></td>
+                        <td className="p-3 text-end">
+                          <div className="inline-flex items-center gap-1">
+                            <button onClick={() => setDetailsBookingId(b.id)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Eye className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setPaymentBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-emerald-600"><CreditCard className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setPrintBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Printer className="w-3.5 h-3.5" /></button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Details Drawer */}
+      <BookingDetailsDrawer
+        bookingId={detailsBookingId}
+        lang={lang}
+        currency={cur}
+        user={user}
+        refreshKey={detailsRefresh}
+        onClose={() => setDetailsBookingId(null)}
+        onStayAction={openStayAction}
+        onOpenPayment={(bk) => setPaymentBooking(bk)}
+        onPrint={(bk) => setPrintBooking(bk)}
+      />
+
+      {/* Multi-Currency Payment Modal */}
+      {paymentBooking && (
+        <MultiCurrencyPaymentModal
+          open={true}
+          lang={lang}
+          baseCurrency={cur}
+          bookingId={paymentBooking.id}
+          bookingNumber={paymentBooking.booking_number}
+          stayId={paymentBooking.stays[0]?.id}
+          balanceDue={paymentBooking.financials.balanceDue}
+          cashBoxes={cashBoxes}
+          onClose={() => setPaymentBooking(null)}
+          onSuccess={() => { loadBookings(); setDetailsRefresh(r => r + 1); }}
+        />
+      )}
+
+      {/* Booking Creation Wizard */}
+      <BookingWizardModal
+        open={wizardOpen}
+        lang={lang}
+        baseCurrency={cur}
+        ratePlans={meta.ratePlans}
+        bookingSources={meta.bookingSources}
+        corporateAccounts={meta.corporateAccounts}
+        groups={groups}
+        initialGroupId={wizardGroupId}
+        onClose={() => setWizardOpen(false)}
+        onCreated={(newId) => { loadBookings(); loadGroups(); setDetailsBookingId(newId); }}
+      />
+
+      {/* Stay Action Modal */}
+      {stayModal && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-md p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">
+                {stayModal.action === 'checkin' && (ar ? `تأكيد تسجيل الوصول — غرفة #${stayModal.stay.room_number}` : `Confirm Check-in — #${stayModal.stay.room_number}`)}
+                {stayModal.action === 'checkout' && (ar ? `تأكيد تسجيل المغادرة — غرفة #${stayModal.stay.room_number}` : `Confirm Check-out — #${stayModal.stay.room_number}`)}
+                {stayModal.action === 'edit' && (ar ? `تعديل / تمديد الإقامة — غرفة #${stayModal.stay.room_number}` : `Modify Stay — #${stayModal.stay.room_number}`)}
+                {stayModal.action === 'cancel' && (ar ? `إلغاء الإقامة — غرفة #${stayModal.stay.room_number}` : `Cancel Stay — #${stayModal.stay.room_number}`)}
+              </h3>
+              <button onClick={() => setStayModal(null)}><X className="w-4 h-4" /></button>
+            </div>
+
+            {stayErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 font-semibold">{stayErr}</div>}
+
+            {stayModal.action === 'edit' && (
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className="label">{ar ? 'تاريخ الوصول' : 'Check-in'}</label><input type="date" value={editIn} onChange={e => setEditIn(e.target.value)} className="input" /></div>
+                <div><label className="label">{ar ? 'تاريخ المغادرة' : 'Check-out'}</label><input type="date" value={editOut} onChange={e => setEditOut(e.target.value)} className="input" /></div>
+              </div>
+            )}
+
+            {(stayModal.action === 'edit' || stayModal.action === 'cancel') && (
+              <div>
+                <label className="label">{ar ? 'السبب / ملاحظة' : 'Reason / Note'}</label>
+                <input type="text" value={stayReason} onChange={e => setStayReason(e.target.value)} className="input" />
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setStayModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Close'}</button>
+              <button onClick={executeStayAction} disabled={stayBusy} className={`btn-primary ${stayModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : ''}`}>
+                {stayBusy ? '…' : (ar ? 'تأكيد' : 'Confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Print Modal */}
+      {printBooking && property && (
+        <PrintModal
+          open={true}
+          lang={lang}
+          property={property}
+          title={ar ? `فوليو الحجز ${printBooking.booking_number}` : `Booking Folio ${printBooking.booking_number}`}
+          onClose={() => setPrintBooking(null)}
+        >
+          <div className="space-y-3 text-sm">
+            <div><strong>{ar ? 'النزيل:' : 'Guest:'}</strong> {printBooking.full_name_ar || printBooking.full_name}</div>
+            <table className="w-full text-sm border-collapse">
+              <thead>
+                <tr className="bg-slate-100">
+                  <th className="border p-2 text-start">{ar ? 'الغرفة' : 'Room'}</th>
+                  <th className="border p-2 text-start">{ar ? 'الوصول' : 'In'}</th>
+                  <th className="border p-2 text-start">{ar ? 'المغادرة' : 'Out'}</th>
+                  <th className="border p-2 text-end">{ar ? 'المبلغ' : 'Amount'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {printBooking.stays.map(s => (
+                  <tr key={s.id}>
+                    <td className="border p-2">#{s.room_number} ({s.room_type_name_ar})</td>
+                    <td className="border p-2">{s.check_in_date}</td>
+                    <td className="border p-2">{s.check_out_date}</td>
+                    <td className="border p-2 text-end">{fmtMoney(s.total_room_amount, cur)}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="font-bold">
+                  <td colSpan={3} className="border p-2 text-end">{ar ? 'الرصيد المستحق' : 'Balance Due'}</td>
+                  <td className="border p-2 text-end text-rose-600">{fmtMoney(printBooking.financials.balanceDue, cur)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </PrintModal>
+      )}
+    </div>
+  );
+};
