@@ -392,6 +392,36 @@ export function seedDatabase(db: DatabaseSync): void {
       roomIds[r.num] = Number(res.lastInsertRowid);
     }
 
+    // Composite suite example (migration 008): 3 rooms, each with its own
+    // price, and the whole suite with its own price. Every room has an
+    // EXTERNAL bathroom (outside the room). Whole suite 3,000 < sum of
+    // rooms 3,700, so booking the suite as one unit is cheaper.
+    // Rule: a room is bookable if that room is free; the whole suite is
+    // bookable ONLY when all 3 rooms are free for the dates.
+    const suiteRoomIds: number[] = [];
+    const suiteRoomsSeed = [
+      { rt: rtStd, num: '401', rate: 1000 },
+      { rt: rtDlx, num: '402', rate: 1200 },
+      { rt: rtDlx, num: '403', rate: 1500 }
+    ];
+    for (const r of suiteRoomsSeed) {
+      const res = db.prepare(`
+        INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, status, amenities_json, base_rate_override, bathroom_type)
+        VALUES (?, ?, ?, ?, ?, 'AVAILABLE', '["WiFi","AC","TV"]', ?, 'EXTERNAL')
+      `).run(propertyId, b1, f2, r.rt, r.num, r.rate);
+      const rid = Number(res.lastInsertRowid);
+      roomIds[r.num] = rid;
+      suiteRoomIds.push(rid);
+    }
+    const suiteId = Number(db.prepare(`
+      INSERT INTO suites (property_id, code, name_ar, name_en, building_id, floor_id, whole_rate, max_adults, max_children, description_ar, description_en)
+      VALUES (?, 'SUITE-FAM', 'السويت العائلي', 'Family Suite', ?, ?, 3000, 6, 4, 'سويت من 3 غرف بحمام خارجي — يباع كاملاً أو غرفة غرفة', '3-room suite with external bathroom — bookable as a whole or room by room')
+    `).run(propertyId, b1, f2).lastInsertRowid);
+    suiteRoomIds.forEach((rid, idx) => {
+      db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
+        .run(propertyId, suiteId, rid, idx);
+    });
+
     // Booking Sources & Corporate Accounts & Rate Plans
     const srcDirect = Number(db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 0)').run(propertyId, 'DIRECT', 'حجز مباشر', 'Direct Walk-in / Phone').lastInsertRowid);
     db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 15)').run(propertyId, 'BOOKING_COM', 'بوكينج دوت كوم', 'Booking.com');
