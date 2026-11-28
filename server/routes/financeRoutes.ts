@@ -1075,10 +1075,135 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
   res.json({ lines: rows });
 });
 
-// ===== CASH & BANKS =====
-financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
-  const db = getDb();
-  const pid = req.user!.propertyId;
+// ===== CASH & BANKS — HIERARCHY =====
+/**
+ * Cashbox hierarchy model (migration 011):
+ * - A box may have parent_box_id pointing at a ROOT box only (max 2
+ *   levels). A sub-box belongs to one owning department; a shared
+ *   wallet (is_shared=1) is linked to several departments via
+ *   cash_box_departments, with is_default marking its owning department.
+ * - WALLETS ARE NOT A box_type: box_type stays in
+ *   ('CASH','BANK','POS_SETTLEMENT'). A wallet is a cash_boxes row with
+ *   box_type='BANK' and provider set (INSTAPAY, VODAFONE_CASH, ...).
+ *   kind = provider ? 'WALLET' : box_type — computed, never stored.
+ * - TOTALS (no double-count, ever): grand_total sums every ACTIVE box
+ *   row exactly once. A per-parent group total is the parent's own
+ *   balance + all its descendants, each once. A per-department total
+ *   counts a shared wallet ONLY under its default department, even
+ *   though the wallet is LISTED under every linked department (flagged
+ *   shared). Summing department totals therefore equals grand_total
+ *   (for boxes with a department; boxes with no department are listed
+ *   separately as unassigned).
+ */
+export const CASHBOX_DEPARTMENTS = ['FRONT_DESK', 'FB', 'LAUNDRY', 'ROOMS', 'TOURS', 'ADMIN'] as const;
+export const CASHBOX_PROVIDERS = ['INSTAPAY', 'VODAFONE_CASH', 'ORANGE_CASH', 'BANK'] as const;
+
+type CashBoxRow = {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  box_type: string;
+  currency: string;
+  account_id: number;
+  account_code?: string;
+  account_name_ar?: string;
+  opening_balance: number;
+  current_balance: number;
+  pending_amount: number;
+  is_active: number;
+  parent_box_id: number | null;
+  department: string;
+  provider: string;
+  account_ref: string;
+  is_shared: number;
+};
+
+function cashBoxKind(row: { box_type: string; provider: string }): string {
+  return row.provider ? 'WALLET' : row.box_type;
+}
+
+function getBoxDepartments(db: DatabaseSync, propertyId: number, boxId: number, fallbackDept: string) {
+  const links = db
+    .prepare('SELECT department, is_default FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ? ORDER BY is_default DESC, department ASC')
+    .all(propertyId, boxId) as Array<{ department: string; is_default: number }>;
+  if (links.length > 0) return links.map((l) => ({ department: l.department, is_default: l.is_default }));
+  return fallbackDept ? [{ department: fallbackDept, is_default: 1 }] : [];
+}
+
+function setBoxDepartments(db: DatabaseSync, propertyId: number, boxId: number, departments: string[], defaultDept: string) {
+  db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(propertyId, boxId);
+  for (const dept of departments) {
+    db.prepare('INSERT INTO cash_box_departments (property_id, cash_box_id, department, is_default) VALUES (?, ?, ?, ?)').run(
+      propertyId, boxId, dept, dept === defaultDept ? 1 : 0
+    );
+  }
+}
+
+function computeCashTotals(boxes: Array<CashBoxRow & { departments: Array<{ department: string; is_default: number }> }>) {
+  const active = boxes.filter((b) => b.is_active);
+  const grandTotal = roundMoney(active.reduce((s, b) => s + b.current_balance, 0));
+  const byId = new Map(active.map((b) => [b.id, b]));
+  const descendants = (rootId: number): Array<typeof active[number]> => {
+    const out: Array<typeof active[number]> = [];
+    const walk = (id: number) => {
+      for (const b of active) {
+        if (b.parent_box_id === id) { out.push(b); walk(b.id); }
+      }
+    };
+    walk(rootId);
+    return out;
+  };
+  const groupTotals = active
+    .filter((b) => b.parent_box_id === null || b.parent_box_id === undefined)
+    .map((root) => {
+      const members = [root, ...descendants(root.id)];
+      return {
+        parent_box_id: root.id,
+        parent_code: root.code,
+        parent_name_ar: root.name_ar,
+        kind: cashBoxKind(root),
+        total: roundMoney(members.reduce((s, b) => s + b.current_balance, 0)),
+        box_ids: members.map((b) => b.id)
+      };
+    });
+  // Department totals: a shared wallet counts ONLY under its default
+  // department. It is still listed under every linked department.
+  const deptTotals = CASHBOX_DEPARTMENTS.map((dept) => {
+    const listed = active.filter((b) => b.departments.some((d) => d.department === dept));
+    const counted = active.filter((b) => {
+      if (!b.departments.some((d) => d.department === dept)) return false;
+      if (!b.is_shared) return true;
+      const def = b.departments.find((d) => d.is_default === 1);
+      return (def?.department || b.department) === dept;
+    });
+    return {
+      department: dept,
+      total: roundMoney(counted.reduce((s, b) => s + b.current_balance, 0)),
+      shared_total: roundMoney(
+        listed.filter((b) => b.is_shared).reduce((s, b) => s + b.current_balance, 0)
+      ),
+      box_ids: listed.map((b) => b.id),
+      counted_box_ids: counted.map((b) => b.id),
+      shared_box_ids: listed.filter((b) => b.is_shared).map((b) => b.id)
+    };
+  });
+  const unassigned = active.filter((b) => b.departments.length === 0);
+  return {
+    grand_total: grandTotal,
+    total_cash: roundMoney(active.filter((b) => cashBoxKind(b) === 'CASH').reduce((s, b) => s + b.current_balance, 0)),
+    total_banks: roundMoney(active.filter((b) => cashBoxKind(b) === 'BANK').reduce((s, b) => s + b.current_balance, 0)),
+    total_wallets: roundMoney(active.filter((b) => cashBoxKind(b) === 'WALLET').reduce((s, b) => s + b.current_balance, 0)),
+    total_pos: roundMoney(active.filter((b) => cashBoxKind(b) === 'POS_SETTLEMENT').reduce((s, b) => s + b.current_balance, 0)),
+    total_pending: roundMoney(active.reduce((s, b) => s + (b.pending_amount || 0), 0)),
+    group_totals: groupTotals,
+    department_totals: deptTotals,
+    unassigned_total: roundMoney(unassigned.reduce((s, b) => s + b.current_balance, 0)),
+    unassigned_box_ids: unassigned.map((b) => b.id)
+  };
+}
+
+function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
   const boxes = db
     .prepare(
       `SELECT cb.*, coa.code AS account_code, coa.name_ar AS account_name_ar,
@@ -1087,7 +1212,59 @@ financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (r
        JOIN chart_of_accounts coa ON coa.id = cb.account_id
        WHERE cb.property_id = ? ORDER BY cb.id ASC`
     )
-    .all(pid);
+    .all(propertyId) as CashBoxRow[];
+  return boxes.map((b) => ({
+    ...b,
+    kind: cashBoxKind(b),
+    departments: getBoxDepartments(db, propertyId, b.id, b.department)
+  }));
+}
+
+/** Next free 11xx GL code for an auto-created cash-box account. */
+function nextCashGlCode(db: DatabaseSync, propertyId: number): string {
+  const rows = db.prepare("SELECT code FROM chart_of_accounts WHERE property_id = ? AND code LIKE '11%'").all(propertyId) as Array<{ code: string }>;
+  const used = new Set(rows.map((r) => r.code));
+  for (let n = 1101; n <= 1199; n++) {
+    const code = String(n);
+    if (!used.has(code)) return code;
+  }
+  throw new AccountingError('NO_GL_CODE', 'لا يوجد كود محاسبي متاح في النطاق 11xx لحساب الخزينة الجديد', 409);
+}
+
+function resolveCashBoxGlAccount(db: DatabaseSync, propertyId: number, body: Record<string, unknown>, boxNameAr: string, boxNameEn: string): number {
+  if (body.accountId) {
+    const acc = db.prepare('SELECT id, account_type, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(body.accountId), propertyId) as
+      | { id: number; account_type: string; is_postable: number; is_active: number }
+      | undefined;
+    if (!acc) throw new AccountingError('ACCOUNT_NOT_FOUND', 'الحساب المحاسبي غير موجود', 404);
+    if (acc.account_type !== 'ASSET' || !acc.is_postable || !acc.is_active) {
+      throw new AccountingError('INVALID_ACCOUNT', 'حساب الخزينة يجب أن يكون حساب أصول قابلًا للترحيل ونشطًا');
+    }
+    return acc.id;
+  }
+  const code = nextCashGlCode(db, propertyId);
+  const header = db.prepare("SELECT id FROM chart_of_accounts WHERE property_id = ? AND code = '1000'").get(propertyId) as { id: number } | undefined;
+  const res = db.prepare(
+    'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable, system_role) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+  ).run(propertyId, code, boxNameAr, boxNameEn, 'ASSET', header?.id ?? null, '');
+  return Number(res.lastInsertRowid);
+}
+
+function validateCashBoxDepartments(input: unknown): string[] {
+  const list = Array.isArray(input) ? input.map((d) => String(d).trim().toUpperCase()).filter(Boolean) : [];
+  for (const d of list) {
+    if (!(CASHBOX_DEPARTMENTS as readonly string[]).includes(d)) {
+      throw new AccountingError('INVALID_DEPARTMENT', `القسم غير صحيح: ${d} — الأقسام المتاحة: ${CASHBOX_DEPARTMENTS.join('، ')}`);
+    }
+  }
+  return [...new Set(list)];
+}
+
+// ===== CASH & BANKS =====
+financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const boxes = enrichCashBoxes(db, pid);
   const transactions = db
     .prepare(
       `SELECT cbt.*, cb.name_ar AS cash_box_name_ar, u.full_name AS user_name
@@ -1106,7 +1283,238 @@ financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (r
        WHERE cr.property_id = ? ORDER BY cr.id DESC LIMIT 50`
     )
     .all(pid);
-  res.json({ boxes, transactions, reconciliations });
+  res.json({ boxes, transactions, reconciliations, totals: computeCashTotals(boxes) });
+});
+
+financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const b = (req.body || {}) as Record<string, unknown>;
+    const code = String(b.code || '').trim().toUpperCase();
+    const nameAr = String(b.nameAr || b.name_ar || '').trim();
+    const nameEn = String(b.nameEn || b.name_en || nameAr).trim();
+    if (!code || !nameAr) {
+      throw new AccountingError('VALIDATION_ERROR', 'كود الخزينة والاسم العربي مطلوبان');
+    }
+    const kindRaw = String(b.kind || '').trim().toUpperCase();
+    const provider = String(b.provider || '').trim().toUpperCase();
+    // Wallet = box_type BANK + provider. kind 'WALLET' (or a provider
+    // on its own) selects it; there is no box_type WALLET.
+    const isWallet = kindRaw === 'WALLET' || kindRaw === 'WALLETS' || Boolean(provider);
+    let boxType = String(b.boxType || b.box_type || (isWallet ? 'BANK' : 'CASH')).trim().toUpperCase();
+    if (isWallet) boxType = 'BANK';
+    if (!['CASH', 'BANK', 'POS_SETTLEMENT'].includes(boxType)) {
+      throw new AccountingError('VALIDATION_ERROR', 'نوع الخزينة غير صحيح (نقدية / بنك / تسوية بطاقات)');
+    }
+    if (isWallet && !provider) {
+      throw new AccountingError('PROVIDER_REQUIRED', 'المحفظة تتطلب تحديد مزود الخدمة (مثل إنستا باي أو فودافون كاش)');
+    }
+    if (provider && !(CASHBOX_PROVIDERS as readonly string[]).includes(provider) && !/^[A-Z0-9_]+$/.test(provider)) {
+      throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
+    }
+    const currency = String(b.currency || getBaseCurrency(db, pid)).trim().toUpperCase();
+    const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
+    if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
+
+    const dup = db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code);
+    if (dup) throw new AccountingError('DUPLICATE_CODE', `كود الخزينة ${code} مستخدم من قبل في هذا الفندق`, 409);
+
+    // Parent: must exist and must be a ROOT box (max 2 levels).
+    const parentId = b.parentBoxId ?? b.parent_box_id ? Number(b.parentBoxId ?? b.parent_box_id) : null;
+    let parent: { id: number; currency: string; name_ar: string; parent_box_id: number | null } | undefined;
+    if (parentId) {
+      parent = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as typeof parent;
+      if (!parent) throw new AccountingError('PARENT_NOT_FOUND', 'الخزينة الأب غير موجودة', 404);
+      if (parent.parent_box_id !== null && parent.parent_box_id !== undefined) {
+        throw new AccountingError('PARENT_NOT_ROOT', 'الخزينة الأب يجب أن تكون خزينة رئيسية (بدون أب) — الحد الأقصى مستويان فقط');
+      }
+      if (parent.currency !== currency) {
+        throw new AccountingError('CURRENCY_MISMATCH', `عملة الخزينة الفرعية (${currency}) يجب أن تطابق عملة الخزينة الأب (${parent.currency})`, 409);
+      }
+    }
+
+    const departments = validateCashBoxDepartments(b.departments ?? (b.department ? [b.department] : []));
+    const department = String(b.department || departments[0] || '').trim().toUpperCase();
+    if (parentId && !department) {
+      throw new AccountingError('DEPARTMENT_REQUIRED', 'الخزينة الفرعية تتطلب تحديد القسم التابعة له');
+    }
+    if (department && !(CASHBOX_DEPARTMENTS as readonly string[]).includes(department)) {
+      throw new AccountingError('INVALID_DEPARTMENT', `القسم غير صحيح: ${department}`);
+    }
+    const isShared = departments.length > 1 || Boolean(b.isShared ?? b.is_shared);
+    const deptList = departments.length > 0 ? departments : department ? [department] : [];
+
+    const accountId = resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
+    const ins = db.prepare(
+      `INSERT INTO cash_boxes (property_id, code, name_ar, name_en, box_type, currency, account_id, opening_balance, current_balance, parent_box_id, department, provider, account_ref, is_shared)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, code, nameAr, nameEn, boxType, currency, accountId, opening, opening, parentId, department, provider, String(b.accountRef || b.account_ref || ''), isShared ? 1 : 0);
+    const boxId = Number(ins.lastInsertRowid);
+    if (deptList.length > 0) setBoxDepartments(db, pid, boxId, deptList, department);
+
+    let journalEntryId: number | null = null;
+    if (opening > 0) {
+      const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
+      const je = postJournalEntry(db, {
+        propertyId: pid,
+        entryDate: formatDateISO(),
+        sourceModule: 'CASH_BOX',
+        referenceNumber: code,
+        description: `رصيد افتتاحي لخزينة ${nameAr} (${code})`,
+        createdBy: req.user!.id,
+        lines: [
+          { accountId, debit: opening, credit: 0, description: `رصيد افتتاحي ${code}` },
+          { accountId: capitalId, debit: 0, credit: opening, description: 'رأس المال الافتتاحي' }
+        ]
+      });
+      journalEntryId = je.id;
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
+      ).run(pid, boxId, opening, opening, opening, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
+    }
+
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_BOX_CREATED',
+      entityType: 'CASH_BOX',
+      entityId: boxId,
+      entityLabel: code,
+      messageAr: `تم إنشاء ${isWallet ? 'محفظة' : 'خزينة'} ${nameAr} (${code})${parent ? ` تابعة لـ ${parent.name_ar}` : ''}${department ? ` — قسم ${department}` : ''} برصيد افتتاحي ${opening} ${currency}`,
+      after: { code, nameAr, boxType, provider, parentBoxId: parentId, department, departments: deptList, isShared, opening, accountId, journalEntryId }
+    });
+    const created = enrichCashBoxes(db, pid).find((x) => x.id === boxId);
+    return { statusCode: 201, body: { box: created, journalEntryId } };
+  });
+});
+
+financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const boxId = Number(req.params.id);
+  const b = (req.body || {}) as Record<string, unknown>;
+  const out = withTransaction(db, () => {
+    const box = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, pid) as CashBoxRow | undefined;
+    if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
+
+    const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : box.name_ar;
+    const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : box.name_en;
+    if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي مطلوب');
+    const provider = b.provider !== undefined ? String(b.provider || '').trim().toUpperCase() : box.provider;
+    const kindRaw = String(b.kind || '').trim().toUpperCase();
+    if (kindRaw === 'WALLET' && !provider) {
+      throw new AccountingError('PROVIDER_REQUIRED', 'المحفظة تتطلب تحديد مزود الخدمة');
+    }
+    const accountRef = b.accountRef !== undefined || b.account_ref !== undefined ? String(b.accountRef ?? b.account_ref ?? '') : box.account_ref;
+    const currency = b.currency !== undefined ? String(b.currency || '').trim().toUpperCase() : box.currency;
+    if (!currency) throw new AccountingError('VALIDATION_ERROR', 'العملة مطلوبة');
+
+    // Reparenting: explicit null clears the parent; omitted = unchanged.
+    let parentId: number | null | undefined = undefined;
+    if (b.parentBoxId !== undefined || b.parent_box_id !== undefined) {
+      const raw = b.parentBoxId ?? b.parent_box_id;
+      parentId = raw === null || raw === '' ? null : Number(raw);
+    }
+    if (parentId !== undefined && parentId !== null) {
+      if (parentId === boxId) throw new AccountingError('INVALID_PARENT', 'لا يمكن أن تكون الخزينة أبًا لنفسها');
+      const parent = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as CashBoxRow | undefined;
+      if (!parent) throw new AccountingError('PARENT_NOT_FOUND', 'الخزينة الأب غير موجودة', 404);
+      if (parent.parent_box_id !== null && parent.parent_box_id !== undefined) {
+        throw new AccountingError('PARENT_NOT_ROOT', 'الخزينة الأب يجب أن تكون خزينة رئيسية (بدون أب) — الحد الأقصى مستويان فقط');
+      }
+      if (parent.currency !== currency) {
+        throw new AccountingError('CURRENCY_MISMATCH', `عملة الخزينة (${currency}) يجب أن تطابق عملة الخزينة الأب (${parent.currency})`, 409);
+      }
+      // A descendant can never become an ancestor: walk down from this box.
+      const descendants: number[] = [];
+      const walk = (id: number) => {
+        for (const c of db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, id) as Array<{ id: number }>) {
+          descendants.push(c.id);
+          walk(c.id);
+        }
+      };
+      walk(boxId);
+      if (descendants.includes(parentId)) {
+        throw new AccountingError('INVALID_PARENT', 'لا يمكن نقل الخزينة تحت إحدى خزائنها الفرعية');
+      }
+      // A box with children cannot become a child itself (would make 3 levels).
+      if (descendants.length > 0) {
+        throw new AccountingError('HAS_CHILDREN', 'لا يمكن تحويل خزينة لديها خزائن فرعية إلى خزينة فرعية — انقل الفرعيات أولًا', 409);
+      }
+    }
+    if (parentId === null) {
+      // Becoming a root is always allowed (children stay attached).
+    }
+    // Currency must still match parent / children after the change.
+    const finalParentId = parentId === undefined ? box.parent_box_id : parentId;
+    if (finalParentId) {
+      const parent = db.prepare('SELECT currency FROM cash_boxes WHERE id = ?').get(finalParentId) as { currency: string } | undefined;
+      if (parent && parent.currency !== currency) {
+        throw new AccountingError('CURRENCY_MISMATCH', `عملة الخزينة (${currency}) يجب أن تطابق عملة الخزينة الأب (${parent.currency})`, 409);
+      }
+    }
+    const children = db.prepare('SELECT currency FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, boxId) as Array<{ currency: string }>;
+    if (children.some((c) => c.currency !== currency)) {
+      throw new AccountingError('CURRENCY_MISMATCH', 'لا يمكن تغيير عملة خزينة لديها خزائن فرعية بعملة مختلفة', 409);
+    }
+
+    const departments = b.departments !== undefined
+      ? validateCashBoxDepartments(b.departments)
+      : b.department !== undefined
+        ? validateCashBoxDepartments([b.department])
+        : null;
+    const department = departments !== null
+      ? (departments[0] || '')
+      : (b.department !== undefined ? String(b.department || '').trim().toUpperCase() : box.department);
+    if (finalParentId && !department && !(departments && departments.length > 0)) {
+      throw new AccountingError('DEPARTMENT_REQUIRED', 'الخزينة الفرعية تتطلب تحديد القسم التابعة له');
+    }
+    const isShared = departments !== null ? (departments.length > 1 ? 1 : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? 1 : 0) : box.is_shared))
+      : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? 1 : 0) : box.is_shared);
+
+    // Activate / deactivate.
+    const isActive = b.isActive !== undefined || b.is_active !== undefined
+      ? (b.isActive ?? b.is_active ? 1 : 0)
+      : box.is_active;
+    if (isActive === 0 && box.is_active === 1) {
+      const activeChildren = (db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE property_id = ? AND parent_box_id = ? AND is_active = 1').get(pid, boxId) as { cnt: number }).cnt;
+      if (activeChildren > 0) {
+        throw new AccountingError('HAS_ACTIVE_CHILDREN', `لا يمكن إيقاف ${box.name_ar} — لديها ${activeChildren} خزينة فرعية نشطة`, 409);
+      }
+      if (roundMoney(box.current_balance) !== 0) {
+        throw new AccountingError('NON_ZERO_BALANCE', `لا يمكن إيقاف ${box.name_ar} — رصيدها غير صفر (${box.current_balance} ${box.currency})، حوّل الرصيد أولًا`, 409);
+      }
+    }
+
+    db.prepare(
+      `UPDATE cash_boxes SET name_ar = ?, name_en = ?, currency = ?, parent_box_id = ?, department = ?, provider = ?, account_ref = ?, is_shared = ?, is_active = ?
+       WHERE id = ? AND property_id = ?`
+    ).run(nameAr, nameEn, currency, finalParentId, department, provider, accountRef, isShared, isActive, boxId, pid);
+    if (departments !== null) {
+      if (departments.length > 0) setBoxDepartments(db, pid, boxId, departments, department);
+      else db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(pid, boxId);
+    } else if (b.department !== undefined && department) {
+      setBoxDepartments(db, pid, boxId, [department], department);
+    }
+
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_BOX_UPDATED',
+      entityType: 'CASH_BOX',
+      entityId: boxId,
+      entityLabel: box.code,
+      messageAr: `تم تعديل خزينة ${nameAr} (${box.code})${isActive === 0 ? ' — تم إيقافها' : ''}`,
+      before: { name_ar: box.name_ar, department: box.department, parent_box_id: box.parent_box_id, provider: box.provider, is_active: box.is_active },
+      after: { nameAr, department, parentBoxId: finalParentId, provider, isActive }
+    });
+    const updated = enrichCashBoxes(db, pid).find((x) => x.id === boxId);
+    return { box: updated };
+  });
+  res.json(out);
 });
 
 financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
@@ -1119,13 +1527,21 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     }
 
     const fromBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromBoxId), pid) as
-      | { id: number; current_balance: number; account_id: number; name_ar: string }
+      | { id: number; current_balance: number; account_id: number; name_ar: string; currency: string }
       | undefined;
     const toBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toBoxId), pid) as
-      | { id: number; current_balance: number; account_id: number; name_ar: string }
+      | { id: number; current_balance: number; account_id: number; name_ar: string; currency: string }
       | undefined;
 
     if (!fromBox || !toBox) throw new AccountingError('NOT_FOUND', 'Cash box not found', 404);
+    // Transfers move money 1:1 between GL accounts — different
+    // currencies would silently misstate both balances, so they are
+    // refused. A cross-currency move is a payment + FX conversion,
+    // not a transfer. Sub-boxes and wallets are cash_boxes rows, so
+    // they transfer exactly like any other box.
+    if (fromBox.currency !== toBox.currency) {
+      throw new AccountingError('CURRENCY_MISMATCH', `لا يمكن التحويل بين عملتين مختلفتين: ${fromBox.name_ar} (${fromBox.currency}) و ${toBox.name_ar} (${toBox.currency}) — التحويل يكون بنفس العملة فقط`, 409);
+    }
     if (fromBox.current_balance < amt) {
       throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${fromBox.name_ar}`, 409);
     }
