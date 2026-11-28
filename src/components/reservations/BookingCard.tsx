@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   Eye, LogIn, LogOut, CreditCard, Edit3, Printer, XCircle,
-  BedDouble, Calendar, Users, Globe, Layers, Clock
+  BedDouble, Calendar, Users, Globe, Layers, Clock, PenLine
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
@@ -22,6 +22,21 @@ export interface StaySummary {
   adults: number;
   children: number;
   meal_plan: string;
+  half_day_before?: number | boolean;
+  half_day_after?: number | boolean;
+  half_day_amount?: number;
+  effectiveCheckInDate?: string;
+  effectiveCheckOutDate?: string;
+}
+
+export interface ServicesSummaryItem {
+  key: 'buffet' | 'laundry' | 'tours' | 'transfers' | 'extras' | string;
+  labelAr: string;
+  labelEn: string;
+  count: number;
+  unitAr: string;
+  unitEn: string;
+  total: number;
 }
 
 export interface BookingRow {
@@ -45,7 +60,9 @@ export interface BookingRow {
   payment_methods?: string;
   created_at: string;
   notes: string;
+  half_day_mode?: 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH' | string;
   stays: StaySummary[];
+  servicesSummary?: { items: ServicesSummaryItem[]; total: number };
   financials: {
     totalCharges: number;
     plannedUnpostedRoomAmount: number;
@@ -58,6 +75,13 @@ export interface BookingRow {
     depositPaid?: number;
     depositRemaining?: number;
     depositStatus?: 'NONE' | 'UNPAID' | 'PARTIAL' | 'PAID';
+    servicesTotal?: number;
+    halfDayTotal?: number;
+    grossTotal?: number;
+    totalAmount?: number;
+    overpayment?: number;
+    roomTotal?: number;
+    discountAmount?: number;
   };
 }
 
@@ -99,10 +123,12 @@ interface BookingCardProps {
   onStayAction: (b: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => void;
   onOpenPayment: (b: BookingRow) => void;
   onPrint: (b: BookingRow) => void;
+  /** Full booking edit (guest, pricing, stays, half-day). Optional — when absent only stay edit is offered. */
+  onOpenEdit?: (b: BookingRow) => void;
 }
 
 export const BookingCard: React.FC<BookingCardProps> = ({
-  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint
+  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onOpenEdit
 }) => {
   const ar = lang === 'ar';
   const perms = new Set(user.permissions);
@@ -273,6 +299,39 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 : `Deposit: ${fmtMoney(booking.financials.depositPaid || 0, currency)} / ${fmtMoney(booking.financials.depositExpected || 0, currency)}${booking.financials.depositStatus === 'PAID' ? ' — paid' : ` — remaining ${fmtMoney(booking.financials.depositRemaining || 0, currency)}`}`}
             </div>
           )}
+
+          {/* Half-day badge — one small badge only */}
+          {((booking.financials.halfDayTotal || 0) > 0 || booking.half_day_mode) && booking.half_day_mode !== 'NONE' && (
+            <div className="flex items-center gap-1">
+              <span className="px-1.5 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
+                {ar
+                  ? `نصف يوم ${booking.half_day_mode === 'BEFORE' ? 'قبل الوصول' : booking.half_day_mode === 'AFTER' ? 'بعد المغادرة' : booking.half_day_mode === 'BOTH' ? 'قبل الوصول وبعد المغادرة' : ''}${(booking.financials.halfDayTotal || 0) > 0 ? ` +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : ''}`
+                  : `Half-day ${booking.half_day_mode === 'BEFORE' ? 'before arrival' : booking.half_day_mode === 'AFTER' ? 'after departure' : booking.half_day_mode === 'BOTH' ? 'before + after' : ''}${(booking.financials.halfDayTotal || 0) > 0 ? ` +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : ''}`}
+              </span>
+            </div>
+          )}
+          {((booking.financials.halfDayTotal || 0) > 0) && (!booking.half_day_mode || booking.half_day_mode === 'NONE') && (
+            <div className="flex items-center gap-1">
+              <span className="px-1.5 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
+                {ar ? `نصف يوم +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : `Half-day +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}`}
+              </span>
+            </div>
+          )}
+
+          {/* Services — one line max */}
+          {(() => {
+            const items = (booking.servicesSummary?.items || []).filter(i => i.count > 0);
+            const servicesTotal = booking.financials.servicesTotal ?? booking.servicesSummary?.total ?? 0;
+            if (items.length === 0 && servicesTotal <= 0) return null;
+            const label = items.length > 0
+              ? items.map(i => `${ar ? i.labelAr : i.labelEn} ${i.count}`).join(' • ')
+              : (ar ? 'خدمات' : 'Services');
+            return (
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate" title={label}>
+                {label} • {fmtMoney(servicesTotal, currency)}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -293,6 +352,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             <button onClick={() => onStayAction(booking, primaryEditableStay, 'edit')} title={ar ? 'تعديل / تمديد' : 'Edit / Extend'}
               className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-amber-600 transition-colors cursor-pointer">
               <Edit3 className="w-4 h-4" />
+            </button>
+          )}
+          {canEdit && onOpenEdit && !['CHECKED_OUT', 'CANCELLED'].includes(booking.status) && (
+            <button onClick={() => onOpenEdit(booking)} title={ar ? 'تعديل الحجز' : 'Edit Booking'}
+              className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 transition-colors cursor-pointer">
+              <PenLine className="w-4 h-4" />
             </button>
           )}
           <button onClick={() => onPrint(booking)} title={ar ? 'طباعة' : 'Print'}
