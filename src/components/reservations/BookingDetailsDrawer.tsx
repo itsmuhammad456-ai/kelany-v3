@@ -1,12 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import {
   X, BedDouble, User, CreditCard, History, FileText, LogIn, LogOut,
-  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock
+  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow, type StaySummary } from './BookingCard';
+import type { ServicesSummary } from './MultiCurrencyPaymentModal';
+
+interface AuditLogEntry {
+  id: number;
+  username: string;
+  action: string;
+  message_ar: string;
+  entity_label: string;
+  entity_type: string;
+  entity_id: number | string;
+  reason: string;
+  before_json: string | null;
+  after_json: string | null;
+  created_at: string;
+}
 
 interface BookingDetailPayload {
   booking: {
@@ -25,6 +40,7 @@ interface BookingDetailPayload {
     phone: string;
     id_number: string;
     nationality: string;
+    half_day_mode?: string;
     group_code?: string;
     group_name?: string;
   };
@@ -54,16 +70,19 @@ interface BookingDetailsDrawerProps {
   onStayAction: (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => void;
   onOpenPayment: (booking: BookingRow) => void;
   onPrint: (booking: BookingRow) => void;
+  onOpenEdit?: (booking: BookingRow) => void;
   refreshKey?: number;
 }
 
 export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
-  bookingId, lang, currency, user, onClose, onStayAction, onOpenPayment, onPrint, refreshKey
+  bookingId, lang, currency, user, onClose, onStayAction, onOpenPayment, onPrint, onOpenEdit, refreshKey
 }) => {
   const ar = lang === 'ar';
   const [data, setData] = useState<BookingDetailPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<'overview' | 'stays' | 'finance' | 'history'>('overview');
+  const [services, setServices] = useState<ServicesSummary | null>(null);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
   const perms = new Set(user.permissions);
   const canOperate = perms.has('frontdesk.operate');
@@ -72,12 +91,20 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   const canPay = perms.has('payments.record');
 
   useEffect(() => {
-    if (!bookingId) { setData(null); return; }
+    if (!bookingId) { setData(null); setServices(null); setAuditLogs([]); return; }
     setLoading(true);
     apiFetch<BookingDetailPayload>(`/api/reservations/bookings/${bookingId}`)
       .then(setData)
       .catch(() => setData(null))
       .finally(() => setLoading(false));
+    // Services summary (folio charges) — fetched lazily per booking, never on list load.
+    apiFetch<ServicesSummary>(`/api/reservations/bookings/${bookingId}/services`)
+      .then(setServices)
+      .catch(() => setServices(null));
+    // Arabic audit log. Server returns { audit: [...] }.
+    apiFetch<{ audit?: AuditLogEntry[]; logs?: AuditLogEntry[] }>(`/api/reservations/bookings/${bookingId}/audit`)
+      .then(res => setAuditLogs(res.audit || res.logs || []))
+      .catch(() => setAuditLogs([]));
   }, [bookingId, refreshKey]);
 
   if (!bookingId) return null;
@@ -125,6 +152,11 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                 {canPay && data.booking.status !== 'CANCELLED' && (
                   <button onClick={() => { const b = asBookingRow(); if (b) onOpenPayment(b); }} className="btn-xs btn-green flex items-center gap-1">
                     <CreditCard className="w-3.5 h-3.5" /> {ar ? 'دفعة' : 'Pay'}
+                  </button>
+                )}
+                {canEdit && onOpenEdit && data.booking.status !== 'CANCELLED' && (
+                  <button onClick={() => { const b = asBookingRow(); if (b) onOpenEdit(b); }} className="btn-xs bg-blue-600 text-white flex items-center gap-1">
+                    <PenLine className="w-3.5 h-3.5" /> {ar ? 'تعديل الحجز' : 'Edit Booking'}
                   </button>
                 )}
                 <button onClick={() => { const b = asBookingRow(); if (b) onPrint(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
@@ -249,6 +281,25 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                           <div><span className="text-slate-400 block">{ar ? 'الإجمالي' : 'Total'}</span><strong>{fmtMoney(st.total_room_amount, currency)}</strong></div>
                         </div>
 
+                        {/* Half-day per stay */}
+                        {(Boolean(st.half_day_before) || Boolean(st.half_day_after)) && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[11px] font-bold">
+                              {ar
+                                ? `نصف يوم ${st.half_day_before ? 'قبل الوصول' : ''}${st.half_day_before && st.half_day_after ? ' + ' : ''}${st.half_day_after ? 'بعد المغادرة' : ''}`
+                                : `Half-day ${st.half_day_before ? 'before arrival' : ''}${st.half_day_before && st.half_day_after ? ' + ' : ''}${st.half_day_after ? 'after departure' : ''}`}
+                            </span>
+                            {(st.half_day_amount || 0) > 0 && (
+                              <span className="text-[11px] font-bold text-violet-700 dark:text-violet-300">+{fmtMoney(st.half_day_amount || 0, currency)}</span>
+                            )}
+                            {(st.effectiveCheckInDate || st.effectiveCheckOutDate) && (
+                              <span className="text-[11px] text-slate-500">
+                                {ar ? 'الفترة الفعلية:' : 'Effective:'} {st.effectiveCheckInDate || st.check_in_date} → {st.effectiveCheckOutDate || st.check_out_date}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {st.guests && st.guests.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {st.guests.map(g => (
@@ -294,6 +345,14 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                     <div className="font-bold text-sm">{ar ? 'الأسعار والضرائب والخصومات' : 'Rates, Taxes & Discounts'}</div>
                     <div className="space-y-1.5 text-slate-600 dark:text-slate-300">
                       <div className="flex justify-between"><span>{ar ? 'إجمالي الإقامة قبل الضريبة' : 'Room Subtotal'}</span><strong>{fmtMoney(totalSub, currency)}</strong></div>
+                      {(data.financials.halfDayTotal || 0) > 0 && (
+                        <div className="flex justify-between text-violet-700 dark:text-violet-300">
+                          <span>{ar ? 'نصف اليوم' : 'Half-day'}</span><strong>{fmtMoney(data.financials.halfDayTotal || 0, currency)}</strong>
+                        </div>
+                      )}
+                      {(data.financials.servicesTotal || 0) > 0 && (
+                        <div className="flex justify-between"><span>{ar ? 'الخدمات' : 'Services'}</span><strong>{fmtMoney(data.financials.servicesTotal || 0, currency)}</strong></div>
+                      )}
                       <div className="flex justify-between"><span>{ar ? 'رسم الخدمة' : 'Service Charge'}</span><strong>{fmtMoney(totalSvc, currency)}</strong></div>
                       <div className="flex justify-between"><span>{ar ? 'الضريبة' : 'VAT / Tax'}</span><strong>{fmtMoney(totalTax, currency)}</strong></div>
                       {data.booking.discount_value > 0 && (
@@ -306,6 +365,49 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                         <span>{ar ? 'إجمالي الغرف' : 'Total Rooms'}</span><span>{fmtMoney(totalRoomSum, currency)}</span>
                       </div>
                     </div>
+                  </div>
+
+                  {/* Services */}
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-sm flex items-center gap-1.5">
+                        <ConciergeBell className="w-4 h-4 text-violet-500" /> {ar ? 'الخدمات' : 'Services'}
+                      </span>
+                      <span className="font-bold text-sm text-violet-700 dark:text-violet-300">
+                        {fmtMoney(services?.total ?? data.financials.servicesTotal ?? 0, currency)}
+                      </span>
+                    </div>
+                    {(() => {
+                      const items = (services?.items || []).filter(i => i.count > 0);
+                      const details = services?.details || [];
+                      if (items.length === 0 && details.length === 0) {
+                        return <div className="text-slate-500 text-center py-3">{ar ? 'لا توجد خدمات مضافة لهذا الحجز' : 'No services added to this booking'}</div>;
+                      }
+                      return (
+                        <div className="space-y-2">
+                          {items.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {items.map(i => (
+                                <span key={i.key} className="px-2 py-0.5 rounded-full bg-violet-50 dark:bg-violet-900/30 text-violet-700 dark:text-violet-300 text-[11px] font-semibold">
+                                  {ar ? i.labelAr : i.labelEn} {i.count} • {fmtMoney(i.total, currency)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {details.map((d, idx) => (
+                            <div key={idx} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-bold truncate">{d.nameAr}</div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  {d.serviceDate?.slice(0, 10)} • {ar ? 'الكمية:' : 'Qty:'} {d.quantity} × {fmtMoney(d.unitPrice, currency)} • {ar ? d.billingStatusAr : d.billingStatusEn}
+                                </div>
+                              </div>
+                              <div className="font-bold shrink-0">{fmtMoney(d.total, currency)}</div>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Payments */}
@@ -350,23 +452,54 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
               )}
 
               {tab === 'history' && (
-                <div className="space-y-2 text-xs">
-                  {data.history.length === 0 ? (
-                    <div className="text-center text-slate-500 py-8">{ar ? 'لا يوجد سجل عمليات' : 'No audit history'}</div>
-                  ) : (
-                    data.history.map(h => (
-                      <div key={h.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
-                        <div>
-                          <div className="font-bold text-slate-800 dark:text-slate-100">{h.action}</div>
-                          <div className="text-slate-500 mt-0.5">{h.details}</div>
+                <div className="space-y-4 text-xs">
+                  {/* Arabic audit log (GET .../audit) */}
+                  <div className="space-y-2">
+                    <div className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <History className="w-4 h-4 text-blue-500" /> {ar ? 'سجل التدقيق' : 'Audit Log'}
+                    </div>
+                    {auditLogs.length === 0 ? (
+                      <div className="text-center text-slate-500 py-4">{ar ? 'لا توجد قيود تدقيق مسجلة' : 'No audit entries recorded'}</div>
+                    ) : (
+                      auditLogs.map(log => (
+                        <div key={log.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">{log.message_ar || log.action}</div>
+                            <div className="text-slate-500 mt-0.5 flex flex-wrap gap-x-2">
+                              {log.entity_label && <span>{log.entity_label}</span>}
+                              {log.entity_type && <span>• {log.entity_type}</span>}
+                              {log.action && log.message_ar && <span>• {log.action}</span>}
+                            </div>
+                            {log.reason && <div className="text-slate-500 mt-0.5">{ar ? 'السبب:' : 'Reason:'} {log.reason}</div>}
+                          </div>
+                          <div className="text-end text-[11px] text-slate-400 shrink-0">
+                            <div>{log.username || 'System'}</div>
+                            <div>{log.created_at}</div>
+                          </div>
                         </div>
-                        <div className="text-end text-[11px] text-slate-400 shrink-0">
-                          <div>{h.user_name || 'System'}</div>
-                          <div>{h.created_at}</div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="font-bold text-sm text-slate-800 dark:text-slate-100">{ar ? 'سجل الإقامات' : 'Stay History'}</div>
+                    {data.history.length === 0 ? (
+                      <div className="text-center text-slate-500 py-8">{ar ? 'لا يوجد سجل عمليات' : 'No audit history'}</div>
+                    ) : (
+                      data.history.map(h => (
+                        <div key={h.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+                          <div>
+                            <div className="font-bold text-slate-800 dark:text-slate-100">{h.action}</div>
+                            <div className="text-slate-500 mt-0.5">{h.details}</div>
+                          </div>
+                          <div className="text-end text-[11px] text-slate-400 shrink-0">
+                            <div>{h.user_name || 'System'}</div>
+                            <div>{h.created_at}</div>
+                          </div>
                         </div>
-                      </div>
-                    ))
-                  )}
+                      ))
+                    )}
+                  </div>
                 </div>
               )}
             </>
