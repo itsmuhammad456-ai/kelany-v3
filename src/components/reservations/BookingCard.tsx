@@ -27,6 +27,9 @@ export interface StaySummary {
   half_day_amount?: number;
   effectiveCheckInDate?: string;
   effectiveCheckOutDate?: string;
+  suite_id?: number | null;
+  suite_name_ar?: string;
+  suite_name_en?: string;
 }
 
 export interface ServicesSummaryItem {
@@ -61,6 +64,8 @@ export interface BookingRow {
   created_at: string;
   notes: string;
   half_day_mode?: 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH' | string;
+  suite_id?: number | null;
+  suite_mode?: 'NONE' | 'WHOLE' | 'ROOMS' | string;
   stays: StaySummary[];
   servicesSummary?: { items: ServicesSummaryItem[]; total: number };
   financials: {
@@ -183,6 +188,18 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             {ar ? statusMeta.ar : statusMeta.en}
           </span>
         </div>
+
+        {/* Suite pill: whole-suite booking vs individual rooms of a suite */}
+        {(booking.suite_mode === 'WHOLE' || booking.suite_mode === 'ROOMS') && (
+          <div className="flex flex-wrap items-center gap-1.5 mt-2">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-[10px] font-bold text-violet-700 dark:text-violet-300">
+              <BedDouble className="w-3 h-3" />
+              {booking.suite_mode === 'WHOLE'
+                ? (ar ? `سويت كامل: ${booking.stays[0]?.suite_name_ar || ''}` : `Whole suite: ${booking.stays[0]?.suite_name_en || ''}`)
+                : (ar ? `غرفة من سويت: ${booking.stays[0]?.suite_name_ar || ''}` : `Room from suite: ${booking.stays[0]?.suite_name_en || ''}`)}
+            </span>
+          </div>
+        )}
 
         {/* Source & Group pills */}
         {(booking.source_name_ar || booking.group_code) && (
