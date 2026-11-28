@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { KeyRound, Languages, ShieldCheck } from 'lucide-react';
+import { Building2, KeyRound, Languages, ShieldCheck } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { t } from '../i18n';
@@ -10,9 +10,25 @@ interface LoginPageProps {
   onLogin: (token: string, user: UserSession, property: HotelProperty) => void;
 }
 
+const DEMO_ACCOUNTS = [
+  { u: 'admin', labelAr: 'مدير النظام', labelEn: 'System Admin' },
+  { u: 'manager', labelAr: 'مدير الفندق', labelEn: 'Hotel Manager' },
+  { u: 'reception', labelAr: 'موظف استقبال', labelEn: 'Receptionist' },
+  { u: 'fd_manager', labelAr: 'مدير الاستقبال', labelEn: 'Front Desk Mgr' },
+  { u: 'acc_manager', labelAr: 'مدير الحسابات', labelEn: 'Accounting Mgr' },
+  { u: 'treasurer', labelAr: 'أمين الخزنة', labelEn: 'Treasurer' },
+  { u: 'storekeeper', labelAr: 'أمين المخزن', labelEn: 'Storekeeper' },
+  { u: 'buffet', labelAr: 'موظف البوفيه', labelEn: 'Buffet Staff' },
+  { u: 'laundry', labelAr: 'مسؤول اللاندري', labelEn: 'Laundry Staff' },
+  { u: 'tours', labelAr: 'مسؤول الرحلات', labelEn: 'Tours Staff' },
+  { u: 'housekeeping', labelAr: 'النظافة', labelEn: 'Housekeeping' },
+  { u: 'maintenance', labelAr: 'الصيانة', labelEn: 'Maintenance' },
+  { u: 'hr', labelAr: 'الموارد البشرية', labelEn: 'HR Staff' }
+];
+
 export const LoginPage: React.FC<LoginPageProps> = ({ lang, setLang, onLogin }) => {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState('manager');
+  const [password, setPassword] = useState('Kelany@2026');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -98,6 +114,32 @@ export const LoginPage: React.FC<LoginPageProps> = ({ lang, setLang, onLogin }) 
             <KeyRound className="w-4 h-4" />
             <span>{loading ? t(lang, 'loading') : t(lang, 'signIn')}</span>
           </button>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] font-semibold text-slate-500 mb-2 flex items-center gap-1">
+              <Building2 className="w-3.5 h-3.5" />
+              <span>{lang === 'ar' ? 'حسابات التشغيل السريعة (كلمة المرور: Kelany@2026)' : 'Quick Role Switch (Password: Kelany@2026)'}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {DEMO_ACCOUNTS.map((acc) => (
+                <button
+                  key={acc.u}
+                  type="button"
+                  onClick={() => {
+                    setUsername(acc.u);
+                    setPassword('Kelany@2026');
+                  }}
+                  className={`px-2 py-1 rounded text-[11px] border transition ${
+                    username === acc.u
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-amber-500 dark:text-slate-950'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {lang === 'ar' ? acc.labelAr : acc.labelEn}
+                </button>
+              ))}
+            </div>
+          </div>
         </form>
       </div>
     </div>
