@@ -192,6 +192,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const handleConfirm = async () => {
     if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
+    if (depositExpected < 0) { setError(ar ? 'العربون لا يمكن أن يكون سالباً' : 'Deposit cannot be negative'); return; }
+    if (depositExpected > netTotal) { setError(ar ? `العربون (${fmtMoney(depositExpected, baseCurrency)}) لا يمكن أن يتجاوز الإجمالي (${fmtMoney(netTotal, baseCurrency)})` : `Deposit (${fmtMoney(depositExpected, baseCurrency)}) cannot exceed the total (${fmtMoney(netTotal, baseCurrency)})`); return; }
     setSaving(true);
     setError('');
     try {
@@ -498,7 +500,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'عدد الغرف:' : 'Rooms:'}</span> <strong>{stays.length}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, baseCurrency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'العربون المتوقع:' : 'Expected deposit:'}</span> <strong>{fmtMoney(depositExpected, baseCurrency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Remaining after deposit:'}</span> <strong>{fmtMoney(Math.max(netTotal - depositExpected, 0), baseCurrency)}</strong></div>
                 </div>
+                {depositExpected > 0 && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                    {ar ? 'لن يتم تسجيل الوصول قبل دفع العربون كاملاً.' : 'Check-in will be blocked until the deposit is fully paid.'}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-2">
