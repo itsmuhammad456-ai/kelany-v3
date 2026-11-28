@@ -7,6 +7,7 @@ import { formatDateISO } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
   calculateStayPricing,
+  cancelStay,
   checkInStay,
   checkOutStay,
   checkRoomOverlap,
@@ -845,24 +846,18 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
-  const { reason } = req.body || {};
-  withTransaction(db, () => {
-    const stay = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(stayId, pid) as
-      | { id: number; booking_id: number; room_id: number; status: string }
-      | undefined;
-    if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
-    if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
-      throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
-    }
-    db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stayId);
-    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
-    syncBookingStatus(db, stay.booking_id);
-    db.prepare(
-      'INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(pid, stay.booking_id, stayId, 'CANCELLED', reason || 'Cancelled', req.user!.id);
-  });
-  broadcastEvent(pid, 'RESERVATION_CHANGED', { stayId, status: 'CANCELLED' });
-  res.json({ ok: true });
+  const { reason, cancellationFee } = req.body || {};
+  const result = withTransaction(db, () =>
+    cancelStay(
+      db,
+      pid,
+      stayId,
+      req.user!,
+      reason || 'Cancelled',
+      cancellationFee !== undefined && cancellationFee !== null ? Number(cancellationFee) : undefined
+    )
+  );
+  res.json({ ok: true, ...result });
 });
 
 pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
