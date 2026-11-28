@@ -56,6 +56,7 @@ type MenuItem = {
   stock_available: number | null; low_stock?: boolean;
 };
 type HeldDraft = { key: string; label: string; cart: Record<number, number>; discount: string; taxChecked: boolean };
+type CashBoxLite = { id: number; code: string; name_ar: string; name_en: string; box_type: string; provider?: string; kind?: string; parent_box_id?: number | null; department?: string };
 
 const MEAL_PERIODS = ['ALL', 'BREAKFAST', 'LUNCH', 'DINNER', 'DRINKS'] as const;
 const MEAL_AR: Record<string, string> = { ALL: 'كل الوجبات', BREAKFAST: 'فطار', LUNCH: 'غداء', DINNER: 'عشاء', DRINKS: 'مشروبات' };
@@ -88,6 +89,13 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [held, setHeld] = useState<HeldDraft[]>([]);
   const [orderMode, setOrderMode] = useState<'ROOM' | 'HALL' | 'TAKEAWAY' | 'DELIVERY'>('ROOM');
   const [customerName, setCustomerName] = useState('');
+  // Cash destination for direct-pay / walk-in orders (migration 011):
+  // defaults to the FB sub-box (CB-FB) when it exists, else the
+  // front-desk box (CB-FD), else the first cash box. Room-charge orders
+  // still post to the room card's folio — this selector only picks
+  // where walk-in cash actually lands.
+  const [cashBoxes, setCashBoxes] = useState<CashBoxLite[]>([]);
+  const [cashBoxId, setCashBoxId] = useState<number | null>(null);
   const [msg, setMsg] = useState('');
   const [cardModal, setCardModal] = useState<null | { kind: 'close' | 'reopen'; card: PosCard }>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -95,14 +103,25 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const didInit = React.useRef(false);
 
   const load = async () => {
-    const [mRes, cRes] = await Promise.all([
+    const [mRes, cRes, bRes] = await Promise.all([
       apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/fb/menu'),
-      apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[] }>('/api/fb/cards')
+      apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[] }>('/api/fb/cards'),
+      apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] }))
     ]);
     setMenu(mRes.items);
     setCategories(mRes.categories);
     setCards(cRes.cards);
     setWalkInOrders(cRes.walkInOrders);
+    if (bRes.boxes.length > 0) {
+      setCashBoxes(bRes.boxes);
+      setCashBoxId((prev) => {
+        if (prev && bRes.boxes.some((b) => b.id === prev)) return prev;
+        const fb = bRes.boxes.find((b) => b.code === 'CB-FB');
+        const fd = bRes.boxes.find((b) => b.code === 'CB-FD');
+        const firstCash = bRes.boxes.find((b) => (b.kind || (b.provider ? 'WALLET' : b.box_type)) === 'CASH');
+        return (fb || fd || firstCash || bRes.boxes[0]).id;
+      });
+    }
     if (!didInit.current) {
       didInit.current = true;
       const firstOpen = cRes.cards.find((c) => c.openOrders.length > 0 || c.inHouse);
@@ -163,7 +182,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           orderType: isWalkIn ? 'WALK_IN' : 'ROOM_CHARGE',
           bookingId: isWalkIn ? null : activeCard!.bookingId,
           customerName: isWalkIn ? (customerName.trim() || 'عميل عام') : '',
-          cashBoxId: 2,
+          cashBoxId: cashBoxId ?? undefined,
           items,
           discountAmount: draftDiscount,
           applyTax: posTaxEnabled && !!taxChecked[activeKey]
@@ -478,6 +497,30 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
                 />
               </label>
+            )}
+
+            {/* Cash destination for direct-pay (walk-in) orders — defaults
+                to the FB sub-box (CB-FB), else the front-desk box. Room
+                charges post to the room folio; this only picks the till
+                that receives walk-in cash. */}
+            {isWalkIn && cashBoxes.length > 0 && (
+              <label className="block">
+                <span className="font-bold block mb-1">{ar ? 'خزينة التحصيل (الدفع المباشر)' : 'Cash destination (direct pay)'}</span>
+                <select
+                  value={cashBoxId ?? ''}
+                  onChange={(e) => setCashBoxId(Number(e.target.value))}
+                  className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+                >
+                  {cashBoxes.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {ar ? b.name_ar : b.name_en} ({b.code}){b.provider ? ` — ${ar ? 'محفظة' : 'Wallet'}` : ''}{b.parent_box_id ? ` — ${ar ? 'فرعية' : 'sub-box'}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {!isWalkIn && (
+              <div className="text-[11px] text-slate-500">{ar ? 'طلب الغرفة يُرحَّل على حساب النزيل (الفوليو) — السداد يُسجَّل من الحجوزات.' : 'Room orders post to the guest folio — settlement is recorded from Reservations.'}</div>
             )}
 
             {/* Draft lines */}
