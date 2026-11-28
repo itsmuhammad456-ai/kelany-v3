@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { CreditCard, Plus, Trash2, X, Banknote } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CreditCard, Plus, Trash2, X, Banknote, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
@@ -22,9 +22,51 @@ interface PaymentPart {
   paymentDate: string;
   reference: string;
   notes: string;
+  /** True only when the user typed a rate by hand (needs payments.fx_override). */
+  manualRate: boolean;
 }
 
-const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
+interface FxInfo {
+  rate: number | null;
+  source: string;
+  fetchedAt: string | null;
+  stale: boolean;
+  staleHours: number | null;
+  unknown: boolean;
+  loading: boolean;
+}
+
+export interface BookingFinancialsFull {
+  totalCharges: number;
+  plannedUnpostedRoomAmount: number;
+  roomTotal: number;
+  servicesTotal: number;
+  halfDayTotal: number;
+  grossTotal: number;
+  discountAmount: number;
+  totalAmount: number;
+  approvedCollected: number;
+  approvedAwaitingGateway: number;
+  pendingApprovalAmount: number;
+  rejectedAmount: number;
+  netCollected: number;
+  balanceDue: number;
+  overpayment: number;
+  depositExpected: number;
+  depositPaid: number;
+  depositRemaining: number;
+  depositStatus: string;
+  currency: string;
+  baseCurrency: string;
+}
+
+export interface ServicesSummary {
+  items: Array<{ key: string; labelAr: string; labelEn: string; count: number; unitAr: string; unitEn: string; total: number }>;
+  total: number;
+  details: Array<{ source: string; nameAr: string; quantity: number; unitPrice: number; total: number; serviceDate: string; billingStatusAr: string; billingStatusEn: string }>;
+}
+
+const FALLBACK_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 
 interface MultiCurrencyPaymentModalProps {
   open: boolean;
@@ -36,67 +78,122 @@ interface MultiCurrencyPaymentModalProps {
   stayId?: number;
   balanceDue: number;
   cashBoxes: CashBoxOption[];
+  /** User has the payments.fx_override permission — only then is manual rate edit allowed. */
+  canOverrideFx?: boolean;
   onClose: () => void;
   onSuccess: () => void;
 }
 
 export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps> = ({
-  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, cashBoxes, onClose, onSuccess
+  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, cashBoxes, canOverrideFx = false, onClose, onSuccess
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
   const defaultBoxId = cashBoxes[0]?.id || 0;
 
-  const [parts, setParts] = useState<PaymentPart[]>([
-    {
-      key: 1,
-      currency: baseCurrency,
-      originalAmount: balanceDue > 0 ? String(balanceDue) : '',
-      exchangeRate: '1',
-      paymentMethod: 'CASH',
-      cashBoxId: defaultBoxId,
-      paymentDate: todayStr,
-      reference: '',
-      notes: ''
-    }
-  ]);
+  const [parts, setParts] = useState<PaymentPart[]>([]);
+  const [currencies, setCurrencies] = useState<string[]>(FALLBACK_CURRENCIES);
+  const [financials, setFinancials] = useState<BookingFinancialsFull | null>(null);
+  const [services, setServices] = useState<ServicesSummary | null>(null);
+  const [finLoading, setFinLoading] = useState(false);
+  const [fxInfo, setFxInfo] = useState<Record<number, FxInfo>>({});
+  const [staleConfirmed, setStaleConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [result, setResult] = useState<{ dueAfter: number; overpayment: number } | null>(null);
+  const openedForRef = useRef(0);
+
+  const makePart = useCallback((key: number, amount: string, currency: string): PaymentPart => ({
+    key,
+    currency,
+    originalAmount: amount,
+    exchangeRate: '1',
+    paymentMethod: 'CASH',
+    cashBoxId: defaultBoxId,
+    paymentDate: todayStr,
+    reference: '',
+    notes: '',
+    manualRate: false
+  }), [defaultBoxId, todayStr]);
+
+  const fetchRate = useCallback(async (partKey: number, currency: string) => {
+    if (currency === baseCurrency) {
+      setFxInfo(prev => { const next = { ...prev }; delete next[partKey]; return next; });
+      setParts(prev => prev.map(p => (p.key === partKey ? { ...p, exchangeRate: '1', manualRate: false } : p)));
+      return;
+    }
+    setFxInfo(prev => ({ ...prev, [partKey]: { ...(prev[partKey] || { rate: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: false }), loading: true } }));
+    try {
+      const res = await apiFetch<{ rate: number | null; source: string; fetchedAt: string | null; stale: boolean; staleHours: number | null; unknown: boolean }>(
+        `/api/fx/rates?from=${encodeURIComponent(currency)}&to=${encodeURIComponent(baseCurrency)}`
+      );
+      setFxInfo(prev => ({ ...prev, [partKey]: { rate: res.rate, source: res.source || '', fetchedAt: res.fetchedAt, stale: Boolean(res.stale), staleHours: res.staleHours ?? null, unknown: Boolean(res.unknown), loading: false } }));
+      // Auto-fill the rate from the server (only when the user has not typed one by hand).
+      if (res.rate !== null && res.rate !== undefined) {
+        setParts(prev => prev.map(p => (p.key === partKey && !p.manualRate ? { ...p, exchangeRate: String(res.rate) } : p)));
+      }
+    } catch {
+      setFxInfo(prev => ({ ...prev, [partKey]: { rate: null, source: '', fetchedAt: null, stale: false, staleHours: null, unknown: true, loading: false } }));
+    }
+  }, [baseCurrency]);
+
+  // On open: reset state, fetch server-computed financials + active currencies.
+  useEffect(() => {
+    if (!open) return;
+    const token = ++openedForRef.current;
+    setError('');
+    setResult(null);
+    setStaleConfirmed(false);
+    setFinancials(null);
+    setServices(null);
+    setFxInfo({});
+    setParts([makePart(1, balanceDue > 0 ? String(balanceDue) : '', baseCurrency)]);
+    setFinLoading(true);
+    apiFetch<{ financials: BookingFinancialsFull; services: ServicesSummary }>(`/api/reservations/bookings/${bookingId}/financials`)
+      .then(res => {
+        if (openedForRef.current !== token) return;
+        setFinancials(res.financials);
+        setServices(res.services || null);
+        // Sync the default part amount to the server-computed balance when it was still the prop value.
+        setParts(prev => prev.map((p, i) => (i === 0 && (p.originalAmount === '' || p.originalAmount === String(balanceDue)) ? { ...p, originalAmount: res.financials.balanceDue > 0 ? String(res.financials.balanceDue) : '' } : p)));
+      })
+      .catch(() => { /* keep the balanceDue prop as fallback */ })
+      .finally(() => { if (openedForRef.current === token) setFinLoading(false); });
+    apiFetch<{ baseCurrency: string; rates: Array<{ from: string }> }>('/api/fx/rates/all')
+      .then(res => {
+        if (openedForRef.current !== token) return;
+        const list = [res.baseCurrency, ...(res.rates || []).map(r => r.from)].filter(Boolean);
+        if (list.length > 0) setCurrencies([...new Set(list)]);
+      })
+      .catch(() => { /* keep fallback currency list */ });
+  }, [open, bookingId, balanceDue, baseCurrency, makePart]);
 
   if (!open) return null;
 
+  const effectiveDue = financials?.balanceDue ?? balanceDue;
+  const finCur = financials?.currency || financials?.baseCurrency || baseCurrency;
+
   const addPart = () => {
-    setParts(prev => [
-      ...prev,
-      {
-        key: Date.now(),
-        currency: baseCurrency,
-        originalAmount: '',
-        exchangeRate: '1',
-        paymentMethod: 'CASH',
-        cashBoxId: defaultBoxId,
-        paymentDate: todayStr,
-        reference: '',
-        notes: ''
-      }
-    ]);
+    setParts(prev => [...prev, makePart(Date.now(), '', baseCurrency)]);
   };
 
   const removePart = (key: number) => {
     setParts(prev => (prev.length > 1 ? prev.filter(p => p.key !== key) : prev));
+    setFxInfo(prev => { const next = { ...prev }; delete next[key]; return next; });
   };
 
-  const updatePart = (key: number, field: keyof PaymentPart, value: string | number) => {
-    setParts(prev =>
-      prev.map(p => {
-        if (p.key !== key) return p;
-        const next = { ...p, [field]: value };
-        if (field === 'currency' && value === baseCurrency) {
-          next.exchangeRate = '1';
-        }
-        return next;
-      })
-    );
+  const updatePart = (key: number, field: keyof PaymentPart, value: string | number | boolean) => {
+    if (field === 'currency') {
+      const cur = String(value);
+      setParts(prev => prev.map(p => (p.key === key ? { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : p.exchangeRate, manualRate: false } : p)));
+      void fetchRate(key, cur);
+      return;
+    }
+    if (field === 'exchangeRate') {
+      setParts(prev => prev.map(p => (p.key === key ? { ...p, exchangeRate: String(value), manualRate: true } : p)));
+      return;
+    }
+    setParts(prev => prev.map(p => (p.key === key ? { ...p, [field]: value } : p)));
   };
 
   const partAccountingAmount = (p: PaymentPart) => {
@@ -106,47 +203,85 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   };
 
   const totalPaying = parts.reduce((s, p) => s + partAccountingAmount(p), 0);
-  const remaining = Math.max(0, Math.round((balanceDue - totalPaying) * 100) / 100);
-  const overpayment = Math.max(0, Math.round((totalPaying - balanceDue) * 100) / 100);
+  const remaining = Math.max(0, Math.round((effectiveDue - totalPaying) * 100) / 100);
+  const overpayment = Math.max(0, Math.round((totalPaying - effectiveDue) * 100) / 100);
+
+  // A part is stale/unknown when its currency differs from base and the
+  // fetched rate is stale, unknown, or still missing after a failed fetch.
+  const partFxProblem = (p: PaymentPart): FxInfo | null => {
+    if (p.currency === baseCurrency) return null;
+    const info = fxInfo[p.key];
+    if (!info) return null;
+    if (info.unknown || info.stale || info.rate === null) return info;
+    return null;
+  };
+  const anyFxProblem = parts.some(p => partFxProblem(p) !== null);
+  const anyForeign = parts.some(p => p.currency !== baseCurrency);
 
   const handleSubmit = async () => {
     setError('');
+    setResult(null);
     for (const p of parts) {
       if (!p.cashBoxId) { setError(ar ? 'اختر الصندوق لكل دفعة' : 'Select cash box for each part'); return; }
       if (partAccountingAmount(p) <= 0) { setError(ar ? 'أدخل مبلغاً صحيحاً لكل جزء' : 'Enter valid amount for each part'); return; }
+      if (p.currency !== baseCurrency && !p.manualRate) {
+        const info = fxInfo[p.key];
+        if (info?.unknown || info?.rate === null || info?.rate === undefined) {
+          setError(ar ? `لا يوجد سعر صرف معروف لـ ${p.currency} — أدخل السعر يدوياً (إن كان لديك الصلاحية) أو اختر عملة أخرى` : `No known exchange rate for ${p.currency}`);
+          return;
+        }
+      }
+    }
+    if (anyFxProblem && !staleConfirmed) {
+      setError(ar ? 'سعر الصرف قديم أو غير معروف لأحد الأجزاء — أكّد المربع أدناه قبل الإرسال' : 'A rate is stale or unknown — tick the confirmation checkbox below first');
+      return;
     }
     setSubmitting(true);
     try {
-      for (const p of parts) {
-        const acctAmt = partAccountingAmount(p);
-        const origAmt = parseFloat(p.originalAmount) || 0;
-        const rate = parseFloat(p.exchangeRate) || 1;
-        const fxTag = p.currency !== baseCurrency ? `[${origAmt} ${p.currency} @ ${rate}] ` : '';
-        const dateTag = `[${p.paymentDate}] `;
-        await apiFetch('/api/payments', {
-          method: 'POST',
-          idempotent: true,
-          body: JSON.stringify({
-            bookingId,
-            stayId,
-            guestId,
-            cashBoxId: p.cashBoxId,
-            paymentMethod: p.paymentMethod,
-            amount: acctAmt,
+      // One call for the whole split, one idempotency key (apiFetch idempotent:true).
+      // NOTE: exchangeRate is sent ONLY when the user typed it by hand and has
+      // the override permission — the server treats any supplied rate as a
+      // manual override (403 without the permission) and otherwise resolves
+      // the rate itself from its stored/live rates.
+      const res = await apiFetch<{ payments: unknown[]; totalAccounting: number; dueAfter: number; overpayment: number }>('/api/payments/split', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          bookingId,
+          stayId,
+          guestId,
+          staleRateConfirmed: anyFxProblem ? true : undefined,
+          parts: parts.map(p => ({
             currency: p.currency,
-            gatewayReference: p.reference,
-            notes: `${dateTag}${fxTag}${p.notes || (ar ? 'دفعة حجز' : 'Booking payment')}`.trim()
-          })
-        });
-      }
+            originalAmount: parseFloat(p.originalAmount) || 0,
+            ...(p.currency !== baseCurrency && p.manualRate && canOverrideFx ? { exchangeRate: parseFloat(p.exchangeRate) || 1 } : {}),
+            paymentMethod: p.paymentMethod,
+            cashBoxId: p.cashBoxId,
+            paymentDate: p.paymentDate,
+            reference: p.reference,
+            notes: p.notes
+          }))
+        })
+      });
+      setResult({ dueAfter: res.dueAfter ?? 0, overpayment: res.overpayment ?? 0 });
       onSuccess();
       onClose();
     } catch (e: unknown) {
+      // Surface the server's Arabic message verbatim.
       setError((e as Error).message);
     } finally {
       setSubmitting(false);
     }
   };
+
+  const finRow = (label: string, value: number, opts?: { bold?: boolean; color?: string; suffix?: string }) => (
+    <div className="flex items-center justify-between py-1">
+      <span className="text-slate-500">{label}</span>
+      <span className={`font-bold ${opts?.bold ? 'text-sm' : ''} ${opts?.color || 'text-slate-800 dark:text-slate-100'}`}>
+        {fmtMoney(value, finCur)}{opts?.suffix ? ` ${opts.suffix}` : ''}
+      </span>
+    </div>
+  );
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -161,7 +296,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
               <h3 className="font-bold text-base text-slate-900 dark:text-white">
                 {ar ? 'تسجيل دفعة متعددة العملات' : 'Multi-Currency Split Payment'}
               </h3>
-              <p className="text-xs text-slate-500">{bookingNumber} • {ar ? 'المستحق:' : 'Balance Due:'} <strong>{fmtMoney(balanceDue, baseCurrency)}</strong></p>
+              <p className="text-xs text-slate-500">{bookingNumber} • {ar ? 'المستحق:' : 'Balance Due:'} <strong>{fmtMoney(effectiveDue, finCur)}</strong></p>
             </div>
           </div>
           <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
@@ -171,8 +306,49 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
         <div className="p-5 overflow-y-auto space-y-3 flex-1">
           {error && <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold">{error}</div>}
 
+          {/* Server-computed breakdown */}
+          <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 text-xs">
+            <div className="font-bold text-slate-700 dark:text-slate-200 mb-1 flex items-center gap-2">
+              {ar ? 'تفصيل الحساب (من الخادم)' : 'Account Breakdown (server-computed)'}
+              {finLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-slate-400" />}
+            </div>
+            {financials ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {finRow(ar ? 'إجمالي الحجز' : 'Booking gross total', financials.grossTotal)}
+                {finRow(ar ? 'الخدمات' : 'Services', financials.servicesTotal)}
+                {(financials.halfDayTotal || 0) > 0 && finRow(ar ? 'نصف اليوم' : 'Half-day', financials.halfDayTotal)}
+                {(financials.discountAmount || 0) > 0 && finRow(ar ? 'الخصم' : 'Discount', -(financials.discountAmount), { color: 'text-emerald-600' })}
+                {finRow(ar ? 'الإجمالي المستحق' : 'Total amount due', financials.totalAmount, { bold: true })}
+                {finRow(ar ? 'المدفوع المعتمد' : 'Approved collected', financials.approvedCollected, { color: 'text-emerald-600' })}
+                {(financials.pendingApprovalAmount || 0) > 0 && (
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">{ar ? 'المعلق بانتظار الموافقة (ليس مدفوعاً بعد)' : 'Pending approval (not yet paid)'}</span>
+                    <span className="font-bold text-amber-600 dark:text-amber-400">{fmtMoney(financials.pendingApprovalAmount, finCur)}</span>
+                  </div>
+                )}
+                {(financials.approvedAwaitingGateway || 0) > 0 && finRow(ar ? 'معتمد بانتظار البوابة' : 'Approved awaiting gateway', financials.approvedAwaitingGateway, { color: 'text-amber-600' })}
+                {finRow(ar ? 'المستحق الحالي' : 'Current balance due', financials.balanceDue, { bold: true, color: financials.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600' })}
+                {(financials.overpayment || 0) > 0 && finRow(ar ? 'الزيادة المدفوعة' : 'Overpayment', financials.overpayment, { color: 'text-amber-600' })}
+                {services && services.items.filter(i => i.count > 0).length > 0 && (
+                  <div className="pt-1 text-[11px] text-slate-500">
+                    {services.items.filter(i => i.count > 0).map(i => `${ar ? i.labelAr : i.labelEn} ${i.count}`).join(' • ')}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-slate-500">
+                {finLoading
+                  ? (ar ? 'جاري تحميل تفصيل الحساب...' : 'Loading breakdown...')
+                  : (ar ? `تعذّر تحميل التفصيل — يُعرض المستحق الممرَّر: ${fmtMoney(balanceDue, baseCurrency)}` : `Breakdown unavailable — showing passed balance: ${fmtMoney(balanceDue, baseCurrency)}`)}
+              </div>
+            )}
+          </div>
+
           {parts.map((p, idx) => {
             const acctAmt = partAccountingAmount(p);
+            const info = fxInfo[p.key];
+            const problem = partFxProblem(p);
+            const rateReadOnly = p.currency === baseCurrency || !canOverrideFx;
             return (
               <div key={p.key} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
                 <div className="flex items-center justify-between">
@@ -195,7 +371,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'العملة' : 'Currency'}</label>
                     <select value={p.currency} onChange={e => updatePart(p.key, 'currency', e.target.value)} className="input py-1.5 text-xs">
-                      {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
+                      {currencies.map(c => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
                   <div>
@@ -204,13 +380,52 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   </div>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'سعر الصرف' : 'Exchange Rate'}</label>
-                    <input type="number" step="0.0001" value={p.exchangeRate} disabled={p.currency === baseCurrency} onChange={e => updatePart(p.key, 'exchangeRate', e.target.value)} className="input py-1.5 text-xs disabled:opacity-60" />
+                    <input
+                      type="number" step="0.0001" value={p.exchangeRate}
+                      disabled={rateReadOnly}
+                      onChange={e => updatePart(p.key, 'exchangeRate', e.target.value)}
+                      className="input py-1.5 text-xs disabled:opacity-60"
+                      title={rateReadOnly ? (ar ? 'يُملأ تلقائياً من النظام' : 'Auto-filled by the system') : undefined}
+                    />
+                    {p.currency !== baseCurrency && !canOverrideFx && (
+                      <div className="text-[10px] text-slate-400 mt-0.5">{ar ? 'يُملأ تلقائياً — التعديل اليدوي يتطلب صلاحية' : 'Auto-filled — manual edit needs permission'}</div>
+                    )}
                   </div>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'تاريخ الدفع' : 'Payment Date'}</label>
                     <input type="date" value={p.paymentDate} onChange={e => updatePart(p.key, 'paymentDate', e.target.value)} className="input py-1.5 text-xs" />
                   </div>
                 </div>
+
+                {/* FX source / stale / unknown */}
+                {p.currency !== baseCurrency && (
+                  <div className="text-[11px] space-y-1">
+                    {info?.loading && <div className="text-slate-500 flex items-center gap-1"><RefreshCw className="w-3 h-3 animate-spin" /> {ar ? 'جاري جلب سعر الصرف...' : 'Fetching exchange rate...'}</div>}
+                    {info && !info.loading && info.rate !== null && (
+                      <div className="text-slate-500">
+                        {ar ? `المصدر: ${info.source || '—'} • آخر تحديث: ${info.fetchedAt ? info.fetchedAt.slice(0, 19).replace('T', ' ') : '—'}` : `Source: ${info.source || '—'} • Fetched: ${info.fetchedAt || '—'}`}
+                      </div>
+                    )}
+                    {problem && problem.unknown && (
+                      <div className="flex items-start gap-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{ar ? 'لا يوجد سعر صرف معروف لهذه العملة' : 'No known exchange rate for this currency'}</span>
+                      </div>
+                    )}
+                    {problem && !problem.unknown && problem.stale && (
+                      <div className="flex items-start gap-1.5 p-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{ar ? `سعر الصرف قديم منذ ${problem.staleHours ?? '?'} ساعة — تحقق قبل الدفع` : `Exchange rate is stale (${problem.staleHours ?? '?'}h old) — verify before paying`}</span>
+                      </div>
+                    )}
+                    {problem && !problem.unknown && !problem.stale && problem.rate === null && (
+                      <div className="flex items-start gap-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{ar ? 'تعذّر جلب سعر الصرف لهذه العملة' : 'Could not fetch the exchange rate'}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
                   <div>
@@ -245,6 +460,18 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           <button onClick={addPart} className="btn-secondary text-xs flex items-center gap-1.5">
             <Plus className="w-4 h-4" /> {ar ? 'إضافة جزء دفع آخر (عملة / طريقة أخرى)' : 'Add Another Payment Part'}
           </button>
+
+          {anyFxProblem && (
+            <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-200 cursor-pointer">
+              <input type="checkbox" checked={staleConfirmed} onChange={e => setStaleConfirmed(e.target.checked)} className="mt-0.5" />
+              <span>{ar ? 'أؤكد استخدام سعر الصرف القديم / غير المعروف على مسؤوليتي، بعد التحقق منه' : 'I confirm using the stale / unknown exchange rate on my responsibility, after verifying it'}</span>
+            </label>
+          )}
+          {result && (
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold">
+              {ar ? `تم الإرسال — المتبقي بعد الدفع: ${fmtMoney(result.dueAfter, baseCurrency)}` : `Submitted — due after: ${fmtMoney(result.dueAfter, baseCurrency)}`}
+            </div>
+          )}
         </div>
 
         {/* Summary Footer */}
@@ -252,7 +479,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center text-xs">
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'المستحق' : 'Balance Due'}</div>
-              <div className="font-bold text-slate-900 dark:text-white">{fmtMoney(balanceDue, baseCurrency)}</div>
+              <div className="font-bold text-slate-900 dark:text-white">{fmtMoney(effectiveDue, finCur)}</div>
             </div>
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'إجمالي المدفوع الآن' : 'Paying Now'}</div>
