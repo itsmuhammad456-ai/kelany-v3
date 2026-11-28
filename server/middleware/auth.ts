@@ -150,6 +150,44 @@ export function writeAuditLog(
   );
 }
 
+export function writeArabicAuditLog(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    userId?: number | null;
+    username?: string;
+    action: string;
+    entityType: string;
+    entityId: string | number;
+    entityLabel?: string;
+    messageAr: string;
+    reason?: string;
+    before?: unknown;
+    after?: unknown;
+    ipAddress?: string;
+  }
+): void {
+  db.prepare(
+    `INSERT INTO audit_logs (
+      property_id, user_id, username, action, entity_type, entity_id, entity_label, message_ar,
+      reason, before_json, after_json, ip_address
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.propertyId,
+    params.userId ?? null,
+    params.username || 'system',
+    params.action,
+    params.entityType,
+    String(params.entityId),
+    params.entityLabel || '',
+    params.messageAr,
+    params.reason || '',
+    params.before !== undefined ? JSON.stringify(params.before) : null,
+    params.after !== undefined ? JSON.stringify(params.after) : null,
+    params.ipAddress || ''
+  );
+}
+
 export function createNotification(
   db: DatabaseSync,
   params: {
