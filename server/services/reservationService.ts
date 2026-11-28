@@ -385,7 +385,9 @@ export interface SuitePricing {
  * were added per room and the wizard showed only the tax-inclusive total
  * labelled as "nights total", with no breakdown anywhere. Now:
  *   subtotal = whole_rate x nights (exactly the suite price),
- *   tax      = 14% of that subtotal, service = 12% of that subtotal,
+ *   tax/service = the property's configured rates applied to that
+ *   subtotal (0 unless the hotel configures rates AND the booking
+ *   opts in — tax is opt-in, never automatic),
  *   total    = subtotal + tax + service,
  * and the three amounts are distributed across the child stays so the
  * per-stay rows still sum exactly to the suite-level figures.
@@ -396,7 +398,7 @@ export function calculateWholeSuitePricing(
   suiteId: number,
   checkInDate: string,
   checkOutDate: string,
-  taxExempt = false
+  taxExempt = true
 ): SuitePricing {
   const suite = getSuiteWithChildren(db, propertyId, suiteId);
   if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
@@ -433,7 +435,7 @@ export function calculateStayPricing(
   checkInDate: string,
   checkOutDate: string,
   nightlyRateOverride?: number,
-  taxExempt = false
+  taxExempt = true
 ) {
   const nights = validateDateRange(checkInDate, checkOutDate);
   const prop = db
@@ -583,6 +585,11 @@ export function createBooking(
     );
   }
 
+  // Tax / service charge are OPT-IN: a booking is tax-free unless the
+  // caller explicitly opts in (taxExempt=false). Old bookings keep their
+  // stored flag and amounts exactly as they were.
+  const taxExempt = params.taxExempt ?? true;
+
   const bookingNumber = nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
   const bkRes = db
     .prepare(
@@ -605,7 +612,7 @@ export function createBooking(
       params.discountType || 'NONE',
       roundMoney(params.discountValue || 0),
       roundMoney(params.depositExpected || 0),
-      params.taxExempt ? 1 : 0,
+      taxExempt ? 1 : 0,
       params.notes || '',
       params.halfDayMode || 'NONE',
       params.user.id,
@@ -628,7 +635,7 @@ export function createBooking(
           suite.id,
           params.stays[0].checkInDate,
           params.stays[0].checkOutDate,
-          Boolean(params.taxExempt)
+          taxExempt
         )
       : null;
 
@@ -666,7 +673,7 @@ export function createBooking(
           st.checkInDate,
           st.checkOutDate,
           st.nightlyRateOverride,
-          Boolean(params.taxExempt)
+          taxExempt
         );
 
     // Half-day amount is priced off the nightly rate and stored separately:
@@ -1958,7 +1965,7 @@ export function updateBooking(
       'BOOKING',
       params.bookingId,
       booking.booking_number,
-      params.taxExempt ? 'تم تفعيل الإعفاء الضريبي للحجز' : 'تم إلغاء الإعفاء الضريبي للحجز'
+      params.taxExempt ? 'تم إيقاف الضريبة ورسوم الخدمة للحجز' : 'تمت إضافة الضريبة ورسوم الخدمة للحجز'
     );
   }
   if (params.notes !== undefined && params.notes !== booking.notes) {
