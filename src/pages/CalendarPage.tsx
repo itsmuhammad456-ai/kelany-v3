@@ -20,6 +20,22 @@ interface CalStay {
   room_id: number; check_in_date: string; check_out_date: string; status: string;
   full_name: string; full_name_ar: string; nightly_rate: number; total_room_amount: number;
   adults: number;
+  half_day_before?: number; half_day_after?: number; half_day_amount?: number;
+  effectiveCheckInDate?: string; effectiveCheckOutDate?: string;
+}
+
+/** Effective occupied range: half-day before arrival blocks the previous day, after departure blocks one extra day. */
+function effectiveRange(stay: CalStay): { effectiveIn: string; effectiveOut: string } {
+  if (stay.effectiveCheckInDate || stay.effectiveCheckOutDate) {
+    return { effectiveIn: stay.effectiveCheckInDate || stay.check_in_date, effectiveOut: stay.effectiveCheckOutDate || stay.check_out_date };
+  }
+  return {
+    effectiveIn: stay.half_day_before ? addDays(stay.check_in_date, -1) : stay.check_in_date,
+    effectiveOut: stay.half_day_after ? addDays(stay.check_out_date, 1) : stay.check_out_date
+  };
+}
+function hasHalfDay(stay: CalStay): boolean {
+  return Boolean(stay.half_day_before) || Boolean(stay.half_day_after);
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -154,13 +170,14 @@ export const CalendarPage: React.FC<{
     return diffDays(dates[0], dateStr);
   }, [dates]);
 
-  // ── Stay bar geometry ──────────────────────────────────────────────────────
+  // ── Stay bar geometry (uses the EFFECTIVE range so half-day stays block the neighbouring day) ──
   const getStayGeometry = useCallback((stay: CalStay) => {
-    const startCol = Math.max(0, dateToCol(stay.check_in_date));
-    const endCol   = Math.min(daysCount, dateToCol(stay.check_out_date));
+    const { effectiveIn, effectiveOut } = effectiveRange(stay);
+    const startCol = Math.max(0, dateToCol(effectiveIn));
+    const endCol   = Math.min(daysCount, dateToCol(effectiveOut));
     const width    = Math.max(0, (endCol - startCol) * colWidth - 4);
     const left     = startCol * colWidth + 2;
-    const clipped  = dateToCol(stay.check_in_date) < 0 || dateToCol(stay.check_out_date) > daysCount;
+    const clipped  = dateToCol(effectiveIn) < 0 || dateToCol(effectiveOut) > daysCount;
     return { startCol, endCol, width, left, clipped };
   }, [dateToCol, daysCount, colWidth]);
 
@@ -381,6 +398,10 @@ export const CalendarPage: React.FC<{
           <div className="w-3 h-3 rounded-sm bg-blue-200 border border-blue-400 border-dashed" />
           <span className="text-slate-500">{ar ? 'اليوم' : 'Today'}</span>
         </div>
+        <div className="flex items-center gap-1.5">
+          <div className="w-3 h-3 rounded-sm bg-violet-200 border border-violet-400" />
+          <span className="text-slate-500">{ar ? 'نصف يوم (يمتد الشريط يوماً إضافياً)' : 'Half-day (bar extends one extra day)'}</span>
+        </div>
       </div>
 
       {/* ── THE GANTT GRID ────────────────────────────────────────────────── */}
@@ -449,7 +470,7 @@ export const CalendarPage: React.FC<{
                     {roomStays.map(stay => {
                       const isPreview = dragPreview?.stayId === stay.id;
                       const previewStay = isPreview
-                        ? { ...stay, check_in_date: dragPreview!.newIn, check_out_date: dragPreview!.newOut, room_id: dragPreview!.newRoomId }
+                        ? { ...stay, check_in_date: dragPreview!.newIn, check_out_date: dragPreview!.newOut, room_id: dragPreview!.newRoomId, effectiveCheckInDate: undefined, effectiveCheckOutDate: undefined }
                         : stay;
                       if (previewStay.room_id !== room.id) return null;
 
@@ -475,6 +496,7 @@ export const CalendarPage: React.FC<{
                           <div className="px-2 py-1 h-full flex flex-col justify-center overflow-hidden">
                             <div className="font-semibold truncate leading-tight">
                               {clipped && '…'}{ar ? (stay.full_name_ar || stay.full_name) : stay.full_name}
+                              {hasHalfDay(stay) && <span className="ms-1 px-1 py-0.5 rounded bg-white/25 text-[10px] font-bold">{ar ? 'نصف يوم' : 'Half-day'}</span>}
                             </div>
                             <div className="opacity-80 truncate">{stay.booking_number}</div>
                           </div>
@@ -511,6 +533,14 @@ export const CalendarPage: React.FC<{
               <div className="text-xs text-slate-500 mt-1 flex flex-wrap gap-3">
                 <span>🛏 #{rooms.find(r => r.id === selectedStay.room_id)?.room_number} ({rooms.find(r => r.id === selectedStay.room_id)?.room_type_name_ar})</span>
                 <span>📅 {selectedStay.check_in_date} → {selectedStay.check_out_date}</span>
+                {hasHalfDay(selectedStay) && (
+                  <span className="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-bold">
+                    {ar ? 'نصف يوم' : 'Half-day'}
+                    {selectedStay.half_day_before ? (ar ? ' قبل الوصول' : ' before') : ''}{selectedStay.half_day_after ? (ar ? ' بعد المغادرة' : ' after') : ''}
+                    {` (${effectiveRange(selectedStay).effectiveIn} → ${effectiveRange(selectedStay).effectiveOut})`}
+                    {(selectedStay.half_day_amount || 0) > 0 ? ` +${fmtMoney(selectedStay.half_day_amount || 0, cur)}` : ''}
+                  </span>
+                )}
                 <span>👤 {selectedStay.adults} {ar ? 'بالغ' : 'adults'}</span>
               </div>
             </div>
