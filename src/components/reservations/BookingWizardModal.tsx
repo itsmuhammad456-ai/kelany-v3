@@ -34,6 +34,9 @@ interface PricingPreview {
   serviceCharge: number;
   taxAmount: number;
   totalRoomAmount: number;
+  halfDayAmount?: number;
+  halfDayPercent?: number;
+  halfDayCount?: number;
 }
 
 interface StayDraft {
@@ -82,6 +85,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [primaryGuestId, setPrimaryGuestId] = useState<number | null>(null);
 
   const [ratePlanId, setRatePlanId] = useState<number | null>(null);
+  const [halfDayMode, setHalfDayMode] = useState<'NONE' | 'BEFORE' | 'AFTER' | 'BOTH'>('NONE');
   const [bookingSourceId, setBookingSourceId] = useState<number | null>(null);
   const [corpId, setCorpId] = useState<number | null>(null);
   const [groupId, setGroupId] = useState<number | null>(initialGroupId ?? null);
@@ -115,13 +119,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           checkInDate: s.checkInDate,
           checkOutDate: s.checkOutDate,
           nightlyRateOverride: s.nightlyRateOverride,
-          taxExempt
+          taxExempt,
+          halfDayMode
         })
       })
         .then(p => setPreviews(prev => ({ ...prev, [s.roomId]: p })))
         .catch(() => {});
     });
-  }, [open, stays, ratePlanId, taxExempt]);
+  }, [open, stays, ratePlanId, taxExempt, halfDayMode]);
 
   if (!open) return null;
 
@@ -186,8 +191,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   };
 
   const rawTotal = stays.reduce((acc, s) => acc + (previews[s.roomId]?.totalRoomAmount || 0), 0);
-  const discountAmt = discountType === 'PERCENT' ? Math.round((rawTotal * discountValue) / 100 * 100) / 100 : discountType === 'FIXED' ? discountValue : 0;
-  const netTotal = Math.max(0, Math.round((rawTotal - discountAmt) * 100) / 100);
+  // Half-day is priced by the server (same hotel_settings.half_day_percent
+  // policy as the edit flow) and shown separately from the nights.
+  const halfDayTotal = stays.reduce((acc, s) => acc + (previews[s.roomId]?.halfDayAmount || 0), 0);
+  const grossTotal = Math.round((rawTotal + halfDayTotal) * 100) / 100;
+  const discountAmt = discountType === 'PERCENT' ? Math.round((grossTotal * discountValue) / 100 * 100) / 100 : discountType === 'FIXED' ? discountValue : 0;
+  const netTotal = Math.max(0, Math.round((grossTotal - discountAmt) * 100) / 100);
 
   const handleConfirm = async () => {
     if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
@@ -212,6 +221,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           taxExempt,
           depositExpected,
           notes,
+          halfDayMode,
           stays: stays.map(s => ({
             roomId: s.roomId,
             checkInDate: s.checkInDate,
@@ -476,6 +486,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
+                  <label className="label">{ar ? 'نصف اليوم' : 'Half-day'}</label>
+                  <select value={halfDayMode} onChange={e => setHalfDayMode(e.target.value as typeof halfDayMode)} className="input">
+                    <option value="NONE">{ar ? 'بدون نصف يوم' : 'No half-day'}</option>
+                    <option value="BEFORE">{ar ? 'نصف يوم قبل الوصول (دخول مبكر)' : 'Half-day before arrival (early check-in)'}</option>
+                    <option value="AFTER">{ar ? 'نصف يوم بعد المغادرة (خروج متأخر)' : 'Half-day after departure (late check-out)'}</option>
+                    <option value="BOTH">{ar ? 'نصف يوم قبل الوصول وبعد المغادرة' : 'Half-day before + after'}</option>
+                  </select>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {ar
+                      ? 'يُحسب بسعر نسبة من الليلة حسب سياسة الفندق، ويحجز الغرفة اليوم الإضافي في التقويم، ويظهر منفصلاً في المراجعة والفاتورة.'
+                      : 'Priced as a percentage of the nightly rate per hotel policy, blocks the extra day on the calendar, and shows separately on the review and invoice.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
                   <label className="label">{ar ? 'حساب شركة' : 'Corporate Account'}</label>
                   <select value={corpId ?? ''} onChange={e => setCorpId(e.target.value ? Number(e.target.value) : null)} className="input">
                     <option value="">{ar ? 'فردي' : 'Individual'}</option>
@@ -499,9 +526,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div><span className="text-slate-500">{ar ? 'النزيل:' : 'Guest:'}</span> <strong>{guests.find(g => g.id === primaryGuestId)?.full_name_ar || '—'}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'عدد الغرف:' : 'Rooms:'}</span> <strong>{stays.length}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, baseCurrency)}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'العربون المتوقع:' : 'Expected deposit:'}</span> <strong>{fmtMoney(depositExpected, baseCurrency)}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Remaining after deposit:'}</span> <strong>{fmtMoney(Math.max(netTotal - depositExpected, 0), baseCurrency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'إجمالي الليالي:' : 'Nights total:'}</span> <strong>{fmtMoney(rawTotal, currency)}</strong></div>
+                  {halfDayTotal > 0 && (
+                    <div><span className="text-slate-500">{ar ? 'نصف اليوم:' : 'Half-day:'}</span> <strong className="text-violet-600">{fmtMoney(halfDayTotal, currency)}</strong> <span className="text-slate-400">({halfDayMode === 'BOTH' ? (ar ? 'قبل وبعد' : 'before + after') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول' : 'before arrival') : (ar ? 'بعد المغادرة' : 'after departure')})</span></div>
+                  )}
+                  <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, currency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'العربون المتوقع:' : 'Expected deposit:'}</span> <strong>{fmtMoney(depositExpected, currency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Remaining after deposit:'}</span> <strong>{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong></div>
                 </div>
                 {depositExpected > 0 && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
@@ -519,7 +550,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                         <div className="font-bold">#{s.roomNumber} — {s.roomTypeName}</div>
                         <div className="text-slate-500">{s.checkInDate} → {s.checkOutDate} • {s.adults} {ar ? 'بالغ' : 'A'}, {s.children} {ar ? 'طفل' : 'C'}</div>
                       </div>
-                      <div className="text-end font-bold">{p ? fmtMoney(p.totalRoomAmount, baseCurrency) : '…'}</div>
+                      <div className="text-end font-bold">
+                        {p ? fmtMoney(p.totalRoomAmount + (p.halfDayAmount || 0), currency) : '…'}
+                        {(p?.halfDayAmount || 0) > 0 && <div className="text-[11px] font-semibold text-violet-600">{ar ? `منها نصف يوم: ${fmtMoney(p.halfDayAmount || 0, currency)}` : `incl. half-day: ${fmtMoney(p.halfDayAmount || 0, currency)}`}</div>}
+                      </div>
                     </div>
                   );
                 })}
@@ -531,7 +565,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
           <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
-            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{fmtMoney(netTotal, baseCurrency)}</span></>}
+            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{fmtMoney(netTotal, currency)}</span>{halfDayTotal > 0 && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}</>}
           </div>
           <div className="flex items-center gap-2">
             {step > 1 && (
