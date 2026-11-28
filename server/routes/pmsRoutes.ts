@@ -3,7 +3,7 @@ import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/connection.ts';
-import { formatDateISO } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
   calculateStayPricing,
@@ -12,10 +12,13 @@ import {
   checkOutStay,
   checkRoomOverlap,
   createBooking,
+  effectiveStayRange,
   getAvailableRooms,
   getBookingFinancialSummary,
+  getBookingServicesSummary,
   ReservationError,
   syncBookingStatus,
+  updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
 import { nextSequenceNumber } from '../services/accountingService.ts';
@@ -518,9 +521,23 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
          AND s.check_in_date <= ? AND s.check_out_date >= ?
        ORDER BY s.check_in_date ASC`
     )
-    .all(pid, endDate, startDate);
+    // Widen the window by a day each side so a stay whose half-day makes
+    // its effective range overlap the window is not missed.
+    .all(pid, addDaysISO(endDate, 1), addDaysISO(startDate, -1)) as Array<Record<string, unknown>>;
 
-  res.json({ rooms, stays });
+  // Half-day widens the blocked window: expose the effective dates the
+  // calendar must render so a half-day stay blocks the neighbouring day.
+  const staysWithEffective = stays.map((s) => {
+    const { effectiveIn, effectiveOut } = effectiveStayRange({
+      check_in_date: String(s.check_in_date),
+      check_out_date: String(s.check_out_date),
+      half_day_before: Number(s.half_day_before || 0),
+      half_day_after: Number(s.half_day_after || 0)
+    });
+    return { ...s, effectiveCheckInDate: effectiveIn, effectiveCheckOutDate: effectiveOut };
+  });
+
+  res.json({ rooms, stays: staysWithEffective });
 });
 
 pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -734,6 +751,108 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   res.json({ booking, stays: staysWithGuests, charges, payments, history, financials });
 });
 
+pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const bookingId = Number(req.params.id);
+  const booking = db
+    .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
+    .get(bookingId, req.user!.propertyId);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  res.json({ financials: getBookingFinancialSummary(db, bookingId), services: getBookingServicesSummary(db, bookingId) });
+});
+
+pmsRouter.get('/reservations/bookings/:id/services', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const bookingId = Number(req.params.id);
+  const booking = db
+    .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
+    .get(bookingId, req.user!.propertyId);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  res.json(getBookingServicesSummary(db, bookingId));
+});
+
+pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.id);
+  const booking = db
+    .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
+    .get(bookingId, pid);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  const stayIds = db
+    .prepare('SELECT id FROM stays WHERE booking_id = ?')
+    .all(bookingId) as Array<{ id: number }>;
+  const paymentIds = db
+    .prepare('SELECT id FROM payments WHERE booking_id = ?')
+    .all(bookingId) as Array<{ id: number }>;
+  const stayIdStrs = stayIds.map((s) => String(s.id));
+  const paymentIdStrs = paymentIds.map((p) => String(p.id));
+  const entityIds = [String(bookingId), ...stayIdStrs, ...paymentIdStrs];
+  const placeholders = entityIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, reason, before_json, after_json, created_at
+       FROM audit_logs
+       WHERE property_id = ? AND entity_type IN ('BOOKING','STAY','PAYMENT')
+         AND entity_id IN (${placeholders})
+       ORDER BY created_at DESC, id DESC LIMIT 100`
+    )
+    .all(pid, ...entityIds);
+  res.json({ audit: rows });
+});
+
+pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = req.body || {};
+  const result = withTransaction(db, () =>
+    updateBooking(db, {
+      propertyId: req.user!.propertyId,
+      bookingId: Number(req.params.id),
+      user: req.user!,
+      reason: b.reason,
+      guest: b.guest,
+      currency: b.currency,
+      discountType: b.discountType,
+      discountValue: b.discountValue !== undefined && b.discountValue !== null ? Number(b.discountValue) : undefined,
+      depositExpected: b.depositExpected !== undefined && b.depositExpected !== null ? Number(b.depositExpected) : undefined,
+      taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : undefined,
+      notes: b.notes,
+      bookingSourceId: b.bookingSourceId !== undefined && b.bookingSourceId !== null ? Number(b.bookingSourceId) : undefined,
+      corporateAccountId:
+        b.corporateAccountId !== undefined && b.corporateAccountId !== null ? Number(b.corporateAccountId) : undefined,
+      bookingGroupId: b.bookingGroupId !== undefined && b.bookingGroupId !== null ? Number(b.bookingGroupId) : undefined,
+      ratePlanId: b.ratePlanId !== undefined && b.ratePlanId !== null ? Number(b.ratePlanId) : undefined,
+      halfDayMode: b.halfDayMode,
+      stays: Array.isArray(b.stays)
+        ? b.stays.map((s: Record<string, unknown>) => ({
+            id: s.id ? Number(s.id) : undefined,
+            roomId: s.roomId ? Number(s.roomId) : undefined,
+            checkInDate: s.checkInDate as string | undefined,
+            checkOutDate: s.checkOutDate as string | undefined,
+            ratePlanId: s.ratePlanId ? Number(s.ratePlanId) : undefined,
+            adults: s.adults !== undefined ? Number(s.adults) : undefined,
+            children: s.children !== undefined ? Number(s.children) : undefined,
+            nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
+            guestIds: Array.isArray(s.guestIds) ? (s.guestIds as number[]) : undefined,
+            notes: s.notes as string | undefined,
+            halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
+            halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
+          }))
+        : undefined
+    })
+  );
+  res.json(result);
+});
+
 pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const b = req.body || {};
@@ -750,7 +869,13 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       taxExempt: Boolean(b.taxExempt),
       depositExpected: Number(b.depositExpected || 0),
       notes: b.notes || '',
-      stays: b.stays || [],
+      halfDayMode: b.halfDayMode,
+      stays: (b.stays || []).map((s: Record<string, unknown>) => ({
+        ...s,
+        roomId: Number(s.roomId),
+        halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
+        halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
+      })),
       user: req.user!
     });
     return { statusCode: 201, body: out };
