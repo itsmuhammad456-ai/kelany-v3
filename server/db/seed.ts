@@ -158,8 +158,11 @@ export function seedDatabase(db: DatabaseSync): void {
       'فندق ومنتجع كيلاني',
       'Kelany Grand Hotel & Resort',
       'EGP',
-      14.0,
-      12.0,
+      // Tax / service rates are 0 by default: the hotel charges no tax
+      // and no service charge unless it configures rates (PUT /api/settings,
+      // admin.settings) AND a booking explicitly opts in.
+      0.0,
+      0.0,
       0.0,
       'Africa/Cairo',
       '14:00',
@@ -556,12 +559,12 @@ export function seedDatabase(db: DatabaseSync): void {
 
     const stay1 = Number(db.prepare(`
       INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0001-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-1 day'), 2, 1800, 5400, 756, 648, 6804, 'CHECKED_IN')
+      VALUES (?, ?, 'ST-2026-0001-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-1 day'), 2, 1800, 5400, 0, 0, 5400, 'CHECKED_IN')
     `).run(propertyId, bk1, roomIds['101'], rtStd, rpBB, yesterday, in3Days).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay1, g1);
     db.prepare(`
       INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id, description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
-      VALUES (?, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, 'إقامة غرفة 101 (3 ليالي)', 3, 1800, 1404, 6804, ?, ?)
+      VALUES (?, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, 'إقامة غرفة 101 (3 ليالي)', 3, 1800, 0, 5400, ?, ?)
     `).run(propertyId, bk1, stay1, g1, String(stay1), yesterday, userIds.reception);
 
     // Arrival today (Room 202)
@@ -572,7 +575,7 @@ export function seedDatabase(db: DatabaseSync): void {
 
     const stay2 = Number(db.prepare(`
       INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0002-1', ?, ?, ?, 'BB', ?, ?, 2, 2600, 7800, 1092, 936, 9828, 'CONFIRMED')
+      VALUES (?, ?, 'ST-2026-0002-1', ?, ?, ?, 'BB', ?, ?, 2, 2600, 7800, 0, 0, 7800, 'CONFIRMED')
     `).run(propertyId, bk2, roomIds['202'], rtDlx, rpBB, today, in3Days).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay2, g2);
 
@@ -584,12 +587,12 @@ export function seedDatabase(db: DatabaseSync): void {
 
     const stay3 = Number(db.prepare(`
       INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0003-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-2 day'), 1, 2600, 5200, 728, 624, 6552, 'CHECKED_IN')
+      VALUES (?, ?, 'ST-2026-0003-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-2 day'), 1, 2600, 5200, 0, 0, 5200, 'CHECKED_IN')
     `).run(propertyId, bk3, roomIds['201'], rtDlx, rpBB, addDaysISO(today, -2), today).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay3, g3);
     db.prepare(`
       INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id, description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
-      VALUES (?, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, 'إقامة غرفة 201 (ليلتان)', 2, 2600, 1352, 6552, ?, ?)
+      VALUES (?, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, 'إقامة غرفة 201 (ليلتان)', 2, 2600, 0, 5200, ?, ?)
     `).run(propertyId, bk3, stay3, g3, String(stay3), addDaysISO(today, -2), userIds.reception);
 
     // Housekeeping & Maintenance tasks matching room states
