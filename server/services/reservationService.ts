@@ -1163,25 +1163,34 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     )
     .get(bookingId) as { planned_rooms: number; planned_half_day: number };
 
-  // Approved & settled (non-pending-gateway) inbound payments.
-  // payments.amount is the base-currency accounting amount; every payment
-  // row carries its own exchange rate, so summing `amount` is safe.
+  // Approved & settled (non-pending-gateway) inbound payments, expressed
+  // in the BOOKING currency. payments.amount is the base-currency
+  // accounting amount and must NEVER be summed against a total in another
+  // currency (that was the screenshot bug: 6045 EGP subtracted 1:1 from
+  // a 6048 USD due). New payments carry amount_booking_currency, frozen
+  // at payment time; legacy rows fall back to original_amount when the
+  // payment currency matches the booking currency, else the base amount.
+  const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE amount END)`;
   const paidRow = db
     .prepare(
       `SELECT
-         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY' THEN amount ELSE 0 END), 0) AS approved_paid,
-         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status = 'PENDING_GATEWAY' THEN amount ELSE 0 END), 0) AS approved_awaiting_gateway,
-         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS approved_refunded,
-         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS pending_approval_paid,
-         COALESCE(SUM(CASE WHEN status = 'REJECTED' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS rejected_paid
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_paid,
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status = 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_awaiting_gateway,
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_refunded,
+         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'INBOUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS pending_approval_paid,
+         COALESCE(SUM(CASE WHEN status = 'REJECTED' AND direction = 'INBOUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS rejected_paid,
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY' THEN amount ELSE 0 END), 0) AS approved_paid_base,
+         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS pending_approval_paid_base
        FROM payments WHERE booking_id = ?`
     )
-    .get(bookingId) as {
+    .get(currency, currency, currency, currency, currency, bookingId) as {
     approved_paid: number;
     approved_awaiting_gateway: number;
     approved_refunded: number;
     pending_approval_paid: number;
     rejected_paid: number;
+    approved_paid_base: number;
+    pending_approval_paid_base: number;
   };
 
   const totalCharges = roundMoney(chargesRow.total_charges);
@@ -1207,6 +1216,8 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
 
   const netCollected = roundMoney(paidRow.approved_paid - paidRow.approved_refunded);
+  // Same approved total, but in the hotel base currency (accounting view).
+  const netCollectedBase = roundMoney(paidRow.approved_paid_base);
   // Pending & rejected payments NEVER reduce the guest's official due balance!
   const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
   const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
@@ -1225,8 +1236,10 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     approvedAwaitingGateway: roundMoney(paidRow.approved_awaiting_gateway),
     approvedRefunded: roundMoney(paidRow.approved_refunded),
     pendingApprovalAmount: roundMoney(paidRow.pending_approval_paid),
+    pendingApprovalAmountBase: roundMoney(paidRow.pending_approval_paid_base),
     rejectedAmount: roundMoney(paidRow.rejected_paid),
     netCollected,
+    netCollectedBase,
     balanceDue,
     depositExpected,
     depositPaid,
@@ -1800,5 +1813,189 @@ export function updateBooking(
     bookingId: params.bookingId,
     financials: getBookingFinancialSummary(db, params.bookingId),
     services: getBookingServicesSummary(db, params.bookingId)
+  };
+}
+
+/**
+ * Live edit preview: the exact same pricing math as updateBooking, but
+ * read-only — nothing is written. The frontend calls this while the user
+ * edits so it can show old total vs new total and the difference BEFORE
+ * saving. Availability is checked the same way (effective ranges), so a
+ * conflicting room/date shows up in the preview as an error.
+ */
+export function previewBookingEdit(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    bookingId: number;
+    currency?: string;
+    discountType?: 'NONE' | 'PERCENT' | 'FIXED';
+    discountValue?: number;
+    depositExpected?: number;
+    taxExempt?: boolean;
+    ratePlanId?: number | null;
+    halfDayMode?: HalfDayMode;
+    stays?: BookingStayPatch[];
+  }
+) {
+  const pid = params.propertyId;
+  const booking = db
+    .prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?')
+    .get(params.bookingId, pid) as
+    | {
+        id: number;
+        booking_number: string;
+        currency: string;
+        discount_type: string;
+        discount_value: number;
+        deposit_expected: number;
+        tax_exempt: number;
+        rate_plan_id: number | null;
+        half_day_mode: string;
+      }
+    | undefined;
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
+
+  const oldFinancials = getBookingFinancialSummary(db, params.bookingId);
+  const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
+  const discountType = params.discountType ?? (booking.discount_type as 'NONE' | 'PERCENT' | 'FIXED');
+  const discountValue = params.discountValue ?? booking.discount_value;
+  const taxExempt = params.taxExempt ?? booking.tax_exempt === 1;
+  const modeFlags = params.halfDayMode ? halfDayFlagsFromMode(params.halfDayMode) : null;
+
+  const existingStays = db
+    .prepare('SELECT * FROM stays WHERE booking_id = ? ORDER BY id ASC')
+    .all(params.bookingId) as StayRow[];
+  const staysById = new Map(existingStays.map((s) => [s.id, s]));
+
+  // Which stays survive the edit? Listed ones (updated) + new ones.
+  // Unlisted CONFIRMED stays would be cancelled, so they drop out.
+  const targetEntries: BookingStayPatch[] =
+    params.stays ??
+    existingStays.map((s) => ({
+      id: s.id,
+      roomId: s.room_id,
+      checkInDate: s.check_in_date,
+      checkOutDate: s.check_out_date,
+      ratePlanId: s.rate_plan_id,
+      adults: s.adults,
+      children: s.children,
+      nightlyRateOverride: s.nightly_rate,
+      halfDayBefore: s.half_day_before === 1,
+      halfDayAfter: s.half_day_after === 1
+    }));
+
+  let roomsSubtotal = 0;
+  let taxTotal = 0;
+  let serviceTotal = 0;
+  let halfDayTotal = 0;
+  let nightsTotal = 0;
+  const stayPreviews: Array<{
+    stayId?: number;
+    roomId: number;
+    roomNumber: string;
+    nights: number;
+    nightlyRate: number;
+    subtotal: number;
+    halfDayAmount: number;
+    total: number;
+  }> = [];
+
+  for (const entry of targetEntries) {
+    const old = entry.id ? staysById.get(entry.id) : undefined;
+    if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+    const roomId = entry.roomId ?? old?.room_id;
+    const checkIn = entry.checkInDate ?? old?.check_in_date;
+    const checkOut = entry.checkOutDate ?? old?.check_out_date;
+    if (!roomId || !checkIn || !checkOut) {
+      throw new ReservationError('STAYS_REQUIRED', 'الغرفة وتاريخ الوصول والمغادرة مطلوبة لكل إقامة', 400);
+    }
+    const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? (old ? old.half_day_before === 1 : false);
+    const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? (old ? old.half_day_after === 1 : false);
+    validateDateRange(checkIn, checkOut);
+    checkRoomOverlap(db, pid, roomId, checkIn, checkOut, entry.id, hdBefore, hdAfter);
+    const room = db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(roomId) as
+      | { room_number: string }
+      | undefined;
+    if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
+    // Same override rule as updateStayCore: unchanged room + no override
+    // keeps the stored nightly rate; a changed room reprices from the
+    // room type / rate plan.
+    const override =
+      entry.nightlyRateOverride !== undefined
+        ? entry.nightlyRateOverride
+        : old && roomId === old.room_id
+          ? old.nightly_rate
+          : undefined;
+    const pricing = calculateStayPricing(
+      db,
+      pid,
+      roomId,
+      entry.ratePlanId !== undefined ? entry.ratePlanId : (params.ratePlanId ?? booking.rate_plan_id ?? old?.rate_plan_id ?? null),
+      checkIn,
+      checkOut,
+      override,
+      taxExempt
+    );
+    const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
+    const hdAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+    roomsSubtotal = roundMoney(roomsSubtotal + pricing.subtotalRoom);
+    taxTotal = roundMoney(taxTotal + pricing.taxAmount);
+    serviceTotal = roundMoney(serviceTotal + pricing.serviceCharge);
+    halfDayTotal = roundMoney(halfDayTotal + hdAmount);
+    nightsTotal += pricing.nights;
+    stayPreviews.push({
+      stayId: entry.id,
+      roomId,
+      roomNumber: room.room_number,
+      nights: pricing.nights,
+      nightlyRate: pricing.nightlyRate,
+      subtotal: pricing.subtotalRoom,
+      halfDayAmount: hdAmount,
+      total: roundMoney(pricing.totalRoomAmount + hdAmount)
+    });
+  }
+
+  const servicesTotal = oldFinancials.servicesTotal;
+  const grossTotal = roundMoney(roomsSubtotal + taxTotal + serviceTotal + halfDayTotal + servicesTotal);
+  const discountAmount =
+    discountType === 'PERCENT'
+      ? roundMoney((grossTotal * Math.max(0, discountValue)) / 100)
+      : discountType === 'FIXED'
+        ? roundMoney(Math.min(Math.max(0, discountValue), grossTotal))
+        : 0;
+  const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
+  const netCollected = oldFinancials.netCollected;
+  const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
+  const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
+  const depositExpected = params.depositExpected ?? booking.deposit_expected;
+  const diff = roundMoney(totalAmount - oldFinancials.totalAmount);
+
+  return {
+    currency,
+    old: {
+      totalAmount: oldFinancials.totalAmount,
+      balanceDue: oldFinancials.balanceDue,
+      grossTotal: oldFinancials.grossTotal,
+      discountAmount: oldFinancials.discountAmount
+    },
+    new: {
+      nights: nightsTotal,
+      roomsSubtotal,
+      taxAmount: taxTotal,
+      serviceChargeAmount: serviceTotal,
+      halfDayTotal,
+      servicesTotal,
+      grossTotal,
+      discountAmount,
+      totalAmount,
+      netCollected,
+      balanceDue,
+      overpayment,
+      depositExpected: roundMoney(depositExpected),
+      depositExceedsTotal: depositExpected > totalAmount + 0.01
+    },
+    diff,
+    stays: stayPreviews
   };
 }
