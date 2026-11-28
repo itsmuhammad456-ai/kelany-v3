@@ -16,8 +16,12 @@ import {
   getAvailableRooms,
   getBookingFinancialSummary,
   getBookingServicesSummary,
+  getSuiteAvailability,
+  getSuiteChildren,
+  getSuiteWithChildren,
   previewBookingEdit,
   ReservationError,
+  splitSuiteRate,
   syncBookingStatus,
   updateBooking,
   updateStayDatesOrRoom
@@ -85,17 +89,18 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: Auth
 pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes } = req.body || {};
+  const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes, bathroomType } = req.body || {};
   if (!buildingId || !floorId || !roomTypeId || !roomNumber) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Missing required room fields' });
     return;
   }
+  const bt = ['PRIVATE', 'SHARED', 'EXTERNAL'].includes(String(bathroomType || '')) ? String(bathroomType) : 'PRIVATE';
   const r = db
     .prepare(
-      `INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, base_rate_override, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, base_rate_override, notes, bathroom_type)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(pid, Number(buildingId), Number(floorId), Number(roomTypeId), String(roomNumber).trim(), baseRateOverride ?? null, notes || '');
+    .run(pid, Number(buildingId), Number(floorId), Number(roomTypeId), String(roomNumber).trim(), baseRateOverride ?? null, notes || '', bt);
   broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: Number(r.lastInsertRowid) });
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
@@ -345,6 +350,17 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
   if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(Number(roomTypeId)); }
   if (roomNumber !== undefined) { sets.push('room_number = ?'); vals.push(String(roomNumber).trim()); }
   if (baseRateOverride !== undefined) { sets.push('base_rate_override = ?'); vals.push(baseRateOverride === null || baseRateOverride === '' ? null : Number(baseRateOverride)); }
+  // Bathroom: PRIVATE (inside the room), SHARED, or EXTERNAL (outside the
+  // room — the composite-suite case, e.g. a corridor bathroom).
+  if ((req.body || {}).bathroomType !== undefined) {
+    const bt = String((req.body || {}).bathroomType);
+    if (!['PRIVATE', 'SHARED', 'EXTERNAL'].includes(bt)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'نوع الحمام غير صالح' });
+      return;
+    }
+    sets.push('bathroom_type = ?');
+    vals.push(bt);
+  }
   if (notes !== undefined) { sets.push('notes = ?'); vals.push(notes); }
   if (status !== undefined) { sets.push('status = ?'); vals.push(status); }
   if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
@@ -472,6 +488,172 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
   if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
   if (sets.length > 0) db.prepare(`UPDATE rate_plans SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   roomAudit(db, pid, req.user!, 'RATE_PLAN_UPDATED', 'RATE_PLAN', id, old.name_ar, `تم تعديل خطة السعر: ${old.name_ar} (يطبَّق على الحجوزات الجديدة فقط)`);
+  res.json({ ok: true });
+});
+
+// ===== COMPOSITE SUITES =====
+// A suite is a parent unit of 2+ child rooms. Each child keeps its own
+// price and can be booked individually; the whole suite has its own
+// nightly price and is bookable ONLY when every child room is free.
+// A whole-suite booking is stored as one stay per child room, so the
+// normal per-room overlap checks enforce the rule automatically.
+pmsRouter.get('/rooms/suites', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const checkInDate = String(req.query.checkInDate || formatDateISO());
+  const checkOutDate = String(req.query.checkOutDate || checkInDate);
+  const suites = db.prepare('SELECT * FROM suites WHERE property_id = ? ORDER BY name_ar ASC').all(pid) as Array<{
+    id: number; code: string; name_ar: string; name_en: string; building_id: number | null; floor_id: number | null;
+    whole_rate: number; max_adults: number; max_children: number; description_ar: string; description_en: string; is_active: number;
+  }>;
+  const out = suites.map((s) => {
+    const children = getSuiteChildren(db, pid, s.id);
+    let status: 'FREE' | 'PARTIAL' | 'FULL' = 'FREE';
+    let available = true;
+    let blockedRooms: string[] = [];
+    try {
+      const avail = getSuiteAvailability(db, pid, s.id, checkInDate, checkOutDate);
+      available = avail.available;
+      blockedRooms = avail.blockedRooms;
+      status = blockedRooms.length === 0 ? 'FREE' : blockedRooms.length >= children.length ? 'FULL' : 'PARTIAL';
+    } catch {
+      status = 'FREE';
+    }
+    return { ...s, children, status, available, blockedRooms, checkInDate, checkOutDate };
+  });
+  res.json({ suites: out });
+});
+
+pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  const { nameAr, nameEn, code, buildingId, floorId, wholeRate, maxAdults, maxChildren, descriptionAr, descriptionEn, roomIds } = b;
+  if (!nameAr || !nameEn) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم السويت مطلوب بالعربية والإنجليزية' });
+    return;
+  }
+  if (wholeRate === undefined || Number(wholeRate) <= 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون أكبر من صفر' });
+    return;
+  }
+  const rooms: number[] = Array.isArray(roomIds) ? roomIds.map(Number).filter(Boolean) : [];
+  if (rooms.length < 2) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السويت يجب أن يضم غرفتين على الأقل' });
+    return;
+  }
+  const suiteId = withTransaction(db, () => {
+    for (const roomId of rooms) {
+      const room = db.prepare('SELECT id, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
+        | { id: number; is_active: number }
+        | undefined;
+      if (!room || !room.is_active) throw new ReservationError('ROOM_NOT_FOUND', `Room ${roomId} not found or inactive`, 404);
+      const taken = db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid) as
+        | { suite_id: number }
+        | undefined;
+      if (taken) throw new ReservationError('ROOM_IN_SUITE', `الغرفة ${roomId} تنتمي بالفعل إلى سويت آخر`, 409);
+    }
+    const codeVal = String(code || `SUI${Date.now() % 100000}`).trim();
+    const r = db
+      .prepare(
+        `INSERT INTO suites (property_id, code, name_ar, name_en, building_id, floor_id, whole_rate, max_adults, max_children, description_ar, description_en)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(pid, codeVal, nameAr, nameEn, buildingId ? Number(buildingId) : null, floorId ? Number(floorId) : null,
+        Number(wholeRate), Number(maxAdults || 0), Number(maxChildren || 0), descriptionAr || '', descriptionEn || '');
+    const id = Number(r.lastInsertRowid);
+    rooms.forEach((roomId, idx) => {
+      db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
+        .run(pid, id, roomId, idx);
+    });
+    return id;
+  });
+  roomAudit(db, pid, req.user!, 'SUITE_CREATED', 'SUITE', suiteId, nameAr, `تم إنشاء السويت: ${nameAr} بسعر كامل ${Number(wholeRate)} / ليلة (${rooms.length} غرف)`);
+  broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
+  res.status(201).json({ id: suiteId });
+});
+
+pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { nameAr, nameEn, buildingId, floorId, wholeRate, maxAdults, maxChildren, descriptionAr, descriptionEn, isActive } = req.body || {};
+  const old = db.prepare('SELECT * FROM suites WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { name_ar: string; whole_rate: number }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
+  if (wholeRate !== undefined && Number(wholeRate) <= 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون أكبر من صفر' });
+    return;
+  }
+  const sets: string[] = [];
+  const vals: Array<string | number | null> = [];
+  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
+  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(buildingId ? Number(buildingId) : null); }
+  if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(floorId ? Number(floorId) : null); }
+  if (wholeRate !== undefined) { sets.push('whole_rate = ?'); vals.push(Number(wholeRate)); }
+  if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
+  if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
+  if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
+  if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
+  if (sets.length > 0) db.prepare(`UPDATE suites SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  if (wholeRate !== undefined && Number(wholeRate) !== old.whole_rate) {
+    roomAudit(db, pid, req.user!, 'SUITE_PRICE_UPDATED', 'SUITE', id, old.name_ar,
+      `تم تعديل سعر السويت الكامل "${old.name_ar}" من ${old.whole_rate} إلى ${Number(wholeRate)} / ليلة — يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر أي حجز أو دفعة سابقة`,
+      { wholeRate: old.whole_rate }, { wholeRate: Number(wholeRate) });
+  } else {
+    roomAudit(db, pid, req.user!, 'SUITE_UPDATED', 'SUITE', id, old.name_ar, `تم تعديل السويت: ${old.name_ar}`);
+  }
+  broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId: id });
+  res.json({ ok: true });
+});
+
+pmsRouter.post('/rooms/suites/:id/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const suiteId = Number(req.params.id);
+  const roomId = Number(req.body?.roomId);
+  const suite = getSuiteWithChildren(db, pid, suiteId);
+  if (!suite) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
+  const room = db.prepare('SELECT id, room_number, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
+    | { id: number; room_number: string; is_active: number }
+    | undefined;
+  if (!room || !room.is_active) { res.status(404).json({ error: 'ROOM_NOT_FOUND', message: 'الغرفة غير موجودة أو غير مفعّلة' }); return; }
+  const taken = db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid);
+  if (taken) { res.status(409).json({ error: 'ROOM_IN_SUITE', message: 'الغرفة تنتمي بالفعل إلى سويت آخر' }); return; }
+  db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
+    .run(pid, suiteId, roomId, suite.children.length);
+  roomAudit(db, pid, req.user!, 'SUITE_ROOM_ADDED', 'SUITE', suiteId, suite.name_ar, `تمت إضافة الغرفة #${room.room_number} إلى السويت "${suite.name_ar}"`);
+  broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
+  res.status(201).json({ ok: true });
+});
+
+pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const suiteId = Number(req.params.id);
+  const roomId = Number(req.params.roomId);
+  const suite = getSuiteWithChildren(db, pid, suiteId);
+  if (!suite) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
+  if (suite.children.length <= 2) {
+    res.status(409).json({ error: 'SUITE_TOO_SMALL', message: 'السويت يجب أن يضم غرفتين على الأقل — لا يمكن حذف هذه الغرفة' });
+    return;
+  }
+  const activeStay = db
+    .prepare(
+      `SELECT s.id FROM stays s JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND s.suite_id = ? AND s.room_id = ? AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT') LIMIT 1`
+    )
+    .get(pid, suiteId, roomId);
+  if (activeStay) {
+    res.status(409).json({ error: 'ROOM_IN_USE', message: 'الغرفة لها حجوزات نشطة في هذا السويت — لا يمكن حذفها الآن' });
+    return;
+  }
+  db.prepare('DELETE FROM suite_rooms WHERE property_id = ? AND suite_id = ? AND room_id = ?').run(pid, suiteId, roomId);
+  roomAudit(db, pid, req.user!, 'SUITE_ROOM_REMOVED', 'SUITE', suiteId, suite.name_ar, `تمت إزالة غرفة من السويت "${suite.name_ar}"`);
+  broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
   res.json({ ok: true });
 });
 
@@ -830,16 +1012,26 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
 
 // ===== RESERVATIONS, GROUPS & CALENDAR =====
 pmsRouter.get('/reservations/availability', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
   const { checkInDate, checkOutDate, roomTypeId, excludeStayId } = req.query;
   const rooms = getAvailableRooms(
-    getDb(),
+    db,
     req.user!.propertyId,
     String(checkInDate || ''),
     String(checkOutDate || ''),
     roomTypeId ? Number(roomTypeId) : undefined,
     excludeStayId ? Number(excludeStayId) : undefined
   );
-  res.json({ rooms });
+  // Suites for the same range: a suite is bookable as a whole ONLY when
+  // every child room is free; individual children stay bookable.
+  const suites = (db.prepare('SELECT id FROM suites WHERE property_id = ? AND is_active = 1').all(req.user!.propertyId) as Array<{ id: number }>).map(
+    (s) => {
+      const suite = getSuiteWithChildren(db, req.user!.propertyId, s.id)!;
+      const avail = getSuiteAvailability(db, req.user!.propertyId, s.id, String(checkInDate || ''), String(checkOutDate || ''));
+      return { ...suite, children: avail.children, available: avail.available, blockedRooms: avail.blockedRooms };
+    }
+  );
+  res.json({ rooms, suites });
 });
 
 pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -864,10 +1056,12 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
 
   const stays = db
     .prepare(
-      `SELECT s.*, bk.booking_number, bk.booking_group_id, g.full_name, g.full_name_ar, g.vip_level
+      `SELECT s.*, bk.booking_number, bk.booking_group_id, bk.suite_mode, g.full_name, g.full_name_ar, g.vip_level,
+              su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
        FROM stays s
        JOIN bookings bk ON bk.id = s.booking_id
        JOIN guests g ON g.id = bk.primary_guest_id
+       LEFT JOIN suites su ON su.id = s.suite_id
        WHERE s.property_id = ? AND s.status NOT IN ('CANCELLED','NO_SHOW')
          AND s.check_in_date <= ? AND s.check_out_date >= ?
        ORDER BY s.check_in_date ASC`
@@ -942,8 +1136,10 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
   const enriched = bookings.map((b) => {
     const stays = db
       .prepare(
-        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+                su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
          FROM stays s JOIN rooms r ON r.id = s.room_id JOIN room_types rt ON rt.id = s.room_type_id
+         LEFT JOIN suites su ON su.id = s.suite_id
          WHERE s.booking_id = ? ORDER BY s.id ASC`
       )
       .all(b.id);
@@ -1027,10 +1223,12 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
   const enriched = bookings.map((b) => {
     const stays = db
       .prepare(
-        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+                su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
          FROM stays s
          JOIN rooms r ON r.id = s.room_id
          JOIN room_types rt ON rt.id = s.room_type_id
+         LEFT JOIN suites su ON su.id = s.suite_id
          WHERE s.booking_id = ? ORDER BY s.id ASC`
       )
       .all(b.id);
@@ -1062,10 +1260,12 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
 
   const stays = db
     .prepare(
-      `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en
+      `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN room_types rt ON rt.id = s.room_type_id
+       LEFT JOIN suites su ON su.id = s.suite_id
        WHERE s.booking_id = ?`
     )
     .all(bookingId) as Array<{ id: number }>;
@@ -1221,6 +1421,8 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       depositExpected: Number(b.depositExpected || 0),
       notes: b.notes || '',
       halfDayMode: b.halfDayMode,
+      suiteId: b.suiteId ? Number(b.suiteId) : null,
+      suiteMode: b.suiteMode || 'NONE',
       stays: (b.stays || []).map((s: Record<string, unknown>) => ({
         ...s,
         roomId: Number(s.roomId),
