@@ -79,14 +79,18 @@ export default function App() {
     const token = getStoredToken();
     if (!token) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+    // Security: token is never put in the URL. It is sent once as an AUTH
+    // WebSocket message after the connection opens.
+    const wsUrl = `${proto}//${window.location.host}/ws`;
     let ws: WebSocket | null = null;
     let alive = true;
 
     const connect = () => {
       if (!alive) return;
       ws = new WebSocket(wsUrl);
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        ws?.send(JSON.stringify({ type: 'AUTH', token }));
+      };
       ws.onclose = () => {
         setWsConnected(false);
         if (alive) setTimeout(connect, 3500);
@@ -94,7 +98,15 @@ export default function App() {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type && msg.type !== 'CONNECTED' && msg.type !== 'PONG') {
+          if (msg.type === 'CONNECTED') {
+            setWsConnected(true);
+            return;
+          }
+          if (msg.type === 'AUTH_FAILED') {
+            setWsConnected(false);
+            return;
+          }
+          if (msg.type && msg.type !== 'PONG') {
             setRefreshSignal((s) => s + 1);
           }
         } catch {
