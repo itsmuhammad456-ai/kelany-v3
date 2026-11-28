@@ -281,6 +281,17 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                           <div><span className="text-slate-400 block">{ar ? 'الإجمالي' : 'Total'}</span><strong>{fmtMoney(st.total_room_amount, currency)}</strong></div>
                         </div>
 
+                        {/* Suite badge per stay */}
+                        {(st as unknown as { suite_id?: number | null; suite_name_ar?: string; suite_name_en?: string }).suite_id && (
+                          <div>
+                            <span className="px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[11px] font-bold">
+                              {ar
+                                ? `${(data.booking as unknown as { suite_mode?: string }).suite_mode === 'WHOLE' ? 'سويت كامل' : 'غرفة من سويت'}: ${(st as unknown as { suite_name_ar?: string }).suite_name_ar || ''}`
+                                : `${(data.booking as unknown as { suite_mode?: string }).suite_mode === 'WHOLE' ? 'Whole suite' : 'Room from suite'}: ${(st as unknown as { suite_name_en?: string }).suite_name_en || ''}`}
+                            </span>
+                          </div>
+                        )}
+
                         {/* Half-day per stay */}
                         {(Boolean(st.half_day_before) || Boolean(st.half_day_after)) && (
                           <div className="flex flex-wrap items-center gap-1.5">
