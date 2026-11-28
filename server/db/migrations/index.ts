@@ -4,6 +4,7 @@ import { migration003 } from './003_accounting_approvals_cash.ts';
 import { migration004 } from './004_inventory_procurement_fb_laundry_tours.ts';
 import { migration005 } from './005_maintenance_housekeeping_hr.ts';
 import { migration006 } from './006_fx_halfday_audit.ts';
+import { migration007 } from './007_booking_currency_rooms.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -11,5 +12,6 @@ export const ALL_MIGRATIONS = [
   migration003,
   migration004,
   migration005,
-  migration006
+  migration006,
+  migration007
 ];
