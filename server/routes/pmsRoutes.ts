@@ -16,11 +16,14 @@ import {
   getAvailableRooms,
   getBookingFinancialSummary,
   getBookingServicesSummary,
+  previewBookingEdit,
   ReservationError,
   syncBookingStatus,
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
+import { getHalfDayPercent, halfDayAmount } from '../services/fxService.ts';
+import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -40,11 +43,17 @@ pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), (req:
   const pid = req.user!.propertyId;
   const buildings = db.prepare('SELECT * FROM buildings WHERE property_id = ?').all(pid);
   const floors = db.prepare('SELECT * FROM floors WHERE property_id = ? ORDER BY building_id, floor_number').all(pid);
-  const roomTypes = db.prepare('SELECT * FROM room_types WHERE property_id = ?').all(pid);
+  const roomTypes = db.prepare(
+    `SELECT rt.*, (SELECT COUNT(*) FROM rooms r WHERE r.room_type_id = rt.id AND r.property_id = ? AND r.is_active = 1) AS rooms_count
+     FROM room_types rt WHERE rt.property_id = ?`
+  ).all(pid, pid);
   const ratePlans = db.prepare('SELECT * FROM rate_plans WHERE property_id = ? AND is_active = 1').all(pid);
   const bookingSources = db.prepare('SELECT * FROM booking_sources WHERE property_id = ? AND is_active = 1').all(pid);
   const corporateAccounts = db.prepare('SELECT * FROM corporate_accounts WHERE property_id = ? AND is_active = 1').all(pid);
-  res.json({ buildings, floors, roomTypes, ratePlans, bookingSources, corporateAccounts });
+  const roomStats = db.prepare(
+    `SELECT status, COUNT(*) AS c FROM rooms WHERE property_id = ? AND is_active = 1 GROUP BY status`
+  ).all(pid);
+  res.json({ buildings, floors, roomTypes, ratePlans, bookingSources, corporateAccounts, roomStats });
 });
 
 pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
@@ -53,7 +62,8 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: Auth
   const rooms = db
     .prepare(
       `SELECT r.*, rt.code AS room_type_code, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
-              rt.base_rate, rt.max_adults, rt.max_children,
+              rt.base_rate, COALESCE(r.base_rate_override, rt.base_rate) AS effective_rate,
+              rt.max_adults, rt.max_children,
               b.name_ar AS building_name_ar, b.name_en AS building_name_en,
               f.name_ar AS floor_name_ar, f.name_en AS floor_name_en,
               (SELECT g.full_name_ar || ' (' || bk.booking_number || ')'
@@ -115,13 +125,354 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
 pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const { code, nameAr, nameEn, baseRate, maxAdults, maxChildren } = req.body || {};
+  const { code, nameAr, nameEn, baseRate, maxAdults, maxChildren, amenities, descriptionAr, descriptionEn } = req.body || {};
+  if (!nameAr || !nameEn) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم نوع الغرفة مطلوب بالعربية والإنجليزية' });
+    return;
+  }
+  if (Number(baseRate) < 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي لا يمكن أن يكون سالباً' });
+    return;
+  }
+  const typeCode = String(code || `RT${Date.now() % 100000}`).trim();
   const r = db
     .prepare(
-      'INSERT INTO room_types (property_id, code, name_ar, name_en, base_rate, max_adults, max_children) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      `INSERT INTO room_types (property_id, code, name_ar, name_en, base_rate, max_adults, max_children, amenities_json, description_ar, description_en)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(pid, code, nameAr, nameEn, Number(baseRate || 0), Number(maxAdults || 2), Number(maxChildren || 1));
+    .run(
+      pid,
+      typeCode,
+      nameAr,
+      nameEn,
+      Number(baseRate || 0),
+      Number(maxAdults || 2),
+      Number(maxChildren || 1),
+      JSON.stringify(Array.isArray(amenities) ? amenities : []),
+      descriptionAr || '',
+      descriptionEn || ''
+    );
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'ROOM_TYPE_CREATED',
+    entityType: 'ROOM_TYPE',
+    entityId: Number(r.lastInsertRowid),
+    entityLabel: String(nameAr),
+    messageAr: `تم إنشاء نوع غرفة جديد: ${nameAr} بسعر أساسي ${Number(baseRate || 0)}`
+  });
   res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+// ===== ROOMS / BUILDINGS / PRICING MANAGEMENT (all via popups in the UI) =====
+// Price changes only ever affect FUTURE bookings: a stay stores its own
+// nightly_rate at creation, so editing a type price or a room override
+// never rewrites an old booking or payment.
+function roomAudit(db: ReturnType<typeof getDb>, pid: number, user: NonNullable<AuthedRequest['user']>, action: string, entityType: string, entityId: number, label: string, messageAr: string, before?: unknown, after?: unknown) {
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: user!.id,
+    username: user!.username,
+    action,
+    entityType,
+    entityId,
+    entityLabel: label,
+    messageAr,
+    before,
+    after
+  });
+}
+
+pmsRouter.post('/rooms/buildings', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { code, nameAr, nameEn } = req.body || {};
+  if (!nameAr || !nameEn) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم المبنى مطلوب بالعربية والإنجليزية' });
+    return;
+  }
+  const bCode = String(code || `BLD${Date.now() % 100000}`).trim();
+  try {
+    const r = db
+      .prepare('INSERT INTO buildings (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)')
+      .run(pid, bCode, nameAr, nameEn);
+    const id = Number(r.lastInsertRowid);
+    roomAudit(db, pid, req.user!, 'BUILDING_CREATED', 'BUILDING', id, String(nameAr), `تم إنشاء مبنى جديد: ${nameAr}`);
+    res.status(201).json({ id });
+  } catch {
+    res.status(409).json({ error: 'DUPLICATE_CODE', message: 'كود المبنى مستخدم من قبل' });
+  }
+});
+
+pmsRouter.patch('/rooms/buildings/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { nameAr, nameEn, isActive } = req.body || {};
+  const old = db.prepare('SELECT * FROM buildings WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { name_ar: string }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
+  const sets: string[] = [];
+  const vals: Array<string | number> = [];
+  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
+  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
+  if (sets.length > 0) db.prepare(`UPDATE buildings SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  roomAudit(db, pid, req.user!, 'BUILDING_UPDATED', 'BUILDING', id, old.name_ar, `تم تعديل المبنى: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`, { name_ar: old.name_ar }, { name_ar: nameAr ?? old.name_ar });
+  res.json({ ok: true });
+});
+
+pmsRouter.post('/rooms/floors', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { buildingId, floorNumber, nameAr, nameEn } = req.body || {};
+  const b = db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
+  if (!b) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
+  if (floorNumber === undefined || floorNumber === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رقم الطابق مطلوب' });
+    return;
+  }
+  try {
+    const r = db
+      .prepare('INSERT INTO floors (property_id, building_id, floor_number, name_ar, name_en) VALUES (?, ?, ?, ?, ?)')
+      .run(pid, Number(buildingId), Number(floorNumber), nameAr || `الطابق ${floorNumber}`, nameEn || `Floor ${floorNumber}`);
+    const id = Number(r.lastInsertRowid);
+    roomAudit(db, pid, req.user!, 'FLOOR_CREATED', 'FLOOR', id, String(nameAr || floorNumber), `تم إنشاء طابق جديد: ${nameAr || `الطابق ${floorNumber}`}`);
+    res.status(201).json({ id });
+  } catch {
+    res.status(409).json({ error: 'DUPLICATE_FLOOR', message: 'هذا الطابق موجود بالفعل في المبنى' });
+  }
+});
+
+pmsRouter.patch('/rooms/floors/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { nameAr, nameEn } = req.body || {};
+  const old = db.prepare('SELECT * FROM floors WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { name_ar: string }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الطابق غير موجود' }); return; }
+  const sets: string[] = [];
+  const vals: Array<string | number> = [];
+  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
+  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (sets.length > 0) db.prepare(`UPDATE floors SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  roomAudit(db, pid, req.user!, 'FLOOR_UPDATED', 'FLOOR', id, old.name_ar, `تم تعديل الطابق: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`);
+  res.json({ ok: true });
+});
+
+pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { nameAr, nameEn, baseRate, maxAdults, maxChildren, amenities, descriptionAr, descriptionEn } = req.body || {};
+  const old = db.prepare('SELECT * FROM room_types WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { name_ar: string; base_rate: number }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
+  if (baseRate !== undefined && Number(baseRate) < 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي لا يمكن أن يكون سالباً' });
+    return;
+  }
+  const sets: string[] = [];
+  const vals: Array<string | number> = [];
+  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
+  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (baseRate !== undefined) { sets.push('base_rate = ?'); vals.push(Number(baseRate)); }
+  if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
+  if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
+  if (amenities !== undefined) { sets.push('amenities_json = ?'); vals.push(JSON.stringify(Array.isArray(amenities) ? amenities : [])); }
+  if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
+  if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
+  if (sets.length > 0) db.prepare(`UPDATE room_types SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  const priceNote =
+    baseRate !== undefined && Number(baseRate) !== old.base_rate
+      ? ` — تم تعديل السعر الأساسي من ${old.base_rate} إلى ${Number(baseRate)} (يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر حجوزات أو دفعات سابقة)`
+      : '';
+  roomAudit(
+    db, pid, req.user!, 'ROOM_TYPE_UPDATED', 'ROOM_TYPE', id, old.name_ar,
+    `تم تعديل نوع الغرفة: ${old.name_ar}${priceNote}`,
+    { name_ar: old.name_ar, base_rate: old.base_rate },
+    { name_ar: nameAr ?? old.name_ar, base_rate: baseRate !== undefined ? Number(baseRate) : old.base_rate }
+  );
+  res.json({ ok: true });
+});
+
+pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes, status, isActive } = req.body || {};
+  const old = db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { room_number: string; base_rate_override: number | null; status: string }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الغرفة غير موجودة' }); return; }
+  if (buildingId !== undefined) {
+    const b = db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
+    if (!b) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
+  }
+  if (floorId !== undefined) {
+    const f = db.prepare('SELECT id, building_id FROM floors WHERE id = ? AND property_id = ?').get(Number(floorId), pid) as
+      | { building_id: number }
+      | undefined;
+    if (!f) { res.status(404).json({ error: 'NOT_FOUND', message: 'الطابق غير موجود' }); return; }
+    const targetBuilding = buildingId !== undefined ? Number(buildingId) : undefined;
+    if (targetBuilding !== undefined && f.building_id !== targetBuilding) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الطابق لا ينتمي إلى المبنى المختار' });
+      return;
+    }
+  }
+  if (roomTypeId !== undefined) {
+    const t = db.prepare('SELECT id FROM room_types WHERE id = ? AND property_id = ?').get(Number(roomTypeId), pid);
+    if (!t) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
+  }
+  if (baseRateOverride !== undefined && baseRateOverride !== null && Number(baseRateOverride) < 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة لا يمكن أن يكون سالباً' });
+    return;
+  }
+  const allowedStatus = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'];
+  if (status !== undefined && !allowedStatus.includes(status)) {
+    res.status(400).json({ error: 'INVALID_STATUS', message: 'حالة الغرفة غير صالحة' });
+    return;
+  }
+  const sets: string[] = [];
+  const vals: Array<string | number | null> = [];
+  if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(Number(buildingId)); }
+  if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(Number(floorId)); }
+  if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(Number(roomTypeId)); }
+  if (roomNumber !== undefined) { sets.push('room_number = ?'); vals.push(String(roomNumber).trim()); }
+  if (baseRateOverride !== undefined) { sets.push('base_rate_override = ?'); vals.push(baseRateOverride === null || baseRateOverride === '' ? null : Number(baseRateOverride)); }
+  if (notes !== undefined) { sets.push('notes = ?'); vals.push(notes); }
+  if (status !== undefined) { sets.push('status = ?'); vals.push(status); }
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
+  if (sets.length === 0) { res.json({ ok: true }); return; }
+  try {
+    db.prepare(`UPDATE rooms SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  } catch {
+    res.status(409).json({ error: 'DUPLICATE_ROOM', message: 'رقم الغرفة مستخدم من قبل' });
+    return;
+  }
+  if (status !== undefined && status !== old.status) {
+    db.prepare(
+      'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(pid, id, old.status, status, 'تعديل من إدارة الغرف', req.user!.id);
+  }
+  const priceNote =
+    baseRateOverride !== undefined && Number(baseRateOverride ?? old.base_rate_override) !== Number(old.base_rate_override ?? NaN)
+      ? ` — تم تعديل سعر الغرفة (يطبَّق على الحجوزات الجديدة فقط)`
+      : '';
+  roomAudit(
+    db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', id, old.room_number,
+    `تم تعديل الغرفة ${old.room_number}${roomNumber !== undefined && roomNumber !== old.room_number ? ` إلى ${roomNumber}` : ''}${priceNote}`,
+    { room_number: old.room_number, base_rate_override: old.base_rate_override },
+    { room_number: roomNumber ?? old.room_number, base_rate_override: baseRateOverride ?? old.base_rate_override }
+  );
+  broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: id });
+  res.json({ ok: true });
+});
+
+pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const old = db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { room_number: string }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الغرفة غير موجودة' }); return; }
+  const active = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`
+    )
+    .get(id) as { c: number };
+  if (active.c > 0) {
+    res.status(409).json({ error: 'ROOM_IN_USE', message: 'لا يمكن إيقاف الغرفة — لديها حجوزات نشطة' });
+    return;
+  }
+  db.prepare('UPDATE rooms SET is_active = 0 WHERE id = ?').run(id);
+  roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', id, old.room_number, `تم إيقاف الغرفة ${old.room_number} (إيقاف وليس حذفاً نهائياً)`);
+  broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: id });
+  res.json({ ok: true });
+});
+
+// Rate plans = seasonal / date-range pricing. A plan with dates and a
+// fixed rate (or multiplier) overrides the room-type base rate for stays
+// inside its range — the same table calculateStayPricing already uses.
+pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { code, nameAr, nameEn, mealPlan, roomTypeId, corporateAccountId, multiplier, fixedRate, startDate, endDate } = req.body || {};
+  if (!nameAr || !nameEn) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم خطة السعر مطلوب بالعربية والإنجليزية' });
+    return;
+  }
+  if (startDate && endDate && endDate < startDate) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'تاريخ نهاية الخطة يجب أن يكون بعد تاريخ البداية' });
+    return;
+  }
+  if (multiplier !== undefined && multiplier !== null && Number(multiplier) <= 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون أكبر من صفر' });
+    return;
+  }
+  if (fixedRate !== undefined && fixedRate !== null && Number(fixedRate) < 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الثابت لا يمكن أن يكون سالباً' });
+    return;
+  }
+  const planCode = String(code || `RP${Date.now() % 100000}`).trim();
+  try {
+    const r = db
+      .prepare(
+        `INSERT INTO rate_plans (property_id, code, name_ar, name_en, meal_plan, room_type_id, corporate_account_id, multiplier, fixed_rate, start_date, end_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        pid, planCode, nameAr, nameEn, mealPlan || 'RO',
+        roomTypeId ? Number(roomTypeId) : null,
+        corporateAccountId ? Number(corporateAccountId) : null,
+        multiplier !== undefined && multiplier !== null && multiplier !== '' ? Number(multiplier) : 1.0,
+        fixedRate !== undefined && fixedRate !== null && fixedRate !== '' ? Number(fixedRate) : null,
+        startDate || null, endDate || null
+      );
+    const id = Number(r.lastInsertRowid);
+    roomAudit(db, pid, req.user!, 'RATE_PLAN_CREATED', 'RATE_PLAN', id, String(nameAr), `تم إنشاء خطة سعر جديدة: ${nameAr}${startDate ? ` (${startDate} إلى ${endDate || '—'})` : ''}`);
+    res.status(201).json({ id });
+  } catch {
+    res.status(409).json({ error: 'DUPLICATE_CODE', message: 'كود خطة السعر مستخدم من قبل' });
+  }
+});
+
+pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { nameAr, nameEn, mealPlan, roomTypeId, corporateAccountId, multiplier, fixedRate, startDate, endDate, isActive } = req.body || {};
+  const old = db.prepare('SELECT * FROM rate_plans WHERE id = ? AND property_id = ?').get(id, pid) as
+    | { name_ar: string; start_date: string | null; end_date: string | null }
+    | undefined;
+  if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'خطة السعر غير موجودة' }); return; }
+  const newStart = startDate !== undefined ? startDate : old.start_date;
+  const newEnd = endDate !== undefined ? endDate : old.end_date;
+  if (newStart && newEnd && newEnd < newStart) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'تاريخ نهاية الخطة يجب أن يكون بعد تاريخ البداية' });
+    return;
+  }
+  const sets: string[] = [];
+  const vals: Array<string | number | null> = [];
+  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
+  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (mealPlan !== undefined) { sets.push('meal_plan = ?'); vals.push(mealPlan); }
+  if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(roomTypeId ? Number(roomTypeId) : null); }
+  if (corporateAccountId !== undefined) { sets.push('corporate_account_id = ?'); vals.push(corporateAccountId ? Number(corporateAccountId) : null); }
+  if (multiplier !== undefined) { sets.push('multiplier = ?'); vals.push(Number(multiplier)); }
+  if (fixedRate !== undefined) { sets.push('fixed_rate = ?'); vals.push(fixedRate === null || fixedRate === '' ? null : Number(fixedRate)); }
+  if (startDate !== undefined) { sets.push('start_date = ?'); vals.push(startDate || null); }
+  if (endDate !== undefined) { sets.push('end_date = ?'); vals.push(endDate || null); }
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
+  if (sets.length > 0) db.prepare(`UPDATE rate_plans SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  roomAudit(db, pid, req.user!, 'RATE_PLAN_UPDATED', 'RATE_PLAN', id, old.name_ar, `تم تعديل خطة السعر: ${old.name_ar} (يطبَّق على الحجوزات الجديدة فقط)`);
+  res.json({ ok: true });
 });
 
 // ===== GUESTS & CRM =====
@@ -986,9 +1337,10 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
 });
 
 pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
-  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt } = req.body || {};
+  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode } = req.body || {};
+  const db = getDb();
   const pricing = calculateStayPricing(
-    getDb(),
+    db,
     req.user!.propertyId,
     Number(roomId),
     ratePlanId ? Number(ratePlanId) : null,
@@ -997,7 +1349,43 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     nightlyRateOverride ? Number(nightlyRateOverride) : undefined,
     Boolean(taxExempt)
   );
-  res.json(pricing);
+  const halfDayCount =
+    halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
+  const halfDayPercent = getHalfDayPercent(db, req.user!.propertyId);
+  const halfDayAmt = halfDayAmount(pricing.nightlyRate, halfDayPercent, halfDayCount);
+  res.json({ ...pricing, halfDayMode: halfDayMode || 'NONE', halfDayCount, halfDayPercent, halfDayAmount: halfDayAmt });
+});
+
+// Live edit preview — same pricing math as the save, read-only.
+pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = req.body || {};
+  const out = previewBookingEdit(db, {
+    propertyId: req.user!.propertyId,
+    bookingId: Number(req.params.id),
+    currency: b.currency,
+    discountType: b.discountType,
+    discountValue: b.discountValue !== undefined && b.discountValue !== null ? Number(b.discountValue) : undefined,
+    depositExpected: b.depositExpected !== undefined && b.depositExpected !== null ? Number(b.depositExpected) : undefined,
+    taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : undefined,
+    ratePlanId: b.ratePlanId !== undefined && b.ratePlanId !== null ? Number(b.ratePlanId) : undefined,
+    halfDayMode: b.halfDayMode,
+    stays: Array.isArray(b.stays)
+      ? b.stays.map((s: Record<string, unknown>) => ({
+          id: s.id ? Number(s.id) : undefined,
+          roomId: s.roomId ? Number(s.roomId) : undefined,
+          checkInDate: s.checkInDate as string | undefined,
+          checkOutDate: s.checkOutDate as string | undefined,
+          ratePlanId: s.ratePlanId ? Number(s.ratePlanId) : undefined,
+          adults: s.adults !== undefined ? Number(s.adults) : undefined,
+          children: s.children !== undefined ? Number(s.children) : undefined,
+          nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
+          halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
+          halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
+        }))
+      : undefined
+  });
+  res.json(out);
 });
 
 // ===== FRONT DESK =====
