@@ -10,6 +10,16 @@ export interface CashBoxOption {
   name_en: string;
   box_type: string;
   currency?: string;
+  /** Hierarchy (migration 011): null = main box, otherwise its parent. */
+  parent_box_id?: number | null;
+  department?: string;
+  provider?: string;
+  is_shared?: number;
+  /** Departments the box is linked to (shared wallets: several). */
+  departments?: Array<{ department: string; is_default: number }>;
+  /** Computed kind: provider ? 'WALLET' : box_type. There is no
+   *  box_type WALLET — a wallet is a BANK box with a provider. */
+  kind?: string;
 }
 
 interface PaymentPart {
@@ -392,6 +402,43 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     }
   };
 
+  /**
+   * Cash boxes grouped by parent for the destination select: each main
+   * box is an optgroup labelled "الخزينة الرئيسية — خزينة البوفيه"
+   * (parent — children), wallets are grouped separately and labelled
+   * محفظة. Boxes without hierarchy data fall back to one flat group.
+   */
+  const cashBoxGroups = (() => {
+    const kindOf = (b: CashBoxOption) => b.kind || (b.provider ? 'WALLET' : b.box_type);
+    const labelOf = (b: CashBoxOption) => {
+      const base = ar ? b.name_ar : b.name_en;
+      return kindOf(b) === 'WALLET' ? `${base} — ${ar ? 'محفظة' : 'Wallet'}` : base;
+    };
+    const roots = cashBoxes.filter((b) => b.parent_box_id === null || b.parent_box_id === undefined);
+    if (roots.length === 0) return [{ label: '', boxes: cashBoxes }];
+    const wallets = roots.filter((b) => kindOf(b) === 'WALLET');
+    const others = roots.filter((b) => kindOf(b) !== 'WALLET');
+    const groups: Array<{ label: string; boxes: CashBoxOption[] }> = [];
+    for (const root of others) {
+      const kids = cashBoxes.filter((b) => b.parent_box_id === root.id);
+      groups.push({
+        label: kids.length > 0 ? `${ar ? root.name_ar : root.name_en} — ${kids.map((k) => (ar ? k.name_ar : k.name_en)).join('، ')}` : labelOf(root),
+        boxes: [root, ...kids]
+      });
+    }
+    if (wallets.length > 0) {
+      groups.push({
+        label: ar ? 'المحافظ الإلكترونية (محفظة)' : 'E-Wallets (Wallet)',
+        boxes: [...wallets, ...cashBoxes.filter((b) => b.parent_box_id !== null && b.parent_box_id !== undefined && wallets.some((w) => w.id === b.parent_box_id))]
+      });
+    }
+    // Orphans (parent missing from the list) go in a catch-all group.
+    const grouped = new Set(groups.flatMap((g) => g.boxes.map((b) => b.id)));
+    const orphans = cashBoxes.filter((b) => !grouped.has(b.id));
+    if (orphans.length > 0) groups.push({ label: ar ? 'خزائن أخرى' : 'Other boxes', boxes: orphans });
+    return groups;
+  })();
+
   const finRow = (label: string, value: number, opts?: { bold?: boolean; color?: string; suffix?: string }) => (
     <div className="flex items-center justify-between py-1">
       <span className="text-slate-500">{label}</span>
@@ -565,7 +612,13 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الصندوق / الخزينة' : 'Cash Box'}</label>
                     <select value={p.cashBoxId} onChange={e => updatePart(p.key, 'cashBoxId', Number(e.target.value))} className="input py-1.5 text-xs">
-                      {cashBoxes.map(cb => <option key={cb.id} value={cb.id}>{ar ? cb.name_ar : cb.name_en}</option>)}
+                      {cashBoxGroups.map((g) => g.label ? (
+                        <optgroup key={g.label} label={g.label}>
+                          {g.boxes.map(cb => <option key={cb.id} value={cb.id}>{cb.parent_box_id ? `— ${ar ? cb.name_ar : cb.name_en}` : (ar ? cb.name_ar : cb.name_en)}{cb.provider ? ` (${ar ? 'محفظة' : 'Wallet'})` : ''}</option>)}
+                        </optgroup>
+                      ) : (
+                        g.boxes.map(cb => <option key={cb.id} value={cb.id}>{ar ? cb.name_ar : cb.name_en}</option>)
+                      ))}
                     </select>
                   </div>
                   <div>
