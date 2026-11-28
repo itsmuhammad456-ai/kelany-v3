@@ -5,6 +5,7 @@ import { createDatabaseBackup, getDb, withTransaction } from '../db/connection.t
 import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
+import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
 
 export const authRouter = Router();
 
@@ -365,65 +366,25 @@ authRouter.post('/notifications/read', requireAuth, (req: AuthedRequest, res) =>
 
 authRouter.get('/settings', requireAuth, (req: AuthedRequest, res) => {
   const db = getDb();
-  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
-  res.json({ property });
+  // Full effective settings: property row + KV settings + policies +
+  // approval rules + cash boxes. Old clients that only read
+  // `{ property }` keep working — the shape is a superset.
+  res.json(getEffectiveSettings(db, req.user!.propertyId));
 });
 
 authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const b = req.body || {};
-  withTransaction(db, () => {
-    const before = db.prepare('SELECT * FROM properties WHERE id = ?').get(pid);
-    db.prepare(
-      `UPDATE properties SET
-         name_ar = COALESCE(?, name_ar),
-         name_en = COALESCE(?, name_en),
-         currency = COALESCE(?, currency),
-         tax_rate = COALESCE(?, tax_rate),
-         service_charge_rate = COALESCE(?, service_charge_rate),
-         check_in_time = COALESCE(?, check_in_time),
-         check_out_time = COALESCE(?, check_out_time),
-         address = COALESCE(?, address),
-         phone = COALESCE(?, phone),
-         email = COALESCE(?, email),
-         tax_number = COALESCE(?, tax_number),
-         require_gateway_settlement_for_card = COALESCE(?, require_gateway_settlement_for_card),
-         enable_separation_of_duties = COALESCE(?, enable_separation_of_duties),
-         allow_negative_stock = COALESCE(?, allow_negative_stock),
-         updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      b.name_ar ?? null,
-      b.name_en ?? null,
-      b.currency ?? null,
-      b.tax_rate !== undefined ? Number(b.tax_rate) : null,
-      b.service_charge_rate !== undefined ? Number(b.service_charge_rate) : null,
-      b.check_in_time ?? null,
-      b.check_out_time ?? null,
-      b.address ?? null,
-      b.phone ?? null,
-      b.email ?? null,
-      b.tax_number ?? null,
-      b.require_gateway_settlement_for_card !== undefined ? Number(b.require_gateway_settlement_for_card) : null,
-      b.enable_separation_of_duties !== undefined ? Number(b.enable_separation_of_duties) : null,
-      b.allow_negative_stock !== undefined ? Number(b.allow_negative_stock) : null,
-      pid
+  try {
+    const result = withTransaction(db, () =>
+      updateEffectiveSettings(db, pid, req.body || {}, { id: req.user!.id, username: req.user!.username })
     );
-    const after = db.prepare('SELECT * FROM properties WHERE id = ?').get(pid);
-    writeAuditLog(db, {
-      propertyId: pid,
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'SETTINGS_UPDATED',
-      entityType: 'PROPERTY',
-      entityId: pid,
-      before,
-      after
-    });
-  });
-  broadcastEvent(pid, 'SETTINGS_CHANGED', {});
-  res.json({ property: db.prepare('SELECT * FROM properties WHERE id = ?').get(pid) });
+    broadcastEvent(pid, 'SETTINGS_CHANGED', {});
+    res.json(result);
+  } catch (err) {
+    const code = (err as Error).message || 'SETTINGS_ERROR';
+    res.status(400).json({ error: code.startsWith('INVALID_SETTING') ? code : 'SETTINGS_ERROR', message: code });
+  }
 });
 
 authRouter.get('/admin/users', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
