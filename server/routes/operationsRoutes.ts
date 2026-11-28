@@ -4,6 +4,7 @@ import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import { getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry } from '../services/accountingService.ts';
+import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -94,6 +95,163 @@ opsRouter.get('/fb/orders', requireAuth, requirePermission('fb.view'), (req: Aut
   res.json({ orders });
 });
 
+// ===== POS ROOM CARDS =====
+// One card per occupied room/guest (= one booking with a CHECKED_IN stay),
+// plus any booking that still has unarchived ROOM_CHARGE orders (e.g. a
+// guest who checked out but whose F&B card was never closed). A card shows
+// every posted order with its lines, live totals, and the booking's folio
+// balance due — the cashier sees whether the guest actually settled
+// before closing the card. Walk-in orders are paid at the till, so they
+// never open a card: they go straight to the archive (see POST /fb/orders).
+opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+
+  const bookings = db
+    .prepare(
+      `SELECT DISTINCT bk.id, bk.booking_number, bk.status AS booking_status, g.full_name_ar AS guest_name_ar
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       WHERE bk.property_id = ?
+         AND (
+           EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')
+           OR EXISTS (SELECT 1 FROM pos_orders po WHERE po.booking_id = bk.id AND po.property_id = ? AND po.order_type = 'ROOM_CHARGE' AND po.is_archived = 0 AND po.payment_status != 'VOIDED')
+           OR EXISTS (SELECT 1 FROM pos_orders po2 WHERE po2.booking_id = bk.id AND po2.property_id = ? AND po2.order_type = 'ROOM_CHARGE' AND po2.is_archived = 1 AND po2.payment_status != 'VOIDED')
+         )
+       ORDER BY bk.id DESC`
+    )
+    .all(pid, pid, pid) as Array<{ id: number; booking_number: string; booking_status: string; guest_name_ar: string }>;
+
+  const cards = bookings.map((bk) => {
+    const rooms = db
+      .prepare(
+        `SELECT r.room_number, s.status AS stay_status FROM stays s JOIN rooms r ON r.id = s.room_id
+         WHERE s.booking_id = ? ORDER BY s.id`
+      )
+      .all(bk.id) as Array<{ room_number: string; stay_status: string }>;
+    const orders = db
+      .prepare(
+        `SELECT * FROM pos_orders WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
+      )
+      .all(bk.id, pid) as Array<{
+        id: number;
+        order_number: string;
+        order_type: string;
+        subtotal: number;
+        discount_amount: number;
+        tax_amount: number;
+        total_amount: number;
+        payment_status: string;
+        is_archived: number;
+        archived_at: string | null;
+        created_at: string;
+      }>;
+    const withLines = orders.map((o) => ({
+      ...o,
+      lines: db
+        .prepare(
+          `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+           JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+        )
+        .all(o.id)
+    }));
+    const open = withLines.filter((o) => !o.is_archived);
+    const archived = withLines.filter((o) => o.is_archived);
+    const sum = (rows: typeof withLines, f: 'subtotal' | 'discount_amount' | 'tax_amount' | 'total_amount') =>
+      roundMoney(rows.reduce((s, o) => s + Number(o[f] || 0), 0));
+    const fin = getBookingFinancialSummary(db, bk.id);
+    return {
+      bookingId: bk.id,
+      bookingNumber: bk.booking_number,
+      bookingStatus: bk.booking_status,
+      guestNameAr: bk.guest_name_ar,
+      rooms: rooms.map((r) => r.room_number),
+      inHouse: rooms.some((r) => r.stay_status === 'CHECKED_IN'),
+      orders: withLines,
+      openOrders: open,
+      archivedOrders: archived,
+      openSubtotal: sum(open, 'subtotal'),
+      openDiscount: sum(open, 'discount_amount'),
+      openTax: sum(open, 'tax_amount'),
+      openTotal: sum(open, 'total_amount'),
+      archivedTotal: sum(archived, 'total_amount'),
+      folioDue: fin.balanceDue,
+      folioServicesTotal: fin.servicesTotal
+    };
+  });
+
+  const walkInOrders = db
+    .prepare(
+      `SELECT * FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND payment_status != 'VOIDED'
+       ORDER BY id DESC LIMIT 50`
+    )
+    .all(pid) as Array<{ id: number }>;
+  const walkInWithLines = walkInOrders.map((o) => ({
+    ...o,
+    lines: db
+      .prepare(
+        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+         JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+      )
+      .all(o.id)
+  }));
+
+  res.json({ cards, walkInOrders: walkInWithLines });
+});
+
+// Close a room card: the cashier confirms the guest settled (folio payment
+// in Reservations, or cash at the desk). NO money moves here — the folio
+// charge + balanced journal were already posted when each order was
+// created, and settlement itself is recorded through the booking payments
+// flow, so posting anything again would double-count. Closing only moves
+// the card to the archive; reopening restores it. Nothing is deleted.
+opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.bookingId);
+  const booking = db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  const openCount = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM pos_orders WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'`
+      )
+      .get(bookingId, pid) as { cnt: number }
+  ).cnt;
+  if (openCount === 0) {
+    res.status(400).json({ error: 'NO_OPEN_CARD', message: 'This booking has no open POS card to close' });
+    return;
+  }
+  db.prepare(
+    `UPDATE pos_orders SET is_archived = 1, archived_at = datetime('now')
+     WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'`
+  ).run(bookingId, pid);
+  broadcastEvent(pid, 'FB_CARD_CLOSED', { bookingId, closedOrders: openCount });
+  res.json({ ok: true, closedOrders: openCount });
+});
+
+opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.bookingId);
+  const booking = db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  const r = db
+    .prepare(
+      `UPDATE pos_orders SET is_archived = 0, archived_at = NULL
+       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 1 AND payment_status != 'VOIDED'`
+    )
+    .run(bookingId, pid);
+  broadcastEvent(pid, 'FB_CARD_REOPENED', { bookingId, reopenedOrders: r.changes });
+  res.json({ ok: true, reopenedOrders: r.changes });
+});
+
 opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
@@ -102,7 +260,9 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       throw new Error('Order items are required');
     }
 
-    const prop = db.prepare('SELECT tax_rate FROM properties WHERE id = ?').get(pid) as { tax_rate: number };
+    // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
+    // it in Settings (pos_tax_enabled). Otherwise orders are tax-free.
+    const prop = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
     const defaultWh = db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
 
     let subtotal = 0;
@@ -153,8 +313,10 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     }
 
     const disc = roundMoney(Number(discountAmount || 0));
+    if (disc < 0) throw new Error('Discount cannot be negative');
+    if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
     const netSub = Math.max(0, roundMoney(subtotal - disc));
-    const taxAmount = roundMoney((netSub * prop.tax_rate) / 100);
+    const taxAmount = prop.pos_tax_enabled ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
     const totalAmount = roundMoney(netSub + taxAmount);
 
     let guestId: number | null = null;
@@ -205,8 +367,10 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       .prepare(
         `INSERT INTO pos_orders (
           property_id, order_number, order_type, booking_id, stay_id, guest_id, customer_name,
-          subtotal, discount_amount, tax_amount, total_amount, total_cost, payment_status, cash_box_id, journal_entry_id, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          subtotal, discount_amount, tax_amount, total_amount, total_cost, payment_status, cash_box_id, journal_entry_id, created_by,
+          is_archived, archived_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`
       )
       .run(
         pid,
@@ -224,7 +388,10 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         payStatus,
         cashBoxId ? Number(cashBoxId) : null,
         je.id,
-        req.user!.id
+        req.user!.id,
+        // Walk-in = paid at the till, so its card is archived from birth.
+        orderType === 'WALK_IN' ? 1 : 0,
+        orderType === 'WALK_IN' ? 1 : 0
       );
 
     const orderId = Number(ordRes.lastInsertRowid);
@@ -321,8 +488,33 @@ opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'),
 opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { bookingId, stayId, roomId, guestId, expectedDeliveryDate, billingMode, items } = req.body || {};
+    const { bookingId, stayId, expectedDeliveryDate, billingMode, items } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) throw new Error('Laundry items required');
+    // A ROOM_CHARGE order must have a booking to charge — otherwise the
+    // folio charge would have nowhere to go and the journal would debit
+    // Guest AR with no guest attached.
+    if ((billingMode || 'ROOM_CHARGE') !== 'DIRECT_PAYMENT' && !bookingId) {
+      throw new Error('A booking is required for room-charge laundry');
+    }
+    // Derive guest + room from the booking when the caller did not pass
+    // them (the old UI only sent bookingId, so room/guest stayed NULL and
+    // grouping by guest/room never worked).
+    let { roomId, guestId } = req.body || {};
+    if (bookingId) {
+      const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+        | { primary_guest_id: number }
+        | undefined;
+      if (!bk) throw new Error('Booking not found');
+      if (!guestId) guestId = bk.primary_guest_id;
+      if (!roomId) {
+        const stay = db
+          .prepare(
+            `SELECT room_id FROM stays WHERE booking_id = ? AND status IN ('CHECKED_IN','CONFIRMED') ORDER BY CASE WHEN status = 'CHECKED_IN' THEN 0 ELSE 1 END, id LIMIT 1`
+          )
+          .get(Number(bookingId)) as { room_id: number } | undefined;
+        if (stay) roomId = stay.room_id;
+      }
+    }
 
     let totalAmount = 0;
     let totalCost = 0;
@@ -404,12 +596,43 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
 opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
   const db = getDb();
   const { status, incidentNotes } = req.body || {};
+  // Physical pipeline: RECEIVED (استلام) -> PROCESSING (قيد الغسيل) ->
+  // READY (جاهز) -> DELIVERED (تم التسليم). CANCELLED is allowed from any
+  // step before delivery. Steps only move forward — a delivered order can
+  // never go back to washing — and each step stamps its own time so the
+  // guest-facing list can show exactly when every step happened.
+  const ALLOWED = ['RECEIVED', 'PROCESSING', 'READY', 'DELIVERED', 'CANCELLED'] as const;
+  const NEXT: Record<string, string[]> = {
+    RECEIVED: ['PROCESSING', 'CANCELLED'],
+    PROCESSING: ['READY', 'CANCELLED'],
+    READY: ['DELIVERED', 'CANCELLED'],
+    DELIVERED: [],
+    CANCELLED: []
+  };
+  if (!ALLOWED.includes(status)) {
+    res.status(400).json({ error: 'INVALID_STATUS', message: `Unknown laundry status: ${status}` });
+    return;
+  }
+  const order = db
+    .prepare('SELECT status FROM laundry_orders WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { status: string } | undefined;
+  if (!order) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry order not found' });
+    return;
+  }
+  if (status !== order.status && !NEXT[order.status]?.includes(status)) {
+    res.status(400).json({ error: 'INVALID_TRANSITION', message: `Cannot move laundry from ${order.status} to ${status}` });
+    return;
+  }
   db.prepare(
-    `UPDATE laundry_orders SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN datetime('now') ELSE delivered_at END,
+    `UPDATE laundry_orders SET status = ?,
+     processing_at = CASE WHEN ? = 'PROCESSING' AND processing_at IS NULL THEN datetime('now') ELSE processing_at END,
+     ready_at = CASE WHEN ? = 'READY' AND ready_at IS NULL THEN datetime('now') ELSE ready_at END,
+     delivered_at = CASE WHEN ? = 'DELIVERED' THEN datetime('now') ELSE delivered_at END,
      incident_notes = COALESCE(NULLIF(?, ''), incident_notes),
      has_incident = CASE WHEN ? != '' THEN 1 ELSE has_incident END
      WHERE id = ? AND property_id = ?`
-  ).run(status, status, incidentNotes || '', incidentNotes || '', Number(req.params.id), req.user!.propertyId);
+  ).run(status, status, status, status, incidentNotes || '', incidentNotes || '', Number(req.params.id), req.user!.propertyId);
   broadcastEvent(req.user!.propertyId, 'LAUNDRY_CHANGED', { orderId: Number(req.params.id), status });
   res.json({ ok: true });
 });
