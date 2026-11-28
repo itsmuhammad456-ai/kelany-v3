@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeAuditLog } from '../middleware/auth.ts';
+import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class ReservationError extends Error {
@@ -25,13 +26,58 @@ export function validateDateRange(checkInDate: string, checkOutDate: string): nu
   return nights;
 }
 
+export type HalfDayMode = 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH';
+
+export function halfDayFlagsFromMode(mode?: HalfDayMode | string | null): { before: boolean; after: boolean } {
+  return {
+    before: mode === 'BEFORE' || mode === 'BOTH',
+    after: mode === 'AFTER' || mode === 'BOTH'
+  };
+}
+
+export function halfDayModeLabel(mode?: HalfDayMode | string | null): string {
+  switch (mode) {
+    case 'BEFORE':
+      return 'نصف يوم قبل الوصول';
+    case 'AFTER':
+      return 'نصف يوم بعد المغادرة';
+    case 'BOTH':
+      return 'نصف يوم قبل الوصول وبعد المغادرة';
+    default:
+      return 'بدون نصف يوم';
+  }
+}
+
+/**
+ * A half-day before arrival blocks the room from the previous day and a
+ * half-day after departure blocks it for one extra day, so the room is
+ * effectively occupied over the widened range.
+ */
+export function effectiveStayRange(stay: {
+  check_in_date: string;
+  check_out_date: string;
+  half_day_before?: number | boolean | null;
+  half_day_after?: number | boolean | null;
+}): { effectiveIn: string; effectiveOut: string } {
+  return {
+    effectiveIn: stay.half_day_before ? addDaysISO(stay.check_in_date, -1) : stay.check_in_date,
+    effectiveOut: stay.half_day_after ? addDaysISO(stay.check_out_date, 1) : stay.check_out_date
+  };
+}
+
+function rangesOverlap(aIn: string, aOut: string, bIn: string, bOut: string): boolean {
+  return aIn < bOut && aOut > bIn;
+}
+
 export function checkRoomOverlap(
   db: DatabaseSync,
   propertyId: number,
   roomId: number,
   checkInDate: string,
   checkOutDate: string,
-  excludeStayId?: number
+  excludeStayId?: number,
+  halfDayBefore = false,
+  halfDayAfter = false
 ) {
   const room = db
     .prepare('SELECT id, room_number, status, is_active FROM rooms WHERE id = ? AND property_id = ?')
@@ -48,20 +94,49 @@ export function checkRoomOverlap(
     );
   }
 
-  const conflict = db
+  // Widen the SQL pre-filter by one day on each side: a neighbouring stay
+  // with a half-day can block this room even when the plain dates do not
+  // overlap. The exact test below uses effective ranges.
+  const candidates = db
     .prepare(
-      `SELECT s.id, s.stay_number, s.check_in_date, s.check_out_date, b.booking_number
+      `SELECT s.id, s.stay_number, s.check_in_date, s.check_out_date,
+              COALESCE(s.half_day_before, 0) AS half_day_before,
+              COALESCE(s.half_day_after, 0) AS half_day_after,
+              b.booking_number
        FROM stays s
        JOIN bookings b ON b.id = s.booking_id
        WHERE s.property_id = ? AND s.room_id = ?
          AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
          AND s.check_in_date < ? AND s.check_out_date > ?
-         AND (? IS NULL OR s.id != ?)
-       LIMIT 1`
+         AND (? IS NULL OR s.id != ?)`
     )
-    .get(propertyId, roomId, checkOutDate, checkInDate, excludeStayId ?? null, excludeStayId ?? null) as
-    | { id: number; stay_number: string; check_in_date: string; check_out_date: string; booking_number: string }
-    | undefined;
+    .all(
+      propertyId,
+      roomId,
+      addDaysISO(checkOutDate, 1),
+      addDaysISO(checkInDate, -1),
+      excludeStayId ?? null,
+      excludeStayId ?? null
+    ) as Array<{
+    id: number;
+    stay_number: string;
+    check_in_date: string;
+    check_out_date: string;
+    half_day_before: number;
+    half_day_after: number;
+    booking_number: string;
+  }>;
+
+  const candidateRange = effectiveStayRange({
+    check_in_date: checkInDate,
+    check_out_date: checkOutDate,
+    half_day_before: halfDayBefore,
+    half_day_after: halfDayAfter
+  });
+  const conflict = candidates.find((c) => {
+    const other = effectiveStayRange(c);
+    return rangesOverlap(candidateRange.effectiveIn, candidateRange.effectiveOut, other.effectiveIn, other.effectiveOut);
+  });
 
   if (conflict) {
     throw new ReservationError(
@@ -82,10 +157,12 @@ export function getAvailableRooms(
 ) {
   validateDateRange(checkInDate, checkOutDate);
   const typeFilter = roomTypeId ? 'AND r.room_type_id = ?' : '';
+  // Widen the exclusion window by one day on each side: a stay with a
+  // half-day before/after blocks the room beyond its plain dates.
   const params: (string | number | null)[] = [
     propertyId,
-    checkOutDate,
-    checkInDate,
+    addDaysISO(checkOutDate, 1),
+    addDaysISO(checkInDate, -1),
     excludeStayId ?? null,
     excludeStayId ?? null,
     propertyId
@@ -117,8 +194,8 @@ export function getAvailableRooms(
     .all(
       propertyId,
       propertyId,
-      checkOutDate,
-      checkInDate,
+      addDaysISO(checkOutDate, 1),
+      addDaysISO(checkInDate, -1),
       excludeStayId ?? null,
       excludeStayId ?? null,
       ...(roomTypeId ? [roomTypeId] : [])
@@ -173,6 +250,7 @@ export function calculateStayPricing(
 }
 
 export interface StayInput {
+  id?: number;
   roomId: number;
   checkInDate: string;
   checkOutDate: string;
@@ -182,6 +260,8 @@ export interface StayInput {
   nightlyRateOverride?: number;
   guestIds?: number[];
   notes?: string;
+  halfDayBefore?: boolean;
+  halfDayAfter?: boolean;
 }
 
 export function createBooking(
@@ -199,6 +279,7 @@ export function createBooking(
     taxExempt?: boolean;
     depositExpected?: number;
     notes?: string;
+    halfDayMode?: HalfDayMode;
     stays: StayInput[];
     user: AuthUser;
   }
@@ -214,12 +295,28 @@ export function createBooking(
   }
 
   // Ensure no duplicate rooms with overlapping dates inside the same request payload
+  // (effective ranges: a half-day on either stay widens the blocked window).
+  const modeFlags = halfDayFlagsFromMode(params.halfDayMode);
   for (let i = 0; i < params.stays.length; i++) {
     for (let j = i + 1; j < params.stays.length; j++) {
       const a = params.stays[i];
       const b = params.stays[j];
-      if (a.roomId === b.roomId && a.checkInDate < b.checkOutDate && a.checkOutDate > b.checkInDate) {
-        throw new ReservationError('DUPLICATE_ROOM_IN_BOOKING', 'Cannot book the same room twice for overlapping dates');
+      if (a.roomId === b.roomId) {
+        const ra = effectiveStayRange({
+          check_in_date: a.checkInDate,
+          check_out_date: a.checkOutDate,
+          half_day_before: a.halfDayBefore ?? modeFlags.before,
+          half_day_after: a.halfDayAfter ?? modeFlags.after
+        });
+        const rb = effectiveStayRange({
+          check_in_date: b.checkInDate,
+          check_out_date: b.checkOutDate,
+          half_day_before: b.halfDayBefore ?? modeFlags.before,
+          half_day_after: b.halfDayAfter ?? modeFlags.after
+        });
+        if (rangesOverlap(ra.effectiveIn, ra.effectiveOut, rb.effectiveIn, rb.effectiveOut)) {
+          throw new ReservationError('DUPLICATE_ROOM_IN_BOOKING', 'Cannot book the same room twice for overlapping dates');
+        }
       }
     }
   }
@@ -230,8 +327,8 @@ export function createBooking(
       `INSERT INTO bookings (
         property_id, booking_number, booking_group_id, primary_guest_id,
         booking_source_id, corporate_account_id, rate_plan_id, status,
-        currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`
+        currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -247,6 +344,7 @@ export function createBooking(
       roundMoney(params.depositExpected || 0),
       params.taxExempt ? 1 : 0,
       params.notes || '',
+      params.halfDayMode || 'NONE',
       params.user.id
     );
 
@@ -255,7 +353,9 @@ export function createBooking(
 
   params.stays.forEach((st, idx) => {
     validateDateRange(st.checkInDate, st.checkOutDate);
-    checkRoomOverlap(db, params.propertyId, st.roomId, st.checkInDate, st.checkOutDate);
+    const hdBefore = st.halfDayBefore ?? modeFlags.before;
+    const hdAfter = st.halfDayAfter ?? modeFlags.after;
+    checkRoomOverlap(db, params.propertyId, st.roomId, st.checkInDate, st.checkOutDate, undefined, hdBefore, hdAfter);
 
     const room = db
       .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
@@ -272,14 +372,21 @@ export function createBooking(
       Boolean(params.taxExempt)
     );
 
+    // Half-day amount is priced off the nightly rate and stored separately:
+    // total_room_amount stays nights-only so existing pricing/journal logic
+    // is untouched; the summary adds half_day_amount to the planned total.
+    const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
+    const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+
     const stayNumber = `${bookingNumber.replace('BK', 'ST')}-${idx + 1}`;
     const stayRes = db
       .prepare(
         `INSERT INTO stays (
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
           check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
-          tax_amount, service_charge_amount, total_room_amount, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)`
+          tax_amount, service_charge_amount, total_room_amount, half_day_before, half_day_after,
+          half_day_amount, status, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)`
       )
       .run(
         params.propertyId,
@@ -298,6 +405,9 @@ export function createBooking(
         pricing.taxAmount,
         pricing.serviceCharge,
         pricing.totalRoomAmount,
+        hdBefore ? 1 : 0,
+        hdAfter ? 1 : 0,
+        stayHalfDayAmount,
         st.notes || ''
       );
 
@@ -328,12 +438,26 @@ export function createBooking(
       params.user.id
     );
 
-    createdStays.push({ id: stayId, stayNumber, roomNumber: room.room_number, ...pricing });
+    createdStays.push({
+      id: stayId,
+      stayNumber,
+      roomNumber: room.room_number,
+      halfDayBefore: hdBefore,
+      halfDayAfter: hdAfter,
+      halfDayAmount: stayHalfDayAmount,
+      ...pricing
+    });
   });
 
   // Deposit cannot exceed the total planned room amount for the booking.
   const totalPlanned = roundMoney(
-    createdStays.reduce((sum, s) => sum + Number((s as { totalRoomAmount?: number }).totalRoomAmount || 0), 0)
+    createdStays.reduce(
+      (sum, s) =>
+        sum +
+        Number((s as { totalRoomAmount?: number }).totalRoomAmount || 0) +
+        Number((s as { halfDayAmount?: number }).halfDayAmount || 0),
+      0
+    )
   );
   const depositExpected = roundMoney(params.depositExpected || 0);
   if (depositExpected > totalPlanned + 0.01) {
@@ -371,18 +495,48 @@ export function createBooking(
   return { bookingId, bookingNumber, stays: createdStays };
 }
 
-export function updateStayDatesOrRoom(
-  db: DatabaseSync,
-  params: {
-    propertyId: number;
-    stayId: number;
-    newRoomId?: number;
-    newCheckInDate?: string;
-    newCheckOutDate?: string;
-    reason?: string;
-    user: AuthUser;
-  }
-) {
+export type StayUpdateInput = {
+  propertyId: number;
+  stayId: number;
+  newRoomId?: number;
+  newCheckInDate?: string;
+  newCheckOutDate?: string;
+  newAdults?: number;
+  newChildren?: number;
+  newNightlyRateOverride?: number;
+  newRatePlanId?: number | null;
+  halfDayBefore?: boolean;
+  halfDayAfter?: boolean;
+  reason?: string;
+  user: AuthUser;
+};
+
+type StayRow = {
+  id: number;
+  booking_id: number;
+  stay_number: string;
+  room_id: number;
+  room_number: string;
+  rate_plan_id: number | null;
+  check_in_date: string;
+  check_out_date: string;
+  adults: number;
+  children: number;
+  nightly_rate: number;
+  total_room_amount: number;
+  half_day_before: number;
+  half_day_after: number;
+  half_day_amount: number;
+  status: string;
+  tax_exempt: number;
+};
+
+/**
+ * Shared stay-update core: availability (effective ranges), repricing,
+ * half-day repricing and the ADJUSTMENT folio when a room charge was
+ * already posted. Writes no audit/history — callers add their own.
+ */
+function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   const stay = db
     .prepare(
       `SELECT s.*, b.tax_exempt, r.room_number
@@ -391,22 +545,7 @@ export function updateStayDatesOrRoom(
        JOIN rooms r ON r.id = s.room_id
        WHERE s.id = ? AND s.property_id = ?`
     )
-    .get(params.stayId, params.propertyId) as
-    | {
-        id: number;
-        booking_id: number;
-        stay_number: string;
-        room_id: number;
-        room_number: string;
-        rate_plan_id: number | null;
-        check_in_date: string;
-        check_out_date: string;
-        nightly_rate: number;
-        total_room_amount: number;
-        status: string;
-        tax_exempt: number;
-      }
-    | undefined;
+    .get(params.stayId, params.propertyId) as StayRow | undefined;
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT') {
@@ -416,9 +555,14 @@ export function updateStayDatesOrRoom(
   const targetRoomId = params.newRoomId ?? stay.room_id;
   const targetIn = params.newCheckInDate ?? stay.check_in_date;
   const targetOut = params.newCheckOutDate ?? stay.check_out_date;
+  const targetAdults = params.newAdults ?? stay.adults;
+  const targetChildren = params.newChildren ?? stay.children;
+  const targetRatePlanId = params.newRatePlanId !== undefined ? params.newRatePlanId : stay.rate_plan_id;
+  const targetHdBefore = params.halfDayBefore ?? stay.half_day_before === 1;
+  const targetHdAfter = params.halfDayAfter ?? stay.half_day_after === 1;
 
   validateDateRange(targetIn, targetOut);
-  checkRoomOverlap(db, params.propertyId, targetRoomId, targetIn, targetOut, stay.id);
+  checkRoomOverlap(db, params.propertyId, targetRoomId, targetIn, targetOut, stay.id, targetHdBefore, targetHdAfter);
 
   const newRoom = db
     .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
@@ -428,29 +572,43 @@ export function updateStayDatesOrRoom(
     db,
     params.propertyId,
     targetRoomId,
-    stay.rate_plan_id,
+    targetRatePlanId,
     targetIn,
     targetOut,
-    targetRoomId === stay.room_id ? stay.nightly_rate : undefined,
+    params.newNightlyRateOverride !== undefined
+      ? params.newNightlyRateOverride
+      : targetRoomId === stay.room_id
+        ? stay.nightly_rate
+        : undefined,
     stay.tax_exempt === 1
   );
+  const hdCount = (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0);
+  const newHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
 
   db.prepare(
     `UPDATE stays
-     SET room_id = ?, room_type_id = ?, check_in_date = ?, check_out_date = ?,
-         nightly_rate = ?, subtotal_room = ?, tax_amount = ?, service_charge_amount = ?,
-         total_room_amount = ?, updated_at = datetime('now')
+     SET room_id = ?, room_type_id = ?, rate_plan_id = ?, check_in_date = ?, check_out_date = ?,
+         adults = ?, children = ?, nightly_rate = ?, subtotal_room = ?, tax_amount = ?,
+         service_charge_amount = ?, total_room_amount = ?,
+         half_day_before = ?, half_day_after = ?, half_day_amount = ?,
+         updated_at = datetime('now')
      WHERE id = ?`
   ).run(
     targetRoomId,
     newRoom.room_type_id,
+    targetRatePlanId,
     targetIn,
     targetOut,
+    targetAdults,
+    targetChildren,
     pricing.nightlyRate,
     pricing.subtotalRoom,
     pricing.taxAmount,
     pricing.serviceCharge,
     pricing.totalRoomAmount,
+    targetHdBefore ? 1 : 0,
+    targetHdAfter ? 1 : 0,
+    newHalfDayAmount,
     stay.id
   );
 
@@ -483,6 +641,70 @@ export function updateStayDatesOrRoom(
       params.user.id
     );
   }
+
+  // Same for an already-posted half-day charge (EXTRA 'نصف يوم…').
+  const existingHalfDay = db
+    .prepare(
+      `SELECT COALESCE(SUM(total_amount), 0) AS posted FROM folio_charges
+       WHERE stay_id = ? AND charge_type = 'EXTRA' AND status = 'POSTED' AND description LIKE 'نصف يوم%'`
+    )
+    .get(stay.id) as { posted: number };
+  const hdDiff = roundMoney(newHalfDayAmount - existingHalfDay.posted);
+  if (existingHalfDay.posted > 0 && Math.abs(hdDiff) > 0.01) {
+    db.prepare(
+      `INSERT INTO folio_charges (
+        property_id, booking_id, stay_id, charge_type, source_module, source_id,
+        description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by
+      ) VALUES (?, ?, ?, 'ADJUSTMENT', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, ?)`
+    ).run(
+      params.propertyId,
+      stay.booking_id,
+      stay.id,
+      String(stay.id),
+      `تعديل نصف يوم إقامة ${stay.stay_number}`,
+      hdDiff,
+      hdDiff,
+      formatDateISO(),
+      params.user.id
+    );
+  }
+
+  return {
+    oldStay: stay,
+    newRoom,
+    targetRoomId,
+    targetIn,
+    targetOut,
+    targetAdults,
+    targetChildren,
+    targetRatePlanId,
+    targetHdBefore,
+    targetHdAfter,
+    newHalfDayAmount,
+    pricing
+  };
+}
+
+export function updateStayDatesOrRoom(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    stayId: number;
+    newRoomId?: number;
+    newCheckInDate?: string;
+    newCheckOutDate?: string;
+    newAdults?: number;
+    newChildren?: number;
+    newNightlyRateOverride?: number;
+    newRatePlanId?: number | null;
+    halfDayBefore?: boolean;
+    halfDayAfter?: boolean;
+    reason?: string;
+    user: AuthUser;
+  }
+) {
+  const result = updateStayCore(db, params);
+  const { oldStay: stay, newRoom, targetRoomId, targetIn, targetOut, pricing } = result;
 
   db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
@@ -539,6 +761,9 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
         tax_amount: number;
         service_charge_amount: number;
         total_room_amount: number;
+        half_day_before: number;
+        half_day_after: number;
+        half_day_amount: number;
         status: string;
       }
     | undefined;
@@ -580,10 +805,16 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
 
   if (!alreadyPosted) {
     const nights = diffDaysISO(stay.check_in_date, stay.check_out_date);
+    // Half-day amount is posted with the room charge so the guest balance
+    // does not drop when the stay leaves CONFIRMED: it is an EXTRA folio
+    // charge ('نصف يوم…') and its value joins the room revenue line, so
+    // the journal stays balanced. No tax/service charge applies to it.
+    const hdAmount = roundMoney(stay.half_day_amount || 0);
+    const hdCount = (stay.half_day_before ? 1 : 0) + (stay.half_day_after ? 1 : 0);
     const lines = [
       {
         accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'),
-        debit: stay.total_room_amount,
+        debit: roundMoney(stay.total_room_amount + hdAmount),
         credit: 0,
         description: `إقامة ${stay.stay_number} - غرفة ${stay.room_number}`,
         partyType: 'GUEST',
@@ -592,7 +823,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
       {
         accountId: getAccountIdByRole(db, propertyId, 'REV_ROOM'),
         debit: 0,
-        credit: stay.subtotal_room,
+        credit: roundMoney(stay.subtotal_room + hdAmount),
         description: `إيراد غرفة ${stay.room_number}`
       }
     ];
@@ -644,6 +875,34 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
       je.id,
       user.id
     );
+
+    if (hdAmount > 0) {
+      const hdLabel =
+        stay.half_day_before && stay.half_day_after
+          ? 'نصف يوم قبل الوصول وبعد المغادرة'
+          : stay.half_day_before
+            ? 'نصف يوم قبل الوصول'
+            : 'نصف يوم بعد المغادرة';
+      db.prepare(
+        `INSERT INTO folio_charges (
+          property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+          description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+        ) VALUES (?, ?, ?, ?, 'EXTRA', 'FRONT_DESK', ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      ).run(
+        propertyId,
+        stay.booking_id,
+        stay.id,
+        stay.primary_guest_id,
+        String(stay.id),
+        `${hdLabel} — غرفة ${stay.room_number} (${stay.stay_number})`,
+        hdCount,
+        roundMoney(hdAmount / hdCount),
+        hdAmount,
+        formatDateISO(),
+        je.id,
+        user.id
+      );
+    }
   }
 
   db.prepare(
@@ -860,19 +1119,53 @@ export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
 
 export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
   const bookingRow = db
-    .prepare('SELECT deposit_expected FROM bookings WHERE id = ?')
-    .get(bookingId) as { deposit_expected: number } | undefined;
+    .prepare(
+      'SELECT property_id, currency, discount_type, discount_value, deposit_expected FROM bookings WHERE id = ?'
+    )
+    .get(bookingId) as
+    | {
+        property_id: number;
+        currency: string;
+        discount_type: string;
+        discount_value: number;
+        deposit_expected: number;
+      }
+    | undefined;
   const depositExpected = roundMoney(bookingRow?.deposit_expected || 0);
+  const currency = bookingRow?.currency || 'EGP';
+  const baseCurrency = bookingRow ? getBaseCurrency(db, bookingRow.property_id) : 'EGP';
 
+  // Posted folio charges, broken down by type. Half-day charges are EXTRA
+  // rows whose description starts with 'نصف يوم' — they belong to the
+  // half-day total, not to services.
   const chargesRow = db
-    .prepare("SELECT COALESCE(SUM(total_amount), 0) AS total_charges FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'")
-    .get(bookingId) as { total_charges: number };
+    .prepare(
+      `SELECT
+         COALESCE(SUM(total_amount), 0) AS total_charges,
+         COALESCE(SUM(CASE WHEN charge_type = 'ROOM' THEN total_amount ELSE 0 END), 0) AS room_posted,
+         COALESCE(SUM(CASE WHEN charge_type IN ('BUFFET','POS','LAUNDRY','TOUR','EXTRA')
+                            AND NOT (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+                           THEN total_amount ELSE 0 END), 0) AS services_posted,
+         COALESCE(SUM(CASE WHEN charge_type = 'EXTRA' AND description LIKE 'نصف يوم%'
+                           THEN total_amount ELSE 0 END), 0) AS half_day_posted
+       FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'`
+    )
+    .get(bookingId) as { total_charges: number; room_posted: number; services_posted: number; half_day_posted: number };
 
+  // Planned (not yet posted) room + half-day amounts of CONFIRMED stays.
+  // This is the fix for the zero-due bug: before check-in no ROOM charge
+  // is posted, so the due balance must count the planned stay totals.
   const stayPlannedRow = db
-    .prepare("SELECT COALESCE(SUM(total_room_amount), 0) AS planned_rooms FROM stays WHERE booking_id = ? AND status = 'CONFIRMED'")
-    .get(bookingId) as { planned_rooms: number };
+    .prepare(
+      `SELECT COALESCE(SUM(total_room_amount), 0) AS planned_rooms,
+              COALESCE(SUM(half_day_amount), 0) AS planned_half_day
+       FROM stays WHERE booking_id = ? AND status = 'CONFIRMED'`
+    )
+    .get(bookingId) as { planned_rooms: number; planned_half_day: number };
 
-  // Approved & settled (non-pending-gateway) inbound payments
+  // Approved & settled (non-pending-gateway) inbound payments.
+  // payments.amount is the base-currency accounting amount; every payment
+  // row carries its own exchange rate, so summing `amount` is safe.
   const paidRow = db
     .prepare(
       `SELECT
@@ -892,9 +1185,31 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   };
 
   const totalCharges = roundMoney(chargesRow.total_charges);
+  const plannedRoom = roundMoney(stayPlannedRow.planned_rooms);
+  const plannedHalfDay = roundMoney(stayPlannedRow.planned_half_day);
+  const plannedUnpostedRoomAmount = roundMoney(plannedRoom + plannedHalfDay);
+  const roomTotal = roundMoney(chargesRow.room_posted + plannedRoom);
+  const halfDayTotal = roundMoney(chargesRow.half_day_posted + plannedHalfDay);
+  const servicesTotal = roundMoney(chargesRow.services_posted);
+
+  // grossTotal = everything posted + everything planned (rooms + half-day).
+  const grossTotal = roundMoney(totalCharges + plannedUnpostedRoomAmount);
+  // Booking discount applies to the gross total (percent of gross, or a
+  // fixed amount capped at gross). Previously it was ignored entirely.
+  const discountType = bookingRow?.discount_type || 'NONE';
+  const discountValue = Number(bookingRow?.discount_value || 0);
+  const discountAmount =
+    discountType === 'PERCENT'
+      ? roundMoney((grossTotal * Math.max(0, discountValue)) / 100)
+      : discountType === 'FIXED'
+        ? roundMoney(Math.min(Math.max(0, discountValue), grossTotal))
+        : 0;
+  const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
+
   const netCollected = roundMoney(paidRow.approved_paid - paidRow.approved_refunded);
   // Pending & rejected payments NEVER reduce the guest's official due balance!
-  const balanceDue = roundMoney(totalCharges - netCollected);
+  const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
+  const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
 
   // Deposit: expected amount from the booking, paid from approved net collections.
   // Only approved, settled payments count toward the deposit — pending payments do not.
@@ -905,7 +1220,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
 
   return {
     totalCharges,
-    plannedUnpostedRoomAmount: roundMoney(stayPlannedRow.planned_rooms),
+    plannedUnpostedRoomAmount: roundMoney(plannedUnpostedRoomAmount),
     approvedCollected: roundMoney(paidRow.approved_paid),
     approvedAwaitingGateway: roundMoney(paidRow.approved_awaiting_gateway),
     approvedRefunded: roundMoney(paidRow.approved_refunded),
@@ -916,6 +1231,574 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     depositExpected,
     depositPaid,
     depositRemaining,
-    depositStatus
+    depositStatus,
+    // New fields (all existing field names above are unchanged).
+    currency,
+    baseCurrency,
+    roomTotal,
+    servicesTotal,
+    halfDayTotal,
+    grossTotal,
+    discountAmount,
+    totalAmount,
+    overpayment
+  };
+}
+
+/**
+ * Services attached to a booking, aggregated from POSTED folio charges.
+ *
+ * POS / laundry / tour orders with ROOM_CHARGE billing already post a
+ * folio charge (BUFFET / LAUNDRY / TOUR) in operationsRoutes, so the folio
+ * is the single source of truth here — aggregating the source tables as
+ * well would double-count them. Direct-paid orders never post a folio
+ * charge, so they are intentionally not part of the guest folio total.
+ */
+export function getBookingServicesSummary(db: DatabaseSync, bookingId: number) {
+  const rows = db
+    .prepare(
+      `SELECT charge_type, description, quantity, unit_price, total_amount, charge_date, status
+       FROM folio_charges
+       WHERE booking_id = ? AND status = 'POSTED'
+         AND charge_type IN ('BUFFET','POS','LAUNDRY','TOUR','EXTRA')
+         AND NOT (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+       ORDER BY charge_date ASC, id ASC`
+    )
+    .all(bookingId) as Array<{
+    charge_type: string;
+    description: string;
+    quantity: number;
+    unit_price: number;
+    total_amount: number;
+    charge_date: string;
+    status: string;
+  }>;
+
+  const defs: Array<{ key: string; labelAr: string; labelEn: string; unitAr: string; unitEn: string; types: string[] }> = [
+    { key: 'buffet', labelAr: 'بوفيه ومطعم', labelEn: 'Buffet & Restaurant', unitAr: 'طلب', unitEn: 'order', types: ['BUFFET', 'POS'] },
+    { key: 'laundry', labelAr: 'لاندري', labelEn: 'Laundry', unitAr: 'طلب', unitEn: 'order', types: ['LAUNDRY'] },
+    { key: 'tours', labelAr: 'رحلات', labelEn: 'Tours', unitAr: 'حجز', unitEn: 'booking', types: ['TOUR'] },
+    { key: 'transfers', labelAr: 'نقل', labelEn: 'Transfers', unitAr: 'رحلة', unitEn: 'trip', types: [] },
+    { key: 'extras', labelAr: 'خدمات إضافية', labelEn: 'Extra Services', unitAr: 'خدمة', unitEn: 'service', types: ['EXTRA'] }
+  ];
+
+  const items = defs.map((d) => {
+    const mine = rows.filter((r) => d.types.includes(r.charge_type));
+    return {
+      key: d.key,
+      labelAr: d.labelAr,
+      labelEn: d.labelEn,
+      count: mine.length,
+      unitAr: d.unitAr,
+      unitEn: d.unitEn,
+      total: roundMoney(mine.reduce((s, r) => s + r.total_amount, 0))
+    };
+  });
+
+  const details = rows.map((r) => ({
+    source:
+      r.charge_type === 'LAUNDRY' ? 'laundry' : r.charge_type === 'TOUR' ? 'tours' : r.charge_type === 'EXTRA' ? 'extras' : 'buffet',
+    nameAr: r.description,
+    quantity: r.quantity,
+    unitPrice: r.unit_price,
+    total: r.total_amount,
+    serviceDate: r.charge_date,
+    billingStatusAr: r.status === 'POSTED' ? 'مضافة إلى الفاتورة' : 'بانتظار الموافقة',
+    billingStatusEn: r.status === 'POSTED' ? 'Added to folio' : 'Pending approval'
+  }));
+
+  return {
+    items,
+    total: roundMoney(items.reduce((s, i) => s + i.total, 0)),
+    details
+  };
+}
+
+export type BookingGuestPatch = {
+  fullName?: string;
+  fullNameAr?: string;
+  phone?: string;
+  email?: string;
+  idNumber?: string;
+  nationality?: string;
+  dateOfBirth?: string;
+  address?: string;
+  vipLevel?: string;
+};
+
+export type BookingStayPatch = Partial<StayInput> & { id?: number };
+
+/**
+ * Full booking edit. Never touches the payments table. Every material
+ * change writes an Arabic audit entry (message_ar) plus an Arabic
+ * stay_history row. A reason is required when dates, room or price change.
+ * Callers must run this inside a transaction (the route does).
+ */
+export function updateBooking(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    bookingId: number;
+    user: AuthUser;
+    reason?: string;
+    guest?: BookingGuestPatch;
+    currency?: string;
+    discountType?: 'NONE' | 'PERCENT' | 'FIXED';
+    discountValue?: number;
+    depositExpected?: number;
+    taxExempt?: boolean;
+    notes?: string;
+    bookingSourceId?: number | null;
+    corporateAccountId?: number | null;
+    bookingGroupId?: number | null;
+    ratePlanId?: number | null;
+    halfDayMode?: HalfDayMode;
+    stays?: BookingStayPatch[];
+  }
+) {
+  const pid = params.propertyId;
+  const booking = db
+    .prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?')
+    .get(params.bookingId, pid) as
+    | {
+        id: number;
+        booking_number: string;
+        primary_guest_id: number;
+        currency: string;
+        discount_type: string;
+        discount_value: number;
+        deposit_expected: number;
+        tax_exempt: number;
+        notes: string;
+        half_day_mode: string;
+        booking_source_id: number | null;
+        corporate_account_id: number | null;
+        booking_group_id: number | null;
+        rate_plan_id: number | null;
+      }
+    | undefined;
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
+
+  const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
+
+  const existingStays = db
+    .prepare(
+      `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
+       WHERE s.booking_id = ? ORDER BY s.id ASC`
+    )
+    .all(params.bookingId) as Array<StayRow & { room_number: string }>;
+  const staysById = new Map(existingStays.map((s) => [s.id, s]));
+  const modeFlags = params.halfDayMode ? halfDayFlagsFromMode(params.halfDayMode) : null;
+
+  // --- Reason is mandatory for date / room / price changes. ---
+  let needsReason = false;
+  if (params.stays) {
+    for (const entry of params.stays) {
+      if (entry.id) {
+        const old = staysById.get(entry.id);
+        if (!old) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+        const hdBefore = entry.halfDayBefore ?? modeFlags?.before;
+        const hdAfter = entry.halfDayAfter ?? modeFlags?.after;
+        if (
+          (entry.roomId && entry.roomId !== old.room_id) ||
+          (entry.checkInDate && entry.checkInDate !== old.check_in_date) ||
+          (entry.checkOutDate && entry.checkOutDate !== old.check_out_date) ||
+          (entry.nightlyRateOverride !== undefined && entry.nightlyRateOverride !== old.nightly_rate) ||
+          (entry.ratePlanId !== undefined && entry.ratePlanId !== old.rate_plan_id) ||
+          (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
+          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1))
+        ) {
+          needsReason = true;
+        }
+      } else {
+        // A new stay adds a room and a price.
+        needsReason = true;
+      }
+    }
+    const listedIds = new Set(params.stays.filter((s) => s.id).map((s) => s.id as number));
+    for (const old of existingStays) {
+      if (old.status === 'CONFIRMED' && !listedIds.has(old.id)) needsReason = true;
+    }
+  }
+  if (needsReason && !params.reason?.trim()) {
+    throw new ReservationError(
+      'REASON_REQUIRED',
+      'سبب التعديل مطلوب عند تغيير التواريخ أو الغرفة أو السعر',
+      400
+    );
+  }
+
+  // --- Validation. ---
+  if (params.currency) {
+    const active = getActiveCurrencies(db, pid);
+    if (!active.includes(currency)) {
+      throw new ReservationError('INVALID_CURRENCY', `العملة ${currency} غير مدعومة`, 400);
+    }
+  }
+  if (params.discountValue !== undefined && params.discountValue < 0) {
+    throw new ReservationError('INVALID_DISCOUNT', 'قيمة الخصم لا يمكن أن تكون سالبة', 400);
+  }
+  if (params.depositExpected !== undefined && params.depositExpected < 0) {
+    throw new ReservationError('INVALID_DEPOSIT', 'قيمة العربون لا يمكن أن تكون سالبة', 400);
+  }
+
+  const auditAr = (
+    action: string,
+    entityType: string,
+    entityId: number,
+    entityLabel: string,
+    messageAr: string,
+    before?: unknown,
+    after?: unknown
+  ) => {
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: params.user.id,
+      username: params.user.username,
+      action,
+      entityType,
+      entityId,
+      entityLabel,
+      messageAr,
+      reason: params.reason || '',
+      before,
+      after
+    });
+  };
+  const stayHistoryAr = (stayId: number, details: string, oldData?: unknown, newData?: unknown) => {
+    db.prepare(
+      `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
+       VALUES (?, ?, ?, 'MODIFIED', ?, ?, ?, ?)`
+    ).run(
+      pid,
+      params.bookingId,
+      stayId,
+      details,
+      oldData !== undefined ? JSON.stringify(oldData) : null,
+      newData !== undefined ? JSON.stringify(newData) : null,
+      params.user.id
+    );
+  };
+
+  // --- Primary guest. ---
+  if (params.guest) {
+    const g = params.guest;
+    const guestCols: Array<[string, string | number]> = [];
+    if (g.fullName !== undefined) guestCols.push(['full_name', g.fullName]);
+    if (g.fullNameAr !== undefined) guestCols.push(['full_name_ar', g.fullNameAr]);
+    if (g.phone !== undefined) guestCols.push(['phone', g.phone]);
+    if (g.email !== undefined) guestCols.push(['email', g.email]);
+    if (g.idNumber !== undefined) guestCols.push(['id_number', g.idNumber]);
+    if (g.nationality !== undefined) guestCols.push(['nationality', g.nationality]);
+    if (g.dateOfBirth !== undefined) guestCols.push(['date_of_birth', g.dateOfBirth]);
+    if (g.address !== undefined) guestCols.push(['address', g.address]);
+    if (g.vipLevel !== undefined) guestCols.push(['vip_level', g.vipLevel]);
+    if (guestCols.length > 0) {
+      db.prepare(
+        `UPDATE guests SET ${guestCols.map(([c]) => `${c} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`
+      ).run(...guestCols.map(([, v]) => v), booking.primary_guest_id);
+      auditAr(
+        'GUEST_UPDATED',
+        'BOOKING',
+        params.bookingId,
+        booking.booking_number,
+        'تم تحديث بيانات النزيل الأساسي للحجز'
+      );
+    }
+  }
+
+  // --- Booking-level fields, with an Arabic audit line per change. ---
+  const bookingSets: string[] = [];
+  const bookingVals: Array<string | number | null> = [];
+  const setField = (col: string, val: string | number | null) => {
+    bookingSets.push(`${col} = ?`);
+    bookingVals.push(val);
+  };
+  if (params.currency && params.currency.toUpperCase() !== booking.currency) {
+    setField('currency', currency);
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير عملة الحجز من ${booking.currency} إلى ${currency}`,
+      { currency: booking.currency },
+      { currency }
+    );
+  }
+  if (params.discountType !== undefined && params.discountType !== booking.discount_type) {
+    setField('discount_type', params.discountType);
+  }
+  if (params.discountValue !== undefined && roundMoney(params.discountValue) !== roundMoney(booking.discount_value)) {
+    setField('discount_value', roundMoney(params.discountValue));
+  }
+  if (
+    (params.discountType !== undefined && params.discountType !== booking.discount_type) ||
+    (params.discountValue !== undefined && roundMoney(params.discountValue) !== roundMoney(booking.discount_value))
+  ) {
+    const dt = params.discountType ?? booking.discount_type;
+    const dv = params.discountValue ?? booking.discount_value;
+    const desc = dt === 'PERCENT' ? `خصم ${dv}%` : dt === 'FIXED' ? `خصم ${dv} ${currency}` : 'بدون خصم';
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تعديل الخصم إلى: ${desc}`,
+      { discountType: booking.discount_type, discountValue: booking.discount_value },
+      { discountType: dt, discountValue: dv }
+    );
+  }
+  if (params.depositExpected !== undefined && roundMoney(params.depositExpected) !== roundMoney(booking.deposit_expected)) {
+    setField('deposit_expected', roundMoney(params.depositExpected));
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تعديل العربون المتوقع من ${booking.deposit_expected} إلى ${roundMoney(params.depositExpected)} ${currency}`,
+      { depositExpected: booking.deposit_expected },
+      { depositExpected: roundMoney(params.depositExpected) }
+    );
+  }
+  if (params.taxExempt !== undefined && (params.taxExempt ? 1 : 0) !== booking.tax_exempt) {
+    setField('tax_exempt', params.taxExempt ? 1 : 0);
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      params.taxExempt ? 'تم تفعيل الإعفاء الضريبي للحجز' : 'تم إلغاء الإعفاء الضريبي للحجز'
+    );
+  }
+  if (params.notes !== undefined && params.notes !== booking.notes) {
+    setField('notes', params.notes);
+  }
+  if (params.bookingSourceId !== undefined && params.bookingSourceId !== booking.booking_source_id) {
+    setField('booking_source_id', params.bookingSourceId);
+  }
+  if (params.corporateAccountId !== undefined && params.corporateAccountId !== booking.corporate_account_id) {
+    setField('corporate_account_id', params.corporateAccountId);
+  }
+  if (params.bookingGroupId !== undefined && params.bookingGroupId !== booking.booking_group_id) {
+    setField('booking_group_id', params.bookingGroupId);
+  }
+  if (params.ratePlanId !== undefined && params.ratePlanId !== booking.rate_plan_id) {
+    setField('rate_plan_id', params.ratePlanId);
+  }
+  if (params.halfDayMode && params.halfDayMode !== booking.half_day_mode) {
+    setField('half_day_mode', params.halfDayMode);
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير نصف اليوم إلى: ${halfDayModeLabel(params.halfDayMode)}`,
+      { halfDayMode: booking.half_day_mode },
+      { halfDayMode: params.halfDayMode }
+    );
+  }
+  if (bookingSets.length > 0) {
+    db.prepare(`UPDATE bookings SET ${bookingSets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(
+      ...bookingVals,
+      params.bookingId
+    );
+  }
+
+  // --- Stays: update existing, add new, cancel removed CONFIRMED stays. ---
+  const addedStayIds = new Set<number>();
+  if (params.stays) {
+    for (const entry of params.stays) {
+      if (entry.id) {
+        const old = staysById.get(entry.id)!;
+        const hdBefore = entry.halfDayBefore ?? modeFlags?.before;
+        const hdAfter = entry.halfDayAfter ?? modeFlags?.after;
+        const hasChange =
+          (entry.roomId !== undefined && entry.roomId !== old.room_id) ||
+          (entry.checkInDate !== undefined && entry.checkInDate !== old.check_in_date) ||
+          (entry.checkOutDate !== undefined && entry.checkOutDate !== old.check_out_date) ||
+          (entry.nightlyRateOverride !== undefined && entry.nightlyRateOverride !== old.nightly_rate) ||
+          (entry.ratePlanId !== undefined && entry.ratePlanId !== old.rate_plan_id) ||
+          (entry.adults !== undefined && entry.adults !== old.adults) ||
+          (entry.children !== undefined && entry.children !== old.children) ||
+          (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
+          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1));
+        if (!hasChange) continue;
+
+        const res = updateStayCore(db, {
+          propertyId: pid,
+          stayId: entry.id,
+          newRoomId: entry.roomId,
+          newCheckInDate: entry.checkInDate,
+          newCheckOutDate: entry.checkOutDate,
+          newAdults: entry.adults,
+          newChildren: entry.children,
+          newNightlyRateOverride: entry.nightlyRateOverride,
+          newRatePlanId: entry.ratePlanId,
+          halfDayBefore: hdBefore,
+          halfDayAfter: hdAfter,
+          reason: params.reason,
+          user: params.user
+        });
+
+        const messages: string[] = [];
+        if (res.targetRoomId !== old.room_id) {
+          messages.push(`تم تغيير الغرفة من ${old.room_number} إلى ${res.newRoom.room_number}`);
+        }
+        if (res.targetIn !== old.check_in_date) {
+          messages.push(`تم تعديل تاريخ الوصول من ${old.check_in_date} إلى ${res.targetIn}`);
+        }
+        if (res.targetOut !== old.check_out_date) {
+          messages.push(`تم تعديل تاريخ المغادرة من ${old.check_out_date} إلى ${res.targetOut}`);
+        }
+        if (res.pricing.nightlyRate !== old.nightly_rate) {
+          messages.push(`تم تعديل سعر الليلة من ${old.nightly_rate} إلى ${res.pricing.nightlyRate} ${currency}`);
+        }
+        if (res.targetHdBefore !== (old.half_day_before === 1) || res.targetHdAfter !== (old.half_day_after === 1)) {
+          const mode: HalfDayMode =
+            res.targetHdBefore && res.targetHdAfter ? 'BOTH' : res.targetHdBefore ? 'BEFORE' : res.targetHdAfter ? 'AFTER' : 'NONE';
+          messages.push(`تم تغيير نصف اليوم إلى: ${halfDayModeLabel(mode)}`);
+        }
+        if (res.targetAdults !== old.adults || res.targetChildren !== old.children) {
+          messages.push(`تم تعديل عدد النزلاء إلى ${res.targetAdults} بالغ و ${res.targetChildren} طفل`);
+        }
+        for (const msg of messages) {
+          auditAr('STAY_MODIFIED', 'STAY', entry.id, old.stay_number, msg, {
+            room: old.room_number,
+            in: old.check_in_date,
+            out: old.check_out_date,
+            nightlyRate: old.nightly_rate
+          });
+          stayHistoryAr(entry.id, msg, {
+            roomId: old.room_id,
+            checkInDate: old.check_in_date,
+            checkOutDate: old.check_out_date,
+            total: old.total_room_amount
+          });
+        }
+      } else {
+        // New stay, created like createBooking.
+        if (!entry.roomId || !entry.checkInDate || !entry.checkOutDate) {
+          throw new ReservationError('STAYS_REQUIRED', 'الغرفة وتاريخ الوصول والمغادرة مطلوبة للإقامة الجديدة', 400);
+        }
+        const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? false;
+        const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? false;
+        validateDateRange(entry.checkInDate, entry.checkOutDate);
+        checkRoomOverlap(db, pid, entry.roomId, entry.checkInDate, entry.checkOutDate, undefined, hdBefore, hdAfter);
+        const room = db
+          .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
+          .get(entry.roomId) as { id: number; room_type_id: number; room_number: string; status: string };
+        const pricing = calculateStayPricing(
+          db,
+          pid,
+          entry.roomId,
+          entry.ratePlanId ?? params.ratePlanId ?? booking.rate_plan_id,
+          entry.checkInDate,
+          entry.checkOutDate,
+          entry.nightlyRateOverride,
+          Boolean(params.taxExempt ?? booking.tax_exempt === 1)
+        );
+        const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
+        const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+        const stayNumber = `${booking.booking_number.replace('BK', 'ST')}-${existingStays.length + 1}`;
+        const stayRes = db
+          .prepare(
+            `INSERT INTO stays (
+              property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
+              check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
+              tax_amount, service_charge_amount, total_room_amount, half_day_before, half_day_after,
+              half_day_amount, status, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)`
+          )
+          .run(
+            pid,
+            params.bookingId,
+            stayNumber,
+            entry.roomId,
+            room.room_type_id,
+            entry.ratePlanId ?? params.ratePlanId ?? booking.rate_plan_id,
+            pricing.mealPlan,
+            entry.checkInDate,
+            entry.checkOutDate,
+            entry.adults || 1,
+            entry.children || 0,
+            pricing.nightlyRate,
+            pricing.subtotalRoom,
+            pricing.taxAmount,
+            pricing.serviceCharge,
+            pricing.totalRoomAmount,
+            hdBefore ? 1 : 0,
+            hdAfter ? 1 : 0,
+            stayHalfDayAmount,
+            entry.notes || ''
+          );
+        const newStayId = Number(stayRes.lastInsertRowid);
+        const assignedGuests = entry.guestIds && entry.guestIds.length > 0 ? entry.guestIds : [booking.primary_guest_id];
+        assignedGuests.forEach((gid, gIdx) => {
+          db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?)').run(
+            newStayId,
+            gid,
+            gIdx === 0 ? 1 : 0
+          );
+        });
+        if (room.status === 'AVAILABLE' && entry.checkInDate <= formatDateISO()) {
+          db.prepare("UPDATE rooms SET status = 'RESERVED' WHERE id = ?").run(room.id);
+        }
+        const msg = `تم إضافة مرافق جديد إلى الحجز (غرفة ${room.room_number})`;
+        db.prepare(
+          `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, new_data_json, performed_by)
+           VALUES (?, ?, ?, 'CREATED', ?, ?, ?)`
+        ).run(
+          pid,
+          params.bookingId,
+          newStayId,
+          msg,
+          JSON.stringify({ roomId: entry.roomId, checkInDate: entry.checkInDate, checkOutDate: entry.checkOutDate, total: pricing.totalRoomAmount }),
+          params.user.id
+        );
+        auditAr('STAY_CREATED', 'STAY', newStayId, stayNumber, msg);
+        addedStayIds.add(newStayId);
+        existingStays.push({
+          ...(db.prepare('SELECT * FROM stays WHERE id = ?').get(newStayId) as StayRow),
+          room_number: room.room_number
+        });
+      }
+    }
+
+    // Stays present in the DB but absent from the list, still CONFIRMED:
+    // cancel them (never delete).
+    const listedIds = new Set(params.stays.filter((s) => s.id).map((s) => s.id as number));
+    for (const old of existingStays) {
+      if (addedStayIds.has(old.id)) continue;
+      if (old.status === 'CONFIRMED' && !listedIds.has(old.id)) {
+        cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز');
+        auditAr(
+          'STAY_CANCELLED',
+          'STAY',
+          old.id,
+          old.stay_number,
+          `تم إلغاء إقامة غرفة ${old.room_number} من الحجز`
+        );
+      }
+    }
+  }
+
+  // Deposit must fit the recomputed total after all stay changes.
+  const financials = getBookingFinancialSummary(db, params.bookingId);
+  const depositExpected = params.depositExpected !== undefined ? roundMoney(params.depositExpected) : roundMoney(booking.deposit_expected);
+  if (depositExpected > financials.totalAmount + 0.01) {
+    throw new ReservationError(
+      'DEPOSIT_EXCEEDS_TOTAL',
+      `العربون المتوقع (${depositExpected}) يتجاوز إجمالي الحجز (${financials.totalAmount})`,
+      400
+    );
+  }
+
+  syncBookingStatus(db, params.bookingId);
+  broadcastEvent(pid, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number });
+  return {
+    bookingId: params.bookingId,
+    financials: getBookingFinancialSummary(db, params.bookingId),
+    services: getBookingServicesSummary(db, params.bookingId)
   };
 }
