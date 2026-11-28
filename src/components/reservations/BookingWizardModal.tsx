@@ -15,6 +15,34 @@ interface RoomOption {
   max_children: number;
   building_name_ar: string;
   floor_name_ar: string;
+  suite_id?: number | null;
+  suite_name_ar?: string;
+  suite_name_en?: string;
+  suite_whole_rate?: number | null;
+}
+
+interface SuiteChildOption {
+  room_id: number;
+  room_number: string;
+  room_type_name_ar: string;
+  room_type_name_en: string;
+  effective_rate: number;
+  available?: boolean;
+  bathroom_type?: string;
+}
+
+interface SuiteOption {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  whole_rate: number;
+  max_adults: number;
+  max_children: number;
+  description_ar?: string;
+  children: SuiteChildOption[];
+  available: boolean;
+  blockedRooms: string[];
 }
 
 interface GuestOption {
@@ -77,7 +105,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [checkIn, setCheckIn] = useState(todayStr);
   const [checkOut, setCheckOut] = useState(tomorrowStr);
   const [availRooms, setAvailRooms] = useState<RoomOption[]>([]);
+  const [availSuites, setAvailSuites] = useState<SuiteOption[]>([]);
   const [availLoading, setAvailLoading] = useState(false);
+
+  // Composite suite choice: WHOLE books every child room at the suite
+  // price (server-split); otherwise rooms are booked individually.
+  const [suiteChoice, setSuiteChoice] = useState<{ suiteId: number } | null>(null);
+  const [suiteId, setSuiteId] = useState<number | null>(null);
+  const [suiteMode, setSuiteMode] = useState<'NONE' | 'WHOLE' | 'ROOMS'>('NONE');
 
   const [stays, setStays] = useState<StayDraft[]>([]);
   const [guests, setGuests] = useState<GuestOption[]>([]);
@@ -145,9 +180,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     setError('');
     setAvailLoading(true);
     try {
-      const res = await apiFetch<{ rooms: RoomOption[] }>(`/api/reservations/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+      const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[] }>(`/api/reservations/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
       setAvailRooms(res.rooms || []);
+      setAvailSuites(res.suites || []);
       setStays([]);
+      setSuiteChoice(null);
+      setSuiteId(null);
+      setSuiteMode('NONE');
       setStep(2);
     } catch (e: unknown) {
       setError((e as Error).message);
@@ -156,10 +195,57 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
   };
 
+  /** Split the whole-suite nightly rate across its children, to the cent. */
+  const splitSuiteRate = (wholeRate: number, count: number): number[] => {
+    const per = Math.floor((Math.round(wholeRate * 100) / 100 / count) * 100) / 100;
+    const rates = Array.from({ length: count }, () => per);
+    const remainder = Math.round((wholeRate - per * count) * 100) / 100;
+    if (rates.length > 0) rates[rates.length - 1] = Math.round((rates[rates.length - 1] + remainder) * 100) / 100;
+    return rates;
+  };
+
+  const chooseWholeSuite = (suite: SuiteOption) => {
+    if (!suite.available) return;
+    const rates = splitSuiteRate(suite.whole_rate, suite.children.length);
+    setSuiteChoice({ suiteId: suite.id });
+    setSuiteId(suite.id);
+    setSuiteMode('WHOLE');
+    setStays(
+      suite.children.map((c, idx) => ({
+        roomId: c.room_id,
+        roomNumber: c.room_number,
+        roomTypeName: ar ? c.room_type_name_ar : c.room_type_name_en,
+        checkInDate: checkIn,
+        checkOutDate: checkOut,
+        adults: 1,
+        children: 0,
+        nightlyRateOverride: rates[idx],
+        guestIds: []
+      }))
+    );
+  };
+
+  const clearWholeSuite = () => {
+    setSuiteChoice(null);
+    setSuiteId(null);
+    setSuiteMode('NONE');
+    setStays([]);
+  };
+
   const toggleRoom = (r: RoomOption) => {
+    // Picking a room individually out of a chosen whole suite breaks the
+    // suite apart — clear the whole-suite choice first.
+    if (suiteChoice && r.suite_id === suiteChoice.suiteId) {
+      clearWholeSuite();
+    }
     setStays(prev => {
       const exists = prev.find(s => s.roomId === r.id);
-      if (exists) return prev.filter(s => s.roomId !== r.id);
+      if (exists) {
+        const next = prev.filter(s => s.roomId !== r.id);
+        if (next.length === 0 && suiteMode === 'ROOMS') { setSuiteId(null); setSuiteMode('NONE'); }
+        return next;
+      }
+      if (r.suite_id) { setSuiteId(r.suite_id); setSuiteMode('ROOMS'); }
       return [
         ...prev,
         {
@@ -222,6 +308,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           depositExpected,
           notes,
           halfDayMode,
+          suiteId,
+          suiteMode,
           stays: stays.map(s => ({
             roomId: s.roomId,
             checkInDate: s.checkInDate,
@@ -316,6 +404,61 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           {/* Step 2: Available Rooms */}
           {step === 2 && (
             <div className="space-y-3">
+              {/* Composite suites: whole-suite vs individual rooms */}
+              {availSuites.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-bold text-xs text-slate-700 dark:text-slate-300">
+                    {ar ? 'الأجنحة المركبة — سويت كامل أو غرفة غرفة' : 'Composite Suites — whole suite or room by room'}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {ar
+                      ? 'كل غرفة في السويت لها سعرها وتُحجز منفردة إذا كانت فاضية، والسويت الكامل له سعره الخاص ولا يُحجز إلا إذا كانت كل غرفه فاضية في نفس التواريخ. لو غرفة واحدة محجوزة، باقي الغرف تتحجز منفردة لكن السويت الكامل يتقفل.'
+                      : 'Each room in a suite has its own price and is bookable individually when free; the whole suite has its own price and is bookable only when every room is free for the dates. If one room is booked, the others stay bookable individually but the whole suite closes.'}
+                  </p>
+                  {availSuites.map(suite => {
+                    const roomsSum = suite.children.reduce((a, c) => a + (c.effective_rate || 0), 0);
+                    const chosen = suiteChoice?.suiteId === suite.id;
+                    return (
+                      <div key={suite.id} className={`p-3.5 rounded-xl border text-xs space-y-2 ${chosen ? 'border-violet-600 bg-violet-50/70 dark:bg-violet-900/20 ring-2 ring-violet-500/30' : 'border-slate-200 dark:border-slate-700'}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-extrabold text-sm">{ar ? suite.name_ar : suite.name_en}</div>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${suite.available ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'}`}>
+                            {suite.available ? (ar ? 'متاح كاملاً' : 'Fully available') : (ar ? 'غير متاح كاملاً' : 'Not fully available')}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
+                          <span>{ar ? 'سعر السويت الكامل:' : 'Whole suite:'} <strong className="text-violet-700 dark:text-violet-300">{fmtMoney(suite.whole_rate, baseCurrency)} / {ar ? 'ليلة' : 'night'}</strong></span>
+                          <span>{ar ? 'مجموع الغرف:' : 'Rooms sum:'} <strong>{fmtMoney(roomsSum, baseCurrency)}</strong></span>
+                          <span className="text-emerald-600 font-bold">{ar ? `وفّر ${fmtMoney(Math.max(roomsSum - suite.whole_rate, 0), baseCurrency)}` : `Save ${fmtMoney(Math.max(roomsSum - suite.whole_rate, 0), baseCurrency)}`}</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {suite.children.map(c => (
+                            <span key={c.room_id} className={`px-2 py-1 rounded-lg border text-[11px] font-semibold ${c.available ? 'border-slate-200 dark:border-slate-700' : 'border-rose-200 bg-rose-50 dark:bg-rose-900/20 text-rose-600 line-through'}`}>
+                              #{c.room_number} • {fmtMoney(c.effective_rate, baseCurrency)} {c.available ? '' : (ar ? '(محجوزة)' : '(booked)')}
+                            </span>
+                          ))}
+                        </div>
+                        {!suite.available && suite.blockedRooms.length > 0 && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                            {ar ? `الغرف المحجوزة: ${suite.blockedRooms.join('، ')} — يمكنك حجز باقي الغرف منفردة من القائمة بالأسفل، لكن السويت الكامل غير متاح.` : `Booked rooms: ${suite.blockedRooms.join(', ')} — you can book the other rooms individually below, but the whole suite is unavailable.`}
+                          </p>
+                        )}
+                        <div className="flex gap-2">
+                          {chosen ? (
+                            <button type="button" onClick={clearWholeSuite} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
+                              {ar ? 'إلغاء اختيار السويت الكامل' : 'Cancel Whole Suite'}
+                            </button>
+                          ) : (
+                            <button type="button" disabled={!suite.available} onClick={() => chooseWholeSuite(suite)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold cursor-pointer disabled:opacity-50">
+                              {ar ? `احجز السويت كاملاً — ${fmtMoney(suite.whole_rate, baseCurrency)} / ليلة` : `Book Whole Suite — ${fmtMoney(suite.whole_rate, baseCurrency)} / night`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <div className="flex items-center justify-between text-xs">
                 <span className="font-bold text-slate-700 dark:text-slate-300">
                   {ar ? `الغرف المتاحة من ${checkIn} إلى ${checkOut} (${availRooms.length} غرفة)` : `Available Rooms ${checkIn} → ${checkOut} (${availRooms.length})`}
@@ -328,15 +471,18 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
                   {availRooms.map(r => {
                     const selected = stays.some(s => s.roomId === r.id);
+                    const inChosenSuite = suiteChoice !== null && r.suite_id === suiteChoice.suiteId;
                     return (
                       <button
                         key={r.id}
                         type="button"
                         onClick={() => toggleRoom(r)}
                         className={`p-3 rounded-xl border text-start transition-all cursor-pointer ${
-                          selected
-                            ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-900/30 ring-2 ring-blue-500/30'
-                            : 'border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                          inChosenSuite
+                            ? 'border-violet-600 bg-violet-50/70 dark:bg-violet-900/30 ring-2 ring-violet-500/30'
+                            : selected
+                              ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-900/30 ring-2 ring-blue-500/30'
+                              : 'border-slate-200 dark:border-slate-700 hover:border-blue-300'
                         }`}
                       >
                         <div className="flex items-center justify-between">
@@ -345,6 +491,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                         </div>
                         <div className="text-xs text-slate-600 dark:text-slate-300 mt-1">{ar ? r.room_type_name_ar : r.room_type_name_en}</div>
                         <div className="text-[11px] text-slate-400 mt-0.5">{r.building_name_ar} • {r.floor_name_ar}</div>
+                        {r.suite_id && (
+                          <div className="text-[11px] font-bold text-violet-600 mt-1">
+                            {inChosenSuite
+                              ? (ar ? 'ضمن السويت الكامل المختار' : 'Part of the chosen whole suite')
+                              : (ar ? `من سويت: ${r.suite_name_ar}` : `From suite: ${r.suite_name_en}`)}
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -522,6 +675,18 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             <div className="space-y-4 text-xs">
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
                 <div className="font-bold text-sm">{ar ? 'ملخص الحجز النهائي' : 'Final Reservation Summary'}</div>
+                {suiteMode === 'WHOLE' && suiteChoice && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[11px] font-bold">
+                    {ar
+                      ? `حجز سويت كامل: ${availSuites.find(s => s.id === suiteChoice.suiteId)?.name_ar || ''} — سعر السويت ${fmtMoney(availSuites.find(s => s.id === suiteChoice.suiteId)?.whole_rate || 0, currency)} / ليلة، موزع على ${stays.length} غرف، وإلغاء أي غرفة يلغي السويت كاملاً.`
+                      : `Whole-suite booking: ${availSuites.find(s => s.id === suiteChoice.suiteId)?.name_en || ''} — suite price ${fmtMoney(availSuites.find(s => s.id === suiteChoice.suiteId)?.whole_rate || 0, currency)} / night, split across ${stays.length} rooms; cancelling any room cancels the whole suite.`}
+                  </div>
+                )}
+                {suiteMode === 'ROOMS' && suiteId && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-violet-50 dark:bg-violet-900/20 text-violet-700 dark:text-violet-300 text-[11px] font-bold">
+                    {ar ? 'حجز غرف منفردة من سويت — كل غرفة بسعرها الخاص.' : 'Individual rooms from a suite — each room at its own price.'}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2">
                   <div><span className="text-slate-500">{ar ? 'النزيل:' : 'Guest:'}</span> <strong>{guests.find(g => g.id === primaryGuestId)?.full_name_ar || '—'}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
