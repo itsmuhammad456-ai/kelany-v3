@@ -102,11 +102,30 @@ function rateAgeHours(fetchedAt: string): number {
   return Math.round((ageMs / 3600000) * 10) / 10;
 }
 
+const FX_PROVIDERS: Record<string, { url: (from: string, to: string) => string; source: string; parse: (json: Record<string, unknown>, to: string) => number | undefined }> = {
+  'open.er-api.com': {
+    url: (from) => `https://open.er-api.com/v6/latest/${encodeURIComponent(from)}`,
+    source: 'open.er-api.com',
+    parse: (json, to) => {
+      const rates = json.rates as Record<string, number> | undefined;
+      return rates ? rates[to] : undefined;
+    }
+  },
+  frankfurter: {
+    url: (from, to) => `https://api.frankfurter.dev/v1/latest?base=${encodeURIComponent(from)}&symbols=${encodeURIComponent(to)}`,
+    source: 'frankfurter',
+    parse: (json, to) => {
+      const rates = json.rates as Record<string, number> | undefined;
+      return rates ? rates[to] : undefined;
+    }
+  }
+};
+
 /**
- * Fetch a live rate. Tries open.er-api.com (primary: single-request,
- * generous free tier, no key) then frankfurter.dev (ECB reference rates).
- * Returns null when both providers fail — the caller falls back to the
- * last stored rate instead of throwing.
+ * Fetch a live rate. Provider order comes from the hotel's Settings
+ * (fx_source_primary / fx_source_fallback; default open.er-api.com then
+ * frankfurter.dev — both free, keyless). Returns null when both providers
+ * fail — the caller falls back to the last stored rate instead of throwing.
  */
 export async function fetchLiveRate(
   from: string,
@@ -117,24 +136,22 @@ export async function fetchLiveRate(
   const fromU = from.toUpperCase();
   const toU = to.toUpperCase();
   const fetchedAt = new Date().toISOString();
-  const attempts: Array<{ url: string; source: string; parse: (json: Record<string, unknown>) => number | undefined }> = [
-    {
-      url: `https://open.er-api.com/v6/latest/${encodeURIComponent(fromU)}`,
-      source: 'open.er-api.com',
-      parse: (json) => {
-        const rates = json.rates as Record<string, number> | undefined;
-        return rates ? rates[toU] : undefined;
-      }
-    },
-    {
-      url: `https://api.frankfurter.dev/v1/latest?base=${encodeURIComponent(fromU)}&symbols=${encodeURIComponent(toU)}`,
-      source: 'frankfurter',
-      parse: (json) => {
-        const rates = json.rates as Record<string, number> | undefined;
-        return rates ? rates[toU] : undefined;
-      }
+  let order = ['open.er-api.com', 'frankfurter'];
+  if (db && propertyId !== undefined) {
+    try {
+      const row = db.prepare('SELECT fx_source_primary, fx_source_fallback FROM properties WHERE id = ?').get(propertyId) as
+        | { fx_source_primary: string; fx_source_fallback: string }
+        | undefined;
+      const wanted = [row?.fx_source_primary, row?.fx_source_fallback].filter((s): s is string => !!s && !!FX_PROVIDERS[s]);
+      if (wanted.length > 0) order = [...new Set([...wanted, ...order])];
+    } catch {
+      // Settings read must never break pricing; keep the default order.
     }
-  ];
+  }
+  const attempts = order.map((name) => {
+    const p = FX_PROVIDERS[name];
+    return { url: p.url(fromU, toU), source: p.source, parse: (json: Record<string, unknown>) => p.parse(json, toU) };
+  });
 
   for (const attempt of attempts) {
     try {
