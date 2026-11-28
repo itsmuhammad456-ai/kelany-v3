@@ -17,6 +17,7 @@ import {
   Sparkles,
   UserCog,
   BarChart3,
+  Settings,
   Shield,
   Search,
   Bell,
@@ -77,6 +78,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'housekeeping', icon: Sparkles, perm: 'housekeeping.view' },
   { key: 'hr', icon: UserCog, perm: 'hr.view' },
   { key: 'reports', icon: BarChart3, perm: 'reports.view' },
+  { key: 'settings', icon: Settings, perm: 'admin.settings' },
   { key: 'admin', icon: Shield, perm: 'admin.settings' }
 ];
 
