@@ -3,6 +3,7 @@ import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/cry
 import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount } from './fxService.ts';
+import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class ReservationError extends Error {
@@ -404,13 +405,14 @@ export function calculateWholeSuitePricing(
   if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
   if (suite.children.length === 0) throw new ReservationError('SUITE_EMPTY', 'السويت لا يضم أي غرف', 400);
   const nights = validateDateRange(checkInDate, checkOutDate);
-  const prop = db
-    .prepare('SELECT tax_rate, service_charge_rate FROM properties WHERE id = ?')
-    .get(propertyId) as { tax_rate: number; service_charge_rate: number };
+  // Tax/service apply ONLY when the hotel enabled them in Settings AND
+  // the booking opts in (taxExempt=false). A hotel that never charges tax
+  // (tax_enabled=0) never adds it, whatever the booking says.
+  const taxPolicy = getTaxPolicy(db, propertyId);
   const suiteRate = roundMoney(suite.whole_rate);
   const subtotal = roundMoney(suiteRate * nights);
-  const taxAmount = taxExempt ? 0 : roundMoney((subtotal * prop.tax_rate) / 100);
-  const serviceChargeAmount = taxExempt ? 0 : roundMoney((subtotal * prop.service_charge_rate) / 100);
+  const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotal * taxPolicy.taxRate) / 100);
+  const serviceChargeAmount = taxExempt || !taxPolicy.serviceEnabled ? 0 : roundMoney((subtotal * taxPolicy.serviceRate) / 100);
   const totalAmount = roundMoney(subtotal + taxAmount + serviceChargeAmount);
   const splitRates = splitSuiteRate(suiteRate, suite.children.length);
   const subParts = distributeAmount(subtotal, splitRates);
@@ -438,9 +440,9 @@ export function calculateStayPricing(
   taxExempt = true
 ) {
   const nights = validateDateRange(checkInDate, checkOutDate);
-  const prop = db
-    .prepare('SELECT tax_rate, service_charge_rate FROM properties WHERE id = ?')
-    .get(propertyId) as { tax_rate: number; service_charge_rate: number };
+  // Settings-driven tax: the hotel-level toggles are the master switch;
+  // the per-booking opt-in (taxExempt) is the second gate.
+  const taxPolicy = getTaxPolicy(db, propertyId);
 
   const roomRow = db
     .prepare(
@@ -467,8 +469,8 @@ export function calculateStayPricing(
 
   const nightlyRate = nightlyRateOverride !== undefined && nightlyRateOverride > 0 ? roundMoney(nightlyRateOverride) : roundMoney(baseNightly);
   const subtotalRoom = roundMoney(nightlyRate * nights);
-  const serviceCharge = taxExempt ? 0 : roundMoney((subtotalRoom * prop.service_charge_rate) / 100);
-  const taxAmount = taxExempt ? 0 : roundMoney((subtotalRoom * prop.tax_rate) / 100);
+  const serviceCharge = taxExempt || !taxPolicy.serviceEnabled ? 0 : roundMoney((subtotalRoom * taxPolicy.serviceRate) / 100);
+  const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotalRoom * taxPolicy.taxRate) / 100);
   const totalRoomAmount = roundMoney(subtotalRoom + serviceCharge + taxAmount);
 
   return { nights, mealPlan, nightlyRate, subtotalRoom, serviceCharge, taxAmount, totalRoomAmount };
@@ -1083,11 +1085,12 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
   }
 
-  // Deposit enforcement: a stay cannot check in while its booking still
-  // has an unpaid deposit. Only approved, settled payments count — a
-  // pending-approval payment does not unlock check-in.
+  // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
+  // allow check-in with an unpaid deposit): a stay cannot check in while
+  // its booking still has an unpaid deposit. Only approved, settled
+  // payments count — a pending-approval payment does not unlock check-in.
   const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
-  if (depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
+  if (getBookingPolicy(db, propertyId).depositBlockCheckin && depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
     throw new ReservationError(
       'DEPOSIT_REQUIRED',
       `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
@@ -1340,18 +1343,20 @@ export function cancelStay(
     stay.nightly_rate + suiteSiblings.reduce((sum, s) => sum + (s.nightly_rate || 0), 0)
   );
 
-  // Cancellation-fee policy (explicit and testable):
+  // Cancellation-fee policy, from the hotel's Settings (bookingPolicy):
   // - An explicit fee in the request always wins, if >= 0.
-  // - Otherwise: no fee if cancelling more than 1 day before check-in,
-  //   one night's rate if check-in is today or tomorrow.
+  // - Otherwise: free if check-in is more than cancel_free_days away,
+  //   else cancel_fee_nights nights' rate. Defaults (1 free day, 1 night)
+  //   reproduce the old hardcoded rule exactly.
   // - No-show handling is the same rule applied at check-in date.
   let cancellationFee = 0;
   if (cancellationFeeOverride !== undefined && cancellationFeeOverride !== null) {
     cancellationFee = roundMoney(Number(cancellationFeeOverride));
     if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
   } else {
+    const policy = getBookingPolicy(db, propertyId);
     const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
-    cancellationFee = daysUntilCheckIn <= 1 ? suiteNightlyTotal : 0;
+    cancellationFee = daysUntilCheckIn > policy.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * policy.cancelFeeNights);
   }
 
   db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
