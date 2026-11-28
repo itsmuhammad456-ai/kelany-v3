@@ -14,6 +14,17 @@ interface CalRoom {
   room_type_name_ar: string; room_type_name_en: string;
   building_name_ar: string; building_name_en: string;
   floor_name_ar: string;
+  suite_id?: number | null; suite_name_ar?: string; suite_name_en?: string; suite_whole_rate?: number | null;
+}
+interface CalSuiteChild { roomId: number; roomNumber: string; occupied: boolean }
+interface CalSuiteWholeBooking {
+  bookingId: number; bookingNumber: string; guestNameAr: string; guestName: string;
+  checkInDate: string; checkOutDate: string;
+}
+interface CalSuite {
+  id: number; nameAr: string; nameEn: string; wholeRate: number;
+  children: CalSuiteChild[]; occupiedCount: number; totalCount: number;
+  status: 'FREE' | 'PARTIAL' | 'FULL'; wholeBookings: CalSuiteWholeBooking[];
 }
 interface CalStay {
   id: number; booking_id: number; booking_number: string; stay_number: string;
@@ -105,9 +116,14 @@ export const CalendarPage: React.FC<{
   const [viewMode, setViewMode] = useState<'week' | 'twoweeks' | 'month'>('week');
   const [anchorDate, setAnchorDate] = useState(() => addDays(todayISO(), -1));
   const [colWidth, setColWidth] = useState(COL_WIDTH);
+  // Date-range picker: pick a start day and a length (7 / 10 / 30 days) —
+  // the view starts on the chosen day and spans the chosen length.
+  const [rangeStart, setRangeStart] = useState(() => addDays(todayISO(), -1));
+  const [customDays, setCustomDays] = useState<number | null>(null);
 
   // Data
   const [rooms, setRooms] = useState<CalRoom[]>([]);
+  const [suites, setSuites] = useState<CalSuite[]>([]);
   const [stays, setStays] = useState<CalStay[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -127,7 +143,7 @@ export const CalendarPage: React.FC<{
   const [dragPreview, setDragPreview] = useState<{ stayId: number; newIn: string; newOut: string; newRoomId: number } | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
 
-  const daysCount = viewMode === 'week' ? 10 : viewMode === 'twoweeks' ? 14 : 30;
+  const daysCount = customDays ?? (viewMode === 'week' ? 10 : viewMode === 'twoweeks' ? 14 : 30);
   const dates = useMemo(() => Array.from({ length: daysCount }, (_, i) => addDays(anchorDate, i)), [anchorDate, daysCount]);
   const today = todayISO();
 
@@ -137,15 +153,16 @@ export const CalendarPage: React.FC<{
     try {
       const startDate = dates[0];
       const endDate = dates[dates.length - 1];
-      const data = await apiFetch<{ rooms: CalRoom[]; stays: CalStay[] }>(
+      const data = await apiFetch<{ rooms: CalRoom[]; stays: CalStay[]; suites?: CalSuite[] }>(
         `/api/reservations/calendar?startDate=${startDate}&endDate=${endDate}`
       );
       setRooms(data.rooms || []);
+      setSuites(data.suites || []);
       setStays(data.stays || []);
     } catch { /* ignore */ } finally { setLoading(false); }
-  }, [anchorDate, viewMode]);
+  }, [anchorDate, viewMode, customDays]);
 
-  useEffect(() => { load(); }, [anchorDate, viewMode, refreshSignal]);
+  useEffect(() => { load(); }, [anchorDate, viewMode, customDays, refreshSignal]);
 
   // ── Derived / filtered data ────────────────────────────────────────────────
   const buildings = useMemo(() => [...new Set(rooms.map(r => r.building_name_ar))], [rooms]);
@@ -162,10 +179,47 @@ export const CalendarPage: React.FC<{
     return true;
   }), [rooms, filterBuilding, filterType, filterStatus, search]);
 
+  // ── Suite grouping: a suite's rooms sit consecutively under one suite
+  // header row, so a suite is never scattered across the calendar. Each
+  // header shows the suite status for the visible range (free / partially
+  // occupied / fully booked) and, when a whole-suite booking overlaps the
+  // range, one connected violet bar across the header row.
+  const SUITE_HEADER_HEIGHT = 34;
+  type DisplayRow =
+    | { kind: 'suite-header'; suite: CalSuite; height: number }
+    | { kind: 'room'; room: CalRoom; height: number };
+  const displayRows = useMemo<DisplayRow[]>(() => {
+    const rows: DisplayRow[] = [];
+    const suiteById = new Map(suites.map(s => [s.id, s]));
+    const placedRoomIds = new Set<number>();
+    // Suites first, in name order, children in room-number order.
+    const suiteRooms = filteredRooms.filter(r => r.suite_id && suiteById.has(r.suite_id));
+    const suiteIds = [...new Set(suiteRooms.map(r => r.suite_id as number))];
+    for (const sid of suiteIds) {
+      const suite = suiteById.get(sid)!;
+      const children = suiteRooms.filter(r => r.suite_id === sid).sort((a, b) => a.room_number.localeCompare(b.room_number, 'en', { numeric: true }));
+      if (children.length === 0) continue;
+      rows.push({ kind: 'suite-header', suite, height: SUITE_HEADER_HEIGHT });
+      for (const room of children) { rows.push({ kind: 'room', room, height: ROW_HEIGHT }); placedRoomIds.add(room.id); }
+    }
+    for (const room of filteredRooms) {
+      if (!placedRoomIds.has(room.id)) rows.push({ kind: 'room', room, height: ROW_HEIGHT });
+    }
+    return rows;
+  }, [filteredRooms, suites]);
+
+  // Row Y offsets (header rows are shorter than room rows) — used by drag.
+  const rowOffsets = useMemo(() => {
+    let top = 0;
+    return displayRows.map(r => { const o = { top, height: r.height }; top += r.height; return o; });
+  }, [displayRows]);
+
   // ── Navigation ─────────────────────────────────────────────────────────────
   const goBack = () => setAnchorDate(d => addDays(d, -Math.ceil(daysCount / 2)));
   const goFwd  = () => setAnchorDate(d => addDays(d, Math.ceil(daysCount / 2)));
-  const goToday = () => setAnchorDate(addDays(today, -1));
+  const goToday = () => { setCustomDays(null); setAnchorDate(addDays(today, -1)); };
+  const applyRange = (days: number) => { setCustomDays(days); setAnchorDate(rangeStart); };
+  const setView = (v: 'week' | 'twoweeks' | 'month') => { setCustomDays(null); setViewMode(v); };
 
   // ── Position helpers ───────────────────────────────────────────────────────
   const dateToCol = useCallback((dateStr: string): number => {
@@ -192,9 +246,20 @@ export const CalendarPage: React.FC<{
   };
 
   const getRoomFromY = useCallback((y: number): CalRoom | null => {
-    const rowIdx = Math.floor(y / ROW_HEIGHT);
-    return filteredRooms[rowIdx] || null;
-  }, [filteredRooms]);
+    // Header rows are not rooms — a drag landing on one maps to the nearest
+    // room row below it (or the room above it at the very bottom).
+    for (let i = 0; i < displayRows.length; i++) {
+      const o = rowOffsets[i];
+      if (y >= o.top && y < o.top + o.height) {
+        const row = displayRows[i];
+        if (row.kind === 'room') return row.room;
+        for (let j = i + 1; j < displayRows.length; j++) { const r = displayRows[j]; if (r.kind === 'room') return r.room; }
+        for (let j = i - 1; j >= 0; j--) { const r = displayRows[j]; if (r.kind === 'room') return r.room; }
+        return null;
+      }
+    }
+    return null;
+  }, [displayRows, rowOffsets]);
 
   useEffect(() => {
     if (!drag) return;
@@ -339,11 +404,33 @@ export const CalendarPage: React.FC<{
         {/* View mode */}
         <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 rounded-lg p-1">
           {(['week', 'twoweeks', 'month'] as const).map(v => (
-            <button key={v} onClick={() => setViewMode(v)}
-              className={`px-3 py-1.5 text-xs rounded font-medium transition-colors ${viewMode === v ? 'bg-white dark:bg-slate-600 shadow-sm' : ''}`}>
+            <button key={v} onClick={() => setView(v)}
+              className={`px-3 py-1.5 text-xs rounded font-medium transition-colors ${viewMode === v && !customDays ? 'bg-white dark:bg-slate-600 shadow-sm' : ''}`}>
               {v === 'week' ? (ar ? '10 أيام' : '10d') : v === 'twoweeks' ? (ar ? '14 يوم' : '14d') : (ar ? 'شهر' : 'Month')}
             </button>
           ))}
+        </div>
+
+        {/* Date-range picker: pick a start day, then 7 / 10 / 30 days from it */}
+        <div className="flex items-center gap-1.5 bg-violet-50 dark:bg-violet-900/20 border border-violet-200 dark:border-violet-800 rounded-lg px-2 py-1">
+          <span className="text-xs font-semibold text-violet-700 dark:text-violet-300">{ar ? 'من يوم:' : 'From:'}</span>
+          <input
+            type="date"
+            value={rangeStart}
+            onChange={e => { const v = e.target.value; setRangeStart(v); if (customDays) setAnchorDate(v); }}
+            className="text-xs py-1 px-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+          />
+          {[7, 10, 30].map(d => (
+            <button key={d} onClick={() => applyRange(d)}
+              className={`px-2.5 py-1 text-xs rounded font-bold transition-colors ${customDays === d ? 'bg-violet-600 text-white shadow-sm' : 'bg-white dark:bg-slate-700 hover:bg-violet-100 dark:hover:bg-violet-900/40'}`}>
+              {d === 30 ? (ar ? 'شهر' : 'Month') : (ar ? `${d} أيام` : `${d}d`)}
+            </button>
+          ))}
+          {customDays && (
+            <span className="text-[11px] text-violet-700 dark:text-violet-300 font-medium">
+              {ar ? `من ${dates[0]} إلى ${dates[dates.length - 1]} (${daysCount} يوم)` : `From ${dates[0]} to ${dates[dates.length - 1]} (${daysCount}d)`}
+            </span>
+          )}
         </div>
 
         {/* Zoom */}
@@ -404,6 +491,14 @@ export const CalendarPage: React.FC<{
           <div className="w-3 h-3 rounded-sm bg-violet-200 border border-violet-400" />
           <span className="text-slate-500">{ar ? 'نصف يوم (يمتد الشريط يوماً إضافياً)' : 'Half-day (bar extends one extra day)'}</span>
         </div>
+        <div className="flex items-center gap-1.5">
+          <div className="w-3 h-3 rounded-sm bg-violet-600" />
+          <span className="text-slate-500">{ar ? 'سويت كامل محجوز' : 'Whole suite booked'}</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <div className="w-3 h-3 rounded-sm bg-amber-400" />
+          <span className="text-slate-500">{ar ? 'سويت مشغول جزئياً' : 'Suite partially occupied'}</span>
+        </div>
       </div>
 
       {/* ── THE GANTT GRID ────────────────────────────────────────────────── */}
@@ -438,7 +533,68 @@ export const CalendarPage: React.FC<{
           </div>
         ) : (
           <div ref={gridRef} className="relative">
-            {filteredRooms.map((room) => {
+            {displayRows.map((row) => {
+              // ── Suite header row: groups the suite's rooms below it and
+              // shows at a glance whether the suite is free / partially
+              // occupied / fully booked, with one connected bar for each
+              // whole-suite booking overlapping the visible range.
+              if (row.kind === 'suite-header') {
+                const suite = row.suite;
+                const badge =
+                  suite.status === 'FULL'
+                    ? 'bg-violet-600 text-white'
+                    : suite.status === 'PARTIAL'
+                      ? 'bg-amber-400 text-amber-900'
+                      : 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300';
+                const statusText =
+                  suite.status === 'FULL'
+                    ? (ar ? 'سويت كامل محجوز' : 'Whole suite booked')
+                    : suite.status === 'PARTIAL'
+                      ? (ar ? `مشغول جزئياً (${suite.occupiedCount}/${suite.totalCount})` : `Partially occupied (${suite.occupiedCount}/${suite.totalCount})`)
+                      : (ar ? 'متاح كاملاً' : 'Fully available');
+                return (
+                  <div key={`suite-${suite.id}`} className="flex border-b border-violet-200 dark:border-violet-800 bg-violet-50/60 dark:bg-violet-900/10"
+                    style={{ height: row.height }}>
+                    <div className="sticky start-0 z-10 bg-violet-50 dark:bg-violet-950 border-e border-violet-200 dark:border-violet-800 flex-shrink-0 w-28 px-2 flex flex-col justify-center">
+                      <div className="font-bold text-xs text-violet-800 dark:text-violet-200 truncate" title={ar ? suite.nameAr : suite.nameEn}>
+                        🏨 {ar ? suite.nameAr : suite.nameEn}
+                      </div>
+                      <div className={`text-[10px] px-1.5 py-0.5 rounded-full inline-block mt-0.5 font-bold w-fit ${badge}`}>{statusText}</div>
+                    </div>
+                    <div className="relative flex" style={{ width: daysCount * colWidth, height: row.height }}>
+                      {dates.map(d => (
+                        <div key={d} style={{ width: colWidth }}
+                          className={`flex-shrink-0 h-full border-e border-violet-100 dark:border-violet-900/50 ${d === today ? 'bg-blue-50/40 dark:bg-blue-900/10' : ''}`} />
+                      ))}
+                      {suite.wholeBookings.map(wb => {
+                        const pseudo = { check_in_date: wb.checkInDate, check_out_date: wb.checkOutDate, effectiveCheckInDate: wb.checkInDate, effectiveCheckOutDate: wb.checkOutDate } as CalStay;
+                        const { width, left } = getStayGeometry(pseudo);
+                        if (width <= 0) return null;
+                        const firstStay = stays.find(s => s.booking_id === wb.bookingId);
+                        return (
+                          <div key={wb.bookingId}
+                            className="absolute top-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white text-[11px] overflow-hidden cursor-pointer z-10 shadow"
+                            style={{ left, width, height: row.height - 8 }}
+                            title={`${ar ? wb.guestNameAr || wb.guestName : wb.guestName} — ${wb.bookingNumber}`}
+                            onClick={() => { if (firstStay) setSelectedStay(firstStay); else if (onOpenBooking) onOpenBooking(wb.bookingId); }}>
+                            <div className="px-2 py-1 h-full flex items-center gap-1 truncate font-bold">
+                              <span>🏨 {ar ? 'سويت كامل' : 'Whole suite'}</span>
+                              <span className="truncate">{ar ? (wb.guestNameAr || wb.guestName) : wb.guestName} • {wb.bookingNumber}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {suite.wholeBookings.length === 0 && (
+                        <div className="absolute inset-0 flex items-center px-2 text-[11px] text-violet-400">
+                          {ar ? `سعر السويت الكامل: ${fmtMoney(suite.wholeRate, cur)} / ليلة` : `Whole suite: ${fmtMoney(suite.wholeRate, cur)} / night`}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              const room = row.room;
               const roomStays = stays.filter(s => {
                 // show if preview overrides room
                 if (dragPreview?.stayId && dragPreview.newRoomId === room.id) {
@@ -450,12 +606,12 @@ export const CalendarPage: React.FC<{
 
               return (
                 <div key={room.id}
-                  className={`flex border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors ${swapSourceId ? 'cursor-pointer' : ''}`}
+                  className={`flex border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors ${swapSourceId ? 'cursor-pointer' : ''} ${room.suite_id ? 'border-s-4 border-s-violet-400' : ''}`}
                   style={{ height: ROW_HEIGHT }}
                   onClick={() => { if (swapSourceId) handleRoomSwap(room.id); }}>
                   {/* Room label */}
                   <div className={`sticky start-0 z-10 bg-white dark:bg-slate-900 border-e border-slate-100 dark:border-slate-800 flex-shrink-0 w-28 px-2 flex flex-col justify-center group ${swapSourceId ? 'bg-purple-50 dark:bg-purple-900/20' : ''}`}>
-                    <div className="font-mono font-bold text-sm">{room.room_number}</div>
+                    <div className="font-mono font-bold text-sm">{room.room_number}{room.suite_id && <span className="ms-1 text-[10px] text-violet-600 font-bold">◆ {ar ? 'سويت' : 'Suite'}</span>}</div>
                     <div className={`text-xs px-1.5 py-0.5 rounded-full inline-block mt-0.5 ${ROOM_STATUS_COLORS[room.status]}`}>
                       {ROOM_STATUS_AR[room.status] || room.status}
                     </div>
