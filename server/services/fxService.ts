@@ -1,0 +1,214 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { roundMoney } from '../utils/crypto.ts';
+
+/**
+ * Foreign-exchange helpers + half-day pricing.
+ *
+ * Live rates are fetched from free, keyless providers (no account, no
+ * payment): open.er-api.com first, frankfurter.dev as fallback. Every
+ * fetched rate is cached in `exchange_rates` so a later offline request can
+ * still price a payment — flagged stale — instead of failing outright.
+ * No FX conversion ever touches the base-currency accounting amounts
+ * except through `convertAmount` on a single payment's original amount.
+ */
+
+export const ACTIVE_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'] as const;
+
+export type FxRateResult = {
+  rate: number | null;
+  source: string;
+  fetchedAt: string | null;
+  stale: boolean;
+  staleHours?: number;
+  unknown?: boolean;
+};
+
+export function getSetting(db: DatabaseSync, propertyId: number, key: string, defaultValue: string): string {
+  const row = db
+    .prepare('SELECT setting_value FROM hotel_settings WHERE property_id = ? AND setting_key = ?')
+    .get(propertyId, key) as { setting_value: string } | undefined;
+  return row ? row.setting_value : defaultValue;
+}
+
+export function setSetting(db: DatabaseSync, propertyId: number, key: string, value: string, userId?: number): void {
+  db.prepare(
+    `INSERT INTO hotel_settings (property_id, setting_key, setting_value, updated_by, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(property_id, setting_key) DO UPDATE
+       SET setting_value = excluded.setting_value, updated_by = excluded.updated_by, updated_at = datetime('now')`
+  ).run(propertyId, key, value, userId ?? null);
+}
+
+export function getBaseCurrency(db: DatabaseSync, propertyId: number): string {
+  const row = db.prepare('SELECT currency FROM properties WHERE id = ?').get(propertyId) as
+    | { currency: string }
+    | undefined;
+  return (row?.currency || 'EGP').toUpperCase();
+}
+
+export function getActiveCurrencies(db: DatabaseSync, propertyId: number): string[] {
+  const raw = getSetting(db, propertyId, 'active_currencies', '');
+  const list = raw
+    .split(',')
+    .map((c) => c.trim().toUpperCase())
+    .filter(Boolean);
+  const active = list.length > 0 ? list : [...ACTIVE_CURRENCIES];
+  const base = getBaseCurrency(db, propertyId);
+  if (!active.includes(base)) active.unshift(base);
+  return [...new Set(active)];
+}
+
+export function getFxStaleHours(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'fx_stale_hours', '24'));
+  return Number.isFinite(raw) && raw > 0 ? raw : 24;
+}
+
+export function getStoredRate(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string
+): { rate: number; source: string; fetchedAt: string } | null {
+  const row = db
+    .prepare(
+      `SELECT rate, source, fetched_at FROM exchange_rates
+       WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+       ORDER BY fetched_at DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, from.toUpperCase(), to.toUpperCase()) as
+    | { rate: number; source: string; fetched_at: string }
+    | undefined;
+  return row ? { rate: row.rate, source: row.source, fetchedAt: row.fetched_at } : null;
+}
+
+function storeRate(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string,
+  rate: number,
+  source: string,
+  fetchedAt: string
+): void {
+  db.prepare(
+    `INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at, is_manual)
+     VALUES (?, ?, ?, ?, ?, ?, 0)`
+  ).run(propertyId, from.toUpperCase(), to.toUpperCase(), rate, source, fetchedAt);
+}
+
+function rateAgeHours(fetchedAt: string): number {
+  const ageMs = Date.now() - new Date(fetchedAt.replace(' ', 'T') + 'Z').getTime();
+  if (!Number.isFinite(ageMs) || ageMs < 0) return 0;
+  return Math.round((ageMs / 3600000) * 10) / 10;
+}
+
+/**
+ * Fetch a live rate. Tries open.er-api.com (primary: single-request,
+ * generous free tier, no key) then frankfurter.dev (ECB reference rates).
+ * Returns null when both providers fail — the caller falls back to the
+ * last stored rate instead of throwing.
+ */
+export async function fetchLiveRate(
+  from: string,
+  to: string,
+  db?: DatabaseSync,
+  propertyId?: number
+): Promise<{ rate: number; source: string; fetchedAt: string } | null> {
+  const fromU = from.toUpperCase();
+  const toU = to.toUpperCase();
+  const fetchedAt = new Date().toISOString();
+  const attempts: Array<{ url: string; source: string; parse: (json: Record<string, unknown>) => number | undefined }> = [
+    {
+      url: `https://open.er-api.com/v6/latest/${encodeURIComponent(fromU)}`,
+      source: 'open.er-api.com',
+      parse: (json) => {
+        const rates = json.rates as Record<string, number> | undefined;
+        return rates ? rates[toU] : undefined;
+      }
+    },
+    {
+      url: `https://api.frankfurter.dev/v1/latest?base=${encodeURIComponent(fromU)}&symbols=${encodeURIComponent(toU)}`,
+      source: 'frankfurter',
+      parse: (json) => {
+        const rates = json.rates as Record<string, number> | undefined;
+        return rates ? rates[toU] : undefined;
+      }
+    }
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      let res: Response;
+      try {
+        res = await fetch(attempt.url, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) continue;
+      const json = (await res.json()) as Record<string, unknown>;
+      const rate = attempt.parse(json);
+      if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) continue;
+      if (db && propertyId !== undefined) {
+        try {
+          storeRate(db, propertyId, fromU, toU, rate, attempt.source, fetchedAt);
+        } catch {
+          // Caching must never break pricing.
+        }
+      }
+      return { rate, source: attempt.source, fetchedAt };
+    } catch {
+      // Provider unreachable / timed out — try the next one.
+      continue;
+    }
+  }
+  return null;
+}
+
+export async function getExchangeRate(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string,
+  options?: { allowFetch?: boolean }
+): Promise<FxRateResult> {
+  const fromU = from.toUpperCase();
+  const toU = to.toUpperCase();
+  if (fromU === toU) {
+    return { rate: 1, source: '—', fetchedAt: null, stale: false };
+  }
+  const allowFetch = options?.allowFetch !== false;
+  if (allowFetch) {
+    const live = await fetchLiveRate(fromU, toU, db, propertyId);
+    if (live) return { rate: live.rate, source: live.source, fetchedAt: live.fetchedAt, stale: false };
+  }
+  const stored = getStoredRate(db, propertyId, fromU, toU);
+  if (stored) {
+    return {
+      rate: stored.rate,
+      source: stored.source,
+      fetchedAt: stored.fetchedAt,
+      stale: true,
+      staleHours: rateAgeHours(stored.fetchedAt)
+    };
+  }
+  return { rate: null, source: '', fetchedAt: null, stale: true, unknown: true };
+}
+
+export function convertAmount(amount: number, rate: number): number {
+  return roundMoney(amount * rate);
+}
+
+// ===== Half-day =====
+
+export function getHalfDayPercent(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'half_day_percent', '50'));
+  if (!Number.isFinite(raw)) return 50;
+  return Math.min(100, Math.max(0, raw));
+}
+
+/** Amount charged for `halfDayCount` half-days at the stay's nightly rate. */
+export function halfDayAmount(nightlyRate: number, percent: number, halfDayCount = 1): number {
+  return roundMoney(nightlyRate * (percent / 100) * halfDayCount);
+}
