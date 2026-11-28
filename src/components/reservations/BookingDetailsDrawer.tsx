@@ -238,7 +238,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                     </div>
                     <div className="grid grid-cols-2 gap-2 text-slate-600 dark:text-slate-300">
                       <div><span className="text-slate-400">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{data.booking.currency || currency}</strong></div>
-                      <div><span className="text-slate-400">{ar ? 'إعفاء ضريبي:' : 'Tax Exempt:'}</span> <strong>{data.booking.tax_exempt ? (ar ? 'نعم' : 'Yes') : (ar ? 'لا' : 'No')}</strong></div>
+                      <div><span className="text-slate-400">{ar ? 'الضريبة ورسوم الخدمة:' : 'Tax & service charge:'}</span> <strong>{data.booking.tax_exempt ? (ar ? 'غير مضافة' : 'Not added') : (ar ? 'مضافة' : 'Added')}</strong></div>
                       {data.booking.group_code && (
                         <div className="col-span-2 flex items-center gap-1">
                           <Layers className="w-3.5 h-3.5 text-indigo-500" />
@@ -353,9 +353,9 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                 <div className="space-y-4 text-xs">
                   {/* Pricing breakdown */}
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
-                    <div className="font-bold text-sm">{ar ? 'الأسعار والضرائب والخصومات' : 'Rates, Taxes & Discounts'}</div>
+                    <div className="font-bold text-sm">{(totalTax + totalSvc) > 0 ? (ar ? 'الأسعار والضرائب والخصومات' : 'Rates, Taxes & Discounts') : (ar ? 'الأسعار والخصومات' : 'Rates & Discounts')}</div>
                     <div className="space-y-1.5 text-slate-600 dark:text-slate-300">
-                      <div className="flex justify-between"><span>{ar ? 'إجمالي الإقامة قبل الضريبة' : 'Room Subtotal'}</span><strong>{fmtMoney(totalSub, currency)}</strong></div>
+                      <div className="flex justify-between"><span>{(totalTax + totalSvc) > 0 ? (ar ? 'إجمالي الإقامة قبل الضريبة' : 'Room Subtotal') : (ar ? 'إجمالي الإقامة' : 'Rooms Total')}</span><strong>{fmtMoney(totalSub, currency)}</strong></div>
                       {(data.financials.halfDayTotal || 0) > 0 && (
                         <div className="flex justify-between text-violet-700 dark:text-violet-300">
                           <span>{ar ? 'نصف اليوم' : 'Half-day'}</span><strong>{fmtMoney(data.financials.halfDayTotal || 0, currency)}</strong>
@@ -364,8 +364,8 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                       {(data.financials.servicesTotal || 0) > 0 && (
                         <div className="flex justify-between"><span>{ar ? 'الخدمات' : 'Services'}</span><strong>{fmtMoney(data.financials.servicesTotal || 0, currency)}</strong></div>
                       )}
-                      <div className="flex justify-between"><span>{ar ? 'رسم الخدمة' : 'Service Charge'}</span><strong>{fmtMoney(totalSvc, currency)}</strong></div>
-                      <div className="flex justify-between"><span>{ar ? 'الضريبة' : 'VAT / Tax'}</span><strong>{fmtMoney(totalTax, currency)}</strong></div>
+                      {totalSvc > 0 && <div className="flex justify-between"><span>{ar ? 'رسم الخدمة' : 'Service Charge'}</span><strong>{fmtMoney(totalSvc, currency)}</strong></div>}
+                      {totalTax > 0 && <div className="flex justify-between"><span>{ar ? 'الضريبة' : 'VAT / Tax'}</span><strong>{fmtMoney(totalTax, currency)}</strong></div>}
                       {data.booking.discount_value > 0 && (
                         <div className="flex justify-between text-emerald-600">
                           <span>{ar ? `الخصم (${data.booking.discount_type})` : `Discount (${data.booking.discount_type})`}</span>
