@@ -2,7 +2,7 @@ import { Router } from 'express';
 import * as XLSX from 'xlsx';
 import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry } from '../services/accountingService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
@@ -347,12 +347,16 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     const totalAmount = roundMoney(netSub + taxAmount);
 
     let guestId: number | null = null;
+    let fbBookingNumber = '';
+    let fbBookingCurrency = '';
     if (orderType === 'ROOM_CHARGE') {
-      const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
-        | { primary_guest_id: number }
+      const bk = db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+        | { primary_guest_id: number; booking_number: string; currency: string }
         | undefined;
       if (!bk) throw new Error('Valid bookingId required for ROOM_CHARGE');
       guestId = bk.primary_guest_id;
+      fbBookingNumber = bk.booking_number;
+      fbBookingCurrency = bk.currency;
       // Guest eligibility (strict, server-side): a buffet order may only
       // be charged to a guest who is CHECKED_IN right now. A guest who is
       // only CONFIRMED (booked, not yet arrived) or already CHECKED_OUT
@@ -468,6 +472,19 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         je.id,
         req.user!.id
       );
+      // Arabic audit on the booking, so the buffet charge shows in the
+      // booking's audit view.
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'FOLIO_CHARGE_ADDED',
+        entityType: 'BOOKING',
+        entityId: Number(bookingId),
+        entityLabel: fbBookingNumber,
+        messageAr: `تمت إضافة طلب بوفيه/مطعم ${orderNumber} بقيمة ${totalAmount} ${fbBookingCurrency} إلى فاتورة الحجز ${fbBookingNumber}`,
+        after: { orderNumber, totalAmount, chargeType: 'BUFFET' }
+      });
     } else if (cashBoxId) {
       const cb = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(Number(cashBoxId)) as { current_balance: number };
       const newBal = roundMoney(cb.current_balance + totalAmount);
@@ -542,11 +559,15 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     // them (the old UI only sent bookingId, so room/guest stayed NULL and
     // grouping by guest/room never worked).
     let { roomId, guestId } = req.body || {};
+    let lndBookingNumber = '';
+    let lndBookingCurrency = '';
     if (bookingId) {
-      const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
-        | { primary_guest_id: number }
+      const bk = db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+        | { primary_guest_id: number; booking_number: string; currency: string }
         | undefined;
       if (!bk) throw new Error('Booking not found');
+      lndBookingNumber = bk.booking_number;
+      lndBookingCurrency = bk.currency;
       if (!guestId) guestId = bk.primary_guest_id;
       if (!roomId) {
         const stay = db
@@ -628,6 +649,19 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id, description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by)
          VALUES (?, ?, ?, ?, 'LAUNDRY', 'LAUNDRY', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
       ).run(pid, Number(bookingId), stayId ? Number(stayId) : null, guestId ? Number(guestId) : null, String(oid), `لاندري (${orderNumber})`, totalAmount, totalAmount, formatDateISO(), je.id, req.user!.id);
+      // Arabic audit on the booking, so the laundry charge shows in the
+      // booking's audit view.
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'FOLIO_CHARGE_ADDED',
+        entityType: 'BOOKING',
+        entityId: Number(bookingId),
+        entityLabel: lndBookingNumber,
+        messageAr: `تمت إضافة طلب لاندري ${orderNumber} بقيمة ${totalAmount} ${lndBookingCurrency} إلى فاتورة الحجز ${lndBookingNumber}`,
+        after: { orderNumber, totalAmount, chargeType: 'LAUNDRY' }
+      });
     }
 
     broadcastEvent(pid, 'LAUNDRY_CHANGED', { orderId: oid });
