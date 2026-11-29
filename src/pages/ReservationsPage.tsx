@@ -13,7 +13,8 @@ import {
 } from '../components/reservations/BookingCard';
 import { BookingDetailsDrawer } from '../components/reservations/BookingDetailsDrawer';
 import { BookingEditModal } from '../components/reservations/BookingEditModal';
-import { MultiCurrencyPaymentModal, type CashBoxOption } from '../components/reservations/MultiCurrencyPaymentModal';
+import { MultiCurrencyPaymentModal } from '../components/reservations/MultiCurrencyPaymentModal';
+import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
 
@@ -40,7 +41,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
   const [bookings, setBookings] = useState<BookingRow[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
-  const [cashBoxes, setCashBoxes] = useState<CashBoxOption[]>([]);
+  const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [meta, setMeta] = useState<{
     roomTypes: Array<{ id: number; name_ar: string; name_en: string }>;
     ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
@@ -111,10 +112,10 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const loadMeta = useCallback(async () => {
     const [mRes, cRes] = await Promise.allSettled([
       apiFetch<typeof meta>('/api/rooms/meta'),
-      apiFetch<{ boxes: CashBoxOption[] }>('/api/cash/boxes')
+      fetchContainers().catch(() => [] as ContainerOption[])
     ]);
     if (mRes.status === 'fulfilled') setMeta(mRes.value);
-    if (cRes.status === 'fulfilled') setCashBoxes(cRes.value.boxes || []);
+    if (cRes.status === 'fulfilled') setContainers(cRes.value);
   }, []);
 
   useEffect(() => {
@@ -467,7 +468,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           bookingNumber={paymentBooking.booking_number}
           stayId={paymentBooking.stays[0]?.id}
           balanceDue={paymentBooking.financials.balanceDue}
-          cashBoxes={cashBoxes}
+          containers={containers}
           canOverrideFx={user.permissions.includes('payments.fx_override')}
           onClose={() => setPaymentBooking(null)}
           onSuccess={() => { loadBookings(); setDetailsRefresh(r => r + 1); }}
