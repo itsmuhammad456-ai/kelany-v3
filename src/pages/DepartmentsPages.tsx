@@ -3,6 +3,7 @@ import { UtensilsCrossed, Shirt, Compass, ShoppingCart, Search, Archive, X, Plus
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
 
 // Popup modal (the house style: management screens use popups, not inline forms).
 const PopupModal: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => (
@@ -429,6 +430,8 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
 
   const [tourId, setTourId] = useState<number>(1);
   const [bookingId, setBookingId] = useState<string>('');
+  const [containers, setContainers] = useState<ContainerOption[]>([]);
+  const [containerId, setContainerId] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [tourDate, setTourDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [adults, setAdults] = useState('2');
@@ -436,15 +439,23 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [msg, setMsg] = useState('');
 
   const load = async () => {
-    const [tRes, tbRes, rbRes] = await Promise.all([
+    const [tRes, tbRes, rbRes, cntRes] = await Promise.all([
       apiFetch<{ tours: typeof tours }>('/api/tours'),
       apiFetch<{ bookings: typeof bookings }>('/api/tours/bookings'),
-      apiFetch<{ bookings: typeof resBookings }>('/api/reservations/bookings').catch(() => ({ bookings: [] }))
+      apiFetch<{ bookings: typeof resBookings }>('/api/reservations/bookings').catch(() => ({ bookings: [] })),
+      fetchContainers().catch(() => [] as ContainerOption[])
     ]);
     setTours(tRes.tours);
     if (tRes.tours[0]) setTourId(tRes.tours[0].id);
     setBookings(tbRes.bookings);
     setResBookings(rbRes.bookings || []);
+    setContainers(cntRes);
+    setContainerId((prev) => {
+      const base = containersForCurrency(cntRes, cur, cur);
+      if (prev && base.some((c) => String(c.id) === prev)) return prev;
+      const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
+      return String((fdCash || base[0])?.id || '');
+    });
   };
 
   useEffect(() => {
@@ -466,7 +477,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           adults: Number(adults),
           children: Number(children),
           billingMode: bookingId ? 'ROOM_CHARGE' : 'DIRECT_PAYMENT',
-          cashBoxId: 2
+          containerId: bookingId ? undefined : (containerId ? Number(containerId) : undefined)
         })
       });
       setMsg(`${lang === 'ar' ? 'تم حجز الرحلة بنجاح:' : 'Booked tour:'} ${r.tourBookingNumber}`);
@@ -498,6 +509,11 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           <input type="number" min="1" value={adults} onChange={(e) => setAdults(e.target.value)} className="w-1/2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title="Adults" />
           <input type="number" min="0" value={children} onChange={(e) => setChildren(e.target.value)} className="w-1/2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title="Children" />
         </div>
+        {!bookingId && (
+          <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={lang === 'ar' ? 'حاوية التحصيل' : 'Collection container'}>
+            {containersForCurrency(containers, cur, cur).map((c) => <option key={c.id} value={c.id}>{containerLabel(c, lang === 'ar')}</option>)}
+          </select>
+        )}
         <button className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold">{lang === 'ar' ? 'حجز رحلة' : 'Book Tour'}</button>
       </form>
 
