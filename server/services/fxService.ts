@@ -73,12 +73,31 @@ export function getStoredRate(
     .prepare(
       `SELECT rate, source, fetched_at FROM exchange_rates
        WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-       ORDER BY fetched_at DESC, id DESC LIMIT 1`
+       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
     )
     .get(propertyId, from.toUpperCase(), to.toUpperCase()) as
     | { rate: number; source: string; fetched_at: string }
     | undefined;
-  return row ? { rate: row.rate, source: row.source, fetchedAt: row.fetched_at } : null;
+  if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at };
+  // No direct row: a stored reverse rate implies this direction exactly
+  // (1 / rate). Rates are only ever fetched/stored in the direction
+  // someone asked for — a USD booking stores EGP→USD — so without this
+  // every USD→EGP conversion on a fresh install silently fell back to
+  // `?? 1` at the call sites and added dollars 1:1 to pounds. The
+  // inverted rate is the same rate, not an estimate.
+  const reverse = db
+    .prepare(
+      `SELECT rate, source, fetched_at FROM exchange_rates
+       WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, to.toUpperCase(), from.toUpperCase()) as
+    | { rate: number; source: string; fetched_at: string }
+    | undefined;
+  if (reverse && Number(reverse.rate) > 0) {
+    return { rate: 1 / Number(reverse.rate), source: `${reverse.source} (inverted)`, fetchedAt: reverse.fetched_at };
+  }
+  return null;
 }
 
 function storeRate(
@@ -97,7 +116,15 @@ function storeRate(
 }
 
 function rateAgeHours(fetchedAt: string): number {
-  const ageMs = Date.now() - new Date(fetchedAt.replace(' ', 'T') + 'Z').getTime();
+  // Timestamps arrive in two shapes: ISO with a zone ('...T17:45:22.224Z')
+  // from live fetches, and SQLite 'YYYY-MM-DD HH:MM:SS' from older rows.
+  // The old code blindly appended 'Z', which made ISO timestamps invalid
+  // ('...Z' + 'Z') — new Date() returned NaN, the age came out 0, and
+  // NO stored rate was ever stale, so the 24h threshold never fired.
+  let s = fetchedAt.trim();
+  if (!s.includes('T')) s = s.replace(' ', 'T');
+  if (!/[Zz]$/.test(s) && !/[+-]\d{2}:?\d{2}$/.test(s)) s += 'Z';
+  const ageMs = Date.now() - new Date(s).getTime();
   if (!Number.isFinite(ageMs) || ageMs < 0) return 0;
   return Math.round((ageMs / 3600000) * 10) / 10;
 }
@@ -202,12 +229,18 @@ export async function getExchangeRate(
   }
   const stored = getStoredRate(db, propertyId, fromU, toU);
   if (stored) {
+    // Stale means OLDER than the configured threshold (fx_stale_hours,
+    // default 24) — a rate fetched 5 minutes ago is NOT stale just because
+    // the live fetch failed. Previously this returned stale: true
+    // unconditionally, so every offline payment was blocked and the error
+    // message misstated the rule actually applied.
+    const ageHours = rateAgeHours(stored.fetchedAt);
     return {
       rate: stored.rate,
       source: stored.source,
       fetchedAt: stored.fetchedAt,
-      stale: true,
-      staleHours: rateAgeHours(stored.fetchedAt)
+      stale: ageHours > getFxStaleHours(db, propertyId),
+      staleHours: ageHours
     };
   }
   return { rate: null, source: '', fetchedAt: null, stale: true, unknown: true };
