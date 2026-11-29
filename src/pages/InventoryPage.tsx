@@ -3,6 +3,7 @@ import { Boxes, Plus, Truck } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
@@ -108,10 +109,15 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
     }
   };
 
+  // No scrolling: each table 8 rows per page, numbered pages.
+  const invPerPage = useViewportPerPage(8, 8, 6);
+  const balPager = usePagination(data?.balances.length || 0, invPerPage, data?.balances.length || 0);
+  const poPager = usePagination(data?.purchaseOrders.length || 0, invPerPage, data?.purchaseOrders.length || 0);
+
   if (!data) return <div className="p-4 text-xs text-slate-500">Loading...</div>;
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex items-center gap-2">
         <Boxes className="w-5 h-5 text-amber-500" />
         <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'المخازن والمشتريات والموردون' : 'Inventory & Procurement'}</h2>
@@ -181,7 +187,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {data.balances.map((b) => (
+              {paginate(data.balances, balPager.page, invPerPage).map((b) => (
                 <tr key={b.id}>
                   <td className="p-2">{b.warehouse_name_ar}</td>
                   <td className="p-2 font-semibold">{b.item_name_ar}</td>
@@ -191,6 +197,9 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               ))}
             </tbody>
           </table>
+          <div className="p-2 border-t border-slate-200 dark:border-slate-800">
+            <Pagination page={balPager.page} totalPages={balPager.totalPages} onPage={balPager.setPage} total={data.balances.length} perPage={invPerPage} lang={lang} />
+          </div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
@@ -205,7 +214,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {data.purchaseOrders.map((po) => (
+              {paginate(data.purchaseOrders, poPager.page, invPerPage).map((po) => (
                 <tr key={po.id}>
                   <td className="p-2 font-mono font-bold">{po.po_number}</td>
                   <td className="p-2">{po.supplier_name}</td>
@@ -223,6 +232,9 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               ))}
             </tbody>
           </table>
+          <div className="p-2 border-t border-slate-200 dark:border-slate-800">
+            <Pagination page={poPager.page} totalPages={poPager.totalPages} onPage={poPager.setPage} total={data.purchaseOrders.length} perPage={invPerPage} lang={lang} />
+          </div>
         </div>
       </div>
     </div>
