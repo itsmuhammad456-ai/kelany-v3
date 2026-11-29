@@ -462,6 +462,64 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('admin.users
   res.json({ ok: true });
 });
 
+// ===== ROLES & PERMISSIONS (manager decides, editable — not hard-coded) =====
+// The MANAGER has ALL permissions open by default (seed + migration
+// 012 backfill). From the Admin page the manager can tick permissions
+// on/off per role. Guard: nobody can remove 'admin.users' from their
+// OWN role — that would lock permission management itself away.
+authRouter.get('/admin/roles', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const roles = db.prepare('SELECT * FROM roles ORDER BY id ASC').all() as Array<{ id: number; code: string; name_ar: string; name_en: string }>;
+  const permissions = db.prepare('SELECT * FROM permissions ORDER BY module, code').all();
+  const links = db.prepare('SELECT role_id, permission_id FROM role_permissions').all() as Array<{ role_id: number; permission_id: number }>;
+  const byRole: Record<number, number[]> = {};
+  for (const l of links) {
+    (byRole[l.role_id] ||= []).push(l.permission_id);
+  }
+  res.json({ roles: roles.map((r) => ({ ...r, permissionIds: byRole[r.id] || [] })), permissions });
+});
+
+authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const roleId = Number(req.params.roleId);
+  const { permissionIds } = req.body || {};
+  if (!Array.isArray(permissionIds)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'permissionIds array is required' });
+    return;
+  }
+  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as { id: number; code: string } | undefined;
+  if (!role) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Role not found' });
+    return;
+  }
+  const valid = db.prepare('SELECT id, code FROM permissions').all() as Array<{ id: number; code: string }>;
+  const validIds = new Set(valid.map((p) => p.id));
+  const wanted = [...new Set(permissionIds.map((x: unknown) => Number(x)).filter((n: number) => validIds.has(n)))];
+  const adminUsersId = valid.find((p) => p.code === 'admin.users')?.id;
+  // Self-lockout guard: removing admin.users from your own role would
+  // make the permissions screen unreachable for you.
+  if (roleId === req.user!.roleId && adminUsersId && !wanted.includes(adminUsersId)) {
+    res.status(403).json({ error: 'SELF_LOCKOUT', message: 'لا يمكنك إزالة صلاحية إدارة المستخدمين من دورك أنت — ستحرم نفسك من إدارة الصلاحيات' });
+    return;
+  }
+  withTransaction(db, () => {
+    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
+    for (const pid of wanted) {
+      db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)').run(roleId, pid);
+    }
+    writeAuditLog(db, {
+      propertyId: req.user!.propertyId,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ROLE_PERMISSIONS_UPDATED',
+      entityType: 'ROLE',
+      entityId: roleId,
+      after: { roleCode: role.code, permissionCount: wanted.length }
+    });
+  });
+  res.json({ ok: true, permissionCount: wanted.length });
+});
+
 authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'), (req: AuthedRequest, res) => {
   const db = getDb();
   const logs = db
