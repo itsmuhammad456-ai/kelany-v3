@@ -4,7 +4,7 @@ import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import { getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry } from '../services/accountingService.ts';
-import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -195,6 +195,11 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       openTax: sum(open, 'tax_amount'),
       openTotal: sum(open, 'total_amount'),
       archivedTotal: sum(archived, 'total_amount'),
+      // Card totals for the Cards tab (like Muhammad's live buffet page):
+      // fbTotal = all F&B posted on this card, paid = approved net
+      // collections on the booking folio, folioDue = remaining on the folio.
+      fbTotal: roundMoney(sum(open, 'total_amount') + sum(archived, 'total_amount')),
+      paid: fin.netCollected,
       folioDue: fin.balanceDue,
       folioServicesTotal: fin.servicesTotal
     };
@@ -348,6 +353,21 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         | undefined;
       if (!bk) throw new Error('Valid bookingId required for ROOM_CHARGE');
       guestId = bk.primary_guest_id;
+      // Guest eligibility (strict, server-side): a buffet order may only
+      // be charged to a guest who is CHECKED_IN right now. A guest who is
+      // only CONFIRMED (booked, not yet arrived) or already CHECKED_OUT
+      // must never appear in the picker — and even a forged request is
+      // rejected here, not only hidden in the UI.
+      const inHouse = db.prepare("SELECT 1 AS ok FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' LIMIT 1").get(Number(bookingId)) as
+        | { ok: number }
+        | undefined;
+      if (!inHouse) {
+        throw new ReservationError(
+          'GUEST_NOT_CHECKED_IN',
+          'لا يمكن عمل طلب بوفيه لهذا النزيل: لم يتم تسجيل دخوله بعد أو أنه غادر الفندق — الطلبات متاحة فقط للنزلاء المسجل دخولهم حالياً',
+          409
+        );
+      }
     }
 
     const orderNumber = nextSequenceNumber(db, 'pos_orders', 'order_number', 'POS', pid);
