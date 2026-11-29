@@ -2,25 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CreditCard, Plus, Trash2, X, Banknote, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
+import { containerLabel, containersForCurrency, type ContainerOption } from '../../lib/containers';
 import { fmtMoney } from '../../i18n';
-
-export interface CashBoxOption {
-  id: number;
-  name_ar: string;
-  name_en: string;
-  box_type: string;
-  currency?: string;
-  /** Hierarchy (migration 011): null = main box, otherwise its parent. */
-  parent_box_id?: number | null;
-  department?: string;
-  provider?: string;
-  is_shared?: number;
-  /** Departments the box is linked to (shared wallets: several). */
-  departments?: Array<{ department: string; is_default: number }>;
-  /** Computed kind: provider ? 'WALLET' : box_type. There is no
-   *  box_type WALLET — a wallet is a BANK box with a provider. */
-  kind?: string;
-}
 
 interface PaymentPart {
   key: number;
@@ -28,7 +11,9 @@ interface PaymentPart {
   originalAmount: string;
   exchangeRate: string;
   paymentMethod: string;
-  cashBoxId: number;
+  /** The container the money lands in — the user picks a container,
+   *  never a cash box; the box is derived from it on the server. */
+  containerId: number;
   paymentDate: string;
   reference: string;
   notes: string;
@@ -99,7 +84,9 @@ interface MultiCurrencyPaymentModalProps {
   guestId?: number;
   stayId?: number;
   balanceDue: number;
-  cashBoxes: CashBoxOption[];
+  /** Cash containers to pay into (the user picks a container, never a
+   *  cash box — the box is derived from the container on the server). */
+  containers: ContainerOption[];
   /** User has the payments.fx_override permission — only then is manual rate edit allowed. */
   canOverrideFx?: boolean;
   onClose: () => void;
@@ -107,11 +94,17 @@ interface MultiCurrencyPaymentModalProps {
 }
 
 export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps> = ({
-  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, cashBoxes, canOverrideFx = false, onClose, onSuccess
+  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, canOverrideFx = false, onClose, onSuccess
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
-  const defaultBoxId = cashBoxes[0]?.id || 0;
+  /** First container a payment in `currency` may land in: same currency
+   *  as the payment, or the hotel base currency — nothing else is
+   *  offered (the server refuses any other currency with 409). */
+  const firstContainerFor = useCallback(
+    (currency: string) => containersForCurrency(containers, currency, baseCurrency)[0]?.id || 0,
+    [containers, baseCurrency]
+  );
 
   const [parts, setParts] = useState<PaymentPart[]>([]);
   const [currencies, setCurrencies] = useState<string[]>(FALLBACK_CURRENCIES);
@@ -139,12 +132,12 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     // unless the payment currency is the base currency.
     exchangeRate: currency === baseCurrency ? '1' : '',
     paymentMethod: 'CASH',
-    cashBoxId: defaultBoxId,
+    containerId: firstContainerFor(currency),
     paymentDate: todayStr,
     reference: '',
     notes: '',
     manualRate: false
-  }), [defaultBoxId, todayStr, baseCurrency]);
+  }), [firstContainerFor, todayStr, baseCurrency]);
 
   /**
    * Fetch both legs for one part: payment currency -> base (accounting)
@@ -277,7 +270,15 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   const updatePart = (key: number, field: keyof PaymentPart, value: string | number | boolean) => {
     if (field === 'currency') {
       const cur = String(value);
-      setParts(prev => prev.map(p => (p.key === key ? { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : '', manualRate: false } : p)));
+      setParts(prev => prev.map(p => {
+        if (p.key !== key) return p;
+        const next = { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : '', manualRate: false };
+        // The chosen container may be invalid in the new currency —
+        // re-pick the first container allowed for it.
+        const valid = containersForCurrency(containers, cur, baseCurrency).some(c => c.id === p.containerId);
+        if (!valid) next.containerId = firstContainerFor(cur);
+        return next;
+      }));
       void fetchRate(key, cur, finCur);
       return;
     }
@@ -346,7 +347,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     setError('');
     setResult(null);
     for (const p of parts) {
-      if (!p.cashBoxId) { setError(ar ? 'اختر الصندوق لكل دفعة' : 'Select cash box for each part'); return; }
+      if (!p.containerId) { setError(ar ? 'اختر الحاوية لكل دفعة' : 'Select a container for each part'); return; }
       if (partAccountingAmount(p) <= 0) { setError(ar ? 'أدخل مبلغاً صحيحاً لكل جزء' : 'Enter valid amount for each part'); return; }
       if (p.currency !== baseCurrency && !p.manualRate) {
         const info = fxInfo[p.key];
@@ -384,7 +385,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
             originalAmount: parseFloat(p.originalAmount) || 0,
             ...(p.currency !== baseCurrency && p.manualRate && canOverrideFx ? { exchangeRate: parseFloat(p.exchangeRate) || 1 } : {}),
             paymentMethod: p.paymentMethod,
-            cashBoxId: p.cashBoxId,
+            containerId: p.containerId,
             paymentDate: p.paymentDate,
             reference: p.reference,
             notes: p.notes
@@ -401,43 +402,6 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       setSubmitting(false);
     }
   };
-
-  /**
-   * Cash boxes grouped by parent for the destination select: each main
-   * box is an optgroup labelled "الخزينة الرئيسية — خزينة البوفيه"
-   * (parent — children), wallets are grouped separately and labelled
-   * محفظة. Boxes without hierarchy data fall back to one flat group.
-   */
-  const cashBoxGroups = (() => {
-    const kindOf = (b: CashBoxOption) => b.kind || (b.provider ? 'WALLET' : b.box_type);
-    const labelOf = (b: CashBoxOption) => {
-      const base = ar ? b.name_ar : b.name_en;
-      return kindOf(b) === 'WALLET' ? `${base} — ${ar ? 'محفظة' : 'Wallet'}` : base;
-    };
-    const roots = cashBoxes.filter((b) => b.parent_box_id === null || b.parent_box_id === undefined);
-    if (roots.length === 0) return [{ label: '', boxes: cashBoxes }];
-    const wallets = roots.filter((b) => kindOf(b) === 'WALLET');
-    const others = roots.filter((b) => kindOf(b) !== 'WALLET');
-    const groups: Array<{ label: string; boxes: CashBoxOption[] }> = [];
-    for (const root of others) {
-      const kids = cashBoxes.filter((b) => b.parent_box_id === root.id);
-      groups.push({
-        label: kids.length > 0 ? `${ar ? root.name_ar : root.name_en} — ${kids.map((k) => (ar ? k.name_ar : k.name_en)).join('، ')}` : labelOf(root),
-        boxes: [root, ...kids]
-      });
-    }
-    if (wallets.length > 0) {
-      groups.push({
-        label: ar ? 'المحافظ الإلكترونية (محفظة)' : 'E-Wallets (Wallet)',
-        boxes: [...wallets, ...cashBoxes.filter((b) => b.parent_box_id !== null && b.parent_box_id !== undefined && wallets.some((w) => w.id === b.parent_box_id))]
-      });
-    }
-    // Orphans (parent missing from the list) go in a catch-all group.
-    const grouped = new Set(groups.flatMap((g) => g.boxes.map((b) => b.id)));
-    const orphans = cashBoxes.filter((b) => !grouped.has(b.id));
-    if (orphans.length > 0) groups.push({ label: ar ? 'خزائن أخرى' : 'Other boxes', boxes: orphans });
-    return groups;
-  })();
 
   const finRow = (label: string, value: number, opts?: { bold?: boolean; color?: string; suffix?: string }) => (
     <div className="flex items-center justify-between py-1">
@@ -610,14 +574,13 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     </select>
                   </div>
                   <div>
-                    <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الصندوق / الخزينة' : 'Cash Box'}</label>
-                    <select value={p.cashBoxId} onChange={e => updatePart(p.key, 'cashBoxId', Number(e.target.value))} className="input py-1.5 text-xs">
-                      {cashBoxGroups.map((g) => g.label ? (
-                        <optgroup key={g.label} label={g.label}>
-                          {g.boxes.map(cb => <option key={cb.id} value={cb.id}>{cb.parent_box_id ? `— ${ar ? cb.name_ar : cb.name_en}` : (ar ? cb.name_ar : cb.name_en)}{cb.provider ? ` (${ar ? 'محفظة' : 'Wallet'})` : ''}</option>)}
-                        </optgroup>
-                      ) : (
-                        g.boxes.map(cb => <option key={cb.id} value={cb.id}>{ar ? cb.name_ar : cb.name_en}</option>)
+                    <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
+                    <select value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
+                      {containersForCurrency(containers, p.currency, baseCurrency).length === 0 && (
+                        <option value={0}>{ar ? 'لا توجد حاوية بهذه العملة' : 'No container in this currency'}</option>
+                      )}
+                      {containersForCurrency(containers, p.currency, baseCurrency).map(c => (
+                        <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
                       ))}
                     </select>
                   </div>
