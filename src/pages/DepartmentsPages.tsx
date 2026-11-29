@@ -4,6 +4,7 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 // Popup modal (the house style: management screens use popups, not inline forms).
 const PopupModal: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => (
@@ -174,6 +175,12 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
     groups.get(key)!.orders.push(o);
   }
 
+  // No scrolling: 2 guest groups per page (1 on mobile), numbered pages.
+  const groupList = [...groups.values()];
+  const laundryPerPage = useViewportPerPage(2, 2, 1);
+  const laundryPager = usePagination(groupList.length, laundryPerPage, statusFilter);
+  const pageGroups = paginate(groupList, laundryPager.page, laundryPerPage);
+
   const stepTime = (o: LaundryOrder, step: string): string | null => {
     if (step === 'RECEIVED') return o.created_at || o.received_date;
     if (step === 'PROCESSING') return o.processing_at;
@@ -188,7 +195,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   }, 0);
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Shirt className="w-5 h-5 text-amber-500" />
@@ -218,7 +225,8 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
         </div>
       )}
 
-      {[...groups.values()].map((g) => {
+      <div className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto lg:overflow-hidden flex flex-col gap-3">
+      {pageGroups.map((g) => {
         const pieces = g.orders.reduce((s, o) => s + o.items.reduce((a, it) => a + it.quantity, 0), 0);
         const total = g.orders.reduce((s, o) => s + o.total_amount, 0);
         return (
@@ -321,6 +329,9 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
           </div>
         );
       })}
+
+      <Pagination page={laundryPager.page} totalPages={laundryPager.totalPages} onPage={laundryPager.setPage} total={groupList.length} perPage={laundryPerPage} lang={lang} />
+      </div>
 
       {/* New laundry order — popup modal, multiple service rows */}
       {newModal && (
@@ -458,6 +469,9 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     });
   };
 
+  const tourPerPage = useViewportPerPage(10, 8, 6);
+  const tourPager = usePagination(bookings.length, tourPerPage, bookings.length);
+
   useEffect(() => {
     load();
   }, [refreshSignal]);
@@ -488,7 +502,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   };
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex items-center gap-2">
         <Compass className="w-5 h-5 text-amber-500" />
         <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'الرحلات والأنشطة السياحية' : 'Tours & Excursions'}</h2>
@@ -531,7 +545,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {bookings.map((b) => (
+            {paginate(bookings, tourPager.page, tourPerPage).map((b) => (
               <tr key={b.id}>
                 <td className="p-2.5 font-mono font-bold">{b.tour_booking_number}</td>
                 <td className="p-2.5 font-semibold">{b.tour_name_ar}</td>
@@ -545,6 +559,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           </tbody>
         </table>
       </div>
+      <Pagination page={tourPager.page} totalPages={tourPager.totalPages} onPage={tourPager.setPage} total={bookings.length} perPage={tourPerPage} lang={lang} />
     </div>
   );
 };
