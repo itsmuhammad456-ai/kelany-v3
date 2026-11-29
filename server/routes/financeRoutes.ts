@@ -574,6 +574,25 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       "UPDATE payments SET gateway_status = 'SETTLED', gateway_reference = COALESCE(NULLIF(?,''), gateway_reference), settled_at = datetime('now') WHERE id = ?"
     ).run(gatewayReference || '', p.id);
 
+    // Arabic audit on the payment itself, so the settlement shows in the
+    // booking's audit view.
+    const settleBk = p.booking_id
+      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(p.booking_id) as
+          | { booking_number: string }
+          | undefined)
+      : undefined;
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'PAYMENT_GATEWAY_SETTLED',
+      entityType: 'PAYMENT',
+      entityId: p.id,
+      entityLabel: p.payment_number,
+      messageAr: `تمت تسوية دفعة البطاقة ${p.payment_number} بقيمة ${p.amount} إلى خزينة ${bankBox.name_ar}${settleBk ? ` — الحجز ${settleBk.booking_number}` : ''}`,
+      after: { gatewayStatus: 'SETTLED', amount: p.amount, cashBoxId: bankBox.id }
+    });
+
     if (p.invoice_id) {
       const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(p.invoice_id) as
         | { id: number; total_amount: number; paid_amount: number }
