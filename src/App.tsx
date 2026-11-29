@@ -3,7 +3,7 @@ import type { HotelProperty, Lang, RouteKey, UserSession } from './types';
 import { apiFetch, getStoredToken, setStoredToken } from './lib/api';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
-import { DashboardPage } from './pages/DashboardPage';
+import { HomePage } from './pages/HomePage';
 import { ReservationsPage } from './pages/ReservationsPage';
 import { CalendarPage } from './pages/CalendarPage';
 import { FrontDeskPage } from './pages/FrontDeskPage';
@@ -25,11 +25,45 @@ export default function App() {
   const [property, setProperty] = useState<HotelProperty | null>(null);
   const [booting, setBooting] = useState(true);
   const [activeRoute, setActiveRoute] = useState<RouteKey>('dashboard');
+  // Open-pages tabs (persisted): the sidebar is gone, so opened sections
+  // live as browser-like tabs under the top bar.
+  const [openTabs, setOpenTabs] = useState<RouteKey[]>(() => {
+    try {
+      const raw = localStorage.getItem('kelany_tabs');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as string[];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
+      return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
+    } catch {
+      return [];
+    }
+  });
   const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [wsConnected, setWsConnected] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem('kelany_tabs', JSON.stringify(openTabs));
+  }, [openTabs]);
+
+  const navigate = (r: RouteKey) => {
+    setActiveRoute(r);
+    if (r !== 'dashboard') {
+      setOpenTabs((tabs) => (tabs.includes(r) ? tabs : [...tabs, r]));
+    }
+  };
+
+  const closeTab = (r: RouteKey) => {
+    setOpenTabs((tabs) => {
+      const next = tabs.filter((t) => t !== r);
+      if (activeRoute === r) {
+        setActiveRoute(next.length > 0 ? next[next.length - 1] : 'dashboard');
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     localStorage.setItem('kelany_lang', lang);
@@ -127,6 +161,7 @@ export default function App() {
     setStoredToken(token);
     setUser(u);
     setProperty(p);
+    setOpenTabs([]);
     setActiveRoute('dashboard');
   };
 
@@ -138,6 +173,7 @@ export default function App() {
     }
     setStoredToken(null);
     setUser(null);
+    setOpenTabs([]);
   };
 
   const handleInstallPwa = async () => {
@@ -169,16 +205,18 @@ export default function App() {
       user={user}
       property={property}
       activeRoute={activeRoute}
-      setActiveRoute={setActiveRoute}
+      openTabs={openTabs}
+      onNavigate={navigate}
+      onCloseTab={closeTab}
       onLogout={handleLogout}
       online={online}
       wsConnected={wsConnected}
       installPrompt={installPrompt}
       onInstallPwa={handleInstallPwa}
     >
-      {activeRoute === 'dashboard' && <DashboardPage lang={lang} property={property} onNavigate={setActiveRoute} refreshSignal={refreshSignal} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={setActiveRoute} />}
-      {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); setActiveRoute('reservations'); }} />}
+      {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
+      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} />}
+      {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} refreshSignal={refreshSignal} />}
       {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} />}
@@ -193,7 +231,7 @@ export default function App() {
       {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} />}
       {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={setActiveRoute} />}
+      {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
     </Layout>
   );
