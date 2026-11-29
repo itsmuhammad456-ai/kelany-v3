@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, BedDouble, ShoppingBag, AlertTriangle } from 'lucide-react';
+import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, BedDouble, ShoppingBag, AlertTriangle, Volume2, VolumeX, LayoutGrid } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -47,7 +47,7 @@ type PosCard = {
   bookingId: number; bookingNumber: string; guestNameAr: string; rooms: string[]; inHouse: boolean;
   orders: PosOrder[]; openOrders: PosOrder[]; archivedOrders: PosOrder[];
   openSubtotal: number; openDiscount: number; openTax: number; openTotal: number;
-  archivedTotal: number; folioDue: number; folioServicesTotal: number;
+  archivedTotal: number; fbTotal: number; paid: number; folioDue: number; folioServicesTotal: number;
 };
 type MenuCategory = { id: number; name_ar: string; name_en: string; sort_order: number };
 type MenuItem = {
@@ -55,7 +55,68 @@ type MenuItem = {
   meal_period: string; sale_price: number; cost_price: number;
   stock_available: number | null; low_stock?: boolean;
 };
+// ===== Beep sound (Web Audio, no audio file) =====
+// Short beep when an item is added / a barcode is scanned, a two-tone
+// beep when payment succeeds, a low warning beep when an item is out of
+// stock. Mute is persisted per cashier device in localStorage.
+const BEEP_MUTED_KEY = 'kelany-pos-beep-muted-v1';
+function playBeep(kind: 'add' | 'success' | 'warn', audioCtx: AudioContext | null, muted: boolean): AudioContext | null {
+  if (muted) return audioCtx;
+  try {
+    const ctx = audioCtx ?? new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+    const now = ctx.currentTime;
+    const tone = (freq: number, start: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.12, now + start);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + start);
+      osc.stop(now + start + dur + 0.02);
+    };
+    if (kind === 'add') tone(880, 0, 0.07);
+    else if (kind === 'success') { tone(880, 0, 0.09); tone(1318, 0.1, 0.12); }
+    else tone(220, 0, 0.18);
+    return ctx;
+  } catch {
+    return audioCtx;
+  }
+}
+
 type HeldDraft = { key: string; label: string; cart: Record<number, number>; discount: string; taxChecked: boolean };
+
+// Held drafts survive a page refresh on this cashier device: they are
+// saved in the browser (localStorage) under this key, and restored when
+// the cashier screen opens again. Nothing is posted to the folio or the
+// accounts until the cashier resumes a draft and submits it.
+const HELD_DRAFTS_KEY = 'kelany-pos-held-drafts-v1';
+function loadHeldDrafts(): HeldDraft[] {
+  try {
+    const raw = localStorage.getItem(HELD_DRAFTS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((d): d is Record<string, unknown> => !!d && typeof d === 'object')
+      .map((d) => ({
+        key: String(d.key || ''),
+        label: String(d.label || ''),
+        cart: Object.fromEntries(
+          Object.entries((d.cart as Record<string, unknown>) || {})
+            .map(([k, v]) => [Number(k), Number(v) || 0] as const)
+            .filter(([, v]) => v > 0)
+        ),
+        discount: String(d.discount || ''),
+        taxChecked: !!d.taxChecked,
+      }))
+      .filter((d) => d.key && Object.keys(d.cart).length > 0);
+  } catch {
+    return [];
+  }
+}
 type CashBoxLite = { id: number; code: string; name_ar: string; name_en: string; box_type: string; provider?: string; kind?: string; parent_box_id?: number | null; department?: string };
 
 const MEAL_PERIODS = ['ALL', 'BREAKFAST', 'LUNCH', 'DINNER', 'DRINKS'] as const;
@@ -81,12 +142,23 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<number | 'ALL'>('ALL');
   const [mealFilter, setMealFilter] = useState<string>('ALL');
-  const [tab, setTab] = useState<'cashier' | 'archive'>('cashier');
+  const [tab, setTab] = useState<'cards' | 'cashier' | 'archive'>('cards');
+  const [cardFilter, setCardFilter] = useState<'ALL' | 'ACTIVE' | 'PAID' | 'UNCOLLECTED'>('ALL');
+  const [beepMuted, setBeepMuted] = useState(() => {
+    try { return localStorage.getItem(BEEP_MUTED_KEY) === '1'; } catch { return false; }
+  });
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const beep = (kind: 'add' | 'success' | 'warn') => {
+    audioCtxRef.current = playBeep(kind, audioCtxRef.current, beepMuted);
+  };
+  useEffect(() => {
+    try { localStorage.setItem(BEEP_MUTED_KEY, beepMuted ? '1' : '0'); } catch { /* ignore */ }
+  }, [beepMuted]);
   const [activeKey, setActiveKey] = useState('walkin');
   const [carts, setCarts] = useState<Record<string, Record<number, number>>>({});
   const [discounts, setDiscounts] = useState<Record<string, string>>({});
   const [taxChecked, setTaxChecked] = useState<Record<string, boolean>>({});
-  const [held, setHeld] = useState<HeldDraft[]>([]);
+  const [held, setHeld] = useState<HeldDraft[]>(loadHeldDrafts);
   const [orderMode, setOrderMode] = useState<'ROOM' | 'HALL' | 'TAKEAWAY' | 'DELIVERY'>('ROOM');
   const [customerName, setCustomerName] = useState('');
   // Cash destination for direct-pay / walk-in orders (migration 011):
@@ -133,8 +205,40 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     load();
   }, [refreshSignal]);
 
+  // Persist held drafts on every change, so a refresh (or an accidental
+  // reload) no longer loses them. If storage is blocked or full, the
+  // drafts simply stay in memory for this session.
+  useEffect(() => {
+    try {
+      localStorage.setItem(HELD_DRAFTS_KEY, JSON.stringify(held));
+    } catch {
+      // ignore: held drafts remain in memory for this session
+    }
+  }, [held]);
+
   const openCards = cards.filter((c) => c.openOrders.length > 0 || c.inHouse);
   const archivedCards = cards.filter((c) => c.archivedOrders.length > 0 && c.openOrders.length === 0);
+  // Guest eligibility (strict, UI side): the room/guest picker lists ONLY
+  // guests who are CHECKED_IN right now. CONFIRMED-but-not-arrived and
+  // CHECKED_OUT guests never appear. The server enforces the same rule
+  // (GUEST_NOT_CHECKED_IN 409) — hiding them here is not the only guard.
+  const eligibleCards = cards.filter((c) => c.inHouse);
+  const cardStatus = (c: PosCard): 'ACTIVE' | 'PAID' | 'UNCOLLECTED' =>
+    c.folioDue <= 0.01 && c.fbTotal > 0 ? 'PAID' : c.inHouse ? 'ACTIVE' : 'UNCOLLECTED';
+  const filteredCards = cards.filter((c) => {
+    if (cardFilter === 'ALL') return true;
+    return cardStatus(c) === cardFilter;
+  });
+  const cardsTotal = cards.reduce((s, c) => s + c.fbTotal, 0);
+  const cardsUncollected = cards.reduce((s, c) => s + Math.max(c.folioDue, 0), 0);
+  // Card -> Order link: open the cashier tab with this room/guest already
+  // selected and its remaining balance visible before adding items.
+  const openOrderFor = (card: PosCard) => {
+    setActiveKey(`booking:${card.bookingId}`);
+    setOrderMode('ROOM');
+    setTab('cashier');
+    setMsg('');
+  };
   const isWalkIn = activeKey === 'walkin';
   const activeCard = !isWalkIn ? cards.find((c) => `booking:${c.bookingId}` === activeKey) : undefined;
   const cart = carts[activeKey] || {};
@@ -164,10 +268,26 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const setQty = (menuId: number, qty: number) => {
     const it = menu.find((m) => m.id === menuId);
     if (it && it.stock_available !== null && qty > it.stock_available) {
+      beep('warn');
       setMsg(ar ? `الكمية المتاحة من ${it.name_ar} هي ${it.stock_available} فقط` : `Only ${it.stock_available} of ${it.name_en} available`);
       return;
     }
+    const prev = cart[menuId] || 0;
     setCarts({ ...carts, [activeKey]: { ...cart, [menuId]: Math.max(0, qty) } });
+    if (qty > prev) beep('add');
+  };
+
+  // Barcode / code scan: Enter in the search box adds the item whose code
+  // matches exactly (or the single filtered result) and beeps.
+  const scanSearch = () => {
+    const q = search.trim().toLowerCase();
+    if (!q) return;
+    const exact = filteredMenu.find((it) => (it.code || '').toLowerCase() === q);
+    const hit = exact || (filteredMenu.length === 1 ? filteredMenu[0] : undefined);
+    if (hit) {
+      setQty(hit.id, (cart[hit.id] || 0) + 1);
+      setSearch('');
+    }
   };
 
   const submitOrder = async () => {
@@ -191,19 +311,25 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       setCarts({ ...carts, [activeKey]: {} });
       setDiscounts({ ...discounts, [activeKey]: '' });
       setTaxChecked({ ...taxChecked, [activeKey]: false });
+      beep('success');
       setMsg(
         isWalkIn
           ? `${ar ? 'تم تسجيل طلب العميل العام والدفع مباشرة:' : 'Walk-in order paid:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
           : `${ar ? 'تم ترحيل الطلب على حساب الغرفة وخصم مكونات الوصفة من المخزن:' : 'Order posted to room folio & inventory deducted:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
       );
-      load();
+      // Back to the Cards tab so the cashier sees the card with its new
+      // total / paid / remaining right after posting.
+      await load();
+      setTab(isWalkIn ? 'archive' : 'cards');
     } catch (err) {
+      beep('warn');
       setMsg((err as Error).message);
     }
   };
 
   // Hold (F9): keep the draft aside under the active card/guest and start
-  // a fresh draft. Held drafts live in this screen only; nothing is posted
+  // a fresh draft. Held drafts are saved in this browser (see
+  // HELD_DRAFTS_KEY) so a refresh no longer loses them; nothing is posted
   // to the folio or the accounts until the cashier resumes and submits it.
   const holdDraft = () => {
     if (cartEntries.length === 0) return;
@@ -293,10 +419,19 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             ref={searchRef}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={ar ? 'ابحث باسم الصنف أو الكود… (Ctrl+K)' : 'Search item name or code… (Ctrl+K)'}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); scanSearch(); } }}
+            placeholder={ar ? 'ابحث باسم الصنف أو الكود… (Ctrl+K) — أو امسح الباركود واضغط Enter' : 'Search item name or code… (Ctrl+K) — or scan a barcode and press Enter'}
             className="w-full ps-8 pe-2.5 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs"
           />
         </div>
+        <button
+          onClick={() => setBeepMuted(!beepMuted)}
+          title={beepMuted ? (ar ? 'تشغيل صوت البيب' : 'Unmute beep') : (ar ? 'كتم صوت البيب' : 'Mute beep')}
+          className="px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs font-bold flex items-center gap-1"
+        >
+          {beepMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+          {beepMuted ? (ar ? 'الصوت مكتوم' : 'Muted') : (ar ? 'البيب شغال' : 'Beep on')}
+        </button>
         <button
           onClick={() => { setActiveKey('walkin'); setOrderMode('TAKEAWAY'); setTab('cashier'); }}
           className="px-3 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 text-xs font-bold flex items-center gap-1"
@@ -317,13 +452,19 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">{msg}</div>}
 
-      {/* Cashier / Archive tabs */}
+      {/* Cards / Cashier / Archive tabs */}
       <div className="flex gap-2 text-xs font-bold">
+        <button
+          onClick={() => setTab('cards')}
+          className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'cards' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+        >
+          <LayoutGrid className="w-3.5 h-3.5" /> {ar ? 'الكروت' : 'Cards'} ({cards.length})
+        </button>
         <button
           onClick={() => setTab('cashier')}
           className={`px-3 py-1.5 rounded-full border ${tab === 'cashier' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
         >
-          {ar ? 'الكاشير' : 'Cashier'}
+          {ar ? 'الطلب / الكاشير' : 'Order / Cashier'}
         </button>
         <button
           onClick={() => setTab('archive')}
@@ -333,7 +474,126 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         </button>
       </div>
 
-      {tab === 'cashier' ? (
+      {tab === 'cards' ? (
+        /* ===== Cards tab: one card per room/guest, like Muhammad's live
+           buffet page (kelany.vercel.app/buffet) ===== */
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
+              <div className="text-slate-500 font-bold">{ar ? 'سجل الطلبات (بطاقات)' : 'Cards'}</div>
+              <div className="text-lg font-extrabold">{cards.length}</div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
+              <div className="text-slate-500 font-bold">{ar ? 'غرف مفتوحة' : 'Open rooms'}</div>
+              <div className="text-lg font-extrabold">{openCards.length}</div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
+              <div className="text-slate-500 font-bold">{ar ? 'إجمالي الظاهر (بوفيه)' : 'Shown F&B total'}</div>
+              <div className="text-lg font-extrabold">{fmtMoney(cardsTotal, cur)}</div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
+              <div className="text-slate-500 font-bold">{ar ? 'غير محصل (متبقي الفوليو)' : 'Uncollected (folio due)'}</div>
+              <div className="text-lg font-extrabold text-red-600">{fmtMoney(cardsUncollected, cur)}</div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+            {(['ALL', 'ACTIVE', 'PAID', 'UNCOLLECTED'] as const).map((f) => (
+              <button
+                key={f}
+                onClick={() => setCardFilter(f)}
+                className={`px-3 py-1.5 rounded-full border ${cardFilter === f ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+              >
+                {f === 'ALL' ? (ar ? 'الكل' : 'All') : f === 'ACTIVE' ? (ar ? 'نشط' : 'Active') : f === 'PAID' ? (ar ? 'مدفوع' : 'Paid') : (ar ? 'غير محصل' : 'Uncollected')}
+              </button>
+            ))}
+            <span className="text-slate-500 font-normal">
+              {ar ? 'تظهر فقط بطاقات النزلاء — والطلب الجديد متاح للنزيل المسجل دخوله فقط.' : 'Guest cards only — new orders are for checked-in guests only.'}
+            </span>
+          </div>
+
+          {filteredCards.length === 0 && (
+            <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
+              {ar ? 'لا توجد بطاقات مطابقة — لا يوجد نزيل مسجل دخوله حالياً أو لا توجد طلبات بوفيه بعد' : 'No matching cards — no checked-in guest or no buffet orders yet'}
+            </div>
+          )}
+          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {filteredCards.map((c) => {
+              const st = cardStatus(c);
+              return (
+                <div key={c.bookingId} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-extrabold text-sm flex items-center gap-1.5">
+                        <BedDouble className="w-4 h-4 text-amber-500" />
+                        {ar ? 'غرفة' : 'Room'} {c.rooms.join('، ') || '—'} — {c.guestNameAr}
+                      </div>
+                      <div className="text-slate-500">{c.bookingNumber}{c.inHouse ? '' : (ar ? ' • غادر الفندق' : ' • Checked out')}</div>
+                    </div>
+                    <span className={`px-2 py-1 rounded-full font-bold ${
+                      st === 'PAID' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200'
+                      : st === 'ACTIVE' ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200'
+                      : 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200'
+                    }`}>
+                      {st === 'PAID' ? (ar ? 'مدفوع' : 'Paid') : st === 'ACTIVE' ? (ar ? 'فاتورة مفتوحة' : 'Open invoice') : (ar ? 'غير محصل' : 'Uncollected')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                      <div className="text-slate-500">{ar ? 'إجمالي الفاتورة' : 'Invoice total'}</div>
+                      <div className="font-extrabold text-sm">{fmtMoney(c.fbTotal, cur)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
+                      <div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div>
+                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(c.paid, cur)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20">
+                      <div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div>
+                      <div className="font-extrabold text-sm text-amber-700 dark:text-amber-300">{fmtMoney(c.folioDue, cur)}</div>
+                    </div>
+                  </div>
+                  {c.openOrders.length > 0 && (
+                    <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+                      <div className="font-bold">{ar ? 'ملخص الأصناف:' : 'Items summary:'}</div>
+                      {c.openOrders.map((o) => (
+                        <div key={o.id} className="flex justify-between">
+                          <span>{o.order_number} — {o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</span>
+                          <b>{fmtMoney(o.total_amount, cur)}</b>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {c.folioDue > 0 && (
+                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200">
+                      {ar
+                        ? `هذه الفاتورة عليها تحصيل جزئي — المتبقي الحالي على حساب النزيل هو ${fmtMoney(c.folioDue, cur)}.`
+                        : `Partially collected — remaining on the guest folio is ${fmtMoney(c.folioDue, cur)}.`}
+                    </div>
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => openOrderFor(c)}
+                      disabled={!c.inHouse}
+                      title={!c.inHouse ? (ar ? 'النزيل غادر — لا يمكن عمل طلب جديد' : 'Guest checked out — no new orders') : ''}
+                      className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1 disabled:opacity-40"
+                    >
+                      <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
+                    </button>
+                    {c.openOrders.length > 0 && (
+                      <button
+                        onClick={() => setCardModal({ kind: 'close', card: c })}
+                        className="px-3 py-2 rounded-lg bg-slate-800 text-white font-bold"
+                      >
+                        {ar ? 'إغلاق البطاقة' : 'Close Card'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : tab === 'cashier' ? (
         <div className="flex flex-col lg:flex-row gap-3 items-start">
           {/* ===== Right sidebar (first in RTL): categories ===== */}
           <aside className="w-full lg:w-48 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-2.5 space-y-1.5 text-xs order-1">
@@ -412,9 +672,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               )}
             </div>
 
-            {/* Room cards strip under the grid */}
+            {/* Room cards strip under the grid — ONLY checked-in guests
+                (eligible for new orders). CONFIRMED-not-arrived and
+                CHECKED_OUT guests never appear here. */}
             <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-              {openCards.map((c) => (
+              {eligibleCards.map((c) => (
                 <button
                   key={c.bookingId}
                   onClick={() => { setActiveKey(`booking:${c.bookingId}`); setOrderMode('ROOM'); }}
@@ -458,6 +720,30 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <ShoppingBag className="w-4 h-4 text-amber-500" />
               {isWalkIn ? (ar ? 'بطاقة عميل عام' : 'Walk-in Card') : `${ar ? 'بطاقة الغرفة' : 'Room Card'} ${activeCard?.rooms.join('، ') || ''}`}
             </div>
+            {/* Guest picker: ONLY checked-in guests + walk-in. A guest who
+                is only CONFIRMED or already CHECKED_OUT is not listed. */}
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل' : 'Choose room / guest'}</span>
+              <select
+                value={activeKey}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setActiveKey(v);
+                  setOrderMode(v === 'walkin' ? 'TAKEAWAY' : 'ROOM');
+                }}
+                className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              >
+                {eligibleCards.map((c) => (
+                  <option key={c.bookingId} value={`booking:${c.bookingId}`}>
+                    {ar ? 'غرفة' : 'Room'} {c.rooms.join('، ')} • {c.guestNameAr} ({c.bookingNumber}) — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.folioDue, cur)}
+                  </option>
+                ))}
+                <option value="walkin">{ar ? 'عميل عام (بدون غرفة)' : 'Walk-in (no room)'}</option>
+              </select>
+              <span className="text-[11px] text-slate-500 block mt-1">
+                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed.'}
+              </span>
+            </label>
             {activeCard && (
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                 <div className="flex justify-between"><span>{ar ? 'النزيل' : 'Guest'}</span><b>{activeCard.guestNameAr}</b></div>
