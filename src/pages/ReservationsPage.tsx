@@ -17,6 +17,7 @@ import { MultiCurrencyPaymentModal } from '../components/reservations/MultiCurre
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 interface ReservationsPageProps {
   lang: Lang;
@@ -169,6 +170,21 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     return list;
   }, [bookings, quickKpiFilter, sortBy, todayStr]);
 
+  // No scrolling: numbered pages. Cards view shows 4 booking cards
+  // (one row), table view 8 rows; groups 4 per page. Smaller on mobile.
+  const cardsPerPage = useViewportPerPage(4, 4, 2);
+  const tablePerPage = useViewportPerPage(8, 8, 6);
+  const groupsPerPage = useViewportPerPage(4, 4, 2);
+  const bookingsPerPage = viewMode === 'cards' ? cardsPerPage : tablePerPage;
+  const bookingsPager = usePagination(
+    visibleBookings.length,
+    bookingsPerPage,
+    [tab, quickKpiFilter, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode].join('|')
+  );
+  const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
+  const groupsPager = usePagination(groups.length, groupsPerPage, groups.length);
+  const pageGroups = paginate(groups, groupsPager.page, 4);
+
   const openStayAction = (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => {
     setStayModal({ booking, stay, action });
     setEditIn(stay.check_in_date);
@@ -222,7 +238,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -259,18 +275,21 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       </div>
 
       {tab === 'groups' ? (
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
         <GroupsView
           lang={lang}
           currency={cur}
-          groups={groups}
+          groups={pageGroups}
           corporateAccounts={meta.corporateAccounts}
           user={user}
           onRefresh={() => { loadGroups(); loadBookings(); }}
           onOpenBooking={(bid) => setDetailsBookingId(bid)}
           onCreateBookingForGroup={(gid) => { setWizardGroupId(gid); setWizardOpen(true); }}
         />
+        <Pagination page={groupsPager.page} totalPages={groupsPager.totalPages} onPage={groupsPager.setPage} total={groups.length} perPage={groupsPerPage} lang={lang} />
+        </div>
       ) : (
-        <>
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
           {/* 6 KPI Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {kpiCards.map(k => {
@@ -365,8 +384,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               {ar ? 'لا توجد حجوزات مطابقة لمعايير البحث' : 'No matching reservations found'}
             </div>
           ) : viewMode === 'cards' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
-              {visibleBookings.map(b => (
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+              {pageBookings.map(b => (
                 <BookingCard
                   key={b.id}
                   booking={b}
@@ -397,7 +416,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {visibleBookings.map(b => {
+                  {pageBookings.map(b => {
                     const sm = BOOKING_STATUS_META[b.status] || BOOKING_STATUS_META.CONFIRMED;
                     const tot = getBookingTotal(b);
                     return (
@@ -424,7 +443,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               </table>
             </div>
           )}
-        </>
+          <Pagination page={bookingsPager.page} totalPages={bookingsPager.totalPages} onPage={bookingsPager.setPage} total={visibleBookings.length} perPage={bookingsPerPage} lang={lang} />
+        </div>
       )}
 
       {/* Details Drawer */}
