@@ -267,6 +267,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '2301', name_ar: 'تأمينات وعربون النزلاء', name_en: 'Guest Deposits', type: 'LIABILITY', postable: 1, role: 'GUEST_DEPOSITS' },
       { code: '3000', name_ar: 'حقوق الملكية', name_en: 'Equity', type: 'EQUITY', postable: 0, role: '' },
       { code: '3101', name_ar: 'رأس المال والأرصدة الافتتاحية', name_en: 'Opening Capital', type: 'EQUITY', postable: 1, role: 'CAPITAL' },
+      { code: '3201', name_ar: 'مسحوبات الأرباح', name_en: 'Owner Drawings / Profit Withdrawals', type: 'EQUITY', postable: 1, role: 'OWNER_DRAWINGS' },
       { code: '4000', name_ar: 'الإيرادات', name_en: 'Revenues', type: 'REVENUE', postable: 0, role: '' },
       { code: '4101', name_ar: 'إيرادات الغرف والإقامة', name_en: 'Room Revenue', type: 'REVENUE', postable: 1, role: 'REV_ROOM' },
       { code: '4201', name_ar: 'إيرادات البوفيه والمطعم', name_en: 'F&B Revenue', type: 'REVENUE', postable: 1, role: 'REV_FB' },
@@ -339,6 +340,40 @@ export function seedDatabase(db: DatabaseSync): void {
         db.prepare('INSERT INTO cash_box_departments (property_id, cash_box_id, department, is_default) VALUES (?, ?, ?, ?)').run(
           propertyId, boxId, dept, isDefault
         );
+      }
+    }
+
+    // Cash containers (migration 015): one container per cash box,
+    // carrying the box's balance, currency and GL account. The shared
+    // InstaPay wallet becomes ONE shared container linked to the boxes
+    // of the departments it serves (FRONT_DESK→CB-FD, FB→CB-FB) — its
+    // 20,000 is counted once in totals, not once per department.
+    // A container's live balance mirrors its primary box, so every
+    // existing flow that moves a box balance moves the container too.
+    const deptBoxCode: Record<string, string> = { FRONT_DESK: 'CB-FD', FB: 'CB-FB', LAUNDRY: 'CB-LAUNDRY', ADMIN: 'CB-MAIN' };
+    for (const cb of cashBoxes) {
+      const boxId = cashBoxIds[cb.code];
+      const kind = cb.provider === 'INSTAPAY' ? 'INSTAPAY' : cb.provider ? 'WALLET' : cb.type === 'BANK' ? 'BANK' : cb.type === 'POS_SETTLEMENT' ? 'OTHER' : 'CASH';
+      const res = db.prepare(`
+        INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
+        VALUES (?, ?, ?, ?, ?, 'EGP', ?, ?, ?, ?, ?, '', ?, 1)
+      `).run(propertyId, `CNT-${cb.code}`, cb.name_ar, cb.name_en, kind, coaIds[cb.acc], cb.open, cb.open, boxId, cb.provider, cb.shared);
+      const containerId = Number(res.lastInsertRowid);
+      const linkBoxIds = new Set<number>([boxId]);
+      if (cb.shared) {
+        for (const [dept] of cb.links) {
+          const target = deptBoxCode[dept] ? cashBoxIds[deptBoxCode[dept]] : undefined;
+          if (target) linkBoxIds.add(target);
+        }
+      }
+      for (const linkBoxId of linkBoxIds) {
+        db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(propertyId, linkBoxId, containerId);
+      }
+      if (cb.open > 0) {
+        db.prepare(`
+          INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description)
+          VALUES (?, ?, ?, 'OPENING', ?, ?, ?, 'EGP', ?)
+        `).run(propertyId, containerId, boxId, cb.open, cb.open, cb.open, `رصيد افتتاحي — حاوية ${cb.name_ar} (CNT-${cb.code})`);
       }
     }
 
