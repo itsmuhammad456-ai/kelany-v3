@@ -91,7 +91,7 @@ interface EditPreview {
   currency: string;
   old: { totalAmount: number; balanceDue: number; grossTotal: number; discountAmount: number };
   new: {
-    nights: number; roomsSubtotal: number; taxAmount: number; serviceChargeAmount: number;
+    nights: number; roomsSubtotal: number; taxAmount: number; serviceChargeAmount: number; cityTaxAmount?: number;
     halfDayTotal: number; servicesTotal: number; grossTotal: number; discountAmount: number;
     totalAmount: number; netCollected: number; balanceDue: number; overpayment: number;
     depositExpected: number; depositExceedsTotal: boolean;
@@ -682,6 +682,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                       {preview.new.servicesTotal > 0 && <div className="flex items-center justify-between"><span>{ar ? 'الخدمات' : 'Services'}</span><span>{fmtMoney(preview.new.servicesTotal, preview.currency)}</span></div>}
                       {preview.new.taxAmount > 0 && <div className="flex items-center justify-between"><span>{ar ? 'الضريبة' : 'Tax'}</span><span>{fmtMoney(preview.new.taxAmount, preview.currency)}</span></div>}
                       {preview.new.serviceChargeAmount > 0 && <div className="flex items-center justify-between"><span>{ar ? 'رسوم الخدمة' : 'Service charge'}</span><span>{fmtMoney(preview.new.serviceChargeAmount, preview.currency)}</span></div>}
+                      {(preview.new.cityTaxAmount || 0) > 0 && <div className="flex items-center justify-between"><span>{ar ? 'ضريبة المدينة' : 'City tax'}</span><span>{fmtMoney(preview.new.cityTaxAmount || 0, preview.currency)}</span></div>}
                       {preview.new.discountAmount > 0 && <div className="flex items-center justify-between"><span className="text-emerald-600">{ar ? 'الخصم' : 'Discount'}</span><span className="text-emerald-600">−{fmtMoney(preview.new.discountAmount, preview.currency)}</span></div>}
                       <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-100"><span>{ar ? 'المستحق بعد التعديل' : 'Balance due after edit'}</span><span>{fmtMoney(preview.new.balanceDue, preview.currency)}</span></div>
                       <div className="flex items-center justify-between"><span>{ar ? 'المدفوع المعتمد (لا يتغير)' : 'Approved paid (unchanged)'}</span><span>{fmtMoney(preview.new.netCollected, preview.currency)}</span></div>
