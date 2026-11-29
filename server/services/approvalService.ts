@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -452,6 +453,7 @@ function executeApprovedOperation(
           supplier_id: number | null;
           invoice_id: number | null;
           cash_box_id: number;
+          container_id: number | null;
           payment_method: string;
           amount: number;
           currency: string | null;
@@ -473,6 +475,14 @@ function executeApprovedOperation(
       throw new ApprovalError('CASH_BOX_MISSING', 'Cash box not found', 404);
     }
 
+    // The payment was recorded against a CONTAINER (the box is derived
+    // from it). Settlement moves the container's balance and posts the
+    // journal on the container's own GL account.
+    const container = payment.container_id
+      ? getContainerOrThrow(db, propertyId, payment.container_id)
+      : null;
+    const cashAccountId = container ? container.account_id : cashBox.account_id;
+
     const isCardNeedingGateway = payment.payment_method === 'CARD' && requireGatewayForCard && payment.direction === 'INBOUND';
     const receiptNumber = nextSequenceNumber(db, 'payments', 'receipt_number', 'RCP', propertyId);
 
@@ -486,16 +496,16 @@ function executeApprovedOperation(
         // Card payment approved by manager, held in Card Clearing until gateway settles!
         debitAccId = getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
       } else {
-        debitAccId = cashBox.account_id;
+        debitAccId = cashAccountId;
       }
       creditAccId = guestArId;
     } else if (payment.direction === 'REFUND') {
       debitAccId = guestArId;
-      creditAccId = cashBox.account_id;
+      creditAccId = cashAccountId;
     } else {
       // OUTBOUND expense
       debitAccId = Number(payload.expenseAccountId || getAccountIdByRole(db, propertyId, 'EXP_MAINTENANCE'));
-      creditAccId = cashBox.account_id;
+      creditAccId = cashAccountId;
     }
 
     const je = postJournalEntry(db, {
@@ -535,45 +545,64 @@ function executeApprovedOperation(
     // currencies is the screenshot bug again. (The journal entry
     // above stays in base currency: the GL is base-denominated.)
     if (!isCardNeedingGateway) {
-      const baseCurrency = getBaseCurrency(db, propertyId);
-      const boxCurrency = String(cashBox.currency || baseCurrency).toUpperCase();
-      let boxAmount: number;
-      if (boxCurrency === baseCurrency.toUpperCase()) {
-        boxAmount = payment.amount;
-      } else if (payment.currency && boxCurrency === String(payment.currency).toUpperCase()) {
-        boxAmount = roundMoney(Number(payment.original_amount ?? payment.amount));
+      if (container) {
+        // The container's amount is expressed in the container's own
+        // currency (the base amount, or the original amount for a
+        // foreign-currency container). applyContainerDelta also moves
+        // the primary box for mirror containers, so legacy box totals
+        // stay in sync.
+        const containerAmount = containerAmountForPayment(db, propertyId, container, payment);
+        const signed = payment.direction === 'INBOUND' ? containerAmount : -containerAmount;
+        applyContainerDelta(db, propertyId, container, signed, {
+          txType: payment.direction === 'INBOUND' ? 'DEPOSIT' : 'WITHDRAWAL',
+          boxTxType: payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
+          description: `${receiptNumber} - ${payment.payment_number}`,
+          journalEntryId: je.id,
+          userId: approver.id,
+          referenceType: 'PAYMENT',
+          referenceId: String(payment.id)
+        });
       } else {
-        throw new AccountingError(
-          'CURRENCY_MISMATCH',
-          `لا يمكن تحصيل دفعة ${payment.payment_number} (${payment.currency || baseCurrency}) من/إلى خزينة ${cashBox.name_ar} (${cashBox.currency}) — اختر خزينة بنفس عملة الدفعة أو بالعملة الأساسية (${baseCurrency})`,
-          409
+        const baseCurrency = getBaseCurrency(db, propertyId);
+        const boxCurrency = String(cashBox.currency || baseCurrency).toUpperCase();
+        let boxAmount: number;
+        if (boxCurrency === baseCurrency.toUpperCase()) {
+          boxAmount = payment.amount;
+        } else if (payment.currency && boxCurrency === String(payment.currency).toUpperCase()) {
+          boxAmount = roundMoney(Number(payment.original_amount ?? payment.amount));
+        } else {
+          throw new AccountingError(
+            'CURRENCY_MISMATCH',
+            `لا يمكن تحصيل دفعة ${payment.payment_number} (${payment.currency || baseCurrency}) من/إلى خزينة ${cashBox.name_ar} (${cashBox.currency}) — اختر خزينة بنفس عملة الدفعة أو بالعملة الأساسية (${baseCurrency})`,
+            409
+          );
+        }
+        const signed = payment.direction === 'INBOUND' ? boxAmount : -boxAmount;
+        const newBalance = roundMoney(cashBox.current_balance + signed);
+        if (newBalance < 0) {
+          throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${cashBox.name_ar}`, 409);
+        }
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, cashBox.id);
+        db.prepare(
+          `INSERT INTO cash_box_transactions (
+            property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
+            payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PAYMENT', ?, ?, ?, ?, ?)`
+        ).run(
+          propertyId,
+          cashBox.id,
+          payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
+          boxAmount,
+          signed,
+          newBalance,
+          payment.payment_method,
+          String(payment.id),
+          `${receiptNumber} - ${payment.payment_number}`,
+          je.id,
+          reqRow.requested_by,
+          approver.id
         );
       }
-      const signed = payment.direction === 'INBOUND' ? boxAmount : -boxAmount;
-      const newBalance = roundMoney(cashBox.current_balance + signed);
-      if (newBalance < 0) {
-        throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${cashBox.name_ar}`, 409);
-      }
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, cashBox.id);
-      db.prepare(
-        `INSERT INTO cash_box_transactions (
-          property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
-          payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PAYMENT', ?, ?, ?, ?, ?)`
-      ).run(
-        propertyId,
-        cashBox.id,
-        payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
-        boxAmount,
-        signed,
-        newBalance,
-        payment.payment_method,
-        String(payment.id),
-        `${receiptNumber} - ${payment.payment_number}`,
-        je.id,
-        reqRow.requested_by,
-        approver.id
-      );
     }
 
     const gatewayStatus = isCardNeedingGateway ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE';
