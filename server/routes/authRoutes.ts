@@ -6,6 +6,9 @@ import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword 
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
+import { getBaseCurrency, getStoredRate } from '../services/fxService.ts';
+import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 
 export const authRouter = Router();
 
@@ -180,15 +183,26 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
       .get(pid) as { cnt: number }
   ).cnt;
 
-  const receivables = (
-    db
-      .prepare(
-        `SELECT
-           COALESCE((SELECT SUM(total_amount) FROM folio_charges WHERE property_id = ? AND status = 'POSTED'), 0) -
-           COALESCE((SELECT SUM(amount) FROM payments WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'), 0) AS due`
-      )
-      .get(pid, pid) as { due: number }
-  ).due;
+  // Receivables = what guests still owe, in the BASE currency. The old
+  // query subtracted base-currency payments 1:1 from folio totals that
+  // are each in their booking's currency (the screenshot bug at hotel
+  // level: a USD 6,048 folio minus EGP 6,045 paid showed 3 due), and
+  // it ignored planned room amounts and refunds. Computed booking by
+  // booking with the same summary the Reservations page uses, each due
+  // converted to base at the latest stored rate.
+  const receivablesBase = getBaseCurrency(db, pid);
+  let receivables = 0;
+  {
+    const dashBookings = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
+    for (const b of dashBookings) {
+      const due = Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue);
+      const rate =
+        String(b.currency || receivablesBase).toUpperCase() === receivablesBase.toUpperCase()
+          ? 1
+          : (getStoredRate(db, pid, String(b.currency), receivablesBase)?.rate ?? 1);
+      receivables = roundMoney(receivables + due * rate);
+    }
+  }
 
   const fbSalesMonth = (
     db
@@ -208,11 +222,10 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
       .get(pid, monthPrefix) as { amt: number }
   ).amt;
 
-  const cashTotal = (
-    db
-      .prepare('SELECT COALESCE(SUM(current_balance), 0) AS amt FROM cash_boxes WHERE property_id = ? AND is_active = 1')
-      .get(pid) as { amt: number }
-  ).amt;
+  // Cash on hand, in the base currency: shared wallets counted once,
+  // foreign boxes converted at the latest stored rate (the old plain
+  // SUM added a USD box's dollars 1:1 to EGP boxes).
+  const cashTotal = computeCashTotals(enrichCashBoxes(db, pid), getBaseCurrency(db, pid)).grand_total;
 
   const inventoryValue = (
     db
