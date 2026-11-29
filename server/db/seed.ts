@@ -256,6 +256,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1201', name_ar: 'ذمم النزلاء (Guest Ledger)', name_en: 'Guest Accounts Receivable', type: 'ASSET', postable: 1, role: 'GUEST_AR' },
       { code: '1202', name_ar: 'ذمم الشركات (City Ledger)', name_en: 'Corporate Receivable', type: 'ASSET', postable: 1, role: 'CORPORATE_AR' },
       { code: '1203', name_ar: 'ذمم الموظفين (بوفيه)', name_en: 'Staff Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'STAFF_AR' },
+      { code: '1204', name_ar: 'ذمم عملاء البوفيه الآجلين', name_en: 'Credit Customer Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'CREDIT_AR' },
       { code: '1301', name_ar: 'المخزون السلعي والغذائي', name_en: 'Inventory Asset', type: 'ASSET', postable: 1, role: 'INVENTORY' },
       { code: '2000', name_ar: 'الالتزامات', name_en: 'Liabilities', type: 'LIABILITY', postable: 0, role: '' },
       { code: '2101', name_ar: 'ذمم الموردين', name_en: 'Accounts Payable', type: 'LIABILITY', postable: 1, role: 'SUPPLIER_AP' },
