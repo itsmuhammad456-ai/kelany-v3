@@ -11,6 +11,7 @@ import { migration010 } from './010_pos_cards_laundry_pipeline.ts';
 import { migration011 } from './011_cashbox_hierarchy.ts';
 import { migration012 } from './012_buffet_expanded.ts';
 import { migration013 } from './013_credit_customers.ts';
+import { migration014 } from './014_city_tax_no_show.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -25,5 +26,6 @@ export const ALL_MIGRATIONS = [
   migration010,
   migration011,
   migration012,
-  migration013
+  migration013,
+  migration014
 ];
