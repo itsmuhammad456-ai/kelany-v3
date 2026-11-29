@@ -15,6 +15,14 @@ import {
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import {
+  applyContainerDelta,
+  assertContainerCurrency,
+  containerLiveBalance,
+  getContainerOrThrow,
+  resolveCashTarget,
+  type ContainerRow
+} from '../services/cashContainerService.ts';
 import { getEnabledPaymentMethods } from '../services/settingsService.ts';
 import {
   convertAmount,
@@ -222,18 +230,24 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
     throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
   }
-  const cashBoxId = Number(b.cashBoxId);
-  const cb = db.prepare('SELECT id, currency, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid) as
-    | { id: number; currency: string; name_ar: string }
-    | undefined;
-  if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  // The user picks a CONTAINER, never a cash box: the box is derived
+  // from the container (primary_box_id). Old callers that still send
+  // cashBoxId keep working — the box's default (mirror) container is
+  // resolved for them.
+  const target = resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId });
+  if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
+  const container = target.container;
+  const cb = target.box;
+  const cashBoxId = cb.id;
   // Cross-currency cashbox payments are refused at RECORD time (the
   // approval step already refuses them, but a pending payment in the
   // wrong box still pollutes pending totals and the booking's due).
-  // Same rule as cashbox transfers: the box must be in the base
+  // Same rule as cashbox transfers: the container must be in the base
   // currency (payment converted to base) or in the payment currency
   // itself — never a third currency, and never 1:1 across currencies.
-  {
+  if (container) {
+    assertContainerCurrency(db, pid, container, fx.currency);
+  } else {
     const baseCurrency = getBaseCurrency(db, pid);
     const boxCurrency = String(cb.currency || baseCurrency).toUpperCase();
     const payCurrency = String(fx.currency || baseCurrency).toUpperCase();
@@ -270,11 +284,11 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     .prepare(
       `INSERT INTO payments (
         property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
-        cash_box_id, payment_method, amount, currency, original_amount, exchange_rate,
+        cash_box_id, container_id, payment_method, amount, currency, original_amount, exchange_rate,
         exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
         amount_booking_currency, booking_currency,
         status, gateway_status, gateway_reference, notes, recorded_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -286,6 +300,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       b.supplierId ? Number(b.supplierId) : null,
       b.invoiceId ? Number(b.invoiceId) : null,
       cashBoxId,
+      container ? container.id : null,
       String(b.paymentMethod || 'CASH'),
       amount,
       fx.currency,
@@ -320,6 +335,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     payload: {
       paymentId,
       direction,
+      containerId: container ? container.id : null,
       expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null
     },
     requestedBy: user.id
@@ -336,7 +352,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     entityType: 'PAYMENT',
     entityId: paymentId,
     entityLabel: paymentNumber,
-    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base} = ${fx.bookingAmount} ${fx.bookingCurrency}) للحجز ${bookingRow?.booking_number || '—'} — بانتظار الاعتماد`,
+    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base} = ${fx.bookingAmount} ${fx.bookingCurrency}) للحجز ${bookingRow?.booking_number || '—'}${container ? ` — إلى حاوية ${container.name_ar}` : ''} — بانتظار الاعتماد`,
     after: { paymentNumber, amount, originalAmount: fx.originalAmount, currency: fx.currency, exchangeRate: fx.exchangeRate, status: 'PENDING_APPROVAL', approvalId: approval.id }
   });
 
@@ -348,6 +364,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     status: 'PENDING_APPROVAL',
     approvalRequestId: approval.id,
     approvalRequestNumber: approval.requestNumber,
+    containerId: container ? container.id : null,
+    cashBoxId,
     accountingAmount: amount,
     originalAmount: fx.originalAmount,
     currency: fx.currency,
@@ -370,11 +388,13 @@ financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), 
     .prepare(
       `SELECT p.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
               bk.booking_number, cb.name_ar AS cash_box_name_ar, cb.name_en AS cash_box_name_en,
+              cc.name_ar AS container_name_ar, cc.code AS container_code,
               u1.full_name AS recorded_by_name, u2.full_name AS approved_by_name
        FROM payments p
        LEFT JOIN guests g ON g.id = p.guest_id
        LEFT JOIN bookings bk ON bk.id = p.booking_id
        JOIN cash_boxes cb ON cb.id = p.cash_box_id
+       LEFT JOIN cash_containers cc ON cc.id = p.container_id
        JOIN users u1 ON u1.id = p.recorded_by
        LEFT JOIN users u2 ON u2.id = p.approved_by
        WHERE p.property_id = ? AND (? = '' OR p.status = ?)
@@ -432,9 +452,8 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
       staleRateConfirmed,
       bookingId: b.bookingId
     });
-    const cashBoxId = Number(part.cashBoxId);
-    const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
-    if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+    const partTarget = resolveCashTarget(db, pid, { containerId: part.containerId, cashBoxId: part.cashBoxId });
+    if (!partTarget) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
     resolved.push({ part, fx });
   }
   runIdempotent(req, res, (txDb) => {
@@ -449,6 +468,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
           bookingId: b.bookingId,
           stayId: b.stayId ?? part.stayId,
           guestId: b.guestId ?? part.guestId,
+          containerId: part.containerId,
           cashBoxId: part.cashBoxId,
           paymentMethod: part.paymentMethod,
           gatewayReference: part.reference || '',
@@ -542,7 +562,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const paymentId = Number(req.params.id);
-    const { targetBankCashBoxId, gatewayReference } = req.body || {};
+    const { targetBankCashBoxId, targetContainerId, gatewayReference } = req.body || {};
 
     const p = db.prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?').get(paymentId, pid) as
       | {
@@ -553,6 +573,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
           amount: number;
           amount_booking_currency: number | null;
           cash_box_id: number;
+          container_id: number | null;
           invoice_id: number | null;
           booking_id: number | null;
         }
@@ -566,16 +587,21 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       throw new AccountingError('ALREADY_SETTLED', `Payment gateway status is ${p.gateway_status}`, 409);
     }
 
-    const bankBox = db
-      .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
-      .get(Number(targetBankCashBoxId || p.cash_box_id), pid) as
-      | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
-      | undefined;
-    if (!bankBox) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Target bank cash box not found', 404);
+    // The settlement target is a CONTAINER (the payment's own container
+    // by default); the box is derived from it. Legacy callers may still
+    // send targetBankCashBoxId.
+    const target = resolveCashTarget(db, pid, {
+      containerId: targetContainerId ?? p.container_id ?? undefined,
+      cashBoxId: targetBankCashBoxId ?? p.cash_box_id
+    });
+    if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Target bank cash box not found', 404);
+    const bankBox = target.box;
+    const bankContainer = target.container;
     // The settlement amount is base currency (p.amount) — the target
-    // box must be a base-currency box, or its balance would be
-    // inflated 1:1 with a foreign-currency figure.
-    assertCashBoxBaseCurrency(db, pid, bankBox);
+    // container/box must be a base-currency one, or its balance would
+    // be inflated 1:1 with a foreign-currency figure.
+    if (bankContainer) assertContainerCurrency(db, pid, bankContainer, getBaseCurrency(db, pid));
+    else assertCashBoxBaseCurrency(db, pid, bankBox);
 
     const clearingAccId = getAccountIdByRole(db, pid, 'CARD_CLEARING');
     const je = postJournalEntry(db, {
@@ -587,30 +613,42 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       description: `تسوية تحصيل بطاقة من بوابة الدفع للبنك - ${p.payment_number}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: bankBox.account_id, debit: p.amount, credit: 0, description: gatewayReference || 'Bank Settlement' },
+        { accountId: target.cashAccountId, debit: p.amount, credit: 0, description: gatewayReference || 'Bank Settlement' },
         { accountId: clearingAccId, debit: 0, credit: p.amount, description: p.payment_number }
       ]
     });
 
-    const newBal = roundMoney(bankBox.current_balance + p.amount);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, bankBox.id);
-    db.prepare(
-      `INSERT INTO cash_box_transactions (
-        property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
-        payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
-      ) VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CARD', 'GATEWAY_SETTLEMENT', ?, ?, ?, ?, ?)`
-    ).run(
-      pid,
-      bankBox.id,
-      p.amount,
-      p.amount,
-      newBal,
-      String(p.id),
-      `تسوية بطاقة ${p.payment_number}`,
-      je.id,
-      req.user!.id,
-      req.user!.id
-    );
+    if (bankContainer) {
+      applyContainerDelta(db, pid, bankContainer, p.amount, {
+        txType: 'DEPOSIT',
+        boxTxType: 'RECEIPT',
+        description: `تسوية بطاقة ${p.payment_number}`,
+        journalEntryId: je.id,
+        userId: req.user!.id,
+        referenceType: 'GATEWAY_SETTLEMENT',
+        referenceId: String(p.id)
+      });
+    } else {
+      const newBal = roundMoney(bankBox.current_balance + p.amount);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, bankBox.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (
+          property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
+          payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
+        ) VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CARD', 'GATEWAY_SETTLEMENT', ?, ?, ?, ?, ?)`
+      ).run(
+        pid,
+        bankBox.id,
+        p.amount,
+        p.amount,
+        newBal,
+        String(p.id),
+        `تسوية بطاقة ${p.payment_number}`,
+        je.id,
+        req.user!.id,
+        req.user!.id
+      );
+    }
 
     db.prepare(
       "UPDATE payments SET gateway_status = 'SETTLED', gateway_reference = COALESCE(NULLIF(?,''), gateway_reference), settled_at = datetime('now') WHERE id = ?"
@@ -631,8 +669,8 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       entityType: 'PAYMENT',
       entityId: p.id,
       entityLabel: p.payment_number,
-      messageAr: `تمت تسوية دفعة البطاقة ${p.payment_number} بقيمة ${p.amount} إلى خزينة ${bankBox.name_ar}${settleBk ? ` — الحجز ${settleBk.booking_number}` : ''}`,
-      after: { gatewayStatus: 'SETTLED', amount: p.amount, cashBoxId: bankBox.id }
+      messageAr: `تمت تسوية دفعة البطاقة ${p.payment_number} بقيمة ${p.amount} إلى ${bankContainer ? `حاوية ${bankContainer.name_ar}` : `خزينة ${bankBox.name_ar}`}${settleBk ? ` — الحجز ${settleBk.booking_number}` : ''}`,
+      after: { gatewayStatus: 'SETTLED', amount: p.amount, cashBoxId: bankBox.id, containerId: bankContainer ? bankContainer.id : null }
     });
 
     if (p.invoice_id) {
@@ -1736,26 +1774,6 @@ export const CONTAINER_KIND_AR: Record<string, string> = {
   OTHER: 'أخرى'
 };
 
-type ContainerRow = {
-  id: number;
-  code: string;
-  name_ar: string;
-  name_en: string;
-  kind: string;
-  currency: string;
-  account_id: number;
-  account_code?: string;
-  account_name_ar?: string;
-  opening_balance: number;
-  current_balance: number;
-  primary_box_id: number | null;
-  provider: string;
-  account_ref: string;
-  is_shared: number;
-  is_mirror: number;
-  is_active: number;
-};
-
 type EnrichedContainer = ContainerRow & {
   balance: number;
   balance_base: number;
@@ -1861,74 +1879,6 @@ export function computeContainerTotals(containers: EnrichedContainer[], baseCurr
     by_currency: [...byCurrencyMap.entries()].map(([currency, total]) => ({ currency, total })).sort((a, b) => a.currency.localeCompare(b.currency)),
     by_box: [...boxMap.values()].sort((a, b) => a.box_id - b.box_id)
   };
-}
-
-function getContainerOrThrow(db: DatabaseSync, propertyId: number, containerId: number): ContainerRow {
-  const c = db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as ContainerRow | undefined;
-  if (!c) throw new AccountingError('NOT_FOUND', 'الحاوية غير موجودة', 404);
-  return c;
-}
-
-function containerLiveBalance(db: DatabaseSync, propertyId: number, c: ContainerRow): number {
-  if (c.is_mirror && c.primary_box_id) {
-    const box = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(c.primary_box_id, propertyId) as
-      | { current_balance: number }
-      | undefined;
-    if (box) return roundMoney(box.current_balance);
-  }
-  return roundMoney(c.current_balance);
-}
-
-/**
- * Move a container balance by `delta` (signed) and log everything:
- * - the container's stored balance (cache — mirrors read live),
- * - the primary box balance for mirror containers (plus a
- *   cash_box_transactions row, so legacy box totals stay in sync),
- * - a cash_container_transactions row (from where / to where).
- * Throws INSUFFICIENT_CASH when the move would take the balance below 0.
- */
-function applyContainerDelta(
-  db: DatabaseSync,
-  propertyId: number,
-  c: ContainerRow,
-  delta: number,
-  opts: {
-    txType: string;
-    boxTxType?: string;
-    description: string;
-    journalEntryId?: number | null;
-    counterContainerId?: number | null;
-    boxId?: number | null;
-    fxRate?: number | null;
-    fxSource?: string;
-    amountConverted?: number | null;
-    userId: number;
-  }
-): number {
-  const before = containerLiveBalance(db, propertyId, c);
-  const after = roundMoney(before + delta);
-  if (after < 0) {
-    throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${c.name_ar} غير كافٍ (${before} ${c.currency})`, 409);
-  }
-  db.prepare('UPDATE cash_containers SET current_balance = ? WHERE id = ?').run(after, c.id);
-  if (c.is_mirror && c.primary_box_id) {
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(after, c.primary_box_id);
-    if (opts.boxTxType) {
-      db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(propertyId, c.primary_box_id, opts.boxTxType, Math.abs(delta), delta, after, opts.description, opts.journalEntryId ?? null, opts.userId);
-    }
-  }
-  db.prepare(
-    `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, counter_container_id, tx_type, amount, signed_amount, balance_after, currency, fx_rate, fx_source, amount_converted, description, journal_entry_id, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    propertyId, c.id, opts.boxId ?? c.primary_box_id ?? null, opts.counterContainerId ?? null, opts.txType,
-    Math.abs(delta), delta, after, c.currency, opts.fxRate ?? null, opts.fxSource || '', opts.amountConverted ?? null,
-    opts.description, opts.journalEntryId ?? null, opts.userId
-  );
-  return after;
 }
 
 function validateContainerKind(kind: string): string {
