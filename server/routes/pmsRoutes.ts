@@ -11,7 +11,6 @@ import {
   cancelStay,
   checkInStay,
   checkOutStay,
-  checkRoomOverlap,
   createBooking,
   effectiveStayRange,
   getAvailableRooms,
@@ -1392,17 +1391,23 @@ pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission
     .all(bookingId) as Array<{ id: number }>;
   const stayIdStrs = stayIds.map((s) => String(s.id));
   const paymentIdStrs = paymentIds.map((p) => String(p.id));
-  const entityIds = [String(bookingId), ...stayIdStrs, ...paymentIdStrs];
-  const placeholders = entityIds.map(() => '?').join(',');
+  // Scope entity_id by entity_type: stay ids, payment ids and booking ids
+  // all share one number sequence, so a bare `entity_id IN (...)` pulled
+  // in other bookings' rows whenever the numbers collided (e.g. stay 4
+  // appearing in the audit of the booking that owns payment 4).
+  const stayPlaceholders = stayIdStrs.length > 0 ? stayIdStrs.map(() => '?').join(',') : "''";
+  const payPlaceholders = paymentIdStrs.length > 0 ? paymentIdStrs.map(() => '?').join(',') : "''";
   const rows = db
     .prepare(
       `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, reason, before_json, after_json, created_at
        FROM audit_logs
-       WHERE property_id = ? AND entity_type IN ('BOOKING','STAY','PAYMENT')
-         AND entity_id IN (${placeholders})
+       WHERE property_id = ?
+         AND ((entity_type = 'BOOKING' AND entity_id = ?)
+           OR (entity_type = 'STAY' AND entity_id IN (${stayPlaceholders}))
+           OR (entity_type = 'PAYMENT' AND entity_id IN (${payPlaceholders})))
        ORDER BY created_at DESC, id DESC LIMIT 100`
     )
-    .all(pid, ...entityIds);
+    .all(pid, String(bookingId), ...stayIdStrs, ...paymentIdStrs);
   res.json({ audit: rows });
 });
 
@@ -1514,8 +1519,20 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       | undefined;
     if (!a || !b) throw new ReservationError('NOT_FOUND', 'Stay not found', 404);
 
-    // Temporarily verify swap compatibility excluding both stays
-    checkRoomOverlap(db, pid, b.room_id, a.check_in_date, a.check_out_date, a.id);
+    // A swap is atomic — both rooms are vacated at once — so BOTH stays
+    // must be excluded from the overlap checks. (The old code only
+    // excluded A here, so every same-date swap was rejected as
+    // "overlapping" with B itself.)
+    const conflictA = db
+      .prepare(
+        `SELECT id FROM stays WHERE property_id = ? AND room_id = ? AND id NOT IN (?, ?)
+         AND status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
+         AND check_in_date < ? AND check_out_date > ? LIMIT 1`
+      )
+      .get(pid, b.room_id, a.id, b.id, a.check_out_date, a.check_in_date);
+    if (conflictA) {
+      throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
+    }
     // Notice: if b also overlaps with another stay on a.room_id (other than a itself), reject
     const otherConflictB = db
       .prepare(
@@ -1528,6 +1545,16 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
     }
 
+    const swapInfo = db
+      .prepare(
+        `SELECT s.id, s.booking_id, s.stay_number, r.room_number, b.booking_number
+         FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+         WHERE s.id IN (?, ?)`
+      )
+      .all(a.id, b.id) as Array<{ id: number; booking_id: number; stay_number: string; room_number: string; booking_number: string }>;
+    const infoA = swapInfo.find((r) => r.id === a.id);
+    const infoB = swapInfo.find((r) => r.id === b.id);
+
     db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(b.room_id, a.id);
     db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(a.room_id, b.id);
     db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
@@ -1537,6 +1564,28 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       a.id,
       b.id
     );
+
+    // Arabic audit on both stays, so the swap shows in each booking's audit view.
+    if (infoA && infoB) {
+      for (const [info, fromRoom, toRoom] of [
+        [infoA, infoA.room_number, infoB.room_number],
+        [infoB, infoB.room_number, infoA.room_number]
+      ] as const) {
+        writeArabicAuditLog(db, {
+          propertyId: pid,
+          userId: req.user!.id,
+          username: req.user!.username,
+          action: 'STAY_ROOM_SWAPPED',
+          entityType: 'STAY',
+          entityId: info.id,
+          entityLabel: info.stay_number,
+          messageAr: `تم تبديل غرفة الإقامة من ${fromRoom} إلى ${toRoom} في الحجز ${info.booking_number}${reason ? ` — السبب: ${reason}` : ''}`,
+          reason: reason || '',
+          before: { room: fromRoom },
+          after: { room: toRoom }
+        });
+      }
+    }
   });
   broadcastEvent(pid, 'RESERVATION_CHANGED', { swapped: [stayIdA, stayIdB] });
   res.json({ ok: true });
@@ -1550,6 +1599,34 @@ pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission(
     db.prepare('DELETE FROM stay_guests WHERE stay_id = ? AND guest_id = ?').run(stayId, Number(guestId));
   } else {
     db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 0)').run(stayId, Number(guestId));
+  }
+  // Arabic audit on the stay, so the guest change shows in the booking's audit view.
+  const gInfo = db
+    .prepare(
+      `SELECT s.stay_number, s.booking_id, r.room_number, b.booking_number,
+              COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       LEFT JOIN guests g ON g.id = ?
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(Number(guestId), stayId, req.user!.propertyId) as
+    | { stay_number: string; booking_id: number; room_number: string; booking_number: string; guest_name: string | null }
+    | undefined;
+  if (gInfo) {
+    writeArabicAuditLog(db, {
+      propertyId: req.user!.propertyId,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'STAY_GUEST_CHANGED',
+      entityType: 'STAY',
+      entityId: stayId,
+      entityLabel: gInfo.stay_number,
+      messageAr:
+        action === 'REMOVE'
+          ? `تم حذف النزيل ${gInfo.guest_name || ''} من إقامة غرفة ${gInfo.room_number} في الحجز ${gInfo.booking_number}`
+          : `تمت إضافة النزيل ${gInfo.guest_name || ''} إلى إقامة غرفة ${gInfo.room_number} في الحجز ${gInfo.booking_number}`,
+      after: { guestId: Number(guestId), action: action === 'REMOVE' ? 'REMOVE' : 'ADD' }
+    });
   }
   res.json({ ok: true });
 });
