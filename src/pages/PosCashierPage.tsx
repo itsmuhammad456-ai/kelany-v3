@@ -3,6 +3,7 @@ import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, 
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
 
 // ===== HOTEL BUFFET / RESTAURANT CASHIER =====
 // Layout copied from the "سيوف POS" cashier screenshot Muhammad sent,
@@ -218,7 +219,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [creditModal, setCreditModal] = useState(false);
   const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '' });
   const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard }>(null);
-  const [creditPayForm, setCreditPayForm] = useState({ amount: '', cashBoxId: '' });
+  const [creditPayForm, setCreditPayForm] = useState({ amount: '', containerId: '' });
   const [creditDetails, setCreditDetails] = useState<null | CreditCard>(null);
   const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
@@ -226,9 +227,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [menuForm, setMenuForm] = useState({ code: '', nameAr: '', nameEn: '', categoryId: '', mealPeriod: 'ALL', salePrice: '', costPrice: '', itemType: 'RECIPE', inventoryItemId: '', stockQtyPerSale: '1' });
   const [recipeRows, setRecipeRows] = useState<{ inventoryItemId: string; quantity: string }[]>([]);
   const [stockForm, setStockForm] = useState({ warehouseId: '', movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' });
-  const [staffPayForm, setStaffPayForm] = useState({ amount: '', cashBoxId: '' });
+  const [staffPayForm, setStaffPayForm] = useState({ amount: '', containerId: '' });
   const [settleMode, setSettleMode] = useState<'CASH' | 'PAYROLL'>('CASH');
-  const [settleBoxId, setSettleBoxId] = useState('');
+  const [settleContainerId, setSettleContainerId] = useState('');
   const [fbSettleForm, setFbSettleForm] = useState({ amount: '', notes: '' });
   // Manager daily view + stock counts + shifts + external purchases.
   const [managerData, setManagerData] = useState<ManagerData | null>(null);
@@ -271,7 +272,13 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // still post to the room card's folio — this selector only picks
   // where walk-in cash actually lands.
   const [cashBoxes, setCashBoxes] = useState<CashBoxLite[]>([]);
+  // cashBoxId is kept ONLY for the buffet shift drawer (not a payment).
   const [cashBoxId, setCashBoxId] = useState<number | null>(null);
+  // Cash containers (migration 015): every payment picks a CONTAINER,
+  // never a cash box — the box is derived from it on the server.
+  const [containers, setContainers] = useState<ContainerOption[]>([]);
+  const [containerId, setContainerId] = useState<number | null>(null);
+  const baseContainers = containersForCurrency(containers, cur, cur);
   const [msg, setMsg] = useState('');
   const [cardModal, setCardModal] = useState<null | { kind: 'close' | 'reopen'; card: PosCard }>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -279,16 +286,25 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const didInit = React.useRef(false);
 
   const load = async () => {
-    const [mRes, cRes, bRes] = await Promise.all([
+    const [mRes, cRes, bRes, cntRes] = await Promise.all([
       apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/fb/menu'),
       apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards'),
-      apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] }))
+      apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] })),
+      fetchContainers().catch(() => [] as ContainerOption[])
     ]);
     setMenu(mRes.items);
     setCategories(mRes.categories);
     setCards(cRes.cards);
     setWalkInOrders(cRes.walkInOrders);
     setCreditCards(cRes.creditCards || []);
+    setContainers(cntRes);
+    setContainerId((prev) => {
+      const base = containersForCurrency(cntRes, cur, cur);
+      if (prev && base.some((c) => c.id === prev)) return prev;
+      const fbCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FB'));
+      const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
+      return (fbCash || fdCash || base[0])?.id ?? null;
+    });
     if (bRes.boxes.length > 0) {
       setCashBoxes(bRes.boxes);
       setCashBoxId((prev) => {
@@ -350,11 +366,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const submitCreditPay = async () => {
     if (!creditPayModal) return;
     const amt = Number(creditPayForm.amount || 0);
-    if (amt <= 0 || !creditPayForm.cashBoxId) return;
+    if (amt <= 0 || !creditPayForm.containerId) return;
     try {
       const r = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, cashBoxId: Number(creditPayForm.cashBoxId), notes: '' })
+        body: JSON.stringify({ amount: amt, containerId: Number(creditPayForm.containerId), notes: '' })
       });
       beep('success');
       setMsg(
@@ -363,7 +379,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(r.remaining, cur)}`
       );
       setCreditPayModal(null);
-      setCreditPayForm({ amount: '', cashBoxId: '' });
+      setCreditPayForm({ amount: '', containerId: '' });
       await loadCredit();
     } catch (err) {
       beep('warn');
@@ -518,7 +534,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           payMode: isStaff ? staffPayMode : undefined,
           creditCustomerId: isCredit ? creditId : undefined,
           customerName: isCredit ? (activeCredit?.nameAr || '') : isWalkIn ? (customerName.trim() || 'عميل عام') : '',
-          cashBoxId: cashBoxId ?? undefined,
+          containerId: containerId ?? undefined,
           items,
           discountAmount: draftDiscount,
           discountReason: discountReasons[activeKey] || undefined,
@@ -698,11 +714,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const saveStaffPay = async () => {
     if (!staffPayModal) return;
     const amt = Number(staffPayForm.amount || 0);
-    if (amt <= 0 || !staffPayForm.cashBoxId) { setMsg(ar ? 'المبلغ والخزينة مطلوبان' : 'Amount and cash box are required'); return; }
+    if (amt <= 0 || !staffPayForm.containerId) { setMsg(ar ? 'المبلغ والحاوية مطلوبان' : 'Amount and container are required'); return; }
     try {
       const r = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, cashBoxId: Number(staffPayForm.cashBoxId) })
+        body: JSON.stringify({ amount: amt, containerId: Number(staffPayForm.containerId) })
       });
       setStaffPayModal(null);
       setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(r.remaining, cur)}`);
@@ -715,7 +731,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         method: 'POST', idempotent: true,
         body: JSON.stringify({
           employeeId, mode: settleMode,
-          cashBoxId: settleMode === 'CASH' ? (settleBoxId ? Number(settleBoxId) : undefined) : undefined
+          containerId: settleMode === 'CASH' ? (settleContainerId ? Number(settleContainerId) : undefined) : undefined
         })
       });
       setMsg(
@@ -803,7 +819,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     if (!extPurchaseModal) return;
     const qty = Number(extPurchaseForm.quantity || 1);
     const unit = Number(extPurchaseForm.unitCost || 0);
-    if (qty <= 0 || unit <= 0 || !cashBoxId) { setMsg(ar ? 'الكمية وسعر الشراء والخزينة مطلوبة' : 'Quantity, purchase price and cash box are required'); return; }
+    if (qty <= 0 || unit <= 0 || !containerId) { setMsg(ar ? 'الكمية وسعر الشراء والحاوية مطلوبة' : 'Quantity, purchase price and container are required'); return; }
     try {
       const r = await apiFetch<{ total: number; newBalance: number }>('/api/fb/external-purchase', {
         method: 'POST', idempotent: true,
@@ -811,7 +827,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           menuItemId: extPurchaseModal.item.id,
           description: extPurchaseForm.description || extPurchaseModal.item.name_ar,
           supplierName: extPurchaseForm.supplierName || undefined,
-          quantity: qty, unitCost: unit, cashBoxId
+          quantity: qty, unitCost: unit, containerId
         })
       });
       setExtPurchaseModal(null);
@@ -1186,7 +1202,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                           <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
                         </button>
                         <button
-                          onClick={() => { setCreditPayModal({ card: c }); setCreditPayForm({ amount: String(c.remaining), cashBoxId: cashBoxId ? String(cashBoxId) : '' }); }}
+                          onClick={() => { setCreditPayModal({ card: c }); setCreditPayForm({ amount: String(c.remaining), containerId: containerId ? String(containerId) : '' }); }}
                           disabled={c.remaining <= 0}
                           className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
                         >
@@ -1473,18 +1489,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 to the FB sub-box (CB-FB), else the front-desk box. Room
                 charges post to the room folio; this only picks the till
                 that receives walk-in cash. */}
-            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && cashBoxes.length > 0 && (
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length > 0 && (
               <label className="block">
-                <span className="font-bold block mb-1">{ar ? 'خزينة التحصيل (الدفع المباشر)' : 'Cash destination (direct pay)'}</span>
+                <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل (الدفع المباشر)' : 'Collection container (direct pay)'}</span>
                 <select
-                  value={cashBoxId ?? ''}
-                  onChange={(e) => setCashBoxId(Number(e.target.value))}
+                  value={containerId ?? ''}
+                  onChange={(e) => setContainerId(Number(e.target.value))}
                   className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
                 >
-                  {cashBoxes.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {ar ? b.name_ar : b.name_en} ({b.code}){b.provider ? ` — ${ar ? 'محفظة' : 'Wallet'}` : ''}{b.parent_box_id ? ` — ${ar ? 'فرعية' : 'sub-box'}` : ''}
-                    </option>
+                  {baseContainers.map((c) => (
+                    <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
                   ))}
                 </select>
               </label>
@@ -1746,10 +1760,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   <option value="PAYROLL">{ar ? 'خصم من الراتب' : 'Payroll deduction'}</option>
                 </select>
               </label>
-              {settleMode === 'CASH' && cashBoxes.length > 0 && (
-                <select value={settleBoxId} onChange={(e) => setSettleBoxId(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900">
-                  <option value="">{ar ? 'اختار الخزينة' : 'Choose cash box'}</option>
-                  {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+              {settleMode === 'CASH' && baseContainers.length > 0 && (
+                <select value={settleContainerId} onChange={(e) => setSettleContainerId(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900">
+                  <option value="">{ar ? 'اختار الحاوية' : 'Choose container'}</option>
+                  {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
                 </select>
               )}
               <button onClick={() => settleStaff()} className="px-3 py-1.5 rounded-lg bg-violet-600 text-white">{ar ? 'تحصيل كل المبالغ الآن' : 'Collect All Now'}</button>
@@ -1774,7 +1788,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   </div>
                 ))}
                 <div className="flex gap-2">
-                  <button onClick={() => { setStaffPayModal({ acc: a }); setStaffPayForm({ amount: String(a.remaining || ''), cashBoxId: settleBoxId || String(cashBoxes[0]?.id || '') }); }} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40">{ar ? 'تحصيل' : 'Collect'}</button>
+                  <button onClick={() => { setStaffPayModal({ acc: a }); setStaffPayForm({ amount: String(a.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40">{ar ? 'تحصيل' : 'Collect'}</button>
                   <button onClick={() => settleStaff(a.id)} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg border font-bold disabled:opacity-40">{ar ? 'تسوية نهاية الشهر' : 'Month-end settle'}</button>
                 </div>
               </div>
@@ -2174,9 +2188,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b>{fmtMoney(staffPayModal.acc.remaining, cur)}</b></div>
             <label className="block"><span className="font-bold block mb-1">{ar ? 'المبلغ' : 'Amount'}</span>
               <input type="number" min="0" value={staffPayForm.amount} onChange={(e) => setStaffPayForm({ ...staffPayForm, amount: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
-            <label className="block"><span className="font-bold block mb-1">{ar ? 'الخزينة' : 'Cash box'}</span>
-              <select value={staffPayForm.cashBoxId} onChange={(e) => setStaffPayForm({ ...staffPayForm, cashBoxId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
-                {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الحاوية' : 'Container'}</span>
+              <select value={staffPayForm.containerId} onChange={(e) => setStaffPayForm({ ...staffPayForm, containerId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
               </select></label>
             <div className="flex gap-2">
               <button onClick={saveStaffPay} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold">{ar ? 'تأكيد التحصيل' : 'Confirm Collection'}</button>
@@ -2249,9 +2263,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 {fmtMoney((extPurchaseModal.item.sale_price - (Number(extPurchaseForm.unitCost) || 0)) * (Number(extPurchaseForm.quantity) || 1), cur)}
               </b>
             </div>
-            <label className="block"><span className="font-bold block mb-1">{ar ? 'تُدفع من خزينة' : 'Paid from cash box'}</span>
-              <select value={cashBoxId ?? ''} onChange={(e) => setCashBoxId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
-                {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'تُدفع من حاوية' : 'Paid from container'}</span>
+              <select value={containerId ?? ''} onChange={(e) => setContainerId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
               </select></label>
             <div className="flex gap-2">
               <button onClick={saveExtPurchase} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسجيل الدفع للمطعم' : 'Record Payment to Restaurant'}</button>
@@ -2403,17 +2417,15 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             />
           </label>
           <label className="block">
-            <span className="font-bold block mb-1">{ar ? 'خزينة التحصيل' : 'Cash destination'}</span>
+            <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل' : 'Collection container'}</span>
             <select
-              value={creditPayForm.cashBoxId}
-              onChange={(e) => setCreditPayForm({ ...creditPayForm, cashBoxId: e.target.value })}
+              value={creditPayForm.containerId}
+              onChange={(e) => setCreditPayForm({ ...creditPayForm, containerId: e.target.value })}
               className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
             >
-              <option value="">{ar ? 'اختر الخزينة / المحفظة' : 'Choose cash box / wallet'}</option>
-              {cashBoxes.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {ar ? b.name_ar : b.name_en} ({b.code}){b.provider ? ` — ${ar ? 'محفظة' : 'Wallet'}` : ''}
-                </option>
+              <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
+              {baseContainers.map((c) => (
+                <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
               ))}
             </select>
           </label>
@@ -2423,7 +2435,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           <div className="flex gap-2">
             <button
               onClick={submitCreditPay}
-              disabled={Number(creditPayForm.amount || 0) <= 0 || !creditPayForm.cashBoxId}
+              disabled={Number(creditPayForm.amount || 0) <= 0 || !creditPayForm.containerId}
               className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
             >
               {ar ? 'تأكيد التحصيل' : 'Confirm Collection'}
