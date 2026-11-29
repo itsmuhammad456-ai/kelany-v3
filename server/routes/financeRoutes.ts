@@ -1702,3 +1702,740 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
   });
   res.status(201).json(out);
 });
+
+// ===== CASH CONTAINERS (الحاويات) — migration 015 =====
+/**
+ * Containers model:
+ * - A cash box is a group of containers. Each container has its own
+ *   kind (CASH / INSTAPAY / WALLET / FAWRY / BANK / OTHER), currency
+ *   and balance, and its own GL account.
+ * - A container can be linked to several boxes (shared — e.g. one
+ *   InstaPay wallet used by the hotel, laundry and buffet boxes) but
+ *   it is ONE row with ONE balance: every total counts it exactly
+ *   once, however many boxes link to it.
+ * - MIRROR containers (is_mirror=1, created by the migration — one
+ *   per old box): their live balance is read from their primary box,
+ *   so every existing flow that moves a box balance (payments, POS,
+ *   laundry, tours, box transfers) moves the container too, with
+ *   zero drift. Containers created later keep their own stored
+ *   balance; a container operation on a mirror moves its primary
+ *   box as well (plus a cash_box_transactions row), so the legacy
+ *   box totals stay in sync with the container totals.
+ * - Currencies are NEVER mixed: totals are reported per currency
+ *   (EGP total, USD total, EUR total separately) plus a base
+ *   converted grand total using stored FX rates (flagged when a
+ *   rate is missing instead of silently adding 1:1).
+ */
+export const CONTAINER_KINDS = ['CASH', 'INSTAPAY', 'WALLET', 'FAWRY', 'BANK', 'OTHER'] as const;
+export const CONTAINER_KIND_AR: Record<string, string> = {
+  CASH: 'نقدي',
+  INSTAPAY: 'إنستا باي',
+  WALLET: 'محفظة إلكترونية',
+  FAWRY: 'ماكينة فوري',
+  BANK: 'حساب بنكي',
+  OTHER: 'أخرى'
+};
+
+type ContainerRow = {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  kind: string;
+  currency: string;
+  account_id: number;
+  account_code?: string;
+  account_name_ar?: string;
+  opening_balance: number;
+  current_balance: number;
+  primary_box_id: number | null;
+  provider: string;
+  account_ref: string;
+  is_shared: number;
+  is_mirror: number;
+  is_active: number;
+};
+
+type EnrichedContainer = ContainerRow & {
+  balance: number;
+  balance_base: number;
+  fx_unconverted: number;
+  boxes: Array<{ box_id: number; box_code: string; box_name_ar: string; is_primary: number }>;
+};
+
+function getContainerBoxes(db: DatabaseSync, propertyId: number, containerId: number, primaryBoxId: number | null) {
+  const links = db
+    .prepare(
+      `SELECT cbc.cash_box_id AS box_id, cb.code AS box_code, cb.name_ar AS box_name_ar
+       FROM cash_box_containers cbc JOIN cash_boxes cb ON cb.id = cbc.cash_box_id
+       WHERE cbc.property_id = ? AND cbc.container_id = ? ORDER BY cb.id ASC`
+    )
+    .all(propertyId, containerId) as Array<{ box_id: number; box_code: string; box_name_ar: string }>;
+  return links.map((l) => ({ ...l, is_primary: primaryBoxId === l.box_id ? 1 : 0 }));
+}
+
+function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContainer[] {
+  const base = getBaseCurrency(db, propertyId);
+  const rows = db
+    .prepare(
+      `SELECT cc.*, coa.code AS account_code, coa.name_ar AS account_name_ar
+       FROM cash_containers cc
+       JOIN chart_of_accounts coa ON coa.id = cc.account_id
+       WHERE cc.property_id = ? ORDER BY cc.id ASC`
+    )
+    .all(propertyId) as ContainerRow[];
+  return rows.map((c) => {
+    // Mirror containers follow their primary box live; every other
+    // container keeps its own stored balance.
+    let balance = roundMoney(c.current_balance);
+    if (c.is_mirror && c.primary_box_id) {
+      const box = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(c.primary_box_id, propertyId) as
+        | { current_balance: number }
+        | undefined;
+      if (box) balance = roundMoney(box.current_balance);
+    }
+    let balanceBase = balance;
+    let fxUnconverted = 0;
+    if (c.currency && c.currency.toUpperCase() !== base.toUpperCase()) {
+      const stored = getStoredRate(db, propertyId, c.currency, base);
+      if (stored) balanceBase = roundMoney(balance * stored.rate);
+      else fxUnconverted = 1;
+    }
+    return {
+      ...c,
+      balance,
+      balance_base: balanceBase,
+      fx_unconverted: fxUnconverted,
+      boxes: getContainerBoxes(db, propertyId, c.id, c.primary_box_id)
+    };
+  });
+}
+
+export function computeContainerTotals(containers: EnrichedContainer[], baseCurrency: string) {
+  const active = containers.filter((c) => c.is_active);
+  // Each container counted EXACTLY ONCE, however many boxes link to it.
+  const grandTotalBase = roundMoney(active.reduce((s, c) => s + c.balance_base, 0));
+  const byKindMap = new Map<string, { kind: string; currency: string; total: number; container_ids: number[] }>();
+  for (const c of active) {
+    const key = `${c.kind}|${c.currency}`;
+    const g = byKindMap.get(key) || { kind: c.kind, currency: c.currency, total: 0, container_ids: [] as number[] };
+    g.total = roundMoney(g.total + c.balance);
+    g.container_ids.push(c.id);
+    byKindMap.set(key, g);
+  }
+  const byCurrencyMap = new Map<string, number>();
+  for (const c of active) {
+    byCurrencyMap.set(c.currency, roundMoney((byCurrencyMap.get(c.currency) || 0) + c.balance));
+  }
+  // Per-box view: a box total = the sum of its linked containers
+  // (a shared container shows under every linked box, flagged مشترك —
+  // the box totals therefore overlap by design and must NOT be summed
+  // to reach the grand total; the grand total counts each container once).
+  const boxMap = new Map<number, { box_id: number; box_code: string; box_name_ar: string; containers: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>();
+  for (const c of active) {
+    for (const b of c.boxes) {
+      const entry = boxMap.get(b.box_id) || {
+        box_id: b.box_id, box_code: b.box_code, box_name_ar: b.box_name_ar,
+        containers: [] as Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>,
+        totals_by_currency: [] as Array<{ currency: string; total: number }>,
+        total_base: 0
+      };
+      entry.containers.push({ container_id: c.id, code: c.code, name_ar: c.name_ar, kind: c.kind, currency: c.currency, balance: c.balance, is_shared: c.is_shared });
+      const tc = entry.totals_by_currency.find((t) => t.currency === c.currency);
+      if (tc) tc.total = roundMoney(tc.total + c.balance);
+      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(c.balance) });
+      entry.total_base = roundMoney(entry.total_base + c.balance_base);
+      boxMap.set(b.box_id, entry);
+    }
+  }
+  return {
+    grand_total_base: grandTotalBase,
+    totals_currency: baseCurrency,
+    fx_unconverted_container_ids: active.filter((c) => c.fx_unconverted).map((c) => c.id),
+    by_container: active.map((c) => ({
+      container_id: c.id, code: c.code, name_ar: c.name_ar, kind: c.kind, currency: c.currency,
+      balance: c.balance, balance_base: c.balance_base, is_shared: c.is_shared, is_mirror: c.is_mirror,
+      boxes: c.boxes
+    })),
+    by_kind: [...byKindMap.values()].sort((a, b) => `${a.kind}${a.currency}`.localeCompare(`${b.kind}${b.currency}`)),
+    by_currency: [...byCurrencyMap.entries()].map(([currency, total]) => ({ currency, total })).sort((a, b) => a.currency.localeCompare(b.currency)),
+    by_box: [...boxMap.values()].sort((a, b) => a.box_id - b.box_id)
+  };
+}
+
+function getContainerOrThrow(db: DatabaseSync, propertyId: number, containerId: number): ContainerRow {
+  const c = db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as ContainerRow | undefined;
+  if (!c) throw new AccountingError('NOT_FOUND', 'الحاوية غير موجودة', 404);
+  return c;
+}
+
+function containerLiveBalance(db: DatabaseSync, propertyId: number, c: ContainerRow): number {
+  if (c.is_mirror && c.primary_box_id) {
+    const box = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(c.primary_box_id, propertyId) as
+      | { current_balance: number }
+      | undefined;
+    if (box) return roundMoney(box.current_balance);
+  }
+  return roundMoney(c.current_balance);
+}
+
+/**
+ * Move a container balance by `delta` (signed) and log everything:
+ * - the container's stored balance (cache — mirrors read live),
+ * - the primary box balance for mirror containers (plus a
+ *   cash_box_transactions row, so legacy box totals stay in sync),
+ * - a cash_container_transactions row (from where / to where).
+ * Throws INSUFFICIENT_CASH when the move would take the balance below 0.
+ */
+function applyContainerDelta(
+  db: DatabaseSync,
+  propertyId: number,
+  c: ContainerRow,
+  delta: number,
+  opts: {
+    txType: string;
+    boxTxType?: string;
+    description: string;
+    journalEntryId?: number | null;
+    counterContainerId?: number | null;
+    boxId?: number | null;
+    fxRate?: number | null;
+    fxSource?: string;
+    amountConverted?: number | null;
+    userId: number;
+  }
+): number {
+  const before = containerLiveBalance(db, propertyId, c);
+  const after = roundMoney(before + delta);
+  if (after < 0) {
+    throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${c.name_ar} غير كافٍ (${before} ${c.currency})`, 409);
+  }
+  db.prepare('UPDATE cash_containers SET current_balance = ? WHERE id = ?').run(after, c.id);
+  if (c.is_mirror && c.primary_box_id) {
+    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(after, c.primary_box_id);
+    if (opts.boxTxType) {
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(propertyId, c.primary_box_id, opts.boxTxType, Math.abs(delta), delta, after, opts.description, opts.journalEntryId ?? null, opts.userId);
+    }
+  }
+  db.prepare(
+    `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, counter_container_id, tx_type, amount, signed_amount, balance_after, currency, fx_rate, fx_source, amount_converted, description, journal_entry_id, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    propertyId, c.id, opts.boxId ?? c.primary_box_id ?? null, opts.counterContainerId ?? null, opts.txType,
+    Math.abs(delta), delta, after, c.currency, opts.fxRate ?? null, opts.fxSource || '', opts.amountConverted ?? null,
+    opts.description, opts.journalEntryId ?? null, opts.userId
+  );
+  return after;
+}
+
+function validateContainerKind(kind: string): string {
+  const k = String(kind || '').trim().toUpperCase();
+  if (!(CONTAINER_KINDS as readonly string[]).includes(k)) {
+    throw new AccountingError('VALIDATION_ERROR', `نوع الحاوية غير صحيح (${CONTAINER_KINDS.join('، ')})`);
+  }
+  return k;
+}
+
+function resolveContainerFxRate(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string,
+  providedRate?: number | null
+): { rate: number; source: string } {
+  const stored = getStoredRate(db, propertyId, from, to);
+  if (providedRate !== null && providedRate !== undefined) {
+    const r = Number(providedRate);
+    if (!Number.isFinite(r) || r <= 0) throw new AccountingError('INVALID_FX_RATE', 'سعر الصرف اليدوي يجب أن يكون أكبر من صفر');
+    if (stored && (r < stored.rate * 0.2 || r > stored.rate * 5)) {
+      throw new AccountingError('FX_RATE_OUT_OF_RANGE', `سعر الصرف اليدوي (${r}) بعيد جدًا عن آخر سعر معروف (${stored.rate}) — المسموح من 0.2× إلى 5×`, 409);
+    }
+    return { rate: r, source: 'MANUAL' };
+  }
+  if (!stored) {
+    throw new AccountingError('FX_RATE_UNKNOWN', `لا يوجد سعر صرف معروف من ${from} إلى ${to} — أدخل السعر يدويًا أو حدّث الأسعار أولًا`, 400);
+  }
+  return { rate: stored.rate, source: stored.source };
+}
+
+function nextContainerCode(db: DatabaseSync, propertyId: number): string {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM cash_containers WHERE property_id = ?').get(propertyId) as { cnt: number };
+  return `CNT-${String((row?.cnt || 0) + 1).padStart(3, '0')}`;
+}
+
+// ===== CASH CONTAINERS — READ =====
+financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const containers = enrichContainers(db, pid);
+  const transactions = db
+    .prepare(
+      `SELECT cct.*, cc.name_ar AS container_name_ar, cc.code AS container_code,
+              cc2.name_ar AS counter_name_ar, u.full_name AS user_name
+       FROM cash_container_transactions cct
+       JOIN cash_containers cc ON cc.id = cct.container_id
+       LEFT JOIN cash_containers cc2 ON cc2.id = cct.counter_container_id
+       LEFT JOIN users u ON u.id = cct.created_by
+       WHERE cct.property_id = ? ORDER BY cct.id DESC LIMIT 100`
+    )
+    .all(pid);
+  res.json({ containers, transactions, totals: computeContainerTotals(containers, getBaseCurrency(db, pid)) });
+});
+
+financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const container = getContainerOrThrow(db, pid, Number(req.params.id));
+  const transactions = db
+    .prepare(
+      `SELECT cct.*, cc.name_ar AS container_name_ar, cc.code AS container_code,
+              cc2.name_ar AS counter_name_ar, cb.name_ar AS box_name_ar, u.full_name AS user_name
+       FROM cash_container_transactions cct
+       JOIN cash_containers cc ON cc.id = cct.container_id
+       LEFT JOIN cash_containers cc2 ON cc2.id = cct.counter_container_id
+       LEFT JOIN cash_boxes cb ON cb.id = cct.cash_box_id
+       LEFT JOIN users u ON u.id = cct.created_by
+       WHERE cct.property_id = ? AND cct.container_id = ? ORDER BY cct.id DESC LIMIT 100`
+    )
+    .all(pid, container.id);
+  res.json({ container: { id: container.id, code: container.code, name_ar: container.name_ar }, transactions });
+});
+
+// ===== CASH CONTAINERS — CREATE / EDIT / LINK =====
+financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const b = (req.body || {}) as Record<string, unknown>;
+    const nameAr = String(b.nameAr || b.name_ar || '').trim();
+    const nameEn = String(b.nameEn || b.name_en || nameAr).trim();
+    if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي للحاوية مطلوب');
+    const kind = validateContainerKind(String(b.kind || 'CASH'));
+    const provider = String(b.provider || (kind === 'INSTAPAY' ? 'INSTAPAY' : '')).trim().toUpperCase();
+    if (kind === 'WALLET' && !provider) {
+      throw new AccountingError('PROVIDER_REQUIRED', 'المحفظة تتطلب تحديد مزود الخدمة (مثل فودافون كاش أو أورنج كاش)');
+    }
+    if (provider && !/^[A-Z0-9_]+$/.test(provider)) {
+      throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
+    }
+    const currency = String(b.currency || getBaseCurrency(db, pid)).trim().toUpperCase();
+    const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
+    if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
+    const rawBoxIds: unknown[] = Array.isArray(b.boxIds) ? b.boxIds : Array.isArray(b.box_ids) ? (b.box_ids as unknown[]) : [];
+    const boxIds = [...new Set(rawBoxIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0))];
+    if (boxIds.length === 0) {
+      throw new AccountingError('VALIDATION_ERROR', 'اختر الخزنة التي تنتمي إليها الحاوية (خزنة واحدة على الأقل)');
+    }
+    const boxes = boxIds.map((id) => {
+      const box = db.prepare('SELECT id, code, name_ar, currency FROM cash_boxes WHERE id = ? AND property_id = ?').get(id, pid) as
+        | { id: number; code: string; name_ar: string; currency: string }
+        | undefined;
+      if (!box) throw new AccountingError('NOT_FOUND', `الخزينة رقم ${id} غير موجودة`, 404);
+      return box;
+    });
+    const code = String(b.code || '').trim().toUpperCase() || nextContainerCode(db, pid);
+    const dup = db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND code = ?').get(pid, code);
+    if (dup) throw new AccountingError('DUPLICATE_CODE', `كود الحاوية ${code} مستخدم من قبل`, 409);
+
+    const accountId = resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
+    // Primary box: the first linked box, unless it already mirrors
+    // another container (one box mirrors at most one container).
+    let primaryBoxId: number | null = null;
+    for (const box of boxes) {
+      const taken = db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND primary_box_id = ?').get(pid, box.id);
+      if (!taken) { primaryBoxId = box.id; break; }
+    }
+    const isShared = boxIds.length > 1 || Boolean(b.isShared ?? b.is_shared);
+    const ins = db.prepare(
+      `INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+    ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared ? 1 : 0);
+    const containerId = Number(ins.lastInsertRowid);
+    for (const box of boxes) {
+      db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(pid, box.id, containerId);
+    }
+
+    let journalEntryId: number | null = null;
+    if (opening > 0) {
+      const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
+      const je = postJournalEntry(db, {
+        propertyId: pid,
+        entryDate: formatDateISO(),
+        sourceModule: 'CASH_CONTAINER',
+        referenceNumber: code,
+        description: `رصيد افتتاحي لحاوية ${nameAr} (${code})`,
+        createdBy: req.user!.id,
+        lines: [
+          { accountId, debit: opening, credit: 0, description: `رصيد افتتاحي ${code}` },
+          { accountId: capitalId, debit: 0, credit: opening, description: 'رأس المال الافتتاحي' }
+        ]
+      });
+      journalEntryId = je.id;
+      db.prepare(
+        `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description, journal_entry_id, created_by)
+         VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, ?, ?, ?)`
+      ).run(pid, containerId, boxes[0].id, opening, opening, opening, currency, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
+      // The money physically sits in the first linked box: keep the
+      // legacy box total in sync with the container total.
+      const firstBox = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(boxes[0].id) as { current_balance: number };
+      const newBoxBal = roundMoney(firstBox.current_balance + opening);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBoxBal, boxes[0].id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
+      ).run(pid, boxes[0].id, opening, opening, newBoxBal, `رصيد افتتاحي حاوية ${nameAr}`, je.id, req.user!.id);
+    }
+
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_CREATED',
+      entityType: 'CASH_CONTAINER',
+      entityId: containerId,
+      entityLabel: code,
+      messageAr: `تم إنشاء حاوية ${nameAr} (${code}) — ${CONTAINER_KIND_AR[kind] || kind} ${currency} — في ${boxes.map((x) => x.name_ar).join('، ')}${isShared ? ' (مشتركة — تُحسب مرة واحدة في الإجمالي)' : ''} برصيد افتتاحي ${opening} ${currency}`,
+      after: { code, nameAr, kind, provider, currency, opening, boxIds, isShared, accountId, journalEntryId }
+    });
+    const created = enrichContainers(db, pid).find((x) => x.id === containerId);
+    return { statusCode: 201, body: { container: created, journalEntryId } };
+  });
+});
+
+financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const containerId = Number(req.params.id);
+  const b = (req.body || {}) as Record<string, unknown>;
+  const out = withTransaction(db, () => {
+    const c = getContainerOrThrow(db, pid, containerId);
+    const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : c.name_ar;
+    const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : c.name_en;
+    if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي مطلوب');
+    const accountRef = b.accountRef !== undefined || b.account_ref !== undefined ? String(b.accountRef ?? b.account_ref ?? '') : c.account_ref;
+    const isActive = b.isActive !== undefined || b.is_active !== undefined ? (b.isActive ?? b.is_active ? 1 : 0) : c.is_active;
+    if (isActive === 0 && c.is_active === 1) {
+      const bal = containerLiveBalance(db, pid, c);
+      if (roundMoney(bal) !== 0) {
+        throw new AccountingError('NON_ZERO_BALANCE', `لا يمكن إيقاف ${c.name_ar} — رصيدها غير صفر (${bal} ${c.currency})، حوّل الرصيد أولًا`, 409);
+      }
+    }
+    db.prepare('UPDATE cash_containers SET name_ar = ?, name_en = ?, account_ref = ?, is_active = ? WHERE id = ? AND property_id = ?')
+      .run(nameAr, nameEn, accountRef, isActive, containerId, pid);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_UPDATED',
+      entityType: 'CASH_CONTAINER',
+      entityId: containerId,
+      entityLabel: c.code,
+      messageAr: `تم تعديل حاوية ${nameAr} (${c.code})${isActive === 0 ? ' — تم إيقافها' : ''}`,
+      before: { name_ar: c.name_ar, is_active: c.is_active },
+      after: { nameAr, isActive }
+    });
+    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    return { container: updated };
+  });
+  res.json(out);
+});
+
+financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const containerId = Number(req.params.id);
+  const { boxId } = (req.body || {}) as { boxId?: number };
+  const out = withTransaction(db, () => {
+    const c = getContainerOrThrow(db, pid, containerId);
+    const box = db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
+      | { id: number; name_ar: string }
+      | undefined;
+    if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
+    db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(pid, box.id, containerId);
+    const links = db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
+    const isShared = links.cnt > 1 ? 1 : c.is_shared;
+    db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(isShared, containerId);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_LINKED',
+      entityType: 'CASH_CONTAINER',
+      entityId: containerId,
+      entityLabel: c.code,
+      messageAr: `تم ربط حاوية ${c.name_ar} (${c.code}) بخزنة ${box.name_ar}${isShared ? ' — الحاوية الآن مشتركة وتُحسب مرة واحدة في الإجمالي' : ''}`,
+      after: { boxId: box.id, isShared }
+    });
+    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    return { container: updated };
+  });
+  res.json(out);
+});
+
+financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const containerId = Number(req.params.id);
+  const { boxId } = (req.body || {}) as { boxId?: number };
+  const out = withTransaction(db, () => {
+    const c = getContainerOrThrow(db, pid, containerId);
+    const links = db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
+    if (links.cnt <= 1) {
+      throw new AccountingError('VALIDATION_ERROR', 'لا يمكن فك ربط آخر خزنة عن الحاوية — الحاوية يجب أن تنتمي لخزنة واحدة على الأقل', 409);
+    }
+    if (c.primary_box_id && Number(boxId) === c.primary_box_id) {
+      throw new AccountingError('VALIDATION_ERROR', 'لا يمكن فك ربط الخزنة الأساسية للحاوية (الخزنة التي تعكس رصيدها) — انقل الرصيد أولًا', 409);
+    }
+    const box = db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
+      | { id: number; name_ar: string }
+      | undefined;
+    if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
+    db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND cash_box_id = ? AND container_id = ?').run(pid, box.id, containerId);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_UNLINKED',
+      entityType: 'CASH_CONTAINER',
+      entityId: containerId,
+      entityLabel: c.code,
+      messageAr: `تم فك ربط حاوية ${c.name_ar} (${c.code}) عن خزنة ${box.name_ar}`,
+      after: { boxId: box.id }
+    });
+    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    return { container: updated };
+  });
+  res.json(out);
+});
+
+// ===== CASH CONTAINERS — MONEY MOVEMENTS =====
+financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const { amount, notes } = (req.body || {}) as { amount?: number; notes?: string };
+    const amt = roundMoney(Number(amount || 0));
+    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون أكبر من صفر');
+    const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'CASH_CONTAINER',
+      referenceNumber: c.code,
+      description: `إيداع في حاوية ${c.name_ar}: ${notes || ''}`,
+      createdBy: req.user!.id,
+      lines: [
+        { accountId: c.account_id, debit: amt, credit: 0, description: `إيداع ${c.code}` },
+        { accountId: capitalId, debit: 0, credit: amt, description: 'إيداع من المالك — رأس المال' }
+      ]
+    });
+    const after = applyContainerDelta(db, pid, c, amt, {
+      txType: 'DEPOSIT',
+      boxTxType: 'DEPOSIT',
+      description: `إيداع من المالك${notes ? ` — ${notes}` : ''}`,
+      journalEntryId: je.id,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_DEPOSIT',
+      entityType: 'CASH_CONTAINER',
+      entityId: c.id,
+      entityLabel: c.code,
+      messageAr: `تم إيداع ${amt} ${c.currency} في حاوية ${c.name_ar} — الرصيد الآن ${after} ${c.currency}`,
+      after: { amount: amt, balanceAfter: after, journalEntryId: je.id }
+    });
+    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+  });
+});
+
+financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: number; counterAccountId?: number; notes?: string };
+    const amt = roundMoney(Number(amount || 0));
+    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر');
+    if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
+    const counter = db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
+      | { id: number; code: string; name_ar: string; is_postable: number; is_active: number }
+      | undefined;
+    if (!counter || !counter.is_postable || !counter.is_active) {
+      throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل غير موجود أو غير قابل للترحيل', 404);
+    }
+    if (counter.id === c.account_id) throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل لا يمكن أن يكون حساب الحاوية نفسه');
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'CASH_CONTAINER',
+      referenceNumber: c.code,
+      description: `سحب من حاوية ${c.name_ar} إلى ${counter.name_ar}: ${notes || ''}`,
+      createdBy: req.user!.id,
+      lines: [
+        { accountId: counter.id, debit: amt, credit: 0, description: `سحب من ${c.code} — ${notes || ''}` },
+        { accountId: c.account_id, debit: 0, credit: amt, description: `سحب من حاوية ${c.name_ar}` }
+      ]
+    });
+    const after = applyContainerDelta(db, pid, c, -amt, {
+      txType: 'WITHDRAWAL',
+      boxTxType: 'WITHDRAWAL',
+      description: `سحب إلى ${counter.name_ar}${notes ? ` — ${notes}` : ''}`,
+      journalEntryId: je.id,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_WITHDRAWAL',
+      entityType: 'CASH_CONTAINER',
+      entityId: c.id,
+      entityLabel: c.code,
+      messageAr: `تم سحب ${amt} ${c.currency} من حاوية ${c.name_ar} إلى ${counter.name_ar} — الرصيد الآن ${after} ${c.currency}`,
+      after: { amount: amt, counterAccountId: counter.id, balanceAfter: after, journalEntryId: je.id }
+    });
+    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+  });
+});
+
+// ===== PROFIT WITHDRAWAL (سحب أرباح) =====
+financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const { amount, recipient, reason } = (req.body || {}) as { amount?: number; recipient?: string; reason?: string };
+    const amt = roundMoney(Number(amount || 0));
+    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون أكبر من صفر');
+    const who = String(recipient || '').trim();
+    const why = String(reason || '').trim();
+    if (!who) throw new AccountingError('VALIDATION_ERROR', 'اسم المستلم (المالك) مطلوب لسحب الأرباح');
+    if (why.length < 3) throw new AccountingError('REASON_REQUIRED', 'سبب سحب الأرباح مطلوب (3 أحرف على الأقل)');
+    const drawingsId = getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'CASH_CONTAINER',
+      referenceNumber: c.code,
+      description: `سحب أرباح للمالك ${who} من حاوية ${c.name_ar}: ${why}`,
+      createdBy: req.user!.id,
+      lines: [
+        { accountId: drawingsId, debit: amt, credit: 0, description: `سحب أرباح — ${who} — ${why}` },
+        { accountId: c.account_id, debit: 0, credit: amt, description: `سحب أرباح من حاوية ${c.name_ar}` }
+      ]
+    });
+    const after = applyContainerDelta(db, pid, c, -amt, {
+      txType: 'PROFIT_WITHDRAWAL',
+      boxTxType: 'WITHDRAWAL',
+      description: `سحب أرباح للمالك ${who} — ${why}`,
+      journalEntryId: je.id,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_PROFIT_WITHDRAWAL',
+      entityType: 'CASH_CONTAINER',
+      entityId: c.id,
+      entityLabel: c.code,
+      messageAr: `تم سحب أرباح ${amt} ${c.currency} للمالك ${who} من حاوية ${c.name_ar} (${why}) — الرصيد الآن ${after} ${c.currency}`,
+      reason: why,
+      after: { amount: amt, recipient: who, balanceAfter: after, journalEntryId: je.id }
+    });
+    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+  });
+});
+
+// ===== CONTAINER → CONTAINER TRANSFER =====
+financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const { fromContainerId, toContainerId, amount, notes, fxRate } = (req.body || {}) as {
+      fromContainerId?: number; toContainerId?: number; amount?: number; notes?: string; fxRate?: number;
+    };
+    const amt = roundMoney(Number(amount || 0));
+    if (amt <= 0 || Number(fromContainerId) === Number(toContainerId)) {
+      throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
+    }
+    const from = getContainerOrThrow(db, pid, Number(fromContainerId));
+    const to = getContainerOrThrow(db, pid, Number(toContainerId));
+    if (containerLiveBalance(db, pid, from) < amt) {
+      throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${from.name_ar} غير كافٍ للتحويل`, 409);
+    }
+
+    let converted = amt;
+    let fx: { rate: number; source: string } | null = null;
+    if (from.currency !== to.currency) {
+      fx = resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
+      converted = roundMoney(amt * fx.rate);
+    }
+    // The journal is posted in the base currency when the transfer
+    // crosses currencies, so debit == credit exactly; same-currency
+    // transfers post the raw amount (same precedent as box transfers).
+    // The FX rate and both currency amounts are stored on the
+    // container transactions either way.
+    const base = getBaseCurrency(db, pid);
+    let baseAmount: number;
+    if (from.currency.toUpperCase() === base.toUpperCase()) {
+      baseAmount = amt; // the source amount already is base currency
+    } else if (to.currency.toUpperCase() === base.toUpperCase()) {
+      baseAmount = converted; // converted into base by the transfer rate
+    } else {
+      const fromBase = getStoredRate(db, pid, from.currency, base);
+      if (!fromBase) throw new AccountingError('FX_RATE_UNKNOWN', `لا يوجد سعر صرف معروف من ${from.currency} إلى ${base} لترحيل القيد`, 400);
+      baseAmount = roundMoney(amt * fromBase.rate);
+    }
+
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'CASH_CONTAINER_TRANSFER',
+      description: `تحويل بين حاويتين من ${from.name_ar} (${from.currency}) إلى ${to.name_ar} (${to.currency})${fx ? ` بسعر ${fx.rate} (${fx.source})` : ''}: ${notes || ''}`,
+      createdBy: req.user!.id,
+      lines: [
+        { accountId: to.account_id, debit: baseAmount, credit: 0, description: `تحويل وارد من ${from.name_ar}` },
+        { accountId: from.account_id, debit: 0, credit: baseAmount, description: `تحويل صادر إلى ${to.name_ar}` }
+      ]
+    });
+
+    const fromAfter = applyContainerDelta(db, pid, from, -amt, {
+      txType: 'TRANSFER_OUT',
+      boxTxType: 'TRANSFER_OUT',
+      description: `تحويل إلى حاوية ${to.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
+      journalEntryId: je.id,
+      counterContainerId: to.id,
+      fxRate: fx?.rate ?? null,
+      fxSource: fx?.source || '',
+      amountConverted: fx ? converted : null,
+      userId: req.user!.id
+    });
+    const toAfter = applyContainerDelta(db, pid, to, converted, {
+      txType: 'TRANSFER_IN',
+      boxTxType: 'TRANSFER_IN',
+      description: `تحويل من حاوية ${from.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
+      journalEntryId: je.id,
+      counterContainerId: from.id,
+      fxRate: fx?.rate ?? null,
+      fxSource: fx?.source || '',
+      amountConverted: fx ? amt : null,
+      userId: req.user!.id
+    });
+
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_CONTAINER_TRANSFER',
+      entityType: 'CASH_CONTAINER',
+      entityId: from.id,
+      entityLabel: from.code,
+      messageAr: `تم تحويل ${amt} ${from.currency} من حاوية ${from.name_ar} إلى حاوية ${to.name_ar}${fx ? ` = ${converted} ${to.currency} (سعر ${fx.rate})` : ''} — رصيد المصدر الآن ${fromAfter} ${from.currency} ورصيد المستلم ${toAfter} ${to.currency}`,
+      after: { fromContainerId: from.id, toContainerId: to.id, amount: amt, converted, fxRate: fx?.rate ?? null, fromBalanceAfter: fromAfter, toBalanceAfter: toAfter, journalEntryId: je.id }
+    });
+    return { body: { ok: true, fromBalance: fromAfter, toBalance: toAfter, converted, fxRate: fx?.rate ?? null, journalEntryId: je.id } };
+  });
+});
