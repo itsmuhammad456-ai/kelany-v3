@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
+import { type AuthUser, createNotification, writeArabicAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
@@ -776,13 +776,15 @@ export function createBooking(
     );
   }
 
-  writeAuditLog(db, {
+  writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
     action: 'BOOKING_CREATED',
     entityType: 'BOOKING',
     entityId: bookingId,
+    entityLabel: bookingNumber,
+    messageAr: `تم إنشاء الحجز ${bookingNumber} بعدد ${createdStays.length} غرفة`,
     after: { bookingNumber, staysCount: createdStays.length }
   });
 
@@ -1028,16 +1030,38 @@ export function updateStayDatesOrRoom(
     params.user.id
   );
 
-  writeAuditLog(db, {
+  const bookingRow = db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(stay.booking_id) as
+    | { booking_number: string }
+    | undefined;
+  const bookingNumber = bookingRow?.booking_number || '';
+  const changeParts: string[] = [];
+  if (targetRoomId !== stay.room_id) {
+    changeParts.push(`تم تغيير الغرفة من ${stay.room_number} إلى ${newRoom.room_number}`);
+  }
+  if (targetIn !== stay.check_in_date) {
+    changeParts.push(`تم تعديل تاريخ الوصول من ${stay.check_in_date} إلى ${targetIn}`);
+  }
+  if (targetOut !== stay.check_out_date) {
+    changeParts.push(`تم تعديل تاريخ المغادرة من ${stay.check_out_date} إلى ${targetOut}`);
+  }
+  if (pricing.nightlyRate !== stay.nightly_rate) {
+    changeParts.push(`تم تعديل سعر الليلة من ${stay.nightly_rate} إلى ${pricing.nightlyRate}`);
+  }
+  writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
     action: 'STAY_MODIFIED',
     entityType: 'STAY',
     entityId: stay.id,
-    reason: params.reason || 'Calendar/Reservation update',
-    before: { room: stay.room_number, in: stay.check_in_date, out: stay.check_out_date },
-    after: { room: newRoom.room_number, in: targetIn, out: targetOut }
+    entityLabel: stay.stay_number,
+    messageAr:
+      changeParts.length > 0
+        ? `${changeParts.join(' — ')} (الحجز ${bookingNumber})`
+        : `تم تعديل إقامة ${stay.stay_number} في الحجز ${bookingNumber}`,
+    reason: params.reason || '',
+    before: { room: stay.room_number, in: stay.check_in_date, out: stay.check_out_date, nightlyRate: stay.nightly_rate },
+    after: { room: newRoom.room_number, in: targetIn, out: targetOut, nightlyRate: pricing.nightlyRate }
   });
 
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, bookingId: stay.booking_id });
@@ -1047,7 +1071,7 @@ export function updateStayDatesOrRoom(
 export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number
+      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -1058,6 +1082,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
         id: number;
         booking_id: number;
         booking_number: string;
+        currency: string;
         stay_number: string;
         room_id: number;
         room_number: string;
@@ -1113,13 +1138,14 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     .prepare("SELECT id FROM folio_charges WHERE stay_id = ? AND charge_type = 'ROOM' AND status = 'POSTED' LIMIT 1")
     .get(stay.id);
 
+  // Half-day amount is posted with the room charge so the guest balance
+  // does not drop when the stay leaves CONFIRMED: it is an EXTRA folio
+  // charge ('نصف يوم…') and its value joins the room revenue line, so
+  // the journal stays balanced. No tax/service charge applies to it.
+  const hdAmount = roundMoney(stay.half_day_amount || 0);
+  const roomChargeTotal = roundMoney(stay.total_room_amount + hdAmount);
   if (!alreadyPosted) {
     const nights = diffDaysISO(stay.check_in_date, stay.check_out_date);
-    // Half-day amount is posted with the room charge so the guest balance
-    // does not drop when the stay leaves CONFIRMED: it is an EXTRA folio
-    // charge ('نصف يوم…') and its value joins the room revenue line, so
-    // the journal stays balanced. No tax/service charge applies to it.
-    const hdAmount = roundMoney(stay.half_day_amount || 0);
     const hdCount = (stay.half_day_before ? 1 : 0) + (stay.half_day_after ? 1 : 0);
     const lines = [
       {
@@ -1220,6 +1246,20 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
      VALUES (?, ?, ?, 'CHECKED_IN', ?, ?)`
   ).run(propertyId, stay.booking_id, stay.id, `Checked in Room ${stay.room_number}`, user.id);
 
+  writeArabicAuditLog(db, {
+    propertyId,
+    userId: user.id,
+    username: user.username,
+    action: 'STAY_CHECKED_IN',
+    entityType: 'STAY',
+    entityId: stay.id,
+    entityLabel: stay.stay_number,
+    messageAr: alreadyPosted
+      ? `تم تسجيل دخول النزيل في الحجز ${stay.booking_number} — غرفة ${stay.room_number}`
+      : `تم تسجيل دخول النزيل في الحجز ${stay.booking_number} — غرفة ${stay.room_number} — تم ترحيل الإقامة بقيمة ${roomChargeTotal} ${stay.currency}`,
+    after: { roomNumber: stay.room_number, status: 'CHECKED_IN', roomChargeTotal }
+  });
+
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_IN' });
   return { stayId: stay.id, status: 'CHECKED_IN', roomNumber: stay.room_number };
 }
@@ -1227,12 +1267,13 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
 export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status
+      `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number
        FROM stays s JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
        WHERE s.id = ? AND s.property_id = ?`
     )
     .get(stayId, propertyId) as
-    | { id: number; booking_id: number; stay_number: string; room_id: number; room_number: string; room_status: string; status: string }
+    | { id: number; booking_id: number; booking_number: string; stay_number: string; room_id: number; room_number: string; room_status: string; status: string }
     | undefined;
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
@@ -1259,6 +1300,18 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CHECKED_OUT', ?, ?)`
   ).run(propertyId, stay.booking_id, stay.id, `Checked out Room ${stay.room_number}`, user.id);
+
+  writeArabicAuditLog(db, {
+    propertyId,
+    userId: user.id,
+    username: user.username,
+    action: 'STAY_CHECKED_OUT',
+    entityType: 'STAY',
+    entityId: stay.id,
+    entityLabel: stay.stay_number,
+    messageAr: `تم تسجيل خروج النزيل من الحجز ${stay.booking_number} — غرفة ${stay.room_number} — الغرفة بحاجة للتنظيف`,
+    after: { roomNumber: stay.room_number, status: 'CHECKED_OUT' }
+  });
 
   createNotification(db, {
     propertyId,
@@ -1288,7 +1341,7 @@ export function cancelStay(
 ) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.suite_id, b.suite_mode
+      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -1299,6 +1352,7 @@ export function cancelStay(
         id: number;
         booking_id: number;
         booking_number: string;
+        currency: string;
         stay_number: string;
         room_id: number;
         room_number: string;
@@ -1424,13 +1478,18 @@ export function cancelStay(
     user.id
   );
 
-  writeAuditLog(db, {
+  writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
     action: 'STAY_CANCELLED',
     entityType: 'STAY',
     entityId: stay.id,
+    entityLabel: stay.stay_number,
+    messageAr:
+      cancellationFee > 0
+        ? `تم إلغاء الحجز ${stay.booking_number} مع رسوم إلغاء ${cancellationFee} ${stay.currency} — غرفة ${stay.room_number}${reason ? ` — السبب: ${reason}` : ''}`
+        : `تم إلغاء الحجز ${stay.booking_number} بدون رسوم إلغاء — غرفة ${stay.room_number}${reason ? ` — السبب: ${reason}` : ''}`,
     reason: reason || 'Cancelled',
     after: { cancellationFee, roomNumber: stay.room_number }
   });
@@ -1904,7 +1963,7 @@ export function updateBooking(
         'BOOKING',
         params.bookingId,
         booking.booking_number,
-        'تم تحديث بيانات النزيل الأساسي للحجز'
+        `تم تحديث بيانات النزيل الأساسي للحجز ${booking.booking_number}`
       );
     }
   }
@@ -1975,18 +2034,83 @@ export function updateBooking(
   }
   if (params.notes !== undefined && params.notes !== booking.notes) {
     setField('notes', params.notes);
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تعديل ملاحظات الحجز ${booking.booking_number}`,
+      { notes: booking.notes },
+      { notes: params.notes }
+    );
   }
   if (params.bookingSourceId !== undefined && params.bookingSourceId !== booking.booking_source_id) {
     setField('booking_source_id', params.bookingSourceId);
+    const src = params.bookingSourceId
+      ? (db.prepare('SELECT name_ar FROM booking_sources WHERE id = ?').get(params.bookingSourceId) as
+          | { name_ar: string }
+          | undefined)
+      : undefined;
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير مصدر الحجز ${booking.booking_number} إلى ${src?.name_ar || '—'}`,
+      { bookingSourceId: booking.booking_source_id },
+      { bookingSourceId: params.bookingSourceId }
+    );
   }
   if (params.corporateAccountId !== undefined && params.corporateAccountId !== booking.corporate_account_id) {
     setField('corporate_account_id', params.corporateAccountId);
+    const corp = params.corporateAccountId
+      ? (db.prepare('SELECT name FROM corporate_accounts WHERE id = ?').get(params.corporateAccountId) as
+          | { name: string }
+          | undefined)
+      : undefined;
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير الحساب الشركي للحجز ${booking.booking_number} إلى ${corp?.name || '—'}`,
+      { corporateAccountId: booking.corporate_account_id },
+      { corporateAccountId: params.corporateAccountId }
+    );
   }
   if (params.bookingGroupId !== undefined && params.bookingGroupId !== booking.booking_group_id) {
     setField('booking_group_id', params.bookingGroupId);
+    const grp = params.bookingGroupId
+      ? (db.prepare('SELECT group_name FROM booking_groups WHERE id = ?').get(params.bookingGroupId) as
+          | { group_name: string }
+          | undefined)
+      : undefined;
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير مجموعة الحجز ${booking.booking_number} إلى ${grp?.group_name || '—'}`,
+      { bookingGroupId: booking.booking_group_id },
+      { bookingGroupId: params.bookingGroupId }
+    );
   }
   if (params.ratePlanId !== undefined && params.ratePlanId !== booking.rate_plan_id) {
     setField('rate_plan_id', params.ratePlanId);
+    const rp = params.ratePlanId
+      ? (db.prepare('SELECT name_ar FROM rate_plans WHERE id = ?').get(params.ratePlanId) as
+          | { name_ar: string }
+          | undefined)
+      : undefined;
+    auditAr(
+      'BOOKING_UPDATED',
+      'BOOKING',
+      params.bookingId,
+      booking.booking_number,
+      `تم تغيير خطة الأسعار للحجز ${booking.booking_number} إلى ${rp?.name_ar || '—'}`,
+      { ratePlanId: booking.rate_plan_id },
+      { ratePlanId: params.ratePlanId }
+    );
   }
   if (params.halfDayMode && params.halfDayMode !== booking.half_day_mode) {
     setField('half_day_mode', params.halfDayMode);
@@ -2234,14 +2358,9 @@ export function updateBooking(
             409
           );
         }
+        // cancelStay already writes the Arabic STAY_CANCELLED audit row
+        // for this stay — a second row here would log the same action twice.
         cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز');
-        auditAr(
-          'STAY_CANCELLED',
-          'STAY',
-          old.id,
-          old.stay_number,
-          `تم إلغاء إقامة غرفة ${old.room_number} من الحجز`
-        );
       }
     }
   }
