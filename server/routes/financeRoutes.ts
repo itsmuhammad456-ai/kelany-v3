@@ -5,6 +5,7 @@ import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import {
   AccountingError,
+  assertCashBoxBaseCurrency,
   getAccountIdByRole,
   getFinancialStatements,
   getTrialBalance,
@@ -123,10 +124,26 @@ export async function resolvePaymentFx(
       throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
     }
     const lastKnown = getStoredRate(db, propertyId, currency, base);
-    if (lastKnown && (rate < lastKnown.rate * 0.2 || rate > lastKnown.rate * 5)) {
+    // Bound the override against the last known rate — and when there is
+    // no stored rate at all, against a live rate. Previously, with no
+    // stored rate, the range check was skipped entirely and ANY positive
+    // rate was accepted, so a first-ever payment in a currency could be
+    // booked at a mistyped rate (e.g. 5 instead of 50).
+    let boundRate = lastKnown ? lastKnown.rate : null;
+    if (boundRate === null) {
+      const live = await getExchangeRate(db, propertyId, currency, base);
+      if (live.rate) boundRate = live.rate;
+    }
+    if (boundRate === null) {
+      throw new AccountingError(
+        'FX_RATE_UNKNOWN',
+        `لا يوجد سعر صرف مرجعي لـ ${currency} — لا يمكن قبول سعر يدوي بدون مرجع، حدّث الأسعار أولاً`
+      );
+    }
+    if (rate < boundRate * 0.2 || rate > boundRate * 5) {
       throw new AccountingError(
         'FX_RATE_OUT_OF_RANGE',
-        `سعر الصرف اليدوي (${rate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${lastKnown.rate})`
+        `سعر الصرف اليدوي (${rate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${boundRate})`
       );
     }
     const accountingAmount = convertAmount(originalAmount, rate);
@@ -206,8 +223,28 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
   }
   const cashBoxId = Number(b.cashBoxId);
-  const cb = db.prepare('SELECT id FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid);
+  const cb = db.prepare('SELECT id, currency, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(cashBoxId, pid) as
+    | { id: number; currency: string; name_ar: string }
+    | undefined;
   if (!cb) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  // Cross-currency cashbox payments are refused at RECORD time (the
+  // approval step already refuses them, but a pending payment in the
+  // wrong box still pollutes pending totals and the booking's due).
+  // Same rule as cashbox transfers: the box must be in the base
+  // currency (payment converted to base) or in the payment currency
+  // itself — never a third currency, and never 1:1 across currencies.
+  {
+    const baseCurrency = getBaseCurrency(db, pid);
+    const boxCurrency = String(cb.currency || baseCurrency).toUpperCase();
+    const payCurrency = String(fx.currency || baseCurrency).toUpperCase();
+    if (boxCurrency !== baseCurrency.toUpperCase() && boxCurrency !== payCurrency) {
+      throw new AccountingError(
+        'CURRENCY_MISMATCH',
+        `لا يمكن تسجيل دفعة بعملة ${payCurrency} على خزينة ${cb.name_ar} (${cb.currency}) — اختر خزينة بنفس عملة الدفعة أو بالعملة الأساسية (${baseCurrency})`,
+        409
+      );
+    }
+  }
   // Payment method must be enabled in Settings (hotel policy) — a
   // disabled method can never be recorded, even by a direct API call.
   const method = String(b.paymentMethod || 'CASH');
@@ -514,6 +551,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
           status: string;
           gateway_status: string;
           amount: number;
+          amount_booking_currency: number | null;
           cash_box_id: number;
           invoice_id: number | null;
           booking_id: number | null;
@@ -531,9 +569,13 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     const bankBox = db
       .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
       .get(Number(targetBankCashBoxId || p.cash_box_id), pid) as
-      | { id: number; account_id: number; current_balance: number; name_ar: string }
+      | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
       | undefined;
     if (!bankBox) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Target bank cash box not found', 404);
+    // The settlement amount is base currency (p.amount) — the target
+    // box must be a base-currency box, or its balance would be
+    // inflated 1:1 with a foreign-currency figure.
+    assertCashBoxBaseCurrency(db, pid, bankBox);
 
     const clearingAccId = getAccountIdByRole(db, pid, 'CARD_CLEARING');
     const je = postJournalEntry(db, {
@@ -598,7 +640,12 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
         | { id: number; total_amount: number; paid_amount: number }
         | undefined;
       if (inv) {
-        const newPaid = roundMoney(inv.paid_amount + p.amount);
+        // Invoices are in the BOOKING currency: add the payment's
+        // frozen booking-currency amount, not the base amount (same
+        // 1:1 mixing bug as the approval path — a 6,048 USD invoice
+        // would show ~290,000 paid from one card settlement).
+        const paidInBooking = roundMoney(Number(p.amount_booking_currency ?? p.amount));
+        const newPaid = roundMoney(inv.paid_amount + paidInBooking);
         db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(
           newPaid,
           newPaid >= inv.total_amount ? 'PAID' : 'PARTIALLY_PAID',
@@ -704,7 +751,7 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
   const bookingId = Number(req.body?.bookingId);
   const out = withTransaction(db, () => {
     const bk = db.prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
-      | { id: number; primary_guest_id: number; corporate_account_id: number | null }
+      | { id: number; primary_guest_id: number; corporate_account_id: number | null; currency: string }
       | undefined;
     if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'Booking not found', 404);
 
@@ -727,13 +774,21 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
 
     // Paid in the booking currency (same rule as the financial summary —
     // never sum base-currency amounts against a booking-currency total).
+    // Legacy rows (no frozen amount_booking_currency, payment currency
+    // != booking currency) convert the base amount at the stored
+    // base→booking rate, exactly like getBookingFinancialSummary does.
+    const baseCurrencyForLegacy = getBaseCurrency(db, pid);
+    const legacyRate =
+      bk.currency === baseCurrencyForLegacy
+        ? 1
+        : (getStoredRate(db, pid, baseCurrencyForLegacy, bk.currency)?.rate ?? 1);
     const paidRow = db
       .prepare(
-        `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE p.amount END)), 0) AS paid
+        `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ?, 2) END)), 0) AS paid
          FROM payments p JOIN bookings bk ON bk.id = p.booking_id
          WHERE p.booking_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'`
       )
-      .get(bookingId) as { paid: number };
+      .get(legacyRate, bookingId) as { paid: number };
     const paid = roundMoney(Math.min(total, paidRow.paid));
     const status = paid >= total ? 'PAID' : paid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
     const invNum = nextSequenceNumber(db, 'invoices', 'invoice_number', 'INV', pid);
@@ -1159,9 +1214,16 @@ function setBoxDepartments(db: DatabaseSync, propertyId: number, boxId: number, 
   }
 }
 
-function computeCashTotals(boxes: Array<CashBoxRow & { departments: Array<{ department: string; is_default: number }> }>) {
+export function computeCashTotals(
+  boxes: Array<CashBoxRow & { departments: Array<{ department: string; is_default: number }>; current_balance_base?: number; fx_unconverted?: number }>,
+  baseCurrency?: string
+) {
   const active = boxes.filter((b) => b.is_active);
-  const grandTotal = roundMoney(active.reduce((s, b) => s + b.current_balance, 0));
+  // Every total below is in the base currency: current_balance_base is
+  // the box balance converted at the latest stored rate (or the raw
+  // balance for base-currency boxes).
+  const bal = (b: (typeof active)[number]) => b.current_balance_base ?? b.current_balance;
+  const grandTotal = roundMoney(active.reduce((s, b) => s + bal(b), 0));
   const byId = new Map(active.map((b) => [b.id, b]));
   const descendants = (rootId: number): Array<typeof active[number]> => {
     const out: Array<typeof active[number]> = [];
@@ -1182,7 +1244,7 @@ function computeCashTotals(boxes: Array<CashBoxRow & { departments: Array<{ depa
         parent_code: root.code,
         parent_name_ar: root.name_ar,
         kind: cashBoxKind(root),
-        total: roundMoney(members.reduce((s, b) => s + b.current_balance, 0)),
+        total: roundMoney(members.reduce((s, b) => s + bal(b), 0)),
         box_ids: members.map((b) => b.id)
       };
     });
@@ -1198,9 +1260,9 @@ function computeCashTotals(boxes: Array<CashBoxRow & { departments: Array<{ depa
     });
     return {
       department: dept,
-      total: roundMoney(counted.reduce((s, b) => s + b.current_balance, 0)),
+      total: roundMoney(counted.reduce((s, b) => s + bal(b), 0)),
       shared_total: roundMoney(
-        listed.filter((b) => b.is_shared).reduce((s, b) => s + b.current_balance, 0)
+        listed.filter((b) => b.is_shared).reduce((s, b) => s + bal(b), 0)
       ),
       box_ids: listed.map((b) => b.id),
       counted_box_ids: counted.map((b) => b.id),
@@ -1210,19 +1272,21 @@ function computeCashTotals(boxes: Array<CashBoxRow & { departments: Array<{ depa
   const unassigned = active.filter((b) => b.departments.length === 0);
   return {
     grand_total: grandTotal,
-    total_cash: roundMoney(active.filter((b) => cashBoxKind(b) === 'CASH').reduce((s, b) => s + b.current_balance, 0)),
-    total_banks: roundMoney(active.filter((b) => cashBoxKind(b) === 'BANK').reduce((s, b) => s + b.current_balance, 0)),
-    total_wallets: roundMoney(active.filter((b) => cashBoxKind(b) === 'WALLET').reduce((s, b) => s + b.current_balance, 0)),
-    total_pos: roundMoney(active.filter((b) => cashBoxKind(b) === 'POS_SETTLEMENT').reduce((s, b) => s + b.current_balance, 0)),
+    totals_currency: baseCurrency || '',
+    fx_unconverted_box_ids: active.filter((b) => b.fx_unconverted).map((b) => b.id),
+    total_cash: roundMoney(active.filter((b) => cashBoxKind(b) === 'CASH').reduce((s, b) => s + bal(b), 0)),
+    total_banks: roundMoney(active.filter((b) => cashBoxKind(b) === 'BANK').reduce((s, b) => s + bal(b), 0)),
+    total_wallets: roundMoney(active.filter((b) => cashBoxKind(b) === 'WALLET').reduce((s, b) => s + bal(b), 0)),
+    total_pos: roundMoney(active.filter((b) => cashBoxKind(b) === 'POS_SETTLEMENT').reduce((s, b) => s + bal(b), 0)),
     total_pending: roundMoney(active.reduce((s, b) => s + (b.pending_amount || 0), 0)),
     group_totals: groupTotals,
     department_totals: deptTotals,
-    unassigned_total: roundMoney(unassigned.reduce((s, b) => s + b.current_balance, 0)),
+    unassigned_total: roundMoney(unassigned.reduce((s, b) => s + bal(b), 0)),
     unassigned_box_ids: unassigned.map((b) => b.id)
   };
 }
 
-function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
+export function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
   const boxes = db
     .prepare(
       `SELECT cb.*, coa.code AS account_code, coa.name_ar AS account_name_ar,
@@ -1232,11 +1296,29 @@ function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
        WHERE cb.property_id = ? ORDER BY cb.id ASC`
     )
     .all(propertyId) as CashBoxRow[];
-  return boxes.map((b) => ({
-    ...b,
-    kind: cashBoxKind(b),
-    departments: getBoxDepartments(db, propertyId, b.id, b.department)
-  }));
+  const base = getBaseCurrency(db, propertyId);
+  return boxes.map((b) => {
+    // Totals are always expressed in the hotel base currency. A box in
+    // another currency is converted at the latest stored rate; summing
+    // raw balances 1:1 (e.g. 100 USD as 100 EGP) is the same mixing bug
+    // as the old FX payment preview. If no rate is stored the raw
+    // balance is kept but flagged, so the UI can warn instead of
+    // silently mis-adding.
+    let balanceBase = roundMoney(b.current_balance);
+    let fxUnconverted = false;
+    if (b.currency && b.currency.toUpperCase() !== base.toUpperCase()) {
+      const stored = getStoredRate(db, propertyId, b.currency, base);
+      if (stored) balanceBase = roundMoney(b.current_balance * stored.rate);
+      else fxUnconverted = true;
+    }
+    return {
+      ...b,
+      kind: cashBoxKind(b),
+      departments: getBoxDepartments(db, propertyId, b.id, b.department),
+      current_balance_base: balanceBase,
+      fx_unconverted: fxUnconverted ? 1 : 0
+    };
+  });
 }
 
 /** Next free 11xx GL code for an auto-created cash-box account. */
@@ -1302,7 +1384,7 @@ financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (r
        WHERE cr.property_id = ? ORDER BY cr.id DESC LIMIT 50`
     )
     .all(pid);
-  res.json({ boxes, transactions, reconciliations, totals: computeCashTotals(boxes) });
+  res.json({ boxes, transactions, reconciliations, totals: computeCashTotals(boxes, getBaseCurrency(db, pid)) });
 });
 
 financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
@@ -1541,7 +1623,10 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     const pid = req.user!.propertyId;
     const { fromBoxId, toBoxId, amount, notes } = req.body || {};
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0 || fromBoxId === toBoxId) {
+    // Number() both sides: "5" vs 5 used to bypass the same-box check
+    // (strict ===), then the second write overwrote the first and the
+    // box ended up +amt — money created from nothing.
+    if (amt <= 0 || Number(fromBoxId) === Number(toBoxId)) {
       throw new AccountingError('INVALID_TRANSFER', 'Valid positive amount and distinct cash boxes required');
     }
 
