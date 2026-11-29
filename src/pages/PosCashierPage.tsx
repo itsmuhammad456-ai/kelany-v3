@@ -90,6 +90,15 @@ type StockCountRow = {
   status: string; item_name_ar: string; uom: string; warehouse_name_ar: string; counted_by_name?: string; created_at: string;
 };
 type StaffOrder = { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; created_at: string; items_summary?: string };
+// ===== Credit-customer cards (migration 013) =====
+// A walk-in sitting in reception with his own card: orders accumulate
+// on it, he pays when he leaves. total/paid/remaining are computed
+// server-side (orders − payments), never stored.
+type CreditPayment = { id: number; amount: number; payment_method: string; created_at: string };
+type CreditCard = {
+  id: number; nameAr: string; phone: string; status: 'OPEN' | 'CLOSED'; openedAt: string; closedAt: string | null; notes: string;
+  total: number; paid: number; remaining: number; orders: PosOrder[]; payments: CreditPayment[];
+};
 type StaffAccount = {
   id: number; employee_code: string; full_name: string; department: string; job_title: string; is_active: number;
   total: number; paid: number; remaining: number; orders: StaffOrder[];
@@ -98,7 +107,7 @@ type StaffAccount = {
 type TreasuryData = {
   buffetWallet: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
   hotelTreasury: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
-  buffetDue: number; staffDue: number; openRoomBuffet: number; hotelDue: number;
+  buffetDue: number; staffDue: number; openRoomBuffet: number; creditDue: number; hotelDue: number;
   settlements: { id: number; settlement_number: string; from_name_ar: string; to_name_ar: string; amount: number; created_at: string }[];
 };
 type FbLogRow = { id: number; log_date: string; operation_type: string; reference_number: string; amount: number; description_ar: string; employee_name?: string };
@@ -204,6 +213,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [stockModal, setStockModal] = useState<null | { item: StockItem }>(null);
   const [staffPayModal, setStaffPayModal] = useState<null | { acc: StaffAccount }>(null);
   const [cardDetails, setCardDetails] = useState<null | PosCard>(null);
+  // Credit-customer cards (migration 013).
+  const [creditCards, setCreditCards] = useState<CreditCard[]>([]);
+  const [creditModal, setCreditModal] = useState(false);
+  const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '' });
+  const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard }>(null);
+  const [creditPayForm, setCreditPayForm] = useState({ amount: '', cashBoxId: '' });
+  const [creditDetails, setCreditDetails] = useState<null | CreditCard>(null);
+  const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
   // Management popup form state.
   const [menuForm, setMenuForm] = useState({ code: '', nameAr: '', nameEn: '', categoryId: '', mealPeriod: 'ALL', salePrice: '', costPrice: '', itemType: 'RECIPE', inventoryItemId: '', stockQtyPerSale: '1' });
@@ -264,13 +281,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const load = async () => {
     const [mRes, cRes, bRes] = await Promise.all([
       apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/fb/menu'),
-      apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[] }>('/api/fb/cards'),
+      apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards'),
       apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] }))
     ]);
     setMenu(mRes.items);
     setCategories(mRes.categories);
     setCards(cRes.cards);
     setWalkInOrders(cRes.walkInOrders);
+    setCreditCards(cRes.creditCards || []);
     if (bRes.boxes.length > 0) {
       setCashBoxes(bRes.boxes);
       setCashBoxId((prev) => {
@@ -304,6 +322,68 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const loadStaff = async () => {
     const r = await apiFetch<{ accounts: StaffAccount[] }>('/api/fb/staff');
     setStaffAccounts(r.accounts);
+  };
+  const loadCredit = async () => {
+    const r = await apiFetch<{ creditCards: CreditCard[] }>('/api/fb/credit-customers');
+    setCreditCards(r.creditCards);
+  };
+  // Credit-customer cards (migration 013): open a card for a walk-in
+  // sitting in reception, pay it (partial allowed) when he leaves,
+  // close it (only when nothing is owed — the server refuses otherwise).
+  const openCreditCard = async () => {
+    if (!creditForm.name.trim()) return;
+    try {
+      const r = await apiFetch<{ id: number; nameAr: string }>('/api/fb/credit-customers', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ name: creditForm.name.trim(), phone: creditForm.phone.trim(), notes: creditForm.notes.trim() })
+      });
+      setCreditForm({ name: '', phone: '', notes: '' });
+      setCreditModal(false);
+      setMsg(ar ? `تم فتح كارت عميل آجل للعميل ${r.nameAr} — سجّل طلباته على الكارت، ويدفع عند المغادرة` : `Credit card opened for ${r.nameAr} — record orders on the card, he pays when leaving`);
+      await loadCredit();
+      setActiveKey(`credit:${r.id}`);
+      setTab('cashier');
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+  const submitCreditPay = async () => {
+    if (!creditPayModal) return;
+    const amt = Number(creditPayForm.amount || 0);
+    if (amt <= 0 || !creditPayForm.cashBoxId) return;
+    try {
+      const r = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: amt, cashBoxId: Number(creditPayForm.cashBoxId), notes: '' })
+      });
+      beep('success');
+      setMsg(
+        r.closed
+          ? `${ar ? 'تم سداد كارت العميل بالكامل وإغلاقه ونقله إلى الأرشيف' : 'Card fully paid, closed and moved to archive'}`
+          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(r.remaining, cur)}`
+      );
+      setCreditPayModal(null);
+      setCreditPayForm({ amount: '', cashBoxId: '' });
+      await loadCredit();
+    } catch (err) {
+      beep('warn');
+      setMsg((err as Error).message);
+    }
+  };
+  const closeCreditCard = async (card: CreditCard) => {
+    try {
+      await apiFetch(`/api/fb/credit-customers/${card.id}/close`, { method: 'POST' });
+      setMsg(ar ? `تم إغلاق كارت العميل ${card.nameAr} ونقله إلى الأرشيف` : `Credit card for ${card.nameAr} closed and archived`);
+      await loadCredit();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+  const openOrderForCredit = (card: CreditCard) => {
+    setActiveKey(`credit:${card.id}`);
+    setOrderMode('HALL');
+    setTab('cashier');
+    setMsg('');
   };
   const loadTreasury = async () => {
     const r = await apiFetch<TreasuryData>('/api/fb/treasury');
@@ -370,7 +450,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const isStaff = activeKey.startsWith('staff:');
   const staffId = isStaff ? Number(activeKey.split(':')[1]) : null;
   const activeStaff = isStaff ? employees.find((e) => e.id === staffId) : undefined;
-  const activeCard = !isWalkIn && !isStaff ? cards.find((c) => `booking:${c.bookingId}` === activeKey) : undefined;
+  const isCredit = activeKey.startsWith('credit:');
+  const creditId = isCredit ? Number(activeKey.split(':')[1]) : null;
+  const activeCredit = isCredit ? creditCards.find((c) => c.id === creditId) : undefined;
+  const activeCard = !isWalkIn && !isStaff && !isCredit ? cards.find((c) => `booking:${c.bookingId}` === activeKey) : undefined;
   const cart = carts[activeKey] || {};
   const cartEntries = Object.entries(cart).filter(([, q]) => q > 0);
 
@@ -429,11 +512,12 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
-          orderType: isStaff ? 'STAFF' : isWalkIn ? 'WALK_IN' : 'ROOM_CHARGE',
-          bookingId: !isStaff && !isWalkIn ? activeCard!.bookingId : null,
+          orderType: isCredit ? 'CREDIT' : isStaff ? 'STAFF' : isWalkIn ? 'WALK_IN' : 'ROOM_CHARGE',
+          bookingId: !isStaff && !isWalkIn && !isCredit ? activeCard!.bookingId : null,
           staffEmployeeId: isStaff ? staffId : undefined,
           payMode: isStaff ? staffPayMode : undefined,
-          customerName: isWalkIn ? (customerName.trim() || 'عميل عام') : '',
+          creditCustomerId: isCredit ? creditId : undefined,
+          customerName: isCredit ? (activeCredit?.nameAr || '') : isWalkIn ? (customerName.trim() || 'عميل عام') : '',
           cashBoxId: cashBoxId ?? undefined,
           items,
           discountAmount: draftDiscount,
@@ -448,7 +532,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       if (r.lossWarning) beep('warn');
       else beep('success');
       setMsg(
-        isStaff
+        isCredit
+          ? `${ar ? 'تم تسجيل الطلب على كارت العميل الآجل' : 'Order recorded on the credit card'} ${activeCredit?.nameAr || ''}: ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)} ${ar ? '(يدفع عند المغادرة)' : '(pays when leaving)'}`
+          : isStaff
           ? staffPayMode === 'ON_ACCOUNT'
             ? `${ar ? 'تم تسجيل طلب الموظف على حسابه:' : 'Staff order charged to account:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
             : `${ar ? 'تم تسجيل طلب الموظف والدفع مباشرة:' : 'Staff order paid:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
@@ -477,7 +563,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // to the folio or the accounts until the cashier resumes and submits it.
   const holdDraft = () => {
     if (cartEntries.length === 0) return;
-    const label = isWalkIn
+    const label = isCredit
+      ? `${ar ? 'عميل آجل' : 'Credit customer'} • ${activeCredit?.nameAr || ''}`
+      : isWalkIn
       ? (ar ? 'عميل عام' : 'Walk-in')
       : `${ar ? 'غرفة' : 'Room'} ${activeCard?.rooms.join('، ') || ''} • ${activeCard?.guestNameAr || ''}`;
     setHeld([...held, { key: `${activeKey}:${Date.now()}`, label, cart: { ...cart }, discount: discounts[activeKey] || '', taxChecked: !!taxChecked[activeKey] }]);
@@ -848,7 +936,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           onClick={() => setTab('archive')}
           className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'archive' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
         >
-          <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({archivedCards.length + walkInOrders.length})
+          <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({archivedCards.length + walkInOrders.length + creditCards.filter((c) => c.status === 'CLOSED').length})
         </button>
       </div>
 
@@ -998,6 +1086,130 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               );
             })}
           </div>
+          {/* ===== Credit-customer cards (migration 013) ===== */}
+          {/* A walk-in sitting in reception with his own card: orders
+              accumulate on it, he pays when he leaves. Shown alongside
+              the guest cards, clearly labelled — never lumped with
+              guest folios. */}
+          <div className="pt-3 border-t">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-extrabold text-sm flex items-center gap-1.5">
+                <CreditCard className="w-4 h-4 text-teal-600" />
+                {ar ? 'كروت العملاء الآجلين (جالسين في الريسبشن)' : 'Credit-customer cards (sitting in reception)'}
+                <span className="px-2 py-0.5 rounded-full bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-200 text-[11px]">
+                  {creditCards.filter((c) => c.status === 'OPEN').length} {ar ? 'كارت مفتوح' : 'open'} • {ar ? 'متبقي آجل' : 'Credit due'} {fmtMoney(creditCards.reduce((s, c) => s + (c.status === 'OPEN' ? c.remaining : 0), 0), cur)}
+                </span>
+              </div>
+              <button
+                onClick={() => setCreditModal(true)}
+                className="px-3 py-2 rounded-lg bg-teal-600 text-white text-xs font-bold flex items-center gap-1"
+              >
+                <Plus className="w-4 h-4" /> {ar ? 'فتح كارت عميل جديد' : 'Open new credit card'}
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold mt-2">
+              {(['ALL', 'OPEN', 'CLOSED'] as const).map((f) => (
+                <button
+                  key={f}
+                  onClick={() => setCreditFilter(f)}
+                  className={`px-3 py-1.5 rounded-full border ${creditFilter === f ? 'bg-teal-600 text-white border-teal-600' : 'bg-white dark:bg-slate-900'}`}
+                >
+                  {f === 'ALL' ? (ar ? 'الكل' : 'All') : f === 'OPEN' ? (ar ? 'مفتوح' : 'Open') : (ar ? 'مغلق' : 'Closed')}
+                </button>
+              ))}
+              <span className="text-slate-500 font-normal">
+                {ar ? 'العميل يطلب على الكارت ويدفع عند المغادرة — الدفع جزئي مسموح، والكارت يُغلق تلقائياً عند اكتمال السداد.' : 'The customer orders on the card and pays when leaving — partial payment allowed, the card closes automatically when fully paid.'}
+              </span>
+            </div>
+            {creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter).length === 0 && (
+              <div className="p-4 mt-2 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
+                {ar ? 'لا توجد كروت عملاء آجلين بعد — افتح كارتاً لعميل جالس في الريسبشن من الزر أعلاه' : 'No credit-customer cards yet — open one for a customer sitting in reception from the button above'}
+              </div>
+            )}
+            <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3 mt-2">
+              {creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter).map((c) => (
+                <div key={c.id} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-extrabold text-sm flex items-center gap-1.5">
+                        <CreditCard className="w-4 h-4 text-teal-600" />
+                        {c.nameAr}
+                      </div>
+                      <div className="text-slate-500">
+                        {c.phone ? <span dir="ltr">{c.phone}</span> : (ar ? 'بدون هاتف' : 'No phone')} • {ar ? 'فتح' : 'Opened'} {c.openedAt}
+                        {c.status === 'CLOSED' && c.closedAt ? ` • ${ar ? 'أُغلق' : 'Closed'} ${c.closedAt}` : ''}
+                      </div>
+                    </div>
+                    <span className={`px-2 py-1 rounded-full font-bold ${
+                      c.status === 'CLOSED' ? 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                      : c.remaining > 0 ? 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200'
+                      : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200'
+                    }`}>
+                      {c.status === 'CLOSED' ? (ar ? 'مغلق — مسدد' : 'Closed — paid') : c.remaining > 0 ? (ar ? 'مفتوح — عليه متبقي' : 'Open — due') : (ar ? 'مفتوح' : 'Open')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                      <div className="text-slate-500">{ar ? 'إجمالي الكارت' : 'Card total'}</div>
+                      <div className="font-extrabold text-sm">{fmtMoney(c.total, cur)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
+                      <div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div>
+                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(c.paid, cur)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20">
+                      <div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div>
+                      <div className="font-extrabold text-sm text-amber-700 dark:text-amber-300">{fmtMoney(c.remaining, cur)}</div>
+                    </div>
+                  </div>
+                  {c.orders.length > 0 && (
+                    <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+                      <div className="font-bold">{ar ? 'ملخص الطلبات:' : 'Orders summary:'}</div>
+                      {c.orders.map((o) => (
+                        <div key={o.id} className="flex justify-between">
+                          <span>{o.order_number} — {o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</span>
+                          <b>{fmtMoney(o.total_amount, cur)}</b>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    {c.status === 'OPEN' && (
+                      <>
+                        <button
+                          onClick={() => openOrderForCredit(c)}
+                          className="flex-1 py-2 rounded-lg bg-teal-600 text-white font-bold flex items-center justify-center gap-1"
+                        >
+                          <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
+                        </button>
+                        <button
+                          onClick={() => { setCreditPayModal({ card: c }); setCreditPayForm({ amount: String(c.remaining), cashBoxId: cashBoxId ? String(cashBoxId) : '' }); }}
+                          disabled={c.remaining <= 0}
+                          className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
+                        >
+                          {ar ? 'دفع' : 'Pay'}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      onClick={() => setCreditDetails(c)}
+                      className="px-3 py-2 rounded-lg border font-bold flex items-center gap-1"
+                    >
+                      <Receipt className="w-4 h-4" /> {ar ? 'تفاصيل' : 'Details'}
+                    </button>
+                    {c.status === 'OPEN' && c.total === 0 && (
+                      <button
+                        onClick={() => closeCreditCard(c)}
+                        className="px-3 py-2 rounded-lg bg-slate-800 text-white font-bold"
+                      >
+                        {ar ? 'إغلاق' : 'Close'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       ) : tab === 'cashier' ? (
         <div className="flex flex-col lg:flex-row gap-3 items-start">
@@ -1104,6 +1316,22 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 <div className="font-extrabold flex items-center gap-1"><User className="w-3.5 h-3.5" /> {ar ? 'عميل عام' : 'Walk-in'}</div>
                 <div className="opacity-80">{ar ? 'دفع مباشر' : 'Direct payment'}</div>
               </button>
+              {/* Open credit cards (migration 013): a walk-in sitting in
+                  reception — record his orders on his card, he pays
+                  when he leaves. */}
+              {creditCards.filter((c) => c.status === 'OPEN').map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => { setActiveKey(`credit:${c.id}`); setOrderMode('HALL'); }}
+                  className={`shrink-0 px-3 py-2 rounded-xl border text-start text-xs ${
+                    activeKey === `credit:${c.id}` ? 'bg-teal-600 text-white border-teal-600 font-extrabold' : 'bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  <div className="font-extrabold flex items-center gap-1"><CreditCard className="w-3.5 h-3.5" /> {ar ? 'عميل آجل' : 'Credit'} • {c.nameAr}</div>
+                  <div className="opacity-80">{c.phone || (ar ? 'بدون هاتف' : 'No phone')}</div>
+                  <div className="font-bold">{ar ? 'المتبقي:' : 'Due:'} {fmtMoney(c.remaining, cur)}</div>
+                </button>
+              ))}
             </div>
 
             {/* Held drafts */}
@@ -1124,15 +1352,18 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit order-3">
             <div className="font-extrabold text-sm flex items-center gap-1.5">
               <ShoppingBag className="w-4 h-4 text-amber-500" />
-              {isStaff
+              {isCredit
+                ? `${ar ? 'بطاقة عميل آجل' : 'Credit Card'} • ${activeCredit?.nameAr || ''}`
+                : isStaff
                 ? `${ar ? 'بطاقة موظف' : 'Staff Card'} • ${activeStaff?.full_name || ''}`
                 : isWalkIn ? (ar ? 'بطاقة عميل عام' : 'Walk-in Card') : `${ar ? 'بطاقة الغرفة' : 'Room Card'} ${activeCard?.rooms.join('، ') || ''}`}
             </div>
-            {/* Guest picker: ONLY checked-in guests + walk-in + staff. A
-                guest who is only CONFIRMED or already CHECKED_OUT is not
-                listed. Staff orders are separate from guest orders. */}
+            {/* Guest picker: ONLY checked-in guests + walk-in + staff +
+                open credit cards. A guest who is only CONFIRMED or
+                already CHECKED_OUT is not listed. Staff orders and
+                credit cards are separate from guest folios. */}
             <label className="block">
-              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل / الموظف' : 'Choose room / guest / staff'}</span>
+              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل / الموظف / العميل الآجل' : 'Choose room / guest / staff / credit customer'}</span>
               <select
                 value={activeKey}
                 onChange={(e) => {
@@ -1148,6 +1379,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   </option>
                 ))}
                 <option value="walkin">{ar ? 'عميل عام (بدون غرفة)' : 'Walk-in (no room)'}</option>
+                {creditCards.filter((c) => c.status === 'OPEN').map((c) => (
+                  <option key={c.id} value={`credit:${c.id}`}>
+                    {ar ? 'عميل آجل:' : 'Credit:'} {c.nameAr} — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.remaining, cur)}
+                  </option>
+                ))}
                 {employees.filter((e) => e.is_active).map((e) => (
                   <option key={e.id} value={`staff:${e.id}`}>
                     {ar ? 'موظف:' : 'Staff:'} {e.full_name} ({e.department})
@@ -1155,9 +1391,19 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 ))}
               </select>
               <span className="text-[11px] text-slate-500 block mt-1">
-                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر. طلبات الموظفين منفصلة عن حسابات النزلاء.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed. Staff orders are separate from guest folios.'}
+                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر. طلبات الموظفين والعملاء الآجلين منفصلة عن حسابات النزلاء.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed. Staff orders and credit cards are separate from guest folios.'}
               </span>
             </label>
+            {isCredit && activeCredit && (
+              <div className="p-2.5 rounded-lg bg-teal-50 dark:bg-teal-900/20 space-y-1">
+                <div className="flex justify-between"><span>{ar ? 'العميل' : 'Customer'}</span><b>{activeCredit.nameAr}</b></div>
+                {activeCredit.phone && <div className="flex justify-between"><span>{ar ? 'الهاتف' : 'Phone'}</span><b dir="ltr">{activeCredit.phone}</b></div>}
+                <div className="flex justify-between"><span>{ar ? 'إجمالي الكارت' : 'Card total'}</span><b>{fmtMoney(activeCredit.total, cur)}</b></div>
+                <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(activeCredit.paid, cur)}</b></div>
+                <div className="flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b className="text-red-600">{fmtMoney(activeCredit.remaining, cur)}</b></div>
+                <div className="text-[11px] text-slate-500">{ar ? 'الطلبات تُسجَّل على الكارت الآن، والعميل يدفع عند المغادرة — الدفع من تبويب الكروت.' : 'Orders are recorded on the card now; the customer pays when leaving — pay from the Cards tab.'}</div>
+              </div>
+            )}
             {isStaff && activeStaff && (
               <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-900/20 space-y-1">
                 <div className="flex justify-between"><span>{ar ? 'الموظف' : 'Employee'}</span><b>{activeStaff.full_name}</b></div>
@@ -1240,8 +1486,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </select>
               </label>
             )}
-            {!isWalkIn && !isStaff && (
+            {!isWalkIn && !isStaff && !isCredit && (
               <div className="text-[11px] text-slate-500">{ar ? 'طلب الغرفة يُرحَّل على حساب النزيل (الفوليو) — السداد يُسجَّل من الحجوزات.' : 'Room orders post to the guest folio — settlement is recorded from Reservations.'}</div>
+            )}
+            {isCredit && (
+              <div className="text-[11px] text-slate-500">{ar ? 'طلب العميل الآجل يُسجَّل على كارت العميل — لا يوجد دفع الآن، العميل يدفع عند المغادرة.' : 'Credit-customer orders go on the customer card — no payment now, the customer pays when leaving.'}</div>
             )}
 
             {/* Draft lines */}
@@ -1342,12 +1591,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <CreditCard className="w-5 h-5" />
               {isWalkIn
                 ? `${ar ? 'ادفع' : 'Pay'} • ${fmtMoney(draftTotal, cur)}`
-                : `${ar ? 'ترحيل على حساب الغرفة' : 'Charge to Room'} • ${fmtMoney(draftTotal, cur)}`}
+                : isCredit
+                  ? `${ar ? 'تسجيل على الكارت' : 'Record on Card'} • ${fmtMoney(draftTotal, cur)}`
+                  : `${ar ? 'ترحيل على حساب الغرفة' : 'Charge to Room'} • ${fmtMoney(draftTotal, cur)}`}
             </button>
             <div className="text-center text-[11px] text-slate-500">
               {isWalkIn
                 ? (ar ? 'الدفع وإصدار الفاتورة (F10) — دفع مباشر' : 'Pay & issue invoice (F10) — direct payment')
-                : (ar ? 'ترحيل على الفوليو (F10) — السداد يُسجَّل من الحجوزات' : 'Post to folio (F10) — settlement is recorded from Reservations')}
+                : isCredit
+                  ? (ar ? 'تسجيل على كارت العميل الآجل (F10) — العميل يدفع عند المغادرة' : 'Record on the credit card (F10) — the customer pays when leaving')
+                  : (ar ? 'ترحيل على الفوليو (F10) — السداد يُسجَّل من الحجوزات' : 'Post to folio (F10) — settlement is recorded from Reservations')}
             </div>
 
             {/* Posted orders on this card + close */}
@@ -1551,6 +1804,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   <div className="font-extrabold text-sm">{ar ? 'متبقي البوفيه فقط (منفصل)' : 'Buffet Due Only (separate)'}</div>
                   <div className="flex justify-between"><span>{ar ? 'على النزلاء (طلبات غرف مفتوحة)' : 'Guests (open room orders)'}</span><b>{fmtMoney(treasury.openRoomBuffet, cur)}</b></div>
                   <div className="flex justify-between"><span>{ar ? 'على الموظفين (حساب)' : 'Staff (on account)'}</span><b>{fmtMoney(treasury.staffDue, cur)}</b></div>
+                  <div className="flex justify-between"><span>{ar ? 'على العملاء الآجلين (كروت مفتوحة)' : 'Credit customers (open cards)'}</span><b>{fmtMoney(treasury.creditDue, cur)}</b></div>
                   <div className="flex justify-between text-sm pt-1 border-t"><span className="font-extrabold">{ar ? 'إجمالي متبقي البوفيه' : 'Total buffet due'}</span><b>{fmtMoney(treasury.buffetDue, cur)}</b></div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-1">
@@ -1687,7 +1941,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       ) : (
         /* Archive tab: closed room cards + paid walk-in orders. Never deleted. */
         <div className="space-y-3">
-          {archivedCards.length === 0 && walkInOrders.length === 0 && (
+          {archivedCards.length === 0 && walkInOrders.length === 0 && creditCards.filter((c) => c.status === 'CLOSED').length === 0 && (
             <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
               {ar ? 'لا توجد بطاقات مؤرشفة بعد — البطاقات المغلقة والطلبات المدفوعة تظهر هنا' : 'No archived cards yet — closed cards and paid orders appear here'}
             </div>
@@ -1733,6 +1987,38 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               ))}
             </div>
           )}
+          {/* Closed credit cards: paid in full and archived, never deleted. */}
+          {creditCards.filter((c) => c.status === 'CLOSED').map((c) => (
+            <div key={`credit-${c.id}`} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold flex items-center gap-1.5">
+                  <CreditCard className="w-4 h-4 text-teal-600" />
+                  {ar ? 'عميل آجل' : 'Credit customer'} • {c.nameAr}{c.phone ? <span dir="ltr">({c.phone})</span> : ''} • {ar ? 'أُغلق' : 'Closed'} {c.closedAt || ''}
+                </div>
+                <span className="font-extrabold text-emerald-600">{ar ? 'مسدد' : 'Paid'} {fmtMoney(c.total, cur)}</span>
+              </div>
+              {c.orders.map((o) => (
+                <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+                  <div className="flex justify-between font-bold">
+                    <span>{o.order_number} • {o.created_at}</span>
+                    <span>{fmtMoney(o.total_amount, cur)}</span>
+                  </div>
+                  {orderLines(o)}
+                </div>
+              ))}
+              {c.payments.length > 0 && (
+                <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 space-y-1">
+                  <div className="font-bold">{ar ? 'الدفعات:' : 'Payments:'}</div>
+                  {c.payments.map((p) => (
+                    <div key={p.id} className="flex justify-between">
+                      <span>{p.created_at}</span>
+                      <b>{fmtMoney(p.amount, cur)}</b>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       )}
 
@@ -2043,6 +2329,146 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </div>
             </>
           )}
+        </PopupModal>
+      )}
+
+      {/* ===== Credit-customer modals (migration 013) ===== */}
+      {creditModal && (
+        <PopupModal title={ar ? 'فتح كارت عميل آجل' : 'Open Credit-Customer Card'} onClose={() => setCreditModal(false)}>
+          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+            {ar
+              ? 'عميل جالس في الريسبشن: افتح له كارتاً باسمه، وسجّل طلباته على الكارت من الكاشير، ويدفع عند المغادرة (دفع جزئي مسموح).'
+              : 'A customer sitting in reception: open a card in his name, record his orders on the card from the cashier, and he pays when leaving (partial payment allowed).'}
+          </p>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'اسم العميل *' : 'Customer name *'}</span>
+            <input
+              value={creditForm.name}
+              onChange={(e) => setCreditForm({ ...creditForm, name: e.target.value })}
+              placeholder={ar ? 'مثال: أحمد محمد' : 'e.g. Ahmed Mohamed'}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            />
+          </label>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'الهاتف (اختياري)' : 'Phone (optional)'}</span>
+            <input
+              value={creditForm.phone}
+              onChange={(e) => setCreditForm({ ...creditForm, phone: e.target.value })}
+              placeholder="01xxxxxxxxx"
+              dir="ltr"
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            />
+          </label>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'ملاحظات (اختياري)' : 'Notes (optional)'}</span>
+            <input
+              value={creditForm.notes}
+              onChange={(e) => setCreditForm({ ...creditForm, notes: e.target.value })}
+              placeholder={ar ? 'مثال: جالس في الريسبشن بانتظار نزيل' : 'e.g. waiting in reception'}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            />
+          </label>
+          <div className="flex gap-2">
+            <button
+              onClick={openCreditCard}
+              disabled={!creditForm.name.trim()}
+              className="flex-1 py-2 rounded-lg bg-teal-600 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'فتح الكارت' : 'Open Card'}
+            </button>
+            <button onClick={() => setCreditModal(false)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+          </div>
+        </PopupModal>
+      )}
+
+      {creditPayModal && (
+        <PopupModal title={`${ar ? 'دفع من العميل الآجل' : 'Collect from Credit Customer'} — ${creditPayModal.card.nameAr}`} onClose={() => setCreditPayModal(null)}>
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+            <div className="flex justify-between"><span>{ar ? 'إجمالي الكارت' : 'Card total'}</span><b>{fmtMoney(creditPayModal.card.total, cur)}</b></div>
+            <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(creditPayModal.card.paid, cur)}</b></div>
+            <div className="flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b className="text-red-600">{fmtMoney(creditPayModal.card.remaining, cur)}</b></div>
+          </div>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'المبلغ المحصَّل' : 'Amount collected'}</span>
+            <input
+              type="number" min="0" max={creditPayModal.card.remaining}
+              value={creditPayForm.amount}
+              onChange={(e) => setCreditPayForm({ ...creditPayForm, amount: e.target.value })}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              placeholder={String(creditPayModal.card.remaining)}
+            />
+          </label>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'خزينة التحصيل' : 'Cash destination'}</span>
+            <select
+              value={creditPayForm.cashBoxId}
+              onChange={(e) => setCreditPayForm({ ...creditPayForm, cashBoxId: e.target.value })}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            >
+              <option value="">{ar ? 'اختر الخزينة / المحفظة' : 'Choose cash box / wallet'}</option>
+              {cashBoxes.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {ar ? b.name_ar : b.name_en} ({b.code}){b.provider ? ` — ${ar ? 'محفظة' : 'Wallet'}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="text-[11px] text-slate-500">
+            {ar ? 'الدفع جزئي مسموح. عند دفع المتبقي كاملاً يُغلق الكارت تلقائياً وينتقل إلى الأرشيف. لا يمكن تحصيل أكثر من المتبقي.' : 'Partial payment allowed. When the remaining is fully paid the card closes automatically and moves to the Archive. You cannot collect more than the remaining.'}
+          </p>
+          <div className="flex gap-2">
+            <button
+              onClick={submitCreditPay}
+              disabled={Number(creditPayForm.amount || 0) <= 0 || !creditPayForm.cashBoxId}
+              className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'تأكيد التحصيل' : 'Confirm Collection'}
+            </button>
+            <button onClick={() => setCreditPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+          </div>
+        </PopupModal>
+      )}
+
+      {creditDetails && (
+        <PopupModal title={`${ar ? 'تفاصيل كارت العميل الآجل' : 'Credit Card Details'} — ${creditDetails.nameAr}`} onClose={() => setCreditDetails(null)}>
+          <div className="space-y-3">
+            <div className="text-slate-500">
+              {creditDetails.phone ? <span dir="ltr">{creditDetails.phone}</span> : (ar ? 'بدون هاتف' : 'No phone')} • {ar ? 'فتح' : 'Opened'} {creditDetails.openedAt}
+              {creditDetails.status === 'CLOSED' && creditDetails.closedAt ? ` • ${ar ? 'أُغلق' : 'Closed'} ${creditDetails.closedAt}` : ''}
+            </div>
+            <div className="p-2.5 rounded-lg bg-teal-50 dark:bg-teal-900/20 space-y-1">
+              <div className="font-extrabold">{ar ? 'سطور البوفيه على الكارت' : 'Buffet lines on the card'}</div>
+              {creditDetails.orders.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد طلبات على هذا الكارت بعد' : 'No orders on this card yet'}</div>}
+              {creditDetails.orders.map((o) => (
+                <div key={o.id} className="space-y-0.5">
+                  <div className="flex justify-between font-bold">
+                    <span>{o.order_number} • {o.created_at}</span>
+                    <span>{fmtMoney(o.total_amount, cur)}</span>
+                  </div>
+                  {o.lines.map((l) => (
+                    <div key={l.menu_item_id} className="flex justify-between">
+                      <span>{ar ? l.name_ar : l.name_en} × {l.quantity}</span>
+                      <b>{fmtMoney(l.line_total, cur)}</b>
+                    </div>
+                  ))}
+                </div>
+              ))}
+              <div className="flex justify-between pt-1 border-t"><span>{ar ? 'إجمالي الكارت' : 'Card total'}</span><b>{fmtMoney(creditDetails.total, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(creditDetails.paid, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'المتبقي' : 'Remaining'}</span><b className="text-red-600">{fmtMoney(creditDetails.remaining, cur)}</b></div>
+            </div>
+            {creditDetails.payments.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 space-y-1">
+                <div className="font-extrabold">{ar ? 'الدفعات' : 'Payments'}</div>
+                {creditDetails.payments.map((p) => (
+                  <div key={p.id} className="flex justify-between">
+                    <span>{p.created_at}</span>
+                    <b>{fmtMoney(p.amount, cur)}</b>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </PopupModal>
       )}
     </div>
