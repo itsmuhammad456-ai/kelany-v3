@@ -29,6 +29,7 @@ export function recordStockMovement(
     sourceModule?: string;
     sourceId?: string;
     notes?: string;
+    supplierId?: number | null;
     user: AuthUser;
     postAccounting?: boolean;
   }
@@ -114,6 +115,25 @@ export function recordStockMovement(
         ]
       });
       journalEntryId = je.id;
+    } else if (params.movementType === 'ADJUSTMENT' && delta > 0) {
+      // Stock count found MORE than the system: physical stock rises,
+      // so GL inventory must rise too — the mirror of the shortage
+      // entry (Dr INVENTORY / Cr EXP_WASTE). Without this, GL
+      // inventory understated the real stock after every surplus count.
+      const wasteAcc = getAccountIdByRole(db, params.propertyId, 'EXP_WASTE');
+      const je = postJournalEntry(db, {
+        propertyId: params.propertyId,
+        entryDate: formatDateISO(),
+        sourceModule: 'INVENTORY',
+        sourceId: item.id,
+        description: `ADJUSTMENT: ${item.name_ar} (${absQty})`,
+        createdBy: params.user.id,
+        lines: [
+          { accountId: invAcc, debit: totalCost, credit: 0 },
+          { accountId: wasteAcc, debit: 0, credit: totalCost }
+        ]
+      });
+      journalEntryId = je.id;
     } else if (params.movementType === 'ISSUE') {
       const cogsAcc = getAccountIdByRole(db, params.propertyId, 'EXP_MAINTENANCE');
       const je = postJournalEntry(db, {
@@ -129,6 +149,50 @@ export function recordStockMovement(
         ]
       });
       journalEntryId = je.id;
+    } else if (params.movementType === 'RECEIPT') {
+      // A direct receipt IS a purchase: physical stock rises, so GL
+      // inventory must rise too — the old code had no branch here, so
+      // a receipt raised stock_balances with no journal entry at all
+      // and GL inventory drifted below the real stock (the audit's
+      // −720 gap). Mirror the PO-receive path: Dr INVENTORY /
+      // Cr SUPPLIER_AP (unpaid purchase); the supplier balance moves
+      // only when a supplier was picked.
+      const apAcc = getAccountIdByRole(db, params.propertyId, 'SUPPLIER_AP');
+      const je = postJournalEntry(db, {
+        propertyId: params.propertyId,
+        entryDate: formatDateISO(),
+        sourceModule: 'INVENTORY',
+        sourceId: item.id,
+        description: `استلام مخزني: ${item.name_ar} (${absQty})`,
+        createdBy: params.user.id,
+        lines: [
+          { accountId: invAcc, debit: totalCost, credit: 0 },
+          { accountId: apAcc, debit: 0, credit: totalCost, partyType: params.supplierId ? 'SUPPLIER' : '', partyId: params.supplierId ?? null }
+        ]
+      });
+      journalEntryId = je.id;
+      if (params.supplierId) {
+        db.prepare('UPDATE suppliers SET balance = balance + ? WHERE id = ? AND property_id = ?').run(totalCost, params.supplierId, params.propertyId);
+      }
+    } else if (params.movementType === 'RETURN_SUPPLIER') {
+      // Goods back to the supplier: stock and the payable both fall.
+      const apAcc = getAccountIdByRole(db, params.propertyId, 'SUPPLIER_AP');
+      const je = postJournalEntry(db, {
+        propertyId: params.propertyId,
+        entryDate: formatDateISO(),
+        sourceModule: 'INVENTORY',
+        sourceId: item.id,
+        description: `مرتجع لمورد: ${item.name_ar} (${absQty})`,
+        createdBy: params.user.id,
+        lines: [
+          { accountId: apAcc, debit: totalCost, credit: 0, partyType: params.supplierId ? 'SUPPLIER' : '', partyId: params.supplierId ?? null },
+          { accountId: invAcc, debit: 0, credit: totalCost }
+        ]
+      });
+      journalEntryId = je.id;
+      if (params.supplierId) {
+        db.prepare('UPDATE suppliers SET balance = balance - ? WHERE id = ? AND property_id = ?').run(totalCost, params.supplierId, params.propertyId);
+      }
     }
   }
 
