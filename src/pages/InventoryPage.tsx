@@ -24,6 +24,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
   const [movType, setMovType] = useState('RECEIPT');
   const [qty, setQty] = useState('5');
   const [cost, setCost] = useState('');
+  const [movSupId, setMovSupId] = useState<number | ''>('');
 
   const [poSupId, setPoSupId] = useState<number>(1);
   const [poWhId, setPoWhId] = useState<number>(1);
@@ -62,7 +63,8 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
           itemId,
           movementType: movType,
           quantity: Number(qty),
-          unitCost: cost ? Number(cost) : undefined
+          unitCost: cost ? Number(cost) : undefined,
+          supplierId: movSupId === '' ? undefined : movSupId
         })
       });
       setMsg(lang === 'ar' ? 'تم تسجيل الحركة المخزنية وتحديث التكلفة' : 'Movement recorded');
@@ -131,7 +133,14 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               <option value="ISSUE">ISSUE</option>
               <option value="WASTE">WASTE</option>
               <option value="ADJUSTMENT">ADJUSTMENT</option>
+              <option value="RETURN_SUPPLIER">RETURN_SUPPLIER</option>
             </select>
+            {(movType === 'RECEIPT' || movType === 'RETURN_SUPPLIER') && (
+              <select value={movSupId} onChange={(e) => setMovSupId(e.target.value === '' ? '' : Number(e.target.value))} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+                <option value="">{lang === 'ar' ? 'بدون مورد (آجل عام)' : 'No supplier'}</option>
+                {data.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            )}
             <input type="number" step="0.01" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Qty" className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
             <input type="number" step="0.01" value={cost} onChange={(e) => setCost(e.target.value)} placeholder={lang === 'ar' ? 'التكلفة' : 'Cost'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
           </div>
