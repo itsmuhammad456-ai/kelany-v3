@@ -61,6 +61,7 @@ interface PricingPreview {
   subtotalRoom: number;
   serviceCharge: number;
   taxAmount: number;
+  cityTaxAmount?: number;
   totalRoomAmount: number;
   halfDayAmount?: number;
   halfDayPercent?: number;
@@ -177,13 +178,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           checkOutDate: s.checkOutDate,
           nightlyRateOverride: s.nightlyRateOverride,
           taxExempt: !applyTax,
-          halfDayMode
+          halfDayMode,
+          // Quote in the booking currency — the server converts the
+          // base-currency room rate at the live FX rate.
+          currency
         })
       })
         .then(p => setPreviews(prev => ({ ...prev, [s.roomId]: p })))
         .catch(() => {});
     });
-  }, [open, stays, ratePlanId, applyTax, halfDayMode, suiteMode, suiteId]);
+  }, [open, stays, ratePlanId, applyTax, halfDayMode, suiteMode, suiteId, currency]);
 
   useEffect(() => {
     if (!open || suiteMode !== 'WHOLE' || !suiteId || stays.length === 0) { setSuitePreview(null); return; }
@@ -195,12 +199,15 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         checkInDate: stays[0].checkInDate,
         checkOutDate: stays[0].checkOutDate,
         taxExempt: !applyTax,
-        halfDayMode
+        halfDayMode,
+        // Quote in the booking currency — the server converts the
+        // base-currency suite rate at the live FX rate.
+        currency
       })
     })
       .then(p => setSuitePreview(p))
       .catch(() => setSuitePreview(null));
-  }, [open, suiteMode, suiteId, stays, applyTax, halfDayMode]);
+  }, [open, suiteMode, suiteId, stays, applyTax, halfDayMode, currency]);
 
   if (!open) return null;
 
@@ -329,7 +336,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const serviceTotal = isWholeSuite
     ? suitePreview.serviceCharge
     : stays.reduce((acc, s) => acc + (previews[s.roomId]?.serviceCharge || 0), 0);
-  const rawTotal = Math.round((roomsSubtotal + taxTotal + serviceTotal) * 100) / 100;
+  const cityTaxTotal = isWholeSuite
+    ? (suitePreview.cityTaxAmount || 0)
+    : stays.reduce((acc, s) => acc + (previews[s.roomId]?.cityTaxAmount || 0), 0);
+  const rawTotal = Math.round((roomsSubtotal + taxTotal + serviceTotal + cityTaxTotal) * 100) / 100;
   // Half-day is priced by the server (same hotel_settings.half_day_percent
   // policy as the edit flow) and shown separately from the nights.
   const halfDayTotal = isWholeSuite
@@ -768,10 +778,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div><span className="text-slate-500">{ar ? 'النزيل:' : 'Guest:'}</span> <strong>{guests.find(g => g.id === primaryGuestId)?.full_name_ar || '—'}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'عدد الغرف:' : 'Rooms:'}</span> <strong>{stays.length}</strong></div>
-                  <div><span className="text-slate-500">{(taxTotal + serviceTotal) > 0 ? (isWholeSuite ? (ar ? 'سعر السويت قبل الضريبة:' : 'Suite subtotal (before tax):') : (ar ? 'الإقامة قبل الضريبة:' : 'Rooms subtotal (before tax):')) : (isWholeSuite ? (ar ? 'سعر السويت:' : 'Suite price:') : (ar ? 'الإقامة:' : 'Rooms:'))}</span> <strong>{fmtMoney(roomsSubtotal, currency)}</strong></div>
+                  <div><span className="text-slate-500">{(taxTotal + serviceTotal + cityTaxTotal) > 0 ? (isWholeSuite ? (ar ? 'سعر السويت قبل الضريبة:' : 'Suite subtotal (before tax):') : (ar ? 'الإقامة قبل الضريبة:' : 'Rooms subtotal (before tax):')) : (isWholeSuite ? (ar ? 'سعر السويت:' : 'Suite price:') : (ar ? 'الإقامة:' : 'Rooms:'))}</span> <strong>{fmtMoney(roomsSubtotal, currency)}</strong></div>
                   {taxTotal > 0 && <div><span className="text-slate-500">{ar ? 'الضريبة:' : 'Tax:'}</span> <strong>{fmtMoney(taxTotal, currency)}</strong></div>}
                   {serviceTotal > 0 && <div><span className="text-slate-500">{ar ? 'رسم الخدمة:' : 'Service charge:'}</span> <strong>{fmtMoney(serviceTotal, currency)}</strong></div>}
-                  <div><span className="text-slate-500">{(taxTotal + serviceTotal) > 0 ? (ar ? 'إجمالي الليالي (شامل الضريبة والخدمة):' : 'Nights total (incl. tax & service):') : (ar ? 'إجمالي الليالي:' : 'Nights total:')}</span> <strong>{fmtMoney(rawTotal, currency)}</strong></div>
+                  {cityTaxTotal > 0 && <div><span className="text-slate-500">{ar ? 'ضريبة المدينة:' : 'City tax:'}</span> <strong>{fmtMoney(cityTaxTotal, currency)}</strong></div>}
+                  <div><span className="text-slate-500">{(taxTotal + serviceTotal + cityTaxTotal) > 0 ? (ar ? 'إجمالي الليالي (شامل الضريبة والخدمة):' : 'Nights total (incl. tax & service):') : (ar ? 'إجمالي الليالي:' : 'Nights total:')}</span> <strong>{fmtMoney(rawTotal, currency)}</strong></div>
                   {halfDayTotal > 0 && (
                     <div><span className="text-slate-500">{ar ? 'نصف اليوم:' : 'Half-day:'}</span> <strong className="text-violet-600">{fmtMoney(halfDayTotal, currency)}</strong> <span className="text-slate-400">({halfDayMode === 'BOTH' ? (ar ? 'قبل وبعد' : 'before + after') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول' : 'before arrival') : (ar ? 'بعد المغادرة' : 'after departure')})</span></div>
                   )}
