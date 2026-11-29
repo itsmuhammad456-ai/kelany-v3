@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class ApprovalError extends Error {
@@ -453,6 +454,9 @@ function executeApprovedOperation(
           cash_box_id: number;
           payment_method: string;
           amount: number;
+          currency: string | null;
+          original_amount: number | null;
+          amount_booking_currency: number | null;
           status: string;
           gateway_status: string;
         }
@@ -464,7 +468,7 @@ function executeApprovedOperation(
 
     const cashBox = db
       .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
-      .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string };
+      .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string; currency: string };
     if (!cashBox) {
       throw new ApprovalError('CASH_BOX_MISSING', 'Cash box not found', 404);
     }
@@ -523,9 +527,29 @@ function executeApprovedOperation(
       ]
     });
 
-    // Update cash box ONLY if not awaiting card gateway settlement
+    // Update cash box ONLY if not awaiting card gateway settlement.
+    // The box balance moves in the BOX's currency, not the base
+    // amount: a USD payment into a USD box adds the original USD
+    // amount; into a base-currency box it adds the base amount. Any
+    // other combination is refused — crediting a box 1:1 across
+    // currencies is the screenshot bug again. (The journal entry
+    // above stays in base currency: the GL is base-denominated.)
     if (!isCardNeedingGateway) {
-      const signed = payment.direction === 'INBOUND' ? payment.amount : -payment.amount;
+      const baseCurrency = getBaseCurrency(db, propertyId);
+      const boxCurrency = String(cashBox.currency || baseCurrency).toUpperCase();
+      let boxAmount: number;
+      if (boxCurrency === baseCurrency.toUpperCase()) {
+        boxAmount = payment.amount;
+      } else if (payment.currency && boxCurrency === String(payment.currency).toUpperCase()) {
+        boxAmount = roundMoney(Number(payment.original_amount ?? payment.amount));
+      } else {
+        throw new AccountingError(
+          'CURRENCY_MISMATCH',
+          `لا يمكن تحصيل دفعة ${payment.payment_number} (${payment.currency || baseCurrency}) من/إلى خزينة ${cashBox.name_ar} (${cashBox.currency}) — اختر خزينة بنفس عملة الدفعة أو بالعملة الأساسية (${baseCurrency})`,
+          409
+        );
+      }
+      const signed = payment.direction === 'INBOUND' ? boxAmount : -boxAmount;
       const newBalance = roundMoney(cashBox.current_balance + signed);
       if (newBalance < 0) {
         throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${cashBox.name_ar}`, 409);
@@ -540,7 +564,7 @@ function executeApprovedOperation(
         propertyId,
         cashBox.id,
         payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
-        payment.amount,
+        boxAmount,
         signed,
         newBalance,
         payment.payment_method,
@@ -560,14 +584,21 @@ function executeApprovedOperation(
        WHERE id = ?`
     ).run(gatewayStatus, receiptNumber, je.id, approver.id, payment.id);
 
-    // Update invoice paid_amount if linked and not waiting gateway
-    if (payment.invoice_id && !isCardNeedingGateway && payment.direction === 'INBOUND') {
+    // Update invoice paid_amount if linked and not waiting gateway.
+    // Invoices are in the BOOKING currency, so the increment must be
+    // the payment's frozen booking-currency amount — adding the base
+    // amount 1:1 is the screenshot bug again (a 6,048 USD invoice
+    // would show ~290,000 paid from one EGP-denominated payment).
+    // Refunds reduce the paid amount (never below 0).
+    if (payment.invoice_id && !isCardNeedingGateway && (payment.direction === 'INBOUND' || payment.direction === 'REFUND')) {
       const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
         | { id: number; total_amount: number; paid_amount: number }
         | undefined;
       if (inv) {
-        const newPaid = roundMoney(inv.paid_amount + payment.amount);
-        const newStatus = newPaid >= inv.total_amount ? 'PAID' : 'PARTIALLY_PAID';
+        const paidInBooking = roundMoney(Number(payment.amount_booking_currency ?? payment.amount));
+        const delta = payment.direction === 'INBOUND' ? paidInBooking : -paidInBooking;
+        const newPaid = roundMoney(Math.max(0, inv.paid_amount + delta));
+        const newStatus = newPaid >= inv.total_amount ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
         db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
       }
     }
