@@ -3,6 +3,7 @@ import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Tras
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 const ROOM_STATUSES = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'] as const;
 
@@ -204,6 +205,11 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     (!filterType || String(r.room_type_id) === filterType) &&
     (!search || r.room_number.includes(search) || r.room_type_name_ar.includes(search))
   );
+  // No scrolling: 8 room cards per page (2 rows of 4), numbered pages.
+  // Fewer per page on smaller screens so nothing clips.
+  const roomsPerPage = useViewportPerPage(8, 6, 4);
+  const roomsPager = usePagination(visibleRooms.length, roomsPerPage, [tab, filterStatus, filterBuilding, filterType, search].join('|'));
+  const pageRooms = paginate(visibleRooms, roomsPager.page, roomsPerPage);
 
   const floorsFor = (buildingId: number) => meta.floors.filter(f => f.building_id === buildingId);
   const typeOf = (id: number) => meta.roomTypes.find(t => t.id === id);
@@ -406,7 +412,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     : 0;
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <BedDouble className="w-5 h-5 text-amber-500" />
@@ -484,7 +490,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
 
       {/* ===== Rooms tab ===== */}
       {tab === 'rooms' && (
-        <div className="space-y-3">
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
           <div className="flex flex-wrap gap-2 items-center text-xs">
             <input value={search} onChange={e => setSearch(e.target.value)} placeholder={ar ? 'بحث برقم الغرفة أو النوع...' : 'Search room # or type...'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
             <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800">
@@ -503,7 +509,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {visibleRooms.map(r => (
+            {pageRooms.map(r => (
               <div key={r.id} className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs ${r.is_active ? '' : 'opacity-55'}`}>
                 <div className="flex items-center justify-between">
                   <div className="font-extrabold text-base">#{r.room_number}</div>
@@ -548,6 +554,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             ))}
           </div>
           {visibleRooms.length === 0 && <div className="p-8 text-center text-xs text-slate-500 border border-dashed rounded-xl">{ar ? 'لا توجد غرف مطابقة للبحث' : 'No rooms match the filters'}</div>}
+          <Pagination page={roomsPager.page} totalPages={roomsPager.totalPages} onPage={roomsPager.setPage} total={visibleRooms.length} perPage={roomsPerPage} lang={lang} />
         </div>
       )}
 
