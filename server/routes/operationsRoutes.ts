@@ -19,7 +19,7 @@ function logFbOperation(
   db: ReturnType<typeof getDb>,
   params: {
     propertyId: number;
-    type: 'ORDER' | 'STAFF_PAYMENT' | 'STAFF_SETTLEMENT' | 'BUFFET_SETTLEMENT' | 'STOCK' | 'WASTE' | 'EXPENSE';
+    type: 'ORDER' | 'STAFF_PAYMENT' | 'STAFF_SETTLEMENT' | 'BUFFET_SETTLEMENT' | 'STOCK' | 'WASTE' | 'EXPENSE' | 'CREDIT_PAYMENT';
     reference: string;
     amount: number;
     descriptionAr: string;
@@ -121,6 +121,46 @@ function fbStockTotal(db: ReturnType<typeof getDb>, propertyId: number, itemId: 
     )
     .get(propertyId, itemId) as { t: number };
   return Number(row?.t || 0);
+}
+
+// Credit-customer balance (migration 013), same rule as staffBalance:
+// computed from posted orders minus recorded payments — never stored,
+// so it can never drift from the ledger. remaining = total ordered
+// (not voided) − total paid. A card is OPEN until remaining hits 0.
+function creditBalance(db: ReturnType<typeof getDb>, propertyId: number, customerId: number): { total: number; paid: number; remaining: number } {
+  const tot = db
+    .prepare(
+      `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+       WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
+    )
+    .get(propertyId, customerId) as { t: number };
+  const paid = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments
+       WHERE property_id = ? AND customer_id = ?`
+    )
+    .get(propertyId, customerId) as { p: number };
+  const total = roundMoney(Number(tot.t || 0));
+  const paidAmt = roundMoney(Number(paid.p || 0));
+  return { total, paid: paidAmt, remaining: roundMoney(total - paidAmt) };
+}
+
+// Credit due across ALL open cards (migration 013) — the "credit" line
+// of the buffet due split. Orders minus payments; closed cards have
+// remaining 0 by construction, so they contribute nothing.
+function creditDueTotal(db: ReturnType<typeof getDb>, propertyId: number): number {
+  const tot = db
+    .prepare(
+      `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+       WHERE property_id = ? AND credit_customer_id IS NOT NULL AND payment_status != 'VOIDED'`
+    )
+    .get(propertyId) as { t: number };
+  const paid = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments WHERE property_id = ?`
+    )
+    .get(propertyId) as { p: number };
+  return roundMoney(Math.max(0, Number(tot.t || 0) - Number(paid.p || 0)));
 }
 
 // Staff buffet balance, computed from posted orders minus recorded
@@ -561,7 +601,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
 
   const walkInOrders = db
     .prepare(
-      `SELECT * FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND payment_status != 'VOIDED'
+      `SELECT * FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND credit_customer_id IS NULL AND payment_status != 'VOIDED'
        ORDER BY id DESC LIMIT 50`
     )
     .all(pid) as Array<{ id: number }>;
@@ -575,7 +615,68 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       .all(o.id)
   }));
 
-  res.json({ cards, walkInOrders: walkInWithLines });
+  // Credit-customer cards (migration 013): a walk-in sitting in
+  // reception with his own card — orders accumulate on it and he pays
+  // when he leaves. Listed here alongside the guest cards, clearly
+  // labelled; closed cards move to the Archive, never deleted.
+  const creditRows = db
+    .prepare(
+      `SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`
+    )
+    .all(pid) as Array<{
+    id: number;
+    name_ar: string;
+    phone: string;
+    status: string;
+    opened_at: string;
+    closed_at: string | null;
+    notes: string;
+  }>;
+  const creditCards = creditRows.map((cc) => {
+    const bal = creditBalance(db, pid, cc.id);
+    const orders = db
+      .prepare(
+        `SELECT * FROM pos_orders WHERE credit_customer_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
+      )
+      .all(cc.id, pid) as Array<{
+      id: number;
+      order_number: string;
+      subtotal: number;
+      discount_amount: number;
+      tax_amount: number;
+      total_amount: number;
+      payment_status: string;
+      is_archived: number;
+      created_at: string;
+    }>;
+    const withLines = orders.map((o) => ({
+      ...o,
+      order_type: 'WALK_IN',
+      lines: db
+        .prepare(
+          `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+           JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+        )
+        .all(o.id)
+    }));
+    const payments = db
+      .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
+      .all(pid, cc.id);
+    return {
+      id: cc.id,
+      nameAr: cc.name_ar,
+      phone: cc.phone,
+      status: cc.status,
+      openedAt: cc.opened_at,
+      closedAt: cc.closed_at,
+      notes: cc.notes,
+      ...bal,
+      orders: withLines,
+      payments
+    };
+  });
+
+  res.json({ cards, walkInOrders: walkInWithLines, creditCards });
 });
 
 // Close a room card: the cashier confirms the guest settled (folio payment
@@ -631,12 +732,247 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
   res.json({ ok: true, reopenedOrders: r.changes });
 });
 
+// ===== CREDIT-CUSTOMER CARDS (migration 013) =====
+// A walk-in customer sitting in reception gets his OWN card: the
+// employee records his orders on the card right away, he pays when he
+// finishes and leaves. Partial payments are allowed; the card closes
+// AUTOMATICALLY when a payment brings the remaining to 0 (the orders
+// are archived and the card moves to the Archive) — closing with a
+// remaining balance is impossible by construction. A manual close
+// exists only for an empty card opened by mistake (total 0); the
+// server refuses it with 409 while anything is still owed.
+
+// Open a credit card for a walk-in customer (name, phone if given).
+opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const out = runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const { name, phone, notes } = req.body || {};
+    const nameAr = String(name || '').trim();
+    if (!nameAr) throw new Error('اسم العميل مطلوب لفتح الكارت');
+    const r = db
+      .prepare(
+        `INSERT INTO fb_credit_customers (property_id, name_ar, phone, notes, opened_by)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(pid, nameAr, String(phone || '').trim(), String(notes || '').trim(), req.user!.id);
+    const id = Number(r.lastInsertRowid);
+    logFbOperation(db, {
+      propertyId: pid,
+      type: 'ORDER',
+      reference: `CRD-${id}`,
+      amount: 0,
+      descriptionAr: `فتح كارت عميل آجل للعميل ${nameAr}${phone ? ` (${String(phone).trim()})` : ''} — يدفع عند المغادرة`,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CREDIT_CARD_OPENED',
+      entityType: 'CREDIT_CUSTOMER',
+      entityId: id,
+      entityLabel: nameAr,
+      messageAr: `تم فتح كارت عميل آجل للعميل ${nameAr} — الطلبات تتسجل على الكارت ويدفع عند المغادرة`,
+      after: { customerId: id, name: nameAr }
+    });
+    return { statusCode: 201, body: { id, nameAr, status: 'OPEN' } };
+  });
+  return out;
+});
+
+// List all credit cards with live balances, orders and payments.
+opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const rows = db
+    .prepare(`SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`)
+    .all(pid) as Array<{ id: number; name_ar: string; phone: string; status: string; opened_at: string; closed_at: string | null; notes: string }>;
+  const cards = rows.map((cc) => {
+    const bal = creditBalance(db, pid, cc.id);
+    const orders = db
+      .prepare(`SELECT * FROM pos_orders WHERE credit_customer_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`)
+      .all(cc.id, pid) as Array<{ id: number }>;
+    const withLines = orders.map((o) => ({
+      ...o,
+      lines: db
+        .prepare(
+          `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+           JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+        )
+        .all(o.id)
+    }));
+    const payments = db
+      .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
+      .all(pid, cc.id);
+    return { id: cc.id, nameAr: cc.name_ar, phone: cc.phone, status: cc.status, openedAt: cc.opened_at, closedAt: cc.closed_at, notes: cc.notes, ...bal, orders: withLines, payments };
+  });
+  res.json({ creditCards: cards });
+});
+
+// Pay against a credit card (partial allowed). Balanced journal: debit
+// the cash box / wallet, credit Credit AR (1204). A payment can never
+// exceed the remaining balance. When the remaining hits 0 the card
+// closes automatically and its orders are archived.
+opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const out = runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const customerId = Number(req.params.id);
+    const { amount, cashBoxId, notes } = req.body || {};
+    const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
+      | { id: number; name_ar: string; status: string }
+      | undefined;
+    if (!cc) throw new Error('Credit card not found');
+    if (cc.status !== 'OPEN') {
+      throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل — لا يمكن الدفع عليه', 409);
+    }
+    const amt = roundMoney(Number(amount || 0));
+    if (amt <= 0) throw new Error('Amount must be positive');
+    const bal = creditBalance(db, pid, customerId);
+    if (amt > bal.remaining) {
+      throw new ReservationError(
+        'PAYMENT_EXCEEDS_REMAINING',
+        `المبلغ ${amt} أكبر من المتبقي على الكارت ${bal.remaining} — لا يمكن تحصيل أكثر من المتبقي`,
+        409
+      );
+    }
+    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
+      | { id: number; account_id: number; current_balance: number; name_ar: string }
+      | undefined;
+    if (!cb) throw new Error('Valid cashBoxId required');
+
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'FB_CREDIT',
+      referenceNumber: `CRDPAY-${customerId}-${Date.now()}`,
+      description: `تحصيل بوفيه آجل من العميل ${cc.name_ar}`,
+      createdBy: req.user!.id,
+      lines: [
+        { accountId: cb.account_id, debit: amt, credit: 0, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId },
+        { accountId: getAccountIdByRole(db, pid, 'CREDIT_AR'), debit: 0, credit: amt, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId }
+      ]
+    });
+    const newBal = roundMoney(cb.current_balance + amt);
+    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+    db.prepare(
+      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+       VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CREDIT_BUFFET', ?, ?, ?, ?)`
+    ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
+    db.prepare(
+      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, journal_entry_id, notes, created_by)
+       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, cb.id, je.id, notes || '', req.user!.id);
+
+    const after = creditBalance(db, pid, customerId);
+    let closed = false;
+    if (after.remaining <= 0) {
+      db.prepare(
+        `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = datetime('now'), closed_by = ? WHERE id = ?`
+      ).run(req.user!.id, customerId);
+      db.prepare(
+        `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+         WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
+      ).run(pid, customerId);
+      closed = true;
+    }
+    logFbOperation(db, {
+      propertyId: pid,
+      type: 'CREDIT_PAYMENT',
+      reference: `CRD-${customerId}`,
+      amount: amt,
+      descriptionAr: closed
+        ? `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cb.name_ar} — تم سداد الكارت بالكامل وإغلاقه`
+        : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cb.name_ar} — المتبقي عليه ${after.remaining}`,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CREDIT_BUFFET_PAYMENT',
+      entityType: 'CREDIT_CUSTOMER',
+      entityId: customerId,
+      entityLabel: cc.name_ar,
+      messageAr: closed
+        ? `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar} — تم سداد الكارت بالكامل وإغلاقه`
+        : `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar} — المتبقي ${after.remaining}`,
+      after: { amount: amt, remaining: after.remaining, closed }
+    });
+    broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, remaining: after.remaining, closed });
+    return { body: { ok: true, remaining: after.remaining, closed, journalEntryId: je.id } };
+  });
+  return out;
+});
+
+// Manual close: only for a card with NOTHING owed (an empty card opened
+// by mistake, or one already at 0). While any balance remains the
+// server refuses with 409 — a card can never be closed with a debt.
+opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const out = runIdempotent(req, res, (db) => {
+    const pid = req.user!.propertyId;
+    const customerId = Number(req.params.id);
+    const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
+      | { id: number; name_ar: string; status: string }
+      | undefined;
+    if (!cc) throw new Error('Credit card not found');
+    if (cc.status !== 'OPEN') {
+      throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل', 409);
+    }
+    const bal = creditBalance(db, pid, customerId);
+    if (bal.remaining > 0) {
+      throw new ReservationError(
+        'CARD_HAS_BALANCE',
+        `لا يمكن إغلاق الكارت — ما زال عليه متبقي ${bal.remaining}. حصّل المتبقي أولاً، وسيُغلق الكارت تلقائياً عند اكتمال السداد`,
+        409
+      );
+    }
+    db.prepare(
+      `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = datetime('now'), closed_by = ? WHERE id = ?`
+    ).run(req.user!.id, customerId);
+    db.prepare(
+      `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+       WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
+    ).run(pid, customerId);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CREDIT_CARD_CLOSED',
+      entityType: 'CREDIT_CUSTOMER',
+      entityId: customerId,
+      entityLabel: cc.name_ar,
+      messageAr: `تم إغلاق كارت العميل الآجل ${cc.name_ar} (بدون متبقي)`,
+      after: { customerId, total: bal.total }
+    });
+    return { body: { ok: true, closed: true } };
+  });
+  return out;
+});
+
 opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { orderType, bookingId, stayId, customerName, cashBoxId, items, discountAmount, applyTax, staffEmployeeId, payMode } = req.body || {};
+    const { orderType, bookingId, stayId, customerName, cashBoxId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('Order items are required');
+    }
+    // CREDIT orders (migration 013): a walk-in customer with his own
+    // card (sitting in reception) — the employee records the order on
+    // the card now, the customer pays when he leaves. The card must be
+    // OPEN; a closed card takes no more orders.
+    const isCredit = orderType === 'CREDIT';
+    let creditCustomer: { id: number; name_ar: string; phone: string } | undefined;
+    if (isCredit) {
+      creditCustomer = db.prepare("SELECT id, name_ar, phone FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
+        | { id: number; name_ar: string; phone: string }
+        | undefined;
+      if (!creditCustomer) {
+        throw new ReservationError(
+          'CREDIT_CARD_NOT_OPEN',
+          'لا يمكن تسجيل طلب على كارت عميل آجل: الكارت غير موجود أو مغلق — افتح كارتاً جديداً للعميل أولاً',
+          409
+        );
+      }
     }
     // STAFF orders (migration 012): a staff member orders from the
     // buffet. payMode PAY_NOW = paid at the till like a walk-in;
@@ -799,21 +1135,25 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     // payment_status vocabulary is fixed by the pos_orders CHECK, so a
     // staff on-account order uses 'CHARGED_TO_ROOM' (charged to an
     // account — the staff account, not a room folio); the real
-    // distinction lives in buyer_type / staff_pay_status.
-    const payStatus = orderType === 'ROOM_CHARGE' || staffOnAccount ? 'CHARGED_TO_ROOM' : 'PAID_DIRECT';
+    // distinction lives in buyer_type / staff_pay_status. A credit
+    // order uses the same convention: 'CHARGED_TO_ROOM' with
+    // credit_pay_status 'ON_ACCOUNT' until the card is fully paid.
+    const payStatus = orderType === 'ROOM_CHARGE' || staffOnAccount || isCredit ? 'CHARGED_TO_ROOM' : 'PAID_DIRECT';
     const dbOrderType = orderType === 'ROOM_CHARGE' ? 'ROOM_CHARGE' : isStaff ? 'BUFFET_EXTRA' : 'WALK_IN';
 
-    // Accounting Journal: Debit Guest AR / Staff AR / Cash Box -> Credit
-    // F&B Rev + VAT; plus COGS -> Inventory.
-    const debitAccountId = isStaff && staffOnAccount
-      ? getAccountIdByRole(db, pid, 'STAFF_AR')
-      : orderType === 'ROOM_CHARGE'
-        ? getAccountIdByRole(db, pid, 'GUEST_AR')
-        : (
-            db.prepare('SELECT account_id FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId || 1), pid) as {
-              account_id: number;
-            }
-          ).account_id;
+    // Accounting Journal: Debit Guest AR / Staff AR / Credit AR / Cash
+    // Box -> Credit F&B Rev + VAT; plus COGS -> Inventory.
+    const debitAccountId = isCredit
+      ? getAccountIdByRole(db, pid, 'CREDIT_AR')
+      : isStaff && staffOnAccount
+        ? getAccountIdByRole(db, pid, 'STAFF_AR')
+        : orderType === 'ROOM_CHARGE'
+          ? getAccountIdByRole(db, pid, 'GUEST_AR')
+          : (
+              db.prepare('SELECT account_id FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId || 1), pid) as {
+                account_id: number;
+              }
+            ).account_id;
 
     const jeLines = [
       {
@@ -821,8 +1161,8 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         debit: totalAmount,
         credit: 0,
         description: orderNumber,
-        partyType: isStaff ? 'EMPLOYEE' : guestId ? 'GUEST' : '',
-        partyId: isStaff ? staffEmployee!.id : guestId
+        partyType: isCredit ? 'CREDIT_CUSTOMER' : isStaff ? 'EMPLOYEE' : guestId ? 'GUEST' : '',
+        partyId: isCredit ? creditCustomer!.id : isStaff ? staffEmployee!.id : guestId
       },
       { accountId: getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}` }
     ];
@@ -857,10 +1197,10 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         `INSERT INTO pos_orders (
           property_id, order_number, order_type, booking_id, stay_id, guest_id, customer_name,
           subtotal, discount_amount, discount_reason, tax_amount, total_amount, total_cost, payment_status, cash_box_id, journal_entry_id, created_by,
-          buyer_type, staff_employee_id, staff_pay_status,
+          buyer_type, staff_employee_id, staff_pay_status, credit_customer_id, credit_pay_status,
           is_archived, archived_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`
+          ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`
       )
       .run(
         pid,
@@ -869,7 +1209,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         bookingId ? Number(bookingId) : null,
         stayId ? Number(stayId) : null,
         guestId,
-        isStaff ? staffEmployee!.full_name : customerName || '',
+        isCredit ? creditCustomer!.name_ar : isStaff ? staffEmployee!.full_name : customerName || '',
         subtotal,
         disc,
         discountReason,
@@ -880,9 +1220,11 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         cashBoxId ? Number(cashBoxId) : null,
         je.id,
         req.user!.id,
-        isStaff ? 'STAFF' : orderType === 'WALK_IN' ? 'WALK_IN' : 'GUEST',
+        isStaff ? 'STAFF' : orderType === 'WALK_IN' || isCredit ? 'WALK_IN' : 'GUEST',
         isStaff ? staffEmployee!.id : null,
         isStaff ? (staffOnAccount ? 'ON_ACCOUNT' : 'SETTLED') : 'SETTLED',
+        isCredit ? creditCustomer!.id : null,
+        isCredit ? 'ON_ACCOUNT' : 'SETTLED',
         archivedNow,
         archivedNow
       );
@@ -932,7 +1274,13 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         messageAr: `تمت إضافة طلب بوفيه/مطعم ${orderNumber} بقيمة ${totalAmount} ${fbBookingCurrency} إلى فاتورة الحجز ${fbBookingNumber}`,
         after: { orderNumber, totalAmount, chargeType: 'BUFFET' }
       });
-    } else if (cashBoxId) {
+    } else if (cashBoxId && payStatus === 'PAID_DIRECT') {
+      // Cash only moves for direct-pay orders (walk-in at the till,
+      // staff pay-now). On-account orders — staff OR credit customers —
+      // post to a receivable instead; crediting the cash box here would
+      // invent cash that was never received. (This also fixes the same
+      // latent case for staff on-account orders, which used to reach
+      // this branch whenever a cash box was selected.)
       const cb = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(Number(cashBoxId)) as { current_balance: number };
       const newBal = roundMoney(cb.current_balance + totalAmount);
       db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, Number(cashBoxId));
@@ -942,12 +1290,15 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       ).run(pid, Number(cashBoxId), totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je.id, req.user!.id);
     }
 
-    // Operations log (the buffet day book) + Arabic audit for staff orders.
-    const buyerLabel = isStaff
-      ? `موظف: ${staffEmployee!.full_name} (${staffOnAccount ? 'على الحساب' : 'دفع فوري'})`
-      : orderType === 'ROOM_CHARGE'
-        ? `نزيل: ${fbBookingNumber}`
-        : 'عميل عام';
+    // Operations log (the buffet day book) + Arabic audit for staff and
+    // credit orders.
+    const buyerLabel = isCredit
+      ? `عميل آجل: ${creditCustomer!.name_ar} (كارت ${creditCustomer!.id})`
+      : isStaff
+        ? `موظف: ${staffEmployee!.full_name} (${staffOnAccount ? 'على الحساب' : 'دفع فوري'})`
+        : orderType === 'ROOM_CHARGE'
+          ? `نزيل: ${fbBookingNumber}`
+          : 'عميل عام';
     logFbOperation(db, {
       propertyId: pid,
       type: 'ORDER',
@@ -956,6 +1307,19 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       descriptionAr: `طلب بوفيه ${orderNumber} — ${buyerLabel} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — الإجمالي ${totalAmount}`,
       userId: req.user!.id
     });
+    if (isCredit) {
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'CREDIT_BUFFET_ORDER',
+        entityType: 'CREDIT_CUSTOMER',
+        entityId: creditCustomer!.id,
+        entityLabel: creditCustomer!.name_ar,
+        messageAr: `تم تسجيل طلب بوفيه ${orderNumber} بقيمة ${totalAmount} على كارت العميل الآجل ${creditCustomer!.name_ar} (على الحساب — يدفع عند المغادرة)`,
+        after: { orderNumber, totalAmount, onAccount: true }
+      });
+    }
     if (isStaff) {
       writeArabicAuditLog(db, {
         propertyId: pid,
@@ -1444,7 +1808,8 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
 // The Buffet Wallet (CB-FB) and the Hotel Treasury (CB-MAIN) are shown
 // with their own balances, and the two "due" numbers are NEVER lumped:
 // - buffetDue = staff on-account remaining + open ROOM_CHARGE buffet
-//   orders (food charged to folios, not yet collected). Buffet only.
+//   orders (food charged to folios, not yet collected) + open
+//   credit-customer cards' remaining (migration 013). Buffet only.
 // - hotelDue = total folio balance due across ALL bookings (rooms +
 //   services + buffet). The whole hotel's collections.
 // A settlement moves money from the Buffet Wallet to the Hotel Treasury
@@ -1472,7 +1837,10 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
        WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'`
     )
     .get(pid) as { t: number };
-  const buffetDue = roundMoney(Math.max(0, Number(staffDue.due || 0)) + Number(openRoomBuffet.t || 0));
+  // Credit customers (migration 013): open cards' remaining — real now,
+  // not 0. Buffet-only, shown separately from guest and staff due.
+  const creditDue = creditDueTotal(db, pid);
+  const buffetDue = roundMoney(Math.max(0, Number(staffDue.due || 0)) + Number(openRoomBuffet.t || 0) + creditDue);
 
   // Hotel collections due: every booking's folio balance due, summed.
   // Computed booking by booking with the same summary the Reservations
@@ -1498,6 +1866,7 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
     buffetDue,
     staffDue: roundMoney(Math.max(0, Number(staffDue.due || 0))),
     openRoomBuffet: roundMoney(Number(openRoomBuffet.t || 0)),
+    creditDue,
     hotelDue,
     settlements
   });
@@ -1617,9 +1986,9 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
 
   // Due split — buffet only, never lumped with hotel collections:
   // guests = open ROOM_CHARGE buffet orders; staff = on-account
-  // remaining; credit = walk-in orders on credit (none today — walk-ins
-  // pay at the till, so credit stays 0 unless a WALK_IN order is left
-  // unpaid, which the endpoint reports separately).
+  // remaining; credit = open credit-customer cards' remaining
+  // (migration 013 — real now: orders on credit cards minus what
+  // those customers already paid).
   const guestDue = roundMoney(
     todayOrders.filter((o) => o.order_type === 'ROOM_CHARGE').reduce((s, o) => s + Number(o.total_amount || 0), 0) +
       Number(
@@ -1640,7 +2009,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     )
     .get(pid, pid) as { due: number };
   const staffDue = roundMoney(Math.max(0, Number(staffDueRow.due || 0)));
-  const creditDue = 0; // walk-in = pay at the till; kept as its own line so the split is explicit.
+  const creditDue = creditDueTotal(db, pid);
 
   // Low stock per item AND per location (an item can be fine in the
   // store but empty in the fridge — the manager sees both).
