@@ -43,9 +43,14 @@ type PosOrder = {
   tax_amount: number; total_amount: number; payment_status: string; is_archived: number;
   archived_at: string | null; created_at: string; lines: PosLine[];
 };
+type BuffetLine = {
+  orderNumber: string; orderId: number; orderDate: string; itemNameAr: string; itemNameEn: string;
+  quantity: number; unitPrice: number; lineTotal: number; archived: boolean;
+};
 type PosCard = {
   bookingId: number; bookingNumber: string; guestNameAr: string; rooms: string[]; inHouse: boolean;
   orders: PosOrder[]; openOrders: PosOrder[]; archivedOrders: PosOrder[];
+  buffetLines: BuffetLine[]; buffetSubtotal: number; buffetDiscount: number; buffetTax: number;
   openSubtotal: number; openDiscount: number; openTax: number; openTotal: number;
   archivedTotal: number; fbTotal: number; paid: number; folioDue: number; folioServicesTotal: number;
 };
@@ -54,7 +59,49 @@ type MenuItem = {
   id: number; code: string; category_id: number | null; name_ar: string; name_en: string;
   meal_period: string; sale_price: number; cost_price: number;
   stock_available: number | null; low_stock?: boolean;
+  item_type?: string; inventory_item_id?: number | null; stock_qty_per_sale?: number;
 };
+// ===== Expanded Buffet management (migration 012) =====
+type RecipeIngredient = { inventory_item_id: number; quantity: number; name_ar: string; name_en: string; uom: string; avg_cost: number };
+type ManageMenuItem = MenuItem & {
+  category_name_ar?: string; linked_item_name_ar?: string; linked_item_uom?: string;
+  ingredients: RecipeIngredient[]; recipe_cost: number | null; cost: number; margin: number; profit: number;
+};
+type StockLocation = { warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; quantity: number };
+type StockItem = {
+  id: number; sku: string; name_ar: string; name_en: string; uom: string; reorder_level: number;
+  avg_cost: number; total_qty: number; warehouse_name_ar?: string; warehouse_code?: string; category_name_ar?: string;
+  pack_size: number; pack_unit: string; locations: StockLocation[]; low_stock?: boolean;
+};
+type ManagerData = {
+  date: string; sales: number; cost: number; profit: number; discounts: number; ordersCount: number;
+  dueSplit: { guests: number; staff: number; credit: number; buffetDue: number };
+  lowStock: Array<{ warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string; quantity: number }>;
+  purchaseList: Array<{ item_id: number; name_ar: string; uom: string; total_qty: number; target_qty: number; to_buy: number; packs_to_buy: number; pack_unit: string; est_cost: number }>;
+  bestSellers: Array<{ id: number; code: string; name_ar: string; qty_sold: number; revenue: number; cost: number; profit: number; margin: number }>;
+  leastSellers: Array<{ id: number; code: string; name_ar: string; qty_sold: number; revenue: number; cost: number; profit: number; margin: number }>;
+  profitPerItem: Array<{ id: number; code: string; name_ar: string; qty_sold: number; revenue: number; cost: number; profit: number; margin: number }>;
+  wasteToday: { amount: number; count: number };
+  currentShift: { id: number; opened_at: string; opening_cash: number; opened_by_name?: string } | null;
+  pendingCounts: number;
+};
+type StockCountRow = {
+  id: number; item_id: number; warehouse_id: number; system_qty: number; counted_qty: number; difference: number;
+  status: string; item_name_ar: string; uom: string; warehouse_name_ar: string; counted_by_name?: string; created_at: string;
+};
+type StaffOrder = { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; created_at: string; items_summary?: string };
+type StaffAccount = {
+  id: number; employee_code: string; full_name: string; department: string; job_title: string; is_active: number;
+  total: number; paid: number; remaining: number; orders: StaffOrder[];
+  payments: { id: number; amount: number; payment_method: string; created_at: string }[];
+};
+type TreasuryData = {
+  buffetWallet: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
+  hotelTreasury: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
+  buffetDue: number; staffDue: number; openRoomBuffet: number; hotelDue: number;
+  settlements: { id: number; settlement_number: string; from_name_ar: string; to_name_ar: string; amount: number; created_at: string }[];
+};
+type FbLogRow = { id: number; log_date: string; operation_type: string; reference_number: string; amount: number; description_ar: string; employee_name?: string };
 // ===== Beep sound (Web Audio, no audio file) =====
 // Short beep when an item is added / a barcode is scanned, a two-tone
 // beep when payment succeeds, a low warning beep when an item is out of
@@ -142,7 +189,47 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<number | 'ALL'>('ALL');
   const [mealFilter, setMealFilter] = useState<string>('ALL');
-  const [tab, setTab] = useState<'cards' | 'cashier' | 'archive'>('cards');
+  const [tab, setTab] = useState<'cards' | 'cashier' | 'archive' | 'menu' | 'stock' | 'staff' | 'treasury' | 'log' | 'manager'>('cards');
+  // Expanded Buffet management data (migration 012): loaded lazily when
+  // a management tab opens, so the cashier stays fast.
+  const [manageItems, setManageItems] = useState<ManageMenuItem[]>([]);
+  const [stockItems, setStockItems] = useState<StockItem[]>([]);
+  const [warehouses, setWarehouses] = useState<{ id: number; code: string; name_ar: string }[]>([]);
+  const [employees, setEmployees] = useState<{ id: number; employee_code: string; full_name: string; department: string; job_title: string; is_active: number }[]>([]);
+  const [staffAccounts, setStaffAccounts] = useState<StaffAccount[]>([]);
+  const [treasury, setTreasury] = useState<TreasuryData | null>(null);
+  const [logRows, setLogRows] = useState<FbLogRow[]>([]);
+  const [menuModal, setMenuModal] = useState<null | { item?: ManageMenuItem }>(null);
+  const [recipeModal, setRecipeModal] = useState<null | { item: ManageMenuItem }>(null);
+  const [stockModal, setStockModal] = useState<null | { item: StockItem }>(null);
+  const [staffPayModal, setStaffPayModal] = useState<null | { acc: StaffAccount }>(null);
+  const [cardDetails, setCardDetails] = useState<null | PosCard>(null);
+  const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
+  // Management popup form state.
+  const [menuForm, setMenuForm] = useState({ code: '', nameAr: '', nameEn: '', categoryId: '', mealPeriod: 'ALL', salePrice: '', costPrice: '', itemType: 'RECIPE', inventoryItemId: '', stockQtyPerSale: '1' });
+  const [recipeRows, setRecipeRows] = useState<{ inventoryItemId: string; quantity: string }[]>([]);
+  const [stockForm, setStockForm] = useState({ warehouseId: '', movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' });
+  const [staffPayForm, setStaffPayForm] = useState({ amount: '', cashBoxId: '' });
+  const [settleMode, setSettleMode] = useState<'CASH' | 'PAYROLL'>('CASH');
+  const [settleBoxId, setSettleBoxId] = useState('');
+  const [fbSettleForm, setFbSettleForm] = useState({ amount: '', notes: '' });
+  // Manager daily view + stock counts + shifts + external purchases.
+  const [managerData, setManagerData] = useState<ManagerData | null>(null);
+  const [stockCounts, setStockCounts] = useState<StockCountRow[]>([]);
+  const [transferModal, setTransferModal] = useState<null | { item: StockItem }>(null);
+  const [countModal, setCountModal] = useState<null | { item: StockItem; warehouseId: number }>(null);
+  const [countQty, setCountQty] = useState('');
+  const [transferForm, setTransferForm] = useState({ fromWarehouseId: '', toWarehouseId: '', quantity: '' });
+  const [extPurchaseModal, setExtPurchaseModal] = useState<null | { item: ManageMenuItem }>(null);
+  const [extPurchaseForm, setExtPurchaseForm] = useState({ description: '', supplierName: '', quantity: '1', unitCost: '' });
+  const [shiftModal, setShiftModal] = useState<null | { kind: 'open' | 'close' }>(null);
+  const [stockPacks, setStockPacks] = useState('');
+  const [shiftCash, setShiftCash] = useState('');
+  const [voidModal, setVoidModal] = useState<null | { order: PosOrder }>(null);
+  const [voidReason, setVoidReason] = useState('');
+  // Discount reason per draft (manager control: a discount needs a
+  // reason; above 10% it needs a manager — enforced server-side too).
+  const [discountReasons, setDiscountReasons] = useState<Record<string, string>>({});
   const [cardFilter, setCardFilter] = useState<'ALL' | 'ACTIVE' | 'PAID' | 'UNCOLLECTED'>('ALL');
   const [beepMuted, setBeepMuted] = useState(() => {
     try { return localStorage.getItem(BEEP_MUTED_KEY) === '1'; } catch { return false; }
@@ -205,6 +292,46 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     load();
   }, [refreshSignal]);
 
+  // Management data is loaded lazily per tab (migration 012).
+  const loadManage = async () => {
+    const r = await apiFetch<{ menuItems: ManageMenuItem[]; stockItems: StockItem[]; warehouses: { id: number; code: string; name_ar: string }[]; employees: typeof employees }>('/api/fb/manage');
+    setManageItems(r.menuItems);
+    setStockItems(r.stockItems);
+    setWarehouses(r.warehouses);
+    setEmployees(r.employees);
+    setMenu(r.menuItems.map((m) => ({ ...m, stock_available: m.stock_available, low_stock: m.low_stock })));
+  };
+  const loadStaff = async () => {
+    const r = await apiFetch<{ accounts: StaffAccount[] }>('/api/fb/staff');
+    setStaffAccounts(r.accounts);
+  };
+  const loadTreasury = async () => {
+    const r = await apiFetch<TreasuryData>('/api/fb/treasury');
+    setTreasury(r);
+  };
+  const loadLog = async () => {
+    const r = await apiFetch<{ log: FbLogRow[] }>('/api/fb/log');
+    setLogRows(r.log);
+  };
+  const loadManager = async () => {
+    const r = await apiFetch<ManagerData>('/api/fb/manager');
+    setManagerData(r);
+  };
+  const loadCounts = async () => {
+    const r = await apiFetch<{ counts: StockCountRow[] }>('/api/fb/stock-counts');
+    setStockCounts(r.counts);
+  };
+  useEffect(() => {
+    if (tab === 'menu' || tab === 'stock') loadManage().catch((e) => setMsg((e as Error).message));
+    if (tab === 'cashier' && employees.length === 0) loadManage().catch(() => undefined);
+    if (tab === 'staff') loadStaff().catch((e) => setMsg((e as Error).message));
+    if (tab === 'treasury') loadTreasury().catch((e) => setMsg((e as Error).message));
+    if (tab === 'log') loadLog().catch((e) => setMsg((e as Error).message));
+    if (tab === 'manager') loadManager().catch((e) => setMsg((e as Error).message));
+    if (tab === 'stock') loadCounts().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
   // Persist held drafts on every change, so a refresh (or an accidental
   // reload) no longer loses them. If storage is blocked or full, the
   // drafts simply stay in memory for this session.
@@ -240,7 +367,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     setMsg('');
   };
   const isWalkIn = activeKey === 'walkin';
-  const activeCard = !isWalkIn ? cards.find((c) => `booking:${c.bookingId}` === activeKey) : undefined;
+  const isStaff = activeKey.startsWith('staff:');
+  const staffId = isStaff ? Number(activeKey.split(':')[1]) : null;
+  const activeStaff = isStaff ? employees.find((e) => e.id === staffId) : undefined;
+  const activeCard = !isWalkIn && !isStaff ? cards.find((c) => `booking:${c.bookingId}` === activeKey) : undefined;
   const cart = carts[activeKey] || {};
   const cartEntries = Object.entries(cart).filter(([, q]) => q > 0);
 
@@ -295,32 +425,46 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     if (items.length === 0) return;
     setMsg('');
     try {
-      const r = await apiFetch<{ orderNumber: string; totalAmount: number }>('/api/fb/orders', {
+      const r = await apiFetch<{ orderNumber: string; totalAmount: number; lossWarning?: boolean }>('/api/fb/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
-          orderType: isWalkIn ? 'WALK_IN' : 'ROOM_CHARGE',
-          bookingId: isWalkIn ? null : activeCard!.bookingId,
+          orderType: isStaff ? 'STAFF' : isWalkIn ? 'WALK_IN' : 'ROOM_CHARGE',
+          bookingId: !isStaff && !isWalkIn ? activeCard!.bookingId : null,
+          staffEmployeeId: isStaff ? staffId : undefined,
+          payMode: isStaff ? staffPayMode : undefined,
           customerName: isWalkIn ? (customerName.trim() || 'عميل عام') : '',
           cashBoxId: cashBoxId ?? undefined,
           items,
           discountAmount: draftDiscount,
+          discountReason: discountReasons[activeKey] || undefined,
           applyTax: posTaxEnabled && !!taxChecked[activeKey]
         })
       });
       setCarts({ ...carts, [activeKey]: {} });
       setDiscounts({ ...discounts, [activeKey]: '' });
+      setDiscountReasons({ ...discountReasons, [activeKey]: '' });
       setTaxChecked({ ...taxChecked, [activeKey]: false });
-      beep('success');
+      if (r.lossWarning) beep('warn');
+      else beep('success');
       setMsg(
-        isWalkIn
-          ? `${ar ? 'تم تسجيل طلب العميل العام والدفع مباشرة:' : 'Walk-in order paid:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
-          : `${ar ? 'تم ترحيل الطلب على حساب الغرفة وخصم مكونات الوصفة من المخزن:' : 'Order posted to room folio & inventory deducted:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
+        isStaff
+          ? staffPayMode === 'ON_ACCOUNT'
+            ? `${ar ? 'تم تسجيل طلب الموظف على حسابه:' : 'Staff order charged to account:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
+            : `${ar ? 'تم تسجيل طلب الموظف والدفع مباشرة:' : 'Staff order paid:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
+          : isWalkIn
+            ? `${ar ? 'تم تسجيل طلب العميل العام والدفع مباشرة:' : 'Walk-in order paid:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
+            : `${ar ? 'تم ترحيل الطلب على حساب الغرفة وخصم مكونات الوصفة من المخزن:' : 'Order posted to room folio & inventory deducted:'} ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)}`
       );
+      if (r.lossWarning) {
+        setMsg((prev) => `${prev} ${ar ? '⚠️ تنبيه: هذا الطلب بيتباع أقل من تكلفته (خسارة) — راجعه مع المدير.' : '⚠️ Warning: this order sells below cost (loss-making) — review with the manager.'}`);
+      }
       // Back to the Cards tab so the cashier sees the card with its new
-      // total / paid / remaining right after posting.
+      // total / paid / remaining right after posting (staff orders go
+      // to the staff accounts tab).
       await load();
-      setTab(isWalkIn ? 'archive' : 'cards');
+      if (isStaff) loadStaff().catch(() => undefined);
+      setTab(isStaff ? 'staff' : isWalkIn ? 'archive' : 'cards');
     } catch (err) {
       beep('warn');
       setMsg((err as Error).message);
@@ -392,6 +536,238 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, cart, activeKey, discounts, taxChecked, isWalkIn, activeCard]);
 
+  // ===== Expanded Buffet management actions (migration 012) =====
+  const openMenuModal = (item?: ManageMenuItem) => {
+    if (item) {
+      setMenuForm({
+        code: item.code, nameAr: item.name_ar, nameEn: item.name_en,
+        categoryId: item.category_id ? String(item.category_id) : '',
+        mealPeriod: item.meal_period, salePrice: String(item.sale_price), costPrice: String(item.cost_price),
+        itemType: item.item_type || 'RECIPE', inventoryItemId: item.inventory_item_id ? String(item.inventory_item_id) : '',
+        stockQtyPerSale: String(item.stock_qty_per_sale || 1)
+      });
+    } else {
+      setMenuForm({ code: '', nameAr: '', nameEn: '', categoryId: '', mealPeriod: 'ALL', salePrice: '', costPrice: '', itemType: 'RECIPE', inventoryItemId: '', stockQtyPerSale: '1' });
+    }
+    setMenuModal({ item });
+  };
+  const saveMenuItem = async () => {
+    if (!menuForm.code.trim() || !menuForm.nameAr.trim() || !menuForm.salePrice) { setMsg(ar ? 'الكود والاسم العربي والسعر مطلوبون' : 'Code, Arabic name and price are required'); return; }
+    try {
+      const body = {
+        code: menuForm.code.trim(), nameAr: menuForm.nameAr.trim(), nameEn: menuForm.nameEn.trim(),
+        categoryId: menuForm.categoryId ? Number(menuForm.categoryId) : null, mealPeriod: menuForm.mealPeriod,
+        salePrice: Number(menuForm.salePrice), costPrice: Number(menuForm.costPrice || 0),
+        itemType: menuForm.itemType,
+        inventoryItemId: menuForm.itemType === 'STOCK' && menuForm.inventoryItemId ? Number(menuForm.inventoryItemId) : null,
+        stockQtyPerSale: Number(menuForm.stockQtyPerSale || 1)
+      };
+      if (menuModal?.item) await apiFetch(`/api/fb/menu/${menuModal.item.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+      else await apiFetch('/api/fb/menu', { method: 'POST', body: JSON.stringify(body) });
+      setMenuModal(null);
+      setMsg(ar ? 'تم حفظ الصنف' : 'Menu item saved');
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const openRecipeModal = (item: ManageMenuItem) => {
+    setRecipeRows(item.ingredients.map((g) => ({ inventoryItemId: String(g.inventory_item_id), quantity: String(g.quantity) })));
+    setRecipeModal({ item });
+  };
+  const saveRecipe = async () => {
+    if (!recipeModal) return;
+    const ingredients = recipeRows.filter((r) => r.inventoryItemId && Number(r.quantity) > 0).map((r) => ({ inventoryItemId: Number(r.inventoryItemId), quantity: Number(r.quantity) }));
+    if (ingredients.length === 0) { setMsg(ar ? 'أضف مكوناً واحداً على الأقل' : 'Add at least one ingredient'); return; }
+    try {
+      const r = await apiFetch<{ cost: number }>(`/api/fb/menu/${recipeModal.item.id}/recipe`, { method: 'PUT', body: JSON.stringify({ ingredients }) });
+      setRecipeModal(null);
+      setMsg(`${ar ? 'تم حفظ الوصفة — التكلفة الجديدة:' : 'Recipe saved — new cost:'} ${fmtMoney(r.cost, cur)}`);
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const saveStockMovement = async (kind: 'RECEIPT' | 'ISSUE' | 'ADJUSTMENT' | 'WASTE') => {
+    if (!stockModal) return;
+    const qty = Number(stockForm.quantity || 0);
+    if (qty === 0) { setMsg(ar ? 'الكمية مطلوبة' : 'Quantity is required'); return; }
+    try {
+      if (kind === 'WASTE') {
+        await apiFetch('/api/fb/waste', { method: 'POST', body: JSON.stringify({ warehouseId: Number(stockForm.warehouseId), itemId: stockModal.item.id, quantity: Math.abs(qty), notes: stockForm.notes || undefined }) });
+      } else {
+        await apiFetch('/api/inventory/movements', {
+          method: 'POST', idempotent: true,
+          body: JSON.stringify({
+            warehouseId: Number(stockForm.warehouseId), itemId: stockModal.item.id, movementType: kind,
+            quantity: kind === 'ADJUSTMENT' ? qty : Math.abs(qty),
+            unitCost: stockForm.unitCost ? Number(stockForm.unitCost) : undefined,
+            notes: stockForm.notes || undefined
+          })
+        });
+      }
+      setStockModal(null);
+      setMsg(ar ? 'تم تسجيل الحركة المخزنية' : 'Stock movement recorded');
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const saveStaffPay = async () => {
+    if (!staffPayModal) return;
+    const amt = Number(staffPayForm.amount || 0);
+    if (amt <= 0 || !staffPayForm.cashBoxId) { setMsg(ar ? 'المبلغ والخزينة مطلوبان' : 'Amount and cash box are required'); return; }
+    try {
+      const r = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: amt, cashBoxId: Number(staffPayForm.cashBoxId) })
+      });
+      setStaffPayModal(null);
+      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(r.remaining, cur)}`);
+      await loadStaff();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const settleStaff = async (employeeId?: number) => {
+    try {
+      const r = await apiFetch<{ settled: { employeeId: number; name: string; amount: number }[]; totalSettled: number }>('/api/fb/staff/settle', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({
+          employeeId, mode: settleMode,
+          cashBoxId: settleMode === 'CASH' ? (settleBoxId ? Number(settleBoxId) : undefined) : undefined
+        })
+      });
+      setMsg(
+        r.settled.length === 0
+          ? (ar ? 'لا يوجد رصيد مستحق للتسوية' : 'No outstanding balance to settle')
+          : `${ar ? 'تمت التسوية — عدد الموظفين:' : 'Settled — employees:'} ${r.settled.length} — ${fmtMoney(r.totalSettled, cur)} (${settleMode === 'CASH' ? (ar ? 'تحصيل نقدي' : 'cash') : (ar ? 'خصم من الراتب' : 'payroll deduction')})`
+      );
+      await loadStaff();
+      if (tab === 'treasury') await loadTreasury();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const saveFbSettlement = async () => {
+    const amt = Number(fbSettleForm.amount || 0);
+    if (amt <= 0) { setMsg(ar ? 'المبلغ مطلوب' : 'Amount is required'); return; }
+    try {
+      const r = await apiFetch<{ settlementNumber: string; fromBalance: number; toBalance: number }>('/api/fb/settlement', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: amt, notes: fbSettleForm.notes || undefined })
+      });
+      setFbSettleForm({ amount: '', notes: '' });
+      setMsg(`${ar ? 'تمت تسوية البوفيه' : 'Buffet settled'} ${r.settlementNumber} — ${ar ? 'رصيد خزينة البوفيه:' : 'Buffet wallet:'} ${fmtMoney(r.fromBalance, cur)} • ${ar ? 'رصيد الخزينة الرئيسية:' : 'Main treasury:'} ${fmtMoney(r.toBalance, cur)}`);
+      await loadTreasury();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+
+  // ===== Stock transfer between locations (fridge <-> storage) =====
+  // One simple form: from where, to where, how many base units. The
+  // server moves the stock in one balanced pair (OUT + IN).
+  const saveTransfer = async () => {
+    if (!transferModal) return;
+    const qty = Number(transferForm.quantity || 0);
+    if (!transferForm.fromWarehouseId || !transferForm.toWarehouseId || qty <= 0) {
+      setMsg(ar ? 'اختار المخزنين والكمية' : 'Choose both locations and a quantity');
+      return;
+    }
+    if (transferForm.fromWarehouseId === transferForm.toWarehouseId) {
+      setMsg(ar ? 'مخزن المصدر هو نفسه مخزن الوجهة' : 'Source and destination are the same');
+      return;
+    }
+    try {
+      await apiFetch('/api/inventory/transfer', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({
+          fromWarehouseId: Number(transferForm.fromWarehouseId), toWarehouseId: Number(transferForm.toWarehouseId),
+          itemId: transferModal.item.id, quantity: qty, notes: `نقل بوفيه: ${transferModal.item.name_ar}`
+        })
+      });
+      setTransferModal(null);
+      setMsg(ar ? 'تم النقل بين المخزنين' : 'Transfer recorded');
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  // ===== Quick stock count =====
+  const saveStockCount = async () => {
+    if (!countModal) return;
+    const counted = Number(countQty);
+    if (!Number.isFinite(counted) || counted < 0) { setMsg(ar ? 'أدخل الكمية الفعلية المعدودة' : 'Enter the counted quantity'); return; }
+    try {
+      const r = await apiFetch<{ systemQty: number; countedQty: number; difference: number; status: string }>('/api/fb/stock-count', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ itemId: countModal.item.id, warehouseId: countModal.warehouseId, countedQty: counted })
+      });
+      setCountModal(null);
+      setMsg(
+        r.status === 'APPLIED'
+          ? `${ar ? 'تم الجرد وتطبيقه (مدير) — الفرق:' : 'Count applied (manager) — difference:'} ${r.difference}`
+          : `${ar ? 'تم تسجيل الجرد — الفرق:' : 'Count filed — difference:'} ${r.difference} (${ar ? 'بانتظار اعتماد المدير' : 'awaiting manager approval'})`
+      );
+      await loadCounts();
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  const decideCount = async (id: number, kind: 'apply' | 'reject') => {
+    try {
+      await apiFetch(`/api/fb/stock-count/${id}/${kind}`, { method: 'POST', idempotent: true });
+      setMsg(kind === 'apply' ? (ar ? 'تم اعتماد الجرد وتطبيق الفرق' : 'Count approved and applied') : (ar ? 'تم رفض الجرد' : 'Count rejected'));
+      await loadCounts();
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  // ===== External purchase (lunch from an outside restaurant) =====
+  // The cashier pays the restaurant from the cash he has on hand; the
+  // server records Dr F&B cost / Cr cash box and sets the item cost.
+  const saveExtPurchase = async () => {
+    if (!extPurchaseModal) return;
+    const qty = Number(extPurchaseForm.quantity || 1);
+    const unit = Number(extPurchaseForm.unitCost || 0);
+    if (qty <= 0 || unit <= 0 || !cashBoxId) { setMsg(ar ? 'الكمية وسعر الشراء والخزينة مطلوبة' : 'Quantity, purchase price and cash box are required'); return; }
+    try {
+      const r = await apiFetch<{ total: number; newBalance: number }>('/api/fb/external-purchase', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({
+          menuItemId: extPurchaseModal.item.id,
+          description: extPurchaseForm.description || extPurchaseModal.item.name_ar,
+          supplierName: extPurchaseForm.supplierName || undefined,
+          quantity: qty, unitCost: unit, cashBoxId
+        })
+      });
+      setExtPurchaseModal(null);
+      setMsg(`${ar ? 'تم تسجيل الشراء الخارجي — المدفوع:' : 'External purchase recorded — paid:'} ${fmtMoney(r.total, cur)} • ${ar ? 'رصيد الخزينة الآن:' : 'Box balance now:'} ${fmtMoney(r.newBalance, cur)}`);
+      await loadManage();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  // ===== Buffet shifts =====
+  const saveShift = async () => {
+    if (!shiftModal) return;
+    const cash = Number(shiftCash || 0);
+    try {
+      if (shiftModal.kind === 'open') {
+        await apiFetch('/api/fb/shift/open', { method: 'POST', idempotent: true, body: JSON.stringify({ openingCash: cash, cashBoxId: cashBoxId ?? undefined }) });
+        setMsg(`${ar ? 'تم فتح وردية البوفيه — النقدية في الدرج:' : 'Buffet shift opened — drawer cash:'} ${fmtMoney(cash, cur)}`);
+      } else {
+        const r = await apiFetch<{ expectedCash: number; countedCash: number; difference: number; cashSales: number }>('/api/fb/shift/close', {
+          method: 'POST', idempotent: true, body: JSON.stringify({ countedCash: cash })
+        });
+        setMsg(
+          r.difference === 0
+            ? `${ar ? 'أُغلقت الوردية — الدرج مطابق تماماً:' : 'Shift closed — drawer exact:'} ${fmtMoney(r.countedCash, cur)}`
+            : r.difference > 0
+              ? `${ar ? 'أُغلقت الوردية — زيادة في الدرج:' : 'Shift closed — overage:'} ${fmtMoney(r.difference, cur)} (${ar ? 'المتوقع' : 'expected'} ${fmtMoney(r.expectedCash, cur)} • ${ar ? 'المعدود' : 'counted'} ${fmtMoney(r.countedCash, cur)})`
+              : `${ar ? 'أُغلقت الوردية — عجز في الدرج:' : 'Shift closed — shortage:'} ${fmtMoney(-r.difference, cur)} (${ar ? 'المتوقع' : 'expected'} ${fmtMoney(r.expectedCash, cur)} • ${ar ? 'المعدود' : 'counted'} ${fmtMoney(r.countedCash, cur)})`
+        );
+      }
+      setShiftModal(null);
+      await loadManager();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+  // ===== Void an order (manager + reason) =====
+  const saveVoid = async () => {
+    if (!voidModal) return;
+    if (!voidReason.trim()) { setMsg(ar ? 'اكتب سبب الإلغاء' : 'Write the void reason'); return; }
+    try {
+      await apiFetch(`/api/fb/orders/${voidModal.order.id}/void`, { method: 'POST', idempotent: true, body: JSON.stringify({ reason: voidReason }) });
+      setVoidModal(null);
+      setVoidReason('');
+      setMsg(`${ar ? 'تم إلغاء الطلب وإرجاع المخزون وعكس القيد:' : 'Order voided, stock restored and journal reversed:'} ${voidModal.order.order_number}`);
+      await load();
+    } catch (err) { setMsg((err as Error).message); }
+  };
+
   const orderLines = (o: PosOrder) => (
     <div className="ps-2 space-y-0.5 text-slate-600 dark:text-slate-300">
       {o.lines.map((l) => (
@@ -403,7 +779,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     </div>
   );
 
-  const activeLabel = isWalkIn ? (ar ? 'عميل عام' : 'Walk-in') : `${activeCard?.rooms.join('، ') || ''} • ${activeCard?.guestNameAr || ''}`;
+  const activeLabel = isStaff
+    ? `${ar ? 'موظف' : 'Staff'} • ${activeStaff?.full_name || ''}`
+    : isWalkIn ? (ar ? 'عميل عام' : 'Walk-in') : `${activeCard?.rooms.join('، ') || ''} • ${activeCard?.guestNameAr || ''}`;
 
   return (
     <div className="space-y-3">
@@ -472,6 +850,28 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         >
           <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({archivedCards.length + walkInOrders.length})
         </button>
+      </div>
+
+      {/* Buffet management tabs (migration 012): menu & recipes, stock,
+          staff accounts, treasury, operations log. */}
+      <div className="flex flex-wrap gap-2 text-xs font-bold">
+        <span className="px-2 py-1.5 text-slate-500">{ar ? 'إدارة البوفيه:' : 'Buffet management:'}</span>
+        {([
+          ['manager', ar ? 'لوحة المدير (اليوم)' : 'Manager Dashboard'],
+          ['menu', ar ? 'الأصناف والوصفات' : 'Menu & Recipes'],
+          ['stock', ar ? 'المخزون' : 'Stock'],
+          ['staff', ar ? 'حسابات الموظفين' : 'Staff Accounts'],
+          ['treasury', ar ? 'الخزينة والتسوية' : 'Treasury & Settlement'],
+          ['log', ar ? 'سجل العمليات' : 'Operations Log']
+        ] as const).map(([t, label]) => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            className={`px-3 py-1.5 rounded-full border ${tab === t ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-slate-900'}`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       {tab === 'cards' ? (
@@ -578,6 +978,12 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                       className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1 disabled:opacity-40"
                     >
                       <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
+                    </button>
+                    <button
+                      onClick={() => setCardDetails(c)}
+                      className="px-3 py-2 rounded-lg border font-bold flex items-center gap-1"
+                    >
+                      <Receipt className="w-4 h-4" /> {ar ? 'تفاصيل البوفيه' : 'Buffet Details'}
                     </button>
                     {c.openOrders.length > 0 && (
                       <button
@@ -718,12 +1124,15 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit order-3">
             <div className="font-extrabold text-sm flex items-center gap-1.5">
               <ShoppingBag className="w-4 h-4 text-amber-500" />
-              {isWalkIn ? (ar ? 'بطاقة عميل عام' : 'Walk-in Card') : `${ar ? 'بطاقة الغرفة' : 'Room Card'} ${activeCard?.rooms.join('، ') || ''}`}
+              {isStaff
+                ? `${ar ? 'بطاقة موظف' : 'Staff Card'} • ${activeStaff?.full_name || ''}`
+                : isWalkIn ? (ar ? 'بطاقة عميل عام' : 'Walk-in Card') : `${ar ? 'بطاقة الغرفة' : 'Room Card'} ${activeCard?.rooms.join('، ') || ''}`}
             </div>
-            {/* Guest picker: ONLY checked-in guests + walk-in. A guest who
-                is only CONFIRMED or already CHECKED_OUT is not listed. */}
+            {/* Guest picker: ONLY checked-in guests + walk-in + staff. A
+                guest who is only CONFIRMED or already CHECKED_OUT is not
+                listed. Staff orders are separate from guest orders. */}
             <label className="block">
-              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل' : 'Choose room / guest'}</span>
+              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل / الموظف' : 'Choose room / guest / staff'}</span>
               <select
                 value={activeKey}
                 onChange={(e) => {
@@ -739,11 +1148,37 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   </option>
                 ))}
                 <option value="walkin">{ar ? 'عميل عام (بدون غرفة)' : 'Walk-in (no room)'}</option>
+                {employees.filter((e) => e.is_active).map((e) => (
+                  <option key={e.id} value={`staff:${e.id}`}>
+                    {ar ? 'موظف:' : 'Staff:'} {e.full_name} ({e.department})
+                  </option>
+                ))}
               </select>
               <span className="text-[11px] text-slate-500 block mt-1">
-                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed.'}
+                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر. طلبات الموظفين منفصلة عن حسابات النزلاء.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed. Staff orders are separate from guest folios.'}
               </span>
             </label>
+            {isStaff && activeStaff && (
+              <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-900/20 space-y-1">
+                <div className="flex justify-between"><span>{ar ? 'الموظف' : 'Employee'}</span><b>{activeStaff.full_name}</b></div>
+                <div className="flex justify-between"><span>{ar ? 'القسم' : 'Department'}</span><b>{activeStaff.department}</b></div>
+                <div className="grid grid-cols-2 gap-1 pt-1">
+                  <button
+                    onClick={() => setStaffPayMode('PAY_NOW')}
+                    className={`py-1.5 rounded-lg border font-bold ${staffPayMode === 'PAY_NOW' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}
+                  >{ar ? 'يدفع الآن' : 'Pay now'}</button>
+                  <button
+                    onClick={() => setStaffPayMode('ON_ACCOUNT')}
+                    className={`py-1.5 rounded-lg border font-bold ${staffPayMode === 'ON_ACCOUNT' ? 'bg-violet-600 text-white' : ''}`}
+                  >{ar ? 'على الحساب' : 'On account'}</button>
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {staffPayMode === 'ON_ACCOUNT'
+                    ? (ar ? 'يُسجَّل على حساب الموظف ويُحصَّل لاحقاً أو يُخصم آخر الشهر من التسوية.' : 'Charged to the staff account — collected later or deducted at month-end settlement.')
+                    : (ar ? 'يدفع الموظف نقداً الآن من الخزينة المختارة.' : 'The employee pays cash now into the selected cash box.')}
+                </div>
+              </div>
+            )}
             {activeCard && (
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                 <div className="flex justify-between"><span>{ar ? 'النزيل' : 'Guest'}</span><b>{activeCard.guestNameAr}</b></div>
@@ -789,7 +1224,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 to the FB sub-box (CB-FB), else the front-desk box. Room
                 charges post to the room folio; this only picks the till
                 that receives walk-in cash. */}
-            {isWalkIn && cashBoxes.length > 0 && (
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && cashBoxes.length > 0 && (
               <label className="block">
                 <span className="font-bold block mb-1">{ar ? 'خزينة التحصيل (الدفع المباشر)' : 'Cash destination (direct pay)'}</span>
                 <select
@@ -805,7 +1240,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </select>
               </label>
             )}
-            {!isWalkIn && (
+            {!isWalkIn && !isStaff && (
               <div className="text-[11px] text-slate-500">{ar ? 'طلب الغرفة يُرحَّل على حساب النزيل (الفوليو) — السداد يُسجَّل من الحجوزات.' : 'Room orders post to the guest folio — settlement is recorded from Reservations.'}</div>
             )}
 
@@ -844,6 +1279,28 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   placeholder="0"
                 />
               </label>
+              {draftDiscount > 0 && (
+                <label className="flex justify-between items-center gap-2">
+                  <span>{ar ? 'سبب الخصم (إجباري)' : 'Discount reason (required)'}</span>
+                  <input
+                    type="text"
+                    value={discountReasons[activeKey] || ''}
+                    onChange={(e) => setDiscountReasons({ ...discountReasons, [activeKey]: e.target.value })}
+                    className="w-40 px-2 py-1 rounded border bg-white dark:bg-slate-800"
+                    placeholder={ar ? 'مثال: عميل دائم / ترويج' : 'e.g. regular guest / promo'}
+                  />
+                </label>
+              )}
+              {draftDiscount > draftSubtotal * 0.1 && draftSubtotal > 0 && (
+                <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 font-bold">
+                  {ar ? '⚠️ الخصم أكبر من 10% — يحتاج اعتماد مدير (صلاحية إدارة المطعم).' : '⚠️ Discount over 10% — needs a manager (fb.manage permission).'}
+                </div>
+              )}
+              {draftProfit < 0 && (
+                <div className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300 font-bold">
+                  {ar ? '⚠️ تنبيه: الطلب ده بيتباع بخسارة — إجمالي البيع أقل من التكلفة. راجع الأسعار مع المدير قبل الترحيل.' : '⚠️ Warning: this order sells at a loss — sale total is below cost. Check prices with the manager before posting.'}
+                </div>
+              )}
               <div className="flex justify-between"><span>{ar ? 'تكلفة الفاتورة' : 'Cost'}</span><b>{fmtMoney(draftCost, cur)}</b></div>
               <div className="flex justify-between"><span>{ar ? 'ربح الفاتورة' : 'Profit'}</span><b className={draftProfit >= 0 ? 'text-emerald-600' : 'text-red-600'}>{fmtMoney(draftProfit, cur)}</b></div>
               {posTaxEnabled ? (
@@ -901,7 +1358,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                     <div className="flex justify-between font-bold">
                       <span>{o.order_number}</span>
-                      <span>{fmtMoney(o.total_amount, cur)}</span>
+                      <span className="flex items-center gap-2">
+                        <span>{fmtMoney(o.total_amount, cur)}</span>
+                        <button onClick={() => { setVoidModal({ order: o }); setVoidReason(''); }} className="px-2 py-0.5 rounded border text-red-600 font-bold">{ar ? 'إلغاء' : 'Void'}</button>
+                      </span>
                     </div>
                     {orderLines(o)}
                   </div>
@@ -915,6 +1375,314 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </div>
             )}
           </div>
+        </div>
+      ) : tab === 'menu' ? (
+        /* ===== Menu & recipes tab ===== */
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="font-extrabold text-sm">{ar ? 'الأصناف والوصفات' : 'Menu & Recipes'}</div>
+            <button onClick={() => openMenuModal()} className="px-3 py-2 rounded-lg bg-violet-600 text-white text-xs font-bold flex items-center gap-1"><Plus className="w-4 h-4" /> {ar ? 'إضافة صنف' : 'Add item'}</button>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead><tr className="text-start text-slate-500 border-b">
+                <th className="p-2 text-start">{ar ? 'الصنف' : 'Item'}</th><th className="p-2 text-start">{ar ? 'النوع' : 'Type'}</th>
+                <th className="p-2 text-end">{ar ? 'سعر البيع' : 'Sale'}</th><th className="p-2 text-end">{ar ? 'التكلفة' : 'Cost'}</th>
+                <th className="p-2 text-end">{ar ? 'الربح' : 'Profit'}</th><th className="p-2 text-end">{ar ? 'الهامش' : 'Margin'}</th>
+                <th className="p-2 text-end">{ar ? 'المتاح' : 'Available'}</th><th className="p-2 text-start">{ar ? 'الوصفة / الربط' : 'Recipe / Link'}</th>
+                <th className="p-2"></th>
+              </tr></thead>
+              <tbody>
+                {manageItems.map((m) => (
+                  <tr key={m.id} className="border-b last:border-0">
+                    <td className="p-2 font-bold">{ar ? m.name_ar : m.name_en}<div className="text-slate-500 font-normal">{m.code} • {m.category_name_ar || ''}</div></td>
+                    <td className="p-2"><span className={`px-2 py-0.5 rounded-full font-bold ${m.item_type === 'RECIPE' ? 'bg-amber-100 text-amber-800' : m.item_type === 'STOCK' ? 'bg-sky-100 text-sky-800' : 'bg-slate-100 text-slate-700'}`}>
+                      {m.item_type === 'RECIPE' ? (ar ? 'وصفة' : 'Recipe') : m.item_type === 'STOCK' ? (ar ? 'مخزني' : 'Stocked') : (ar ? 'غير مخزني' : 'Non-stock')}
+                    </span></td>
+                    <td className="p-2 text-end font-bold">{fmtMoney(m.sale_price, cur)}</td>
+                    <td className="p-2 text-end">{fmtMoney(m.cost, cur)}</td>
+                    <td className={`p-2 text-end font-bold ${m.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(m.profit, cur)}{m.profit < 0 && (ar ? ' ⚠️ خسارة' : ' ⚠️ loss')}</td>
+                    <td className="p-2 text-end">{m.margin}%</td>
+                    <td className="p-2 text-end font-bold">{m.stock_available === null ? '—' : m.stock_available}{m.low_stock && m.stock_available !== null && <span className="text-red-600"> ⚠️</span>}</td>
+                    <td className="p-2 text-slate-500">
+                      {m.item_type === 'RECIPE' ? (m.ingredients.map((g) => `${g.name_ar} ${g.quantity} ${g.uom}`).join(' + ') || (ar ? 'بدون وصفة بعد' : 'No recipe yet'))
+                        : m.item_type === 'STOCK' ? (m.linked_item_name_ar || '—')
+                        : (ar ? 'شراء خارجي' : 'Outside purchase')}
+                    </td>
+                    <td className="p-2 whitespace-nowrap">
+                      <button onClick={() => openMenuModal(m)} className="px-2 py-1 rounded border font-bold">{ar ? 'تعديل' : 'Edit'}</button>{' '}
+                      {m.item_type === 'RECIPE' && <button onClick={() => openRecipeModal(m)} className="px-2 py-1 rounded border font-bold">{ar ? 'الوصفة' : 'Recipe'}</button>}{' '}
+                      {m.item_type === 'NON_STOCK' && <button onClick={() => { setExtPurchaseModal({ item: m }); setExtPurchaseForm({ description: m.name_ar, supplierName: '', quantity: '1', unitCost: String(m.cost_price || '') }); }} className="px-2 py-1 rounded border font-bold">{ar ? 'شراء خارجي' : 'Buy outside'}</button>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-500">{ar ? 'الأنواع ثلاثة فقط: وصفة (ليه وصفة — زي الشاي والقهوة وعلبة الإفطار)، مخزني (صنف جاهز يُخصم من المخزن)، غير مخزني (وجبة من مطعم خارجي — تُدفع من الخزينة وتُباع بربح).' : 'Exactly three types: Recipe (tea/coffee/breakfast box), Stocked (ready item deducted from stock), Non-stock (outside-restaurant meal — paid from the till, sold with profit).'}</p>
+        </div>
+      ) : tab === 'stock' ? (
+        /* ===== Stock tab: locations, transfer, quick count ===== */
+        <div className="space-y-3">
+          <div className="font-extrabold text-sm">{ar ? 'المخزون — ثلاجة ومخزن خارجي' : 'Stock — Fridge & Outside Storage'}</div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead><tr className="text-start text-slate-500 border-b">
+                <th className="p-2 text-start">{ar ? 'الخامة' : 'Item'}</th><th className="p-2 text-start">{ar ? 'الوحدة' : 'Unit'}</th>
+                <th className="p-2 text-start">{ar ? 'التوزيع حسب الموقع' : 'By location'}</th>
+                <th className="p-2 text-end">{ar ? 'الإجمالي' : 'Total'}</th><th className="p-2 text-end">{ar ? 'حد الطلب' : 'Reorder'}</th>
+                <th className="p-2 text-end">{ar ? 'تكلفة الوحدة' : 'Unit cost'}</th><th className="p-2"></th>
+              </tr></thead>
+              <tbody>
+                {stockItems.map((s) => (
+                  <tr key={s.id} className={`border-b last:border-0 ${s.low_stock ? 'bg-red-50 dark:bg-red-900/10' : ''}`}>
+                    <td className="p-2 font-bold">{ar ? s.name_ar : s.name_en}<div className="text-slate-500 font-normal">{s.sku}{s.pack_size > 1 ? ` • ${ar ? 'الباكيت' : 'Pack'}: ${s.pack_size} ${s.pack_unit || ''}` : ''}</div></td>
+                    <td className="p-2">{s.uom}</td>
+                    <td className="p-2">
+                      {s.locations.length === 0 && <span className="text-slate-400">—</span>}
+                      {s.locations.map((l) => (
+                        <div key={l.warehouse_id} className="flex items-center gap-1">
+                          <span>{l.warehouse_name_ar}:</span><b>{l.quantity}</b>
+                          <button onClick={() => { setCountModal({ item: s, warehouseId: l.warehouse_id }); setCountQty(String(l.quantity)); }} className="px-1.5 py-0.5 rounded border font-bold">{ar ? 'جرد' : 'Count'}</button>
+                        </div>
+                      ))}
+                    </td>
+                    <td className="p-2 text-end font-extrabold">{s.total_qty}{s.low_stock && <span className="text-red-600"> ⚠️ {ar ? 'منخفض' : 'low'}</span>}</td>
+                    <td className="p-2 text-end">{s.reorder_level}</td>
+                    <td className="p-2 text-end">{fmtMoney(s.avg_cost, cur)}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      <button onClick={() => { setStockModal({ item: s }); setStockForm({ warehouseId: String(s.locations[0]?.warehouse_id || warehouses[0]?.id || ''), movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' }); }} className="px-2 py-1 rounded border font-bold">{ar ? 'حركة' : 'Movement'}</button>{' '}
+                      <button onClick={() => { setTransferModal({ item: s }); setTransferForm({ fromWarehouseId: String(s.locations[0]?.warehouse_id || ''), toWarehouseId: String(s.locations[1]?.warehouse_id || ''), quantity: '' }); }} className="px-2 py-1 rounded border font-bold" disabled={s.locations.length < 2}>{ar ? 'نقل' : 'Transfer'}</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-500">{ar ? 'النقل بين الثلاجة والمخزن الخارجي نقلة واحدة بسيطة (من → إلى + الكمية بالوحدة الأساسية). الجرد: أدخل الكمية الفعلية المعدودة — يظهر الفرق فوراً، وتطبيق الفرق يحتاج اعتماد مدير.' : 'Fridge ↔ outside storage is one simple transfer (from → to + base units). Count: enter the actual counted quantity — the difference shows at once; applying it needs a manager.'}</p>
+          {stockCounts.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 space-y-2">
+              <div className="font-bold">{ar ? 'سجلات الجرد' : 'Stock counts'}</div>
+              {stockCounts.slice(0, 10).map((c) => (
+                <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                  <span>{c.item_name_ar} • {c.warehouse_name_ar} — {ar ? 'النظام' : 'System'} {c.system_qty} • {ar ? 'المعدود' : 'Counted'} {c.counted_qty} • <b className={c.difference === 0 ? '' : c.difference > 0 ? 'text-emerald-600' : 'text-red-600'}>{ar ? 'الفرق' : 'Diff'} {c.difference}</b> • {c.status}</span>
+                  {c.status === 'PENDING' && (
+                    <span className="flex gap-1">
+                      <button onClick={() => decideCount(c.id, 'apply')} className="px-2 py-1 rounded bg-emerald-500 text-white font-bold">{ar ? 'اعتماد (مدير)' : 'Approve (manager)'}</button>
+                      <button onClick={() => decideCount(c.id, 'reject')} className="px-2 py-1 rounded border font-bold">{ar ? 'رفض' : 'Reject'}</button>
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : tab === 'staff' ? (
+        /* ===== Staff accounts tab ===== */
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-extrabold text-sm">{ar ? 'حسابات الموظفين — البوفيه' : 'Staff Accounts — Buffet'}</div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+              <label className="flex items-center gap-1">
+                <span>{ar ? 'طريقة التسوية:' : 'Settlement:'}</span>
+                <select value={settleMode} onChange={(e) => setSettleMode(e.target.value as 'CASH' | 'PAYROLL')} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900">
+                  <option value="CASH">{ar ? 'تحصيل نقدي' : 'Cash collection'}</option>
+                  <option value="PAYROLL">{ar ? 'خصم من الراتب' : 'Payroll deduction'}</option>
+                </select>
+              </label>
+              {settleMode === 'CASH' && cashBoxes.length > 0 && (
+                <select value={settleBoxId} onChange={(e) => setSettleBoxId(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900">
+                  <option value="">{ar ? 'اختار الخزينة' : 'Choose cash box'}</option>
+                  {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+                </select>
+              )}
+              <button onClick={() => settleStaff()} className="px-3 py-1.5 rounded-lg bg-violet-600 text-white">{ar ? 'تحصيل كل المبالغ الآن' : 'Collect All Now'}</button>
+            </div>
+          </div>
+          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {staffAccounts.map((a) => (
+              <div key={a.id} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-extrabold text-sm flex items-center gap-1.5"><User className="w-4 h-4 text-violet-500" />{a.full_name}</div>
+                  <span className="text-slate-500">{a.employee_code} • {a.department}</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800"><div className="text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div><div className="font-extrabold">{fmtMoney(a.total, cur)}</div></div>
+                  <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20"><div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div><div className="font-extrabold text-emerald-700 dark:text-emerald-300">{fmtMoney(a.paid, cur)}</div></div>
+                  <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20"><div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div><div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(a.remaining, cur)}</div></div>
+                </div>
+                {a.orders.slice(0, 5).map((o) => (
+                  <div key={o.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800">
+                    <span>{o.order_number} • {o.created_at} • {o.items_summary || ''}</span>
+                    <b>{fmtMoney(o.total_amount, cur)}</b>
+                  </div>
+                ))}
+                <div className="flex gap-2">
+                  <button onClick={() => { setStaffPayModal({ acc: a }); setStaffPayForm({ amount: String(a.remaining || ''), cashBoxId: settleBoxId || String(cashBoxes[0]?.id || '') }); }} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40">{ar ? 'تحصيل' : 'Collect'}</button>
+                  <button onClick={() => settleStaff(a.id)} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg border font-bold disabled:opacity-40">{ar ? 'تسوية نهاية الشهر' : 'Month-end settle'}</button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {staffAccounts.length === 0 && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'لا توجد حسابات موظفين بعد — طلب موظف على الحساب يفتح حسابه هنا تلقائياً' : 'No staff accounts yet — a staff order on account opens their account here automatically'}</div>}
+          <p className="text-[11px] text-slate-500">{ar ? 'حسابات الموظفين منفصلة تماماً عن حسابات النزلاء. الموظف إما يدفع فوراً أو يتراكم عليه ويُخصم آخر الشهر (تحصيل نقدي أو خصم من الراتب بقيد محاسبي متوازن).' : 'Staff accounts are fully separate from guest accounts. Staff either pay at once or accumulate and settle at month end (cash collection or payroll deduction with a balanced journal entry).'}</p>
+        </div>
+      ) : tab === 'treasury' ? (
+        /* ===== Treasury tab ===== */
+        <div className="space-y-3">
+          <div className="font-extrabold text-sm">{ar ? 'الخزينة والتسوية' : 'Treasury & Settlement'}</div>
+          {treasury && (
+            <>
+              <div className="grid md:grid-cols-2 gap-3">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-extrabold text-sm">{ar ? 'محفظة البوفيه' : 'Buffet Wallet'}</div>
+                  <div className="text-2xl font-extrabold">{treasury.buffetWallet ? fmtMoney(treasury.buffetWallet.balance, cur) : '—'}</div>
+                  <div className="text-slate-500">{treasury.buffetWallet?.nameAr || ''} ({treasury.buffetWallet?.code || ''})</div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-extrabold text-sm">{ar ? 'الخزينة الرئيسية للفندق' : 'Hotel Main Treasury'}</div>
+                  <div className="text-2xl font-extrabold">{treasury.hotelTreasury ? fmtMoney(treasury.hotelTreasury.balance, cur) : '—'}</div>
+                  <div className="text-slate-500">{treasury.hotelTreasury?.nameAr || ''} ({treasury.hotelTreasury?.code || ''})</div>
+                </div>
+              </div>
+              {/* Buffet due and hotel due are shown SEPARATELY — never summed. */}
+              <div className="grid md:grid-cols-2 gap-3">
+                <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-4 text-xs space-y-1">
+                  <div className="font-extrabold text-sm">{ar ? 'متبقي البوفيه فقط (منفصل)' : 'Buffet Due Only (separate)'}</div>
+                  <div className="flex justify-between"><span>{ar ? 'على النزلاء (طلبات غرف مفتوحة)' : 'Guests (open room orders)'}</span><b>{fmtMoney(treasury.openRoomBuffet, cur)}</b></div>
+                  <div className="flex justify-between"><span>{ar ? 'على الموظفين (حساب)' : 'Staff (on account)'}</span><b>{fmtMoney(treasury.staffDue, cur)}</b></div>
+                  <div className="flex justify-between text-sm pt-1 border-t"><span className="font-extrabold">{ar ? 'إجمالي متبقي البوفيه' : 'Total buffet due'}</span><b>{fmtMoney(treasury.buffetDue, cur)}</b></div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-1">
+                  <div className="font-extrabold text-sm">{ar ? 'متبقي الفندق الكلي (حجوزات)' : 'Hotel Collections Due (bookings)'}</div>
+                  <div className="flex justify-between text-sm pt-1"><span className="font-extrabold">{ar ? 'إجمالي متبقي الفندق' : 'Total hotel due'}</span><b>{fmtMoney(treasury.hotelDue, cur)}</b></div>
+                  <p className="text-slate-500">{ar ? 'رقم الفندق معروض منفصلاً تماماً عن متبقي البوفيه — لا يُجمعان أبداً.' : 'The hotel figure is shown fully separate from buffet due — they are never summed.'}</p>
+                </div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                <div className="font-bold">{ar ? 'تسوية من محفظة البوفيه إلى الخزينة الرئيسية' : 'Settle from Buffet Wallet to Main Treasury'}</div>
+                <div className="flex flex-wrap gap-2">
+                  <input type="number" min="0" value={fbSettleForm.amount} onChange={(e) => setFbSettleForm({ ...fbSettleForm, amount: e.target.value })} placeholder={ar ? 'المبلغ' : 'Amount'} className="px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800 w-32" />
+                  <input value={fbSettleForm.notes} onChange={(e) => setFbSettleForm({ ...fbSettleForm, notes: e.target.value })} placeholder={ar ? 'ملاحظات (اختياري)' : 'Notes (optional)'} className="flex-1 min-w-40 px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" />
+                  <button onClick={saveFbSettlement} className="px-3 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسوية' : 'Settle'}</button>
+                </div>
+                {treasury.settlements.slice(0, 8).map((s) => (
+                  <div key={s.id} className="flex justify-between p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                    <span>{s.settlement_number} • {s.from_name_ar} ← {s.to_name_ar} • {s.created_at}</span>
+                    <b>{fmtMoney(s.amount, cur)}</b>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+          {!treasury && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'جاري تحميل الخزينة…' : 'Loading treasury…'}</div>}
+        </div>
+      ) : tab === 'log' ? (
+        /* ===== Operations log tab ===== */
+        <div className="space-y-3">
+          <div className="font-extrabold text-sm">{ar ? 'سجل عمليات البوفيه' : 'Buffet Operations Log'}</div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead><tr className="text-start text-slate-500 border-b">
+                <th className="p-2 text-start">{ar ? 'التاريخ' : 'Date'}</th><th className="p-2 text-start">{ar ? 'النوع' : 'Type'}</th>
+                <th className="p-2 text-start">{ar ? 'المرجع' : 'Ref'}</th><th className="p-2 text-end">{ar ? 'المبلغ' : 'Amount'}</th>
+                <th className="p-2 text-start">{ar ? 'البيان' : 'Description'}</th><th className="p-2 text-start">{ar ? 'الموظف' : 'Employee'}</th>
+              </tr></thead>
+              <tbody>
+                {logRows.map((r) => (
+                  <tr key={r.id} className="border-b last:border-0">
+                    <td className="p-2 whitespace-nowrap">{r.log_date}</td>
+                    <td className="p-2"><span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{r.operation_type}</span></td>
+                    <td className="p-2">{r.reference_number}</td>
+                    <td className={`p-2 text-end font-bold ${r.amount < 0 ? 'text-red-600' : ''}`}>{fmtMoney(r.amount, cur)}</td>
+                    <td className="p-2">{r.description_ar}</td>
+                    <td className="p-2">{r.employee_name || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {logRows.length === 0 && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'لا توجد عمليات بوفيه مسجلة بعد' : 'No buffet operations recorded yet'}</div>}
+        </div>
+      ) : tab === 'manager' ? (
+        /* ===== Manager daily screen ===== */
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-extrabold text-sm">{ar ? 'لوحة مدير البوفيه — اليوم' : 'Buffet Manager Dashboard — Today'} {managerData ? `(${managerData.date})` : ''}</div>
+            <button onClick={() => loadManager()} className="px-3 py-1.5 rounded-lg border text-xs font-bold">{ar ? 'تحديث' : 'Refresh'}</button>
+          </div>
+          {!managerData && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'جاري تحميل لوحة المدير…' : 'Loading manager dashboard…'}</div>}
+          {managerData && (
+            <>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'مبيعات اليوم' : 'Today sales'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.sales, cur)}</div><div className="text-slate-500">{managerData.ordersCount} {ar ? 'طلب' : 'orders'}</div></div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'ربح اليوم' : 'Today profit'}</div><div className={`text-lg font-extrabold ${managerData.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(managerData.profit, cur)}</div><div className="text-slate-500">{ar ? 'التكلفة' : 'Cost'} {fmtMoney(managerData.cost, cur)} • {ar ? 'خصومات' : 'Discounts'} {fmtMoney(managerData.discounts, cur)}</div></div>
+                <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.dueSplit.buffetDue, cur)}</div><div className="text-slate-500">{ar ? 'نزلاء' : 'Guests'} {fmtMoney(managerData.dueSplit.guests, cur)} • {ar ? 'موظفين' : 'Staff'} {fmtMoney(managerData.dueSplit.staff, cur)} • {ar ? 'آجل' : 'Credit'} {fmtMoney(managerData.dueSplit.credit, cur)}</div></div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'هالك اليوم' : 'Waste today'}</div><div className="text-lg font-extrabold text-red-600">{fmtMoney(managerData.wasteToday.amount, cur)}</div><div className="text-slate-500">{managerData.wasteToday.count} {ar ? 'حركة هالك' : 'waste movements'}</div></div>
+              </div>
+              {/* Shift: open with drawer cash, close with count vs expected */}
+              <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                <div className="font-bold">{ar ? 'الوردية' : 'Shift'}</div>
+                {managerData.currentShift ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>{ar ? 'وردية مفتوحة منذ' : 'Shift open since'} {managerData.currentShift.opened_at} • {ar ? 'نقدية الافتتاح' : 'Opening cash'} {fmtMoney(managerData.currentShift.opening_cash, cur)} • {managerData.currentShift.opened_by_name || ''}</span>
+                    <button onClick={() => { setShiftModal({ kind: 'close' }); setShiftCash(''); }} className="px-3 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'إغلاق الوردية وجرد الدرج' : 'Close shift & count drawer'}</button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-500">{ar ? 'لا توجد وردية مفتوحة — افتح وردية وعدّ النقدية في الدرج أولاً.' : 'No open shift — open one and count the drawer cash first.'}</span>
+                    <button onClick={() => { setShiftModal({ kind: 'open' }); setShiftCash(''); }} className="px-3 py-2 rounded-lg bg-emerald-500 text-white font-bold">{ar ? 'فتح وردية' : 'Open shift'}</button>
+                  </div>
+                )}
+                {managerData.pendingCounts > 0 && <div className="text-amber-700 dark:text-amber-300 font-bold">⚠️ {ar ? 'يوجد' : 'There are'} {managerData.pendingCounts} {ar ? 'جرد بانتظار اعتمادك (تبويب المخزون)' : 'stock counts awaiting your approval (Stock tab)'}</div>}
+              </div>
+              {/* Low stock + ready purchase list */}
+              <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4 text-red-500" /> {ar ? 'تنبيهات المخزون المنخفض وقائمة الشراء الجاهزة' : 'Low-stock alerts & ready purchase list'}</div>
+                {managerData.purchaseList.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد أصناف منخفضة — كل المخزون فوق حد الطلب.' : 'No low items — all stock above reorder level.'}</div>}
+                {managerData.purchaseList.map((p) => (
+                  <div key={p.item_id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-red-50 dark:bg-red-900/10">
+                    <span><b>{p.name_ar}</b> — {ar ? 'المتاح' : 'On hand'} {p.total_qty} {p.uom} • {ar ? 'المطلوب شراؤه' : 'Buy'} <b>{p.to_buy} {p.uom}</b>{p.packs_to_buy > 0 ? ` (${p.packs_to_buy} ${p.pack_unit || (ar ? 'باكيت' : 'pack')})` : ''} • {ar ? 'تكلفة تقديرية' : 'Est. cost'} {fmtMoney(p.est_cost, cur)}</span>
+                    <span className="text-slate-500">{ar ? 'الهدف' : 'Target'} {p.target_qty}</span>
+                  </div>
+                ))}
+              </div>
+              {/* Best / least sellers + profit per item */}
+              <div className="grid md:grid-cols-2 gap-3">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-bold">{ar ? 'الأكثر مبيعاً' : 'Best sellers'}</div>
+                  {managerData.bestSellers.map((s) => (
+                    <div key={s.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800"><span>{s.name_ar} × {s.qty_sold}</span><b>{fmtMoney(s.revenue, cur)} • {ar ? 'ربح' : 'profit'} {fmtMoney(s.profit, cur)}</b></div>
+                  ))}
+                  {managerData.bestSellers.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
+                </div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-bold">{ar ? 'الأقل مبيعاً' : 'Least sellers'}</div>
+                  {managerData.leastSellers.map((s) => (
+                    <div key={s.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800"><span>{s.name_ar} × {s.qty_sold}</span><b>{fmtMoney(s.revenue, cur)} • {ar ? 'ربح' : 'profit'} {fmtMoney(s.profit, cur)}</b></div>
+                  ))}
+                  {managerData.leastSellers.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
+                </div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                <div className="font-bold">{ar ? 'الربح لكل صنف' : 'Profit per item'}</div>
+                <div className="overflow-x-auto"><table className="w-full">
+                  <thead><tr className="text-start text-slate-500 border-b"><th className="p-1.5 text-start">{ar ? 'الصنف' : 'Item'}</th><th className="p-1.5 text-end">{ar ? 'مباع' : 'Sold'}</th><th className="p-1.5 text-end">{ar ? 'الإيراد' : 'Revenue'}</th><th className="p-1.5 text-end">{ar ? 'التكلفة' : 'Cost'}</th><th className="p-1.5 text-end">{ar ? 'الربح' : 'Profit'}</th><th className="p-1.5 text-end">{ar ? 'الهامش' : 'Margin'}</th></tr></thead>
+                  <tbody>
+                    {managerData.profitPerItem.map((s) => (
+                      <tr key={s.id} className="border-b last:border-0">
+                        <td className="p-1.5 font-bold">{s.name_ar}</td><td className="p-1.5 text-end">{s.qty_sold}</td>
+                        <td className="p-1.5 text-end">{fmtMoney(s.revenue, cur)}</td><td className="p-1.5 text-end">{fmtMoney(s.cost, cur)}</td>
+                        <td className={`p-1.5 text-end font-bold ${s.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(s.profit, cur)}</td>
+                        <td className="p-1.5 text-end">{s.margin}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table></div>
+                {managerData.profitPerItem.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
+              </div>
+            </>
+          )}
         </div>
       ) : (
         /* Archive tab: closed room cards + paid walk-in orders. Never deleted. */
@@ -966,6 +1734,274 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
           )}
         </div>
+      )}
+
+      {cardDetails && (
+        <PopupModal
+          title={`${ar ? 'تفاصيل بطاقة الغرفة' : 'Room Card Details'} — ${cardDetails.rooms.join('، ')} • ${cardDetails.guestNameAr}`}
+          onClose={() => setCardDetails(null)}
+        >
+          <div className="space-y-3">
+            <div className="text-slate-500">{cardDetails.bookingNumber}{cardDetails.inHouse ? '' : (ar ? ' • غادر الفندق' : ' • Checked out')}</div>
+            {/* Buffet lines only: what was ordered, how much, paid vs
+                remaining FOR THE BUFFET ALONE — never lumped with the
+                room's total folio. */}
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 space-y-1">
+              <div className="font-extrabold">{ar ? 'سطور البوفيه (بوفيه فقط)' : 'Buffet lines (buffet only)'}</div>
+              {cardDetails.buffetLines.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد سطور بوفيه على هذه البطاقة' : 'No buffet lines on this card'}</div>}
+              {cardDetails.buffetLines.map((l, i) => (
+                <div key={`${l.orderId}-${i}`} className="flex justify-between">
+                  <span>{ar ? l.itemNameAr : l.itemNameEn} × {l.quantity} <span className="text-slate-500">({l.orderNumber} • {l.orderDate})</span></span>
+                  <b>{fmtMoney(l.lineTotal, cur)}</b>
+                </div>
+              ))}
+              <div className="flex justify-between pt-1 border-t"><span>{ar ? 'إجمالي البوفيه' : 'Buffet subtotal'}</span><b>{fmtMoney(cardDetails.buffetSubtotal, cur)}</b></div>
+              {cardDetails.buffetDiscount > 0 && <div className="flex justify-between"><span>{ar ? 'خصم البوفيه' : 'Buffet discount'}</span><b>{fmtMoney(cardDetails.buffetDiscount, cur)}</b></div>}
+              {cardDetails.buffetTax > 0 && <div className="flex justify-between"><span>{ar ? 'ضريبة البوفيه' : 'Buffet tax'}</span><b>{fmtMoney(cardDetails.buffetTax, cur)}</b></div>}
+              <div className="flex justify-between"><span>{ar ? 'مدفوع (بوفيه)' : 'Paid (buffet)'}</span><b className="text-emerald-600">{fmtMoney(cardDetails.paid, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'متبقي البوفيه' : 'Buffet remaining'}</span><b className="text-red-600">{fmtMoney(Math.max(cardDetails.buffetSubtotal - cardDetails.buffetDiscount + cardDetails.buffetTax - cardDetails.paid, 0), cur)}</b></div>
+            </div>
+            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+              <div className="font-bold">{ar ? 'إجمالي الفاتورة الكاملة (غرفة + خدمات)' : 'Full invoice total (room + services)'}</div>
+              <div className="flex justify-between"><span>{ar ? 'إجمالي الفاتورة' : 'Invoice total'}</span><b>{fmtMoney(cardDetails.fbTotal, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'المتبقي على الفوليو' : 'Folio due'}</span><b>{fmtMoney(cardDetails.folioDue, cur)}</b></div>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => { setCardDetails(null); openOrderFor(cardDetails); }} className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'طلب جديد' : 'New Order'}</button>
+              <button onClick={() => setCardDetails(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إغلاق' : 'Close'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {menuModal && (
+        <PopupModal title={menuModal.item ? (ar ? 'تعديل صنف' : 'Edit Item') : (ar ? 'إضافة صنف جديد' : 'Add Menu Item')} onClose={() => setMenuModal(null)}>
+          <div className="space-y-2">
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الكود (للباركود)' : 'Code (barcode)'}</span>
+              <input value={menuForm.code} onChange={(e) => setMenuForm({ ...menuForm, code: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" placeholder="FB-TEA" /></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الاسم بالعربي' : 'Arabic name'}</span>
+              <input value={menuForm.nameAr} onChange={(e) => setMenuForm({ ...menuForm, nameAr: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الاسم بالإنجليزي' : 'English name'}</span>
+              <input value={menuForm.nameEn} onChange={(e) => setMenuForm({ ...menuForm, nameEn: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'النوع' : 'Type'}</span>
+                <select value={menuForm.itemType} onChange={(e) => setMenuForm({ ...menuForm, itemType: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                  <option value="RECIPE">{ar ? 'وصفة (ليه وصفة)' : 'Recipe'}</option>
+                  <option value="STOCK">{ar ? 'مخزني (جاهز)' : 'Stocked (ready)'}</option>
+                  <option value="NON_STOCK">{ar ? 'غير مخزني (شراء خارجي)' : 'Non-stock (outside purchase)'}</option>
+                </select></label>
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'الفئة' : 'Category'}</span>
+                <select value={menuForm.categoryId} onChange={(e) => setMenuForm({ ...menuForm, categoryId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                  <option value="">{ar ? 'بدون فئة' : 'No category'}</option>
+                  {categories.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en}</option>)}
+                </select></label>
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'سعر البيع' : 'Sale price'}</span>
+                <input type="number" min="0" value={menuForm.salePrice} onChange={(e) => setMenuForm({ ...menuForm, salePrice: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'سعر التكلفة' : 'Cost price'}</span>
+                <input type="number" min="0" value={menuForm.costPrice} onChange={(e) => setMenuForm({ ...menuForm, costPrice: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            </div>
+            {menuForm.itemType === 'STOCK' && (
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block"><span className="font-bold block mb-1">{ar ? 'الخامة المخزنية المرتبطة' : 'Linked stock item'}</span>
+                  <select value={menuForm.inventoryItemId} onChange={(e) => setMenuForm({ ...menuForm, inventoryItemId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                    <option value="">{ar ? 'اختار الخامة' : 'Choose stock item'}</option>
+                    {stockItems.map((s) => <option key={s.id} value={s.id}>{s.name_ar} ({s.uom})</option>)}
+                  </select></label>
+                <label className="block"><span className="font-bold block mb-1">{ar ? 'الكمية المخصومة لكل عملية بيع' : 'Qty deducted per sale'}</span>
+                  <input type="number" min="0" step="0.01" value={menuForm.stockQtyPerSale} onChange={(e) => setMenuForm({ ...menuForm, stockQtyPerSale: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+              </div>
+            )}
+            {menuForm.itemType === 'RECIPE' && <p className="text-slate-500">{ar ? 'بعد الحفظ، عدّل الوصفة من زر «الوصفة» — التكلفة تُحسب تلقائياً من المكونات.' : 'After saving, edit the recipe from the Recipe button — cost is computed from ingredients automatically.'}</p>}
+            {menuForm.itemType === 'NON_STOCK' && <p className="text-slate-500">{ar ? 'صنف غير مخزني: لا خصم مخزني عند البيع. سجّل دفع المطعم الخارجي من زر «شراء خارجي» في تبويب الأصناف.' : 'Non-stock item: no stock deduction at sale. Record the outside-restaurant payment from the Buy outside button in the Menu tab.'}</p>}
+            <div className="flex gap-2">
+              <button onClick={saveMenuItem} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'حفظ الصنف' : 'Save Item'}</button>
+              <button onClick={() => setMenuModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {recipeModal && (
+        <PopupModal title={`${ar ? 'وصفة' : 'Recipe'} — ${recipeModal.item.name_ar}`} onClose={() => setRecipeModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">{ar ? 'كل مكون يُخصم من المخزن عند البيع. التكلفة تُحسب تلقائياً من تكلفة المكونات.' : 'Each ingredient is deducted from stock at sale. Cost is computed from ingredient costs automatically.'}</p>
+            {recipeRows.map((r, i) => (
+              <div key={i} className="flex gap-2">
+                <select value={r.inventoryItemId} onChange={(e) => setRecipeRows(recipeRows.map((x, j) => j === i ? { ...x, inventoryItemId: e.target.value } : x))} className="flex-1 px-2 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                  <option value="">{ar ? 'اختار المكون' : 'Choose ingredient'}</option>
+                  {stockItems.map((s) => <option key={s.id} value={s.id}>{s.name_ar} ({s.uom}) — {fmtMoney(s.avg_cost, cur)}/{s.uom}</option>)}
+                </select>
+                <input type="number" min="0" step="0.01" value={r.quantity} onChange={(e) => setRecipeRows(recipeRows.map((x, j) => j === i ? { ...x, quantity: e.target.value } : x))} placeholder={ar ? 'الكمية' : 'Qty'} className="w-20 px-2 py-2 rounded-lg border bg-white dark:bg-slate-800" />
+                <button onClick={() => setRecipeRows(recipeRows.filter((_, j) => j !== i))} className="px-2 rounded-lg border text-red-600 font-bold">×</button>
+              </div>
+            ))}
+            <button onClick={() => setRecipeRows([...recipeRows, { inventoryItemId: '', quantity: '' }])} className="px-3 py-1.5 rounded-lg border font-bold">+ {ar ? 'إضافة مكون' : 'Add ingredient'}</button>
+            <div className="flex gap-2">
+              <button onClick={saveRecipe} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'حفظ الوصفة' : 'Save Recipe'}</button>
+              <button onClick={() => setRecipeModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {stockModal && (
+        <PopupModal title={`${ar ? 'حركة مخزنية' : 'Stock Movement'} — ${stockModal.item.name_ar}`} onClose={() => setStockModal(null)}>
+          <div className="space-y-2">
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الموقع' : 'Location'}</span>
+              <select value={stockForm.warehouseId} onChange={(e) => setStockForm({ ...stockForm, warehouseId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name_ar} ({w.code})</option>)}
+              </select></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'نوع الحركة' : 'Movement type'}</span>
+              <select value={stockForm.movementType} onChange={(e) => setStockForm({ ...stockForm, movementType: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                <option value="RECEIPT">{ar ? 'استلام (شراء)' : 'Receipt (purchase)'}</option>
+                <option value="ISSUE">{ar ? 'صرف' : 'Issue'}</option>
+                <option value="ADJUSTMENT">{ar ? 'تسوية (زيادة/نقص)' : 'Adjustment'}</option>
+                <option value="WASTE">{ar ? 'هالك / تالف / منتهي' : 'Waste / spoiled / expired'}</option>
+              </select></label>
+            {stockForm.movementType === 'RECEIPT' && stockModal.item.pack_size > 1 && (
+              <label className="block"><span className="font-bold block mb-1">{ar ? `عدد الباكيتات (${stockModal.item.pack_size} ${stockModal.item.pack_unit || 'وحدة'} للباكيت)` : `Packs (${stockModal.item.pack_size} ${stockModal.item.pack_unit || 'units'} per pack)`}</span>
+                <input type="number" min="0" value={stockPacks} onChange={(e) => { setStockPacks(e.target.value); setStockForm({ ...stockForm, quantity: String((Number(e.target.value) || 0) * stockModal.item.pack_size) }); }} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" placeholder="0" /></label>
+            )}
+            <label className="block"><span className="font-bold block mb-1">{ar ? `الكمية (${stockModal.item.uom})` : `Quantity (${stockModal.item.uom})`}</span>
+              <input type="number" step="0.01" value={stockForm.quantity} onChange={(e) => setStockForm({ ...stockForm, quantity: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            {stockForm.movementType === 'RECEIPT' && (
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'تكلفة الوحدة عند الشراء' : 'Unit cost at purchase'}</span>
+                <input type="number" min="0" step="0.01" value={stockForm.unitCost} onChange={(e) => setStockForm({ ...stockForm, unitCost: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            )}
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'السبب / ملاحظات' : 'Reason / notes'}</span>
+              <input value={stockForm.notes} onChange={(e) => setStockForm({ ...stockForm, notes: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" placeholder={stockForm.movementType === 'WASTE' ? (ar ? 'مثال: منتهي الصلاحية / تالف' : 'e.g. expired / damaged') : ''} /></label>
+            <div className="flex gap-2">
+              <button onClick={() => saveStockMovement(stockForm.movementType as 'RECEIPT' | 'ISSUE' | 'ADJUSTMENT' | 'WASTE')} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسجيل الحركة' : 'Record Movement'}</button>
+              <button onClick={() => setStockModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {staffPayModal && (
+        <PopupModal title={`${ar ? 'تحصيل من موظف' : 'Collect from Staff'} — ${staffPayModal.acc.full_name}`} onClose={() => setStaffPayModal(null)}>
+          <div className="space-y-2">
+            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b>{fmtMoney(staffPayModal.acc.remaining, cur)}</b></div>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'المبلغ' : 'Amount'}</span>
+              <input type="number" min="0" value={staffPayForm.amount} onChange={(e) => setStaffPayForm({ ...staffPayForm, amount: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'الخزينة' : 'Cash box'}</span>
+              <select value={staffPayForm.cashBoxId} onChange={(e) => setStaffPayForm({ ...staffPayForm, cashBoxId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+              </select></label>
+            <div className="flex gap-2">
+              <button onClick={saveStaffPay} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold">{ar ? 'تأكيد التحصيل' : 'Confirm Collection'}</button>
+              <button onClick={() => setStaffPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {transferModal && (
+        <PopupModal title={`${ar ? 'نقل مخزون بين موقعين' : 'Transfer Stock Between Locations'} — ${transferModal.item.name_ar}`} onClose={() => setTransferModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">{ar ? 'نقلة واحدة بسيطة: من موقع إلى موقع بالوحدة الأساسية (مثلاً كانز). لا عملية معقدة.' : 'One simple transfer: from one location to another in base units (e.g. cans). No complex process.'}</p>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'من' : 'From'}</span>
+              <select value={transferForm.fromWarehouseId} onChange={(e) => setTransferForm({ ...transferForm, fromWarehouseId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                <option value="">{ar ? 'اختار الموقع' : 'Choose location'}</option>
+                {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name_ar} ({w.code}) — {transferModal.item.locations.find((l) => l.warehouse_id === w.id)?.quantity ?? 0} {transferModal.item.uom}</option>)}
+              </select></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'إلى' : 'To'}</span>
+              <select value={transferForm.toWarehouseId} onChange={(e) => setTransferForm({ ...transferForm, toWarehouseId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                <option value="">{ar ? 'اختار الموقع' : 'Choose location'}</option>
+                {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name_ar} ({w.code}) — {transferModal.item.locations.find((l) => l.warehouse_id === w.id)?.quantity ?? 0} {transferModal.item.uom}</option>)}
+              </select></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? `الكمية (${transferModal.item.uom})` : `Quantity (${transferModal.item.uom})`}</span>
+              <input type="number" min="0" step="0.01" value={transferForm.quantity} onChange={(e) => setTransferForm({ ...transferForm, quantity: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <div className="flex gap-2">
+              <button onClick={saveTransfer} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تأكيد النقل' : 'Confirm Transfer'}</button>
+              <button onClick={() => setTransferModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {countModal && (
+        <PopupModal title={`${ar ? 'جرد سريع' : 'Quick Stock Count'} — ${countModal.item.name_ar}`} onClose={() => setCountModal(null)}>
+          <div className="space-y-2">
+            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+              <div className="flex justify-between"><span>{ar ? 'الموقع' : 'Location'}</span><b>{warehouses.find((w) => w.id === countModal.warehouseId)?.name_ar || ''}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'رصيد النظام' : 'System stock'}</span><b>{countModal.item.locations.find((l) => l.warehouse_id === countModal.warehouseId)?.quantity ?? 0} {countModal.item.uom}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'الفرق' : 'Difference'}</span><b className={(Number(countQty || 0) - (countModal.item.locations.find((l) => l.warehouse_id === countModal.warehouseId)?.quantity ?? 0)) === 0 ? '' : 'text-red-600'}>{Number(countQty || 0) - (countModal.item.locations.find((l) => l.warehouse_id === countModal.warehouseId)?.quantity ?? 0)}</b></div>
+            </div>
+            <label className="block"><span className="font-bold block mb-1">{ar ? `الكمية الفعلية المعدودة (${countModal.item.uom})` : `Actual counted quantity (${countModal.item.uom})`}</span>
+              <input type="number" min="0" step="0.01" value={countQty} onChange={(e) => setCountQty(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <p className="text-slate-500">{ar ? 'تطبيق الفرق على المخزون يحتاج اعتماد مدير — الجرد يُسجَّل بانتظار الاعتماد إن لم تكن مديراً.' : 'Applying the difference needs a manager — the count is filed pending approval if you are not a manager.'}</p>
+            <div className="flex gap-2">
+              <button onClick={saveStockCount} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسجيل الجرد' : 'File Count'}</button>
+              <button onClick={() => setCountModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {extPurchaseModal && (
+        <PopupModal title={`${ar ? 'شراء خارجي من مطعم' : 'Outside-Restaurant Purchase'} — ${extPurchaseModal.item.name_ar}`} onClose={() => setExtPurchaseModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">{ar ? 'الوجبة تُشترى من مطعم خارجي: الكاشير يدفع من الخزينة التي معه، ثم تُباع بربح. المبلغ يُسجَّل كمصروف مشتريات خارجية ويُحدَّث سعر التكلفة.' : 'The meal is bought from an outside restaurant: the cashier pays from the till, then sells it with a profit. The payment is recorded as an outside-purchase expense and the cost price is updated.'}</p>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'البيان' : 'Description'}</span>
+              <input value={extPurchaseForm.description} onChange={(e) => setExtPurchaseForm({ ...extPurchaseForm, description: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'اسم المطعم / المورد' : 'Restaurant / supplier'}</span>
+              <input value={extPurchaseForm.supplierName} onChange={(e) => setExtPurchaseForm({ ...extPurchaseForm, supplierName: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'الكمية' : 'Quantity'}</span>
+                <input type="number" min="1" value={extPurchaseForm.quantity} onChange={(e) => setExtPurchaseForm({ ...extPurchaseForm, quantity: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+              <label className="block"><span className="font-bold block mb-1">{ar ? 'سعر الشراء للوحدة (ج.م)' : 'Unit purchase price (EGP)'}</span>
+                <input type="number" min="0" value={extPurchaseForm.unitCost} onChange={(e) => setExtPurchaseForm({ ...extPurchaseForm, unitCost: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
+            </div>
+            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex justify-between">
+              <span>{ar ? 'الربح المتوقع عند البيع' : 'Expected profit at sale'}</span>
+              <b className={extPurchaseModal.item.sale_price - (Number(extPurchaseForm.unitCost) || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'}>
+                {fmtMoney((extPurchaseModal.item.sale_price - (Number(extPurchaseForm.unitCost) || 0)) * (Number(extPurchaseForm.quantity) || 1), cur)}
+              </b>
+            </div>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'تُدفع من خزينة' : 'Paid from cash box'}</span>
+              <select value={cashBoxId ?? ''} onChange={(e) => setCashBoxId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {cashBoxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar} ({b.code})</option>)}
+              </select></label>
+            <div className="flex gap-2">
+              <button onClick={saveExtPurchase} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسجيل الدفع للمطعم' : 'Record Payment to Restaurant'}</button>
+              <button onClick={() => setExtPurchaseModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {shiftModal && (
+        <PopupModal title={shiftModal.kind === 'open' ? (ar ? 'فتح وردية بوفيه' : 'Open Buffet Shift') : (ar ? 'إغلاق وردية البوفيه' : 'Close Buffet Shift')} onClose={() => setShiftModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">
+              {shiftModal.kind === 'open'
+                ? (ar ? 'عدّ النقدية الموجودة في الدرج الآن واكتبها — ستُقارن بها مبيعات الوردية عند الإغلاق.' : 'Count the cash in the drawer now and write it — shift sales will be compared against it at close.')
+                : (ar ? 'عدّ النقدية في الدرج الآن — المتوقع = نقدية الافتتاح + مبيعات الوردية النقدية، والفرق يظهر عجزاً أو زيادة.' : 'Count the drawer cash now — expected = opening cash + cash sales during the shift, and the difference shows as shortage or overage.')}
+            </p>
+            <label className="block"><span className="font-bold block mb-1">{shiftModal.kind === 'open' ? (ar ? 'النقدية في الدرج عند الفتح' : 'النقدية المعدودة في الدرج الآن') : (ar ? 'Cash in drawer' : 'Cash in drawer')}</span>
+              <input type="number" min="0" value={shiftCash} onChange={(e) => setShiftCash(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" placeholder="0" /></label>
+            <div className="flex gap-2">
+              <button onClick={saveShift} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold">{shiftModal.kind === 'open' ? (ar ? 'فتح الوردية' : 'Open Shift') : (ar ? 'إغلاق الوردية' : 'Close Shift')}</button>
+              <button onClick={() => setShiftModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
+      )}
+
+      {voidModal && (
+        <PopupModal title={`${ar ? 'إلغاء طلب بوفيه' : 'Void Buffet Order'} — ${voidModal.order.order_number}`} onClose={() => setVoidModal(null)}>
+          <div className="space-y-2">
+            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex justify-between"><span>{ar ? 'قيمة الطلب' : 'Order total'}</span><b>{fmtMoney(voidModal.order.total_amount, cur)}</b></div>
+            <p className="text-slate-500">{ar ? 'الإلغاء يعكس القيد المحاسبي ويرجع المخزون المخصوم ويزيل الطلب من الفاتورة. الإلغاء يحتاج مديراً وسبباً — ويُسجَّل في سجل العمليات.' : 'Voiding reverses the journal entry, restores deducted stock and removes the order from the folio. Voiding needs a manager and a reason — and is recorded in the operations log.'}</p>
+            <label className="block"><span className="font-bold block mb-1">{ar ? 'سبب الإلغاء (إجباري)' : 'Void reason (required)'}</span>
+              <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" placeholder={ar ? 'مثال: طلب خاطئ / العميل غادر' : 'e.g. wrong order / guest left'} /></label>
+            <div className="flex gap-2">
+              <button onClick={saveVoid} className="flex-1 py-2 rounded-lg bg-red-600 text-white font-bold">{ar ? 'تأكيد الإلغاء' : 'Confirm Void'}</button>
+              <button onClick={() => setVoidModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
       )}
 
       {cardModal && (
