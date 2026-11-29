@@ -319,16 +319,51 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [auditLogs, setAuditLogs] = useState<Array<{ id: number; username: string; action: string; entity_type: string; entity_id: string; created_at: string }>>([]);
   const [backups, setBackups] = useState<Array<{ id: number; file_name: string; size_bytes: number; created_at: string }>>([]);
   const [msg, setMsg] = useState('');
+  // ===== Editable roles & permissions (migration 012): the MANAGER
+  // decides who can do what — permissions are NOT hard-coded. The
+  // manager role (HOTEL_MANAGER) has ALL permissions open by default.
+  type RolePerm = { id: number; code: string; name_ar: string; name_en: string; permissionIds: number[] };
+  type PermRow = { id: number; code: string; name_ar: string; name_en: string; module: string };
+  const [roles, setRoles] = useState<RolePerm[]>([]);
+  const [permissions, setPermissions] = useState<PermRow[]>([]);
+  const [permEdits, setPermEdits] = useState<Record<number, number[]>>({});
+  const [savingRole, setSavingRole] = useState<number | null>(null);
 
   const load = async () => {
-    const [uRes, aRes, bRes] = await Promise.all([
+    const [uRes, aRes, bRes, rRes] = await Promise.all([
       apiFetch<{ users: typeof users }>('/api/admin/users').catch(() => ({ users: [] })),
       apiFetch<{ logs: typeof auditLogs }>('/api/admin/audit-logs').catch(() => ({ logs: [] })),
-      apiFetch<{ backups: typeof backups }>('/api/admin/backups').catch(() => ({ backups: [] }))
+      apiFetch<{ backups: typeof backups }>('/api/admin/backups').catch(() => ({ backups: [] })),
+      apiFetch<{ roles: RolePerm[]; permissions: PermRow[] }>('/api/admin/roles').catch(() => ({ roles: [], permissions: [] }))
     ]);
     setUsers(uRes.users);
     setAuditLogs(aRes.logs);
     setBackups(bRes.backups);
+    setRoles(rRes.roles);
+    setPermissions(rRes.permissions);
+    setPermEdits(Object.fromEntries(rRes.roles.map((r) => [r.id, [...r.permissionIds]])));
+  };
+
+  const togglePerm = (roleId: number, permId: number) => {
+    setPermEdits((prev) => {
+      const cur = prev[roleId] || [];
+      return { ...prev, [roleId]: cur.includes(permId) ? cur.filter((x) => x !== permId) : [...cur, permId] };
+    });
+  };
+  const saveRolePerms = async (roleId: number) => {
+    setSavingRole(roleId);
+    try {
+      const r = await apiFetch<{ permissionCount: number }>(`/api/admin/roles/${roleId}/permissions`, {
+        method: 'PUT',
+        body: JSON.stringify({ permissionIds: permEdits[roleId] || [] })
+      });
+      setMsg(`${lang === 'ar' ? 'تم حفظ صلاحيات الدور — عدد الصلاحيات:' : 'Role permissions saved — count:'} ${r.permissionCount}`);
+      await load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    } finally {
+      setSavingRole(null);
+    }
   };
 
   useEffect(() => {
@@ -369,6 +404,51 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             </tbody>
           </table>
         </div>
+
+        {/* ===== Roles & permissions editor (manager decides) ===== */}
+        {roles.length > 0 && (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 space-y-3 lg:col-span-2">
+            <div className="font-bold text-xs">
+              {lang === 'ar' ? 'صلاحيات الأدوار — يحددها المدير (مدير الفندق لديه كل الصلاحيات افتراضياً)' : 'Role Permissions — decided by the manager (Hotel Manager has all permissions by default)'}
+            </div>
+            {roles.map((role) => {
+              const edited = permEdits[role.id] || [];
+              const dirty = JSON.stringify([...edited].sort((a, b) => a - b)) !== JSON.stringify([...role.permissionIds].sort((a, b) => a - b));
+              const modules = [...new Set(permissions.map((p) => p.module))];
+              return (
+                <div key={role.id} className="border rounded-xl p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold text-sm">
+                      {lang === 'ar' ? role.name_ar : role.name_en} <span className="text-slate-500 font-normal">({role.code}) — {edited.length} {lang === 'ar' ? 'صلاحية' : 'permissions'}</span>
+                    </div>
+                    <button
+                      onClick={() => saveRolePerms(role.id)}
+                      disabled={!dirty || savingRole === role.id}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold disabled:opacity-40"
+                    >
+                      {savingRole === role.id ? (lang === 'ar' ? 'جاري الحفظ…' : 'Saving…') : (lang === 'ar' ? 'حفظ صلاحيات الدور' : 'Save Role Permissions')}
+                    </button>
+                  </div>
+                  <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-2 text-xs">
+                    {modules.map((mod) => (
+                      <div key={mod} className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2 space-y-1">
+                        <div className="font-bold text-slate-500">{mod}</div>
+                        {permissions
+                          .filter((p) => p.module === mod)
+                          .map((p) => (
+                            <label key={p.id} className="flex items-center gap-1.5 cursor-pointer">
+                              <input type="checkbox" checked={edited.includes(p.id)} onChange={() => togglePerm(role.id, p.id)} className="w-4 h-4" />
+                              <span>{lang === 'ar' ? p.name_ar : p.name_en} <span className="text-slate-400">({p.code})</span></span>
+                            </label>
+                          ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
           <div className="p-3 border-b font-bold text-xs">{lang === 'ar' ? 'سجل التدقيق (Audit Log) والنسخ الاحتياطية' : 'Audit Log & Backups'}</div>
