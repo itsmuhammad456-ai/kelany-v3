@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Users, Plus, GitMerge, MessageSquarePlus } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 interface GuestRow {
   id: number;
@@ -20,6 +21,10 @@ interface GuestRow {
 export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number }> = ({ lang, user, refreshSignal }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
+  // No scrolling: 10 guests per page, numbered pages.
+  const guestsPerPage = useViewportPerPage(10, 8, 6);
+  const guestsPager = usePagination(guests.length, guestsPerPage, q);
+  const pageGuests = paginate(guests, guestsPager.page, guestsPerPage);
   const [selected, setSelected] = useState<{ guest: GuestRow; stays: Array<{ id: number; booking_number: string; room_number: string; check_in_date: string; check_out_date: string; status: string }>; notes: Array<{ id: number; note_type: string; title: string; details: string; created_at: string }>; payments: Array<{ id: number; payment_number: string; amount: number; status: string }> } | null>(null);
 
   const [fullNameAr, setFullNameAr] = useState('');
@@ -97,7 +102,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   };
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Users className="w-5 h-5 text-amber-500" />
@@ -138,7 +143,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {guests.map((g) => (
+              {pageGuests.map((g) => (
                 <tr key={g.id} onClick={() => openDetail(g.id)} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="p-2.5 font-mono font-bold">{g.guest_code}</td>
                   <td className="p-2.5 font-semibold">{g.full_name_ar || g.full_name}</td>
@@ -149,6 +154,9 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               ))}
             </tbody>
           </table>
+          <div className="p-2 border-t border-slate-200 dark:border-slate-800">
+            <Pagination page={guestsPager.page} totalPages={guestsPager.totalPages} onPage={guestsPager.setPage} total={guests.length} perPage={guestsPerPage} lang={lang} />
+          </div>
         </div>
 
         {selected && (
