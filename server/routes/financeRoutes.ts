@@ -287,8 +287,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
         cash_box_id, container_id, payment_method, amount, currency, original_amount, exchange_rate,
         exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
         amount_booking_currency, booking_currency,
-        status, gateway_status, gateway_reference, notes, recorded_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+        status, gateway_status, gateway_reference, notes, recorded_by, pos_order_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -315,7 +315,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       String(b.paymentMethod || 'CASH') === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
       String(b.gatewayReference || ''),
       notes,
-      user.id
+      user.id,
+      b.posOrderId ? Number(b.posOrderId) : null
     );
 
   const paymentId = Number(ins.lastInsertRowid);
