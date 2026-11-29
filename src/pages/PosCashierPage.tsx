@@ -251,6 +251,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [discountReasons, setDiscountReasons] = useState<Record<string, string>>({});
   const [cardFilter, setCardFilter] = useState<'ALL' | 'ACTIVE' | 'PAID' | 'UNCOLLECTED'>('ALL');
   const [cardsView, setCardsView] = useState<'guests' | 'credit'>('guests');
+  // Archive sub-view (room cards / walk-ins / credit) + menu-tab search.
+  const [archiveView, setArchiveView] = useState<'rooms' | 'walkin' | 'credit'>('rooms');
+  const [menuSearch, setMenuSearch] = useState('');
   const [beepMuted, setBeepMuted] = useState(() => {
     try { return localStorage.getItem(BEEP_MUTED_KEY) === '1'; } catch { return false; }
   });
@@ -503,6 +506,46 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     const q = search.trim().toLowerCase();
     return it.name_ar.includes(search.trim()) || it.name_en.toLowerCase().includes(q) || (it.code || '').toLowerCase().includes(q);
   });
+
+  // Numbered pagination for EVERY list in the buffet (house rule: no
+  // scrolling — each list shows a fixed page + filter). Before this fix
+  // only the Cards tab was paginated; the cashier grid, menu/stock/log
+  // tables, staff grid, archive and manager lists all rendered in full
+  // inside a fixed-height page and were clipped below the fold on
+  // desktop, so whole sections looked "missing".
+  const itemsPerPage = useViewportPerPage(12, 9, 6);
+  const itemsPager = usePagination(filteredMenu.length, itemsPerPage, `${categoryFilter}|${mealFilter}|${search}`);
+  const pageMenu = paginate(filteredMenu, itemsPager.page, itemsPerPage);
+  const filteredManageItems = menuSearch.trim()
+    ? manageItems.filter((m) => (m.name_ar || '').includes(menuSearch.trim()) || (m.name_en || '').toLowerCase().includes(menuSearch.trim().toLowerCase()) || (m.code || '').toLowerCase().includes(menuSearch.trim().toLowerCase()))
+    : manageItems;
+  const menuRowsPerPage = useViewportPerPage(10, 8, 6);
+  const menuPager = usePagination(filteredManageItems.length, menuRowsPerPage, `${tab}|${menuSearch}`);
+  const pageManageItems = paginate(filteredManageItems, menuPager.page, menuRowsPerPage);
+  const stockRowsPerPage = useViewportPerPage(6, 6, 4);
+  const stockPager = usePagination(stockItems.length, stockRowsPerPage, tab);
+  const pageStockItems = paginate(stockItems, stockPager.page, stockRowsPerPage);
+  const countsPager = usePagination(stockCounts.length, 4, tab);
+  const pageStockCounts = paginate(stockCounts, countsPager.page, 4);
+  const staffPerPage = useViewportPerPage(6, 6, 4);
+  const staffPager = usePagination(staffAccounts.length, staffPerPage, tab);
+  const pageStaffAccounts = paginate(staffAccounts, staffPager.page, staffPerPage);
+  const logRowsPerPage = useViewportPerPage(10, 8, 6);
+  const logPager = usePagination(logRows.length, logRowsPerPage, tab);
+  const pageLogRows = paginate(logRows, logPager.page, logRowsPerPage);
+  const closedCreditCards = creditCards.filter((c) => c.status === 'CLOSED');
+  const archiveRoomPager = usePagination(archivedCards.length, 2, tab);
+  const pageArchivedCards = paginate(archivedCards, archiveRoomPager.page, 2);
+  const archiveWalkinPager = usePagination(walkInOrders.length, 8, tab);
+  const pageWalkInOrders = paginate(walkInOrders, archiveWalkinPager.page, 8);
+  const archiveCreditPager = usePagination(closedCreditCards.length, 2, tab);
+  const pageClosedCredit = paginate(closedCreditCards, archiveCreditPager.page, 2);
+  const purchaseList = managerData?.purchaseList ?? [];
+  const profitPerItem = managerData?.profitPerItem ?? [];
+  const purchasePager = usePagination(purchaseList.length, 4, tab);
+  const pagePurchaseList = paginate(purchaseList, purchasePager.page, 4);
+  const profitPager = usePagination(profitPerItem.length, 4, tab);
+  const pageProfitPerItem = paginate(profitPerItem, profitPager.page, 4);
 
   const setQty = (menuId: number, qty: number) => {
     const it = menu.find((m) => m.id === menuId);
@@ -1307,10 +1350,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
           </aside>
 
-          {/* ===== Center: item grid ===== */}
+          {/* ===== Center: item grid (paginated — 12/9/6 per device) ===== */}
           <div className="flex-1 min-w-0 order-2">
             <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
-              {filteredMenu.map((it) => {
+              {pageMenu.map((it) => {
                 const inCart = cart[it.id] || 0;
                 const out = it.stock_available !== null && it.stock_available <= 0;
                 return (
@@ -1343,6 +1386,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </div>
               )}
             </div>
+            <Pagination page={itemsPager.page} totalPages={itemsPager.totalPages} onPage={itemsPager.setPage} total={filteredMenu.length} perPage={itemsPerPage} lang={lang} />
 
             {/* Room cards strip under the grid — ONLY checked-in guests
                 (eligible for new orders). CONFIRMED-not-arrived and
@@ -1402,8 +1446,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             )}
           </div>
 
-          {/* ===== Left order panel: the room/guest card ===== */}
-          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit order-3">
+          {/* ===== Left order panel: the room/guest card. Capped in height
+              on desktop so a long cart scrolls inside the panel instead of
+              pushing the page off-screen. ===== */}
+          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit lg:max-h-[calc(100dvh-280px)] lg:overflow-y-auto order-3">
             <div className="font-extrabold text-sm flex items-center gap-1.5">
               <ShoppingBag className="w-4 h-4 text-amber-500" />
               {isCredit
@@ -1684,8 +1730,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       ) : tab === 'menu' ? (
         /* ===== Menu & recipes tab ===== */
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="font-extrabold text-sm">{ar ? 'الأصناف والوصفات' : 'Menu & Recipes'}</div>
+            <input
+              value={menuSearch}
+              onChange={(e) => setMenuSearch(e.target.value)}
+              placeholder={ar ? 'ابحث باسم الصنف أو الكود…' : 'Search item name or code…'}
+              className="flex-1 min-w-44 px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs"
+            />
             <button onClick={() => openMenuModal()} className="px-3 py-2 rounded-lg bg-violet-600 text-white text-xs font-bold flex items-center gap-1"><Plus className="w-4 h-4" /> {ar ? 'إضافة صنف' : 'Add item'}</button>
           </div>
           <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
@@ -1698,7 +1750,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 <th className="p-2"></th>
               </tr></thead>
               <tbody>
-                {manageItems.map((m) => (
+                {pageManageItems.map((m) => (
                   <tr key={m.id} className="border-b last:border-0">
                     <td className="p-2 font-bold">{ar ? m.name_ar : m.name_en}<div className="text-slate-500 font-normal">{m.code} • {m.category_name_ar || ''}</div></td>
                     <td className="p-2"><span className={`px-2 py-0.5 rounded-full font-bold ${m.item_type === 'RECIPE' ? 'bg-amber-100 text-amber-800' : m.item_type === 'STOCK' ? 'bg-sky-100 text-sky-800' : 'bg-slate-100 text-slate-700'}`}>
@@ -1724,6 +1776,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </tbody>
             </table>
           </div>
+          <Pagination page={menuPager.page} totalPages={menuPager.totalPages} onPage={menuPager.setPage} total={filteredManageItems.length} perPage={menuRowsPerPage} lang={lang} />
           <p className="text-[11px] text-slate-500">{ar ? 'الأنواع ثلاثة فقط: وصفة (ليه وصفة — زي الشاي والقهوة وعلبة الإفطار)، مخزني (صنف جاهز يُخصم من المخزن)، غير مخزني (وجبة من مطعم خارجي — تُدفع من الخزينة وتُباع بربح).' : 'Exactly three types: Recipe (tea/coffee/breakfast box), Stocked (ready item deducted from stock), Non-stock (outside-restaurant meal — paid from the till, sold with profit).'}</p>
         </div>
       ) : tab === 'stock' ? (
@@ -1739,7 +1792,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 <th className="p-2 text-end">{ar ? 'تكلفة الوحدة' : 'Unit cost'}</th><th className="p-2"></th>
               </tr></thead>
               <tbody>
-                {stockItems.map((s) => (
+                {pageStockItems.map((s) => (
                   <tr key={s.id} className={`border-b last:border-0 ${s.low_stock ? 'bg-red-50 dark:bg-red-900/10' : ''}`}>
                     <td className="p-2 font-bold">{ar ? s.name_ar : s.name_en}<div className="text-slate-500 font-normal">{s.sku}{s.pack_size > 1 ? ` • ${ar ? 'الباكيت' : 'Pack'}: ${s.pack_size} ${s.pack_unit || ''}` : ''}</div></td>
                     <td className="p-2">{s.uom}</td>
@@ -1764,11 +1817,12 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </tbody>
             </table>
           </div>
+          <Pagination page={stockPager.page} totalPages={stockPager.totalPages} onPage={stockPager.setPage} total={stockItems.length} perPage={stockRowsPerPage} lang={lang} />
           <p className="text-[11px] text-slate-500">{ar ? 'النقل بين الثلاجة والمخزن الخارجي نقلة واحدة بسيطة (من → إلى + الكمية بالوحدة الأساسية). الجرد: أدخل الكمية الفعلية المعدودة — يظهر الفرق فوراً، وتطبيق الفرق يحتاج اعتماد مدير.' : 'Fridge ↔ outside storage is one simple transfer (from → to + base units). Count: enter the actual counted quantity — the difference shows at once; applying it needs a manager.'}</p>
           {stockCounts.length > 0 && (
             <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 space-y-2">
               <div className="font-bold">{ar ? 'سجلات الجرد' : 'Stock counts'}</div>
-              {stockCounts.slice(0, 10).map((c) => (
+              {pageStockCounts.map((c) => (
                 <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
                   <span>{c.item_name_ar} • {c.warehouse_name_ar} — {ar ? 'النظام' : 'System'} {c.system_qty} • {ar ? 'المعدود' : 'Counted'} {c.counted_qty} • <b className={c.difference === 0 ? '' : c.difference > 0 ? 'text-emerald-600' : 'text-red-600'}>{ar ? 'الفرق' : 'Diff'} {c.difference}</b> • {c.status}</span>
                   {c.status === 'PENDING' && (
@@ -1779,6 +1833,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   )}
                 </div>
               ))}
+              <Pagination page={countsPager.page} totalPages={countsPager.totalPages} onPage={countsPager.setPage} total={stockCounts.length} perPage={4} lang={lang} />
             </div>
           )}
         </div>
@@ -1805,7 +1860,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
           </div>
           <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {staffAccounts.map((a) => (
+            {pageStaffAccounts.map((a) => (
               <div key={a.id} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div className="font-extrabold text-sm flex items-center gap-1.5"><User className="w-4 h-4 text-violet-500" />{a.full_name}</div>
@@ -1829,6 +1884,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </div>
             ))}
           </div>
+          <Pagination page={staffPager.page} totalPages={staffPager.totalPages} onPage={staffPager.setPage} total={staffAccounts.length} perPage={staffPerPage} lang={lang} />
           {staffAccounts.length === 0 && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'لا توجد حسابات موظفين بعد — طلب موظف على الحساب يفتح حسابه هنا تلقائياً' : 'No staff accounts yet — a staff order on account opens their account here automatically'}</div>}
           <p className="text-[11px] text-slate-500">{ar ? 'حسابات الموظفين منفصلة تماماً عن حسابات النزلاء. الموظف إما يدفع فوراً أو يتراكم عليه ويُخصم آخر الشهر (تحصيل نقدي أو خصم من الراتب بقيد محاسبي متوازن).' : 'Staff accounts are fully separate from guest accounts. Staff either pay at once or accumulate and settle at month end (cash collection or payroll deduction with a balanced journal entry).'}</p>
         </div>
@@ -1895,7 +1951,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 <th className="p-2 text-start">{ar ? 'البيان' : 'Description'}</th><th className="p-2 text-start">{ar ? 'الموظف' : 'Employee'}</th>
               </tr></thead>
               <tbody>
-                {logRows.map((r) => (
+                {pageLogRows.map((r) => (
                   <tr key={r.id} className="border-b last:border-0">
                     <td className="p-2 whitespace-nowrap">{r.log_date}</td>
                     <td className="p-2"><span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{r.operation_type}</span></td>
@@ -1908,6 +1964,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </tbody>
             </table>
           </div>
+          <Pagination page={logPager.page} totalPages={logPager.totalPages} onPage={logPager.setPage} total={logRows.length} perPage={logRowsPerPage} lang={lang} />
           {logRows.length === 0 && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'لا توجد عمليات بوفيه مسجلة بعد' : 'No buffet operations recorded yet'}</div>}
         </div>
       ) : tab === 'manager' ? (
@@ -1926,6 +1983,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.dueSplit.buffetDue, cur)}</div><div className="text-slate-500">{ar ? 'نزلاء' : 'Guests'} {fmtMoney(managerData.dueSplit.guests, cur)} • {ar ? 'موظفين' : 'Staff'} {fmtMoney(managerData.dueSplit.staff, cur)} • {ar ? 'آجل' : 'Credit'} {fmtMoney(managerData.dueSplit.credit, cur)}</div></div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'هالك اليوم' : 'Waste today'}</div><div className="text-lg font-extrabold text-red-600">{fmtMoney(managerData.wasteToday.amount, cur)}</div><div className="text-slate-500">{managerData.wasteToday.count} {ar ? 'حركة هالك' : 'waste movements'}</div></div>
               </div>
+              {/* Manager dashboard in two columns on desktop (shift + purchase
+                  list on one side, sellers on the other) so the whole
+                  dashboard fits on one screen without scrolling. */}
+              <div className="grid lg:grid-cols-2 gap-3 items-start">
+                <div className="space-y-3">
               {/* Shift: open with drawer cash, close with count vs expected */}
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="font-bold">{ar ? 'الوردية' : 'Shift'}</div>
@@ -1945,16 +2007,18 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               {/* Low stock + ready purchase list */}
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4 text-red-500" /> {ar ? 'تنبيهات المخزون المنخفض وقائمة الشراء الجاهزة' : 'Low-stock alerts & ready purchase list'}</div>
-                {managerData.purchaseList.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد أصناف منخفضة — كل المخزون فوق حد الطلب.' : 'No low items — all stock above reorder level.'}</div>}
-                {managerData.purchaseList.map((p) => (
+                {purchaseList.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد أصناف منخفضة — كل المخزون فوق حد الطلب.' : 'No low items — all stock above reorder level.'}</div>}
+                {pagePurchaseList.map((p) => (
                   <div key={p.item_id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-red-50 dark:bg-red-900/10">
                     <span><b>{p.name_ar}</b> — {ar ? 'المتاح' : 'On hand'} {p.total_qty} {p.uom} • {ar ? 'المطلوب شراؤه' : 'Buy'} <b>{p.to_buy} {p.uom}</b>{p.packs_to_buy > 0 ? ` (${p.packs_to_buy} ${p.pack_unit || (ar ? 'باكيت' : 'pack')})` : ''} • {ar ? 'تكلفة تقديرية' : 'Est. cost'} {fmtMoney(p.est_cost, cur)}</span>
                     <span className="text-slate-500">{ar ? 'الهدف' : 'Target'} {p.target_qty}</span>
                   </div>
                 ))}
+                <Pagination page={purchasePager.page} totalPages={purchasePager.totalPages} onPage={purchasePager.setPage} total={purchaseList.length} perPage={4} lang={lang} />
               </div>
-              {/* Best / least sellers + profit per item */}
-              <div className="grid md:grid-cols-2 gap-3">
+                </div>
+                <div className="space-y-3">
+              {/* Best / least sellers */}
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                   <div className="font-bold">{ar ? 'الأكثر مبيعاً' : 'Best sellers'}</div>
                   {managerData.bestSellers.map((s) => (
@@ -1969,13 +2033,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   ))}
                   {managerData.leastSellers.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
                 </div>
+                </div>
               </div>
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="font-bold">{ar ? 'الربح لكل صنف' : 'Profit per item'}</div>
                 <div className="overflow-x-auto"><table className="w-full">
                   <thead><tr className="text-start text-slate-500 border-b"><th className="p-1.5 text-start">{ar ? 'الصنف' : 'Item'}</th><th className="p-1.5 text-end">{ar ? 'مباع' : 'Sold'}</th><th className="p-1.5 text-end">{ar ? 'الإيراد' : 'Revenue'}</th><th className="p-1.5 text-end">{ar ? 'التكلفة' : 'Cost'}</th><th className="p-1.5 text-end">{ar ? 'الربح' : 'Profit'}</th><th className="p-1.5 text-end">{ar ? 'الهامش' : 'Margin'}</th></tr></thead>
                   <tbody>
-                    {managerData.profitPerItem.map((s) => (
+                    {pageProfitPerItem.map((s) => (
                       <tr key={s.id} className="border-b last:border-0">
                         <td className="p-1.5 font-bold">{s.name_ar}</td><td className="p-1.5 text-end">{s.qty_sold}</td>
                         <td className="p-1.5 text-end">{fmtMoney(s.revenue, cur)}</td><td className="p-1.5 text-end">{fmtMoney(s.cost, cur)}</td>
@@ -1985,20 +2050,45 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                     ))}
                   </tbody>
                 </table></div>
-                {managerData.profitPerItem.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
+                <Pagination page={profitPager.page} totalPages={profitPager.totalPages} onPage={profitPager.setPage} total={profitPerItem.length} perPage={4} lang={lang} />
+                {profitPerItem.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد مبيعات مسجلة بعد' : 'No sales recorded yet'}</div>}
               </div>
             </>
           )}
         </div>
       ) : (
-        /* Archive tab: closed room cards + paid walk-in orders. Never deleted. */
+        /* Archive tab: closed room cards + paid walk-in orders + closed
+           credit cards. Never deleted. Split into sub-views (rooms /
+           walk-ins / credit), each paginated, so the archive fits on one
+           screen without scrolling. */
         <div className="space-y-3">
-          {archivedCards.length === 0 && walkInOrders.length === 0 && creditCards.filter((c) => c.status === 'CLOSED').length === 0 && (
+          <div className="flex gap-2 text-xs font-bold">
+            <button
+              onClick={() => setArchiveView('rooms')}
+              className={`px-3 py-1.5 rounded-full border ${archiveView === 'rooms' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'بطاقات الغرف' : 'Room cards'} ({archivedCards.length})
+            </button>
+            <button
+              onClick={() => setArchiveView('walkin')}
+              className={`px-3 py-1.5 rounded-full border ${archiveView === 'walkin' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'عملاء عامون' : 'Walk-ins'} ({walkInOrders.length})
+            </button>
+            <button
+              onClick={() => setArchiveView('credit')}
+              className={`px-3 py-1.5 rounded-full border ${archiveView === 'credit' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'عملاء آجلون' : 'Credit'} ({closedCreditCards.length})
+            </button>
+          </div>
+          {archiveView === 'rooms' && (<>
+          {archivedCards.length === 0 && (
             <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
-              {ar ? 'لا توجد بطاقات مؤرشفة بعد — البطاقات المغلقة والطلبات المدفوعة تظهر هنا' : 'No archived cards yet — closed cards and paid orders appear here'}
+              {ar ? 'لا توجد بطاقات غرف مؤرشفة بعد — البطاقات المغلقة تظهر هنا' : 'No archived room cards yet — closed cards appear here'}
             </div>
           )}
-          {archivedCards.map((c) => (
+          {pageArchivedCards.map((c) => (
             <div key={c.bookingId} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-bold">
@@ -2025,10 +2115,18 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               ))}
             </div>
           ))}
-          {walkInOrders.length > 0 && (
+          <Pagination page={archiveRoomPager.page} totalPages={archiveRoomPager.totalPages} onPage={archiveRoomPager.setPage} total={archivedCards.length} perPage={2} lang={lang} />
+          </>)}
+          {archiveView === 'walkin' && (<>
+          {walkInOrders.length === 0 && (
+            <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
+              {ar ? 'لا توجد طلبات عملاء عامين مؤرشفة بعد' : 'No archived walk-in orders yet'}
+            </div>
+          )}
+          {pageWalkInOrders.length > 0 && (
             <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
               <div className="font-bold flex items-center gap-1.5"><Receipt className="w-4 h-4 text-amber-500" /> {ar ? 'طلبات العملاء العامين (مدفوعة مباشرة)' : 'Walk-in orders (paid direct)'}</div>
-              {walkInOrders.slice(0, 20).map((o) => (
+              {pageWalkInOrders.map((o) => (
                 <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                   <div className="flex justify-between font-bold">
                     <span>{o.order_number} • {o.created_at}</span>
@@ -2039,8 +2137,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               ))}
             </div>
           )}
+          <Pagination page={archiveWalkinPager.page} totalPages={archiveWalkinPager.totalPages} onPage={archiveWalkinPager.setPage} total={walkInOrders.length} perPage={8} lang={lang} />
+          </>)}
+          {archiveView === 'credit' && (<>
           {/* Closed credit cards: paid in full and archived, never deleted. */}
-          {creditCards.filter((c) => c.status === 'CLOSED').map((c) => (
+          {closedCreditCards.length === 0 && (
+            <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
+              {ar ? 'لا توجد كروت عملاء آجلين مغلقة بعد' : 'No closed credit cards yet'}
+            </div>
+          )}
+          {pageClosedCredit.map((c) => (
             <div key={`credit-${c.id}`} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-bold flex items-center gap-1.5">
@@ -2071,6 +2177,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               )}
             </div>
           ))}
+          <Pagination page={archiveCreditPager.page} totalPages={archiveCreditPager.totalPages} onPage={archiveCreditPager.setPage} total={closedCreditCards.length} perPage={2} lang={lang} />
+          </>)}
         </div>
       )}
 
