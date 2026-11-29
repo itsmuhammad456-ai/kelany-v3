@@ -1,0 +1,244 @@
+import React, { useEffect, useState } from 'react';
+import {
+  BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
+  BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
+  Fingerprint, Download, X, ArrowLeft
+} from 'lucide-react';
+import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
+import { apiFetch } from '../lib/api';
+import { fmtMoney } from '../i18n';
+
+// New home screen — the top bar + big cards replace the sidebar entirely.
+// Every card carries a REAL quick number from live data (no demo numbers).
+interface DashboardData {
+  rooms: { total: number; available: number; occupied: number; reserved: number; dirty: number; cleaning: number; maintenance: number };
+  occupancyRate: number;
+  arrivalsToday: number;
+  departuresToday: number;
+  revenueToday: number;
+  revenueMonth: number;
+  expensesMonth: number;
+  netOperatingMonth: number;
+  receivables: number;
+  pendingPaymentsAmount: number;
+  pendingPaymentsCount: number;
+  pendingApprovalsCount: number;
+  fbSalesMonth: number;
+  laundrySalesMonth: number;
+  toursSalesMonth: number;
+  cashTotal: number;
+  inventoryValue: number;
+  lowStockCount: number;
+  openMaintenance: number;
+}
+
+interface ShiftInfo {
+  id: number; status: string; opened_at: string; opening_cash: number; opened_by_name?: string | null;
+}
+
+interface HomeCard {
+  key: string;
+  route: RouteKey | 'offline';
+  icon: React.ComponentType<{ className?: string }>;
+  tone: string;
+  perm?: string;
+  titleAr: string; titleEn: string;
+  value: string;
+  subAr: string; subEn: string;
+}
+
+interface HomeGroup { labelAr: string; labelEn: string; cards: HomeCard[] }
+
+export const HomePage: React.FC<{
+  lang: Lang;
+  property: HotelProperty | null;
+  user: UserSession;
+  onNavigate: (r: RouteKey) => void;
+  refreshSignal: number;
+  online: boolean;
+  installPrompt: Event | null;
+  onInstallPwa: () => void;
+}> = ({ lang, property, user, onNavigate, refreshSignal, online, installPrompt, onInstallPwa }) => {
+  const ar = lang === 'ar';
+  const cur = property?.currency || 'EGP';
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [shift, setShift] = useState<ShiftInfo | null>(null);
+  const [empCount, setEmpCount] = useState<number | null>(null);
+  const [usersCount, setUsersCount] = useState<number | null>(null);
+  const [offlineOpen, setOfflineOpen] = useState(false);
+
+  useEffect(() => {
+    apiFetch<DashboardData>('/api/dashboard').then(setData).catch(() => undefined);
+    apiFetch<{ shift: ShiftInfo | null }>('/api/fb/shift/current')
+      .then((r) => setShift(r.shift || null))
+      .catch(() => setShift(null));
+    apiFetch<{ employees: Array<unknown> }>('/api/hr/overview')
+      .then((r) => setEmpCount(r.employees?.length ?? null))
+      .catch(() => setEmpCount(null));
+    apiFetch<{ users: Array<unknown> }>('/api/admin/users')
+      .then((r) => setUsersCount(r.users?.length ?? null))
+      .catch(() => setUsersCount(null));
+  }, [refreshSignal]);
+
+  const perms = new Set(user.permissions);
+  const can = (perm?: string) => !perm || perms.has(perm);
+  const canHousekeeping = perms.has('housekeeping.view') || perms.has('maintenance.view');
+  const canAdmin = perms.has('admin.users') || perms.has('admin.settings') || perms.has('admin.audit');
+
+  const d = data;
+  const needCare = (d?.rooms.dirty || 0) + (d?.rooms.cleaning || 0) + (d?.rooms.maintenance || 0);
+  const shiftOpen = shift?.status === 'OPEN';
+
+  const groups: HomeGroup[] = [
+    {
+      labelAr: 'العمليات', labelEn: 'Operations',
+      cards: [
+        { key: 'reservations', route: 'reservations', icon: BookOpen, tone: 'text-blue-600 bg-blue-50 dark:bg-blue-950/50', perm: 'reservations.view', titleAr: 'الحجوزات', titleEn: 'Reservations', value: String(d?.arrivalsToday ?? 0), subAr: 'واصل اليوم', subEn: 'Arrivals today' },
+        { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' }
+      ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
+    },
+    {
+      labelAr: 'المالية', labelEn: 'Finance',
+      cards: [
+        { key: 'accounting', route: 'accounting', icon: Calculator, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'accounting.view', titleAr: 'المحاسبة', titleEn: 'Accounting', value: fmtMoney(d?.revenueMonth || 0, cur), subAr: 'إيراد الشهر', subEn: 'Revenue this month' }
+      ].filter((c) => can(c.perm)) as HomeCard[]
+    },
+    {
+      labelAr: 'الخدمات', labelEn: 'Services',
+      cards: [
+        { key: 'fb', route: 'fb', icon: UtensilsCrossed, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'fb.view', titleAr: 'البوفيه', titleEn: 'Buffet', value: fmtMoney(d?.fbSalesMonth || 0, cur), subAr: 'مبيعات الشهر', subEn: 'Sales this month' },
+        { key: 'laundry', route: 'laundry', icon: Shirt, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'laundry.view', titleAr: 'مغسلة الملابس', titleEn: 'Laundry', value: fmtMoney(d?.laundrySalesMonth || 0, cur), subAr: 'مبيعات الشهر', subEn: 'Sales this month' },
+        { key: 'tours', route: 'tours', icon: Compass, tone: 'text-purple-600 bg-purple-50 dark:bg-purple-950/50', perm: 'tours.view', titleAr: 'الرحلات', titleEn: 'Tours', value: fmtMoney(d?.toursSalesMonth || 0, cur), subAr: 'مبيعات الشهر', subEn: 'Sales this month' }
+      ].filter((c) => can(c.perm)) as HomeCard[]
+    },
+    {
+      labelAr: 'الإدارة', labelEn: 'Management',
+      cards: [
+        { key: 'reports', route: 'reports', icon: BarChart3, tone: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/50', perm: 'reports.view', titleAr: 'التقارير', titleEn: 'Reports', value: fmtMoney(d?.netOperatingMonth || 0, cur), subAr: 'صافي تشغيل الشهر', subEn: 'Net operating / month' },
+        { key: 'rooms', route: 'rooms', icon: BedDouble, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'rooms.view', titleAr: 'المباني والغرف', titleEn: 'Buildings & Rooms', value: `${d?.rooms.occupied ?? 0}/${d?.rooms.total ?? 0}`, subAr: `إشغال ${d?.occupancyRate ?? 0}٪`, subEn: `Occupancy ${d?.occupancyRate ?? 0}%` },
+        { key: 'hr', route: 'hr', icon: UserCog, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', perm: 'hr.view', titleAr: 'الموظفون', titleEn: 'Employees', value: empCount === null ? '—' : String(empCount), subAr: 'موظف', subEn: 'Employees' },
+        { key: 'admin', route: 'admin', icon: Shield, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', titleAr: 'المستخدمون', titleEn: 'Users', value: usersCount === null ? '—' : String(usersCount), subAr: 'حساب مستخدم', subEn: 'User accounts' },
+        { key: 'settings', route: 'settings', icon: Settings, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', perm: 'admin.settings', titleAr: 'الإعدادات', titleEn: 'Settings', value: cur, subAr: 'العملة الأساسية', subEn: 'Base currency' },
+        { key: 'ocr', route: 'ocr', icon: ScanText, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'ocr.scan', titleAr: 'الذكاء المساعد', titleEn: 'AI Assistant', value: 'OCR', subAr: 'مسح بطاقة / جواز', subEn: 'Scan ID / passport' },
+        { key: 'frontdesk', route: 'frontdesk', icon: DoorOpen, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'frontdesk.operate', titleAr: 'مركز الوردية', titleEn: 'Shift Center', value: `${d?.arrivalsToday ?? 0} / ${d?.departuresToday ?? 0}`, subAr: 'وصول / مغادرة اليوم', subEn: 'Arrivals / departures' }
+      ].filter((c) => {
+        if (c.key === 'admin') return canAdmin;
+        return can(c.perm);
+      }) as HomeCard[]
+    },
+    {
+      labelAr: 'أدوات التطوير', labelEn: 'Dev Tools',
+      cards: [
+        { key: 'offline', route: 'offline', icon: online ? Wifi : WifiOff, tone: online ? 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50' : 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'التشغيل دون اتصال', titleEn: 'Offline Mode', value: online ? (ar ? 'متصل' : 'Online') : (ar ? 'غير متصل' : 'Offline'), subAr: 'حالة الاتصال والتطبيق', subEn: 'Connection & app status' },
+        { key: 'identity', route: 'settings', icon: Fingerprint, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', perm: 'admin.settings', titleAr: 'الهوية والإعداد', titleEn: 'Identity & Setup', value: ar ? (property?.name_ar || 'كيلاني') : (property?.name_en || 'Kelany'), subAr: 'بيانات الفندق', subEn: 'Hotel identity' }
+      ].filter((c) => can(c.perm)) as HomeCard[]
+    }
+  ].filter((g) => g.cards.length > 0);
+
+  const todayStr = new Date().toLocaleDateString(ar ? 'ar-EG' : 'en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+
+  return (
+    <div className="h-full flex flex-col gap-2 overflow-hidden">
+      {/* Greeting + day stats */}
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div>
+          <h1 className="text-lg font-extrabold leading-tight">{ar ? 'إلى أين نبدأ اليوم؟' : 'Where do we start today?'}</h1>
+          <p className="text-[11px] text-slate-500">{todayStr} • {ar ? 'اختر وحدة العمل ثم ادخل مساحة العمل.' : 'Pick a unit, then enter its workspace.'}</p>
+        </div>
+        <div className="hidden items-center gap-2 text-[11px] font-bold sm:flex">
+          <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border">{ar ? 'الإشغال' : 'Occupancy'} <b className="text-amber-600">{d?.occupancyRate ?? 0}٪</b></span>
+          <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border">{ar ? 'وصول' : 'Arrivals'} <b className="text-emerald-600">{d?.arrivalsToday ?? 0}</b></span>
+          <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border">{ar ? 'مغادرة' : 'Departures'} <b className="text-amber-600">{d?.departuresToday ?? 0}</b></span>
+          <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border">{ar ? 'إيراد اليوم' : "Today's revenue"} <b className="text-emerald-600">{fmtMoney(d?.revenueToday || 0, cur)}</b></span>
+        </div>
+      </div>
+
+      {/* Active shift card — compact horizontal strip */}
+      <div className="shrink-0 rounded-xl bg-gradient-to-l from-teal-700 to-teal-500 dark:from-teal-800 dark:to-teal-600 text-white px-3 py-2 sm:px-4 sm:py-2.5 flex items-center gap-2 sm:gap-x-5 shadow-sm">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${shiftOpen ? 'bg-emerald-300 animate-pulse' : 'bg-slate-300'}`} />
+          <span className="min-w-0">
+            <span className="block truncate text-xs sm:text-sm font-extrabold">
+              {shiftOpen ? (ar ? 'وردية صباحية نشطة' : 'Active morning shift') : (ar ? 'لا توجد وردية مفتوحة' : 'No open shift')}
+              <span className="hidden font-normal opacity-80 sm:inline"> • {ar ? 'مركز الوردية — الاستقبال' : 'Shift Center — Reception'}</span>
+            </span>
+            <span className="block truncate text-[11px] opacity-90 sm:text-xs">
+              {ar ? 'تحصيلات اليوم' : 'Collections today'}: <b>{fmtMoney(d?.revenueToday || 0, cur)}</b> • {ar ? 'معلق' : 'Pending'}: <b>{d?.pendingApprovalsCount ?? 0}</b>
+              {shift && (
+                <span className="hidden opacity-80 sm:inline">
+                  {' • '}{ar ? 'بدأت' : 'Started'} {String(shift.opened_at || '').slice(11, 16) || '—'}
+                  {shift.opened_by_name ? ` • ${shift.opened_by_name}` : ''}
+                </span>
+              )}
+            </span>
+          </span>
+        </div>
+        <button
+          onClick={() => onNavigate('frontdesk')}
+          className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white text-teal-800 text-[11px] sm:text-xs font-extrabold flex items-center gap-1 hover:bg-teal-50"
+        >
+          {ar ? 'فتح مركز الوردية' : 'Open Shift Center'} <ArrowLeft className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* Section cards — grouped, compact, all on one screen on desktop.
+          On mobile the cards shrink (smaller icon, no subtitle line) so the
+          15 cards still fit in 2 columns without anything clipped. */}
+      <div className="flex-1 min-h-0 space-y-2 overflow-y-auto lg:overflow-hidden">
+        {groups.map((g) => (
+          <div key={g.labelAr} className="space-y-1">
+            <div className="text-[11px] font-extrabold text-slate-500">{ar ? g.labelAr : g.labelEn}</div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+              {g.cards.map((c) => {
+                const Icon = c.icon;
+                return (
+                  <button
+                    key={c.key}
+                    onClick={() => (c.route === 'offline' ? setOfflineOpen(true) : onNavigate(c.route as RouteKey))}
+                    className="text-start p-1 sm:p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
+                  >
+                    <span className={`w-7 h-7 sm:w-10 sm:h-10 rounded-xl ${c.tone} flex items-center justify-center shrink-0`}>
+                      <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[11px] sm:text-xs font-extrabold truncate">{ar ? c.titleAr : c.titleEn}</span>
+                      <span className="block text-xs sm:text-sm font-black leading-tight truncate">{c.value}</span>
+                      <span className="hidden sm:block text-[10px] text-slate-500 truncate">{ar ? c.subAr : c.subEn}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Offline mode popup */}
+      {offlineOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setOfflineOpen(false)}>
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border shadow-2xl p-4 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="font-extrabold text-sm">{ar ? 'التشغيل دون اتصال' : 'Offline Mode'}</div>
+              <button onClick={() => setOfflineOpen(false)} className="w-7 h-7 rounded-full border flex items-center justify-center" aria-label="close"><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              {online
+                ? (ar ? 'أنت متصل الآن. النظام تطبيق ويب تقدّمي (PWA): بعد تحميل الصفحات مرة واحدة، تبقى نسخة محفوظة تعمل حتى بدون إنترنت، وتتزامن تلقائياً عند عودة الاتصال.' : 'You are online now. The system is a PWA: once pages are loaded, a cached copy keeps working offline and syncs automatically when the connection returns.')
+                : (ar ? 'أنت غير متصل الآن. الصفحات المحفوظة مسبقاً تظل تعمل، وستتزامن التغييرات تلقائياً عند عودة الاتصال.' : 'You are offline now. Previously loaded pages keep working, and changes sync automatically when the connection returns.')}
+            </p>
+            <div className="flex items-center gap-2">
+              <span className={`px-2.5 py-1.5 rounded-full font-bold ${online ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200' : 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'}`}>
+                {online ? (ar ? '● متصل' : '● Online') : (ar ? '● غير متصل' : '● Offline')}
+              </span>
+              {installPrompt && (
+                <button onClick={onInstallPwa} className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center gap-1">
+                  <Download className="w-3.5 h-3.5" /> {ar ? 'تثبيت التطبيق' : 'Install App'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
