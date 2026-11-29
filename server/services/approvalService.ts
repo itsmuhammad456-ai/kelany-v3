@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeAuditLog } from '../middleware/auth.ts';
+import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -218,6 +218,31 @@ export function decideApprovalRequest(
 
     handleRejectionSideEffects(db, reqRow, params.user, rejectReason);
 
+    // Arabic audit on the payment itself, so the rejection shows in the
+    // booking's audit view (the APPROVAL_REQUEST row above does not).
+    if (reqRow.entity_type === 'PAYMENT') {
+      const pay = db
+        .prepare('SELECT payment_number FROM payments WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { payment_number: string } | undefined;
+      const bk = reqRow.booking_id
+        ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
+            | { booking_number: string }
+            | undefined)
+        : undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'PAYMENT_REJECTED',
+        entityType: 'PAYMENT',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: pay?.payment_number || '',
+        messageAr: `تم رفض الدفعة ${pay?.payment_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency}${bk ? ` على الحجز ${bk.booking_number}` : ''} — السبب: ${rejectReason}`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
+      });
+    }
+
     writeAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
@@ -300,6 +325,54 @@ export function decideApprovalRequest(
     reason: params.reason || 'Approved',
     after: { status: 'APPROVED', operationType: reqRow.operation_type, executionResult }
   });
+
+  // Arabic audit on the affected record itself, so the decision shows in
+  // the booking's audit view (the APPROVAL_REQUEST row above does not).
+  if (reqRow.entity_type === 'PAYMENT') {
+    const pay = db
+      .prepare('SELECT payment_number FROM payments WHERE id = ?')
+      .get(Number(reqRow.entity_id)) as { payment_number: string } | undefined;
+    const bk = reqRow.booking_id
+      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
+          | { booking_number: string }
+          | undefined)
+      : undefined;
+    const exec = executionResult as { receiptNumber?: string };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'PAYMENT_APPROVED',
+      entityType: 'PAYMENT',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: pay?.payment_number || '',
+      messageAr: `تم اعتماد الدفعة ${pay?.payment_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency}${bk ? ` على الحجز ${bk.booking_number}` : ''}${exec.receiptNumber ? ` — سند القبض ${exec.receiptNumber}` : ''}`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: reqRow.amount, receiptNumber: exec.receiptNumber || null }
+    });
+  } else if (reqRow.operation_type === 'EXCEPTIONAL_DISCOUNT') {
+    const exec = executionResult as { bookingId?: number; discountAmount?: number };
+    const bkId = exec.bookingId || reqRow.booking_id;
+    const bk = bkId
+      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+          | { booking_number: string }
+          | undefined)
+      : undefined;
+    if (bkId && bk) {
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'DISCOUNT_APPROVED',
+        entityType: 'BOOKING',
+        entityId: bkId,
+        entityLabel: bk.booking_number,
+        messageAr: `تم اعتماد خصم استثنائي بقيمة ${exec.discountAmount ?? reqRow.amount} ${reqRow.currency} على الحجز ${bk.booking_number} — السبب: ${reqRow.reason}`,
+        reason: params.reason || '',
+        after: { discountAmount: exec.discountAmount ?? reqRow.amount }
+      });
+    }
+  }
 
   createNotification(db, {
     propertyId: params.propertyId,
