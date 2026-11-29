@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
-  Fingerprint, Download, X, ArrowLeft
+  Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
+  Wallet, Boxes
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -65,6 +66,7 @@ export const HomePage: React.FC<{
   const [shift, setShift] = useState<ShiftInfo | null>(null);
   const [empCount, setEmpCount] = useState<number | null>(null);
   const [usersCount, setUsersCount] = useState<number | null>(null);
+  const [guestsCount, setGuestsCount] = useState<number | null>(null);
   const [offlineOpen, setOfflineOpen] = useState(false);
 
   useEffect(() => {
@@ -78,6 +80,10 @@ export const HomePage: React.FC<{
     apiFetch<{ users: Array<unknown> }>('/api/admin/users')
       .then((r) => setUsersCount(r.users?.length ?? null))
       .catch(() => setUsersCount(null));
+    // Guests count for the Guests card (endpoint caps at 100 rows).
+    apiFetch<{ guests: Array<unknown> }>('/api/guests?q=')
+      .then((r) => setGuestsCount(r.guests?.length ?? null))
+      .catch(() => setGuestsCount(null));
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -94,13 +100,18 @@ export const HomePage: React.FC<{
       labelAr: 'العمليات', labelEn: 'Operations',
       cards: [
         { key: 'reservations', route: 'reservations', icon: BookOpen, tone: 'text-blue-600 bg-blue-50 dark:bg-blue-950/50', perm: 'reservations.view', titleAr: 'الحجوزات', titleEn: 'Reservations', value: String(d?.arrivalsToday ?? 0), subAr: 'واصل اليوم', subEn: 'Arrivals today' },
+        { key: 'calendar', route: 'calendar', icon: CalendarDays, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'reservations.view', titleAr: 'التقويم', titleEn: 'Calendar', value: String(d?.arrivalsToday ?? 0), subAr: 'وصول اليوم', subEn: 'Arrivals today' },
+        { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' }
       ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
     },
     {
       labelAr: 'المالية', labelEn: 'Finance',
       cards: [
-        { key: 'accounting', route: 'accounting', icon: Calculator, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'accounting.view', titleAr: 'المحاسبة', titleEn: 'Accounting', value: fmtMoney(d?.revenueMonth || 0, cur), subAr: 'إيراد الشهر', subEn: 'Revenue this month' }
+        { key: 'accounting', route: 'accounting', icon: Calculator, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'accounting.view', titleAr: 'المحاسبة', titleEn: 'Accounting', value: fmtMoney(d?.revenueMonth || 0, cur), subAr: 'إيراد الشهر', subEn: 'Revenue this month' },
+        { key: 'cash', route: 'cash', icon: Wallet, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'cash.view', titleAr: 'الخزائن والبنوك', titleEn: 'Cash & Banks', value: fmtMoney(d?.cashTotal || 0, cur), subAr: 'إجمالي الخزن والحاويات', subEn: 'Cash & containers total' },
+        { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
+        { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: 'قيمة المخزون', subEn: 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]
     },
     {
@@ -181,30 +192,33 @@ export const HomePage: React.FC<{
         </button>
       </div>
 
-      {/* Section cards — grouped, compact, all on one screen on desktop.
-          On mobile the cards shrink (smaller icon, no subtitle line) so the
-          15 cards still fit in 2 columns without anything clipped. */}
-      <div className="flex-1 min-h-0 space-y-2 overflow-y-auto lg:overflow-hidden">
+      {/* Section cards — every group fills the full width (auto-fit grid:
+          cards stretch to fill the row, no empty cells on either side).
+          Groups spread across the available height on desktop
+          (justify-between) so the screen has no big empty areas; on small
+          screens the list scrolls inside the page area instead. */}
+      <div className="flex-1 min-h-0 flex flex-col justify-start lg:justify-between gap-2 overflow-y-auto lg:overflow-hidden">
         {groups.map((g) => (
           <div key={g.labelAr} className="space-y-1">
             <div className="text-[11px] font-extrabold text-slate-500">{ar ? g.labelAr : g.labelEn}</div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+            <div className={`grid ${g.cards.length <= 2 ? 'grid-cols-2' : 'grid-cols-3'} lg:grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-2`}>
               {g.cards.map((c) => {
                 const Icon = c.icon;
                 return (
                   <button
                     key={c.key}
                     onClick={() => (c.route === 'offline' ? setOfflineOpen(true) : onNavigate(c.route as RouteKey))}
-                    className="text-start p-1 sm:p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
+                    className="text-start p-1.5 sm:p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
                   >
-                    <span className={`w-7 h-7 sm:w-10 sm:h-10 rounded-xl ${c.tone} flex items-center justify-center shrink-0`}>
-                      <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span className={`w-6 h-6 sm:w-11 sm:h-11 rounded-xl ${c.tone} flex items-center justify-center shrink-0`}>
+                      <Icon className="w-3.5 h-3.5 sm:w-6 sm:h-6" />
                     </span>
                     <span className="min-w-0">
-                      <span className="block text-[11px] sm:text-xs font-extrabold truncate">{ar ? c.titleAr : c.titleEn}</span>
-                      <span className="block text-xs sm:text-sm font-black leading-tight truncate">{c.value}</span>
+                      <span className="block text-[10px] sm:text-xs font-extrabold truncate">{ar ? c.titleAr : c.titleEn}</span>
+                      <span className="block text-xs sm:text-base font-black leading-tight truncate" dir="ltr">{c.value}</span>
                       <span className="hidden sm:block text-[10px] text-slate-500 truncate">{ar ? c.subAr : c.subEn}</span>
                     </span>
+                    <ArrowLeft className="hidden lg:block w-4 h-4 ms-auto shrink-0 text-slate-300 dark:text-slate-600" />
                   </button>
                 );
               })}
