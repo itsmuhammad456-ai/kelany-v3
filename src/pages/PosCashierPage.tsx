@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, BedDouble, ShoppingBag, AlertTriangle, Volume2, VolumeX, LayoutGrid } from 'lucide-react';
+import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, Users, BedDouble, ShoppingBag, AlertTriangle, Volume2, VolumeX, LayoutGrid } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -14,7 +14,7 @@ import { Pagination, paginate, usePagination, useViewportPerPage } from '../comp
 //   plus meal-period chips. No invented categories.
 // - Center: item grid cards with price and stock (الرصيد) + low-stock ⚠.
 // - Left order panel: a ROOM/GUEST card (room + guest + folio due) or a
-//   "عميل عام" walk-in card; order type (غرفة / صالة البوفيه / تيك أواي);
+//   "عميل عام" walk-in card; order type (غرفة / تيك أواي / دليفري);
 //   draft lines with +/-, subtotal, discount, cost, profit, VAT checkbox
 //   (opt-in only, default off), big grand total, Hold (F9) and big green
 //   Pay button (F10). Closed cards go to the archive, never deleted.
@@ -44,6 +44,9 @@ type PosOrder = {
   id: number; order_number: string; order_type: string; subtotal: number; discount_amount: number;
   tax_amount: number; total_amount: number; payment_status: string; is_archived: number;
   archived_at: string | null; created_at: string; lines: PosLine[];
+  // Per-order payments (migration 017): approved/pending payments
+  // linked to THIS order only — derived server-side, never stored.
+  paid_amount?: number; pending_amount?: number;
 };
 type BuffetLine = {
   orderNumber: string; orderId: number; orderDate: string; itemNameAr: string; itemNameEn: string;
@@ -175,6 +178,41 @@ function loadHeldDrafts(): HeldDraft[] {
     return [];
   }
 }
+// ===== Staff account card — one card per employee (total / paid /
+// remaining + recent orders), exactly like the guest room cards. Used
+// both in the Cards tab ("كروت الموظفين") and in the Staff Accounts tab.
+const StaffAccountCard: React.FC<{
+  acc: StaffAccount;
+  ar: boolean;
+  cur: string;
+  onOrder: (acc: StaffAccount) => void;
+  onCollect: (acc: StaffAccount) => void;
+  onSettle: (employeeId: number) => void;
+}> = ({ acc: a, ar, cur, onOrder, onCollect, onSettle }) => (
+  <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+    <div className="flex items-start justify-between gap-2">
+      <div className="font-extrabold text-sm flex items-center gap-1.5"><User className="w-4 h-4 text-violet-500" />{a.full_name}</div>
+      <span className="text-slate-500">{a.employee_code} • {a.department}</span>
+    </div>
+    <div className="grid grid-cols-3 gap-2 text-center">
+      <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800"><div className="text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div><div className="font-extrabold">{fmtMoney(a.total, cur)}</div></div>
+      <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20"><div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div><div className="font-extrabold text-emerald-700 dark:text-emerald-300">{fmtMoney(a.paid, cur)}</div></div>
+      <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20"><div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div><div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(a.remaining, cur)}</div></div>
+    </div>
+    {a.orders.slice(0, 5).map((o) => (
+      <div key={o.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800">
+        <span>{o.order_number} • {o.created_at} • {o.items_summary || ''}</span>
+        <b>{fmtMoney(o.total_amount, cur)}</b>
+      </div>
+    ))}
+    <div className="flex gap-2">
+      <button onClick={() => onOrder(a)} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold flex items-center justify-center gap-1"><Plus className="w-3.5 h-3.5" />{ar ? 'طلب جديد' : 'New Order'}</button>
+      <button onClick={() => onCollect(a)} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40">{ar ? 'تحصيل' : 'Collect'}</button>
+      <button onClick={() => onSettle(a.id)} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg border font-bold disabled:opacity-40">{ar ? 'تسوية نهاية الشهر' : 'Month-end settle'}</button>
+    </div>
+  </div>
+);
+
 type CashBoxLite = { id: number; code: string; name_ar: string; name_en: string; box_type: string; provider?: string; kind?: string; parent_box_id?: number | null; department?: string };
 
 const MEAL_PERIODS = ['ALL', 'BREAKFAST', 'LUNCH', 'DINNER', 'DRINKS'] as const;
@@ -200,7 +238,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<number | 'ALL'>('ALL');
   const [mealFilter, setMealFilter] = useState<string>('ALL');
-  const [tab, setTab] = useState<'cards' | 'cashier' | 'archive' | 'menu' | 'stock' | 'staff' | 'treasury' | 'log' | 'manager'>('cards');
+  // Orders are split into two separate entries (Muhammad's request):
+  // 'order-guest' = guest orders on room cards, 'order-staff' = staff &
+  // manager orders on staff cards. Each has its own icon, its own
+  // picker and its own cards — never mixed in one screen.
+  const [tab, setTab] = useState<'cards' | 'order-guest' | 'order-staff' | 'archive' | 'menu' | 'stock' | 'staff' | 'treasury' | 'log' | 'manager'>('cards');
   // Expanded Buffet management data (migration 012): loaded lazily when
   // a management tab opens, so the cashier stays fast.
   const [manageItems, setManageItems] = useState<ManageMenuItem[]>([]);
@@ -221,6 +263,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '' });
   const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard }>(null);
   const [creditPayForm, setCreditPayForm] = useState({ amount: '', containerId: '' });
+  // Per-order pay (migration 017): pay ONE guest order now, defer the rest.
+  const [orderPayModal, setOrderPayModal] = useState<null | { card: PosCard; order: PosOrder }>(null);
+  const [orderPayForm, setOrderPayForm] = useState({ amount: '', containerId: '' });
   const [creditDetails, setCreditDetails] = useState<null | CreditCard>(null);
   const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
@@ -250,7 +295,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // reason; above 10% it needs a manager — enforced server-side too).
   const [discountReasons, setDiscountReasons] = useState<Record<string, string>>({});
   const [cardFilter, setCardFilter] = useState<'ALL' | 'ACTIVE' | 'PAID' | 'UNCOLLECTED'>('ALL');
-  const [cardsView, setCardsView] = useState<'guests' | 'credit'>('guests');
+  const [cardsView, setCardsView] = useState<'guests' | 'credit' | 'staff'>('guests');
   // Archive sub-view (room cards / walk-ins / credit) + menu-tab search.
   const [archiveView, setArchiveView] = useState<'rooms' | 'walkin' | 'credit'>('rooms');
   const [menuSearch, setMenuSearch] = useState('');
@@ -269,7 +314,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [discounts, setDiscounts] = useState<Record<string, string>>({});
   const [taxChecked, setTaxChecked] = useState<Record<string, boolean>>({});
   const [held, setHeld] = useState<HeldDraft[]>(loadHeldDrafts);
-  const [orderMode, setOrderMode] = useState<'ROOM' | 'HALL' | 'TAKEAWAY' | 'DELIVERY'>('ROOM');
+  const [orderMode, setOrderMode] = useState<'ROOM' | 'TAKEAWAY' | 'DELIVERY'>('ROOM');
   const [customerName, setCustomerName] = useState('');
   // Cash destination for direct-pay / walk-in orders (migration 011):
   // defaults to the FB sub-box (CB-FB) when it exists, else the
@@ -363,7 +408,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       setMsg(ar ? `تم فتح كارت عميل آجل للعميل ${r.nameAr} — سجّل طلباته على الكارت، ويدفع عند المغادرة` : `Credit card opened for ${r.nameAr} — record orders on the card, he pays when leaving`);
       await loadCredit();
       setActiveKey(`credit:${r.id}`);
-      setTab('cashier');
+      setTab('order-guest');
     } catch (err) {
       setMsg((err as Error).message);
     }
@@ -391,6 +436,41 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       setMsg((err as Error).message);
     }
   };
+  // Per-order pay (migration 017): the guest pays ONE order now and
+  // defers the others — unpaid orders simply stay in the card's
+  // remaining. Partial payment of one order is allowed; the amount is
+  // recorded on the folio (pending manager approval) and reduces the
+  // order's remaining once approved.
+  const orderRemaining = (o: PosOrder) =>
+    Math.max(0, Number((o.total_amount - (o.paid_amount || 0) - (o.pending_amount || 0)).toFixed(2)));
+  const openOrderPay = (card: PosCard, order: PosOrder) => {
+    setOrderPayModal({ card, order });
+    setOrderPayForm({ amount: String(orderRemaining(order)), containerId: '' });
+    setMsg('');
+  };
+  const submitOrderPay = async () => {
+    if (!orderPayModal) return;
+    const amt = Number(orderPayForm.amount || 0);
+    if (amt <= 0 || !orderPayForm.containerId) return;
+    try {
+      const r = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
+        `/api/fb/orders/${orderPayModal.order.id}/pay`,
+        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: Number(orderPayForm.containerId), paymentMethod: 'CASH' }) }
+      );
+      beep('success');
+      setMsg(
+        ar
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(r.remainingAfter, cur)}`
+          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(r.remainingAfter, cur)}`
+      );
+      setOrderPayModal(null);
+      setOrderPayForm({ amount: '', containerId: '' });
+      await load();
+    } catch (err) {
+      beep('warn');
+      setMsg((err as Error).message);
+    }
+  };
   const closeCreditCard = async (card: CreditCard) => {
     try {
       await apiFetch(`/api/fb/credit-customers/${card.id}/close`, { method: 'POST' });
@@ -402,8 +482,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   };
   const openOrderForCredit = (card: CreditCard) => {
     setActiveKey(`credit:${card.id}`);
-    setOrderMode('HALL');
-    setTab('cashier');
+    setOrderMode('ROOM');
+    setTab('order-guest');
     setMsg('');
   };
   const loadTreasury = async () => {
@@ -424,8 +504,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   };
   useEffect(() => {
     if (tab === 'menu' || tab === 'stock') loadManage().catch((e) => setMsg((e as Error).message));
-    if (tab === 'cashier' && employees.length === 0) loadManage().catch(() => undefined);
-    if (tab === 'staff') loadStaff().catch((e) => setMsg((e as Error).message));
+    if ((tab === 'order-guest' || tab === 'order-staff') && employees.length === 0) loadManage().catch(() => undefined);
+    if (tab === 'staff' || tab === 'cards') loadStaff().catch(() => undefined);
     if (tab === 'treasury') loadTreasury().catch((e) => setMsg((e as Error).message));
     if (tab === 'log') loadLog().catch((e) => setMsg((e as Error).message));
     if (tab === 'manager') loadManager().catch((e) => setMsg((e as Error).message));
@@ -465,16 +545,52 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const visibleCreditCards = creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter);
   const creditPager = usePagination(visibleCreditCards.length, cardsPerPage, creditFilter);
   const pageCreditCards = paginate(visibleCreditCards, creditPager.page, cardsPerPage);
+  // Staff cards in the Cards tab: one card per employee (all employees
+  // have an account row from /api/fb/staff, even with zero totals).
+  const staffCardsPager = usePagination(staffAccounts.length, cardsPerPage, cardsView);
+  const pageStaffCards = paginate(staffAccounts, staffCardsPager.page, cardsPerPage);
   const cardsTotal = cards.reduce((s, c) => s + c.fbTotal, 0);
   const cardsUncollected = cards.reduce((s, c) => s + Math.max(c.folioDue, 0), 0);
-  // Card -> Order link: open the cashier tab with this room/guest already
-  // selected and its remaining balance visible before adding items.
+  // Card -> Order link: open the guest-order tab with this room/guest
+  // already selected and its remaining balance visible before adding items.
   const openOrderFor = (card: PosCard) => {
     setActiveKey(`booking:${card.bookingId}`);
     setOrderMode('ROOM');
-    setTab('cashier');
+    setTab('order-guest');
     setMsg('');
   };
+  // Split order entries: guest orders (room cards) and staff/manager
+  // orders (staff cards) are separate tabs with separate pickers.
+  const openGuestOrder = (key?: string) => {
+    setTab('order-guest');
+    if (key) { setActiveKey(key); return; }
+    if (activeKey.startsWith('staff:')) {
+      const firstOpen = eligibleCards[0];
+      setActiveKey(firstOpen ? `booking:${firstOpen.bookingId}` : 'walkin');
+      setOrderMode('ROOM');
+    }
+    setMsg('');
+  };
+  const openStaffOrder = (employeeId?: number) => {
+    setTab('order-staff');
+    const id = employeeId ?? employees.find((e) => e.is_active)?.id;
+    if (id) setActiveKey(`staff:${id}`);
+    setMsg('');
+  };
+  // Safety net: a staff-order tab must never point at a guest/walk-in
+  // key (the picker only lists employees there — submitting with a
+  // stale key would post the wrong order type).
+  useEffect(() => {
+    if (tab === 'order-staff' && !activeKey.startsWith('staff:')) {
+      const first = employees.find((e) => e.is_active);
+      if (first) setActiveKey(`staff:${first.id}`);
+    }
+    if (tab === 'order-guest' && activeKey.startsWith('staff:')) {
+      const firstOpen = eligibleCards[0];
+      setActiveKey(firstOpen ? `booking:${firstOpen.bookingId}` : 'walkin');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, employees]);
   const isWalkIn = activeKey === 'walkin';
   const isStaff = activeKey.startsWith('staff:');
   const staffId = isStaff ? Number(activeKey.split(':')[1]) : null;
@@ -678,10 +794,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         searchRef.current?.select();
       } else if (e.key === 'F10') {
         e.preventDefault();
-        if (tab === 'cashier') submitOrder();
+        if (tab === 'order-guest' || tab === 'order-staff') submitOrder();
       } else if (e.key === 'F9') {
         e.preventDefault();
-        if (tab === 'cashier') holdDraft();
+        if (tab === 'order-guest' || tab === 'order-staff') holdDraft();
       } else if (e.key === 'F2') {
         e.preventDefault();
         discountRef.current?.focus();
@@ -968,10 +1084,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           {beepMuted ? (ar ? 'الصوت مكتوم' : 'Muted') : (ar ? 'البيب شغال' : 'Beep on')}
         </button>
         <button
-          onClick={() => { setActiveKey('walkin'); setOrderMode('TAKEAWAY'); setTab('cashier'); }}
-          className="px-3 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 text-xs font-bold flex items-center gap-1"
+          onClick={() => openGuestOrder()}
+          className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-extrabold flex items-center gap-1.5 shadow-md"
         >
-          <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
+          <BedDouble className="w-5 h-5" /> {ar ? 'طلب جديد للنزلاء والعملاء الخارجين' : 'New Guest / Walk-in Order'}
+        </button>
+        <button
+          onClick={() => openStaffOrder()}
+          className="px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-sm font-extrabold flex items-center gap-1.5 shadow-md"
+        >
+          <Users className="w-5 h-5" /> {ar ? 'طلب جديد للموظفين' : 'New Staff Order'}
         </button>
         <button onClick={holdDraft} disabled={cartEntries.length === 0} className="px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs font-bold flex items-center gap-1 disabled:opacity-40">
           <Pause className="w-4 h-4" /> {ar ? 'تعليق (F9)' : 'Hold (F9)'}
@@ -996,10 +1118,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           <LayoutGrid className="w-3.5 h-3.5" /> {ar ? 'الكروت' : 'Cards'} ({cards.length})
         </button>
         <button
-          onClick={() => setTab('cashier')}
-          className={`px-3 py-1.5 rounded-full border ${tab === 'cashier' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+          onClick={() => openGuestOrder()}
+          className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'order-guest' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
         >
-          {ar ? 'الطلب / الكاشير' : 'Order / Cashier'}
+          <BedDouble className="w-3.5 h-3.5" /> {ar ? 'طلب نزيل' : 'Guest Order'}
+        </button>
+        <button
+          onClick={() => openStaffOrder()}
+          className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'order-staff' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-slate-900'}`}
+        >
+          <Users className="w-3.5 h-3.5" /> {ar ? 'طلب موظفين ومديرين' : 'Staff & Managers Order'}
         </button>
         <button
           onClick={() => setTab('archive')}
@@ -1067,6 +1195,12 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             >
               <CreditCard className="w-3.5 h-3.5" /> {ar ? 'كروت العملاء الآجلين' : 'Credit customers'} ({creditCards.filter((c) => c.status === 'OPEN').length} {ar ? 'مفتوح' : 'open'} • {ar ? 'متبقي' : 'due'} {fmtMoney(creditCards.reduce((t, c) => t + (c.status === 'OPEN' ? c.remaining : 0), 0), cur)})
             </button>
+            <button
+              onClick={() => setCardsView('staff')}
+              className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${cardsView === 'staff' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-slate-900'}`}
+            >
+              <Users className="w-3.5 h-3.5" /> {ar ? 'كروت الموظفين' : 'Staff cards'} ({staffAccounts.length} • {ar ? 'متبقي' : 'due'} {fmtMoney(staffAccounts.reduce((t, a) => t + a.remaining, 0), cur)})
+            </button>
           </div>
 
           {cardsView === 'guests' && (
@@ -1132,12 +1266,34 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   {c.openOrders.length > 0 && (
                     <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                       <div className="font-bold">{ar ? 'ملخص الأصناف:' : 'Items summary:'}</div>
-                      {c.openOrders.map((o) => (
-                        <div key={o.id} className="flex justify-between">
-                          <span>{o.order_number} — {o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</span>
-                          <b>{fmtMoney(o.total_amount, cur)}</b>
-                        </div>
-                      ))}
+                      {c.openOrders.map((o) => {
+                        const paid = Number(o.paid_amount || 0);
+                        const pending = Number(o.pending_amount || 0);
+                        const remaining = orderRemaining(o);
+                        return (
+                          <div key={o.id} className="flex items-start justify-between gap-2">
+                            <div>
+                              <div>{o.order_number} — {o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {ar ? 'الإجمالي' : 'Total'} {fmtMoney(o.total_amount, cur)}
+                                {paid > 0 && <> • {ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b></>}
+                                {pending > 0 && <> • {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b></>}
+                                {remaining > 0
+                                  ? <> • {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
+                                  : <> • <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
+                              </div>
+                            </div>
+                            {remaining > 0 && (
+                              <button
+                                onClick={() => openOrderPay(c, o)}
+                                className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                              >
+                                {ar ? 'ادفع' : 'Pay'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                   {c.folioDue > 0 && (
@@ -1307,9 +1463,68 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           </div>
           </>
           )}
+
+          {cardsView === 'staff' && (
+          <>
+          {/* ===== Staff cards (one card per employee — total / paid /
+              remaining, exactly like the guest room cards) ===== */}
+          <div className="pt-3 border-t">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-extrabold text-sm flex items-center gap-1.5">
+                <Users className="w-4 h-4 text-violet-600" />
+                {ar ? 'كروت الموظفين — طلبات الموظفين والمديرين' : 'Staff cards — staff & manager orders'}
+                <span className="px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-200 text-[11px]">
+                  {staffAccounts.length} {ar ? 'موظف' : 'employees'} • {ar ? 'متبقي' : 'Due'} {fmtMoney(staffAccounts.reduce((s, a) => s + a.remaining, 0), cur)}
+                </span>
+              </div>
+              <button
+                onClick={() => setTab('staff')}
+                className="px-3 py-2 rounded-lg border text-xs font-bold"
+              >
+                {ar ? 'حسابات الموظفين والتسوية' : 'Staff accounts & settlement'}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-2">
+              {ar ? 'كارت لكل موظف: إجمالي طلباته ومدفوعه ومتبقيه. دوس "طلب جديد" لطلب موظف، و"تحصيل" لتحصيل المتبقي، و"تسوية نهاية الشهر" للخصم من الراتب أو التحصيل النقدي.' : 'One card per employee: total orders, paid and remaining. "New Order" starts a staff order, "Collect" takes a payment, "Month-end settle" deducts from payroll or collects cash.'}
+            </p>
+            {staffAccounts.length === 0 && (
+              <div className="p-4 mt-2 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
+                {ar ? 'لا توجد حسابات موظفين بعد — اطلب لموظف من تبويب "طلب موظفين ومديرين" وسيظهر كارتة هنا' : 'No staff accounts yet — order for an employee from the "Staff & Managers Order" tab and their card appears here'}
+              </div>
+            )}
+            <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-3 mt-2">
+              {pageStaffCards.map((a) => (
+                <StaffAccountCard
+                  key={a.id}
+                  acc={a}
+                  ar={ar}
+                  cur={cur}
+                  onOrder={(acc) => openStaffOrder(acc.id)}
+                  onCollect={(acc) => { setStaffPayModal({ acc }); setStaffPayForm({ amount: String(acc.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }}
+                  onSettle={(id) => settleStaff(id)}
+                />
+              ))}
+            </div>
+            <Pagination page={staffCardsPager.page} totalPages={staffCardsPager.totalPages} onPage={staffCardsPager.setPage} total={staffAccounts.length} perPage={cardsPerPage} lang={lang} />
+          </div>
+          </>
+          )}
         </div>
-      ) : tab === 'cashier' ? (
-        <div className="flex flex-col lg:flex-row gap-3 items-start">
+      ) : (tab === 'order-guest' || tab === 'order-staff') ? (
+        <div className="space-y-3">
+          {/* Mode banner: the two order entries are visibly separate */}
+          {tab === 'order-staff' ? (
+            <div className="p-2.5 rounded-xl bg-violet-600 text-white text-xs font-bold flex items-center gap-2">
+              <Users className="w-4 h-4 shrink-0" />
+              <span>{ar ? 'طلب موظفين ومديرين — الطلب يُسجَّل على حساب الموظف (على الحساب) أو يُدفع الآن، ويظهر في كروت الموظفين.' : 'Staff & managers order — charged to the staff account (on account) or paid now, shown on staff cards.'}</span>
+            </div>
+          ) : (
+            <div className="p-2.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-2">
+              <BedDouble className="w-4 h-4 shrink-0" />
+              <span>{ar ? 'طلب نزيل — الطلب يُرحَّل على حساب الغرفة (الفوليو)، أو يُدفع مباشرة (عميل عام / عميل آجل).' : 'Guest order — charged to the room folio, or paid directly (walk-in / credit customer).'}</span>
+            </div>
+          )}
+          <div className="flex flex-col lg:flex-row gap-3 items-start">
           {/* ===== Right sidebar (first in RTL): categories ===== */}
           <aside className="w-full lg:w-48 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-2.5 space-y-1.5 text-xs order-1">
             <div className="font-extrabold px-1">{ar ? 'التصنيفات' : 'Categories'}</div>
@@ -1388,6 +1603,32 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
             <Pagination page={itemsPager.page} totalPages={itemsPager.totalPages} onPage={itemsPager.setPage} total={filteredMenu.length} perPage={itemsPerPage} lang={lang} />
 
+            {tab === 'order-staff' ? (
+              /* Staff chips strip: every active employee — tap to order
+                 for them. Their remaining balance shows on the chip. */
+              <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
+                {employees.filter((e) => e.is_active).map((e) => {
+                  const acc = staffAccounts.find((a) => a.id === e.id);
+                  return (
+                    <button
+                      key={e.id}
+                      onClick={() => setActiveKey(`staff:${e.id}`)}
+                      className={`shrink-0 px-3 py-2 rounded-xl border text-start text-xs ${
+                        activeKey === `staff:${e.id}` ? 'bg-violet-600 text-white border-violet-600 font-extrabold' : 'bg-white dark:bg-slate-900'
+                      }`}
+                    >
+                      <div className="font-extrabold flex items-center gap-1"><Users className="w-3.5 h-3.5" /> {e.full_name}</div>
+                      <div className="opacity-80">{e.department}</div>
+                      <div className="font-bold">{ar ? 'المتبقي:' : 'Due:'} {fmtMoney(acc?.remaining || 0, cur)}</div>
+                    </button>
+                  );
+                })}
+                {employees.filter((e) => e.is_active).length === 0 && (
+                  <div className="p-3 text-xs text-slate-500 bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'جارٍ تحميل الموظفين…' : 'Loading employees…'}</div>
+                )}
+              </div>
+            ) : (
+            <>
             {/* Room cards strip under the grid — ONLY checked-in guests
                 (eligible for new orders). CONFIRMED-not-arrived and
                 CHECKED_OUT guests never appear here. */}
@@ -1420,7 +1661,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               {creditCards.filter((c) => c.status === 'OPEN').map((c) => (
                 <button
                   key={c.id}
-                  onClick={() => { setActiveKey(`credit:${c.id}`); setOrderMode('HALL'); }}
+                  onClick={() => { setActiveKey(`credit:${c.id}`); setOrderMode('ROOM'); }}
                   className={`shrink-0 px-3 py-2 rounded-xl border text-start text-xs ${
                     activeKey === `credit:${c.id}` ? 'bg-teal-600 text-white border-teal-600 font-extrabold' : 'bg-white dark:bg-slate-900'
                   }`}
@@ -1431,6 +1672,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </button>
               ))}
             </div>
+            </>
+            )}
 
             {/* Held drafts */}
             {held.length > 0 && (
@@ -1449,7 +1692,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           {/* ===== Left order panel: the room/guest card. Capped in height
               on desktop so a long cart scrolls inside the panel instead of
               pushing the page off-screen. ===== */}
-          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit lg:max-h-[calc(100dvh-280px)] lg:overflow-y-auto order-3">
+          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit lg:max-h-[calc(100dvh-330px)] lg:overflow-y-auto order-3">
             <div className="font-extrabold text-sm flex items-center gap-1.5">
               <ShoppingBag className="w-4 h-4 text-amber-500" />
               {isCredit
@@ -1458,12 +1701,12 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 ? `${ar ? 'بطاقة موظف' : 'Staff Card'} • ${activeStaff?.full_name || ''}`
                 : isWalkIn ? (ar ? 'بطاقة عميل عام' : 'Walk-in Card') : `${ar ? 'بطاقة الغرفة' : 'Room Card'} ${activeCard?.rooms.join('، ') || ''}`}
             </div>
-            {/* Guest picker: ONLY checked-in guests + walk-in + staff +
-                open credit cards. A guest who is only CONFIRMED or
-                already CHECKED_OUT is not listed. Staff orders and
-                credit cards are separate from guest folios. */}
+            {/* Picker is split by order entry: guest orders list ONLY
+                checked-in guests + walk-in + open credit cards; staff
+                orders list ONLY employees. A guest who is only CONFIRMED
+                or already CHECKED_OUT is not listed. */}
             <label className="block">
-              <span className="font-bold block mb-1">{ar ? 'اختر الغرفة / النزيل / الموظف / العميل الآجل' : 'Choose room / guest / staff / credit customer'}</span>
+              <span className="font-bold block mb-1">{tab === 'order-staff' ? (ar ? 'اختر الموظف / المدير' : 'Choose employee / manager') : (ar ? 'اختر الغرفة / النزيل / العميل الآجل' : 'Choose room / guest / credit customer')}</span>
               <select
                 value={activeKey}
                 onChange={(e) => {
@@ -1473,25 +1716,37 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 }}
                 className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
               >
-                {eligibleCards.map((c) => (
-                  <option key={c.bookingId} value={`booking:${c.bookingId}`}>
-                    {ar ? 'غرفة' : 'Room'} {c.rooms.join('، ')} • {c.guestNameAr} ({c.bookingNumber}) — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.folioDue, cur)}
-                  </option>
-                ))}
-                <option value="walkin">{ar ? 'عميل عام (بدون غرفة)' : 'Walk-in (no room)'}</option>
-                {creditCards.filter((c) => c.status === 'OPEN').map((c) => (
-                  <option key={c.id} value={`credit:${c.id}`}>
-                    {ar ? 'عميل آجل:' : 'Credit:'} {c.nameAr} — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.remaining, cur)}
-                  </option>
-                ))}
-                {employees.filter((e) => e.is_active).map((e) => (
-                  <option key={e.id} value={`staff:${e.id}`}>
-                    {ar ? 'موظف:' : 'Staff:'} {e.full_name} ({e.department})
-                  </option>
-                ))}
+                {tab === 'order-staff' ? (
+                  <>
+                    {employees.filter((e) => e.is_active).map((e) => (
+                      <option key={e.id} value={`staff:${e.id}`}>
+                        {ar ? 'موظف:' : 'Staff:'} {e.full_name} ({e.department})
+                      </option>
+                    ))}
+                    {employees.filter((e) => e.is_active).length === 0 && (
+                      <option value="">{ar ? 'جارٍ تحميل الموظفين…' : 'Loading employees…'}</option>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {eligibleCards.map((c) => (
+                      <option key={c.bookingId} value={`booking:${c.bookingId}`}>
+                        {ar ? 'غرفة' : 'Room'} {c.rooms.join('، ')} • {c.guestNameAr} ({c.bookingNumber}) — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.folioDue, cur)}
+                      </option>
+                    ))}
+                    <option value="walkin">{ar ? 'عميل عام (بدون غرفة)' : 'Walk-in (no room)'}</option>
+                    {creditCards.filter((c) => c.status === 'OPEN').map((c) => (
+                      <option key={c.id} value={`credit:${c.id}`}>
+                        {ar ? 'عميل آجل:' : 'Credit:'} {c.nameAr} — {ar ? 'متبقي' : 'Due'} {fmtMoney(c.remaining, cur)}
+                      </option>
+                    ))}
+                  </>
+                )}
               </select>
               <span className="text-[11px] text-slate-500 block mt-1">
-                {ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر. طلبات الموظفين والعملاء الآجلين منفصلة عن حسابات النزلاء.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed. Staff orders and credit cards are separate from guest folios.'}
+                {tab === 'order-staff'
+                  ? (ar ? 'طلبات الموظفين والمديرين فقط — تُسجَّل على حساب الموظف أو تُدفع الآن، ولا تختلط بحسابات النزلاء.' : 'Staff & manager orders only — charged to the staff account or paid now, never mixed with guest folios.')
+                  : (ar ? 'يظهر فقط النزلاء المسجل دخولهم — الحاجز الذي لم يدخل بعد أو الذي غادر لا يظهر.' : 'Only checked-in guests appear — a guest who has not arrived or has checked out is not listed.')}
               </span>
             </label>
             {isCredit && activeCredit && (
@@ -1534,25 +1789,20 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </div>
             )}
 
-            {/* Order type: in-room / buffet hall / takeaway — hotel, not restaurant */}
+            {/* Order type: takeaway / delivery — walk-in only. Guest
+                orders are always on the room card (folio) and staff
+                orders are always type STAFF, so this row is hidden
+                for them. The hotel has no buffet hall. */}
+            {!isStaff && isWalkIn && (
             <div>
               <div className="font-bold mb-1">{ar ? 'نوع الطلب' : 'Order type'}</div>
               <div className="grid grid-cols-3 gap-1">
-                {isWalkIn ? (
-                  <>
-                    <button onClick={() => setOrderMode('TAKEAWAY')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'TAKEAWAY' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'استلام من المحل' : 'Pickup'}</button>
-                    <button onClick={() => setOrderMode('DELIVERY')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'DELIVERY' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'دليفري' : 'Delivery'}</button>
-                    <span className="py-1.5 text-center text-slate-400">{ar ? 'دفع مباشر' : 'Direct pay'}</span>
-                  </>
-                ) : (
-                  <>
-                    <button onClick={() => setOrderMode('ROOM')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'ROOM' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'في الغرفة' : 'In-room'}</button>
-                    <button onClick={() => setOrderMode('HALL')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'HALL' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'صالة البوفيه' : 'Buffet hall'}</button>
-                    <span className="py-1.5 text-center text-slate-400">{ar ? 'يُرحَّل على الفوليو' : 'Charged to folio'}</span>
-                  </>
-                )}
+                <button onClick={() => setOrderMode('TAKEAWAY')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'TAKEAWAY' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'استلام من المحل' : 'Pickup'}</button>
+                <button onClick={() => setOrderMode('DELIVERY')} className={`py-1.5 rounded-lg border font-bold ${orderMode === 'DELIVERY' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : ''}`}>{ar ? 'دليفري' : 'Delivery'}</button>
+                <span className="py-1.5 text-center text-slate-400">{ar ? 'دفع مباشر' : 'Direct pay'}</span>
               </div>
             </div>
+            )}
 
             {isWalkIn && (
               <label className="block">
@@ -1687,7 +1937,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-extrabold text-base flex items-center justify-center gap-2 disabled:opacity-40"
             >
               <CreditCard className="w-5 h-5" />
-              {isWalkIn
+              {isStaff
+                ? staffPayMode === 'ON_ACCOUNT'
+                  ? `${ar ? 'تسجيل على حساب الموظف' : 'Charge to Staff Account'} • ${fmtMoney(draftTotal, cur)}`
+                  : `${ar ? 'ادفع الآن' : 'Pay Now'} • ${fmtMoney(draftTotal, cur)}`
+                : isWalkIn
                 ? `${ar ? 'ادفع' : 'Pay'} • ${fmtMoney(draftTotal, cur)}`
                 : isCredit
                   ? `${ar ? 'تسجيل على الكارت' : 'Record on Card'} • ${fmtMoney(draftTotal, cur)}`
@@ -1705,18 +1959,35 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             {activeCard && activeCard.openOrders.length > 0 && (
               <div className="pt-2 border-t space-y-2">
                 <div className="font-bold">{ar ? 'طلبات البطاقة:' : 'Card orders:'}</div>
-                {activeCard.openOrders.map((o) => (
-                  <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-                    <div className="flex justify-between font-bold">
-                      <span>{o.order_number}</span>
-                      <span className="flex items-center gap-2">
-                        <span>{fmtMoney(o.total_amount, cur)}</span>
-                        <button onClick={() => { setVoidModal({ order: o }); setVoidReason(''); }} className="px-2 py-0.5 rounded border text-red-600 font-bold">{ar ? 'إلغاء' : 'Void'}</button>
-                      </span>
+                {activeCard.openOrders.map((o) => {
+                  const paid = Number(o.paid_amount || 0);
+                  const pending = Number(o.pending_amount || 0);
+                  const remaining = orderRemaining(o);
+                  return (
+                    <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+                      <div className="flex justify-between font-bold">
+                        <span>{o.order_number}</span>
+                        <span className="flex items-center gap-2">
+                          <span>{fmtMoney(o.total_amount, cur)}</span>
+                          {remaining > 0 && (
+                            <button onClick={() => openOrderPay(activeCard, o)} className="px-2 py-0.5 rounded border text-emerald-600 font-bold">{ar ? 'ادفع' : 'Pay'}</button>
+                          )}
+                          <button onClick={() => { setVoidModal({ order: o }); setVoidReason(''); }} className="px-2 py-0.5 rounded border text-red-600 font-bold">{ar ? 'إلغاء' : 'Void'}</button>
+                        </span>
+                      </div>
+                      {orderLines(o)}
+                      {(paid > 0 || pending > 0) && (
+                        <div className="text-[11px] text-slate-500">
+                          {paid > 0 && <>{ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b> </>}
+                          {pending > 0 && <>• {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b> </>}
+                          {remaining > 0
+                            ? <>• {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
+                            : <>• <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
+                        </div>
+                      )}
                     </div>
-                    {orderLines(o)}
-                  </div>
-                ))}
+                  );
+                })}
                 <button
                   onClick={() => setCardModal({ kind: 'close', card: activeCard })}
                   className="w-full py-2 rounded-lg bg-slate-800 text-white font-bold"
@@ -1726,6 +1997,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               </div>
             )}
           </div>
+        </div>
         </div>
       ) : tab === 'menu' ? (
         /* ===== Menu & recipes tab ===== */
@@ -1861,27 +2133,15 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           </div>
           <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
             {pageStaffAccounts.map((a) => (
-              <div key={a.id} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="font-extrabold text-sm flex items-center gap-1.5"><User className="w-4 h-4 text-violet-500" />{a.full_name}</div>
-                  <span className="text-slate-500">{a.employee_code} • {a.department}</span>
-                </div>
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800"><div className="text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div><div className="font-extrabold">{fmtMoney(a.total, cur)}</div></div>
-                  <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20"><div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div><div className="font-extrabold text-emerald-700 dark:text-emerald-300">{fmtMoney(a.paid, cur)}</div></div>
-                  <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20"><div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div><div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(a.remaining, cur)}</div></div>
-                </div>
-                {a.orders.slice(0, 5).map((o) => (
-                  <div key={o.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800">
-                    <span>{o.order_number} • {o.created_at} • {o.items_summary || ''}</span>
-                    <b>{fmtMoney(o.total_amount, cur)}</b>
-                  </div>
-                ))}
-                <div className="flex gap-2">
-                  <button onClick={() => { setStaffPayModal({ acc: a }); setStaffPayForm({ amount: String(a.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40">{ar ? 'تحصيل' : 'Collect'}</button>
-                  <button onClick={() => settleStaff(a.id)} disabled={a.remaining <= 0} className="flex-1 py-2 rounded-lg border font-bold disabled:opacity-40">{ar ? 'تسوية نهاية الشهر' : 'Month-end settle'}</button>
-                </div>
-              </div>
+              <StaffAccountCard
+                key={a.id}
+                acc={a}
+                ar={ar}
+                cur={cur}
+                onOrder={(acc) => openStaffOrder(acc.id)}
+                onCollect={(acc) => { setStaffPayModal({ acc }); setStaffPayForm({ amount: String(acc.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }}
+                onSettle={(id) => settleStaff(id)}
+              />
             ))}
           </div>
           <Pagination page={staffPager.page} totalPages={staffPager.totalPages} onPage={staffPager.setPage} total={staffAccounts.length} perPage={staffPerPage} lang={lang} />
@@ -2195,17 +2455,59 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 space-y-1">
               <div className="font-extrabold">{ar ? 'سطور البوفيه (بوفيه فقط)' : 'Buffet lines (buffet only)'}</div>
               {cardDetails.buffetLines.length === 0 && <div className="text-slate-500">{ar ? 'لا توجد سطور بوفيه على هذه البطاقة' : 'No buffet lines on this card'}</div>}
-              {cardDetails.buffetLines.map((l, i) => (
-                <div key={`${l.orderId}-${i}`} className="flex justify-between">
-                  <span>{ar ? l.itemNameAr : l.itemNameEn} × {l.quantity} <span className="text-slate-500">({l.orderNumber} • {l.orderDate})</span></span>
-                  <b>{fmtMoney(l.lineTotal, cur)}</b>
-                </div>
-              ))}
+              {(() => {
+                const groups = new Map<number, { orderNumber: string; orderDate: string; lines: BuffetLine[] }>();
+                for (const l of cardDetails.buffetLines) {
+                  const g = groups.get(l.orderId) || { orderNumber: l.orderNumber, orderDate: l.orderDate, lines: [] as BuffetLine[] };
+                  g.lines.push(l);
+                  groups.set(l.orderId, g);
+                }
+                return [...groups.entries()].map(([orderId, g]) => {
+                  const order = cardDetails.openOrders.find((o) => o.id === orderId) || cardDetails.archivedOrders.find((o) => o.id === orderId);
+                  const paid = Number(order?.paid_amount || 0);
+                  const pending = Number(order?.pending_amount || 0);
+                  const total = g.lines.reduce((s, l) => s + Number(l.lineTotal || 0), 0);
+                  const remaining = Math.max(0, Number((total - paid - pending).toFixed(2)));
+                  return (
+                    <div key={orderId} className="pt-1 border-t first:border-t-0">
+                      <div className="flex justify-between font-bold">
+                        <span>{g.orderNumber} <span className="text-slate-500 font-normal">({g.orderDate})</span></span>
+                        <span className="flex items-center gap-2">
+                          <span>{fmtMoney(total, cur)}</span>
+                          {order && !order.is_archived && remaining > 0 && (
+                            <button
+                              onClick={() => { setCardDetails(null); openOrderPay(cardDetails, order); }}
+                              className="px-2 py-0.5 rounded border text-emerald-600 font-bold text-xs"
+                            >
+                              {ar ? 'ادفع' : 'Pay'}
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                      {g.lines.map((l, i) => (
+                        <div key={`${l.orderId}-${i}`} className="flex justify-between text-sm">
+                          <span>{ar ? l.itemNameAr : l.itemNameEn} × {l.quantity}</span>
+                          <b>{fmtMoney(l.lineTotal, cur)}</b>
+                        </div>
+                      ))}
+                      {order && (paid > 0 || pending > 0) && (
+                        <div className="text-[11px] text-slate-500">
+                          {paid > 0 && <>{ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b> </>}
+                          {pending > 0 && <>• {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b> </>}
+                          {remaining > 0
+                            ? <>• {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
+                            : <>• <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
               <div className="flex justify-between pt-1 border-t"><span>{ar ? 'إجمالي البوفيه' : 'Buffet subtotal'}</span><b>{fmtMoney(cardDetails.buffetSubtotal, cur)}</b></div>
               {cardDetails.buffetDiscount > 0 && <div className="flex justify-between"><span>{ar ? 'خصم البوفيه' : 'Buffet discount'}</span><b>{fmtMoney(cardDetails.buffetDiscount, cur)}</b></div>}
               {cardDetails.buffetTax > 0 && <div className="flex justify-between"><span>{ar ? 'ضريبة البوفيه' : 'Buffet tax'}</span><b>{fmtMoney(cardDetails.buffetTax, cur)}</b></div>}
               <div className="flex justify-between"><span>{ar ? 'إجمالي البوفيه بعد الخصم والضريبة' : 'Buffet total (after discount & tax)'}</span><b>{fmtMoney(cardDetails.buffetSubtotal - cardDetails.buffetDiscount + cardDetails.buffetTax, cur)}</b></div>
-              <div className="text-[11px] text-slate-500">{ar ? 'دفعات الغرفة تسدّد الفاتورة كلها (غرفة + بوفيه) وليس البوفيه وحده — المدفوع والمتبقي على الفاتورة الكاملة أدناه.' : 'Room payments settle the whole folio (room + buffet), not the buffet alone — paid and due on the full invoice are below.'}</div>
+              <div className="text-[11px] text-slate-500">{ar ? 'يمكن دفع طلب بوفيه منفرد من زر «ادفع» بجانب الطلب — الدفعة تُسجَّل على الفاتورة وتقلل المتبقي على الطلب بعد اعتماد المدير، والطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'You can pay one buffet order alone with the Pay button next to it — the payment is recorded on the folio and reduces the order remaining once the manager approves it; unpaid orders stay in the remaining and can be paid later.'}</div>
             </div>
             <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
               <div className="font-bold">{ar ? 'إجمالي الفاتورة الكاملة (غرفة + خدمات)' : 'Full invoice total (room + services)'}</div>
@@ -2584,6 +2886,59 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               {ar ? 'تأكيد التحصيل' : 'Confirm Collection'}
             </button>
             <button onClick={() => setCreditPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+          </div>
+        </PopupModal>
+      )}
+
+      {orderPayModal && (
+        <PopupModal title={`${ar ? 'دفع طلب بوفيه' : 'Pay Buffet Order'} — ${orderPayModal.order.order_number}`} onClose={() => setOrderPayModal(null)}>
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
+            <div className="flex justify-between"><span>{ar ? 'النزيل' : 'Guest'}</span><b>{orderPayModal.card.guestNameAr} • {orderPayModal.card.rooms.join('، ')}</b></div>
+            <div className="flex justify-between"><span>{ar ? 'الطلب' : 'Order'}</span><b>{orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</b></div>
+            <div className="flex justify-between"><span>{ar ? 'إجمالي الطلب' : 'Order total'}</span><b>{fmtMoney(orderPayModal.order.total_amount, cur)}</b></div>
+            {Number(orderPayModal.order.paid_amount || 0) > 0 && (
+              <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(orderPayModal.order.paid_amount || 0, cur)}</b></div>
+            )}
+            {Number(orderPayModal.order.pending_amount || 0) > 0 && (
+              <div className="flex justify-between"><span>{ar ? 'بانتظار الاعتماد' : 'Pending approval'}</span><b className="text-amber-600">{fmtMoney(orderPayModal.order.pending_amount || 0, cur)}</b></div>
+            )}
+            <div className="flex justify-between"><span>{ar ? 'المتبقي على الطلب' : 'Remaining on order'}</span><b className="text-red-600">{fmtMoney(orderRemaining(orderPayModal.order), cur)}</b></div>
+          </div>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'المبلغ (دفع جزئي مسموح — الباقي يظل في المتبقي)' : 'Amount (partial allowed — the rest stays due)'}</span>
+            <input
+              type="number" min="0" max={orderRemaining(orderPayModal.order)}
+              value={orderPayForm.amount}
+              onChange={(e) => setOrderPayForm({ ...orderPayForm, amount: e.target.value })}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              placeholder={String(orderRemaining(orderPayModal.order))}
+            />
+          </label>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل' : 'Collection container'}</span>
+            <select
+              value={orderPayForm.containerId}
+              onChange={(e) => setOrderPayForm({ ...orderPayForm, containerId: e.target.value })}
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            >
+              <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
+              {baseContainers.map((c) => (
+                <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
+              ))}
+            </select>
+          </label>
+          <p className="text-[11px] text-slate-500">
+            {ar ? 'الدفعة تُسجَّل على فاتورة النزيل بانتظار اعتماد المدير — المتبقي على الطلب ينقص بعد الاعتماد. الطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'The payment is recorded on the guest folio pending manager approval — the order remaining drops after approval. Unpaid orders stay in the remaining and can be paid later.'}
+          </p>
+          <div className="flex gap-2">
+            <button
+              onClick={submitOrderPay}
+              disabled={Number(orderPayForm.amount || 0) <= 0 || Number(orderPayForm.amount || 0) > orderRemaining(orderPayModal.order) || !orderPayForm.containerId}
+              className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'تأكيد الدفع' : 'Confirm Payment'}
+            </button>
+            <button onClick={() => setOrderPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
           </div>
         </PopupModal>
       )}
