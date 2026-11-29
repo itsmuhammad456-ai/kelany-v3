@@ -1,19 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Printer, Landmark, Banknote, CreditCard, Pencil, FolderTree, Smartphone } from 'lucide-react';
+import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { downloadCsv } from '../lib/csv';
 
-// ===== Cash & Banks — hierarchy tree =====
-// A wallet is NOT a box_type: box_type stays ('CASH','BANK',
-// 'POS_SETTLEMENT'). A wallet is a cash_boxes row with box_type='BANK'
-// and provider set; kind = provider ? 'WALLET' : box_type (computed by
-// the server, mirrored here for rows the server has not enriched).
-// Totals come from the server and never double-count: grand_total sums
-// every active box exactly once; a shared wallet counts only under its
-// default department in department totals (it is still LISTED under
-// every linked department, flagged مشترك).
+// ===== Cash & Banks — containers (الحاويات) =====
+// A cash box is a GROUP of containers. Each container has its own
+// kind (cash / InstaPay / wallet / Fawry / bank / other), currency
+// and balance. A shared container (e.g. one InstaPay wallet used by
+// the hotel, laundry and buffet boxes) is ONE row with ONE balance —
+// it shows under every linked box but is counted EXACTLY ONCE in
+// totals. Currencies are never mixed: totals are shown per currency
+// (EGP total, USD total, EUR total separately) plus a base-converted
+// grand total. Everything is managed through popups.
 
 type CashBox = {
   id: number;
@@ -38,30 +38,57 @@ type CashBox = {
   departments?: Array<{ department: string; is_default: number }>;
 };
 
-type CashTotals = {
-  grand_total: number;
-  total_cash: number;
-  total_banks: number;
-  total_wallets: number;
-  total_pos: number;
-  total_pending: number;
-  group_totals: Array<{ parent_box_id: number; parent_code: string; parent_name_ar: string; kind: string; total: number; box_ids: number[] }>;
-  department_totals: Array<{ department: string; total: number; shared_total: number; box_ids: number[]; counted_box_ids: number[]; shared_box_ids: number[] }>;
-  unassigned_total: number;
-  unassigned_box_ids: number[];
+type ContainerBoxLink = { box_id: number; box_code: string; box_name_ar: string; is_primary: number };
+
+type CashContainer = {
+  id: number;
+  code: string;
+  name_ar: string;
+  name_en: string;
+  kind: string;
+  currency: string;
+  account_id: number;
+  account_code: string;
+  account_name_ar: string;
+  opening_balance: number;
+  current_balance: number;
+  balance: number;
+  balance_base: number;
+  fx_unconverted: number;
+  primary_box_id: number | null;
+  provider: string;
+  account_ref: string;
+  is_shared: number;
+  is_mirror: number;
+  is_active: number;
+  boxes: ContainerBoxLink[];
 };
 
-type CashTx = {
+type ContainerTotals = {
+  grand_total_base: number;
+  totals_currency: string;
+  fx_unconverted_container_ids: number[];
+  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; is_mirror: number; boxes: ContainerBoxLink[] }>;
+  by_kind: Array<{ kind: string; currency: string; total: number; container_ids: number[] }>;
+  by_currency: Array<{ currency: string; total: number }>;
+  by_box: Array<{ box_id: number; box_code: string; box_name_ar: string; containers: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>;
+};
+
+type ContainerTx = {
   id: number;
-  cash_box_id: number;
-  cash_box_name_ar: string;
+  container_id: number;
+  container_name_ar: string;
+  container_code: string;
+  counter_name_ar: string | null;
+  cash_box_id: number | null;
   tx_type: string;
   amount: number;
   signed_amount: number;
   balance_after: number;
-  payment_method: string;
-  reference_type: string;
-  reference_id: string;
+  currency: string;
+  fx_rate: number | null;
+  fx_source: string;
+  amount_converted: number | null;
   description: string;
   journal_entry_id: number | null;
   user_name: string;
@@ -90,9 +117,16 @@ const DEPARTMENTS = ['FRONT_DESK', 'FB', 'LAUNDRY', 'ROOMS', 'TOURS', 'ADMIN'] a
 const DEPT_AR: Record<string, string> = {
   FRONT_DESK: 'الاستقبال', FB: 'البوفيه والمطعم', LAUNDRY: 'اللاندري', ROOMS: 'الغرف', TOURS: 'الرحلات', ADMIN: 'الإدارة'
 };
+const KIND_AR: Record<string, string> = {
+  CASH: 'نقدي', INSTAPAY: 'إنستا باي', WALLET: 'محفظة إلكترونية', FAWRY: 'ماكينة فوري', BANK: 'حساب بنكي', OTHER: 'أخرى'
+};
+const CONTAINER_KINDS = ['CASH', 'INSTAPAY', 'WALLET', 'FAWRY', 'BANK', 'OTHER'] as const;
 const PROVIDERS = ['', 'INSTAPAY', 'VODAFONE_CASH', 'ORANGE_CASH', 'BANK'] as const;
 const PROVIDER_AR: Record<string, string> = {
   INSTAPAY: 'إنستا باي', VODAFONE_CASH: 'فودافون كاش', ORANGE_CASH: 'أورنج كاش', BANK: 'بنك'
+};
+const TX_AR: Record<string, string> = {
+  OPENING: 'رصيد افتتاحي', DEPOSIT: 'إيداع', WITHDRAWAL: 'سحب', TRANSFER_IN: 'تحويل وارد', TRANSFER_OUT: 'تحويل صادر', PROFIT_WITHDRAWAL: 'سحب أرباح', ADJUSTMENT: 'تسوية'
 };
 
 const inputCls = 'w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800';
@@ -112,27 +146,12 @@ function ModalShell({ title, onClose, children, wide }: { title: string; onClose
   );
 }
 
-type BoxForm = {
-  id: number | null;
-  code: string;
-  nameAr: string;
-  nameEn: string;
-  kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT';
-  parentBoxId: string;
-  department: string;
-  departments: string[];
-  provider: string;
-  accountRef: string;
-  currency: string;
-  openingBalance: string;
-  accountId: string;
-  isActive: boolean;
+const kindIcon = (kind: string) => {
+  if (kind === 'INSTAPAY' || kind === 'WALLET') return <Smartphone className="w-4 h-4 text-violet-500" />;
+  if (kind === 'BANK') return <Landmark className="w-4 h-4 text-sky-500" />;
+  if (kind === 'FAWRY') return <CreditCard className="w-4 h-4 text-amber-500" />;
+  return <Banknote className="w-4 h-4 text-emerald-500" />;
 };
-
-const emptyForm = (currency: string): BoxForm => ({
-  id: null, code: '', nameAr: '', nameEn: '', kind: 'CASH', parentBoxId: '', department: '',
-  departments: [], provider: '', accountRef: '', currency, openingBalance: '0', accountId: 'auto', isActive: true
-});
 
 export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
@@ -142,22 +161,24 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
   const [boxes, setBoxes] = useState<CashBox[]>([]);
-  const [totals, setTotals] = useState<CashTotals | null>(null);
-  const [txs, setTxs] = useState<CashTx[]>([]);
+  const [containers, setContainers] = useState<CashContainer[]>([]);
+  const [totals, setTotals] = useState<ContainerTotals | null>(null);
+  const [ctxs, setCtxs] = useState<ContainerTx[]>([]);
   const [recs, setRecs] = useState<Reconciliation[]>([]);
   const [accounts, setAccounts] = useState<CoaAccount[]>([]);
   const [msg, setMsg] = useState('');
   const [msgKind, setMsgKind] = useState<'ok' | 'err'>('ok');
 
-  const [txBoxFilter, setTxBoxFilter] = useState('');
-  const [txTypeFilter, setTxTypeFilter] = useState('');
-
   // Popups
   const [boxDetail, setBoxDetail] = useState<CashBox | null>(null);
-  const [transferModal, setTransferModal] = useState<{ fromBox: string; toBox: string; amount: string; notes: string } | null>(null);
+  const [containerDetail, setContainerDetail] = useState<CashContainer | null>(null);
+  const [containerForm, setContainerForm] = useState<{ nameAr: string; nameEn: string; kind: string; provider: string; accountRef: string; currency: string; openingBalance: string; boxIds: number[] } | null>(null);
+  const [transferModal, setTransferModal] = useState<{ from: string; to: string; amount: string; fxRate: string; notes: string } | null>(null);
+  const [profitModal, setProfitModal] = useState<{ containerId: string; amount: string; recipient: string; reason: string } | null>(null);
+  const [moveModal, setMoveModal] = useState<{ containerId: string; kind: 'deposit' | 'withdraw'; amount: string; counterAccountId: string; notes: string } | null>(null);
+  const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
   const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string } | null>(null);
-  const [recDetail, setRecDetail] = useState<Reconciliation | null>(null);
-  const [boxForm, setBoxForm] = useState<BoxForm | null>(null);
+  const [boxForm, setBoxForm] = useState<{ code: string; nameAr: string; nameEn: string; kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT'; parentBoxId: string; department: string; provider: string; currency: string; openingBalance: string } | null>(null);
 
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
     setMsg(text);
@@ -165,77 +186,89 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   };
 
   const load = async () => {
-    const res = await apiFetch<{ boxes: CashBox[]; transactions: CashTx[]; reconciliations: Reconciliation[]; totals?: CashTotals }>('/api/cash/boxes');
-    setBoxes(res.boxes);
-    setTxs(res.transactions);
-    setRecs(res.reconciliations);
-    if (res.totals) setTotals(res.totals);
+    const [boxRes, contRes] = await Promise.all([
+      apiFetch<{ boxes: CashBox[]; reconciliations: Reconciliation[] }>('/api/cash/boxes'),
+      apiFetch<{ containers: CashContainer[]; transactions: ContainerTx[]; totals: ContainerTotals }>('/api/cash/containers')
+    ]);
+    setBoxes(boxRes.boxes);
+    setRecs(boxRes.reconciliations);
+    setContainers(contRes.containers);
+    setCtxs(contRes.transactions);
+    setTotals(contRes.totals);
     try {
       const coa = await apiFetch<{ accounts: CoaAccount[] }>('/api/accounting/coa');
-      setAccounts((coa.accounts || []).filter((a) => a.account_type === 'ASSET' && a.is_postable === 1 && a.is_active === 1));
-    } catch { /* COA list is optional — auto-create still works */ }
+      setAccounts((coa.accounts || []).filter((a) => a.is_postable === 1 && a.is_active === 1));
+    } catch { /* COA list is optional */ }
   };
 
   useEffect(() => {
     load();
   }, [refreshSignal]);
 
-  const kindOf = (b: CashBox) => b.kind || (b.provider ? 'WALLET' : b.box_type);
-  const kindLabel = (b: CashBox) => {
-    const k = kindOf(b);
-    if (k === 'WALLET') return ar ? `محفظة${b.provider ? ` (${PROVIDER_AR[b.provider] || b.provider})` : ''}` : 'Wallet';
-    if (k === 'CASH') return ar ? 'خزينة نقدية' : 'Cash box';
-    if (k === 'BANK') return ar ? 'حساب بنكي' : 'Bank account';
-    return ar ? 'تسوية بطاقات' : 'Card settlement';
-  };
-  const boxLabel = (b: CashBox) => `${ar ? b.name_ar : b.name_en} (${b.code})`;
-  const parentOf = (b: CashBox) => boxes.find((x) => x.id === b.parent_box_id);
-  const childrenOf = (id: number) => boxes.filter((b) => b.parent_box_id === id);
-  const roots = useMemo(() => boxes.filter((b) => b.parent_box_id === null || b.parent_box_id === undefined), [boxes]);
-  const rootsByKind = (kind: string) => roots.filter((b) => kindOf(b) === kind);
-  const sum = (list: CashBox[]) => list.reduce((s, b) => s + b.current_balance, 0);
-  const activeBoxes = useMemo(() => boxes.filter((b) => b.is_active), [boxes]);
-  const grandTotal = totals?.grand_total ?? sum(activeBoxes);
-  const totalPending = useMemo(() => boxes.reduce((s, b) => s + b.pending_amount, 0), [boxes]);
-  const lastTx = (boxId: number) => txs.find((t) => t.cash_box_id === boxId);
+  const activeContainers = useMemo(() => containers.filter((c) => c.is_active === 1), [containers]);
+  const boxContainers = (boxId: number) => activeContainers.filter((c) => c.boxes.some((b) => b.box_id === boxId));
+  const containerTxs = (containerId: number) => ctxs.filter((t) => t.container_id === containerId).slice(0, 20);
+  const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
+  const containerOf = (id: number) => containers.find((c) => c.id === id);
 
-  const filteredTxs = useMemo(
-    () => txs.filter((t) => (!txBoxFilter || t.cash_box_id === Number(txBoxFilter)) && (!txTypeFilter || t.tx_type === txTypeFilter)),
-    [txs, txBoxFilter, txTypeFilter]
-  );
-  const txTypes = useMemo(() => [...new Set(txs.map((t) => t.tx_type))].sort(), [txs]);
-  const boxTxs = (boxId: number) => txs.filter((t) => t.cash_box_id === boxId).slice(0, 20);
-
-  // Grouped <select> options: root — its children, wallets separate.
-  const boxOptionGroups = () => {
-    const groups: Array<{ label: string; boxes: CashBox[] }> = [];
-    for (const root of roots) {
-      const kids = childrenOf(root.id);
-      groups.push({
-        label: kids.length > 0 ? `${boxLabel(root)} — ${kids.map((k) => (ar ? k.name_ar : k.name_en)).join('، ')}` : boxLabel(root),
-        boxes: [root, ...kids]
-      });
+  const doCreateContainer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!containerForm) return;
+    if (containerForm.boxIds.length === 0) {
+      flash(ar ? 'اختر الخزنة التي تنتمي إليها الحاوية' : 'Select at least one cash box', 'err');
+      return;
     }
-    return groups;
+    if (containerForm.kind === 'WALLET' && !containerForm.provider) {
+      flash(ar ? 'المحفظة تتطلب تحديد مزود الخدمة' : 'A wallet requires a provider', 'err');
+      return;
+    }
+    try {
+      const out = await apiFetch<{ container: CashContainer }>('/api/cash/containers', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          nameAr: containerForm.nameAr,
+          nameEn: containerForm.nameEn,
+          kind: containerForm.kind,
+          provider: containerForm.provider,
+          accountRef: containerForm.accountRef,
+          currency: containerForm.currency,
+          openingBalance: Number(containerForm.openingBalance || 0),
+          boxIds: containerForm.boxIds,
+          isShared: containerForm.boxIds.length > 1
+        })
+      });
+      flash(ar ? `تم إنشاء حاوية ${out.container.name_ar} (${out.container.code}) — وظهرت فورًا في خزنة الإجمالي` : `Created container ${out.container.code}`);
+      setContainerForm(null);
+      load();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
   };
 
   const doTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!transferModal) return;
     const amt = Number(transferModal.amount);
-    const from = boxes.find((b) => b.id === Number(transferModal.fromBox));
+    const from = containerOf(Number(transferModal.from));
     if (!from || amt <= 0) return;
-    if (amt > from.current_balance) {
-      flash(ar ? `المبلغ أكبر من رصيد ${from.name_ar} (${fmtMoney(from.current_balance, cur)})` : 'Amount exceeds source balance', 'err');
+    if (amt > from.balance) {
+      flash(ar ? `المبلغ أكبر من رصيد ${from.name_ar} (${fmtMoney(from.balance, from.currency)})` : 'Amount exceeds source balance', 'err');
       return;
     }
     try {
-      const out = await apiFetch<{ fromBalance: number; toBalance: number; journalEntryId: number }>('/api/cash/transfer', {
+      const out = await apiFetch<{ fromBalance: number; toBalance: number; converted: number; fxRate: number | null; journalEntryId: number }>('/api/cash/containers/transfer', {
         method: 'POST',
         idempotent: true,
-        body: JSON.stringify({ fromBoxId: Number(transferModal.fromBox), toBoxId: Number(transferModal.toBox), amount: amt, notes: transferModal.notes })
+        body: JSON.stringify({
+          fromContainerId: Number(transferModal.from),
+          toContainerId: Number(transferModal.to),
+          amount: amt,
+          fxRate: transferModal.fxRate ? Number(transferModal.fxRate) : undefined,
+          notes: transferModal.notes
+        })
       });
-      flash(ar ? `تم التحويل وترحيل القيد رقم ${out.journalEntryId} بنجاح` : `Transfer posted (journal ${out.journalEntryId})`);
+      flash(ar ? `تم التحويل — قيد رقم ${out.journalEntryId}${out.fxRate ? ` بسعر ${out.fxRate}` : ''}` : `Transfer posted (journal ${out.journalEntryId})`);
       setTransferModal(null);
       load();
     } catch (err) {
@@ -243,8 +276,92 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     }
   };
 
-  const recBox = recModal ? boxes.find((b) => b.id === Number(recModal.boxId)) : undefined;
-  const recVariance = recModal && recBox ? Math.round((Number(recModal.actual || 0) - recBox.current_balance) * 100) / 100 : 0;
+  const doProfit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profitModal) return;
+    const c = containerOf(Number(profitModal.containerId));
+    if (!c) return;
+    const amt = Number(profitModal.amount);
+    if (amt <= 0 || amt > c.balance) {
+      flash(ar ? `المبلغ غير صحيح أو أكبر من رصيد ${c.name_ar} (${fmtMoney(c.balance, c.currency)})` : 'Invalid amount or exceeds balance', 'err');
+      return;
+    }
+    try {
+      const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + profitModal.containerId + '/profit-withdrawal', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({ amount: amt, recipient: profitModal.recipient, reason: profitModal.reason })
+      });
+      flash(ar ? `تم سحب أرباح ${fmtMoney(amt, c.currency)} للمالك ${profitModal.recipient} — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Profit withdrawal posted (journal ${out.journalEntryId})`);
+      setProfitModal(null);
+      load();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const doMove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!moveModal) return;
+    const c = containerOf(Number(moveModal.containerId));
+    if (!c) return;
+    const amt = Number(moveModal.amount);
+    if (amt <= 0) return;
+    try {
+      if (moveModal.kind === 'deposit') {
+        const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + moveModal.containerId + '/deposit', {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify({ amount: amt, notes: moveModal.notes })
+        });
+        flash(ar ? `تم الإيداع — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Deposit posted (journal ${out.journalEntryId})`);
+      } else {
+        if (!moveModal.counterAccountId) {
+          flash(ar ? 'اختر الحساب المقابل للسحب' : 'Select the counter account', 'err');
+          return;
+        }
+        const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + moveModal.containerId + '/withdraw', {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify({ amount: amt, counterAccountId: Number(moveModal.counterAccountId), notes: moveModal.notes })
+        });
+        flash(ar ? `تم السحب — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Withdrawal posted (journal ${out.journalEntryId})`);
+      }
+      setMoveModal(null);
+      load();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const doLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkModal) return;
+    try {
+      await apiFetch<{ container: CashContainer }>('/api/cash/containers/' + linkModal.containerId + '/link', {
+        method: 'POST',
+        body: JSON.stringify({ boxId: Number(linkModal.boxId) })
+      });
+      flash(ar ? 'تم ربط الحاوية بالخزنة — ستظهر تحتها فورًا وتُحسب مرة واحدة في الإجمالي' : 'Container linked');
+      setLinkModal(null);
+      load();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const doUnlink = async (containerId: number, boxId: number) => {
+    try {
+      await apiFetch<{ container: CashContainer }>('/api/cash/containers/' + containerId + '/unlink', {
+        method: 'POST',
+        body: JSON.stringify({ boxId })
+      });
+      flash(ar ? 'تم فك الربط' : 'Unlinked');
+      load();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
 
   const doReconcile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -273,79 +390,35 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     }
   };
 
-  const openCreateForm = () => setBoxForm(emptyForm(cur));
-  const openEditForm = (b: CashBox) => setBoxForm({
-    id: b.id,
-    code: b.code,
-    nameAr: b.name_ar,
-    nameEn: b.name_en,
-    kind: (kindOf(b) === 'WALLET' ? 'WALLET' : b.box_type) as BoxForm['kind'],
-    parentBoxId: b.parent_box_id ? String(b.parent_box_id) : '',
-    department: b.department || '',
-    departments: (b.departments || []).map((d) => d.department),
-    provider: b.provider || '',
-    accountRef: b.account_ref || '',
-    currency: b.currency,
-    openingBalance: String(b.opening_balance),
-    accountId: String(b.account_id),
-    isActive: b.is_active === 1
-  });
-
-  const submitBoxForm = async (e: React.FormEvent) => {
+  const doCreateBox = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!boxForm) return;
     const isWallet = boxForm.kind === 'WALLET';
     if (isWallet && !boxForm.provider) {
-      flash(ar ? 'المحفظة تتطلب تحديد مزود الخدمة (إنستا باي / فودافون كاش / أورنج كاش)' : 'A wallet requires a provider', 'err');
+      flash(ar ? 'المحفظة تتطلب تحديد مزود الخدمة' : 'A wallet requires a provider', 'err');
       return;
     }
-    if (boxForm.parentBoxId && !boxForm.department && boxForm.departments.length === 0) {
-      flash(ar ? 'الخزينة الفرعية تتطلب تحديد القسم التابعة له' : 'A sub-box requires a department', 'err');
-      return;
-    }
-    const departments = boxForm.departments.length > 0 ? boxForm.departments : boxForm.department ? [boxForm.department] : [];
     try {
-      if (boxForm.id === null) {
-        const out = await apiFetch<{ box: CashBox }>('/api/cash/boxes', {
-          method: 'POST',
-          idempotent: true,
-          body: JSON.stringify({
-            code: boxForm.code,
-            nameAr: boxForm.nameAr,
-            nameEn: boxForm.nameEn,
-            kind: boxForm.kind,
-            boxType: isWallet ? 'BANK' : boxForm.kind,
-            parentBoxId: boxForm.parentBoxId ? Number(boxForm.parentBoxId) : null,
-            department: boxForm.department || departments[0] || '',
-            departments,
-            provider: boxForm.provider,
-            accountRef: boxForm.accountRef,
-            currency: boxForm.currency,
-            openingBalance: Number(boxForm.openingBalance || 0),
-            accountId: boxForm.accountId === 'auto' ? null : Number(boxForm.accountId),
-            isShared: departments.length > 1
-          })
-        });
-        flash(ar ? `تم إنشاء ${out.box.name_ar} (${out.box.code}) بنجاح` : `Created ${out.box.code}`);
-      } else {
-        const out = await apiFetch<{ box: CashBox }>(`/api/cash/boxes/${boxForm.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            nameAr: boxForm.nameAr,
-            nameEn: boxForm.nameEn,
-            kind: boxForm.kind,
-            parentBoxId: boxForm.parentBoxId ? Number(boxForm.parentBoxId) : null,
-            department: boxForm.department || departments[0] || '',
-            departments,
-            provider: boxForm.provider,
-            accountRef: boxForm.accountRef,
-            currency: boxForm.currency,
-            isShared: departments.length > 1,
-            isActive: boxForm.isActive
-          })
-        });
-        flash(ar ? `تم تعديل ${out.box.name_ar} بنجاح` : `Updated ${out.box.code}`);
-      }
+      const out = await apiFetch<{ box: CashBox }>('/api/cash/boxes', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          code: boxForm.code,
+          nameAr: boxForm.nameAr,
+          nameEn: boxForm.nameEn,
+          kind: boxForm.kind,
+          boxType: isWallet ? 'BANK' : boxForm.kind,
+          parentBoxId: boxForm.parentBoxId ? Number(boxForm.parentBoxId) : null,
+          department: boxForm.department || '',
+          departments: boxForm.department ? [boxForm.department] : [],
+          provider: boxForm.provider,
+          currency: boxForm.currency,
+          openingBalance: Number(boxForm.openingBalance || 0),
+          accountId: null,
+          isShared: false
+        })
+      });
+      flash(ar ? `تم إنشاء خزنة ${out.box.name_ar} — أضف لها حاويات من زر «حاوية جديدة»` : `Created box ${out.box.code}`);
       setBoxForm(null);
       load();
     } catch (err) {
@@ -353,115 +426,51 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     }
   };
 
-  const exportTxsCsv = () => {
-    downloadCsv('cash-transactions.csv', ['Date', 'Box', 'Type', 'Description', 'Amount', 'Balance After'],
-      filteredTxs.map((t) => [t.created_at, t.cash_box_name_ar, t.tx_type, t.description, t.signed_amount, t.balance_after]));
+  const exportCtxCsv = () => {
+    downloadCsv('container-transactions.csv', ['Date', 'Container', 'Type', 'Description', 'From/To', 'Amount', 'Balance After'],
+      ctxs.map((t) => [t.created_at, t.container_name_ar, t.tx_type, t.description, t.counter_name_ar || '', t.signed_amount, t.balance_after]));
   };
 
-  const exportRecsCsv = () => {
-    downloadCsv('reconciliations.csv', ['Date', 'Box', 'Type', 'System Balance', 'Actual Balance', 'Variance', 'Reference', 'Performed By'],
-      recs.map((r) => [r.reconcile_date, r.cash_box_name_ar, r.reconcile_type, r.system_balance, r.actual_balance, r.variance, r.statement_ref, r.performed_by_name]));
-  };
-
-  const toggleDept = (dept: string) => {
-    if (!boxForm) return;
-    const has = boxForm.departments.includes(dept);
-    const departments = has ? boxForm.departments.filter((d) => d !== dept) : [...boxForm.departments, dept];
-    setBoxForm({ ...boxForm, departments, department: departments[0] || boxForm.department });
-  };
-
-  const boxRow = (cb: CashBox, depth: number) => {
-    const lt = lastTx(cb.id);
-    const parent = parentOf(cb);
-    return (
-      <div key={cb.id} className={`${depth > 0 ? 'ms-6 border-s-2 border-amber-400' : ''}`}>
-        <div className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 text-xs space-y-1 ${cb.is_active === 0 ? 'opacity-55' : ''}`}>
-          <div className="flex justify-between items-center gap-2 flex-wrap">
-            <span className="font-mono text-[11px] text-slate-500">
-              {depth > 0 ? '└ ' : ''}{cb.code} • {kindLabel(cb)}
-              {parent ? ` • ${ar ? 'تابعة لـ' : 'child of'} ${parent.name_ar}` : ''}
-              {cb.is_shared === 1 ? ` • ${ar ? 'مشترك — يُحسب مرة واحدة في الإجمالي' : 'shared — counted once in totals'}` : ''}
-              {cb.is_active === 0 ? ` • ${ar ? 'موقوفة' : 'inactive'}` : ''}
-            </span>
-            <span className="flex gap-1">
-              <button onClick={() => setBoxDetail(cb)} className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'التفاصيل' : 'Details'}><Eye className="w-3.5 h-3.5" /></button>
-              <button onClick={() => openEditForm(cb)} className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'تعديل' : 'Edit'}><Pencil className="w-3.5 h-3.5" /></button>
-              <button
-                onClick={() => setTransferModal({ fromBox: String(cb.id), toBox: boxes.find((b) => b.id !== cb.id) ? String(boxes.find((b) => b.id !== cb.id)!.id) : '', amount: '', notes: '' })}
-                className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'تحويل' : 'Transfer'}
-              >
-                <ArrowLeftRight className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => setRecModal({ boxId: String(cb.id), type: cb.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '' })}
-                className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'جرد / مطابقة' : 'Reconcile'}
-              >
-                <Scale className="w-3.5 h-3.5" />
-              </button>
-            </span>
-          </div>
-          <div className="flex justify-between items-center gap-2 flex-wrap">
-            <span className="font-bold text-sm">{ar ? cb.name_ar : cb.name_en}</span>
-            <span className="text-base font-extrabold text-emerald-600">{fmtMoney(cb.current_balance, cb.currency)}</span>
-          </div>
-          <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
-            <span>{ar ? 'القسم: ' : 'Dept: '}{(cb.departments && cb.departments.length > 0 ? cb.departments.map((d) => `${DEPT_AR[d.department] || d.department}${d.is_default === 1 ? ' ★' : ''}`).join('، ') : (DEPT_AR[cb.department] || cb.department || '—'))}</span>
-            {cb.provider && <span>{ar ? 'المزود: ' : 'Provider: '}{PROVIDER_AR[cb.provider] || cb.provider}</span>}
-            {cb.account_ref && <span>{ar ? 'رقم الحساب: ' : 'Account no: '}{cb.account_ref}</span>}
-            <span>{ar ? 'الحساب المحاسبي: ' : 'GL: '}{cb.account_code} — {cb.account_name_ar}</span>
-          </div>
-          <div className="text-[11px] text-amber-600">
-            {ar ? 'مبالغ معلقة غير معتمدة:' : 'Pending (Excluded):'} {fmtMoney(cb.pending_amount, cur)}
-          </div>
-          {lt && (
-            <div className="text-[11px] text-slate-500 border-t border-slate-100 dark:border-slate-800 pt-1">
-              {ar ? 'آخر حركة: ' : 'Last tx: '}{lt.tx_type} — {lt.description} • {fmtMoney(lt.signed_amount, cur)} • {lt.created_at}
-            </div>
-          )}
-        </div>
-        {childrenOf(cb.id).map((child) => boxRow(child, depth + 1))}
-      </div>
-    );
-  };
-
-  const treeSection = (title: string, icon: React.ReactNode, kind: string) => {
-    const list = rootsByKind(kind);
-    if (list.length === 0) return null;
-    return (
-      <div>
-        <h3 className="font-extrabold text-sm mb-2 flex items-center gap-1.5">{icon} {title}</h3>
-        <div className="space-y-2">{list.map((r) => boxRow(r, 0))}</div>
-      </div>
-    );
-  };
-
-  const groupTotal = (parentId: number) => totals?.group_totals.find((g) => g.parent_box_id === parentId)?.total;
+  const transferFrom = transferModal ? containerOf(Number(transferModal.from)) : undefined;
+  const transferTo = transferModal ? containerOf(Number(transferModal.to)) : undefined;
+  const crossCurrency = transferFrom && transferTo && transferFrom.currency !== transferTo.currency;
+  const recBox = recModal ? boxOf(Number(recModal.boxId)) : undefined;
+  const recVariance = recModal && recBox ? Math.round((Number(recModal.actual || 0) - recBox.current_balance) * 100) / 100 : 0;
+  const profitContainer = profitModal ? containerOf(Number(profitModal.containerId)) : undefined;
+  const moveContainer = moveModal ? containerOf(Number(moveModal.containerId)) : undefined;
+  const detailBoxTotals = boxDetail ? totals?.by_box.find((b) => b.box_id === boxDetail.id) : undefined;
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Wallet className="w-5 h-5 text-amber-500" />
-          <h2 className="text-lg font-extrabold">{ar ? 'الخزائن والبنوك والمحافظ والمطابقة' : 'Cash Boxes, Banks, Wallets & Reconciliation'}</h2>
+          <Boxes className="w-5 h-5 text-amber-500" />
+          <h2 className="text-lg font-extrabold">{ar ? 'الخزائن والحاويات' : 'Cash Boxes & Containers'}</h2>
         </div>
-        <div className="flex gap-2 text-xs">
+        <div className="flex gap-2 text-xs flex-wrap">
           <button
-            onClick={openCreateForm}
+            onClick={() => setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: cur, openingBalance: '0', boxIds: boxes.length === 1 ? [boxes[0].id] : [] })}
             className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
           >
-            <Plus className="w-3.5 h-3.5" /> {ar ? 'إضافة خزينة / محفظة' : 'Add Box / Wallet'}
+            <Plus className="w-3.5 h-3.5" /> {ar ? 'حاوية جديدة' : 'New Container'}
           </button>
           <button
-            onClick={() => setTransferModal({ fromBox: boxes[0] ? String(boxes[0].id) : '', toBox: boxes[1] ? String(boxes[1].id) : '', amount: '', notes: '' })}
+            onClick={() => setTransferModal({ from: activeContainers[0] ? String(activeContainers[0].id) : '', to: activeContainers[1] ? String(activeContainers[1].id) : '', amount: '', fxRate: '', notes: '' })}
             className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"
           >
-            <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين الخزائن' : 'Transfer'}
+            <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
           </button>
           <button
-            onClick={() => setRecModal({ boxId: boxes[0] ? String(boxes[0].id) : '', type: 'CASH_COUNT', actual: '', ref: '', notes: '' })}
-            className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold flex items-center gap-1"
+            onClick={() => setProfitModal({ containerId: activeContainers[0] ? String(activeContainers[0].id) : '', amount: '', recipient: '', reason: '' })}
+            className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold flex items-center gap-1"
           >
-            <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة' : 'Count / Reconcile'}
+            <TrendingDown className="w-3.5 h-3.5" /> {ar ? 'سحب أرباح' : 'Profit Withdrawal'}
+          </button>
+          <button
+            onClick={() => setBoxForm({ code: '', nameAr: '', nameEn: '', kind: 'CASH', parentBoxId: '', department: '', provider: '', currency: cur, openingBalance: '0' })}
+            className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" /> {ar ? 'خزنة جديدة' : 'New Box'}
           </button>
         </div>
       </div>
@@ -470,326 +479,454 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         <div className={`p-2.5 rounded-lg text-xs font-semibold ${msgKind === 'ok' ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200'}`}>{msg}</div>
       )}
 
-      {/* Summary strip — grand total across ALL boxes/wallets/banks */}
+      {/* Totals by currency — never mixed */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        {(totals?.by_currency || []).map((c) => (
+          <div key={c.currency} className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
+            <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Banknote className="w-4 h-4 text-emerald-500" /> {ar ? `إجمالي ${c.currency}` : `Total ${c.currency}`}</div>
+            <div className="text-lg font-extrabold mt-1">{fmtMoney(c.total, c.currency)}</div>
+          </div>
+        ))}
         <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Banknote className="w-4 h-4 text-emerald-500" /> {ar ? 'إجمالي النقدية' : 'Total Cash'}</div>
-          <div className="text-lg font-extrabold mt-1">{fmtMoney(totals?.total_cash ?? sum(rootsByKind('CASH')), cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Landmark className="w-4 h-4 text-sky-500" /> {ar ? 'إجمالي البنوك' : 'Total Banks'}</div>
-          <div className="text-lg font-extrabold mt-1">{fmtMoney(totals?.total_banks ?? 0, cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Smartphone className="w-4 h-4 text-violet-500" /> {ar ? 'إجمالي المحافظ' : 'Total Wallets'}</div>
-          <div className="text-lg font-extrabold mt-1">{fmtMoney(totals?.total_wallets ?? 0, cur)}</div>
-          <div className="text-[11px] text-slate-500 mt-0.5">{ar ? 'تسوية البطاقات: ' : 'Card clearing: '}{fmtMoney(totals?.total_pos ?? 0, cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Wallet className="w-4 h-4 text-amber-500" /> {ar ? 'الإجمالي العام (معتمد)' : 'Grand Total (approved)'}</div>
-          <div className="text-lg font-extrabold mt-1">{fmtMoney(grandTotal, cur)}</div>
-          <div className="text-[11px] text-amber-600 mt-0.5">{ar ? 'معلق غير معتمد:' : 'Pending:'} {fmtMoney(totalPending, cur)}</div>
+          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Wallet className="w-4 h-4 text-amber-500" /> {ar ? `الإجمالي العام (${totals?.totals_currency || cur})` : `Grand Total (${totals?.totals_currency || cur})`}</div>
+          <div className="text-lg font-extrabold mt-1">{fmtMoney(totals?.grand_total_base ?? 0, totals?.totals_currency || cur)}</div>
+          <div className="text-[11px] text-slate-500 mt-0.5">{ar ? 'كل حاوية تُحسب مرة واحدة مهما ارتبطت بعدة خزن' : 'Each container counted once, however many boxes link to it'}</div>
         </div>
       </div>
-
-      {/* Per-main-box group totals */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5 text-xs">
-        <div className="font-extrabold mb-2 flex items-center gap-1.5"><FolderTree className="w-4 h-4 text-amber-500" /> {ar ? 'إجمالي كل خزينة رئيسية مع فروعها' : 'Group total per main box (with its sub-boxes)'}</div>
-        <div className="flex flex-wrap gap-2">
-          {(totals?.group_totals || roots.map((r) => ({ parent_box_id: r.id, parent_code: r.code, parent_name_ar: r.name_ar, kind: kindOf(r), total: sum([r, ...childrenOf(r.id)]), box_ids: [] })) ).map((g) => (
-            <span key={g.parent_box_id} className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">
-              {g.parent_name_ar} ({g.parent_code}): {fmtMoney(g.total, cur)}
-            </span>
-          ))}
+      {totals && totals.fx_unconverted_container_ids.length > 0 && (
+        <div className="p-2.5 rounded-lg text-xs font-semibold bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          {ar ? `تنبيه: ${totals.fx_unconverted_container_ids.length} حاوية بعملة أجنبية بلا سعر صرف مخزّن — إجماليها بالعملة الأساسية غير محسوب بدقة، حدّث الأسعار أولًا.` : `Warning: ${totals.fx_unconverted_container_ids.length} foreign-currency containers have no stored FX rate.`}
         </div>
-        <p className="text-[11px] text-slate-500 mt-2">{ar ? 'إجمالي المجموعة = رصيد الخزينة الرئيسية + كل خزائنها الفرعية، وكل صندوق يُحسب مرة واحدة فقط.' : 'Group total = main box balance + all its sub-boxes, each counted once.'}</p>
-      </div>
+      )}
 
-      {/* Per-department totals — shared wallets counted once */}
+      {/* ===== خزنة الإجمالي — إجمالي كل حاوية ===== */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5 text-xs">
-        <div className="font-extrabold mb-2">{ar ? 'الإجمالي حسب القسم' : 'Totals by department'}</div>
-        <div className="flex flex-wrap gap-2">
-          {(totals?.department_totals || []).map((d) => (
-            <span key={d.department} className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">
-              {DEPT_AR[d.department] || d.department}: {fmtMoney(d.total, cur)}
-              {d.shared_box_ids.length > 0 && <span className="text-violet-600"> • {ar ? 'يشمل محفظة مشتركة' : 'incl. shared wallet'}</span>}
-            </span>
+        <div className="font-extrabold mb-1 flex items-center gap-1.5"><Boxes className="w-4 h-4 text-amber-500" /> {ar ? 'خزنة الإجمالي — إجمالي كل حاوية' : 'Grand Cashbox — Total per Container'}</div>
+        <p className="text-[11px] text-slate-500 mb-3">
+          {ar
+            ? 'كل حاوية في سطر: نوعها وعملتها وإجماليها مرة واحدة، وتحتها الخزن اللي جاي منها. أي حاوية جديدة بتضيفها بتظهر هنا تلقائيًا.'
+            : 'One row per container: kind, currency and total counted once, with the boxes it comes from. Any new container appears here automatically.'}
+        </p>
+        <div className="space-y-2">
+          {(totals?.by_kind || []).map((g) => (
+            <div key={`${g.kind}|${g.currency}`} className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+              <div className="flex flex-wrap justify-between items-center gap-2">
+                <span className="font-extrabold flex items-center gap-1.5">{kindIcon(g.kind)} {KIND_AR[g.kind] || g.kind} — {g.currency}</span>
+                <span className="text-base font-extrabold text-emerald-600">{fmtMoney(g.total, g.currency)}</span>
+              </div>
+              <div className="mt-2 space-y-1">
+                {g.container_ids.map((cid) => {
+                  const c = containerOf(cid);
+                  if (!c) return null;
+                  return (
+                    <div key={cid} className="flex flex-wrap justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-2.5 py-1.5">
+                      <button onClick={() => setContainerDetail(c)} className="font-bold hover:underline text-start">
+                        {ar ? c.name_ar : c.name_en} <span className="text-slate-400 font-normal">({c.code})</span>
+                        {c.is_shared === 1 && <span className="text-violet-600"> • {ar ? 'مشترك' : 'shared'}</span>}
+                      </button>
+                      <span className="flex items-center gap-2">
+                        <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
+                        <span className="text-slate-400">{ar ? 'من: ' : 'from: '}{c.boxes.map((b) => b.box_name_ar).join('، ') || '—'}</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           ))}
-          {totals && totals.unassigned_total > 0 && (
-            <span className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">{ar ? 'بدون قسم: ' : 'Unassigned: '}{fmtMoney(totals.unassigned_total, cur)}</span>
+          {(!totals || totals.by_kind.length === 0) && (
+            <p className="text-slate-500 text-center py-3">{ar ? 'لا توجد حاويات بعد' : 'No containers yet'}</p>
           )}
         </div>
-        <p className="text-[11px] text-slate-500 mt-2">
-          {ar
-            ? 'المحفظة المشتركة تظهر تحت كل قسم مرتبط بها، لكنها تُحسب مرة واحدة فقط في الإجمالي (تحت قسمها الافتراضي ★) — ومجموع إجماليات الأقسام يساوي الإجمالي العام.'
-            : 'A shared wallet is listed under every linked department but counted only once in totals (under its default department ★) — department totals sum to the grand total.'}
-        </p>
       </div>
 
-      {/* Tree view */}
-      {treeSection(ar ? 'الخزائن النقدية الرئيسية' : 'Main Cash Boxes', <Banknote className="w-4 h-4 text-emerald-500" />, 'CASH')}
-      {treeSection(ar ? 'الحسابات البنكية' : 'Bank Accounts', <Landmark className="w-4 h-4 text-sky-500" />, 'BANK')}
-      {treeSection(ar ? 'المحافظ الإلكترونية' : 'E-Wallets', <Smartphone className="w-4 h-4 text-violet-500" />, 'WALLET')}
-      {treeSection(ar ? 'حسابات التسوية' : 'Settlement Accounts', <CreditCard className="w-4 h-4 text-violet-500" />, 'POS_SETTLEMENT')}
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Transactions */}
-        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
-          <div className="p-3 border-b flex flex-wrap items-center gap-2">
-            <span className="font-bold text-xs">{ar ? 'حركات الخزائن والبنوك المعتمدة' : 'Approved Cash Transactions'}</span>
-            <select value={txBoxFilter} onChange={(e) => setTxBoxFilter(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800 text-xs">
-              <option value="">{ar ? 'كل الخزائن' : 'All boxes'}</option>
-              {boxes.map((b) => <option key={b.id} value={b.id}>{b.name_ar}</option>)}
-            </select>
-            <select value={txTypeFilter} onChange={(e) => setTxTypeFilter(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800 text-xs">
-              <option value="">{ar ? 'كل الأنواع' : 'All types'}</option>
-              {txTypes.map((t) => <option key={t} value={t}>{t}</option>)}
-            </select>
-            <button onClick={exportTxsCsv} className="ms-auto px-2.5 py-1 rounded border text-xs font-bold flex items-center gap-1"><Download className="w-3 h-3" /> CSV</button>
-          </div>
-          <table className="w-full text-xs">
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredTxs.slice(0, 50).map((t) => (
-                <tr key={t.id}>
-                  <td className="p-2 font-semibold">{t.cash_box_name_ar}</td>
-                  <td className="p-2">{t.tx_type} — {t.description}<div className="text-[10px] text-slate-400">{t.created_at}{t.user_name ? ` • ${t.user_name}` : ''}</div></td>
-                  <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, cur)}</td>
-                </tr>
-              ))}
-              {filteredTxs.length === 0 && (
-                <tr><td className="p-4 text-center text-slate-500" colSpan={3}>{ar ? 'لا توجد حركات مطابقة' : 'No matching transactions'}</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Reconciliation history */}
-        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
-          <div className="p-3 border-b flex flex-wrap items-center gap-2">
-            <span className="font-bold text-xs">{ar ? 'سجل الجرد والمطابقات' : 'Reconciliation History'}</span>
-            <button onClick={exportRecsCsv} className="ms-auto px-2.5 py-1 rounded border text-xs font-bold flex items-center gap-1"><Download className="w-3 h-3" /> CSV</button>
-            <button onClick={() => window.print()} className="px-2.5 py-1 rounded border text-xs font-bold flex items-center gap-1"><Printer className="w-3 h-3" /> {ar ? 'طباعة' : 'Print'}</button>
-          </div>
-          <table className="w-full text-xs">
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {recs.map((r) => (
-                <tr key={r.id} onClick={() => setRecDetail(r)} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                  <td className="p-2 font-semibold">{r.cash_box_name_ar} <span className="text-slate-400 font-normal">({r.reconcile_date})</span><div className="text-[10px] text-slate-400">{r.reconcile_type === 'BANK_STATEMENT' ? (ar ? 'مطابقة بنكية' : 'Bank statement') : (ar ? 'جرد نقدي' : 'Cash count')} • {r.performed_by_name || ''}</div></td>
-                  <td className="p-2 text-end">
-                    <div className="text-[11px] text-slate-500">{ar ? 'نظامي' : 'System'} {fmtMoney(r.system_balance, '')} / {ar ? 'فعلي' : 'Actual'} {fmtMoney(r.actual_balance, '')}</div>
-                    <span className={`font-bold ${r.variance !== 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                      {ar ? 'الفرق' : 'Var'}: {fmtMoney(r.variance, cur)} {r.variance === 0 ? '✓' : r.variance > 0 ? (ar ? '(زيادة)' : '(surplus)') : (ar ? '(عجز)' : '(shortage)')}
+      {/* ===== الخزن — افتح أي خزنة تشوف حاوياتها ===== */}
+      <div>
+        <h3 className="font-extrabold text-sm mb-2">{ar ? 'الخزن — افتح أي خزنة تشوف حاوياتها وكل حاوية فيها كام' : 'Cash Boxes — open any box to see its containers'}</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
+          {boxes.map((b) => {
+            const conts = boxContainers(b.id);
+            const boxTotal = totals?.by_box.find((x) => x.box_id === b.id);
+            return (
+              <div key={b.id} className={`bg-white dark:bg-slate-900 rounded-xl border p-3.5 space-y-2 ${b.is_active === 0 ? 'opacity-55' : ''}`}>
+                <div className="flex justify-between items-start gap-2">
+                  <div>
+                    <div className="font-extrabold text-sm">{ar ? b.name_ar : b.name_en}</div>
+                    <div className="text-[11px] text-slate-500">{b.code} • {b.currency}{b.is_shared === 1 ? ` • ${ar ? 'مشترك' : 'shared'}` : ''}</div>
+                  </div>
+                  <button onClick={() => setBoxDetail(b)} className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'التفاصيل والحركات' : 'Details & movements'}>
+                    <Eye className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {conts.length === 0 && (
+                  <p className="text-slate-500">{ar ? 'لا توجد حاويات بعد — أضف حاوية من زر «حاوية جديدة»' : 'No containers yet — add one from “New Container”'}</p>
+                )}
+                {conts.map((c) => (
+                  <button key={c.id} onClick={() => setContainerDetail(c)} className="w-full flex justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-start">
+                    <span className="font-bold flex items-center gap-1.5">{kindIcon(c.kind)} {ar ? c.name_ar : c.name_en}
+                      {c.is_shared === 1 && <span className="text-violet-600 font-normal">• {ar ? 'مشترك' : 'shared'}</span>}
                     </span>
-                  </td>
-                </tr>
-              ))}
-              {recs.length === 0 && (
-                <tr><td className="p-4 text-center text-slate-500">{ar ? 'لا توجد مطابقات مسجلة بعد' : 'No reconciliations recorded yet'}</td></tr>
-              )}
-            </tbody>
-          </table>
+                    <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
+                  </button>
+                ))}
+                <div className="flex justify-between items-center border-t border-slate-100 dark:border-slate-800 pt-2">
+                  <span className="font-bold text-slate-500">{ar ? 'إجمالي الخزنة' : 'Box total'}</span>
+                  <span className="font-extrabold text-emerald-600">
+                    {boxTotal
+                      ? boxTotal.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ')
+                      : fmtMoney(b.current_balance, b.currency)}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 
-      {/* --- Box detail popup --- */}
+      {/* ===== آخر حركات الحاويات — جاية من فين ورايحة فين ===== */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+        <div className="p-3 border-b flex flex-wrap items-center gap-2">
+          <span className="font-bold text-xs">{ar ? 'آخر حركات الحاويات — كل حاجة جاية من فين ورايحة فين' : 'Latest Container Movements — where money came from and went to'}</span>
+          <button onClick={exportCtxCsv} className="ms-auto px-2.5 py-1 rounded border text-xs font-bold flex items-center gap-1"><Download className="w-3 h-3" /> CSV</button>
+        </div>
+        <table className="w-full text-xs">
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            {ctxs.slice(0, 50).map((t) => (
+              <tr key={t.id}>
+                <td className="p-2 font-semibold">{t.container_name_ar}</td>
+                <td className="p-2">
+                  {TX_AR[t.tx_type] || t.tx_type} — {t.description}
+                  {t.counter_name_ar && <span className="text-violet-600"> ⇄ {t.counter_name_ar}</span>}
+                  <div className="text-[10px] text-slate-400">{t.created_at}{t.user_name ? ` • ${t.user_name}` : ''}{t.fx_rate ? ` • سعر ${t.fx_rate} (${t.fx_source})` : ''}</div>
+                </td>
+                <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, t.currency)}</td>
+              </tr>
+            ))}
+            {ctxs.length === 0 && (
+              <tr><td className="p-4 text-center text-slate-500" colSpan={3}>{ar ? 'لا توجد حركات بعد' : 'No movements yet'}</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* --- Box detail popup: its containers + movements + actions --- */}
       {boxDetail && (
         <ModalShell title={`${boxDetail.code} — ${ar ? boxDetail.name_ar : boxDetail.name_en}`} onClose={() => setBoxDetail(null)} wide>
           <div className="grid grid-cols-2 gap-2">
-            <div><span className="text-slate-500">{ar ? 'النوع: ' : 'Type: '}</span><strong>{kindLabel(boxDetail)}</strong></div>
             <div><span className="text-slate-500">{ar ? 'العملة: ' : 'Currency: '}</span><strong>{boxDetail.currency}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الخزينة الأب: ' : 'Parent box: '}</span><strong>{parentOf(boxDetail) ? parentOf(boxDetail)!.name_ar : (ar ? 'خزينة رئيسية' : 'Main box')}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'القسم: ' : 'Department: '}</span><strong>{(boxDetail.departments && boxDetail.departments.length > 0 ? boxDetail.departments.map((d) => `${DEPT_AR[d.department] || d.department}${d.is_default === 1 ? ' ★' : ''}`).join('، ') : (DEPT_AR[boxDetail.department] || boxDetail.department || '—'))}</strong></div>
-            {boxDetail.provider && <div><span className="text-slate-500">{ar ? 'المزود: ' : 'Provider: '}</span><strong>{PROVIDER_AR[boxDetail.provider] || boxDetail.provider}</strong></div>}
-            {boxDetail.account_ref && <div><span className="text-slate-500">{ar ? 'رقم الحساب/المحفظة: ' : 'Account no: '}</span><strong>{boxDetail.account_ref}</strong></div>}
-            <div><span className="text-slate-500">{ar ? 'مشترك: ' : 'Shared: '}</span><strong>{boxDetail.is_shared === 1 ? (ar ? 'نعم — يُحسب مرة واحدة في الإجمالي' : 'Yes — counted once in totals') : (ar ? 'لا' : 'No')}</strong></div>
             <div><span className="text-slate-500">{ar ? 'الحساب المحاسبي: ' : 'GL account: '}</span><strong>{boxDetail.account_code} — {boxDetail.account_name_ar}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الرصيد الافتتاحي: ' : 'Opening balance: '}</span><strong>{fmtMoney(boxDetail.opening_balance, boxDetail.currency)}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الرصيد الحالي: ' : 'Current balance: '}</span><strong className="text-emerald-600">{fmtMoney(boxDetail.current_balance, boxDetail.currency)}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'إجمالي الخزنة (من حاوياتها): ' : 'Box total (from its containers): '}</span><strong className="text-emerald-600">{detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}</strong></div>
             <div><span className="text-slate-500">{ar ? 'معلق غير معتمد: ' : 'Pending: '}</span><strong className="text-amber-600">{fmtMoney(boxDetail.pending_amount, cur)}</strong></div>
-            {boxDetail.parent_box_id === null && groupTotal(boxDetail.id) !== undefined && (
-              <div><span className="text-slate-500">{ar ? 'إجمالي المجموعة (مع الفروع): ' : 'Group total (with children): '}</span><strong>{fmtMoney(groupTotal(boxDetail.id)!, boxDetail.currency)}</strong></div>
-            )}
           </div>
+          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'حاويات الخزنة' : 'Box Containers'}</h4>
+          {boxContainers(boxDetail.id).length === 0 && <p className="text-slate-500">{ar ? 'لا توجد حاويات بعد' : 'No containers yet'}</p>}
+          {boxContainers(boxDetail.id).map((c) => (
+            <div key={c.id} className="flex justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
+              <button onClick={() => { setBoxDetail(null); setContainerDetail(c); }} className="font-bold hover:underline text-start flex items-center gap-1.5">
+                {kindIcon(c.kind)} {ar ? c.name_ar : c.name_en} <span className="text-slate-400 font-normal">({c.code} • {c.currency})</span>
+                {c.is_shared === 1 && <span className="text-violet-600 font-normal">• {ar ? 'مشترك' : 'shared'}</span>}
+              </button>
+              <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
+            </div>
+          ))}
           <div className="flex gap-2 flex-wrap">
             <button
-              onClick={() => { setBoxDetail(null); openEditForm(boxDetail); }}
+              onClick={() => { setBoxDetail(null); setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: boxDetail.currency, openingBalance: '0', boxIds: [boxDetail.id] }); }}
               className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
             >
-              <Pencil className="w-3.5 h-3.5" /> {ar ? 'تعديل' : 'Edit'}
-            </button>
-            <button
-              onClick={() => { setBoxDetail(null); setTransferModal({ fromBox: String(boxDetail.id), toBox: boxes.find((b) => b.id !== boxDetail.id) ? String(boxes.find((b) => b.id !== boxDetail.id)!.id) : '', amount: '', notes: '' }); }}
-              className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"
-            >
-              <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل من هذه الخزينة' : 'Transfer from this box'}
+              <Plus className="w-3.5 h-3.5" /> {ar ? 'أضف حاوية لهذه الخزنة' : 'Add container to this box'}
             </button>
             <button
               onClick={() => { setBoxDetail(null); setRecModal({ boxId: String(boxDetail.id), type: boxDetail.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '' }); }}
               className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold flex items-center gap-1"
             >
-              <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزينة' : 'Count / reconcile this box'}
+              <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزنة' : 'Count / reconcile this box'}
             </button>
           </div>
-          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'أحدث الحركات (20)' : 'Recent Transactions (20)'}</h4>
-          <table className="w-full text-xs">
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {boxTxs(boxDetail.id).map((t) => (
-                <tr key={t.id}>
-                  <td className="p-2">{t.tx_type} — {t.description}<div className="text-[10px] text-slate-400">{t.created_at}</div></td>
-                  <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, cur)}</td>
-                  <td className="p-2 text-end font-mono text-slate-500">{fmtMoney(t.balance_after, '')}</td>
-                </tr>
-              ))}
-              {boxTxs(boxDetail.id).length === 0 && (
-                <tr><td className="p-3 text-center text-slate-500">{ar ? 'لا توجد حركات بعد' : 'No transactions yet'}</td></tr>
-              )}
-            </tbody>
-          </table>
+          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'سجل الجرد والمطابقات لهذه الخزنة' : 'Reconciliations for this box'}</h4>
+          {recs.filter((r) => r.cash_box_id === boxDetail.id).slice(0, 10).map((r) => (
+            <div key={r.id} className="flex justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
+              <span>{r.reconcile_date} • {r.reconcile_type === 'BANK_STATEMENT' ? (ar ? 'مطابقة بنكية' : 'Bank statement') : (ar ? 'جرد نقدي' : 'Cash count')}</span>
+              <span className={`font-bold ${r.variance !== 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{ar ? 'الفرق' : 'Var'}: {fmtMoney(r.variance, cur)}</span>
+            </div>
+          ))}
+          {recs.filter((r) => r.cash_box_id === boxDetail.id).length === 0 && <p className="text-slate-500">{ar ? 'لا توجد مطابقات مسجلة بعد' : 'No reconciliations recorded yet'}</p>}
         </ModalShell>
       )}
 
-      {/* --- Create / edit box popup --- */}
-      {boxForm && (
-        <ModalShell title={boxForm.id === null ? (ar ? 'إضافة خزينة / محفظة جديدة' : 'Add Cash Box / Wallet') : `${ar ? 'تعديل' : 'Edit'} ${boxForm.code} — ${boxForm.nameAr}`} onClose={() => setBoxForm(null)} wide>
-          <form onSubmit={submitBoxForm} className="space-y-3">
+      {/* --- Container detail popup: movements + actions --- */}
+      {containerDetail && (
+        <ModalShell title={`${containerDetail.code} — ${ar ? containerDetail.name_ar : containerDetail.name_en}`} onClose={() => setContainerDetail(null)} wide>
+          <div className="grid grid-cols-2 gap-2">
+            <div><span className="text-slate-500">{ar ? 'النوع: ' : 'Kind: '}</span><strong>{KIND_AR[containerDetail.kind] || containerDetail.kind}{containerDetail.provider ? ` (${PROVIDER_AR[containerDetail.provider] || containerDetail.provider})` : ''}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'العملة: ' : 'Currency: '}</span><strong>{containerDetail.currency}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'الرصيد الحالي: ' : 'Current balance: '}</span><strong className="text-emerald-600">{fmtMoney(containerDetail.balance, containerDetail.currency)}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'الحساب المحاسبي: ' : 'GL account: '}</span><strong>{containerDetail.account_code} — {containerDetail.account_name_ar}</strong></div>
+            <div className="col-span-2"><span className="text-slate-500">{ar ? 'مرتبطة بخزن: ' : 'Linked to boxes: '}</span><strong>{containerDetail.boxes.map((b) => `${b.box_name_ar}${b.is_primary ? ' ★' : ''}`).join('، ') || '—'}</strong></div>
+            {containerDetail.is_shared === 1 && <p className="col-span-2 text-violet-600 font-bold">{ar ? 'حاوية مشتركة — تظهر تحت كل خزنة مرتبطة بها، لكنها تُحسب مرة واحدة فقط في الإجمالي.' : 'Shared container — listed under every linked box but counted once in totals.'}</p>}
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '' }); }} className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold">{ar ? 'إيداع' : 'Deposit'}</button>
+            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '' }); }} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'سحب' : 'Withdraw'}</button>
+            <button onClick={() => { setContainerDetail(null); setProfitModal({ containerId: String(containerDetail.id), amount: '', recipient: '', reason: '' }); }} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{ar ? 'سحب أرباح' : 'Profit Withdrawal'}</button>
+            <button onClick={() => { setContainerDetail(null); setTransferModal({ from: String(containerDetail.id), to: activeContainers.find((c) => c.id !== containerDetail.id) ? String(activeContainers.find((c) => c.id !== containerDetail.id)!.id) : '', amount: '', fxRate: '', notes: '' }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل منها' : 'Transfer from'}</button>
+            <button onClick={() => { setContainerDetail(null); setLinkModal({ containerId: String(containerDetail.id), boxId: boxes[0] ? String(boxes[0].id) : '' }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Link2 className="w-3.5 h-3.5" /> {ar ? 'ربط بخزنة أخرى' : 'Link to another box'}</button>
+          </div>
+          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'حركات الحاوية — جاية من فين ورايحة فين (20)' : 'Container Movements — from where / to where (20)'}</h4>
+          <table className="w-full text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {containerTxs(containerDetail.id).map((t) => (
+                <tr key={t.id}>
+                  <td className="p-2">
+                    {TX_AR[t.tx_type] || t.tx_type} — {t.description}
+                    {t.counter_name_ar && <span className="text-violet-600"> ⇄ {t.counter_name_ar}</span>}
+                    <div className="text-[10px] text-slate-400">{t.created_at}{t.fx_rate ? ` • سعر ${t.fx_rate} (${t.fx_source})` : ''}</div>
+                  </td>
+                  <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, t.currency)}</td>
+                  <td className="p-2 text-end font-mono text-slate-500">{fmtMoney(t.balance_after, '')}</td>
+                </tr>
+              ))}
+              {containerTxs(containerDetail.id).length === 0 && (
+                <tr><td className="p-3 text-center text-slate-500">{ar ? 'لا توجد حركات بعد' : 'No movements yet'}</td></tr>
+              )}
+            </tbody>
+          </table>
+          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'فك ربط عن خزنة' : 'Unlink from a box'}</h4>
+          {containerDetail.boxes.filter((b) => !b.is_primary).map((b) => (
+            <div key={b.box_id} className="flex justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
+              <span className="font-bold">{b.box_name_ar}</span>
+              <button onClick={() => doUnlink(containerDetail.id, b.box_id)} className="px-2.5 py-1 rounded border font-bold flex items-center gap-1"><Unlink className="w-3.5 h-3.5" /> {ar ? 'فك الربط' : 'Unlink'}</button>
+            </div>
+          ))}
+          {containerDetail.boxes.filter((b) => !b.is_primary).length === 0 && (
+            <p className="text-slate-500">{ar ? 'لا توجد خزن إضافية لفك ربطها — الخزنة الأساسية (★) لا يمكن فك ربطها.' : 'No extra boxes to unlink — the primary box (★) cannot be unlinked.'}</p>
+          )}
+        </ModalShell>
+      )}
+
+      {/* --- Create container popup --- */}
+      {containerForm && (
+        <ModalShell title={ar ? 'إضافة حاوية جديدة' : 'Add New Container'} onClose={() => setContainerForm(null)} wide>
+          <form onSubmit={doCreateContainer} className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className={labelCls}>{ar ? 'الاسم بالعربية *' : 'Arabic name *'}</label>
-                <input value={boxForm.nameAr} onChange={(e) => setBoxForm({ ...boxForm, nameAr: e.target.value })} className={inputCls} required />
+                <input value={containerForm.nameAr} onChange={(e) => setContainerForm({ ...containerForm, nameAr: e.target.value })} className={inputCls} required placeholder={ar ? 'مثال: ماكينة فوري البوفيه' : 'e.g. Buffet Fawry Machine'} />
               </div>
               <div>
                 <label className={labelCls}>{ar ? 'الاسم بالإنجليزية' : 'English name'}</label>
-                <input value={boxForm.nameEn} onChange={(e) => setBoxForm({ ...boxForm, nameEn: e.target.value })} className={inputCls} />
+                <input value={containerForm.nameEn} onChange={(e) => setContainerForm({ ...containerForm, nameEn: e.target.value })} className={inputCls} />
               </div>
               <div>
-                <label className={labelCls}>{ar ? 'الكود *' : 'Code *'}</label>
-                <input value={boxForm.code} onChange={(e) => setBoxForm({ ...boxForm, code: e.target.value.toUpperCase() })} className={inputCls} required disabled={boxForm.id !== null} placeholder="CB-..." />
-              </div>
-              <div>
-                <label className={labelCls}>{ar ? 'النوع *' : 'Kind *'}</label>
-                <select value={boxForm.kind} onChange={(e) => setBoxForm({ ...boxForm, kind: e.target.value as BoxForm['kind'], provider: e.target.value === 'WALLET' ? boxForm.provider : '' })} className={inputCls}>
-                  <option value="CASH">{ar ? 'خزينة نقدية' : 'Cash box'}</option>
-                  <option value="BANK">{ar ? 'حساب بنكي' : 'Bank account'}</option>
-                  <option value="WALLET">{ar ? 'محفظة إلكترونية' : 'E-wallet'}</option>
-                  <option value="POS_SETTLEMENT">{ar ? 'تسوية بطاقات' : 'Card settlement'}</option>
+                <label className={labelCls}>{ar ? 'نوع الحاوية *' : 'Container kind *'}</label>
+                <select value={containerForm.kind} onChange={(e) => setContainerForm({ ...containerForm, kind: e.target.value, provider: e.target.value === 'INSTAPAY' ? 'INSTAPAY' : e.target.value === 'WALLET' ? containerForm.provider : '' })} className={inputCls}>
+                  {CONTAINER_KINDS.map((k) => <option key={k} value={k}>{KIND_AR[k]}</option>)}
                 </select>
-                {boxForm.kind === 'WALLET' && <p className="text-[11px] text-slate-500 mt-1">{ar ? 'المحفظة تُحفظ كخزينة بنكية مع مزود خدمة — لا يوجد نوع WALLET منفصل في النظام.' : 'A wallet is stored as a bank box with a provider — there is no separate WALLET box type.'}</p>}
-              </div>
-              <div>
-                <label className={labelCls}>{ar ? 'الخزينة الأب (للخزينة الفرعية)' : 'Parent box (for a sub-box)'}</label>
-                <select value={boxForm.parentBoxId} onChange={(e) => setBoxForm({ ...boxForm, parentBoxId: e.target.value })} className={inputCls}>
-                  <option value="">{ar ? '— بدون أب (خزينة رئيسية)' : '— No parent (main box)'}</option>
-                  {roots.filter((r) => r.id !== boxForm.id).map((r) => <option key={r.id} value={r.id}>{boxLabel(r)}</option>)}
-                </select>
-                <p className="text-[11px] text-slate-500 mt-1">{ar ? 'الحد الأقصى مستويان: الأب يجب أن يكون خزينة رئيسية، وبنفس العملة.' : 'Max 2 levels: the parent must be a main box, same currency.'}</p>
               </div>
               <div>
                 <label className={labelCls}>{ar ? 'العملة' : 'Currency'}</label>
-                <input value={boxForm.currency} onChange={(e) => setBoxForm({ ...boxForm, currency: e.target.value.toUpperCase() })} className={inputCls} />
+                <input value={containerForm.currency} onChange={(e) => setContainerForm({ ...containerForm, currency: e.target.value.toUpperCase() })} className={inputCls} />
               </div>
-              {boxForm.kind === 'WALLET' && (
+              {(containerForm.kind === 'WALLET' || containerForm.kind === 'INSTAPAY') && (
                 <div>
                   <label className={labelCls}>{ar ? 'مزود المحفظة *' : 'Wallet provider *'}</label>
-                  <select value={boxForm.provider} onChange={(e) => setBoxForm({ ...boxForm, provider: e.target.value })} className={inputCls}>
+                  <select value={containerForm.provider} onChange={(e) => setContainerForm({ ...containerForm, provider: e.target.value })} className={inputCls}>
                     {PROVIDERS.map((p) => <option key={p} value={p}>{p === '' ? (ar ? '— اختر المزود' : '— Select provider') : (PROVIDER_AR[p] || p)}</option>)}
                   </select>
                 </div>
               )}
               <div>
                 <label className={labelCls}>{ar ? 'رقم الحساب / المحفظة' : 'Account / wallet number'}</label>
-                <input value={boxForm.accountRef} onChange={(e) => setBoxForm({ ...boxForm, accountRef: e.target.value })} className={inputCls} placeholder={ar ? 'مثال: 0100xxxxxxx' : 'e.g. 0100xxxxxxx'} />
+                <input value={containerForm.accountRef} onChange={(e) => setContainerForm({ ...containerForm, accountRef: e.target.value })} className={inputCls} placeholder="0100xxxxxxx" />
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'الرصيد الافتتاحي' : 'Opening balance'}</label>
+                <input type="number" step="0.01" min="0" value={containerForm.openingBalance} onChange={(e) => setContainerForm({ ...containerForm, openingBalance: e.target.value })} className={inputCls} />
+                <p className="text-[11px] text-slate-500 mt-1">{ar ? 'إذا كان أكبر من صفر يُرحَّل قيد افتتاحي متوازن (مدين حساب الحاوية / دائن رأس المال).' : 'If above zero, a balanced opening journal is posted.'}</p>
               </div>
             </div>
             <div>
-              <label className={labelCls}>{ar ? 'القسم / الأقسام' : 'Department(s)'}</label>
+              <label className={labelCls}>{ar ? 'الخزنة / الخزن التي تنتمي إليها *' : 'Box(es) it belongs to *'}</label>
               <div className="flex flex-wrap gap-2">
-                {DEPARTMENTS.map((d) => (
-                  <label key={d} className={`px-2.5 py-1.5 rounded-lg border cursor-pointer font-bold ${boxForm.departments.includes(d) ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-800'}`}>
-                    <input type="checkbox" checked={boxForm.departments.includes(d)} onChange={() => toggleDept(d)} className="hidden" />
-                    {DEPT_AR[d]}
-                  </label>
-                ))}
+                {boxes.map((b) => {
+                  const has = containerForm.boxIds.includes(b.id);
+                  return (
+                    <label key={b.id} className={`px-2.5 py-1.5 rounded-lg border cursor-pointer font-bold ${has ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-800'}`}>
+                      <input
+                        type="checkbox"
+                        checked={has}
+                        onChange={() => setContainerForm({ ...containerForm, boxIds: has ? containerForm.boxIds.filter((x) => x !== b.id) : [...containerForm.boxIds, b.id] })}
+                        className="hidden"
+                      />
+                      {ar ? b.name_ar : b.name_en}
+                    </label>
+                  );
+                })}
               </div>
               <p className="text-[11px] text-slate-500 mt-1">
                 {ar
-                  ? 'اختر قسمًا واحدًا للخزينة العادية، أو أكثر لمحفظة مشتركة — القسم الأول المختار هو الافتراضي (★) الذي تُحسب تحته المحفظة في الإجمالي. الخزينة الفرعية تتطلب قسمًا.'
-                  : 'One department for a normal box, several for a shared wallet — the first selected is the default (★) the wallet is counted under. A sub-box requires a department.'}
+                  ? 'اختر خزنة واحدة لحاوية عادية، أو أكثر لحاوية مشتركة (مثل إنستا باي) — الحاوية المشتركة تظهر تحت كل خزنة مرتبطة بها لكنها تُحسب مرة واحدة فقط في الإجمالي.'
+                  : 'One box for a normal container, several for a shared one (e.g. InstaPay) — a shared container is listed under every linked box but counted once in totals.'}
               </p>
             </div>
-            {boxForm.id === null && (
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className={labelCls}>{ar ? 'الرصيد الافتتاحي' : 'Opening balance'}</label>
-                  <input type="number" step="0.01" min="0" value={boxForm.openingBalance} onChange={(e) => setBoxForm({ ...boxForm, openingBalance: e.target.value })} className={inputCls} />
-                  <p className="text-[11px] text-slate-500 mt-1">{ar ? 'إذا كان أكبر من صفر يُرحَّل قيد افتتاحي متوازن (مدين حساب الخزينة / دائن رأس المال).' : 'If above zero, a balanced opening journal is posted (debit box account / credit capital).'}</p>
-                </div>
-                <div>
-                  <label className={labelCls}>{ar ? 'الحساب المحاسبي' : 'GL account'}</label>
-                  <select value={boxForm.accountId} onChange={(e) => setBoxForm({ ...boxForm, accountId: e.target.value })} className={inputCls}>
-                    <option value="auto">{ar ? 'تلقائي — إنشاء حساب أصول 11xx جديد' : 'Auto — create a new 11xx asset account'}</option>
-                    {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name_ar}</option>)}
-                  </select>
-                </div>
-              </div>
-            )}
-            {boxForm.id !== null && (
-              <label className="flex items-center gap-2 font-bold cursor-pointer">
-                <input type="checkbox" checked={boxForm.isActive} onChange={(e) => setBoxForm({ ...boxForm, isActive: e.target.checked })} />
-                {ar ? 'الخزينة نشطة' : 'Box active'}
-                <span className="text-[11px] text-slate-500 font-normal">{ar ? '(لا يمكن إيقاف خزينة لديها فروع نشطة أو رصيد غير صفر)' : '(cannot deactivate a box with active children or a non-zero balance)'}</span>
-              </label>
-            )}
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setBoxForm(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{boxForm.id === null ? (ar ? 'إنشاء الخزينة' : 'Create Box') : (ar ? 'حفظ التعديلات' : 'Save Changes')}</button>
+              <button type="button" onClick={() => setContainerForm(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'إنشاء الحاوية' : 'Create Container'}</button>
             </div>
           </form>
         </ModalShell>
       )}
 
-      {/* --- Transfer popup --- */}
+      {/* --- Transfer between containers popup --- */}
       {transferModal && (
-        <ModalShell title={ar ? 'تحويل بين الخزائن والبنوك' : 'Cash / Bank Transfer'} onClose={() => setTransferModal(null)}>
+        <ModalShell title={ar ? 'تحويل بين حاويتين' : 'Transfer Between Containers'} onClose={() => setTransferModal(null)}>
           <form onSubmit={doTransfer} className="space-y-3">
             <div>
-              <label className={labelCls}>{ar ? 'من' : 'From'}</label>
-              <select value={transferModal.fromBox} onChange={(e) => setTransferModal({ ...transferModal, fromBox: e.target.value })} className={inputCls}>
-                {boxOptionGroups().map((g) => (
-                  <optgroup key={g.label} label={g.label}>
-                    {g.boxes.map((b) => <option key={b.id} value={b.id}>{b.parent_box_id ? `— ${b.name_ar}` : b.name_ar} — {fmtMoney(b.current_balance, b.currency)}</option>)}
-                  </optgroup>
-                ))}
+              <label className={labelCls}>{ar ? 'من حاوية' : 'From container'}</label>
+              <select value={transferModal.from} onChange={(e) => setTransferModal({ ...transferModal, from: e.target.value })} className={inputCls}>
+                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
               </select>
             </div>
             <div>
-              <label className={labelCls}>{ar ? 'إلى' : 'To'}</label>
-              <select value={transferModal.toBox} onChange={(e) => setTransferModal({ ...transferModal, toBox: e.target.value })} className={inputCls}>
-                {boxOptionGroups().map((g) => (
-                  <optgroup key={g.label} label={g.label}>
-                    {g.boxes.map((b) => <option key={b.id} value={b.id}>{b.parent_box_id ? `— ${b.name_ar}` : b.name_ar} — {fmtMoney(b.current_balance, b.currency)}</option>)}
-                  </optgroup>
-                ))}
+              <label className={labelCls}>{ar ? 'إلى حاوية' : 'To container'}</label>
+              <select value={transferModal.to} onChange={(e) => setTransferModal({ ...transferModal, to: e.target.value })} className={inputCls}>
+                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
               </select>
             </div>
             <div>
               <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'}</label>
               <input type="number" step="0.01" min="0.01" value={transferModal.amount} onChange={(e) => setTransferModal({ ...transferModal, amount: e.target.value })} className={inputCls} required />
-              {transferModal.fromBox && Number(transferModal.amount) > 0 && (
-                <p className={`text-[11px] mt-1 font-bold ${Number(transferModal.amount) > (boxes.find((b) => b.id === Number(transferModal.fromBox))?.current_balance || 0) ? 'text-rose-600' : 'text-emerald-600'}`}>
-                  {Number(transferModal.amount) > (boxes.find((b) => b.id === Number(transferModal.fromBox))?.current_balance || 0)
-                    ? (ar ? 'المبلغ أكبر من الرصيد المتاح — لن يتم تنفيذ التحويل' : 'Amount exceeds available balance — transfer will be refused')
-                    : (ar ? 'الرصيد بعد التحويل: ' : 'Balance after transfer: ') + fmtMoney((boxes.find((b) => b.id === Number(transferModal.fromBox))?.current_balance || 0) - Number(transferModal.amount), cur)}
+              {transferFrom && Number(transferModal.amount) > 0 && (
+                <p className={`text-[11px] mt-1 font-bold ${Number(transferModal.amount) > transferFrom.balance ? 'text-rose-600' : 'text-emerald-600'}`}>
+                  {Number(transferModal.amount) > transferFrom.balance
+                    ? (ar ? 'المبلغ أكبر من الرصيد المتاح — لن يتم تنفيذ التحويل' : 'Amount exceeds available balance')
+                    : (ar ? 'الرصيد بعد التحويل: ' : 'Balance after transfer: ') + fmtMoney(transferFrom.balance - Number(transferModal.amount), transferFrom.currency)}
+                </p>
+              )}
+            </div>
+            {crossCurrency && (
+              <div>
+                <label className={labelCls}>{ar ? `سعر الصرف اليدوي (${transferFrom.currency} ← ${transferTo!.currency}) — اختياري، وإلا يُستخدم آخر سعر مخزّن` : `Manual FX rate (${transferFrom.currency} → ${transferTo!.currency}) — optional, otherwise the last stored rate is used`}</label>
+                <input type="number" step="0.000001" min="0" value={transferModal.fxRate} onChange={(e) => setTransferModal({ ...transferModal, fxRate: e.target.value })} className={inputCls} placeholder={ar ? 'اتركه فارغًا لاستخدام آخر سعر معروف' : 'Leave empty to use the last known rate'} />
+              </div>
+            )}
+            <div>
+              <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
+              <input value={transferModal.notes} onChange={(e) => setTransferModal({ ...transferModal, notes: e.target.value })} className={inputCls} />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {ar
+                ? 'يُرحَّل قيد يومية متوازن تلقائيًا، وتُسجَّل حركتان في سجل الحاويتين (من فين / رايحة فين). التحويل بين عملتين مختلفتين يستخدم آخر سعر صرف مخزّن ويُسجَّل السعر في الحركة.'
+                : 'A balanced journal entry is posted automatically and both container logs are updated. Cross-currency transfers use the last stored FX rate, recorded on the movement.'}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setTransferModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button disabled={!transferModal.amount || Number(transferModal.amount) <= 0 || transferModal.from === transferModal.to} className="px-4 py-2 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">{ar ? 'تنفيذ التحويل' : 'Transfer'}</button>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* --- Profit withdrawal popup --- */}
+      {profitModal && (
+        <ModalShell title={ar ? 'سحب أرباح' : 'Profit Withdrawal'} onClose={() => setProfitModal(null)}>
+          <form onSubmit={doProfit} className="space-y-3">
+            <div>
+              <label className={labelCls}>{ar ? 'من حاوية' : 'From container'}</label>
+              <select value={profitModal.containerId} onChange={(e) => setProfitModal({ ...profitModal, containerId: e.target.value })} className={inputCls}>
+                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'}</label>
+              <input type="number" step="0.01" min="0.01" value={profitModal.amount} onChange={(e) => setProfitModal({ ...profitModal, amount: e.target.value })} className={inputCls} required />
+              {profitContainer && Number(profitModal.amount) > 0 && (
+                <p className={`text-[11px] mt-1 font-bold ${Number(profitModal.amount) > profitContainer.balance ? 'text-rose-600' : 'text-emerald-600'}`}>
+                  {Number(profitModal.amount) > profitContainer.balance
+                    ? (ar ? 'المبلغ أكبر من رصيد الحاوية' : 'Amount exceeds container balance')
+                    : (ar ? 'الرصيد بعد السحب: ' : 'Balance after withdrawal: ') + fmtMoney(profitContainer.balance - Number(profitModal.amount), profitContainer.currency)}
                 </p>
               )}
             </div>
             <div>
-              <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
-              <input value={transferModal.notes} onChange={(e) => setTransferModal({ ...transferModal, notes: e.target.value })} className={inputCls} placeholder={ar ? 'ملاحظات التحويل...' : 'Notes...'} />
+              <label className={labelCls}>{ar ? 'المستلم (المالك) *' : 'Recipient (owner) *'}</label>
+              <input value={profitModal.recipient} onChange={(e) => setProfitModal({ ...profitModal, recipient: e.target.value })} className={inputCls} required placeholder={ar ? 'اسم المالك' : 'Owner name'} />
             </div>
-            <p className="text-[11px] text-slate-500">{ar ? 'يتم ترحيل قيد يومية متوازن تلقائيًا (مدين الخزينة المستلمة / دائن الخزينة المحوِّلة) وتسجيل حركتي تحويل في سجل الخزائن. التحويل يكون بنفس العملة فقط — ويمكن التحويل من/إلى الخزائن الفرعية والمحافظ.' : 'A balanced journal entry is posted automatically. Transfers are same-currency only and work to/from sub-boxes and wallets.'}</p>
+            <div>
+              <label className={labelCls}>{ar ? 'السبب *' : 'Reason *'}</label>
+              <input value={profitModal.reason} onChange={(e) => setProfitModal({ ...profitModal, reason: e.target.value })} className={inputCls} required placeholder={ar ? 'مثال: سحب أرباح شهر نوفمبر' : 'e.g. November profit withdrawal'} />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {ar
+                ? 'يُرحَّل قيد متوازن: مدين مسحوبات الأرباح (3201) / دائن حساب الحاوية، ويقل رصيد الحاوية فورًا ويظهر في السجل والإجمالي.'
+                : 'A balanced entry is posted: debit Owner Drawings (3201) / credit the container account; the container balance drops immediately and shows in the log and totals.'}
+            </p>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setTransferModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-              <button disabled={!transferModal.amount || Number(transferModal.amount) <= 0 || transferModal.fromBox === transferModal.toBox} className="px-4 py-2 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">{ar ? 'تنفيذ التحويل' : 'Transfer'}</button>
+              <button type="button" onClick={() => setProfitModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-rose-600 text-white font-bold">{ar ? 'تنفيذ سحب الأرباح' : 'Withdraw Profit'}</button>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* --- Deposit / withdraw popup --- */}
+      {moveModal && (
+        <ModalShell title={moveModal.kind === 'deposit' ? (ar ? 'إيداع في حاوية' : 'Deposit into Container') : (ar ? 'سحب من حاوية' : 'Withdraw from Container')} onClose={() => setMoveModal(null)}>
+          <form onSubmit={doMove} className="space-y-3">
+            <div>
+              <label className={labelCls}>{ar ? 'الحاوية' : 'Container'}</label>
+              <select value={moveModal.containerId} onChange={(e) => setMoveModal({ ...moveModal, containerId: e.target.value })} className={inputCls}>
+                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'}</label>
+              <input type="number" step="0.01" min="0.01" value={moveModal.amount} onChange={(e) => setMoveModal({ ...moveModal, amount: e.target.value })} className={inputCls} required />
+            </div>
+            {moveModal.kind === 'withdraw' && (
+              <div>
+                <label className={labelCls}>{ar ? 'الحساب المقابل (إلى أين تذهب الفلوس؟) *' : 'Counter account (where does the money go?) *'}</label>
+                <select value={moveModal.counterAccountId} onChange={(e) => setMoveModal({ ...moveModal, counterAccountId: e.target.value })} className={inputCls}>
+                  <option value="">{ar ? '— اختر الحساب' : '— Select account'}</option>
+                  {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name_ar} ({a.account_type})</option>)}
+                </select>
+              </div>
+            )}
+            <div>
+              <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
+              <input value={moveModal.notes} onChange={(e) => setMoveModal({ ...moveModal, notes: e.target.value })} className={inputCls} />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {moveModal.kind === 'deposit'
+                ? (ar ? 'الإيداع قيد متوازن: مدين حساب الحاوية / دائن رأس المال (إيداع من المالك).' : 'Deposit posts: debit container account / credit capital (owner injection).')
+                : (ar ? 'السحب قيد متوازن: مدين الحساب المقابل الذي تختاره / دائن حساب الحاوية.' : 'Withdrawal posts: debit the counter account you choose / credit the container account.')}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setMoveModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className={`px-4 py-2 rounded font-bold ${moveModal.kind === 'deposit' ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950'}`}>{moveModal.kind === 'deposit' ? (ar ? 'تنفيذ الإيداع' : 'Deposit') : (ar ? 'تنفيذ السحب' : 'Withdraw')}</button>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* --- Link container to another box popup --- */}
+      {linkModal && (
+        <ModalShell title={ar ? 'ربط الحاوية بخزنة أخرى' : 'Link Container to Another Box'} onClose={() => setLinkModal(null)}>
+          <form onSubmit={doLink} className="space-y-3">
+            <div>
+              <label className={labelCls}>{ar ? 'الخزنة' : 'Box'}</label>
+              <select value={linkModal.boxId} onChange={(e) => setLinkModal({ ...linkModal, boxId: e.target.value })} className={inputCls}>
+                {boxes.map((b) => <option key={b.id} value={b.id}>{ar ? b.name_ar : b.name_en} ({b.code})</option>)}
+              </select>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {ar
+                ? 'بعد الربط تظهر الحاوية تحت هذه الخزنة أيضًا، وتصبح مشتركة — لكنها تُحسب مرة واحدة فقط في الإجمالي مهما ارتبطت بعدة خزن.'
+                : 'After linking, the container appears under this box too and becomes shared — but it is still counted once in totals.'}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setLinkModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'ربط الحاوية' : 'Link Container'}</button>
             </div>
           </form>
         </ModalShell>
@@ -836,7 +973,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
               <input value={recModal.notes} onChange={(e) => setRecModal({ ...recModal, notes: e.target.value })} className={inputCls} />
             </div>
-            <p className="text-[11px] text-slate-500">{ar ? 'يتم حفظ المطابقة بسجلها (الرصيد النظامي والفعلي والفرق) في سجل المطابقات — ولا يتم تعديل رصيد الخزينة تلقائيًا؛ أي فرق يُعالج بقيد تسوية من المحاسب.' : 'The reconciliation is saved with system/actual/variance in the history — the box balance is not changed automatically; any variance is handled by an accountant adjustment entry.'}</p>
+            <p className="text-[11px] text-slate-500">{ar ? 'يتم حفظ المطابقة بسجلها — ولا يتم تعديل رصيد الخزينة تلقائيًا؛ أي فرق يُعالج بقيد تسوية من المحاسب.' : 'The reconciliation is saved — the box balance is not changed automatically.'}</p>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setRecModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button className="px-4 py-2 rounded bg-emerald-600 text-white font-bold">{ar ? 'تسجيل المطابقة' : 'Record Reconciliation'}</button>
@@ -845,53 +982,71 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         </ModalShell>
       )}
 
-      {/* --- Reconciliation detail popup --- */}
-      {recDetail && (
-        <ModalShell title={`${ar ? 'مطابقة' : 'Reconciliation'} #${recDetail.id} — ${recDetail.cash_box_name_ar}`} onClose={() => setRecDetail(null)}>
-          <div className="grid grid-cols-2 gap-2">
-            <div><span className="text-slate-500">{ar ? 'التاريخ: ' : 'Date: '}</span><strong>{recDetail.reconcile_date}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'النوع: ' : 'Type: '}</span><strong>{recDetail.reconcile_type === 'BANK_STATEMENT' ? (ar ? 'مطابقة بنكية' : 'Bank statement') : (ar ? 'جرد نقدي' : 'Cash count')}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الرصيد النظامي: ' : 'System balance: '}</span><strong>{fmtMoney(recDetail.system_balance, cur)}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الرصيد الفعلي: ' : 'Actual balance: '}</span><strong>{fmtMoney(recDetail.actual_balance, cur)}</strong></div>
-            <div>
-              <span className="text-slate-500">{ar ? 'الفرق: ' : 'Variance: '}</span>
-              <strong className={recDetail.variance !== 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                {fmtMoney(recDetail.variance, cur)} {recDetail.variance === 0 ? '✓' : recDetail.variance > 0 ? (ar ? '(زيادة)' : '(surplus)') : (ar ? '(عجز)' : '(shortage)')}
-              </strong>
+      {/* --- Create box popup (simple) --- */}
+      {boxForm && (
+        <ModalShell title={ar ? 'إضافة خزنة جديدة' : 'Add New Cash Box'} onClose={() => setBoxForm(null)} wide>
+          <form onSubmit={doCreateBox} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelCls}>{ar ? 'الاسم بالعربية *' : 'Arabic name *'}</label>
+                <input value={boxForm.nameAr} onChange={(e) => setBoxForm({ ...boxForm, nameAr: e.target.value })} className={inputCls} required />
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'الاسم بالإنجليزية' : 'English name'}</label>
+                <input value={boxForm.nameEn} onChange={(e) => setBoxForm({ ...boxForm, nameEn: e.target.value })} className={inputCls} />
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'الكود *' : 'Code *'}</label>
+                <input value={boxForm.code} onChange={(e) => setBoxForm({ ...boxForm, code: e.target.value.toUpperCase() })} className={inputCls} required placeholder="CB-..." />
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'النوع *' : 'Kind *'}</label>
+                <select value={boxForm.kind} onChange={(e) => setBoxForm({ ...boxForm, kind: e.target.value as typeof boxForm.kind, provider: e.target.value === 'WALLET' ? boxForm.provider : '' })} className={inputCls}>
+                  <option value="CASH">{ar ? 'خزينة نقدية' : 'Cash box'}</option>
+                  <option value="BANK">{ar ? 'حساب بنكي' : 'Bank account'}</option>
+                  <option value="WALLET">{ar ? 'محفظة إلكترونية' : 'E-wallet'}</option>
+                  <option value="POS_SETTLEMENT">{ar ? 'تسوية بطاقات' : 'Card settlement'}</option>
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'الخزينة الأب (للخزينة الفرعية)' : 'Parent box (for a sub-box)'}</label>
+                <select value={boxForm.parentBoxId} onChange={(e) => setBoxForm({ ...boxForm, parentBoxId: e.target.value })} className={inputCls}>
+                  <option value="">{ar ? '— بدون أب (خزينة رئيسية)' : '— No parent (main box)'}</option>
+                  {boxes.filter((r) => r.parent_box_id === null).map((r) => <option key={r.id} value={r.id}>{r.name_ar} ({r.code})</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'القسم' : 'Department'}</label>
+                <select value={boxForm.department} onChange={(e) => setBoxForm({ ...boxForm, department: e.target.value })} className={inputCls}>
+                  <option value="">{ar ? '— بدون قسم' : '— No department'}</option>
+                  {DEPARTMENTS.map((d) => <option key={d} value={d}>{DEPT_AR[d]}</option>)}
+                </select>
+              </div>
+              {boxForm.kind === 'WALLET' && (
+                <div>
+                  <label className={labelCls}>{ar ? 'مزود المحفظة *' : 'Wallet provider *'}</label>
+                  <select value={boxForm.provider} onChange={(e) => setBoxForm({ ...boxForm, provider: e.target.value })} className={inputCls}>
+                    {PROVIDERS.map((p) => <option key={p} value={p}>{p === '' ? (ar ? '— اختر المزود' : '— Select provider') : (PROVIDER_AR[p] || p)}</option>)}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className={labelCls}>{ar ? 'العملة' : 'Currency'}</label>
+                <input value={boxForm.currency} onChange={(e) => setBoxForm({ ...boxForm, currency: e.target.value.toUpperCase() })} className={inputCls} />
+              </div>
+              <div>
+                <label className={labelCls}>{ar ? 'الرصيد الافتتاحي' : 'Opening balance'}</label>
+                <input type="number" step="0.01" min="0" value={boxForm.openingBalance} onChange={(e) => setBoxForm({ ...boxForm, openingBalance: e.target.value })} className={inputCls} />
+              </div>
             </div>
-            <div><span className="text-slate-500">{ar ? 'الحالة: ' : 'Status: '}</span><strong>{recDetail.status}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'المرجع: ' : 'Reference: '}</span><strong>{recDetail.statement_ref || '—'}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'نفذها: ' : 'Performed by: '}</span><strong>{recDetail.performed_by_name || '—'}</strong></div>
-            <div className="col-span-2"><span className="text-slate-500">{ar ? 'ملاحظات: ' : 'Notes: '}</span><strong>{recDetail.notes || '—'}</strong></div>
-            <div className="col-span-2 text-[11px] text-slate-400">{ar ? 'سُجلت في: ' : 'Recorded at: '}{recDetail.created_at}</div>
-          </div>
+            <p className="text-[11px] text-slate-500">{ar ? 'بعد إنشاء الخزنة، أضف لها حاويات من زر «حاوية جديدة» — الخزنة نفسها مجموعة حاويات.' : 'After creating the box, add containers to it from “New Container” — a box is a group of containers.'}</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setBoxForm(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'إنشاء الخزنة' : 'Create Box'}</button>
+            </div>
+          </form>
         </ModalShell>
       )}
-
-      {/* --- Floating action (matches the user's popup-first habit) --- */}
-      <div className="fixed bottom-5 end-5 z-40 flex flex-col gap-2">
-        <button
-          onClick={openCreateForm}
-          className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 shadow-lg flex items-center justify-center"
-          title={ar ? 'إضافة خزينة / محفظة' : 'Add box / wallet'}
-        >
-          <Plus className="w-5 h-5" />
-        </button>
-        <button
-          onClick={() => setRecModal({ boxId: boxes[0] ? String(boxes[0].id) : '', type: 'CASH_COUNT', actual: '', ref: '', notes: '' })}
-          className="w-12 h-12 rounded-full bg-emerald-600 text-white shadow-lg flex items-center justify-center"
-          title={ar ? 'جرد / مطابقة سريعة' : 'Quick count / reconcile'}
-        >
-          <Scale className="w-5 h-5" />
-        </button>
-        <button
-          onClick={() => setTransferModal({ fromBox: boxes[0] ? String(boxes[0].id) : '', toBox: boxes[1] ? String(boxes[1].id) : '', amount: '', notes: '' })}
-          className="w-12 h-12 rounded-full bg-slate-900 dark:bg-amber-500 dark:text-slate-950 text-white shadow-lg flex items-center justify-center"
-          title={ar ? 'تحويل سريع' : 'Quick transfer'}
-        >
-          <ArrowLeftRight className="w-5 h-5" />
-        </button>
-      </div>
     </div>
   );
 };
