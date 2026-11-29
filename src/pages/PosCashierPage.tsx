@@ -4,6 +4,7 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
 // ===== HOTEL BUFFET / RESTAURANT CASHIER =====
 // Layout copied from the "سيوف POS" cashier screenshot Muhammad sent,
@@ -249,6 +250,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // reason; above 10% it needs a manager — enforced server-side too).
   const [discountReasons, setDiscountReasons] = useState<Record<string, string>>({});
   const [cardFilter, setCardFilter] = useState<'ALL' | 'ACTIVE' | 'PAID' | 'UNCOLLECTED'>('ALL');
+  const [cardsView, setCardsView] = useState<'guests' | 'credit'>('guests');
   const [beepMuted, setBeepMuted] = useState(() => {
     try { return localStorage.getItem(BEEP_MUTED_KEY) === '1'; } catch { return false; }
   });
@@ -452,6 +454,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     if (cardFilter === 'ALL') return true;
     return cardStatus(c) === cardFilter;
   });
+  // No scrolling: numbered pages + filter above. Page size adapts to the
+  // device (desktop 8 / tablet 6 / mobile 4) so cards never clip.
+  const cardsPerPage = useViewportPerPage(8, 6, 4);
+  const cardsPager = usePagination(filteredCards.length, cardsPerPage, cardFilter);
+  const pageCards = paginate(filteredCards, cardsPager.page, cardsPerPage);
+  const visibleCreditCards = creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter);
+  const creditPager = usePagination(visibleCreditCards.length, cardsPerPage, creditFilter);
+  const pageCreditCards = paginate(visibleCreditCards, creditPager.page, cardsPerPage);
   const cardsTotal = cards.reduce((s, c) => s + c.fbTotal, 0);
   const cardsUncollected = cards.reduce((s, c) => s + Math.max(c.folioDue, 0), 0);
   // Card -> Order link: open the cashier tab with this room/guest already
@@ -888,7 +898,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     : isWalkIn ? (ar ? 'عميل عام' : 'Walk-in') : `${activeCard?.rooms.join('، ') || ''} • ${activeCard?.guestNameAr || ''}`;
 
   return (
-    <div className="space-y-3">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       {/* ===== Top bar: search / new / hold / open cards / tax status ===== */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-2">
@@ -981,7 +991,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       {tab === 'cards' ? (
         /* ===== Cards tab: one card per room/guest, like Muhammad's live
            buffet page (kelany.vercel.app/buffet) ===== */
-        <div className="space-y-3">
+        <div className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto lg:overflow-hidden space-y-3">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
             <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
               <div className="text-slate-500 font-bold">{ar ? 'سجل الطلبات (بطاقات)' : 'Cards'}</div>
@@ -1001,6 +1011,23 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
           </div>
 
+          <div className="flex gap-2 text-xs font-bold">
+            <button
+              onClick={() => setCardsView('guests')}
+              className={`px-3 py-1.5 rounded-full border ${cardsView === 'guests' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'بطاقات النزلاء' : 'Guest cards'} ({filteredCards.length})
+            </button>
+            <button
+              onClick={() => setCardsView('credit')}
+              className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${cardsView === 'credit' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white dark:bg-slate-900'}`}
+            >
+              <CreditCard className="w-3.5 h-3.5" /> {ar ? 'كروت العملاء الآجلين' : 'Credit customers'} ({creditCards.filter((c) => c.status === 'OPEN').length} {ar ? 'مفتوح' : 'open'} • {ar ? 'متبقي' : 'due'} {fmtMoney(creditCards.reduce((t, c) => t + (c.status === 'OPEN' ? c.remaining : 0), 0), cur)})
+            </button>
+          </div>
+
+          {cardsView === 'guests' && (
+          <>
           <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
             {(['ALL', 'ACTIVE', 'PAID', 'UNCOLLECTED'] as const).map((f) => (
               <button
@@ -1021,8 +1048,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               {ar ? 'لا توجد بطاقات مطابقة — لا يوجد نزيل مسجل دخوله حالياً أو لا توجد طلبات بوفيه بعد' : 'No matching cards — no checked-in guest or no buffet orders yet'}
             </div>
           )}
-          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {filteredCards.map((c) => {
+          <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {pageCards.map((c) => {
               const st = cardStatus(c);
               return (
                 <div key={c.bookingId} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
@@ -1105,6 +1132,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               );
             })}
           </div>
+          <Pagination page={cardsPager.page} totalPages={cardsPager.totalPages} onPage={cardsPager.setPage} total={filteredCards.length} perPage={cardsPerPage} lang={lang} />
+          </>
+          )}
+          {cardsView === 'credit' && (
+          <>
           {/* ===== Credit-customer cards (migration 013) ===== */}
           {/* A walk-in sitting in reception with his own card: orders
               accumulate on it, he pays when he leaves. Shown alongside
@@ -1140,13 +1172,13 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 {ar ? 'العميل يطلب على الكارت ويدفع عند المغادرة — الدفع جزئي مسموح، والكارت يُغلق تلقائياً عند اكتمال السداد.' : 'The customer orders on the card and pays when leaving — partial payment allowed, the card closes automatically when fully paid.'}
               </span>
             </div>
-            {creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter).length === 0 && (
+            {visibleCreditCards.length === 0 && (
               <div className="p-4 mt-2 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
                 {ar ? 'لا توجد كروت عملاء آجلين بعد — افتح كارتاً لعميل جالس في الريسبشن من الزر أعلاه' : 'No credit-customer cards yet — open one for a customer sitting in reception from the button above'}
               </div>
             )}
-            <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3 mt-2">
-              {creditCards.filter((c) => creditFilter === 'ALL' || c.status === creditFilter).map((c) => (
+            <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-3 mt-2">
+              {pageCreditCards.map((c) => (
                 <div key={c.id} className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <div>
@@ -1228,7 +1260,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </div>
               ))}
             </div>
+            <Pagination page={creditPager.page} totalPages={creditPager.totalPages} onPage={creditPager.setPage} total={visibleCreditCards.length} perPage={cardsPerPage} lang={lang} />
           </div>
+          </>
+          )}
         </div>
       ) : tab === 'cashier' ? (
         <div className="flex flex-col lg:flex-row gap-3 items-start">
