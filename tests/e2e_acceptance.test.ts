@@ -488,14 +488,17 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
   assert.equal(badJe.status, 400);
   assert.equal(badJe.json.error, 'UNBALANCED_JOURNAL');
 
-  // Balanced journal + Reversal
+  // Balanced journal + Reversal — resolve the revenue account by code:
+  // the seed COA grew again (3201 owner drawings), shifting hardcoded
+  // id 25 from 4101 room revenue onto the 4000 header (non-postable).
+  const roomRevId = (getDb().prepare(`SELECT id FROM chart_of_accounts WHERE code = '4101'`).get() as { id: number }).id;
   const goodJe = await api('/api/accounting/journals', {
     method: 'POST',
     token: accMgrToken,
     body: {
       description: 'Accrued utility adjustment',
       lines: [
-        { accountId: 25, debit: 300, credit: 0 },
+        { accountId: roomRevId, debit: 300, credit: 0 },
         { accountId: 2, debit: 0, credit: 300 }
       ]
     }
