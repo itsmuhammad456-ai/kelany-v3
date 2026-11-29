@@ -194,21 +194,22 @@ export const HomePage: React.FC<{
 
       {/* Section cards — every group fills the full width (auto-fit grid:
           cards stretch to fill the row, no empty cells on either side).
-          Groups spread across the available height on desktop
-          (justify-between) so the screen has no big empty areas; on small
-          screens the list scrolls inside the page area instead. */}
-      <div className="flex-1 min-h-0 flex flex-col justify-start lg:justify-between gap-2 overflow-y-auto lg:overflow-hidden">
+          Each group is flex-1, so the CARDS themselves grow to fill the
+          screen height evenly — no big empty bands between groups and
+          none below them on wide screens. On small screens the list
+          scrolls inside the page area instead. */}
+      <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-y-auto lg:overflow-hidden">
         {groups.map((g) => (
-          <div key={g.labelAr} className="space-y-1">
-            <div className="text-[11px] font-extrabold text-slate-500">{ar ? g.labelAr : g.labelEn}</div>
-            <div className={`grid ${g.cards.length <= 2 ? 'grid-cols-2' : 'grid-cols-3'} lg:grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-2`}>
+          <div key={g.labelAr} className="flex-1 min-h-0 flex flex-col gap-1">
+            <div className="text-[11px] font-extrabold text-[#0d2a45]/70 dark:text-slate-400 shrink-0">{ar ? g.labelAr : g.labelEn}</div>
+            <div className={`grid flex-1 ${g.cards.length <= 2 ? 'grid-cols-2' : 'grid-cols-3'} lg:grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-2`}>
               {g.cards.map((c) => {
                 const Icon = c.icon;
                 return (
                   <button
                     key={c.key}
                     onClick={() => (c.route === 'offline' ? setOfflineOpen(true) : onNavigate(c.route as RouteKey))}
-                    className="text-start p-1.5 sm:p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
+                    className="text-start h-full p-1.5 sm:p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
                   >
                     <span className={`w-6 h-6 sm:w-11 sm:h-11 rounded-xl ${c.tone} flex items-center justify-center shrink-0`}>
                       <Icon className="w-3.5 h-3.5 sm:w-6 sm:h-6" />
