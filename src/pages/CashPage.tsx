@@ -3,6 +3,7 @@ import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Landmark, Bankno
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { downloadCsv } from '../lib/csv';
 
 // ===== Cash & Banks — containers (الحاويات) =====
@@ -208,6 +209,10 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const activeContainers = useMemo(() => containers.filter((c) => c.is_active === 1), [containers]);
   const boxContainers = (boxId: number) => activeContainers.filter((c) => c.boxes.some((b) => b.box_id === boxId));
   const containerTxs = (containerId: number) => ctxs.filter((t) => t.container_id === containerId).slice(0, 20);
+  // No scrolling: latest container movements, 10 per page, numbered pages.
+  const ctxPerPage = useViewportPerPage(10, 8, 6);
+  const ctxPager = usePagination(ctxs.length, ctxPerPage, ctxs.length);
+  const pageCtxs = paginate(ctxs, ctxPager.page, ctxPerPage);
   const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
   const containerOf = (id: number) => containers.find((c) => c.id === id);
 
@@ -441,7 +446,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const detailBoxTotals = boxDetail ? totals?.by_box.find((b) => b.box_id === boxDetail.id) : undefined;
 
   return (
-    <div className="space-y-4">
+    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Boxes className="w-5 h-5 text-amber-500" />
@@ -591,7 +596,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         </div>
         <table className="w-full text-xs">
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {ctxs.slice(0, 50).map((t) => (
+            {pageCtxs.map((t) => (
               <tr key={t.id}>
                 <td className="p-2 font-semibold">{t.container_name_ar}</td>
                 <td className="p-2">
@@ -607,6 +612,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             )}
           </tbody>
         </table>
+        <div className="p-2 border-t border-slate-200 dark:border-slate-800">
+          <Pagination page={ctxPager.page} totalPages={ctxPager.totalPages} onPage={ctxPager.setPage} total={ctxs.length} perPage={ctxPerPage} lang={lang} />
+        </div>
       </div>
 
       {/* --- Box detail popup: its containers + movements + actions --- */}
