@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
+import { getBaseCurrency, getStoredRate } from './fxService.ts';
 
 export class AccountingError extends Error {
   statusCode: number;
@@ -245,20 +246,50 @@ export function reverseJournalEntry(
   return rev;
 }
 
+/**
+ * Guard for cash postings whose amount is in the hotel base currency
+ * (POS sales, laundry/tours direct pay, staff/credit collections,
+ * external purchases, gateway settlements, payroll): the receiving box
+ * must be a base-currency box. Crediting a USD box with an EGP figure
+ * (or vice versa) silently misstates the box balance 1:1 — the same
+ * bug class as the FX screenshot bug. A cross-currency receipt is a
+ * payment + FX conversion, not a plain posting, so refuse it loudly.
+ */
+export function assertCashBoxBaseCurrency(
+  db: DatabaseSync,
+  propertyId: number,
+  box: { currency?: string | null; name_ar?: string | null }
+): void {
+  const base = getBaseCurrency(db, propertyId);
+  const cur = String(box.currency || base).toUpperCase();
+  if (cur !== base.toUpperCase()) {
+    throw new AccountingError(
+      'CURRENCY_MISMATCH',
+      `لا يمكن تحصيل/دفع مبلغ بالعملة الأساسية (${base}) من/إلى خزينة بعملة مختلفة (${box.currency}) — ${box.name_ar || ''} — اختر خزينة بنفس عملة المبلغ`,
+      409
+    );
+  }
+}
+
 export function getTrialBalance(db: DatabaseSync, propertyId: number, startDate?: string, endDate?: string) {
   const filters: string[] = ['coa.property_id = ?', 'coa.is_postable = 1'];
   const dateFilter: string[] = ["je.status IN ('POSTED','REVERSED')"];
-  const params: (string | number)[] = [];
+  const dateParams: (string | number)[] = [];
 
   if (startDate) {
     dateFilter.push('je.entry_date >= ?');
-    params.push(startDate);
+    dateParams.push(startDate);
   }
   if (endDate) {
     dateFilter.push('je.entry_date <= ?');
-    params.push(endDate);
+    dateParams.push(endDate);
   }
-  params.push(propertyId);
+  // The date filter is interpolated TWICE in the query below (once for
+  // the debit sum, once for the credit sum), so the date parameters
+  // must be supplied twice — pushing them once silently bound the
+  // property id into the second CASE and every date-filtered trial
+  // balance came back 0.
+  const params: (string | number)[] = [...dateParams, ...dateParams, propertyId];
 
   const rows = db
     .prepare(
@@ -314,9 +345,23 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
   const tb = getTrialBalance(db, propertyId, startDate, endDate);
   const revenues = tb.accounts.filter((a) => a.account_type === 'REVENUE');
   const expenses = tb.accounts.filter((a) => a.account_type === 'EXPENSE');
-  const assets = tb.accounts.filter((a) => a.account_type === 'ASSET');
-  const liabilities = tb.accounts.filter((a) => a.account_type === 'LIABILITY');
-  const equity = tb.accounts.filter((a) => a.account_type === 'EQUITY');
+  // The balance sheet is a POINT-IN-TIME statement, not a period
+  // movement report: with a date range it must include everything up
+  // to endDate (the Jan-1 opening JE included), otherwise e.g. a
+  // February-only balance sheet silently drops the 503,000 opening
+  // cash. The income statement stays period-based. The cumulative net
+  // income (all revenue/expense up to endDate) is what makes
+  // Assets = Liabilities + Equity hold as of that date.
+  const tbAsOf = startDate || endDate ? getTrialBalance(db, propertyId, undefined, endDate) : tb;
+  const revenuesAsOf = tbAsOf.accounts.filter((a) => a.account_type === 'REVENUE');
+  const expensesAsOf = tbAsOf.accounts.filter((a) => a.account_type === 'EXPENSE');
+  const assets = tbAsOf.accounts.filter((a) => a.account_type === 'ASSET');
+  const liabilities = tbAsOf.accounts.filter((a) => a.account_type === 'LIABILITY');
+  const equity = tbAsOf.accounts.filter((a) => a.account_type === 'EQUITY');
+  const netIncomeAsOf = roundMoney(
+    revenuesAsOf.reduce((s, a) => s + (a.total_credit - a.total_debit), 0) -
+      expensesAsOf.reduce((s, a) => s + (a.total_debit - a.total_credit), 0)
+  );
 
   const totalRevenue = roundMoney(revenues.reduce((s, a) => s + (a.total_credit - a.total_debit), 0));
   const totalExpense = roundMoney(expenses.reduce((s, a) => s + (a.total_debit - a.total_credit), 0));
@@ -325,27 +370,45 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
   const totalAssets = roundMoney(assets.reduce((s, a) => s + (a.total_debit - a.total_credit), 0));
   const totalLiabilities = roundMoney(liabilities.reduce((s, a) => s + (a.total_credit - a.total_debit), 0));
   const totalEquityBase = roundMoney(equity.reduce((s, a) => s + (a.total_credit - a.total_debit), 0));
-  const totalEquityWithNet = roundMoney(totalEquityBase + netIncome);
+  // Identity uses the CUMULATIVE net income (as of endDate), not the
+  // period one — otherwise a ranged balance sheet never balances.
+  const totalEquityWithNet = roundMoney(totalEquityBase + netIncomeAsOf);
 
-  // Cash flow summary from cash_box_transactions
-  const cfFilters = ['property_id = ?'];
+  // Cash flow summary from cash_box_transactions — converted to the
+  // base currency per box (a USD box's transactions are USD, an EGP
+  // box's are EGP; summing the raw figures 1:1 mixes currencies).
+  const cfFilters = ['cbt.property_id = ?'];
   const cfParams: (string | number)[] = [propertyId];
   if (startDate) {
-    cfFilters.push("date(created_at) >= ?");
+    cfFilters.push("date(cbt.created_at) >= ?");
     cfParams.push(startDate);
   }
   if (endDate) {
-    cfFilters.push("date(created_at) <= ?");
+    cfFilters.push("date(cbt.created_at) <= ?");
     cfParams.push(endDate);
   }
-  const cfRow = db
+  const baseCurrency = getBaseCurrency(db, propertyId);
+  const cfRows = db
     .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN signed_amount > 0 AND tx_type != 'TRANSFER_IN' THEN signed_amount ELSE 0 END), 0) AS cash_inflows,
-         COALESCE(SUM(CASE WHEN signed_amount < 0 AND tx_type != 'TRANSFER_OUT' THEN ABS(signed_amount) ELSE 0 END), 0) AS cash_outflows
-       FROM cash_box_transactions WHERE ${cfFilters.join(' AND ')}`
+      `SELECT COALESCE(cb.currency, ?) AS currency,
+         COALESCE(SUM(CASE WHEN cbt.signed_amount > 0 AND cbt.tx_type != 'TRANSFER_IN' THEN cbt.signed_amount ELSE 0 END), 0) AS cash_inflows,
+         COALESCE(SUM(CASE WHEN cbt.signed_amount < 0 AND cbt.tx_type != 'TRANSFER_OUT' THEN ABS(cbt.signed_amount) ELSE 0 END), 0) AS cash_outflows
+       FROM cash_box_transactions cbt
+       LEFT JOIN cash_boxes cb ON cb.id = cbt.cash_box_id
+       WHERE ${cfFilters.join(' AND ')}
+       GROUP BY COALESCE(cb.currency, ?)`
     )
-    .get(...cfParams) as { cash_inflows: number; cash_outflows: number };
+    .all(baseCurrency, ...cfParams, baseCurrency) as Array<{ currency: string; cash_inflows: number; cash_outflows: number }>;
+  let cashInflows = 0;
+  let cashOutflows = 0;
+  for (const row of cfRows) {
+    const rate =
+      String(row.currency || baseCurrency).toUpperCase() === baseCurrency.toUpperCase()
+        ? 1
+        : (getStoredRate(db, propertyId, String(row.currency), baseCurrency)?.rate ?? 1);
+    cashInflows = roundMoney(cashInflows + Number(row.cash_inflows || 0) * rate);
+    cashOutflows = roundMoney(cashOutflows + Number(row.cash_outflows || 0) * rate);
+  }
 
   return {
     incomeStatement: {
@@ -363,12 +426,13 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
       totalLiabilities,
       totalEquityBase,
       netIncome,
+      netIncomeCumulative: netIncomeAsOf,
       totalLiabilitiesAndEquity: roundMoney(totalLiabilities + totalEquityWithNet)
     },
     cashFlow: {
-      cashInflows: roundMoney(cfRow?.cash_inflows || 0),
-      cashOutflows: roundMoney(cfRow?.cash_outflows || 0),
-      netCashFlow: roundMoney((cfRow?.cash_inflows || 0) - (cfRow?.cash_outflows || 0))
+      cashInflows: roundMoney(cashInflows),
+      cashOutflows: roundMoney(cashOutflows),
+      netCashFlow: roundMoney(cashInflows - cashOutflows)
     }
   };
 }
