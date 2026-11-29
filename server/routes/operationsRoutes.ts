@@ -9,6 +9,7 @@ import { getBaseCurrency, getStoredRate } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, resolveCashTarget, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 
 export const opsRouter = Router();
 
@@ -74,13 +75,21 @@ function folioAmountInBookingCurrency(
 // at the latest stored rate before the min() — never compared 1:1.
 function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): number {
   const baseCurrency = getBaseCurrency(db, pid);
+  // Per-order payments (migration 017): an order's remaining is its
+  // total minus APPROVED payments linked to that order only — a folio
+  // payment that is not linked to an order does not reduce one order.
   const rows = db
     .prepare(
-      `SELECT booking_id, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+      `SELECT booking_id, COALESCE(SUM(total_amount - COALESCE(
+         (SELECT SUM(amount) FROM payments p
+          WHERE p.pos_order_id = po.id AND p.property_id = ?
+            AND p.status = 'APPROVED' AND p.direction = 'INBOUND'
+            AND p.gateway_status != 'PENDING_GATEWAY'), 0)), 0) AS t
+       FROM pos_orders po
        WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'
        GROUP BY booking_id`
     )
-    .all(pid) as Array<{ booking_id: number; t: number }>;
+    .all(pid, pid) as Array<{ booking_id: number; t: number }>;
   let due = 0;
   for (const r of rows) {
     const fin = getBookingFinancialSummary(db, r.booking_id);
@@ -591,11 +600,20 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
          WHERE s.booking_id = ? ORDER BY s.id`
       )
       .all(bk.id) as Array<{ room_number: string; stay_status: string }>;
+    // Per-order payments (migration 017): paid_amount = APPROVED
+    // inbound payments linked to this order; pending_amount = payments
+    // recorded but still awaiting manager approval. Both are derived —
+    // never stored — so approve/reject stays correct automatically.
     const orders = db
       .prepare(
-        `SELECT * FROM pos_orders WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
+        `SELECT po.*,
+           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+             AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
+         FROM pos_orders po WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
       )
-      .all(bk.id, pid) as Array<{
+      .all(pid, pid, bk.id, pid) as Array<{
         id: number;
         order_number: string;
         order_type: string;
@@ -607,6 +625,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
         is_archived: number;
         archived_at: string | null;
         created_at: string;
+        paid_amount: number;
+        pending_amount: number;
       }>;
     const withLines = orders.map((o) => ({
       ...o,
@@ -658,7 +678,10 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       openSubtotal: sum(open, 'subtotal'),
       openDiscount: sum(open, 'discount_amount'),
       openTax: sum(open, 'tax_amount'),
-      openTotal: sum(open, 'total_amount'),
+      // openTotal = open orders net of APPROVED per-order payments
+      // (migration 017) — the buffet still owed on this card. Pending
+      // (unapproved) payments do NOT reduce it yet.
+      openTotal: roundMoney(open.reduce((s, o) => s + Number(o.total_amount || 0) - Number(o.paid_amount || 0), 0)),
       archivedTotal: sum(archived, 'total_amount'),
       // Card totals for the Cards tab (like Muhammad's live buffet page):
       // fbTotal = all F&B posted on this card, paid = approved net
@@ -1563,6 +1586,119 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       after: { reference: ref, total, quantity: qty, unitCost: unit }
     });
     return { body: { ok: true, reference: ref, total, newBalance: newBal, journalEntryId: je.id } };
+  });
+  return out;
+});
+
+// ===== PAY ONE BUFFET ORDER (migration 017) =====
+// A guest may pay ONE order now and defer another one: the cashier
+// picks a single open order on the guest card and records a payment
+// for that order alone (full or partial — the remaining is
+// total − approved − pending). The payment is a normal folio payment
+// (PENDING_APPROVAL, like every booking payment) linked to the order
+// via payments.pos_order_id, so it settles through the same approval
+// flow: a pending payment does NOT reduce the order's remaining until
+// the manager approves it, and a rejected payment never counts.
+// Unpaid orders simply stay in the card's remaining — that IS the
+// deferral. The amount is in the BASE currency (order totals are
+// base currency); the folio conversion to the booking currency is
+// handled by createPaymentRecord.
+opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const orderId = Number(req.params.id);
+  const order = db.prepare(
+    `SELECT po.*, bk.booking_number, bk.currency AS booking_currency FROM pos_orders po
+     JOIN bookings bk ON bk.id = po.booking_id
+     WHERE po.id = ? AND po.property_id = ?`
+  ).get(orderId, pid) as
+    | { id: number; order_number: string; order_type: string; total_amount: number; payment_status: string; is_archived: number; booking_id: number; booking_number: string; booking_currency: string }
+    | undefined;
+  if (!order) {
+    return res.status(404).json({ error: { code: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' } });
+  }
+  if (order.order_type !== 'ROOM_CHARGE') {
+    throw new ReservationError('ORDER_NOT_ROOM_CHARGE', 'دفع طلب منفرد متاح فقط لطلبات النزلاء على كروت الغرف', 409);
+  }
+  if (order.payment_status === 'VOIDED') {
+    throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الدفع عليه', 409);
+  }
+  if (order.is_archived) {
+    throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن الدفع عليه', 409);
+  }
+  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  if (!(amt > 0)) throw new Error('Amount must be positive');
+  const paidRow = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
+     WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'`
+  ).get(orderId, pid) as { t: number };
+  const pendingRow = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
+     WHERE pos_order_id = ? AND property_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
+  ).get(orderId, pid) as { t: number };
+  const remaining = roundMoney(Number(order.total_amount || 0) - Number(paidRow?.t || 0) - Number(pendingRow?.t || 0));
+  if (amt > remaining) {
+    throw new ReservationError(
+      'PAYMENT_EXCEEDS_REMAINING',
+      `المبلغ ${amt} أكبر من المتبقي على الطلب ${order.order_number} (${remaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+      409
+    );
+  }
+  const base = getBaseCurrency(db, pid);
+  // FX is resolved BEFORE the idempotent transaction: the live fetch is
+  // async and runIdempotent's callback is synchronous (same pattern as
+  // POST /payments in financeRoutes).
+  const fx = await resolvePaymentFx(db, pid, req.user!, {
+    currency: base,
+    originalAmount: amt,
+    amount: amt,
+    bookingId: order.booking_id
+  });
+  const out = runIdempotent(req, res, (txDb) => {
+    const pay = createPaymentRecord(txDb, {
+      propertyId: pid,
+      user: req.user!,
+      body: {
+        bookingId: order.booking_id,
+        containerId: (req.body as Record<string, unknown>)?.containerId,
+        cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
+        paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
+        notes: `دفع طلب بوفيه ${order.order_number} — حجز ${order.booking_number}`,
+        posOrderId: orderId
+      },
+      fx
+    });
+    writeArabicAuditLog(txDb, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'FB_ORDER_PAYMENT',
+      entityType: 'BOOKING',
+      entityId: order.booking_id,
+      entityLabel: order.booking_number,
+      messageAr: `تم تسجيل دفع ${amt} ${base} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}`,
+      after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), pendingApproval: true }
+    });
+    logFbOperation(txDb, {
+      propertyId: pid,
+      type: 'ORDER',
+      reference: order.order_number,
+      amount: amt,
+      descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      userId: req.user!.id
+    });
+    broadcastEvent(pid, 'FB_ORDER_PAID', { orderId, bookingId: order.booking_id, amount: amt, remainingAfter: roundMoney(remaining - amt) });
+    return {
+      statusCode: 201,
+      body: {
+        ...pay,
+        orderId,
+        orderNumber: order.order_number,
+        amount: amt,
+        remainingAfter: roundMoney(remaining - amt),
+        pendingApproval: true
+      }
+    };
   });
   return out;
 });
