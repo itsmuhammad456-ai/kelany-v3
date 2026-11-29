@@ -467,7 +467,13 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
   const storeToken = await loginAs('storekeeper');
   const treasToken = await loginAs('treasurer');
 
-  // Unbalanced journal MUST fail 400
+  // Unbalanced journal MUST fail 400. The credit side must be a POSTABLE
+  // account: the test used to hardcode id 15, but the COA seed grew
+  // (cashbox/wallet/staff/credit accounts), shifting the Liabilities
+  // header (code 2000, non-postable) onto id 15 — the check then failed
+  // with NON_POSTABLE_ACCOUNT instead of UNBALANCED_JOURNAL. Resolve by
+  // code so the test survives future seed growth.
+  const payablesId = (getDb().prepare(`SELECT id FROM chart_of_accounts WHERE code = '2101'`).get() as { id: number }).id;
   const badJe = await api('/api/accounting/journals', {
     method: 'POST',
     token: accMgrToken,
@@ -475,7 +481,7 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
       description: 'Unbalanced test',
       lines: [
         { accountId: 2, debit: 500, credit: 0 },
-        { accountId: 15, debit: 0, credit: 400 }
+        { accountId: payablesId, debit: 0, credit: 400 }
       ]
     }
   });
