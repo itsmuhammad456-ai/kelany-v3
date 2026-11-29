@@ -84,7 +84,10 @@ export const PERMISSIONS_SEED = [
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   SYSTEM_ADMIN: PERMISSIONS_SEED.map((p) => p.code),
-  HOTEL_MANAGER: PERMISSIONS_SEED.map((p) => p.code).filter((c) => c !== 'admin.users'),
+  // The MANAGER has ALL permissions open by default (migration 012
+  // backfills this for existing DBs). The manager decides who can do
+  // what from the editable roles screen in Admin & Security.
+  HOTEL_MANAGER: PERMISSIONS_SEED.map((p) => p.code),
   FRONT_DESK_MANAGER: [
     'dashboard.view', 'rooms.view', 'rooms.manage', 'reservations.view', 'reservations.create',
     'reservations.edit', 'reservations.cancel', 'reservations.discount', 'frontdesk.operate',
@@ -252,9 +255,11 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1120', name_ar: 'ذمم تسوية البطاقات', name_en: 'Card Gateway Clearing', type: 'ASSET', postable: 1, role: 'CARD_CLEARING' },
       { code: '1201', name_ar: 'ذمم النزلاء (Guest Ledger)', name_en: 'Guest Accounts Receivable', type: 'ASSET', postable: 1, role: 'GUEST_AR' },
       { code: '1202', name_ar: 'ذمم الشركات (City Ledger)', name_en: 'Corporate Receivable', type: 'ASSET', postable: 1, role: 'CORPORATE_AR' },
+      { code: '1203', name_ar: 'ذمم الموظفين (بوفيه)', name_en: 'Staff Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'STAFF_AR' },
       { code: '1301', name_ar: 'المخزون السلعي والغذائي', name_en: 'Inventory Asset', type: 'ASSET', postable: 1, role: 'INVENTORY' },
       { code: '2000', name_ar: 'الالتزامات', name_en: 'Liabilities', type: 'LIABILITY', postable: 0, role: '' },
       { code: '2101', name_ar: 'ذمم الموردين', name_en: 'Accounts Payable', type: 'LIABILITY', postable: 1, role: 'SUPPLIER_AP' },
+      { code: '2302', name_ar: 'رواتب مستحقة للموظفين', name_en: 'Salaries Payable', type: 'LIABILITY', postable: 1, role: 'SALARY_PAYABLE' },
       { code: '2201', name_ar: 'ضريبة القيمة المضافة المستحقة', name_en: 'VAT Payable', type: 'LIABILITY', postable: 1, role: 'VAT_PAYABLE' },
       { code: '2202', name_ar: 'رسوم الخدمة المستحقة', name_en: 'Service Charge Payable', type: 'LIABILITY', postable: 1, role: 'SERVICE_PAYABLE' },
       { code: '2301', name_ar: 'تأمينات وعربون النزلاء', name_en: 'Guest Deposits', type: 'LIABILITY', postable: 1, role: 'GUEST_DEPOSITS' },
@@ -475,6 +480,8 @@ export function seedDatabase(db: DatabaseSync): void {
     // 6. Warehouses, Items, Suppliers
     const whMain = Number(db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-MAIN', 'المخزن الرئيسي', 'Main Store', 'GENERAL').lastInsertRowid);
     const whFB = Number(db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-FB', 'مخزن المطبخ والبوفيه', 'Kitchen & Buffet Store', 'FB').lastInsertRowid);
+    const whFridge = Number(db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-FRIDGE', 'ثلاجة البوفيه', 'Buffet Fridge', 'FB').lastInsertRowid);
+    void whFridge;
     const whMaint = Number(db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-MAINT', 'مخزن الصيانة وقطع الغيار', 'Maintenance Store', 'MAINTENANCE').lastInsertRowid);
 
     const catFood = Number(db.prepare('INSERT INTO item_categories (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)').run(propertyId, 'FOOD', 'مواد غذائية', 'Food Supplies').lastInsertRowid);
@@ -487,14 +494,27 @@ export function seedDatabase(db: DatabaseSync): void {
       { sku: 'BEV-COFFEE', bc: '6221003', ar: 'حبوب قهوة إسبريسو', en: 'Espresso Coffee Beans', cat: catBev, uom: 'KG', reorder: 5, cost: 520, wh: whFB, qty: 18 },
       { sku: 'BEV-JUICE', bc: '6221004', ar: 'عصير مانجو طبيعي', en: 'Natural Mango Juice', cat: catBev, uom: 'LITER', reorder: 12, cost: 45, wh: whFB, qty: 40 },
       { sku: 'PART-VALVE', bc: '6221005', ar: 'محبس مياه نحاس 1/2 بوصة', en: 'Brass Water Valve 1/2"', cat: catParts, uom: 'UNIT', reorder: 4, cost: 180, wh: whMaint, qty: 12 },
-      { sku: 'HK-TOWEL', bc: '6221006', ar: 'مناشف قطن فندقية', en: 'Hotel Cotton Towels', cat: catParts, uom: 'UNIT', reorder: 20, cost: 220, wh: whMain, qty: 65 }
+      { sku: 'HK-TOWEL', bc: '6221006', ar: 'مناشف قطن فندقية', en: 'Hotel Cotton Towels', cat: catParts, uom: 'UNIT', reorder: 20, cost: 220, wh: whMain, qty: 65 },
+      // Buffet raw materials (migration 012): tea, milk powder, sugar, tea bags.
+      { sku: 'TEA-BLACK', bc: '6221007', ar: 'شاي أسود', en: 'Black Tea', cat: catBev, uom: 'GRAM', reorder: 500, cost: 0.4, wh: whFB, qty: 1400 },
+      { sku: 'MILK-POWDER', bc: '6221008', ar: 'لبن بودرة', en: 'Milk Powder', cat: catBev, uom: 'GRAM', reorder: 500, cost: 0.9, wh: whFB, qty: 2500 },
+      { sku: 'SUGAR', bc: '6221009', ar: 'سكر', en: 'Sugar', cat: catFood, uom: 'GRAM', reorder: 1000, cost: 0.05, wh: whFB, qty: 9200 },
+      { sku: 'TEA-BAG', bc: '6221010', ar: 'أكياس شاي', en: 'Tea Bags', cat: catBev, uom: 'UNIT', reorder: 20, cost: 2, wh: whFB, qty: 200 },
+      // Breakfast dry items (bought by carton; bread day by day, small qty).
+      { sku: 'CHEESE-NESTO', bc: '6221011', ar: 'جبنة نستو', en: 'Nesto Cheese', cat: catFood, uom: 'UNIT', reorder: 24, cost: 8, wh: whFB, qty: 120, packSize: 24, packUnit: 'كرتونة' },
+      { sku: 'JUICE-BOX', bc: '6221012', ar: 'عصير علبة', en: 'Juice Box', cat: catBev, uom: 'UNIT', reorder: 12, cost: 12, wh: whFB, qty: 100, packSize: 12, packUnit: 'كرتونة' },
+      { sku: 'PATTY', bc: '6221013', ar: 'باتيه', en: 'Patty', cat: catFood, uom: 'UNIT', reorder: 12, cost: 10, wh: whFB, qty: 80, packSize: 12, packUnit: 'كرتونة' },
+      { sku: 'FINO', bc: '6221014', ar: 'عيش فينو', en: 'Fino Bread', cat: catFood, uom: 'UNIT', reorder: 10, cost: 3, wh: whFB, qty: 50, packSize: 10, packUnit: 'كيس' },
+      { sku: 'JAM', bc: '6221015', ar: 'مربى', en: 'Jam', cat: catFood, uom: 'UNIT', reorder: 12, cost: 5, wh: whFB, qty: 60, packSize: 12, packUnit: 'كرتونة' },
+      // Cans: bought in packs of 24, tracked in cans, split fridge/storage.
+      { sku: 'CAN-SODA', bc: '6221016', ar: 'كانز مشروب غازي', en: 'Soda Can', cat: catBev, uom: 'UNIT', reorder: 24, cost: 15, wh: whFB, qty: 0, packSize: 24, packUnit: 'باكيت' }
     ];
     const itemIds: Record<string, number> = {};
     for (const it of itemsSeed) {
       const res = db.prepare(`
-        INSERT INTO inventory_items (property_id, sku, barcode, name_ar, name_en, category_id, uom, reorder_level, avg_cost)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(propertyId, it.sku, it.bc, it.ar, it.en, it.cat, it.uom, it.reorder, it.cost);
+        INSERT INTO inventory_items (property_id, sku, barcode, name_ar, name_en, category_id, uom, reorder_level, avg_cost, pack_size, pack_unit)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(propertyId, it.sku, it.bc, it.ar, it.en, it.cat, it.uom, it.reorder, it.cost, (it as { packSize?: number }).packSize || 1, (it as { packUnit?: string }).packUnit || '');
       const iid = Number(res.lastInsertRowid);
       itemIds[it.sku] = iid;
       db.prepare(`
@@ -517,34 +537,69 @@ export function seedDatabase(db: DatabaseSync): void {
     const mcDrinks = Number(db.prepare('INSERT INTO menu_categories (property_id, name_ar, name_en, sort_order) VALUES (?, ?, ?, 2)').run(propertyId, 'المشروبات والقهوة', 'Drinks & Coffee').lastInsertRowid);
 
     const miGrill = Number(db.prepare(`
-      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
-      VALUES (?, ?, 'FB-GRILL', 'وجبة دجاج مشوي مع أرز بسمتي', 'Grilled Chicken with Basmati Rice', 'LUNCH', 290, 62.5, ?)
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-GRILL', 'وجبة دجاج مشوي مع أرز بسمتي', 'Grilled Chicken with Basmati Rice', 'LUNCH', 290, 62.5, ?, 'RECIPE')
     `).run(propertyId, mcMain, whFB).lastInsertRowid);
     db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 0.25)').run(miGrill, itemIds['FOOD-CHICK']);
     db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 0.30)').run(miGrill, itemIds['FOOD-RICE']);
 
     const miEspresso = Number(db.prepare(`
-      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
-      VALUES (?, ?, 'FB-ESP', 'إسبريسو دبل', 'Double Espresso', 'DRINKS', 75, 10.4, ?)
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-ESP', 'إسبريسو دبل', 'Double Espresso', 'DRINKS', 75, 10.4, ?, 'RECIPE')
     `).run(propertyId, mcDrinks, whFB).lastInsertRowid);
     db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 0.02)').run(miEspresso, itemIds['BEV-COFFEE']);
 
     const miMango = Number(db.prepare(`
-      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
-      VALUES (?, ?, 'FB-MANGO', 'عصير مانجو طازج', 'Fresh Mango Juice', 'DRINKS', 85, 13.5, ?)
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-MANGO', 'عصير مانجو طازج', 'Fresh Mango Juice', 'DRINKS', 85, 13.5, ?, 'RECIPE')
     `).run(propertyId, mcDrinks, whFB).lastInsertRowid);
     db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 0.30)').run(miMango, itemIds['BEV-JUICE']);
 
     // بن — the coffee from the Sof POS screenshot (4 × 60 = 240, cost 50 each).
     // No recipe: cost comes from cost_price (50 × qty), profit = sale − cost.
     db.prepare(`
-      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
-      VALUES (?, ?, 'FB-COFFEE', 'بن', 'Coffee (بن)', 'DRINKS', 60, 50, ?)
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-COFFEE', 'بن', 'Coffee (بن)', 'DRINKS', 60, 50, ?, 'NON_STOCK')
     `).run(propertyId, mcDrinks, whFB);
 
     db.prepare(`
-      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
-      VALUES (?, ?, 'FB-BUFFET-BF', 'بوفيه إفطار إضافي', 'Extra Breakfast Buffet', 'BREAKFAST', 350, 110, ?)
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-BUFFET-BF', 'بوفيه إفطار إضافي', 'Extra Breakfast Buffet', 'BREAKFAST', 350, 110, ?, 'NON_STOCK')
+    `).run(propertyId, mcMain, whFB);
+
+    // شاي حليب (RECIPE, sale 25): شاي أسود 5 جرام (2.00) + لبن بودرة
+    // 15 جرام (13.50) + سكر 10 جرام (0.50) = تكلفة 16.00، ربح 9.00.
+    const miTeaMilk = Number(db.prepare(`
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-TEA-MILK', 'شاي حليب', 'Tea with Milk', 'DRINKS', 25, 16, ?, 'RECIPE')
+    `).run(propertyId, mcDrinks, whFB).lastInsertRowid);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 5)').run(miTeaMilk, itemIds['TEA-BLACK']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 15)').run(miTeaMilk, itemIds['MILK-POWDER']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 10)').run(miTeaMilk, itemIds['SUGAR']);
+
+    // شاي أسود فتلة (STOCK, sale 5): 1 × كيس شاي = تكلفة 2.00، ربح 3.00.
+    db.prepare(`
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type, inventory_item_id, stock_qty_per_sale)
+      VALUES (?, ?, 'FB-TEA-BAG', 'شاي أسود فتلة', 'Black Tea Bag', 'DRINKS', 5, 2, ?, 'STOCK', ?, 1)
+    `).run(propertyId, mcDrinks, whFB, itemIds['TEA-BAG']);
+
+    // علبة إفطار (RECIPE bundle, sale 60): نستو 8 + عصير 12 + باتيه 10
+    // + فينو 3 + مربى 5 = تكلفة 38.00، ربح 22.00. بيعها يخصم كل المكونات.
+    const miBfBox = Number(db.prepare(`
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-BF-BOX', 'علبة إفطار', 'Breakfast Box', 'BREAKFAST', 60, 38, ?, 'RECIPE')
+    `).run(propertyId, mcMain, whFB).lastInsertRowid);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 1)').run(miBfBox, itemIds['CHEESE-NESTO']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 1)').run(miBfBox, itemIds['JUICE-BOX']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 1)').run(miBfBox, itemIds['PATTY']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 1)').run(miBfBox, itemIds['FINO']);
+    db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 1)').run(miBfBox, itemIds['JAM']);
+
+    // وجبة لحم من مطعم خارجي (NON_STOCK, sale 220, cost 170, profit 50):
+    // لا خصم مخزني؛ الـ 170 تُدفع للمطعم من الخزينة كمشتريات خارجية.
+    db.prepare(`
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type)
+      VALUES (?, ?, 'FB-LUNCH-MEAT', 'وجبة لحم (من مطعم خارجي)', 'Meat Meal (outside restaurant)', 'LUNCH', 220, 170, ?, 'NON_STOCK')
     `).run(propertyId, mcMain, whFB);
 
     // 8. Laundry Services
