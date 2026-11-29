@@ -167,7 +167,7 @@ export const Layout: React.FC<LayoutProps> = ({
   const tabs: RouteKey[] = ['dashboard', ...openTabs.filter((r) => r !== 'dashboard')];
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="h-screen flex flex-col overflow-hidden bg-[#eef4f3] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Offline Warning Banner */}
       {!online && (
         <div className="no-print shrink-0 bg-rose-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-center gap-2">
@@ -177,27 +177,27 @@ export const Layout: React.FC<LayoutProps> = ({
       )}
 
       {/* ===== Top bar (no sidebar anywhere in the system) ===== */}
-      <header className="no-print shrink-0 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 flex items-center gap-3">
+      <header className="no-print shrink-0 h-14 bg-[#0d2a45] dark:bg-[#0a1e32] text-white border-b border-[#0d2a45] dark:border-[#0a1e32] px-3 sm:px-4 flex items-center gap-3">
         {/* Logo + hotel name */}
         <button onClick={() => onNavigate('dashboard')} className="flex items-center gap-2 shrink-0" title={lang === 'ar' ? 'الرئيسية' : 'Home'}>
-          <span className="w-8 h-8 rounded-lg bg-amber-500 text-slate-950 font-black flex items-center justify-center text-sm">K</span>
+          <span className="w-8 h-8 rounded-lg bg-amber-400 text-[#0d2a45] font-black flex items-center justify-center text-sm">K</span>
           <span className="hidden md:block text-start leading-tight">
-            <span className="block text-sm font-extrabold truncate max-w-40">
+            <span className="block text-sm font-extrabold truncate max-w-40 text-white">
               {lang === 'ar' ? property?.name_ar || 'فندق الكيلاني' : property?.name_en || 'Kelany Hotel'}
             </span>
-            <span className="block text-[10px] text-slate-400 font-semibold">Kelany HMS</span>
+            <span className="block text-[10px] text-amber-300/80 font-semibold">Kelany HMS</span>
           </span>
         </button>
 
         {/* Quick search */}
         <div className="relative flex-1 min-w-0 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3" />
+          <Search className="w-4 h-4 text-white/60 absolute top-1/2 -translate-y-1/2 start-3" />
           <input
             type="text"
             value={searchQ}
             onChange={(e) => setSearchQ(e.target.value)}
             placeholder={t(lang, 'searchPlaceholder')}
-            className="w-full ps-9 pe-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            className="w-full ps-9 pe-3 py-1.5 text-xs rounded-lg border border-white/20 bg-white/10 text-white placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-amber-400"
           />
           {searchResults.length > 0 && (
             <div className="absolute top-full mt-1 inset-x-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-72 overflow-y-auto">
@@ -228,7 +228,7 @@ export const Layout: React.FC<LayoutProps> = ({
         <div className="flex items-center gap-1.5 sm:gap-2 ms-auto">
           {/* FX rates */}
           {fxRates.length > 0 && (
-            <div className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-[11px] font-bold font-mono" dir="ltr" title={lang === 'ar' ? 'أسعار الصرف' : 'Exchange rates'}>
+            <div className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 text-amber-300 text-[11px] font-bold font-mono" dir="ltr" title={lang === 'ar' ? 'أسعار الصرف' : 'Exchange rates'}>
               {fxRates.map((r) => (
                 <span key={r.from}>{r.from}/{r.to} {r.rate.toFixed(2)}</span>
               ))}
@@ -241,8 +241,8 @@ export const Layout: React.FC<LayoutProps> = ({
               onClick={() => onNavigate('frontdesk')}
               className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold ${
                 shiftOpen
-                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                  : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                  ? 'bg-emerald-400/20 text-emerald-300'
+                  : 'bg-white/10 text-white/60'
               }`}
               title={lang === 'ar' ? 'حالة الوردية' : 'Shift status'}
             >
@@ -255,8 +255,8 @@ export const Layout: React.FC<LayoutProps> = ({
           <div
             className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium ${
               online && wsConnected
-                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                ? 'bg-emerald-400/20 text-emerald-300'
+                : 'bg-amber-400/20 text-amber-300'
             }`}
           >
             {online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
@@ -275,7 +275,7 @@ export const Layout: React.FC<LayoutProps> = ({
 
           <button
             onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')}
-            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1"
+            className="p-2 rounded-lg border border-white/25 hover:bg-white/10 text-xs font-semibold flex items-center gap-1 text-white"
             title="Switch Language"
           >
             <Languages className="w-4 h-4" />
@@ -285,7 +285,7 @@ export const Layout: React.FC<LayoutProps> = ({
           {/* Day / night toggle — persisted in localStorage by App */}
           <button
             onClick={() => setDark(!dark)}
-            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="p-2 rounded-lg border border-white/25 hover:bg-white/10 text-white"
             title={dark ? (lang === 'ar' ? 'وضع نهاري' : 'Day mode') : (lang === 'ar' ? 'وضع ليلي' : 'Night mode')}
           >
             {dark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
@@ -294,7 +294,7 @@ export const Layout: React.FC<LayoutProps> = ({
           <div className="relative">
             <button
               onClick={() => setNotifOpen(!notifOpen)}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 relative"
+              className="p-2 rounded-lg border border-white/25 hover:bg-white/10 relative text-white"
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
@@ -337,16 +337,16 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
 
           {/* User chip + logout */}
-          <div className="hidden sm:flex items-center gap-2 ps-2 border-s border-slate-200 dark:border-slate-700">
+          <div className="hidden sm:flex items-center gap-2 ps-2 border-s border-white/20">
             <div className="text-end leading-tight">
-              <div className="text-xs font-bold truncate max-w-28">{user.fullName}</div>
-              <div className="text-[10px] text-amber-600 truncate max-w-28">
+              <div className="text-xs font-bold truncate max-w-28 text-white">{user.fullName}</div>
+              <div className="text-[10px] text-amber-300 truncate max-w-28">
                 {lang === 'ar' ? user.roleNameAr : user.roleNameEn}
               </div>
             </div>
             <button
               onClick={onLogout}
-              className="p-2 rounded-lg text-rose-500 hover:bg-rose-500/10"
+              className="p-2 rounded-lg text-rose-300 hover:bg-white/10"
               title={t(lang, 'logout')}
             >
               <LogOut className="w-4 h-4" />
@@ -354,7 +354,7 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
           <button
             onClick={onLogout}
-            className="sm:hidden p-2 rounded-lg text-rose-500 hover:bg-rose-500/10"
+            className="sm:hidden p-2 rounded-lg text-rose-300 hover:bg-white/10"
             title={t(lang, 'logout')}
           >
             <LogOut className="w-4 h-4" />
@@ -372,7 +372,7 @@ export const Layout: React.FC<LayoutProps> = ({
               key={tabKey}
               className={`flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-3 sm:py-1.5 rounded-t-lg text-[11px] sm:text-xs font-bold border-b-2 whitespace-nowrap ${
                 active
-                  ? 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-500'
+                  ? 'bg-[#0d2a45]/5 dark:bg-amber-950/30 text-[#0d2a45] dark:text-amber-300 border-[#c9a227] dark:border-amber-400'
                   : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
               }`}
             >
@@ -398,7 +398,7 @@ export const Layout: React.FC<LayoutProps> = ({
           On small screens the page area may scroll vertically (standard mobile
           behaviour) but never horizontally. ===== */}
       <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-        <div className="h-full min-h-0 p-3 sm:p-4 max-w-[1600px] w-full mx-auto">{children}</div>
+        <div className="h-full min-h-0 p-3 sm:p-4 max-w-[1760px] w-full mx-auto">{children}</div>
       </main>
     </div>
   );
