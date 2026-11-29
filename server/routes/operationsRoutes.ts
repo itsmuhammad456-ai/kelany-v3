@@ -7,6 +7,7 @@ import { assertCashBoxBaseCurrency, getAccountIdByRole, getFinancialStatements, 
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, getStoredRate } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
+import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, resolveCashTarget, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export const opsRouter = Router();
@@ -887,7 +888,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
-    const { amount, cashBoxId, notes } = req.body || {};
+    const { amount, cashBoxId, containerId, notes } = req.body || {};
     const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
@@ -905,11 +906,14 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         409
       );
     }
-    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-      | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
-      | undefined;
-    if (!cb) throw new Error('Valid cashBoxId required');
-    assertCashBoxBaseCurrency(db, pid, cb);
+    // The user picks a CONTAINER; the box is derived from it.
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    if (!target) throw new Error('Valid containerId required');
+    const cb = target.box;
+    const container = target.container;
+    const cashName = container ? container.name_ar : cb.name_ar;
+    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
+    else assertCashBoxBaseCurrency(db, pid, cb);
 
     const je = postJournalEntry(db, {
       propertyId: pid,
@@ -919,20 +923,30 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       description: `تحصيل بوفيه آجل من العميل ${cc.name_ar}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: cb.account_id, debit: amt, credit: 0, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId },
+        { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId },
         { accountId: getAccountIdByRole(db, pid, 'CREDIT_AR'), debit: 0, credit: amt, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId }
       ]
     });
-    const newBal = roundMoney(cb.current_balance + amt);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+    let newBal: number;
+    if (container) {
+      newBal = applyContainerDelta(db, pid, container, amt, {
+        txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+        description: `تحصيل بوفيه آجل ${cc.name_ar}`,
+        journalEntryId: je.id, userId: req.user!.id,
+        referenceType: 'CREDIT_BUFFET', referenceId: String(customerId)
+      });
+    } else {
+      newBal = roundMoney(cb.current_balance + amt);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CREDIT_BUFFET', ?, ?, ?, ?)`
+      ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
+    }
     db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CREDIT_BUFFET', ?, ?, ?, ?)`
-    ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
-    db.prepare(
-      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?)`
-    ).run(pid, customerId, amt, cb.id, je.id, notes || '', req.user!.id);
+      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
+       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = creditBalance(db, pid, customerId);
     let closed = false;
@@ -952,8 +966,8 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       reference: `CRD-${customerId}`,
       amount: amt,
       descriptionAr: closed
-        ? `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cb.name_ar} — تم سداد الكارت بالكامل وإغلاقه`
-        : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cb.name_ar} — المتبقي عليه ${after.remaining}`,
+        ? `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName} — تم سداد الكارت بالكامل وإغلاقه`
+        : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -1023,7 +1037,7 @@ opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission(
 opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { orderType, bookingId, stayId, customerName, cashBoxId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = req.body || {};
+    const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('Order items are required');
     }
@@ -1058,7 +1072,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         | { id: number; full_name: string }
         | undefined;
       if (!staffEmployee) throw new Error('Valid staffEmployeeId required for STAFF orders');
-      if (!staffOnAccount && !cashBoxId) throw new Error('A cash box is required for pay-now staff orders');
+      if (!staffOnAccount && !cashBoxId && !containerId) throw new Error('A container is required for pay-now staff orders');
     }
 
     // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
@@ -1226,20 +1240,17 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     // update at all (GL cash rose, no box moved; or a 500 if box 1
     // did not exist). The box must be base-currency: order amounts
     // are base currency, and crediting a foreign box 1:1 misstates it.
-    let effectiveCashBox:
-      | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-      | undefined;
+    // The user picks a CONTAINER for direct-pay orders; the box is
+    // derived from it (front-desk container when the caller picked none).
+    let effectiveCashTarget: ResolvedCashTarget | null = null;
     if (payStatus === 'PAID_DIRECT') {
-      effectiveCashBox = cashBoxId
-        ? (db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined)
-        : (db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND account_id = ?').get(pid, getAccountIdByRole(db, pid, 'CASH_FRONT_DESK')) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined);
-      if (!effectiveCashBox) throw new Error('A cash box is required for direct payment');
-      assertCashBoxBaseCurrency(db, pid, effectiveCashBox);
+      effectiveCashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      if (!effectiveCashTarget) throw new Error('A cash box is required for direct payment');
+      if (effectiveCashTarget.container) assertContainerCurrency(db, pid, effectiveCashTarget.container, getBaseCurrency(db, pid));
+      else assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
     }
+    const effectiveCashBox = effectiveCashTarget?.box;
+    const effectiveContainer = effectiveCashTarget?.container ?? null;
 
     // Accounting Journal: Debit Guest AR / Staff AR / Credit AR / Cash
     // Box -> Credit F&B Rev + VAT; plus COGS -> Inventory.
@@ -1249,7 +1260,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         ? getAccountIdByRole(db, pid, 'STAFF_AR')
         : orderType === 'ROOM_CHARGE'
           ? getAccountIdByRole(db, pid, 'GUEST_AR')
-          : effectiveCashBox!.account_id;
+          : effectiveCashTarget!.cashAccountId;
 
     // A fully-discounted (free/comped) order has total 0: posting a
     // zero debit line is rejected by postJournalEntry, so the revenue
@@ -1398,12 +1409,21 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       // CHECK (amount > 0), so the whole movement is skipped.
       // The box is always resolved now (front-desk box when the caller
       // picked none), so the balance and the GL move together.
-      const newBal = roundMoney(effectiveCashBox!.current_balance + totalAmount);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
-      db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-         VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'POS_ORDER', ?, ?, ?, ?)`
-      ).run(pid, effectiveCashBox!.id, totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, req.user!.id);
+      if (effectiveContainer) {
+        applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
+          txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+          description: `مبيعات POS ${orderNumber}`,
+          journalEntryId: je ? je.id : null, userId: req.user!.id,
+          referenceType: 'POS_ORDER', referenceId: String(orderId)
+        });
+      } else {
+        const newBal = roundMoney(effectiveCashBox!.current_balance + totalAmount);
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
+        db.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+           VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'POS_ORDER', ?, ?, ?, ?)`
+        ).run(pid, effectiveCashBox!.id, totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, req.user!.id);
+      }
     }
 
     // Operations log (the buffet day book) + Arabic audit for staff and
@@ -1468,18 +1488,22 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
 opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { menuItemId, description, supplierName, quantity, unitCost, cashBoxId } = req.body || {};
+    const { menuItemId, description, supplierName, quantity, unitCost, cashBoxId, containerId } = req.body || {};
     const qty = Number(quantity || 1);
     const unit = roundMoney(Number(unitCost || 0));
     if (qty <= 0 || unit <= 0) throw new Error('Quantity and unit cost must be positive');
     const total = roundMoney(qty * unit);
-    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-      | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
-      | undefined;
-    if (!cb) throw new Error('Valid cashBoxId required');
-    assertCashBoxBaseCurrency(db, pid, cb);
-    if (cb.current_balance < total) {
-      throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${cb.name_ar} غير كافٍ (${cb.current_balance})`, 409);
+    // The user picks a CONTAINER; the box is derived from it.
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    if (!target) throw new Error('Valid containerId required');
+    const cb = target.box;
+    const container = target.container;
+    const cashName = container ? container.name_ar : cb.name_ar;
+    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
+    else assertCashBoxBaseCurrency(db, pid, cb);
+    const liveBalance = container ? containerLiveBalance(db, pid, container) : cb.current_balance;
+    if (liveBalance < total) {
+      throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${cashName} غير كافٍ (${liveBalance})`, 409);
     }
     let itemName = '';
     if (menuItemId) {
@@ -1500,21 +1524,31 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       createdBy: req.user!.id,
       lines: [
         { accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: total, credit: 0, description: `شراء خارجي: ${description || itemName}` },
-        { accountId: cb.account_id, debit: 0, credit: total, description: `دفع من ${cb.name_ar}` }
+        { accountId: target.cashAccountId, debit: 0, credit: total, description: `دفع من ${cashName}` }
       ]
     });
-    const newBal = roundMoney(cb.current_balance - total);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
-    db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'FB_EXTERNAL_PURCHASE', ?, ?, ?, ?)`
-    ).run(pid, cb.id, total, -total, newBal, ref, `شراء خارجي بوفيه: ${description || itemName}`, je.id, req.user!.id);
+    let newBal: number;
+    if (container) {
+      newBal = applyContainerDelta(db, pid, container, -total, {
+        txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
+        description: `شراء خارجي بوفيه: ${description || itemName}`,
+        journalEntryId: je.id, userId: req.user!.id,
+        referenceType: 'FB_EXTERNAL_PURCHASE', referenceId: ref
+      });
+    } else {
+      newBal = roundMoney(cb.current_balance - total);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'FB_EXTERNAL_PURCHASE', ?, ?, ?, ?)`
+      ).run(pid, cb.id, total, -total, newBal, ref, `شراء خارجي بوفيه: ${description || itemName}`, je.id, req.user!.id);
+    }
     logFbOperation(db, {
       propertyId: pid,
       type: 'EXPENSE',
       reference: ref,
       amount: total,
-      descriptionAr: `شراء خارجي بوفيه: ${description || itemName} — ${qty} × ${unit} = ${total} — دُفع من ${cb.name_ar}${supplierName ? ` للمورد ${supplierName}` : ''}`,
+      descriptionAr: `شراء خارجي بوفيه: ${description || itemName} — ${qty} × ${unit} = ${total} — دُفع من ${cashName}${supplierName ? ` للمورد ${supplierName}` : ''}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -1525,7 +1559,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       entityType: 'MENU_ITEM',
       entityId: menuItemId ? Number(menuItemId) : 0,
       entityLabel: itemName || description || '',
-      messageAr: `تم دفع ${total} من ${cb.name_ar} لشراء خارجي: ${description || itemName} (${qty} × ${unit})`,
+      messageAr: `تم دفع ${total} من ${cashName} لشراء خارجي: ${description || itemName} (${qty} × ${unit})`,
       after: { reference: ref, total, quantity: qty, unitCost: unit }
     });
     return { body: { ok: true, reference: ref, total, newBalance: newBal, journalEntryId: je.id } };
@@ -1762,7 +1796,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const employeeId = Number(req.params.employeeId);
-    const { amount, cashBoxId, notes } = req.body || {};
+    const { amount, cashBoxId, containerId, notes } = req.body || {};
     const emp = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(employeeId, pid) as
       | { id: number; full_name: string }
       | undefined;
@@ -1772,11 +1806,14 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     const bal = staffBalance(db, pid, employeeId);
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
 
-    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-      | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
-      | undefined;
-    if (!cb) throw new Error('Valid cashBoxId required');
-    assertCashBoxBaseCurrency(db, pid, cb);
+    // The user picks a CONTAINER; the box is derived from it.
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    if (!target) throw new Error('Valid containerId required');
+    const cb = target.box;
+    const container = target.container;
+    const cashName = container ? container.name_ar : cb.name_ar;
+    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
+    else assertCashBoxBaseCurrency(db, pid, cb);
 
     const je = postJournalEntry(db, {
       propertyId: pid,
@@ -1786,20 +1823,29 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       description: `تحصيل بوفيه من الموظف ${emp.full_name}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: cb.account_id, debit: amt, credit: 0, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId },
+        { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId },
         { accountId: getAccountIdByRole(db, pid, 'STAFF_AR'), debit: 0, credit: amt, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId }
       ]
     });
-    const newBal = roundMoney(cb.current_balance + amt);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+    if (container) {
+      applyContainerDelta(db, pid, container, amt, {
+        txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+        description: `تحصيل بوفيه موظف ${emp.full_name}`,
+        journalEntryId: je.id, userId: req.user!.id,
+        referenceType: 'STAFF_BUFFET', referenceId: String(employeeId)
+      });
+    } else {
+      const newBal = roundMoney(cb.current_balance + amt);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_BUFFET', ?, ?, ?, ?)`
+      ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
+    }
     db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_BUFFET', ?, ?, ?, ?)`
-    ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
-    db.prepare(
-      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?)`
-    ).run(pid, employeeId, amt, cb.id, je.id, notes || '', req.user!.id);
+      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
+       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?, ?)`
+    ).run(pid, employeeId, amt, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = staffBalance(db, pid, employeeId);
     if (after.remaining <= 0) {
@@ -1813,7 +1859,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       type: 'STAFF_PAYMENT',
       reference: `EMP-${employeeId}`,
       amount: amt,
-      descriptionAr: `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cb.name_ar} — المتبقي عليه ${after.remaining}`,
+      descriptionAr: `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -1841,7 +1887,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
 opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { employeeId, mode, cashBoxId, periodStart, periodEnd } = req.body || {};
+    const { employeeId, mode, cashBoxId, containerId, periodStart, periodEnd } = req.body || {};
     const settleMode = mode === 'PAYROLL' ? 'PAYROLL' : 'CASH';
     const start = periodStart || formatDateISO().slice(0, 7) + '-01';
     const end = periodEnd || formatDateISO();
@@ -1860,25 +1906,27 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
       }>;
     }
 
-    let cashBox: { id: number; account_id: number; current_balance: number; name_ar: string; currency: string } | undefined;
+    // The user picks a CONTAINER for cash settlement (default: the
+    // buffet wallet container); the box is derived from it.
+    let cashTarget: ResolvedCashTarget | null = null;
     if (settleMode === 'CASH') {
       const cbId = cashBoxId
         ? Number(cashBoxId)
         : (db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined)?.id;
-      if (!cbId) throw new Error('Valid cashBoxId required for cash settlement');
-      cashBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(cbId, pid) as
-        | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
-        | undefined;
-      if (!cashBox) throw new Error('Valid cashBoxId required for cash settlement');
-      assertCashBoxBaseCurrency(db, pid, cashBox);
+      cashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
+      if (!cashTarget) throw new Error('Valid containerId required for cash settlement');
+      if (cashTarget.container) assertContainerCurrency(db, pid, cashTarget.container, getBaseCurrency(db, pid));
+      else assertCashBoxBaseCurrency(db, pid, cashTarget.box);
     }
+    const cashBox = cashTarget?.box;
+    const cashContainer = cashTarget?.container ?? null;
 
     const settled: Array<{ employeeId: number; name: string; amount: number }> = [];
     for (const emp of targets) {
       const bal = staffBalance(db, pid, emp.id);
       if (bal.remaining <= 0) continue;
       const amt = bal.remaining;
-      const debitAccountId = settleMode === 'CASH' ? cashBox!.account_id : getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
+      const debitAccountId = settleMode === 'CASH' ? cashTarget!.cashAccountId : getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
       const je = postJournalEntry(db, {
         propertyId: pid,
         entryDate: formatDateISO(),
@@ -1895,13 +1943,22 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
         ]
       });
       if (settleMode === 'CASH') {
-        const newBal = roundMoney(cashBox!.current_balance + amt);
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBox!.id);
-        cashBox!.current_balance = newBal;
-        db.prepare(
-          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-           VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_SETTLEMENT', ?, ?, ?, ?)`
-        ).run(pid, cashBox!.id, amt, amt, newBal, String(emp.id), `تسوية بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
+        if (cashContainer) {
+          applyContainerDelta(db, pid, cashContainer, amt, {
+            txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+            description: `تسوية بوفيه موظف ${emp.full_name}`,
+            journalEntryId: je.id, userId: req.user!.id,
+            referenceType: 'STAFF_SETTLEMENT', referenceId: String(emp.id)
+          });
+        } else {
+          const newBal = roundMoney(cashBox!.current_balance + amt);
+          db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBox!.id);
+          cashBox!.current_balance = newBal;
+          db.prepare(
+            `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+             VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_SETTLEMENT', ?, ?, ?, ?)`
+          ).run(pid, cashBox!.id, amt, amt, newBal, String(emp.id), `تسوية بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
+        }
       }
       const setRes = db
         .prepare(
@@ -1910,14 +1967,15 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
         )
         .run(pid, emp.id, start, end, amt, settleMode, je.id, req.user!.id);
       db.prepare(
-        `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, settlement_id, journal_entry_id, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, settlement_id, journal_entry_id, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         pid,
         emp.id,
         amt,
         settleMode === 'CASH' ? 'CASH' : 'PAYROLL',
         settleMode === 'CASH' ? cashBox!.id : null,
+        settleMode === 'CASH' ? (cashContainer ? cashContainer.id : null) : null,
         Number(setRes.lastInsertRowid),
         je.id,
         settleMode === 'CASH' ? 'تسوية نهاية شهر — تحصيل نقدي' : 'تسوية نهاية شهر — خصم من الراتب',
@@ -2595,27 +2653,22 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     }
 
     const orderNumber = nextSequenceNumber(db, 'laundry_orders', 'order_number', 'LND', pid);
-    // DIRECT_PAYMENT cash must land in a real box: the caller may
-    // pass cashBoxId, otherwise the front-desk box is the till
+    // DIRECT_PAYMENT cash must land in a real container: the caller
+    // picks a container, otherwise the front-desk container is the till
     // default. The old code debited the front-desk GL account but
     // updated NO box balance and left no cash transaction — cash
     // received existed only in GL 1102, invisible in every drawer.
-    let laundryBox:
-      | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-      | undefined;
+    let laundryTarget: ResolvedCashTarget | null = null;
     if (billingMode === 'DIRECT_PAYMENT') {
-      const { cashBoxId } = req.body || {};
-      laundryBox = cashBoxId
-        ? (db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined)
-        : (db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND account_id = ?').get(pid, getAccountIdByRole(db, pid, 'CASH_FRONT_DESK')) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined);
-      if (!laundryBox) throw new Error('A cash box is required for direct-payment laundry');
-      assertCashBoxBaseCurrency(db, pid, laundryBox);
+      const { cashBoxId, containerId } = req.body || {};
+      laundryTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      if (!laundryTarget) throw new Error('A cash box is required for direct-payment laundry');
+      if (laundryTarget.container) assertContainerCurrency(db, pid, laundryTarget.container, getBaseCurrency(db, pid));
+      else assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
     }
-    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? laundryBox!.account_id : getAccountIdByRole(db, pid, 'GUEST_AR');
+    const laundryBox = laundryTarget?.box;
+    const laundryContainer = laundryTarget?.container ?? null;
+    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? laundryTarget!.cashAccountId : getAccountIdByRole(db, pid, 'GUEST_AR');
     const je = postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
@@ -2665,12 +2718,21 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     }
 
     if (billingMode === 'DIRECT_PAYMENT' && laundryBox) {
-      const newBal = roundMoney(laundryBox.current_balance + totalAmount);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, laundryBox.id);
-      db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-         VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'LAUNDRY', ?, ?, ?, ?)`
-      ).run(pid, laundryBox.id, totalAmount, totalAmount, newBal, String(oid), `تحصيل لاندري ${orderNumber}`, je.id, req.user!.id);
+      if (laundryContainer) {
+        applyContainerDelta(db, pid, laundryContainer, totalAmount, {
+          txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+          description: `تحصيل لاندري ${orderNumber}`,
+          journalEntryId: je.id, userId: req.user!.id,
+          referenceType: 'LAUNDRY', referenceId: String(oid)
+        });
+      } else {
+        const newBal = roundMoney(laundryBox.current_balance + totalAmount);
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, laundryBox.id);
+        db.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+           VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'LAUNDRY', ?, ?, ?, ?)`
+        ).run(pid, laundryBox.id, totalAmount, totalAmount, newBal, String(oid), `تحصيل لاندري ${orderNumber}`, je.id, req.user!.id);
+      }
     }
 
     if (billingMode !== 'DIRECT_PAYMENT' && bookingId) {
@@ -2773,7 +2835,7 @@ opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), (
 opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { tourId, tourDate, bookingId, stayId, guestId, customerName, adults, children, billingMode, cashBoxId, participants } = req.body || {};
+    const { tourId, tourDate, bookingId, stayId, guestId, customerName, adults, children, billingMode, cashBoxId, containerId, participants } = req.body || {};
     const tour = db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
       | { id: number; name_ar: string; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
       | undefined;
@@ -2799,27 +2861,23 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     const commissionAmount = roundMoney((totalAmount * tour.commission_percent) / 100);
     const num = nextSequenceNumber(db, 'tour_bookings', 'tour_booking_number', 'TUR', pid);
 
-    // DIRECT_PAYMENT cash must land in the SAME box whose GL account
-    // the journal debits. The old code always debited the front-desk
-    // account (1102) while crediting whichever box the caller picked
-    // — pick CB-MAIN and GL 1102 rose while box 1101 rose. Resolve
-    // the box first (caller-picked, else front-desk default) and
-    // debit that box's account; the box must be base-currency.
-    let tourBox:
-      | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-      | undefined;
+    // DIRECT_PAYMENT cash must land in the SAME container whose GL
+    // account the journal debits. The old code always debited the
+    // front-desk account (1102) while crediting whichever box the
+    // caller picked — pick CB-MAIN and GL 1102 rose while box 1101
+    // rose. Resolve the container first (caller-picked, else the
+    // front-desk container) and debit that container's account; the
+    // container must be base-currency.
+    let tourTarget: ResolvedCashTarget | null = null;
     if (billingMode === 'DIRECT_PAYMENT') {
-      tourBox = cashBoxId
-        ? (db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined)
-        : (db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND account_id = ?').get(pid, getAccountIdByRole(db, pid, 'CASH_FRONT_DESK')) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined);
-      if (!tourBox) throw new Error('A cash box is required for direct-payment tour booking');
-      assertCashBoxBaseCurrency(db, pid, tourBox);
+      tourTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      if (!tourTarget) throw new Error('A cash box is required for direct-payment tour booking');
+      if (tourTarget.container) assertContainerCurrency(db, pid, tourTarget.container, getBaseCurrency(db, pid));
+      else assertCashBoxBaseCurrency(db, pid, tourTarget.box);
     }
-    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? tourBox!.account_id : getAccountIdByRole(db, pid, 'GUEST_AR');
+    const tourBox = tourTarget?.box;
+    const tourContainer = tourTarget?.container ?? null;
+    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? tourTarget!.cashAccountId : getAccountIdByRole(db, pid, 'GUEST_AR');
     const je = postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
@@ -2873,12 +2931,21 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
          VALUES (?, ?, ?, ?, 'TOUR', 'TOURS', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
       ).run(pid, Number(bookingId), stayId ? Number(stayId) : null, guestId ? Number(guestId) : null, String(tid), `رحلة ${tour.name_ar} (${num})`, folioTotal, folioTotal, formatDateISO(), je.id, req.user!.id);
     } else if (billingMode === 'DIRECT_PAYMENT' && tourBox) {
-      const newBal = roundMoney(tourBox.current_balance + totalAmount);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, tourBox.id);
-      db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-         VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'TOUR', ?, ?, ?, ?)`
-      ).run(pid, tourBox.id, totalAmount, totalAmount, newBal, String(tid), `تحصيل رحلة ${num}`, je.id, req.user!.id);
+      if (tourContainer) {
+        applyContainerDelta(db, pid, tourContainer, totalAmount, {
+          txType: 'DEPOSIT', boxTxType: 'RECEIPT',
+          description: `تحصيل رحلة ${num}`,
+          journalEntryId: je.id, userId: req.user!.id,
+          referenceType: 'TOUR', referenceId: String(tid)
+        });
+      } else {
+        const newBal = roundMoney(tourBox.current_balance + totalAmount);
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, tourBox.id);
+        db.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+           VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'TOUR', ?, ?, ?, ?)`
+        ).run(pid, tourBox.id, totalAmount, totalAmount, newBal, String(tid), `تحصيل رحلة ${num}`, je.id, req.user!.id);
+      }
     }
 
     return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, commissionAmount } };
@@ -3276,7 +3343,7 @@ opsRouter.post('/hr/attendance', requireAuth, requirePermission('hr.manage'), (r
 opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { employeeId, periodMonth, bonuses, advances, deductions, cashBoxId } = req.body || {};
+    const { employeeId, periodMonth, bonuses, advances, deductions, cashBoxId, containerId } = req.body || {};
     const emp = db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(Number(employeeId), pid) as
       | { id: number; full_name: string; base_salary: number }
       | undefined;
@@ -3324,19 +3391,19 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
     const cashToPay = roundMoney(Math.max(0, Number(payableRow.bal || 0)));
     let paymentJe: { id: number } | null = null;
     if (cashToPay > 0) {
-      // Default paying box: the box behind the CASH_MAIN GL account
-      // (CB-MAIN), or the caller-picked box. Must be base currency.
-      const payBox = cashBoxId
-        ? (db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined)
-        : (db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND account_id = ?').get(pid, getAccountIdByRole(db, pid, 'CASH_MAIN')) as
-            | { id: number; account_id: number; current_balance: number; currency: string; name_ar: string }
-            | undefined);
-      if (!payBox) throw new Error('A cash box is required to pay the salary');
-      assertCashBoxBaseCurrency(db, pid, payBox);
-      if (payBox.current_balance < cashToPay) {
-        throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${payBox.name_ar} غير كافٍ لدفع الراتب (${payBox.current_balance})`, 409);
+      // Default paying container: the container behind the CASH_MAIN
+      // GL account (CB-MAIN), or the caller-picked container. Must be
+      // base currency.
+      const payTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_MAIN' });
+      if (!payTarget) throw new Error('A cash box is required to pay the salary');
+      const payBox = payTarget.box;
+      const payContainer = payTarget.container;
+      const payName = payContainer ? payContainer.name_ar : payBox.name_ar;
+      if (payContainer) assertContainerCurrency(db, pid, payContainer, getBaseCurrency(db, pid));
+      else assertCashBoxBaseCurrency(db, pid, payBox);
+      const payLiveBalance = payContainer ? containerLiveBalance(db, pid, payContainer) : payBox.current_balance;
+      if (payLiveBalance < cashToPay) {
+        throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${payName} غير كافٍ لدفع الراتب (${payLiveBalance})`, 409);
       }
       paymentJe = postJournalEntry(db, {
         propertyId: pid,
@@ -3347,15 +3414,24 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
         createdBy: req.user!.id,
         lines: [
           { accountId: salaryPayableId, debit: cashToPay, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id },
-          { accountId: payBox.account_id, debit: 0, credit: cashToPay, partyType: 'EMPLOYEE', partyId: emp.id }
+          { accountId: payTarget.cashAccountId, debit: 0, credit: cashToPay, partyType: 'EMPLOYEE', partyId: emp.id }
         ]
       });
-      const newBal = roundMoney(payBox.current_balance - cashToPay);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, payBox.id);
-      db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-         VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'PAYROLL', ?, ?, ?, ?)`
-      ).run(pid, payBox.id, cashToPay, -cashToPay, newBal, `${emp.id}-${periodMonth}`, `صرف راتب ${emp.full_name} (${periodMonth})`, paymentJe.id, req.user!.id);
+      if (payContainer) {
+        applyContainerDelta(db, pid, payContainer, -cashToPay, {
+          txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
+          description: `صرف راتب ${emp.full_name} (${periodMonth})`,
+          journalEntryId: paymentJe.id, userId: req.user!.id,
+          referenceType: 'PAYROLL', referenceId: `${emp.id}-${periodMonth}`
+        });
+      } else {
+        const newBal = roundMoney(payBox.current_balance - cashToPay);
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, payBox.id);
+        db.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+           VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'PAYROLL', ?, ?, ?, ?)`
+        ).run(pid, payBox.id, cashToPay, -cashToPay, newBal, `${emp.id}-${periodMonth}`, `صرف راتب ${emp.full_name} (${periodMonth})`, paymentJe.id, req.user!.id);
+      }
     }
 
     const ins = db
