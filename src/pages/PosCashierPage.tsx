@@ -1026,17 +1026,20 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                       {st === 'PAID' ? (ar ? 'مدفوع' : 'Paid') : st === 'ACTIVE' ? (ar ? 'فاتورة مفتوحة' : 'Open invoice') : (ar ? 'غير محصل' : 'Uncollected')}
                     </span>
                   </div>
+                  {/* Buffet total is buffet-only; paid / due are the whole
+                      folio's — a room payment settles the folio, not the
+                      buffet alone, so the labels say so. */}
                   <div className="grid grid-cols-3 gap-2 text-center">
                     <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
-                      <div className="text-slate-500">{ar ? 'إجمالي الفاتورة' : 'Invoice total'}</div>
+                      <div className="text-slate-500">{ar ? 'إجمالي البوفيه' : 'Buffet total'}</div>
                       <div className="font-extrabold text-sm">{fmtMoney(c.fbTotal, cur)}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
-                      <div className="text-slate-500">{ar ? 'مدفوع' : 'Paid'}</div>
+                      <div className="text-slate-500">{ar ? 'المدفوع (الفاتورة)' : 'Paid (folio)'}</div>
                       <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(c.paid, cur)}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20">
-                      <div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div>
+                      <div className="text-slate-500">{ar ? 'المتبقي (الفوليو)' : 'Due (folio)'}</div>
                       <div className="font-extrabold text-sm text-amber-700 dark:text-amber-300">{fmtMoney(c.folioDue, cur)}</div>
                     </div>
                   </div>
@@ -2044,12 +2047,13 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <div className="flex justify-between pt-1 border-t"><span>{ar ? 'إجمالي البوفيه' : 'Buffet subtotal'}</span><b>{fmtMoney(cardDetails.buffetSubtotal, cur)}</b></div>
               {cardDetails.buffetDiscount > 0 && <div className="flex justify-between"><span>{ar ? 'خصم البوفيه' : 'Buffet discount'}</span><b>{fmtMoney(cardDetails.buffetDiscount, cur)}</b></div>}
               {cardDetails.buffetTax > 0 && <div className="flex justify-between"><span>{ar ? 'ضريبة البوفيه' : 'Buffet tax'}</span><b>{fmtMoney(cardDetails.buffetTax, cur)}</b></div>}
-              <div className="flex justify-between"><span>{ar ? 'مدفوع (بوفيه)' : 'Paid (buffet)'}</span><b className="text-emerald-600">{fmtMoney(cardDetails.paid, cur)}</b></div>
-              <div className="flex justify-between"><span>{ar ? 'متبقي البوفيه' : 'Buffet remaining'}</span><b className="text-red-600">{fmtMoney(Math.max(cardDetails.buffetSubtotal - cardDetails.buffetDiscount + cardDetails.buffetTax - cardDetails.paid, 0), cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'إجمالي البوفيه بعد الخصم والضريبة' : 'Buffet total (after discount & tax)'}</span><b>{fmtMoney(cardDetails.buffetSubtotal - cardDetails.buffetDiscount + cardDetails.buffetTax, cur)}</b></div>
+              <div className="text-[11px] text-slate-500">{ar ? 'دفعات الغرفة تسدّد الفاتورة كلها (غرفة + بوفيه) وليس البوفيه وحده — المدفوع والمتبقي على الفاتورة الكاملة أدناه.' : 'Room payments settle the whole folio (room + buffet), not the buffet alone — paid and due on the full invoice are below.'}</div>
             </div>
             <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
               <div className="font-bold">{ar ? 'إجمالي الفاتورة الكاملة (غرفة + خدمات)' : 'Full invoice total (room + services)'}</div>
               <div className="flex justify-between"><span>{ar ? 'إجمالي الفاتورة' : 'Invoice total'}</span><b>{fmtMoney(cardDetails.fbTotal, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'المدفوع على الفاتورة' : 'Paid on invoice'}</span><b className="text-emerald-600">{fmtMoney(cardDetails.paid, cur)}</b></div>
               <div className="flex justify-between"><span>{ar ? 'المتبقي على الفوليو' : 'Folio due'}</span><b>{fmtMoney(cardDetails.folioDue, cur)}</b></div>
             </div>
             <div className="flex gap-2">
