@@ -3,13 +3,14 @@ import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/connection.ts';
-import { addDaysISO, formatDateISO } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
   calculateStayPricing,
   calculateWholeSuitePricing,
   cancelStay,
   checkInStay,
+  markStayNoShow,
   checkOutStay,
   createBooking,
   effectiveStayRange,
@@ -26,9 +27,9 @@ import {
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { getHalfDayPercent, halfDayAmount } from '../services/fxService.ts';
+import { getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, getStoredRate, halfDayAmount } from '../services/fxService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
-import { nextSequenceNumber } from '../services/accountingService.ts';
+import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -40,6 +41,42 @@ const upload = multer({
 });
 
 export const pmsRouter = Router();
+
+/**
+ * Resolve the base→booking FX rate for pricing a booking (creation,
+ * wizard quote, edit, preview). Room/suite rates live in the hotel base
+ * currency; a booking in another currency converts them at the live
+ * rate — never by copying base-currency numbers 1:1 under a foreign
+ * label (a USD booking used to store 1,800 EGP as 1,800 USD). Unknown
+ * rate (no live rate, no stored rate) blocks the operation: pricing
+ * blind would silently misstate the total. A stale rate blocks too
+ * unless the caller confirmed it — mirroring resolvePaymentFx.
+ */
+async function resolveBookingFxRate(
+  db: ReturnType<typeof getDb>,
+  propertyId: number,
+  currency: string | undefined,
+  staleRateConfirmed?: boolean
+): Promise<number> {
+  const base = getBaseCurrency(db, propertyId);
+  const cur = String(currency || base).toUpperCase();
+  if (cur === base) return 1;
+  const fx = await getExchangeRate(db, propertyId, base, cur);
+  if (!fx.rate) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `تعذر الحصول على سعر صرف ${base} إلى ${cur} لتسعير الحجز — تحقق من الاتصال أو حدّث الأسعار`
+    );
+  }
+  if (fx.stale && !staleRateConfirmed) {
+    throw new AccountingError(
+      'FX_RATE_STALE',
+      `سعر صرف ${base} إلى ${cur} قديم (منذ ${fx.staleHours ?? '?'} ساعة، والحد المسموح ${getFxStaleHours(db, propertyId)} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
+      409
+    );
+  }
+  return fx.rate;
+}
 
 // ===== ROOMS & PROPERTY STRUCTURE =====
 pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
@@ -1131,6 +1168,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
 
 pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
   const groups = db
     .prepare(
       `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name,
@@ -1138,16 +1176,39 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
               (SELECT COUNT(*) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS stays_count,
               (SELECT COALESCE(SUM(s.adults + s.children), 0) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS total_guests,
               (SELECT MIN(s.check_in_date) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS min_check_in,
-              (SELECT MAX(s.check_out_date) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS max_check_out,
-              (SELECT COALESCE(SUM(s.total_room_amount), 0) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS total_amount,
-              (SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE b.booking_group_id = bg.id AND p.status = 'APPROVED' AND p.direction = 'INBOUND') AS paid_amount
+              (SELECT MAX(s.check_out_date) FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE b.booking_group_id = bg.id AND s.status != 'CANCELLED') AS max_check_out
        FROM booking_groups bg
        LEFT JOIN corporate_accounts ca ON ca.id = bg.corporate_account_id
        LEFT JOIN guests g ON g.id = bg.leader_guest_id
        WHERE bg.property_id = ? ORDER BY bg.id DESC`
     )
-    .all(req.user!.propertyId);
-  res.json({ groups });
+    .all(pid) as Array<Record<string, unknown> & { id: number }>;
+  // Group totals are expressed in the BASE currency. The old query
+  // summed stay totals (each in its booking's currency) 1:1 with
+  // payments.amount (base currency) — a USD group of 6,048 due with a
+  // 6,045 EGP payment showed 3 remaining instead of ~5,922 USD. Sum
+  // each booking's own financial summary (total and net collected, in
+  // the booking currency) and convert each to base at the latest
+  // stored rate before adding — never add across currencies.
+  const base = getBaseCurrency(db, pid);
+  const enriched = groups.map((g) => {
+    const bookings = db
+      .prepare('SELECT id, currency FROM bookings WHERE property_id = ? AND booking_group_id = ?')
+      .all(pid, g.id) as Array<{ id: number; currency: string }>;
+    let totalBase = 0;
+    let paidBase = 0;
+    for (const b of bookings) {
+      const fin = getBookingFinancialSummary(db, b.id);
+      const rate =
+        String(b.currency || base).toUpperCase() === base.toUpperCase()
+          ? 1
+          : (getStoredRate(db, pid, String(b.currency), base)?.rate ?? 1);
+      totalBase = roundMoney(totalBase + fin.totalAmount * rate);
+      paidBase = roundMoney(paidBase + fin.netCollected * rate);
+    }
+    return { ...g, total_amount: totalBase, paid_amount: paidBase, totals_currency: base };
+  });
+  res.json({ groups: enriched });
 });
 
 pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -1411,9 +1472,15 @@ pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission
   res.json({ audit: rows });
 });
 
-pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = req.body || {};
+  // Price the edit in the (possibly new) booking currency — live rate,
+  // resolved before the transaction (see resolveBookingFxRate).
+  const bookingRow = db
+    .prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
+  const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, b.currency || bookingRow?.currency, Boolean(b.staleRateConfirmed));
   const result = withTransaction(db, () =>
     updateBooking(db, {
       propertyId: req.user!.propertyId,
@@ -1433,6 +1500,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       bookingGroupId: b.bookingGroupId !== undefined && b.bookingGroupId !== null ? Number(b.bookingGroupId) : undefined,
       ratePlanId: b.ratePlanId !== undefined && b.ratePlanId !== null ? Number(b.ratePlanId) : undefined,
       halfDayMode: b.halfDayMode,
+      fxRate,
       stays: Array.isArray(b.stays)
         ? b.stays.map((s: Record<string, unknown>) => ({
             id: s.id ? Number(s.id) : undefined,
@@ -1454,9 +1522,15 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
   res.json(result);
 });
 
-pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reservations.create'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = req.body || {};
+  // FX is resolved BEFORE the idempotent transaction: the live fetch is
+  // async and runIdempotent's callback is synchronous (same pattern as
+  // POST /payments). Without this, a foreign-currency booking stored
+  // base-currency numbers 1:1 (1,800 EGP saved as 1,800 USD).
+  const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, b.currency, Boolean(b.staleRateConfirmed));
   runIdempotent(req, res, (db) => {
-    const b = req.body || {};
     const out = createBooking(db, {
       propertyId: req.user!.propertyId,
       primaryGuestId: Number(b.primaryGuestId),
@@ -1464,7 +1538,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       bookingSourceId: b.bookingSourceId ? Number(b.bookingSourceId) : null,
       corporateAccountId: b.corporateAccountId ? Number(b.corporateAccountId) : null,
       ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
-      currency: b.currency || 'EGP',
+      currency: b.currency || getBaseCurrency(db, req.user!.propertyId),
       discountType: b.discountType || 'NONE',
       discountValue: Number(b.discountValue || 0),
       // Tax/service are opt-in: absent means no tax (taxExempt=true).
@@ -1474,6 +1548,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       halfDayMode: b.halfDayMode,
       suiteId: b.suiteId ? Number(b.suiteId) : null,
       suiteMode: b.suiteMode || 'NONE',
+      fxRate,
       stays: (b.stays || []).map((s: Record<string, unknown>) => ({
         ...s,
         roomId: Number(s.roomId),
@@ -1486,8 +1561,14 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
   });
 });
 
-pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  // Price the edit in the booking's currency (live rate, resolved before
+  // the transaction — see resolveBookingFxRate).
+  const stayRow = db
+    .prepare('SELECT b.currency FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
+  const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, stayRow?.currency, Boolean(req.body?.staleRateConfirmed));
   const result = withTransaction(db, () =>
     updateStayDatesOrRoom(db, {
       propertyId: req.user!.propertyId,
@@ -1496,7 +1577,8 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
       newCheckInDate: req.body?.checkInDate,
       newCheckOutDate: req.body?.checkOutDate,
       reason: req.body?.reason,
-      user: req.user!
+      user: req.user!,
+      fxRate
     })
   );
   res.json(result);
@@ -1661,9 +1743,33 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
   res.json({ ok: true, ...result });
 });
 
-pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
-  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode, suiteId, suiteMode } = req.body || {};
+// Mark a stay as no-show (migration 014): the guest never arrived.
+// Fee = no_show_fee_nights × nightly rate (Settings, default 1 night),
+// charged once as a folio charge with a balanced journal entry.
+pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
+  const stayId = Number(req.params.id);
+  const { reason, noShowFee } = req.body || {};
+  const result = withTransaction(db, () =>
+    markStayNoShow(
+      db,
+      pid,
+      stayId,
+      req.user!,
+      reason || 'No-show',
+      noShowFee !== undefined && noShowFee !== null ? Number(noShowFee) : undefined
+    )
+  );
+  res.json({ ok: true, ...result });
+});
+
+pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
+  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode, suiteId, suiteMode, currency, staleRateConfirmed } = req.body || {};
+  const db = getDb();
+  // The quote is in the booking currency: room/suite rates are base
+  // currency and convert at the live rate (see resolveBookingFxRate).
+  const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, currency, Boolean(staleRateConfirmed));
   // Whole-suite quote: price the suite ONCE on its whole rate (tax/service
   // computed once on the suite total, distributed across the rooms) so the
   // wizard preview matches the saved booking exactly.
@@ -1675,7 +1781,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
       String(checkInDate),
       String(checkOutDate),
       // Tax/service are opt-in: absent means no tax (taxExempt=true).
-      taxExempt !== undefined ? Boolean(taxExempt) : true
+      taxExempt !== undefined ? Boolean(taxExempt) : true,
+      fxRate
     );
     const halfDayCount =
       halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
@@ -1688,6 +1795,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
       subtotalRoom: suitePricing.subtotalRoom,
       serviceCharge: suitePricing.serviceChargeAmount,
       taxAmount: suitePricing.taxAmount,
+      cityTaxAmount: suitePricing.cityTaxAmount,
       totalRoomAmount: suitePricing.totalRoomAmount,
       suiteMode: 'WHOLE',
       suiteRate: suitePricing.suiteRate,
@@ -1708,7 +1816,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     String(checkOutDate),
     nightlyRateOverride ? Number(nightlyRateOverride) : undefined,
     // Tax/service are opt-in: absent means no tax (taxExempt=true).
-    taxExempt !== undefined ? Boolean(taxExempt) : true
+    taxExempt !== undefined ? Boolean(taxExempt) : true,
+    fxRate
   );
   const halfDayCount =
     halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
@@ -1718,9 +1827,15 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
 });
 
 // Live edit preview — same pricing math as the save, read-only.
-pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = req.body || {};
+  // Price the preview in the (possibly new) booking currency — live rate,
+  // resolved before the read (see resolveBookingFxRate).
+  const bookingRow = db
+    .prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
+  const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, b.currency || bookingRow?.currency, Boolean(b.staleRateConfirmed));
   const out = previewBookingEdit(db, {
     propertyId: req.user!.propertyId,
     bookingId: Number(req.params.id),
@@ -1731,6 +1846,7 @@ pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermiss
     taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : undefined,
     ratePlanId: b.ratePlanId !== undefined && b.ratePlanId !== null ? Number(b.ratePlanId) : undefined,
     halfDayMode: b.halfDayMode,
+    fxRate,
     stays: Array.isArray(b.stays)
       ? b.stays.map((s: Record<string, unknown>) => ({
           id: s.id ? Number(s.id) : undefined,
