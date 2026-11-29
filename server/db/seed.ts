@@ -535,6 +535,13 @@ export function seedDatabase(db: DatabaseSync): void {
     `).run(propertyId, mcDrinks, whFB).lastInsertRowid);
     db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, 0.30)').run(miMango, itemIds['BEV-JUICE']);
 
+    // بن — the coffee from the Sof POS screenshot (4 × 60 = 240, cost 50 each).
+    // No recipe: cost comes from cost_price (50 × qty), profit = sale − cost.
+    db.prepare(`
+      INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
+      VALUES (?, ?, 'FB-COFFEE', 'بن', 'Coffee (بن)', 'DRINKS', 60, 50, ?)
+    `).run(propertyId, mcDrinks, whFB);
+
     db.prepare(`
       INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id)
       VALUES (?, ?, 'FB-BUFFET-BF', 'بوفيه إفطار إضافي', 'Extra Breakfast Buffet', 'BREAKFAST', 350, 110, ?)
