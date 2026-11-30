@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, Users, BedDouble, ShoppingBag, AlertTriangle, Volume2, VolumeX, LayoutGrid } from 'lucide-react';
+import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, Plus, Pause, CreditCard, User, Users, BedDouble, ShoppingBag, AlertTriangle, Volume2, VolumeX, LayoutGrid, Banknote } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { SofPaymentModal, type SofPayMethod, type SofPayResult } from '../components/SofPaymentModal';
+import { PrintModal } from '../components/PrintModal';
 
 // ===== HOTEL BUFFET / RESTAURANT CASHIER =====
 // Layout copied from the "سيوف POS" cashier screenshot Muhammad sent,
@@ -219,10 +221,18 @@ type CashBoxLite = { id: number; code: string; name_ar: string; name_en: string;
 const MEAL_PERIODS = ['ALL', 'BREAKFAST', 'LUNCH', 'DINNER', 'DRINKS'] as const;
 const MEAL_AR: Record<string, string> = { ALL: 'كل الوجبات', BREAKFAST: 'فطار', LUNCH: 'غداء', DINNER: 'عشاء', DRINKS: 'مشروبات' };
 
-export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
+export const FbPage: React.FC<{
+  lang: Lang; property: HotelProperty | null; refreshSignal: number;
+  /** When set (from a booking card's "open buffet card" link), the card
+      for this booking opens automatically once the cards load. */
+  focusBookingId?: number | null;
+  onClearFocusBooking?: () => void;
+}> = ({
   lang,
   property,
-  refreshSignal
+  refreshSignal,
+  focusBookingId,
+  onClearFocusBooking
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -263,10 +273,15 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [creditModal, setCreditModal] = useState(false);
   const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '' });
   const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard }>(null);
-  const [creditPayForm, setCreditPayForm] = useState({ amount: '', containerId: '' });
   // Per-order pay (migration 017): pay ONE guest order now, defer the rest.
   const [orderPayModal, setOrderPayModal] = useState<null | { card: PosCard; order: PosOrder }>(null);
-  const [orderPayForm, setOrderPayForm] = useState({ amount: '', containerId: '' });
+  // Card pay: pay the card's BUFFET remaining (Sof-style window) — the
+  // server splits it FIFO over the card's open orders.
+  const [cardPayModal, setCardPayModal] = useState<null | { card: PosCard }>(null);
+  // Receipt shown (Kelany PrintModal) after a "confirm & print" payment.
+  const [receipt, setReceipt] = useState<null | {
+    title: string; lines: Array<{ label: string; value: string }>; total: number; paid: number; change: number; remainingAfter: number;
+  }>(null);
   const [creditDetails, setCreditDetails] = useState<null | CreditCard>(null);
   const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
@@ -274,7 +289,6 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const [menuForm, setMenuForm] = useState({ code: '', nameAr: '', nameEn: '', categoryId: '', mealPeriod: 'ALL', salePrice: '', costPrice: '', itemType: 'RECIPE', inventoryItemId: '', stockQtyPerSale: '1' });
   const [recipeRows, setRecipeRows] = useState<{ inventoryItemId: string; quantity: string }[]>([]);
   const [stockForm, setStockForm] = useState({ warehouseId: '', movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' });
-  const [staffPayForm, setStaffPayForm] = useState({ amount: '', containerId: '' });
   const [settleMode, setSettleMode] = useState<'CASH' | 'PAYROLL'>('CASH');
   const [settleContainerId, setSettleContainerId] = useState('');
   const [fbSettleForm, setFbSettleForm] = useState({ amount: '', notes: '' });
@@ -377,6 +391,21 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     load();
   }, [refreshSignal]);
 
+  // Open a buffet card from a booking card's "open buffet card" link:
+  // once the cards load, show that booking's card details.
+  const handledFocusRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!focusBookingId) return;
+    if (handledFocusRef.current === focusBookingId) return;
+    const target = cards.find((c) => c.bookingId === focusBookingId);
+    if (!target) return;
+    handledFocusRef.current = focusBookingId;
+    setTab('cards');
+    setCardsView('guests');
+    setCardDetails(target);
+    onClearFocusBooking?.();
+  }, [focusBookingId, cards, onClearFocusBooking]);
+
   // Management data is loaded lazily per tab (migration 012).
   const loadManage = async () => {
     const r = await apiFetch<{ menuItems: ManageMenuItem[]; stockItems: StockItem[]; warehouses: { id: number; code: string; name_ar: string }[]; employees: typeof employees }>('/api/fb/manage');
@@ -414,23 +443,45 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       setMsg((err as Error).message);
     }
   };
-  const submitCreditPay = async () => {
+  // Sof-style pay window result: method already mapped to a Kelany
+  // container (CASH -> cash, CARD -> bank, WALLET -> wallet/InstaPay).
+  // CREDIT means "defer" — the amount stays on the account, no server
+  // call, exactly what Muhammad asked for (pay one order now, defer
+  // another for later).
+  const methodLabel = (m: SofPayMethod) =>
+    m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : (ar ? 'آجل' : 'Credit');
+  const showReceipt = (title: string, lines: Array<{ label: string; value: string }>, total: number, paid: number, change: number, remainingAfter: number) =>
+    setReceipt({ title, lines, total, paid, change, remainingAfter });
+  const submitCreditPay = async (r: SofPayResult) => {
     if (!creditPayModal) return;
-    const amt = Number(creditPayForm.amount || 0);
-    if (amt <= 0 || !creditPayForm.containerId) return;
+    if (r.method === 'CREDIT') {
+      setCreditPayModal(null);
+      setMsg(ar ? 'تم التأجيل — المبلغ باقٍ على حساب العميل الآجل' : 'Deferred — the amount stays on the credit account');
+      return;
+    }
+    const amt = r.amount;
     try {
-      const r = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
+      const res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: Number(creditPayForm.containerId), notes: '' })
+        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method, notes: '' })
       });
       beep('success');
       setMsg(
-        r.closed
+        res.closed
           ? `${ar ? 'تم سداد كارت العميل بالكامل وإغلاقه ونقله إلى الأرشيف' : 'Card fully paid, closed and moved to archive'}`
-          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(r.remaining, cur)}`
+          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(res.remaining, cur)}`
       );
+      if (r.print) {
+        showReceipt(
+          ar ? `إيصال تحصيل بوفيه — ${creditPayModal.card.nameAr}` : `Buffet receipt — ${creditPayModal.card.nameAr}`,
+          [
+            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) },
+            { label: ar ? 'المتبقي على الكارت' : 'Card remaining', value: fmtMoney(res.remaining, cur) }
+          ],
+          creditPayModal.card.total, amt, r.change, res.remaining
+        );
+      }
       setCreditPayModal(null);
-      setCreditPayForm({ amount: '', containerId: '' });
       await loadCredit();
     } catch (err) {
       beep('warn');
@@ -444,28 +495,93 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // order's remaining once approved.
   const orderRemaining = (o: PosOrder) =>
     Math.max(0, Number((o.total_amount - (o.paid_amount || 0) - (o.pending_amount || 0)).toFixed(2)));
+  // Buffet-only card totals (never the room or the folio): paid =
+  // APPROVED per-order payments; pending = recorded but still awaiting
+  // manager approval (does NOT reduce the remaining yet).
+  const buffetPaid = (c: PosCard) =>
+    Number(c.orders.reduce((s, o) => s + Number(o.paid_amount || 0), 0).toFixed(2));
+  const buffetPending = (c: PosCard) =>
+    Number(c.orders.reduce((s, o) => s + Number(o.pending_amount || 0), 0).toFixed(2));
+  const buffetRemaining = (c: PosCard) =>
+    Math.max(0, Number((c.fbTotal - buffetPaid(c)).toFixed(2)));
   const openOrderPay = (card: PosCard, order: PosOrder) => {
     setOrderPayModal({ card, order });
-    setOrderPayForm({ amount: String(orderRemaining(order)), containerId: '' });
     setMsg('');
   };
-  const submitOrderPay = async () => {
+  const openCardPay = (card: PosCard) => {
+    setCardPayModal({ card });
+    setMsg('');
+  };
+  const submitOrderPay = async (r: SofPayResult) => {
     if (!orderPayModal) return;
-    const amt = Number(orderPayForm.amount || 0);
-    if (amt <= 0 || !orderPayForm.containerId) return;
+    if (r.method === 'CREDIT') {
+      setOrderPayModal(null);
+      setMsg(ar ? 'تم التأجيل — الطلب باقٍ في متبقي البوفيه ويمكن دفعه لاحقاً' : 'Deferred — the order stays in the buffet remaining and can be paid later');
+      return;
+    }
+    const amt = r.amount;
     try {
-      const r = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
+      const res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
         `/api/fb/orders/${orderPayModal.order.id}/pay`,
-        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: Number(orderPayForm.containerId), paymentMethod: 'CASH' }) }
+        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
       );
       beep('success');
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(r.remainingAfter, cur)}`
-          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(r.remainingAfter, cur)}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}`
+          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}`
       );
+      if (r.print) {
+        showReceipt(
+          ar ? `إيصال دفع طلب بوفيه — ${orderPayModal.order.order_number}` : `Buffet order receipt — ${orderPayModal.order.order_number}`,
+          [
+            { label: ar ? 'النزيل' : 'Guest', value: `${orderPayModal.card.guestNameAr} • ${orderPayModal.card.rooms.join('، ')}` },
+            { label: ar ? 'الطلب' : 'Order', value: orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ') },
+            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) }
+          ],
+          orderPayModal.order.total_amount, amt, r.change, res.remainingAfter
+        );
+      }
       setOrderPayModal(null);
-      setOrderPayForm({ amount: '', containerId: '' });
+      await load();
+    } catch (err) {
+      beep('warn');
+      setMsg((err as Error).message);
+    }
+  };
+  // Pay the whole card's BUFFET remaining: the server splits it FIFO
+  // over the card's open orders (same approval flow per order).
+  const submitCardPay = async (r: SofPayResult) => {
+    if (!cardPayModal) return;
+    if (r.method === 'CREDIT') {
+      setCardPayModal(null);
+      setMsg(ar ? 'تم التأجيل — متبقي البوفيه باقٍ على حساب النزيل' : 'Deferred — the buffet remaining stays on the guest folio');
+      return;
+    }
+    const amt = r.amount;
+    try {
+      const res = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
+        `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
+        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
+      );
+      beep('success');
+      setMsg(
+        ar
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} على بطاقة بوفيه ${cardPayModal.card.bookingNumber} — بانتظار اعتماد المدير، متبقي البوفيه ${fmtMoney(res.remainingAfter, cur)}`
+          : `Recorded ${fmtMoney(amt, cur)} on buffet card ${cardPayModal.card.bookingNumber} — pending manager approval, buffet remaining ${fmtMoney(res.remainingAfter, cur)}`
+      );
+      if (r.print) {
+        showReceipt(
+          ar ? `إيصال دفع بطاقة بوفيه — ${cardPayModal.card.bookingNumber}` : `Buffet card receipt — ${cardPayModal.card.bookingNumber}`,
+          [
+            { label: ar ? 'النزيل' : 'Guest', value: `${cardPayModal.card.guestNameAr} • ${cardPayModal.card.rooms.join('، ')}` },
+            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) },
+            ...res.allocations.map((a) => ({ label: a.orderNumber, value: fmtMoney(a.amount, cur) }))
+          ],
+          buffetRemaining(cardPayModal.card), amt, r.change, res.remainingAfter
+        );
+      }
+      setCardPayModal(null);
       await load();
     } catch (err) {
       beep('warn');
@@ -532,8 +648,10 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // CHECKED_OUT guests never appear. The server enforces the same rule
   // (GUEST_NOT_CHECKED_IN 409) — hiding them here is not the only guard.
   const eligibleCards = cards.filter((c) => c.inHouse);
+  // Card status is BUFFET-only now: a card is PAID when its buffet
+  // remaining is 0 — never because the room was paid.
   const cardStatus = (c: PosCard): 'ACTIVE' | 'PAID' | 'UNCOLLECTED' =>
-    c.folioDue <= 0.01 && c.fbTotal > 0 ? 'PAID' : c.inHouse ? 'ACTIVE' : 'UNCOLLECTED';
+    buffetRemaining(c) <= 0.01 && c.fbTotal > 0 ? 'PAID' : c.inHouse ? 'ACTIVE' : 'UNCOLLECTED';
   const filteredCards = cards.filter((c) => {
     if (cardFilter === 'ALL') return true;
     return cardStatus(c) === cardFilter;
@@ -551,7 +669,8 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   const staffCardsPager = usePagination(staffAccounts.length, cardsPerPage, cardsView);
   const pageStaffCards = paginate(staffAccounts, staffCardsPager.page, cardsPerPage);
   const cardsTotal = cards.reduce((s, c) => s + c.fbTotal, 0);
-  const cardsUncollected = cards.reduce((s, c) => s + Math.max(c.folioDue, 0), 0);
+  // Uncollected = buffet remaining only (never the room / folio due).
+  const cardsUncollected = cards.reduce((s, c) => s + buffetRemaining(c), 0);
   // Card -> Order link: open the guest-order tab with this room/guest
   // already selected and its remaining balance visible before adding items.
   const openOrderFor = (card: PosCard) => {
@@ -881,17 +1000,28 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       await loadManage();
     } catch (err) { setMsg((err as Error).message); }
   };
-  const saveStaffPay = async () => {
+  const saveStaffPay = async (r: SofPayResult) => {
     if (!staffPayModal) return;
-    const amt = Number(staffPayForm.amount || 0);
-    if (amt <= 0 || !staffPayForm.containerId) { setMsg(ar ? 'المبلغ والحاوية مطلوبان' : 'Amount and container are required'); return; }
-    try {
-      const r = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
-        method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: Number(staffPayForm.containerId) })
-      });
+    if (r.method === 'CREDIT') {
       setStaffPayModal(null);
-      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(r.remaining, cur)}`);
+      setMsg(ar ? 'تم التأجيل — المبلغ باقٍ على حساب الموظف' : 'Deferred — the amount stays on the staff account');
+      return;
+    }
+    const amt = r.amount;
+    try {
+      const res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method })
+      });
+      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(res.remaining, cur)}`);
+      if (r.print) {
+        showReceipt(
+          ar ? `إيصال تحصيل بوفيه — ${staffPayModal.acc.full_name}` : `Buffet receipt — ${staffPayModal.acc.full_name}`,
+          [{ label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) }],
+          staffPayModal.acc.total, amt, r.change, res.remaining
+        );
+      }
+      setStaffPayModal(null);
       await loadStaff();
     } catch (err) { setMsg((err as Error).message); }
   };
@@ -1178,7 +1308,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <div className="text-lg font-extrabold">{fmtMoney(cardsTotal, cur)}</div>
             </div>
             <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
-              <div className="text-slate-500 font-bold">{ar ? 'غير محصل (متبقي الفوليو)' : 'Uncollected (folio due)'}</div>
+              <div className="text-slate-500 font-bold">{ar ? 'غير محصل (متبقي البوفيه)' : 'Uncollected (buffet due)'}</div>
               <div className="text-lg font-extrabold text-red-600">{fmtMoney(cardsUncollected, cur)}</div>
             </div>
           </div>
@@ -1247,23 +1377,31 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                       {st === 'PAID' ? (ar ? 'مدفوع' : 'Paid') : st === 'ACTIVE' ? (ar ? 'فاتورة مفتوحة' : 'Open invoice') : (ar ? 'غير محصل' : 'Uncollected')}
                     </span>
                   </div>
-                  {/* Buffet total is buffet-only; paid / due are the whole
-                      folio's — a room payment settles the folio, not the
-                      buffet alone, so the labels say so. */}
+                  {/* Buffet ONLY: total / paid / remaining of the buffet
+                      alone. Room money never appears on a buffet card —
+                      a room payment settles the folio, not the buffet,
+                      so showing the folio due here (e.g. 4,621.50 for a
+                      card whose buffet is 85.50) was the confusion
+                      Muhammad reported. */}
                   <div className="grid grid-cols-3 gap-2 text-center">
                     <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
                       <div className="text-slate-500">{ar ? 'إجمالي البوفيه' : 'Buffet total'}</div>
                       <div className="font-extrabold text-sm">{fmtMoney(c.fbTotal, cur)}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
-                      <div className="text-slate-500">{ar ? 'المدفوع (الفاتورة)' : 'Paid (folio)'}</div>
-                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(c.paid, cur)}</div>
+                      <div className="text-slate-500">{ar ? 'مدفوع البوفيه' : 'Buffet paid'}</div>
+                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(buffetPaid(c), cur)}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20">
-                      <div className="text-slate-500">{ar ? 'المتبقي (الفوليو)' : 'Due (folio)'}</div>
-                      <div className="font-extrabold text-sm text-amber-700 dark:text-amber-300">{fmtMoney(c.folioDue, cur)}</div>
+                      <div className="text-slate-500">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div>
+                      <div className="font-extrabold text-sm text-amber-700 dark:text-amber-300">{fmtMoney(buffetRemaining(c), cur)}</div>
                     </div>
                   </div>
+                  {buffetPending(c) > 0 && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400 font-bold">
+                      {ar ? `بانتظار اعتماد المدير: ${fmtMoney(buffetPending(c), cur)} — يُخصم من المتبقي بعد الاعتماد` : `Pending manager approval: ${fmtMoney(buffetPending(c), cur)} — deducted from the remaining after approval`}
+                    </div>
+                  )}
                   {c.openOrders.length > 0 && (
                     <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                       <div className="font-bold">{ar ? 'ملخص الأصناف:' : 'Items summary:'}</div>
@@ -1297,13 +1435,6 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                       })}
                     </div>
                   )}
-                  {c.folioDue > 0 && (
-                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200">
-                      {ar
-                        ? `هذه الفاتورة عليها تحصيل جزئي — المتبقي الحالي على حساب النزيل هو ${fmtMoney(c.folioDue, cur)}.`
-                        : `Partially collected — remaining on the guest folio is ${fmtMoney(c.folioDue, cur)}.`}
-                    </div>
-                  )}
                   <div className="flex gap-2">
                     <button
                       onClick={() => openOrderFor(c)}
@@ -1313,6 +1444,14 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                     >
                       <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
                     </button>
+                    {buffetRemaining(c) > 0 && (
+                      <button
+                        onClick={() => openCardPay(c)}
+                        className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center gap-1"
+                      >
+                        <Banknote className="w-4 h-4" /> {ar ? 'ادفع البوفيه' : 'Pay Buffet'}
+                      </button>
+                    )}
                     <button
                       onClick={() => setCardDetails(c)}
                       className="px-3 py-2 rounded-lg border font-bold flex items-center gap-1"
@@ -1434,7 +1573,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                           <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
                         </button>
                         <button
-                          onClick={() => { setCreditPayModal({ card: c }); setCreditPayForm({ amount: String(c.remaining), containerId: containerId ? String(containerId) : '' }); }}
+                          onClick={() => { setCreditPayModal({ card: c }); }}
                           disabled={c.remaining <= 0}
                           className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
                         >
@@ -1501,7 +1640,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   ar={ar}
                   cur={cur}
                   onOrder={(acc) => openStaffOrder(acc.id)}
-                  onCollect={(acc) => { setStaffPayModal({ acc }); setStaffPayForm({ amount: String(acc.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }}
+                  onCollect={(acc) => { setStaffPayModal({ acc }); }}
                   onSettle={(id) => settleStaff(id)}
                 />
               ))}
@@ -2148,7 +2287,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 ar={ar}
                 cur={cur}
                 onOrder={(acc) => openStaffOrder(acc.id)}
-                onCollect={(acc) => { setStaffPayModal({ acc }); setStaffPayForm({ amount: String(acc.remaining || ''), containerId: settleContainerId || (containerId ? String(containerId) : '') }); }}
+                onCollect={(acc) => { setStaffPayModal({ acc }); }}
                 onSettle={(id) => settleStaff(id)}
               />
             ))}
@@ -2521,11 +2660,16 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <div className="flex justify-between"><span>{ar ? 'إجمالي البوفيه بعد الخصم والضريبة' : 'Buffet total (after discount & tax)'}</span><b>{fmtMoney(cardDetails.buffetSubtotal - cardDetails.buffetDiscount + cardDetails.buffetTax, cur)}</b></div>
               <div className="text-[11px] text-slate-500">{ar ? 'يمكن دفع طلب بوفيه منفرد من زر «ادفع» بجانب الطلب — الدفعة تُسجَّل على الفاتورة وتقلل المتبقي على الطلب بعد اعتماد المدير، والطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'You can pay one buffet order alone with the Pay button next to it — the payment is recorded on the folio and reduces the order remaining once the manager approves it; unpaid orders stay in the remaining and can be paid later.'}</div>
             </div>
+            {/* Buffet-only summary: total / paid / remaining of the
+                buffet alone — the room's folio never appears here. */}
             <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-              <div className="font-bold">{ar ? 'إجمالي الفاتورة الكاملة (غرفة + خدمات)' : 'Full invoice total (room + services)'}</div>
-              <div className="flex justify-between"><span>{ar ? 'إجمالي الفاتورة' : 'Invoice total'}</span><b>{fmtMoney(cardDetails.fbTotal, cur)}</b></div>
-              <div className="flex justify-between"><span>{ar ? 'المدفوع على الفاتورة' : 'Paid on invoice'}</span><b className="text-emerald-600">{fmtMoney(cardDetails.paid, cur)}</b></div>
-              <div className="flex justify-between"><span>{ar ? 'المتبقي على الفوليو' : 'Folio due'}</span><b>{fmtMoney(cardDetails.folioDue, cur)}</b></div>
+              <div className="font-bold">{ar ? 'ملخص البوفيه (بوفيه فقط)' : 'Buffet summary (buffet only)'}</div>
+              <div className="flex justify-between"><span>{ar ? 'إجمالي البوفيه' : 'Buffet total'}</span><b>{fmtMoney(cardDetails.fbTotal, cur)}</b></div>
+              <div className="flex justify-between"><span>{ar ? 'مدفوع البوفيه' : 'Buffet paid'}</span><b className="text-emerald-600">{fmtMoney(buffetPaid(cardDetails), cur)}</b></div>
+              {buffetPending(cardDetails) > 0 && (
+                <div className="flex justify-between"><span>{ar ? 'بانتظار الاعتماد' : 'Pending approval'}</span><b className="text-amber-600">{fmtMoney(buffetPending(cardDetails), cur)}</b></div>
+              )}
+              <div className="flex justify-between"><span>{ar ? 'متبقي البوفيه' : 'Buffet due'}</span><b className="text-red-600">{fmtMoney(buffetRemaining(cardDetails), cur)}</b></div>
             </div>
             <div className="flex gap-2">
               <button onClick={() => { setCardDetails(null); openOrderFor(cardDetails); }} className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'طلب جديد' : 'New Order'}</button>
@@ -2640,22 +2784,18 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       )}
 
       {staffPayModal && (
-        <PopupModal title={`${ar ? 'تحصيل من موظف' : 'Collect from Staff'} — ${staffPayModal.acc.full_name}`} onClose={() => setStaffPayModal(null)}>
-          <div className="space-y-2">
-            <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b>{fmtMoney(staffPayModal.acc.remaining, cur)}</b></div>
-            <label className="block"><span className="font-bold block mb-1">{ar ? 'المبلغ' : 'Amount'}</span>
-              <input type="number" min="0" value={staffPayForm.amount} onChange={(e) => setStaffPayForm({ ...staffPayForm, amount: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
-            <label className="block"><span className="font-bold block mb-1">{ar ? 'الحاوية' : 'Container'}</span>
-              <select value={staffPayForm.containerId} onChange={(e) => setStaffPayForm({ ...staffPayForm, containerId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
-                {baseContainers.length === 0 && <option value="">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
-                {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
-              </select></label>
-            <div className="flex gap-2">
-              <button onClick={saveStaffPay} className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold">{ar ? 'تأكيد التحصيل' : 'Confirm Collection'}</button>
-              <button onClick={() => setStaffPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-            </div>
-          </div>
-        </PopupModal>
+        <SofPaymentModal
+          title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
+          subtitle={`${staffPayModal.acc.full_name} • ${staffPayModal.acc.employee_code} — ${ar ? 'تحصيل بوفيه من موظف' : 'Buffet collection from staff'}`}
+          totalDue={staffPayModal.acc.remaining}
+          currency={cur}
+          containers={containers}
+          defaultContainerId={containerId}
+          ar={ar}
+          note={ar ? 'التحصيل يُرحَّل فوراً على حساب الموظف — لا يحتاج اعتماد مدير، مثل كل تحصيلات البوفيه المباشرة.' : 'The collection posts immediately on the staff account — no manager approval needed, like all direct buffet collections.'}
+          onClose={() => setStaffPayModal(null)}
+          onConfirm={saveStaffPay}
+        />
       )}
 
       {transferModal && (
@@ -2781,7 +2921,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             <>
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                 <div className="flex justify-between"><span>{ar ? 'إجمالي المطعم المفتوح' : 'Open F&B total'}</span><b>{fmtMoney(cardModal.card.openTotal, cur)}</b></div>
-                <div className="flex justify-between"><span>{ar ? 'المتبقي على حساب النزيل (فوليو)' : 'Folio balance due'}</span><b className={cardModal.card.folioDue > 0 ? 'text-red-600' : 'text-emerald-600'}>{fmtMoney(cardModal.card.folioDue, cur)}</b></div>
+                <div className="flex justify-between"><span>{ar ? 'متبقي البوفيه على البطاقة' : 'Buffet due on the card'}</span><b className={buffetRemaining(cardModal.card) > 0 ? 'text-red-600' : 'text-emerald-600'}>{fmtMoney(buffetRemaining(cardModal.card), cur)}</b></div>
               </div>
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                 {ar
@@ -2859,104 +2999,48 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       )}
 
       {creditPayModal && (
-        <PopupModal title={`${ar ? 'دفع من العميل الآجل' : 'Collect from Credit Customer'} — ${creditPayModal.card.nameAr}`} onClose={() => setCreditPayModal(null)}>
-          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-            <div className="flex justify-between"><span>{ar ? 'إجمالي الكارت' : 'Card total'}</span><b>{fmtMoney(creditPayModal.card.total, cur)}</b></div>
-            <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(creditPayModal.card.paid, cur)}</b></div>
-            <div className="flex justify-between"><span>{ar ? 'المتبقي عليه' : 'Remaining'}</span><b className="text-red-600">{fmtMoney(creditPayModal.card.remaining, cur)}</b></div>
-          </div>
-          <label className="block">
-            <span className="font-bold block mb-1">{ar ? 'المبلغ المحصَّل' : 'Amount collected'}</span>
-            <input
-              type="number" min="0" max={creditPayModal.card.remaining}
-              value={creditPayForm.amount}
-              onChange={(e) => setCreditPayForm({ ...creditPayForm, amount: e.target.value })}
-              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-              placeholder={String(creditPayModal.card.remaining)}
-            />
-          </label>
-          <label className="block">
-            <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل' : 'Collection container'}</span>
-            <select
-              value={creditPayForm.containerId}
-              onChange={(e) => setCreditPayForm({ ...creditPayForm, containerId: e.target.value })}
-              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-            >
-              <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
-              {baseContainers.length === 0 && <option value="" disabled>{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
-              {baseContainers.map((c) => (
-                <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-              ))}
-            </select>
-          </label>
-          <p className="text-[11px] text-slate-500">
-            {ar ? 'الدفع جزئي مسموح. عند دفع المتبقي كاملاً يُغلق الكارت تلقائياً وينتقل إلى الأرشيف. لا يمكن تحصيل أكثر من المتبقي.' : 'Partial payment allowed. When the remaining is fully paid the card closes automatically and moves to the Archive. You cannot collect more than the remaining.'}
-          </p>
-          <div className="flex gap-2">
-            <button
-              onClick={submitCreditPay}
-              disabled={Number(creditPayForm.amount || 0) <= 0 || !creditPayForm.containerId}
-              className="flex-1 py-2 rounded-lg bg-emerald-500 text-white font-bold disabled:opacity-40"
-            >
-              {ar ? 'تأكيد التحصيل' : 'Confirm Collection'}
-            </button>
-            <button onClick={() => setCreditPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-          </div>
-        </PopupModal>
+        <SofPaymentModal
+          title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
+          subtitle={`${creditPayModal.card.nameAr} • ${creditPayModal.card.phone} — ${ar ? 'كارت عميل آجل' : 'Credit customer card'}`}
+          totalDue={creditPayModal.card.remaining}
+          currency={cur}
+          containers={containers}
+          defaultContainerId={containerId}
+          ar={ar}
+          note={ar ? 'الدفع جزئي مسموح. عند سداد المتبقي كاملاً يُغلق الكارت تلقائياً ويُنقل إلى الأرشيف.' : 'Partial payment allowed. When the remaining is fully paid the card closes automatically and moves to the archive.'}
+          onClose={() => setCreditPayModal(null)}
+          onConfirm={submitCreditPay}
+        />
       )}
 
       {orderPayModal && (
-        <PopupModal title={`${ar ? 'دفع طلب بوفيه' : 'Pay Buffet Order'} — ${orderPayModal.order.order_number}`} onClose={() => setOrderPayModal(null)}>
-          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-            <div className="flex justify-between"><span>{ar ? 'النزيل' : 'Guest'}</span><b>{orderPayModal.card.guestNameAr} • {orderPayModal.card.rooms.join('، ')}</b></div>
-            <div className="flex justify-between"><span>{ar ? 'الطلب' : 'Order'}</span><b>{orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}</b></div>
-            <div className="flex justify-between"><span>{ar ? 'إجمالي الطلب' : 'Order total'}</span><b>{fmtMoney(orderPayModal.order.total_amount, cur)}</b></div>
-            {Number(orderPayModal.order.paid_amount || 0) > 0 && (
-              <div className="flex justify-between"><span>{ar ? 'مدفوع' : 'Paid'}</span><b className="text-emerald-600">{fmtMoney(orderPayModal.order.paid_amount || 0, cur)}</b></div>
-            )}
-            {Number(orderPayModal.order.pending_amount || 0) > 0 && (
-              <div className="flex justify-between"><span>{ar ? 'بانتظار الاعتماد' : 'Pending approval'}</span><b className="text-amber-600">{fmtMoney(orderPayModal.order.pending_amount || 0, cur)}</b></div>
-            )}
-            <div className="flex justify-between"><span>{ar ? 'المتبقي على الطلب' : 'Remaining on order'}</span><b className="text-red-600">{fmtMoney(orderRemaining(orderPayModal.order), cur)}</b></div>
-          </div>
-          <label className="block">
-            <span className="font-bold block mb-1">{ar ? 'المبلغ (دفع جزئي مسموح — الباقي يظل في المتبقي)' : 'Amount (partial allowed — the rest stays due)'}</span>
-            <input
-              type="number" min="0" max={orderRemaining(orderPayModal.order)}
-              value={orderPayForm.amount}
-              onChange={(e) => setOrderPayForm({ ...orderPayForm, amount: e.target.value })}
-              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-              placeholder={String(orderRemaining(orderPayModal.order))}
-            />
-          </label>
-          <label className="block">
-            <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل' : 'Collection container'}</span>
-            <select
-              value={orderPayForm.containerId}
-              onChange={(e) => setOrderPayForm({ ...orderPayForm, containerId: e.target.value })}
-              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-            >
-              <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
-              {baseContainers.length === 0 && <option value="" disabled>{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
-              {baseContainers.map((c) => (
-                <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-              ))}
-            </select>
-          </label>
-          <p className="text-[11px] text-slate-500">
-            {ar ? 'الدفعة تُسجَّل على فاتورة النزيل بانتظار اعتماد المدير — المتبقي على الطلب ينقص بعد الاعتماد. الطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'The payment is recorded on the guest folio pending manager approval — the order remaining drops after approval. Unpaid orders stay in the remaining and can be paid later.'}
-          </p>
-          <div className="flex gap-2">
-            <button
-              onClick={submitOrderPay}
-              disabled={Number(orderPayForm.amount || 0) <= 0 || Number(orderPayForm.amount || 0) > orderRemaining(orderPayModal.order) || !orderPayForm.containerId}
-              className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-bold disabled:opacity-40"
-            >
-              {ar ? 'تأكيد الدفع' : 'Confirm Payment'}
-            </button>
-            <button onClick={() => setOrderPayModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-          </div>
-        </PopupModal>
+        <SofPaymentModal
+          title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
+          subtitle={`${orderPayModal.card.guestNameAr} • ${orderPayModal.card.rooms.join('، ')} — ${ar ? 'طلب بوفيه' : 'Buffet order'} ${orderPayModal.order.order_number} (${orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')})`}
+          totalDue={orderRemaining(orderPayModal.order)}
+          currency={cur}
+          containers={containers}
+          defaultContainerId={containerId}
+          ar={ar}
+          note={ar ? 'الدفعة تُسجَّل على فاتورة النزيل بانتظار اعتماد المدير — المتبقي على الطلب ينقص بعد الاعتماد. الطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'The payment is recorded on the guest folio pending manager approval — the order remaining drops after approval. Unpaid orders stay in the remaining and can be paid later.'}
+          onClose={() => setOrderPayModal(null)}
+          onConfirm={submitOrderPay}
+        />
+      )}
+
+      {cardPayModal && (
+        <SofPaymentModal
+          title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
+          subtitle={`${cardPayModal.card.guestNameAr} • ${cardPayModal.card.rooms.join('، ')} — ${ar ? 'بطاقة بوفيه' : 'Buffet card'} ${cardPayModal.card.bookingNumber}`}
+          totalDue={buffetRemaining(cardPayModal.card)}
+          currency={cur}
+          containers={containers}
+          defaultContainerId={containerId}
+          ar={ar}
+          note={ar ? 'المبلغ يُوزَّع على طلبات البطاقة المفتوحة من الأقدم — كل طلب يُسجَّل بانتظار اعتماد المدير.' : 'The amount is split over the card\'s open orders, oldest first — each order is recorded pending manager approval.'}
+          onClose={() => setCardPayModal(null)}
+          onConfirm={submitCardPay}
+        />
       )}
 
       {creditDetails && (
@@ -3000,6 +3084,23 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             )}
           </div>
         </PopupModal>
+      )}
+
+      {/* Kelany receipt after "confirm & print" (Sof window) */}
+      {receipt && (
+        <PrintModal open onClose={() => setReceipt(null)} title={receipt.title} lang={lang} property={property}>
+          <div className="space-y-1.5">
+            {receipt.lines.map((l, i) => (
+              <div key={i} className="flex justify-between"><span className="text-slate-600">{l.label}</span><b>{l.value}</b></div>
+            ))}
+            <div className="border-t pt-1.5 flex justify-between"><span className="text-slate-600">{ar ? 'المستحق' : 'Amount due'}</span><b>{fmtMoney(receipt.total, cur)}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'المحصَّل الآن' : 'Collected now'}</span><b className="text-emerald-700">{fmtMoney(receipt.paid, cur)}</b></div>
+            {receipt.change > 0 && (
+              <div className="flex justify-between"><span className="text-slate-600">{ar ? 'الباقي للعميل' : 'Change to customer'}</span><b className="text-amber-700">{fmtMoney(receipt.change, cur)}</b></div>
+            )}
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'المتبقي بعد الدفع' : 'Remaining after payment'}</span><b className={receipt.remainingAfter > 0 ? 'text-red-600' : 'text-emerald-700'}>{fmtMoney(receipt.remainingAfter, cur)}</b></div>
+          </div>
+        </PrintModal>
       )}
     </div>
   );
