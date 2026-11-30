@@ -180,6 +180,11 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
   const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string } | null>(null);
   const [boxForm, setBoxForm] = useState<{ code: string; nameAr: string; nameEn: string; kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT'; parentBoxId: string; department: string; provider: string; currency: string; openingBalance: string } | null>(null);
+  // Full movements log lives in its own popup (numbered pages + filters);
+  // the page itself shows only the latest 5.
+  const [showAllTx, setShowAllTx] = useState(false);
+  const [txFilterContainer, setTxFilterContainer] = useState('');
+  const [txFilterType, setTxFilterType] = useState('');
 
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
     setMsg(text);
@@ -209,10 +214,32 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const activeContainers = useMemo(() => containers.filter((c) => c.is_active === 1), [containers]);
   const boxContainers = (boxId: number) => activeContainers.filter((c) => c.boxes.some((b) => b.box_id === boxId));
   const containerTxs = (containerId: number) => ctxs.filter((t) => t.container_id === containerId).slice(0, 20);
-  // No scrolling: latest container movements, 10 per page, numbered pages.
+  // Latest 5 movements live on the page; the full log lives in the
+  // "show all" popup with numbered pages + filters.
+  const latestCtxs = ctxs.slice(0, 5);
+  const filteredCtxs = useMemo(() => ctxs.filter((t) =>
+    (txFilterContainer === '' || t.container_id === Number(txFilterContainer)) &&
+    (txFilterType === '' || t.tx_type === txFilterType)
+  ), [ctxs, txFilterContainer, txFilterType]);
   const ctxPerPage = useViewportPerPage(10, 8, 6);
-  const ctxPager = usePagination(ctxs.length, ctxPerPage, ctxs.length);
-  const pageCtxs = paginate(ctxs, ctxPager.page, ctxPerPage);
+  const allTxPager = usePagination(filteredCtxs.length, ctxPerPage, `${txFilterContainer}|${txFilterType}|${ctxs.length}`);
+  const pageCtxs = paginate(filteredCtxs, allTxPager.page, ctxPerPage);
+  // Dense box card lines, computed from the box's own containers
+  // (same numbers the server totals report, never double-counting a
+  // shared container — it belongs to the box but is counted once
+  // in the page totals above).
+  const boxTotalText = (boxId: number) => {
+    const fromServer = totals?.by_box.find((x) => x.box_id === boxId);
+    if (fromServer) return fromServer.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ');
+    const byCur = new Map<string, number>();
+    boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + c.balance));
+    return [...byCur.entries()].map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
+  };
+  const biggestContainer = (boxId: number) => {
+    const conts = boxContainers(boxId);
+    if (conts.length === 0) return null;
+    return conts.reduce((a, b) => ((b.balance_base || b.balance) > (a.balance_base || a.balance) ? b : a));
+  };
   const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
   const containerOf = (id: number) => containers.find((c) => c.id === id);
 
@@ -243,7 +270,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           isShared: containerForm.boxIds.length > 1
         })
       });
-      flash(ar ? `تم إنشاء حاوية ${out.container.name_ar} (${out.container.code}) — وظهرت فورًا في خزنة الإجمالي` : `Created container ${out.container.code}`);
+      flash(ar ? `تم إنشاء حاوية ${out.container.name_ar} (${out.container.code}) — وظهرت فورًا في الإجماليات` : `Created container ${out.container.code}`);
       setContainerForm(null);
       load();
     } catch (err) {
@@ -431,9 +458,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     }
   };
 
-  const exportCtxCsv = () => {
+  const exportCtxCsv = (list: ContainerTx[] = ctxs) => {
     downloadCsv('container-transactions.csv', ['Date', 'Container', 'Type', 'Description', 'From/To', 'Amount', 'Balance After'],
-      ctxs.map((t) => [t.created_at, t.container_name_ar, t.tx_type, t.description, t.counter_name_ar || '', t.signed_amount, t.balance_after]));
+      list.map((t) => [t.created_at, t.container_name_ar, t.tx_type, t.description, t.counter_name_ar || '', t.signed_amount, t.balance_after]));
   };
 
   const transferFrom = transferModal ? containerOf(Number(transferModal.from)) : undefined;
@@ -444,9 +471,12 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const profitContainer = profitModal ? containerOf(Number(profitModal.containerId)) : undefined;
   const moveContainer = moveModal ? containerOf(Number(moveModal.containerId)) : undefined;
   const detailBoxTotals = boxDetail ? totals?.by_box.find((b) => b.box_id === boxDetail.id) : undefined;
+  // First container of the open box — all box-popup actions prefill
+  // with it (deposit/withdraw/profit/transfer-from).
+  const detailFirstContainer = boxDetail ? boxContainers(boxDetail.id)[0] : undefined;
 
   return (
-    <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
+    <div className="h-full flex flex-col gap-2.5 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Boxes className="w-5 h-5 text-amber-500" />
@@ -484,18 +514,29 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         <div className={`p-2.5 rounded-lg text-xs font-semibold ${msgKind === 'ok' ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200'}`}>{msg}</div>
       )}
 
-      {/* Totals by currency — never mixed */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+      {/* Totals by currency — never mixed. The base-converted grand
+          total only appears when there is more than one currency;
+          with a single currency it would just duplicate that total. */}
+      <div className="flex flex-wrap gap-2 text-xs shrink-0">
         {(totals?.by_currency || []).map((c) => (
-          <div key={c.currency} className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
+          <div key={c.currency} className="bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 flex-1 min-w-[180px]">
             <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Banknote className="w-4 h-4 text-emerald-500" /> {ar ? `إجمالي ${c.currency}` : `Total ${c.currency}`}</div>
-            <div className="text-lg font-extrabold mt-1">{fmtMoney(c.total, c.currency)}</div>
+            <div className="text-lg font-extrabold leading-tight">{fmtMoney(c.total, c.currency)}</div>
           </div>
         ))}
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Wallet className="w-4 h-4 text-amber-500" /> {ar ? `الإجمالي العام (${totals?.totals_currency || cur})` : `Grand Total (${totals?.totals_currency || cur})`}</div>
-          <div className="text-lg font-extrabold mt-1">{fmtMoney(totals?.grand_total_base ?? 0, totals?.totals_currency || cur)}</div>
-          <div className="text-[11px] text-slate-500 mt-0.5">{ar ? 'كل حاوية تُحسب مرة واحدة مهما ارتبطت بعدة خزن' : 'Each container counted once, however many boxes link to it'}</div>
+        {(totals?.by_currency?.length ?? 0) > 1 && (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 flex-1 min-w-[180px]">
+            <div className="flex items-center gap-1.5 text-slate-500 font-bold"><Wallet className="w-4 h-4 text-amber-500" /> {ar ? `الإجمالي العام (${totals?.totals_currency || cur})` : `Grand Total (${totals?.totals_currency || cur})`}</div>
+            <div className="text-lg font-extrabold leading-tight">{fmtMoney(totals?.grand_total_base ?? 0, totals?.totals_currency || cur)}</div>
+            <div className="text-[11px] text-slate-500">{ar ? 'كل حاوية تُحسب مرة واحدة مهما ارتبطت بعدة خزن' : 'Each container counted once, however many boxes link to it'}</div>
+          </div>
+        )}
+        <div className="bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 flex items-center gap-2 font-bold text-slate-500">
+          <span><Boxes className="w-4 h-4 text-amber-500 inline me-1" />{boxes.length} {ar ? 'خزنة' : 'boxes'}</span>
+          <span>•</span>
+          <span>{activeContainers.length} {ar ? 'حاوية' : 'containers'}</span>
+          <span>•</span>
+          <span className="text-violet-600">{activeContainers.filter((c) => c.is_shared === 1).length} {ar ? 'مشترك' : 'shared'}</span>
         </div>
       </div>
       {totals && totals.fx_unconverted_container_ids.length > 0 && (
@@ -504,116 +545,72 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         </div>
       )}
 
-      {/* ===== خزنة الإجمالي — إجمالي كل حاوية ===== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5 text-xs">
-        <div className="font-extrabold mb-1 flex items-center gap-1.5"><Boxes className="w-4 h-4 text-amber-500" /> {ar ? 'خزنة الإجمالي — إجمالي كل حاوية' : 'Grand Cashbox — Total per Container'}</div>
-        <p className="text-[11px] text-slate-500 mb-3">
-          {ar
-            ? 'كل حاوية في سطر: نوعها وعملتها وإجماليها مرة واحدة، وتحتها الخزن اللي جاي منها. أي حاوية جديدة بتضيفها بتظهر هنا تلقائيًا.'
-            : 'One row per container: kind, currency and total counted once, with the boxes it comes from. Any new container appears here automatically.'}
-        </p>
-        <div className="space-y-2">
-          {(totals?.by_kind || []).map((g) => (
-            <div key={`${g.kind}|${g.currency}`} className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-              <div className="flex flex-wrap justify-between items-center gap-2">
-                <span className="font-extrabold flex items-center gap-1.5">{kindIcon(g.kind)} {KIND_AR[g.kind] || g.kind} — {g.currency}</span>
-                <span className="text-base font-extrabold text-emerald-600">{fmtMoney(g.total, g.currency)}</span>
-              </div>
-              <div className="mt-2 space-y-1">
-                {g.container_ids.map((cid) => {
-                  const c = containerOf(cid);
-                  if (!c) return null;
-                  return (
-                    <div key={cid} className="flex flex-wrap justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-2.5 py-1.5">
-                      <button onClick={() => setContainerDetail(c)} className="font-bold hover:underline text-start">
-                        {ar ? c.name_ar : c.name_en} <span className="text-slate-400 font-normal">({c.code})</span>
-                        {c.is_shared === 1 && <span className="text-violet-600"> • {ar ? 'مشترك' : 'shared'}</span>}
-                      </button>
-                      <span className="flex items-center gap-2">
-                        <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
-                        <span className="text-slate-400">{ar ? 'من: ' : 'from: '}{c.boxes.map((b) => b.box_name_ar).join('، ') || '—'}</span>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+      {/* ===== One screen, two panels: boxes | containers ===== */}
+      <div className="flex-1 min-h-0 grid lg:grid-cols-2 gap-2.5">
+        {/* ----- الخزن — كارت كثيف لكل خزنة، والضغطة تفتح نافذتها ----- */}
+        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs flex flex-col min-h-0">
+          <h3 className="font-extrabold text-sm mb-2 shrink-0">{ar ? 'الخزن — اضغط أي خزنة لفتح نافذتها' : 'Cash Boxes — tap any box to open its window'}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto min-h-0 lg:flex-1 lg:auto-rows-fr pe-0.5">
+            {boxes.map((b) => {
+              const conts = boxContainers(b.id);
+              const big = biggestContainer(b.id);
+              return (
+                <button key={b.id} onClick={() => setBoxDetail(b)} className={`text-start bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg px-2.5 py-2 space-y-0.5 flex flex-col justify-center ${b.is_active === 0 ? 'opacity-55' : ''}`}>
+                  <span className="flex items-center justify-between gap-1">
+                    <span className="font-extrabold truncate">{ar ? b.name_ar : b.name_en}</span>
+                    <span className="font-mono font-extrabold text-emerald-600 whitespace-nowrap">{boxTotalText(b.id)}</span>
+                  </span>
+                  <span className="block text-[11px] text-slate-500">{b.code} • {b.currency} • {conts.length} {ar ? 'حاوية' : 'containers'}</span>
+                  <span className="block text-[11px] text-slate-400 truncate">
+                    {big
+                      ? `${ar ? 'أكبر حاوية: ' : 'Largest: '}${ar ? big.name_ar : big.name_en} — ${fmtMoney(big.balance, big.currency)}`
+                      : (ar ? 'لا توجد حاويات بعد' : 'No containers yet')}
+                  </span>
+                </button>
+              );
+            })}
+            {boxes.length === 0 && <p className="text-slate-500 col-span-2 text-center py-2">{ar ? 'لا توجد خزن بعد' : 'No boxes yet'}</p>}
+          </div>
+        </div>
+
+        {/* ----- الحاويات — كارت لكل حاوية، والضغطة تفتح نافذتها ----- */}
+        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs flex flex-col min-h-0">
+          <h3 className="font-extrabold text-sm mb-2 shrink-0">{ar ? 'الحاويات — كل حاوية تُحسب مرة واحدة في الإجمالي' : 'Containers — each counted once in totals'}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto min-h-0 lg:flex-1 lg:auto-rows-fr pe-0.5">
+            {activeContainers.map((c) => (
+              <button key={c.id} onClick={() => setContainerDetail(c)} className="text-start bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg px-2.5 py-2 space-y-0.5 flex flex-col justify-center">
+                <span className="flex items-center justify-between gap-1">
+                  <span className="font-extrabold flex items-center gap-1.5 truncate">{kindIcon(c.kind)} {ar ? c.name_ar : c.name_en}</span>
+                  <span className="font-mono font-extrabold text-emerald-600 whitespace-nowrap">{fmtMoney(c.balance, c.currency)}</span>
+                </span>
+                <span className="block text-[11px] text-slate-500">{c.code} • {KIND_AR[c.kind] || c.kind} • {c.currency}{c.is_shared === 1 ? <span className="text-violet-600"> • {ar ? 'مشترك' : 'shared'}</span> : ''}</span>
+                <span className="block text-[11px] text-slate-400 truncate">{ar ? 'من: ' : 'from: '}{c.boxes.map((bb) => bb.box_name_ar).join('، ') || '—'}</span>
+              </button>
+            ))}
+            {activeContainers.length === 0 && <p className="text-slate-500 col-span-2 text-center py-2">{ar ? 'لا توجد حاويات بعد' : 'No containers yet'}</p>}
+          </div>
+        </div>
+      </div>
+
+      {/* ===== آخر 5 حركات بس — والباقي في نافذة "عرض الكل" ===== */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs shrink-0">
+        <div className="flex flex-wrap items-center gap-2 mb-2">
+          <span className="font-extrabold">{ar ? 'آخر حركات الحاويات' : 'Latest Container Movements'}</span>
+          <span className="ms-auto flex gap-2">
+            <button onClick={() => exportCtxCsv()} className="px-2.5 py-1 rounded border font-bold flex items-center gap-1"><Download className="w-3 h-3" /> CSV</button>
+            <button onClick={() => setShowAllTx(true)} className="px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'عرض الكل' : 'Show All'}</button>
+          </span>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2">
+          {latestCtxs.map((t) => (
+            <div key={t.id} className="bg-slate-50 dark:bg-slate-800/60 rounded-lg px-2.5 py-2">
+              <div className="font-bold truncate">{t.container_name_ar}</div>
+              <div className="text-[11px] text-slate-500 truncate">{TX_AR[t.tx_type] || t.tx_type} — {t.description}</div>
+              <div className={`font-mono font-extrabold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, t.currency)}</div>
+              <div className="text-[10px] text-slate-400">{t.created_at}{t.user_name ? ` • ${t.user_name}` : ''}</div>
             </div>
           ))}
-          {(!totals || totals.by_kind.length === 0) && (
-            <p className="text-slate-500 text-center py-3">{ar ? 'لا توجد حاويات بعد' : 'No containers yet'}</p>
-          )}
-        </div>
-      </div>
-
-      {/* ===== الخزن — افتح أي خزنة تشوف حاوياتها ===== */}
-      <div>
-        <h3 className="font-extrabold text-sm mb-2">{ar ? 'الخزن — افتح أي خزنة تشوف حاوياتها وكل حاوية فيها كام' : 'Cash Boxes — open any box to see its containers'}</h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
-          {boxes.map((b) => {
-            const conts = boxContainers(b.id);
-            const boxTotal = totals?.by_box.find((x) => x.box_id === b.id);
-            return (
-              <div key={b.id} className={`bg-white dark:bg-slate-900 rounded-xl border p-3.5 space-y-2 ${b.is_active === 0 ? 'opacity-55' : ''}`}>
-                <div className="flex justify-between items-start gap-2">
-                  <div>
-                    <div className="font-extrabold text-sm">{ar ? b.name_ar : b.name_en}</div>
-                    <div className="text-[11px] text-slate-500">{b.code} • {b.currency}{b.is_shared === 1 ? ` • ${ar ? 'مشترك' : 'shared'}` : ''}</div>
-                  </div>
-                  <button onClick={() => setBoxDetail(b)} className="p-1.5 rounded-lg border hover:bg-slate-100 dark:hover:bg-slate-800" title={ar ? 'التفاصيل والحركات' : 'Details & movements'}>
-                    <Eye className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                {conts.length === 0 && (
-                  <p className="text-slate-500">{ar ? 'لا توجد حاويات بعد — أضف حاوية من زر «حاوية جديدة»' : 'No containers yet — add one from “New Container”'}</p>
-                )}
-                {conts.map((c) => (
-                  <button key={c.id} onClick={() => setContainerDetail(c)} className="w-full flex justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-start">
-                    <span className="font-bold flex items-center gap-1.5">{kindIcon(c.kind)} {ar ? c.name_ar : c.name_en}
-                      {c.is_shared === 1 && <span className="text-violet-600 font-normal">• {ar ? 'مشترك' : 'shared'}</span>}
-                    </span>
-                    <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
-                  </button>
-                ))}
-                <div className="flex justify-between items-center border-t border-slate-100 dark:border-slate-800 pt-2">
-                  <span className="font-bold text-slate-500">{ar ? 'إجمالي الخزنة' : 'Box total'}</span>
-                  <span className="font-extrabold text-emerald-600">
-                    {boxTotal
-                      ? boxTotal.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ')
-                      : fmtMoney(b.current_balance, b.currency)}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* ===== آخر حركات الحاويات — جاية من فين ورايحة فين ===== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
-        <div className="p-3 border-b flex flex-wrap items-center gap-2">
-          <span className="font-bold text-xs">{ar ? 'آخر حركات الحاويات — كل حاجة جاية من فين ورايحة فين' : 'Latest Container Movements — where money came from and went to'}</span>
-          <button onClick={exportCtxCsv} className="ms-auto px-2.5 py-1 rounded border text-xs font-bold flex items-center gap-1"><Download className="w-3 h-3" /> CSV</button>
-        </div>
-        <table className="w-full text-xs">
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {pageCtxs.map((t) => (
-              <tr key={t.id}>
-                <td className="p-2 font-semibold">{t.container_name_ar}</td>
-                <td className="p-2">
-                  {TX_AR[t.tx_type] || t.tx_type} — {t.description}
-                  {t.counter_name_ar && <span className="text-violet-600"> ⇄ {t.counter_name_ar}</span>}
-                  <div className="text-[10px] text-slate-400">{t.created_at}{t.user_name ? ` • ${t.user_name}` : ''}{t.fx_rate ? ` • سعر ${t.fx_rate} (${t.fx_source})` : ''}</div>
-                </td>
-                <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, t.currency)}</td>
-              </tr>
-            ))}
-            {ctxs.length === 0 && (
-              <tr><td className="p-4 text-center text-slate-500" colSpan={3}>{ar ? 'لا توجد حركات بعد' : 'No movements yet'}</td></tr>
-            )}
-          </tbody>
-        </table>
-        <div className="p-2 border-t border-slate-200 dark:border-slate-800">
-          <Pagination page={ctxPager.page} totalPages={ctxPager.totalPages} onPage={ctxPager.setPage} total={ctxs.length} perPage={ctxPerPage} lang={lang} />
+          {ctxs.length === 0 && <p className="text-slate-500 col-span-full text-center py-1">{ar ? 'لا توجد حركات بعد' : 'No movements yet'}</p>}
         </div>
       </div>
 
@@ -651,6 +648,38 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزنة' : 'Count / reconcile this box'}
             </button>
           </div>
+          {/* كل إجراءات الخزنة جوّه نافذتها — مفيش خروج لبرّه */}
+          <div className="flex gap-2 flex-wrap">
+            <button
+              disabled={!detailFirstContainer}
+              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '' }); }}
+              className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'إيداع في حاوية' : 'Deposit'}
+            </button>
+            <button
+              disabled={!detailFirstContainer}
+              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '' }); }}
+              className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40"
+            >
+              {ar ? 'سحب من حاوية' : 'Withdraw'}
+            </button>
+            <button
+              disabled={!detailFirstContainer}
+              onClick={() => { setBoxDetail(null); setTransferModal({ from: String(detailFirstContainer!.id), to: activeContainers.find((c) => c.id !== detailFirstContainer!.id) ? String(activeContainers.find((c) => c.id !== detailFirstContainer!.id)!.id) : '', amount: '', fxRate: '', notes: '' }); }}
+              className="px-3 py-1.5 rounded border font-bold flex items-center gap-1 disabled:opacity-40"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
+            </button>
+            <button
+              disabled={!detailFirstContainer}
+              onClick={() => { setBoxDetail(null); setProfitModal({ containerId: String(detailFirstContainer!.id), amount: '', recipient: '', reason: '' }); }}
+              className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'سحب أرباح' : 'Profit Withdrawal'}
+            </button>
+          </div>
+          {!detailFirstContainer && <p className="text-slate-500">{ar ? 'أضف حاوية أولًا لتفعيل أزرار الإيداع والسحب والتحويل وسحب الأرباح.' : 'Add a container first to enable deposit, withdraw, transfer and profit buttons.'}</p>}
           <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'سجل الجرد والمطابقات لهذه الخزنة' : 'Reconciliations for this box'}</h4>
           {recs.filter((r) => r.cash_box_id === boxDetail.id).slice(0, 10).map((r) => (
             <div key={r.id} className="flex justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
@@ -1053,6 +1082,42 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'إنشاء الخزنة' : 'Create Box'}</button>
             </div>
           </form>
+        </ModalShell>
+      )}
+
+      {/* --- All container movements popup: filters + numbered pages + CSV --- */}
+      {showAllTx && (
+        <ModalShell title={ar ? 'كل حركات الحاويات — جاية من فين ورايحة فين' : 'All Container Movements — where money came from and went to'} onClose={() => setShowAllTx(false)} wide>
+          <div className="flex flex-wrap gap-2">
+            <select value={txFilterContainer} onChange={(e) => setTxFilterContainer(e.target.value)} className={inputCls} style={{ width: 'auto' }}>
+              <option value="">{ar ? 'كل الحاويات' : 'All containers'}</option>
+              {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} ({c.code})</option>)}
+            </select>
+            <select value={txFilterType} onChange={(e) => setTxFilterType(e.target.value)} className={inputCls} style={{ width: 'auto' }}>
+              <option value="">{ar ? 'كل الأنواع' : 'All types'}</option>
+              {Object.keys(TX_AR).map((k) => <option key={k} value={k}>{TX_AR[k]}</option>)}
+            </select>
+            <button onClick={() => exportCtxCsv(filteredCtxs)} className="ms-auto px-2.5 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
+          </div>
+          <table className="w-full text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {pageCtxs.map((t) => (
+                <tr key={t.id}>
+                  <td className="p-2 font-semibold">{t.container_name_ar}</td>
+                  <td className="p-2">
+                    {TX_AR[t.tx_type] || t.tx_type} — {t.description}
+                    {t.counter_name_ar && <span className="text-violet-600"> ⇄ {t.counter_name_ar}</span>}
+                    <div className="text-[10px] text-slate-400">{t.created_at}{t.user_name ? ` • ${t.user_name}` : ''}{t.fx_rate ? ` • سعر ${t.fx_rate} (${t.fx_source})` : ''}</div>
+                  </td>
+                  <td className={`p-2 text-end font-mono font-bold ${t.signed_amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(t.signed_amount, t.currency)}</td>
+                </tr>
+              ))}
+              {filteredCtxs.length === 0 && (
+                <tr><td className="p-4 text-center text-slate-500" colSpan={3}>{ar ? 'لا توجد حركات مطابقة للفلاتر' : 'No movements match the filters'}</td></tr>
+              )}
+            </tbody>
+          </table>
+          <Pagination page={allTxPager.page} totalPages={allTxPager.totalPages} onPage={allTxPager.setPage} total={filteredCtxs.length} perPage={ctxPerPage} lang={lang} />
         </ModalShell>
       )}
     </div>
