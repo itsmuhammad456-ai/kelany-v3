@@ -462,7 +462,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     setResBookings(rbRes.bookings || []);
     setContainers(cntRes);
     setContainerId((prev) => {
-      const base = containersForCurrency(cntRes, cur, cur);
+      const base = containersForCurrency(cntRes, cur);
       if (prev && base.some((c) => String(c.id) === prev)) return prev;
       const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
       return String((fdCash || base[0])?.id || '');
@@ -525,7 +525,8 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
         </div>
         {!bookingId && (
           <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={lang === 'ar' ? 'حاوية التحصيل' : 'Collection container'}>
-            {containersForCurrency(containers, cur, cur).map((c) => <option key={c.id} value={c.id}>{containerLabel(c, lang === 'ar')}</option>)}
+            {containersForCurrency(containers, cur).length === 0 && <option value="">{lang === 'ar' ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
+            {containersForCurrency(containers, cur).map((c) => <option key={c.id} value={c.id}>{containerLabel(c, lang === 'ar')}</option>)}
           </select>
         )}
         <button className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold">{lang === 'ar' ? 'حجز رحلة' : 'Book Tour'}</button>
