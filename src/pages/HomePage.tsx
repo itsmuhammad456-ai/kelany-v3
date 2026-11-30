@@ -21,6 +21,7 @@ interface DashboardData {
   expensesMonth: number;
   netOperatingMonth: number;
   receivables: number;
+  receivablesFxUnconvertedCurrencies?: string[];
   pendingPaymentsAmount: number;
   pendingPaymentsCount: number;
   pendingApprovalsCount: number;
