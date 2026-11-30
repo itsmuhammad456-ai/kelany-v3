@@ -58,6 +58,8 @@ export interface BookingFinancialsFull {
   baseCurrency: string;
   pendingApprovalAmountBase?: number;
   netCollectedBase?: number;
+  /** A legacy payment could not be valued — no stored FX rate. Paid totals exclude it; warn, don't trust the figure. */
+  legacyFxUnknown?: boolean;
 }
 
 export interface ServicesSummary {
@@ -98,11 +100,13 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
-  /** First container a payment in `currency` may land in: same currency
-   *  as the payment, or the hotel base currency — nothing else is
-   *  offered (the server refuses any other currency with 409). */
+  /** First container a payment in `currency` may land in: a container
+   *  in that SAME currency only — never a container in another
+   *  currency (the server refuses those with 409). When none exists
+   *  the picker shows "no container in this currency" and submit is
+   *  blocked until the hotel creates one (Cash page). */
   const firstContainerFor = useCallback(
-    (currency: string) => containersForCurrency(containers, currency, baseCurrency)[0]?.id || 0,
+    (currency: string) => containersForCurrency(containers, currency)[0]?.id || 0,
     [containers, baseCurrency]
   );
 
@@ -275,7 +279,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
         const next = { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : '', manualRate: false };
         // The chosen container may be invalid in the new currency —
         // re-pick the first container allowed for it.
-        const valid = containersForCurrency(containers, cur, baseCurrency).some(c => c.id === p.containerId);
+        const valid = containersForCurrency(containers, cur).some(c => c.id === p.containerId);
         if (!valid) next.containerId = firstContainerFor(cur);
         return next;
       }));
@@ -347,7 +351,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     setError('');
     setResult(null);
     for (const p of parts) {
-      if (!p.containerId) { setError(ar ? 'اختر الحاوية لكل دفعة' : 'Select a container for each part'); return; }
+      if (!p.containerId) { setError(ar ? `لا توجد حاوية بعملة ${p.currency} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً` : `No container in ${p.currency} — create one from the Cash page first`); return; }
       if (partAccountingAmount(p) <= 0) { setError(ar ? 'أدخل مبلغاً صحيحاً لكل جزء' : 'Enter valid amount for each part'); return; }
       if (p.currency !== baseCurrency && !p.manualRate) {
         const info = fxInfo[p.key];
@@ -457,6 +461,11 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                 )}
                 {(financials.approvedAwaitingGateway || 0) > 0 && finRow(ar ? 'معتمد بانتظار البوابة' : 'Approved awaiting gateway', financials.approvedAwaitingGateway, { color: 'text-amber-600' })}
                 {finRow(ar ? 'المستحق الحالي' : 'Current balance due', financials.balanceDue, { bold: true, color: financials.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600' })}
+                {financials.legacyFxUnknown && (
+                  <div className="pt-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    {ar ? 'تنبيه: توجد دفعة قديمة بعملة مختلفة بلا سعر صرف مخزّن — لم تُحتسب ضمن المدفوع أعلاه، حدّث الأسعار أولاً.' : 'Warning: an old payment in another currency has no stored FX rate — it is not counted in the paid figure above; update rates first.'}
+                  </div>
+                )}
                 {(financials.overpayment || 0) > 0 && finRow(ar ? 'الزيادة المدفوعة' : 'Overpayment', financials.overpayment, { color: 'text-amber-600' })}
                 {services && services.items.filter(i => i.count > 0).length > 0 && (
                   <div className="pt-1 text-[11px] text-slate-500">
@@ -576,13 +585,16 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
                     <select value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
-                      {containersForCurrency(containers, p.currency, baseCurrency).length === 0 && (
-                        <option value={0}>{ar ? 'لا توجد حاوية بهذه العملة' : 'No container in this currency'}</option>
+                      {containersForCurrency(containers, p.currency).length === 0 && (
+                        <option value={0}>{ar ? `لا توجد حاوية بعملة ${p.currency}` : `No container in ${p.currency}`}</option>
                       )}
-                      {containersForCurrency(containers, p.currency, baseCurrency).map(c => (
+                      {containersForCurrency(containers, p.currency).map(c => (
                         <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
                       ))}
                     </select>
+                    {containersForCurrency(containers, p.currency).length === 0 && (
+                      <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">{ar ? 'أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً — الدفع بهذه العملة يحتاج حاوية بنفس العملة.' : 'Create a container in this currency from the Cash page first — paying in this currency needs a same-currency container.'}</div>
+                    )}
                   </div>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'مرجع العملية' : 'Reference'}</label>
