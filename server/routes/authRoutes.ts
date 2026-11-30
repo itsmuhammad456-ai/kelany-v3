@@ -6,7 +6,7 @@ import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword 
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
-import { getBaseCurrency, getStoredRate } from '../services/fxService.ts';
+import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 
@@ -191,18 +191,21 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   // booking with the same summary the Reservations page uses, each due
   // converted to base at the latest stored rate.
   const receivablesBase = getBaseCurrency(db, pid);
-  let receivables = 0;
+  // Receivables = what guests still owe, in the BASE currency, booking
+  // by booking with the same summary the Reservations page uses. A
+  // booking in a currency with NO stored rate is EXCLUDED from the
+  // total (never added 1:1) and its currency is reported in
+  // receivablesFxUnconvertedCurrencies, so the dashboard warns instead
+  // of showing a wrong total.
+  const receivablesItems: Array<{ amount: number; currency: string }> = [];
   {
     const dashBookings = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
     for (const b of dashBookings) {
       const due = Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue);
-      const rate =
-        String(b.currency || receivablesBase).toUpperCase() === receivablesBase.toUpperCase()
-          ? 1
-          : (getStoredRate(db, pid, String(b.currency), receivablesBase)?.rate ?? 1);
-      receivables = roundMoney(receivables + due * rate);
+      receivablesItems.push({ amount: due, currency: String(b.currency || receivablesBase) });
     }
   }
+  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } = sumInBaseCurrency(db, pid, receivablesItems);
 
   const fbSalesMonth = (
     db
@@ -275,6 +278,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
     expensesMonth: roundMoney(expMonth),
     netOperatingMonth: roundMoney(revMonth - expMonth),
     receivables: roundMoney(Math.max(0, receivables)),
+    receivablesFxUnconvertedCurrencies,
     pendingPaymentsAmount: roundMoney(pendingPayments.amt),
     pendingPaymentsCount: pendingPayments.cnt,
     pendingApprovalsCount,
