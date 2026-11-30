@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, createNotification, writeArabicAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
-import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getStoredRate, halfDayAmount } from './fxService.ts';
+import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount, storedRateOrNull } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -2192,13 +2192,22 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // at payment time; legacy rows (pre-migration-007, no frozen amount)
   // fall back to original_amount when the payment currency matches the
   // booking currency, else the base amount converted at the latest
-  // stored base→booking rate — an approximation, but strictly better
-  // than the old 1:1 fallback, and exact whenever booking == base.
+  // stored base→booking rate. When NO stored rate exists for that leg
+  // the legacy row contributes NOTHING to the paid total (a null rate
+  // makes round(amount * NULL) NULL, which SUM ignores) — the due is
+  // overstated rather than understated, and `legacyFxUnknown` flags it
+  // so the UI can warn instead of showing a wrong paid figure. Rate 1
+  // is used ONLY when the booking currency IS the base currency.
   const baseCurrencyForLegacy = bookingRow ? getBaseCurrency(db, bookingRow.property_id) : 'EGP';
-  const legacyRate =
-    currency === baseCurrencyForLegacy
-      ? 1
-      : (getStoredRate(db, bookingRow?.property_id || 0, baseCurrencyForLegacy, currency)?.rate ?? 1);
+  const legacyRate = storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrencyForLegacy, currency);
+  const legacyFxUnknown =
+    legacyRate === null &&
+    (db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM payments
+         WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ?`
+      )
+      .get(bookingId, currency.toUpperCase()) as { cnt: number }).cnt > 0;
   const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE round(amount * ?, 2) END)`;
   const paidRow = db
     .prepare(
@@ -2328,7 +2337,13 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     cancellationFeeTotal,
     discountAmount,
     totalAmount,
-    overpayment
+    overpayment,
+    // True when a legacy payment (no frozen booking-currency amount,
+    // payment currency != booking currency) could not be valued because
+    // no stored base→booking rate exists — its amount is NOT counted
+    // in the paid totals above, so the due may be overstated. The UI
+    // should warn "no exchange rate" instead of trusting the figure.
+    legacyFxUnknown
   };
 }
 
