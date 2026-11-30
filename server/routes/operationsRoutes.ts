@@ -5,7 +5,7 @@ import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry } from '../services/accountingService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
-import { getBaseCurrency, getStoredRate } from '../services/fxService.ts';
+import { getBaseCurrency, getStoredRate, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, resolveCashTarget, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -73,7 +73,11 @@ function folioAmountInBookingCurrency(
 // someone archived the card by hand. Order totals are base currency;
 // the folio due is in the booking currency, so it is converted to base
 // at the latest stored rate before the min() — never compared 1:1.
-function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): number {
+// With NO stored rate the cap cannot be computed, so that booking
+// contributes its uncapped order remaining (a real base-currency
+// figure, no conversion guessed) and its currency is reported in
+// fxUnconvertedCurrencies for the warning.
+function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: number; fxUnconvertedCurrencies: string[] } {
   const baseCurrency = getBaseCurrency(db, pid);
   // Per-order payments (migration 017): an order's remaining is its
   // total minus APPROVED payments linked to that order only — a folio
@@ -91,16 +95,20 @@ function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): number {
     )
     .all(pid, pid) as Array<{ booking_id: number; t: number }>;
   let due = 0;
+  const unconverted = new Set<string>();
   for (const r of rows) {
     const fin = getBookingFinancialSummary(db, r.booking_id);
-    const rate =
-      String(fin.currency || baseCurrency).toUpperCase() === baseCurrency.toUpperCase()
-        ? 1
-        : (getStoredRate(db, pid, String(fin.currency), baseCurrency)?.rate ?? 1);
+    const orderRemaining = Number(r.t || 0);
+    const rate = storedRateOrNull(db, pid, String(fin.currency || baseCurrency), baseCurrency);
+    if (rate === null) {
+      unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
+      due = roundMoney(due + orderRemaining);
+      continue;
+    }
     const folioDueBase = roundMoney(Math.max(0, fin.balanceDue) * rate);
-    due = roundMoney(due + Math.min(Number(r.t || 0), folioDueBase));
+    due = roundMoney(due + Math.min(orderRemaining, folioDueBase));
   }
-  return due;
+  return { due, fxUnconvertedCurrencies: [...unconverted].sort() };
 }
 
 // Recipe cost = sum over ingredients (quantity × inventory avg cost).
@@ -1984,18 +1992,36 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     ).run(pid, employeeId, amt, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = staffBalance(db, pid, employeeId);
-    if (after.remaining <= 0) {
+    // Auto-archive: when the payment clears the whole remaining
+    // balance, the employee's open on-account orders flip to SETTLED
+    // AND move to the archive — no manual archive step. A distinct
+    // Arabic audit entry records the auto-close.
+    const staffClosed = after.remaining <= 0;
+    if (staffClosed) {
       db.prepare(
-        `UPDATE pos_orders SET staff_pay_status = 'SETTLED'
+        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
          WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND staff_pay_status = 'ON_ACCOUNT'`
       ).run(pid, employeeId);
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'STAFF_CARD_AUTO_CLOSED',
+        entityType: 'EMPLOYEE',
+        entityId: employeeId,
+        entityLabel: emp.full_name,
+        messageAr: `تم إغلاق حساب البوفيه للموظف ${emp.full_name} تلقائياً بعد اكتمال السداد ونقله إلى الأرشيف`,
+        after: { amount: amt, remaining: after.remaining }
+      });
     }
     logFbOperation(db, {
       propertyId: pid,
       type: 'STAFF_PAYMENT',
       reference: `EMP-${employeeId}`,
       amount: amt,
-      descriptionAr: `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
+      descriptionAr: staffClosed
+        ? `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
+        : `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -2006,10 +2032,12 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       entityType: 'EMPLOYEE',
       entityId: employeeId,
       entityLabel: emp.full_name,
-      messageAr: `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — المتبقي ${after.remaining}`,
-      after: { amount: amt, remaining: after.remaining }
+      messageAr: staffClosed
+        ? `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
+        : `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — المتبقي ${after.remaining}`,
+      after: { amount: amt, remaining: after.remaining, closed: staffClosed }
     });
-    return { body: { ok: true, remaining: after.remaining, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, journalEntryId: je.id } };
   });
   return out;
 });
@@ -2057,7 +2085,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
     const cashBox = cashTarget?.box;
     const cashContainer = cashTarget?.container ?? null;
 
-    const settled: Array<{ employeeId: number; name: string; amount: number }> = [];
+    const settled: Array<{ employeeId: number; name: string; amount: number; closed?: boolean }> = [];
     for (const emp of targets) {
       const bal = staffBalance(db, pid, emp.id);
       if (bal.remaining <= 0) continue;
@@ -2117,10 +2145,23 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
         settleMode === 'CASH' ? 'تسوية نهاية شهر — تحصيل نقدي' : 'تسوية نهاية شهر — خصم من الراتب',
         req.user!.id
       );
+      // Auto-archive: a settled staff account's orders move to the
+      // archive with it — no manual archive step.
       db.prepare(
-        `UPDATE pos_orders SET staff_pay_status = 'SETTLED'
+        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
          WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND staff_pay_status = 'ON_ACCOUNT'`
       ).run(pid, emp.id);
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'STAFF_CARD_AUTO_CLOSED',
+        entityType: 'EMPLOYEE',
+        entityId: emp.id,
+        entityLabel: emp.full_name,
+        messageAr: `تم إغلاق حساب البوفيه للموظف ${emp.full_name} تلقائياً بعد تسوية نهاية الشهر ونقله إلى الأرشيف`,
+        after: { amount: amt, mode: settleMode }
+      });
       logFbOperation(db, {
         propertyId: pid,
         type: 'STAFF_SETTLEMENT',
@@ -2146,7 +2187,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
             : `تمت تسوية نهاية الشهر: خصم ${amt} بوفيه من راتب الموظف ${emp.full_name}`,
         after: { amount: amt, mode: settleMode }
       });
-      settled.push({ employeeId: emp.id, name: emp.full_name, amount: amt });
+      settled.push({ employeeId: emp.id, name: emp.full_name, amount: amt, closed: true });
     }
     return { body: { ok: true, settled, totalSettled: roundMoney(settled.reduce((s, x) => s + x.amount, 0)) } };
   });
@@ -2187,25 +2228,25 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
   // Credit customers (migration 013): open cards' remaining — real now,
   // not 0. Buffet-only, shown separately from guest and staff due.
   const creditDue = creditDueTotal(db, pid);
-  const buffetDue = roundMoney(Math.max(0, Number(staffDue.due || 0)) + openRoomBuffet + creditDue);
+  const buffetDue = roundMoney(Math.max(0, Number(staffDue.due || 0)) + openRoomBuffet.due + creditDue);
 
   // Hotel collections due: every booking's folio balance due, summed.
   // Computed booking by booking with the same summary the Reservations
   // page uses, so the two numbers can never disagree. Each booking's
   // due is in ITS currency, so it is converted to the base currency
   // at the latest stored rate before summing — adding a USD due 1:1
-  // to EGP dues is the screenshot bug at hotel level.
+  // to EGP dues is the screenshot bug at hotel level. A booking in a
+  // currency with NO stored rate is EXCLUDED from hotelDue and listed
+  // in fxUnconvertedCurrencies, so the UI warns instead of showing a
+  // wrong total.
   const baseCurrency = getBaseCurrency(db, pid);
   const bookingIds = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
-  let hotelDue = 0;
-  for (const b of bookingIds) {
-    const due = Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue);
-    const rate =
-      String(b.currency || baseCurrency).toUpperCase() === baseCurrency.toUpperCase()
-        ? 1
-        : (getStoredRate(db, pid, String(b.currency), baseCurrency)?.rate ?? 1);
-    hotelDue = roundMoney(hotelDue + due * rate);
-  }
+  const { total: hotelDue, unconvertedCurrencies: hotelDueFxUnconverted } = sumInBaseCurrency(
+    db,
+    pid,
+    bookingIds.map((b) => ({ amount: Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue), currency: String(b.currency || baseCurrency) }))
+  );
+  const fxUnconvertedCurrencies = [...new Set([...openRoomBuffet.fxUnconvertedCurrencies, ...hotelDueFxUnconverted])].sort();
 
   const settlements = db
     .prepare(
@@ -2221,9 +2262,13 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
     hotelTreasury: hotelTreasury ? { id: hotelTreasury.id, code: hotelTreasury.code, nameAr: hotelTreasury.name_ar, balance: hotelTreasury.current_balance, currency: hotelTreasury.currency } : null,
     buffetDue,
     staffDue: roundMoney(Math.max(0, Number(staffDue.due || 0))),
-    openRoomBuffet: roundMoney(openRoomBuffet),
+    openRoomBuffet: roundMoney(openRoomBuffet.due),
     creditDue,
     hotelDue,
+    // Currencies with no stored FX rate: their dues were EXCLUDED from
+    // hotelDue / capped buffet figures above — warn in the UI, never
+    // show them converted 1:1.
+    fxUnconvertedCurrencies,
     settlements
   });
 });
@@ -2455,7 +2500,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     profit,
     discounts,
     ordersCount: todayOrders.length,
-    dueSplit: { guests: guestDue, staff: staffDue, credit: creditDue, buffetDue: roundMoney(guestDue + staffDue + creditDue) },
+    dueSplit: { guests: guestDue.due, staff: staffDue, credit: creditDue, buffetDue: roundMoney(guestDue.due + staffDue + creditDue), fxUnconvertedCurrencies: guestDue.fxUnconvertedCurrencies },
     lowStock,
     purchaseList,
     bestSellers,
