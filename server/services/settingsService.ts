@@ -17,7 +17,7 @@ import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getHalfDayPercen
  * - `approval_rules` rows for who approves what, at which amount.
  */
 
-export const ALL_PAYMENT_METHODS = ['CASH', 'CARD', 'BANK_TRANSFER', 'CHEQUE', 'CORPORATE_AR'] as const;
+export const ALL_PAYMENT_METHODS = ['CASH', 'CARD', 'WALLET', 'BANK_TRANSFER', 'CHEQUE', 'CORPORATE_AR'] as const;
 export const ALL_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP', 'KWD', 'QAR', 'BHD', 'OMR', 'JOD', 'TRY'] as const;
 export const FX_SOURCES = ['open.er-api.com', 'frankfurter'] as const;
 
