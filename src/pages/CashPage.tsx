@@ -657,9 +657,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                       })}
                     </svg>
                     {linked.map((b, i) => (
-                      <button key={b.id} onClick={() => setBoxDetail(b)} className="absolute top-2 -translate-x-1/2 rounded-lg px-2.5 py-1.5 text-center text-white shadow" style={{ left: `${((i + 0.5) / n) * 100}%`, background: '#0d2a45', width: 170, maxWidth: '44%' }}>
+                      <button key={b.id} onClick={() => setBoxDetail(b)} className="absolute top-2 -translate-x-1/2 rounded-lg px-2.5 py-1.5 text-center text-white shadow" style={{ left: `${((i + 0.5) / n) * 100}%`, background: '#0d2a45', width: n > 2 ? `${Math.floor(94 / n)}%` : 170, maxWidth: 170 }}>
                         <span className="block font-extrabold text-[12px] truncate">{ar ? b.name_ar : b.name_en}</span>
-                        <span className="block font-mono font-extrabold text-[13px]" style={{ color: '#c9a227' }}>{boxTotalText(b.id)}</span>
+                        <span className="block font-mono font-extrabold text-[13px] truncate" style={{ color: '#c9a227' }}>{boxTotalText(b.id)}</span>
                         <span className="block text-[10px] text-slate-300">{b.code} • {boxContainers(b.id).length} {ar ? 'حاوية' : 'containers'}</span>
                       </button>
                     ))}
