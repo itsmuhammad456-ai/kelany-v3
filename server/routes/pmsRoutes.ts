@@ -15,6 +15,7 @@ import {
   createBooking,
   effectiveStayRange,
   getAvailableRooms,
+  getBookingBuffetSummary,
   getBookingFinancialSummary,
   getBookingServicesSummary,
   getSuiteAvailability,
@@ -1342,7 +1343,10 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
       )
       .all(b.id);
     const financials = getBookingFinancialSummary(db, b.id);
-    return { ...b, stays, financials };
+    // Buffet-only summary (base currency) so the booking card can say
+    // "طلبات بوفيه: X — متبقي Y" and link to the buffet card.
+    const buffet = getBookingBuffetSummary(db, b.id);
+    return { ...b, stays, financials, buffet };
   });
 
   res.json({ bookings: enriched });
