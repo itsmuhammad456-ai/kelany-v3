@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
-import { getBaseCurrency, getStoredRate } from './fxService.ts';
+import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
 
 export class AccountingError extends Error {
   statusCode: number;
@@ -399,16 +399,21 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
        GROUP BY COALESCE(cb.currency, ?)`
     )
     .all(baseCurrency, ...cfParams, baseCurrency) as Array<{ currency: string; cash_inflows: number; cash_outflows: number }>;
-  let cashInflows = 0;
-  let cashOutflows = 0;
-  for (const row of cfRows) {
-    const rate =
-      String(row.currency || baseCurrency).toUpperCase() === baseCurrency.toUpperCase()
-        ? 1
-        : (getStoredRate(db, propertyId, String(row.currency), baseCurrency)?.rate ?? 1);
-    cashInflows = roundMoney(cashInflows + Number(row.cash_inflows || 0) * rate);
-    cashOutflows = roundMoney(cashOutflows + Number(row.cash_outflows || 0) * rate);
-  }
+  // Cash-flow totals are in the base currency, converted at the latest
+  // stored rate per box currency. A currency with NO stored rate is
+  // EXCLUDED from the totals (never added 1:1) and listed in
+  // fxUnconvertedCurrencies, so the report warns instead of showing a
+  // wrong total. Rate 1 applies only to the base currency itself.
+  const { total: cashInflows, unconvertedCurrencies: cfUnconverted } = sumInBaseCurrency(
+    db,
+    propertyId,
+    cfRows.map((row) => ({ amount: Number(row.cash_inflows || 0), currency: String(row.currency) }))
+  );
+  const { total: cashOutflows } = sumInBaseCurrency(
+    db,
+    propertyId,
+    cfRows.map((row) => ({ amount: Number(row.cash_outflows || 0), currency: String(row.currency) }))
+  );
 
   return {
     incomeStatement: {
@@ -432,7 +437,11 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
     cashFlow: {
       cashInflows: roundMoney(cashInflows),
       cashOutflows: roundMoney(cashOutflows),
-      netCashFlow: roundMoney(cashInflows - cashOutflows)
+      netCashFlow: roundMoney(cashInflows - cashOutflows),
+      // Currencies whose cash flows were left OUT of the totals above
+      // because no stored FX rate exists for them — show a "no rate"
+      // warning in the UI, never a silently wrong total.
+      fxUnconvertedCurrencies: cfUnconverted
     }
   };
 }
