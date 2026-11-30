@@ -27,7 +27,7 @@ import {
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, getStoredRate, halfDayAmount } from '../services/fxService.ts';
+import { getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency } from '../services/fxService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
@@ -1195,18 +1195,22 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
     const bookings = db
       .prepare('SELECT id, currency FROM bookings WHERE property_id = ? AND booking_group_id = ?')
       .all(pid, g.id) as Array<{ id: number; currency: string }>;
-    let totalBase = 0;
-    let paidBase = 0;
-    for (const b of bookings) {
-      const fin = getBookingFinancialSummary(db, b.id);
-      const rate =
-        String(b.currency || base).toUpperCase() === base.toUpperCase()
-          ? 1
-          : (getStoredRate(db, pid, String(b.currency), base)?.rate ?? 1);
-      totalBase = roundMoney(totalBase + fin.totalAmount * rate);
-      paidBase = roundMoney(paidBase + fin.netCollected * rate);
-    }
-    return { ...g, total_amount: totalBase, paid_amount: paidBase, totals_currency: base };
+    // Group totals in the BASE currency. A booking in a currency with
+    // NO stored rate is EXCLUDED from both totals (never added 1:1)
+    // and its currency is flagged, so the group never shows a wrong
+    // converted total.
+    const fins = bookings.map((b) => ({ fin: getBookingFinancialSummary(db, b.id), currency: String(b.currency || base) }));
+    const totalConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.totalAmount, currency: x.currency })));
+    const paidConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.netCollected, currency: x.currency })));
+    const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies])].sort();
+    return {
+      ...g,
+      total_amount: totalConv.total,
+      paid_amount: paidConv.total,
+      totals_currency: base,
+      fx_unconverted: fxUnconvertedCurrencies.length > 0 ? 1 : 0,
+      fx_unconverted_currencies: fxUnconvertedCurrencies
+    };
   });
   res.json({ groups: enriched });
 });
