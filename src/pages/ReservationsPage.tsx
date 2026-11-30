@@ -27,10 +27,13 @@ interface ReservationsPageProps {
   focusBookingId?: number | null;
   onClearFocusBooking?: () => void;
   onNavigate?: (route: RouteKey) => void;
+  /** Open a booking's buffet card (App-level: sets the buffet focus
+      booking and navigates to the buffet page). */
+  onOpenBuffetCard?: (bookingId: number) => void;
 }
 
 export const ReservationsPage: React.FC<ReservationsPageProps> = ({
-  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate
+  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate, onOpenBuffetCard
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -397,6 +400,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   onOpenPayment={(bk) => setPaymentBooking(bk)}
                   onOpenEdit={(bk) => setEditBooking(bk)}
                   onPrint={(bk) => setPrintBooking(bk)}
+                  onOpenBuffet={(bk) => { onOpenBuffetCard?.(bk.id); }}
                 />
               ))}
             </div>
