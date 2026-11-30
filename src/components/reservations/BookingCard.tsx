@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   Eye, LogIn, LogOut, CreditCard, Edit3, Printer, XCircle,
-  BedDouble, Calendar, Users, Globe, Layers, Clock, PenLine
+  BedDouble, Calendar, Users, Globe, Layers, Clock, PenLine, UtensilsCrossed
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
@@ -68,6 +68,11 @@ export interface BookingRow {
   suite_mode?: 'NONE' | 'WHOLE' | 'ROOMS' | string;
   stays: StaySummary[];
   servicesSummary?: { items: ServicesSummaryItem[]; total: number };
+  /** Buffet-only summary for this booking (server-enriched): buffet
+      total / approved-paid / remaining and order count. The booking card
+      shows this line so the buffet is visible from the reservation,
+      while the buffet card itself shows buffet numbers only. */
+  buffet?: { total: number; paid: number; remaining: number; ordersCount: number };
   financials: {
     totalCharges: number;
     plannedUnpostedRoomAmount: number;
@@ -130,10 +135,12 @@ interface BookingCardProps {
   onPrint: (b: BookingRow) => void;
   /** Full booking edit (guest, pricing, stays, half-day). Optional — when absent only stay edit is offered. */
   onOpenEdit?: (b: BookingRow) => void;
+  /** Open this booking's buffet card (buffet page). */
+  onOpenBuffet?: (b: BookingRow) => void;
 }
 
 export const BookingCard: React.FC<BookingCardProps> = ({
-  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onOpenEdit
+  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onOpenEdit, onOpenBuffet
 }) => {
   const ar = lang === 'ar';
   const perms = new Set(user.permissions);
@@ -351,6 +358,27 @@ export const BookingCard: React.FC<BookingCardProps> = ({
               </div>
             );
           })()}
+
+          {/* Buffet orders — the booking card says it has buffet orders
+              for X (buffet total + its remaining), with a button that
+              opens that booking's buffet card. */}
+          {(booking.buffet && booking.buffet.total > 0) && (
+            <button
+              onClick={() => onOpenBuffet?.(booking)}
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-[11px] font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <UtensilsCrossed className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {ar ? `طلبات بوفيه: ${fmtMoney(booking.buffet.total, currency)}` : `Buffet orders: ${fmtMoney(booking.buffet.total, currency)}`}
+                  {booking.buffet.remaining > 0 && (
+                    <span className="text-red-600 dark:text-red-400"> • {ar ? `متبقي ${fmtMoney(booking.buffet.remaining, currency)}` : `due ${fmtMoney(booking.buffet.remaining, currency)}`}</span>
+                  )}
+                </span>
+              </span>
+              <span className="shrink-0 underline">{ar ? 'كارت البوفيه' : 'Buffet card'}</span>
+            </button>
+          )}
         </div>
       </div>
 
