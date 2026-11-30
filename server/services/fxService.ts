@@ -100,6 +100,57 @@ export function getStoredRate(
   return null;
 }
 
+/**
+ * Stored rate, or null when NO rate is known. Returns 1 ONLY when the
+ * two currencies are the same — never 1 as a guess for different
+ * currencies. Callers must refuse / flag the conversion when this is
+ * null instead of silently converting 1:1 (the audit leftover: every
+ * `getStoredRate(...)?.rate ?? 1` call site did exactly that).
+ */
+export function storedRateOrNull(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string
+): number | null {
+  const f = String(from || '').toUpperCase();
+  const t = String(to || '').toUpperCase();
+  if (!f || !t) return null;
+  if (f === t) return 1;
+  return getStoredRate(db, propertyId, f, t)?.rate ?? null;
+}
+
+export type BaseTotal = { total: number; unconvertedCurrencies: string[] };
+
+/**
+ * Sum amounts expressed in mixed currencies into the hotel base
+ * currency, at the latest STORED rate. Amounts in a currency with no
+ * stored rate are EXCLUDED from the total (never added 1:1) and their
+ * currency is reported in `unconvertedCurrencies`, so the caller can
+ * show a "no rate" warning instead of a wrong total.
+ */
+export function sumInBaseCurrency(
+  db: DatabaseSync,
+  propertyId: number,
+  items: Array<{ amount: number; currency: string }>
+): BaseTotal {
+  const base = getBaseCurrency(db, propertyId);
+  let total = 0;
+  const unconverted = new Set<string>();
+  for (const it of items) {
+    const cur = String(it.currency || base).toUpperCase();
+    const amount = Number(it.amount || 0);
+    if (amount === 0) continue;
+    const rate = storedRateOrNull(db, propertyId, cur, base);
+    if (rate === null) {
+      unconverted.add(cur);
+      continue;
+    }
+    total = roundMoney(total + amount * rate);
+  }
+  return { total, unconvertedCurrencies: [...unconverted].sort() };
+}
+
 function storeRate(
   db: DatabaseSync,
   propertyId: number,
