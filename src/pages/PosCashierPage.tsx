@@ -49,6 +49,10 @@ type PosOrder = {
   // Per-order payments (migration 017): approved/pending payments
   // linked to THIS order only — derived server-side, never stored.
   paid_amount?: number; pending_amount?: number;
+  // Customer change on this order's payments (migration 019):
+  // pending_change = change on payments still awaiting approval,
+  // change_amount = change on approved + pending payments.
+  pending_change?: number; change_amount?: number;
 };
 type BuffetLine = {
   orderNumber: string; orderId: number; orderDate: string; itemNameAr: string; itemNameEn: string;
@@ -463,13 +467,13 @@ export const FbPage: React.FC<{
     try {
       const res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method, notes: '' })
+        body: JSON.stringify({ amount: amt, changeAmount: r.change, containerId: r.containerId, paymentMethod: r.method, notes: '' })
       });
       beep('success');
       setMsg(
         res.closed
-          ? `${ar ? 'تم سداد كارت العميل بالكامل وإغلاقه ونقله إلى الأرشيف' : 'Card fully paid, closed and moved to archive'}`
-          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(res.remaining, cur)}`
+          ? `${ar ? 'تم سداد كارت العميل بالكامل وإغلاقه ونقله إلى الأرشيف' : 'Card fully paid, closed and moved to archive'}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`
+          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
@@ -502,6 +506,13 @@ export const FbPage: React.FC<{
     Number(c.orders.reduce((s, o) => s + Number(o.paid_amount || 0), 0).toFixed(2));
   const buffetPending = (c: PosCard) =>
     Number(c.orders.reduce((s, o) => s + Number(o.pending_amount || 0), 0).toFixed(2));
+  // Customer change recorded on this card's payments (migration 019):
+  // pending = change on payments still awaiting approval, total =
+  // change on approved + pending payments (stays visible after approval).
+  const buffetPendingChange = (c: PosCard) =>
+    Number(c.orders.reduce((s, o) => s + Number(o.pending_change || 0), 0).toFixed(2));
+  const buffetChange = (c: PosCard) =>
+    Number(c.orders.reduce((s, o) => s + Number(o.change_amount || 0), 0).toFixed(2));
   const buffetRemaining = (c: PosCard) =>
     Math.max(0, Number((c.fbTotal - buffetPaid(c)).toFixed(2)));
   const openOrderPay = (card: PosCard, order: PosOrder) => {
@@ -523,13 +534,13 @@ export const FbPage: React.FC<{
     try {
       const res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
         `/api/fb/orders/${orderPayModal.order.id}/pay`,
-        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
+        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, changeAmount: r.change, containerId: r.containerId, paymentMethod: r.method }) }
       );
       beep('success');
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}`
-          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
+          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
@@ -562,13 +573,13 @@ export const FbPage: React.FC<{
     try {
       const res = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
         `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
-        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
+        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, changeAmount: r.change, containerId: r.containerId, paymentMethod: r.method }) }
       );
       beep('success');
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} على بطاقة بوفيه ${cardPayModal.card.bookingNumber} — بانتظار اعتماد المدير، متبقي البوفيه ${fmtMoney(res.remainingAfter, cur)}`
-          : `Recorded ${fmtMoney(amt, cur)} on buffet card ${cardPayModal.card.bookingNumber} — pending manager approval, buffet remaining ${fmtMoney(res.remainingAfter, cur)}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} على بطاقة بوفيه ${cardPayModal.card.bookingNumber} — بانتظار اعتماد المدير، متبقي البوفيه ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
+          : `Recorded ${fmtMoney(amt, cur)} on buffet card ${cardPayModal.card.bookingNumber} — pending manager approval, buffet remaining ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
@@ -1011,9 +1022,9 @@ export const FbPage: React.FC<{
     try {
       const res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method })
+        body: JSON.stringify({ amount: amt, changeAmount: r.change, containerId: r.containerId, paymentMethod: r.method })
       });
-      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(res.remaining, cur)}`);
+      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`);
       if (r.print) {
         showReceipt(
           ar ? `إيصال تحصيل بوفيه — ${staffPayModal.acc.full_name}` : `Buffet receipt — ${staffPayModal.acc.full_name}`,
@@ -1400,6 +1411,12 @@ export const FbPage: React.FC<{
                   {buffetPending(c) > 0 && (
                     <div className="text-[11px] text-amber-600 dark:text-amber-400 font-bold">
                       {ar ? `بانتظار اعتماد المدير: ${fmtMoney(buffetPending(c), cur)} — يُخصم من المتبقي بعد الاعتماد` : `Pending manager approval: ${fmtMoney(buffetPending(c), cur)} — deducted from the remaining after approval`}
+                      {buffetPendingChange(c) > 0 && <> • {ar ? 'الباقي للعميل' : 'Change to customer'} {fmtMoney(buffetPendingChange(c), cur)}</>}
+                    </div>
+                  )}
+                  {buffetPending(c) === 0 && buffetChange(c) > 0 && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400 font-bold">
+                      {ar ? `الباقي للعميل: ${fmtMoney(buffetChange(c), cur)} — يُرجع للعميل ولا يدخل الخزينة` : `Change to customer: ${fmtMoney(buffetChange(c), cur)} — returned to the customer, never enters the cash box`}
                     </div>
                   )}
                   {c.openOrders.length > 0 && (
@@ -1408,6 +1425,8 @@ export const FbPage: React.FC<{
                       {c.openOrders.map((o) => {
                         const paid = Number(o.paid_amount || 0);
                         const pending = Number(o.pending_amount || 0);
+                        const pendingChange = Number(o.pending_change || 0);
+                        const change = Number(o.change_amount || 0);
                         const remaining = orderRemaining(o);
                         return (
                           <div key={o.id} className="flex items-start justify-between gap-2">
@@ -1417,6 +1436,8 @@ export const FbPage: React.FC<{
                                 {ar ? 'الإجمالي' : 'Total'} {fmtMoney(o.total_amount, cur)}
                                 {paid > 0 && <> • {ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b></>}
                                 {pending > 0 && <> • {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b></>}
+                                {pendingChange > 0 && <> • {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(pendingChange, cur)}</b></>}
+                                {pending === 0 && change > 0 && <> • {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(change, cur)}</b></>}
                                 {remaining > 0
                                   ? <> • {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
                                   : <> • <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
@@ -2107,6 +2128,8 @@ export const FbPage: React.FC<{
                 {activeCard.openOrders.map((o) => {
                   const paid = Number(o.paid_amount || 0);
                   const pending = Number(o.pending_amount || 0);
+                  const pendingChange = Number(o.pending_change || 0);
+                  const change = Number(o.change_amount || 0);
                   const remaining = orderRemaining(o);
                   return (
                     <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
@@ -2125,6 +2148,8 @@ export const FbPage: React.FC<{
                         <div className="text-[11px] text-slate-500">
                           {paid > 0 && <>{ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b> </>}
                           {pending > 0 && <>• {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b> </>}
+                          {pendingChange > 0 && <>• {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(pendingChange, cur)}</b> </>}
+                          {pending === 0 && change > 0 && <>• {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(change, cur)}</b> </>}
                           {remaining > 0
                             ? <>• {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
                             : <>• <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
@@ -2617,6 +2642,8 @@ export const FbPage: React.FC<{
                   const order = cardDetails.openOrders.find((o) => o.id === orderId) || cardDetails.archivedOrders.find((o) => o.id === orderId);
                   const paid = Number(order?.paid_amount || 0);
                   const pending = Number(order?.pending_amount || 0);
+                  const pendingChange = Number(order?.pending_change || 0);
+                  const change = Number(order?.change_amount || 0);
                   const total = g.lines.reduce((s, l) => s + Number(l.lineTotal || 0), 0);
                   const remaining = Math.max(0, Number((total - paid - pending).toFixed(2)));
                   return (
@@ -2645,6 +2672,8 @@ export const FbPage: React.FC<{
                         <div className="text-[11px] text-slate-500">
                           {paid > 0 && <>{ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b> </>}
                           {pending > 0 && <>• {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b> </>}
+                          {pendingChange > 0 && <>• {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(pendingChange, cur)}</b> </>}
+                          {pending === 0 && change > 0 && <>• {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(change, cur)}</b> </>}
                           {remaining > 0
                             ? <>• {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
                             : <>• <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
@@ -2668,6 +2697,12 @@ export const FbPage: React.FC<{
               <div className="flex justify-between"><span>{ar ? 'مدفوع البوفيه' : 'Buffet paid'}</span><b className="text-emerald-600">{fmtMoney(buffetPaid(cardDetails), cur)}</b></div>
               {buffetPending(cardDetails) > 0 && (
                 <div className="flex justify-between"><span>{ar ? 'بانتظار الاعتماد' : 'Pending approval'}</span><b className="text-amber-600">{fmtMoney(buffetPending(cardDetails), cur)}</b></div>
+              )}
+              {buffetPendingChange(cardDetails) > 0 && (
+                <div className="flex justify-between"><span>{ar ? 'الباقي للعميل (بانتظار الاعتماد)' : 'Change to customer (pending approval)'}</span><b className="text-amber-600">{fmtMoney(buffetPendingChange(cardDetails), cur)}</b></div>
+              )}
+              {buffetPending(cardDetails) === 0 && buffetChange(cardDetails) > 0 && (
+                <div className="flex justify-between"><span>{ar ? 'الباقي للعميل' : 'Change to customer'}</span><b className="text-amber-600">{fmtMoney(buffetChange(cardDetails), cur)}</b></div>
               )}
               <div className="flex justify-between"><span>{ar ? 'متبقي البوفيه' : 'Buffet due'}</span><b className="text-red-600">{fmtMoney(buffetRemaining(cardDetails), cur)}</b></div>
             </div>
