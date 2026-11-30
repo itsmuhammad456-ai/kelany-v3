@@ -2356,6 +2356,35 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
  * well would double-count them. Direct-paid orders never post a folio
  * charge, so they are intentionally not part of the guest folio total.
  */
+/**
+ * Buffet summary for ONE booking (base currency, buffet only — never the
+ * room or the whole folio). total = all non-voided ROOM_CHARGE buffet
+ * orders; paid = APPROVED per-order payments linked to those orders
+ * (pending-approval payments do NOT reduce it, same rule as the buffet
+ * card); remaining = total − paid. Used by the bookings list so the
+ * booking card can say "طلبات بوفيه: X — متبقي Y" and link to the
+ * buffet card, while the buffet card itself stays buffet-only.
+ */
+export function getBookingBuffetSummary(db: DatabaseSync, bookingId: number) {
+  const orders = db
+    .prepare(
+      `SELECT po.id, po.total_amount,
+         COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id
+           AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount
+       FROM pos_orders po
+       WHERE po.booking_id = ? AND po.order_type = 'ROOM_CHARGE' AND po.payment_status != 'VOIDED'`
+    )
+    .all(bookingId) as Array<{ id: number; total_amount: number; paid_amount: number }>;
+  const total = roundMoney(orders.reduce((s, o) => s + Number(o.total_amount || 0), 0));
+  const paid = roundMoney(orders.reduce((s, o) => s + Number(o.paid_amount || 0), 0));
+  return {
+    total,
+    paid,
+    remaining: roundMoney(Math.max(0, total - paid)),
+    ordersCount: orders.length
+  };
+}
+
 export function getBookingServicesSummary(db: DatabaseSync, bookingId: number) {
   const rows = db
     .prepare(
