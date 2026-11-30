@@ -3,6 +3,7 @@ import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
+import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -630,6 +631,16 @@ function executeApprovedOperation(
         const newStatus = newPaid >= inv.total_amount ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
         db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
       }
+    }
+
+    // Auto-archive: an approved, settled (non-gateway-pending)
+    // inbound payment that brings a buffet/POS room card's remaining
+    // to 0 closes the card and moves it to the archive automatically.
+    // Manager approval stays the gate — this runs only now, after the
+    // payment is APPROVED. Card payments awaiting gateway settlement
+    // do not count yet; they archive on gateway settlement instead.
+    if (payment.booking_id && payment.direction === 'INBOUND' && !isCardNeedingGateway) {
+      autoArchiveFbCard(db, propertyId, payment.booking_id, approver);
     }
 
     broadcastEvent(propertyId, 'PAYMENT_APPROVED', { paymentId: payment.id, bookingId: payment.booking_id });
