@@ -228,13 +228,12 @@ export type CreatePaymentInput = {
 export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput) {
   const { propertyId: pid, user, body: b, fx } = input;
   const amount = fx.accountingAmount;
-  // Customer change (migration 019): the cash handed over above the
-  // amount due (e.g. 200 tendered on a 190 bill = 10 change). The
-  // caller caps the collected amount at the due — the change is only a
-  // record for the cashier: it never enters a container, a journal or
-  // the trial balance, and it is returned with the payment so the UI
-  // can show "الباقي للعميل" after the payment.
-  const changeAmount = roundMoney(Math.max(0, Number(b.changeAmount || 0)));
+  // NOTE: the customer change (tendered above the due, e.g. 200 on a
+  // 190 bill = 10) is NEVER stored: it is a momentary hint for the
+  // cashier inside the payment window only (and on the printed
+  // receipt, built from in-memory data). The caller caps the collected
+  // amount at the due — no change column, no audit line, no payload
+  // field. Migration 020 dropped the change_amount column 019 added.
   const direction = String(b.direction || 'INBOUND');
   if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
     throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
@@ -295,9 +294,9 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
         property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
         cash_box_id, container_id, payment_method, amount, currency, original_amount, exchange_rate,
         exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
-        amount_booking_currency, booking_currency, change_amount,
+        amount_booking_currency, booking_currency,
         status, gateway_status, gateway_reference, notes, recorded_by, pos_order_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -321,7 +320,6 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       fx.manualRateOverride,
       fx.bookingAmount,
       fx.bookingCurrency,
-      changeAmount,
       String(b.paymentMethod || 'CASH') === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
       String(b.gatewayReference || ''),
       notes,
@@ -346,7 +344,6 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     payload: {
       paymentId,
       direction,
-      changeAmount,
       containerId: container ? container.id : null,
       expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null
     },
@@ -364,8 +361,8 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     entityType: 'PAYMENT',
     entityId: paymentId,
     entityLabel: paymentNumber,
-    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base} = ${fx.bookingAmount} ${fx.bookingCurrency}) للحجز ${bookingRow?.booking_number || '—'}${container ? ` — إلى حاوية ${container.name_ar}` : ''}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount} ${base}` : ''} — بانتظار الاعتماد`,
-    after: { paymentNumber, amount, changeAmount, originalAmount: fx.originalAmount, currency: fx.currency, exchangeRate: fx.exchangeRate, status: 'PENDING_APPROVAL', approvalId: approval.id }
+    messageAr: `تم تسجيل دفعة بقيمة ${fx.originalAmount} ${fx.currency} بسعر صرف ${fx.exchangeRate} (${amount} ${base} = ${fx.bookingAmount} ${fx.bookingCurrency}) للحجز ${bookingRow?.booking_number || '—'}${container ? ` — إلى حاوية ${container.name_ar}` : ''} — بانتظار الاعتماد`,
+    after: { paymentNumber, amount, originalAmount: fx.originalAmount, currency: fx.currency, exchangeRate: fx.exchangeRate, status: 'PENDING_APPROVAL', approvalId: approval.id }
   });
 
   broadcastEvent(pid, 'PAYMENT_PENDING', { paymentId, bookingId });
@@ -379,7 +376,6 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     containerId: container ? container.id : null,
     cashBoxId,
     accountingAmount: amount,
-    changeAmount,
     originalAmount: fx.originalAmount,
     currency: fx.currency,
     bookingAmount: fx.bookingAmount,
