@@ -51,6 +51,7 @@ interface PaymentRow {
   payment_number: string;
   payment_method: string;
   amount: number;
+  change_amount?: number;
   status: string;
   gateway_status: string;
   booking_number?: string;
@@ -681,7 +682,7 @@ export const ApprovalsPage: React.FC<{
               <div key={p.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs gap-2">
                 <div>
                   <div className="font-bold">{p.payment_number} — {p.guest_name_ar || ''} ({p.booking_number || ''})</div>
-                  <div className="text-slate-500">{fmtMoney(p.amount, cur)} • {p.cash_box_name_ar}</div>
+                  <div className="text-slate-500">{fmtMoney(p.amount, cur)} • {p.cash_box_name_ar}{Number(p.change_amount || 0) > 0 && <> • {ar ? 'الباقي للعميل' : 'Change to customer'} <b className="text-amber-600">{fmtMoney(Number(p.change_amount || 0), cur)}</b></>}</div>
                 </div>
                 {canSettleGateway && (
                   <button onClick={() => settleGateway(p.id)} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold">
