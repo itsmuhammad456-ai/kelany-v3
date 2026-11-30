@@ -19,6 +19,7 @@ import { migration018 } from './018_wallet_payment_method.ts';
 import { migration019 } from './019_payment_change.ts';
 import { migration020 } from './020_remove_payment_change.ts';
 import { migration021 } from './021_shared_cash_container.ts';
+import { migration022 } from './022_resync_booking_statuses.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -41,5 +42,6 @@ export const ALL_MIGRATIONS = [
   migration018,
   migration019,
   migration020,
-  migration021
+  migration021,
+  migration022
 ];
