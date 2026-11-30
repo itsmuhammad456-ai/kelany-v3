@@ -14,6 +14,7 @@ import {
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
+import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import {
   applyContainerDelta,
@@ -32,7 +33,8 @@ import {
   getBaseCurrency,
   getExchangeRate,
   getFxStaleHours,
-  getStoredRate
+  getStoredRate,
+  storedRateOrNull
 } from '../services/fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -693,6 +695,13 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       }
     }
 
+    // Auto-archive: a card payment that was approved but held for the
+    // gateway counts only now that it is settled — if it brings the
+    // room card's remaining to 0, the card closes and archives itself.
+    if (p.booking_id) {
+      autoArchiveFbCard(db, pid, p.booking_id, req.user!);
+    }
+
     broadcastEvent(pid, 'PAYMENT_SETTLED', { paymentId: p.id, bookingId: p.booking_id });
     return { body: { ok: true, gatewayStatus: 'SETTLED', journalEntryId: je.id } };
   });
@@ -816,11 +825,20 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     // Legacy rows (no frozen amount_booking_currency, payment currency
     // != booking currency) convert the base amount at the stored
     // base→booking rate, exactly like getBookingFinancialSummary does.
+    // With NO stored rate the legacy row contributes nothing (null rate
+    // → NULL → ignored by SUM) instead of being added 1:1, and
+    // legacyFxUnknown flags it — the invoice may show less paid than
+    // was really collected, never more.
     const baseCurrencyForLegacy = getBaseCurrency(db, pid);
-    const legacyRate =
-      bk.currency === baseCurrencyForLegacy
-        ? 1
-        : (getStoredRate(db, pid, baseCurrencyForLegacy, bk.currency)?.rate ?? 1);
+    const legacyRate = storedRateOrNull(db, pid, baseCurrencyForLegacy, bk.currency);
+    const legacyFxUnknown =
+      legacyRate === null &&
+      (db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM payments
+           WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ? AND status = 'APPROVED' AND direction = 'INBOUND'`
+        )
+        .get(bookingId, String(bk.currency).toUpperCase()) as { cnt: number }).cnt > 0;
     const paidRow = db
       .prepare(
         `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ?, 2) END)), 0) AS paid
@@ -847,7 +865,7 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
         'INSERT INTO invoice_lines (invoice_id, folio_charge_id, description, quantity, unit_price, tax_amount, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)'
       ).run(invId, c.id, c.description, c.quantity, c.unit_price, c.tax_amount, c.total_amount);
     }
-    return { invoiceId: invId, invoiceNumber: invNum, total, paid, status };
+    return { invoiceId: invId, invoiceNumber: invNum, total, paid, status, legacyFxUnknown };
   });
   res.status(201).json(out);
 });
