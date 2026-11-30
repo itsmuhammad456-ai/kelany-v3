@@ -35,6 +35,8 @@ interface DashboardData {
   expensesMonth: number;
   netOperatingMonth: number;
   receivables: number;
+  /** Currencies with no stored FX rate — their dues were EXCLUDED from receivables. */
+  receivablesFxUnconvertedCurrencies?: string[];
   pendingPaymentsAmount: number;
   pendingPaymentsCount: number;
   pendingApprovalsCount: number;
@@ -147,8 +149,8 @@ export const DashboardPage: React.FC<{
       labelAr: 'ذمم مستحقة / مدفوعات معلقة',
       labelEn: 'Receivables / Pending Payments',
       value: fmtMoney(data.receivables, cur),
-      subAr: `معلق اعتماد (${data.pendingPaymentsCount}): ${fmtMoney(data.pendingPaymentsAmount, cur)}`,
-      subEn: `Pending (${data.pendingPaymentsCount}): ${fmtMoney(data.pendingPaymentsAmount, cur)}`,
+      subAr: `معلق اعتماد (${data.pendingPaymentsCount}): ${fmtMoney(data.pendingPaymentsAmount, cur)}${(data.receivablesFxUnconvertedCurrencies?.length || 0) > 0 ? ` — تنبيه: لا يوجد سعر صرف لـ ${data.receivablesFxUnconvertedCurrencies!.join('، ')}، والمبلغ لا يشمل حجوزاتها` : ''}`,
+      subEn: `Pending (${data.pendingPaymentsCount}): ${fmtMoney(data.pendingPaymentsAmount, cur)}${(data.receivablesFxUnconvertedCurrencies?.length || 0) > 0 ? ` — Warning: no FX rate for ${data.receivablesFxUnconvertedCurrencies!.join(', ')}, those bookings are excluded` : ''}`,
       route: 'approvals',
       icon: Clock,
       tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/40'
