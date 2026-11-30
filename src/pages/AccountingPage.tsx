@@ -64,7 +64,7 @@ type Tb = { accounts: TbAccount[]; totals: { total_debit: number; total_credit: 
 type Statements = {
   incomeStatement: { revenues: TbAccount[]; expenses: TbAccount[]; totalRevenue: number; totalExpense: number; netIncome: number };
   balanceSheet: { assets: TbAccount[]; liabilities: TbAccount[]; equity: TbAccount[]; totalAssets: number; totalLiabilities: number; totalEquityBase: number; netIncome: number; totalLiabilitiesAndEquity: number };
-  cashFlow: { cashInflows: number; cashOutflows: number; netCashFlow: number };
+  cashFlow: { cashInflows: number; cashOutflows: number; netCashFlow: number; fxUnconvertedCurrencies?: string[] };
 };
 
 type Period = { id: number; period_name: string; start_date: string; end_date: string; status: string };
@@ -623,6 +623,11 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <div className="flex justify-between text-emerald-600"><span>{ar ? 'التدفقات الداخلة' : 'Inflows'}</span><strong>{fmtMoney(statements.cashFlow.cashInflows, cur)}</strong></div>
               <div className="flex justify-between text-rose-600"><span>{ar ? 'التدفقات الخارجة' : 'Outflows'}</span><strong>{fmtMoney(statements.cashFlow.cashOutflows, cur)}</strong></div>
               <div className="flex justify-between border-t pt-2 text-sm"><span>{ar ? 'صافي التدفق النقدي' : 'Net Cash Flow'}</span><strong>{fmtMoney(statements.cashFlow.netCashFlow, cur)}</strong></div>
+              {(statements.cashFlow.fxUnconvertedCurrencies?.length || 0) > 0 && (
+                <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
+                  {ar ? `تنبيه: لا يوجد سعر صرف مخزّن لـ ${statements.cashFlow.fxUnconvertedCurrencies!.join('، ')} — التدفقات بهذه العملات غير مشمولة في الأرقام أعلاه، حدّث الأسعار أولاً.` : `Warning: no stored FX rate for ${statements.cashFlow.fxUnconvertedCurrencies!.join(', ')} — cash flows in those currencies are excluded above; update rates first.`}
+                </div>
+              )}
               <p className="text-[11px] text-slate-500 pt-2">{ar ? 'التدفقات محسوبة من حركات الخزائن والبنوك المعتمدة (بدون التحويلات الداخلية بين الخزائن).' : 'Cash flow is computed from approved cash-box movements (excluding internal transfers).'}</p>
             </div>
           </div>
