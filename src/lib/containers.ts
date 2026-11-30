@@ -41,21 +41,28 @@ export function containerLabel(c: ContainerOption, ar: boolean): string {
 }
 
 /**
- * Containers a payment in `currency` may land in: the container must
- * be in the payment currency itself or in the hotel base currency —
- * any other currency is refused by the server (409), so it is not
- * offered here at all.
+ * Containers a payment in `currency` may land in: ONLY containers in
+ * that same currency. A container in any other currency is never
+ * offered — not even a base-currency one — so a EUR payment lists EUR
+ * containers only and a USD payment lists USD containers only. The
+ * server still refuses any third-currency container with 409, and
+ * still accepts a base-currency container when an API/settlement flow
+ * sends one directly (card/bank settlements land in base), but the
+ * cashier-facing pickers never offer it: money paid in a currency
+ * belongs in a container of that currency, and a hotel with no such
+ * container yet must create one (Cash page) instead of silently
+ * dropping foreign cash into a base-currency till.
+ *
+ * When the list is empty the caller must show a clear message ("no
+ * container in this currency") instead of an empty select — see the
+ * booking payment modal and the POS/Tours pickers.
  */
 export function containersForCurrency(
   containers: ContainerOption[],
-  currency: string,
-  baseCurrency: string
+  currency: string
 ): ContainerOption[] {
   const cur = String(currency || '').toUpperCase();
-  const base = String(baseCurrency || '').toUpperCase();
-  return containers.filter(
-    (c) => c.is_active !== 0 && (c.currency.toUpperCase() === cur || c.currency.toUpperCase() === base)
-  );
+  return containers.filter((c) => c.is_active !== 0 && c.currency.toUpperCase() === cur);
 }
 
 export async function fetchContainers(): Promise<ContainerOption[]> {
