@@ -249,6 +249,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1102', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Box', type: 'ASSET', postable: 1, role: 'CASH_FRONT_DESK' },
       { code: '1103', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'ASSET', postable: 1, role: '' },
       { code: '1104', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'ASSET', postable: 1, role: '' },
+      { code: '1105', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'ASSET', postable: 1, role: '' },
       { code: '1111', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', type: 'ASSET', postable: 1, role: '' },
       { code: '1112', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', type: 'ASSET', postable: 1, role: '' },
       { code: '1110', name_ar: 'البنك الأهلي المصري', name_en: 'National Bank Account', type: 'ASSET', postable: 1, role: 'BANK_MAIN' },
@@ -318,13 +319,20 @@ export function seedDatabase(db: DatabaseSync): void {
     // sub-boxes of CB-MAIN; CB-INSTAPAY / CB-VODACASH are wallets
     // (box_type BANK + provider set — there is no box_type WALLET).
     // CB-INSTAPAY is shared: linked to FB + FRONT_DESK, default FRONT_DESK.
+    // Cash reality (migration 021): ONE shared cash container
+    // (CNT-CB-FB, 'النقدية المشتركة') serves CB-FD + CB-FB +
+    // CB-LAUNDRY + CB-TOURS — its 23,000 = 15,000 (FD) + 5,000 (FB) +
+    // 3,000 (LAUNDRY) and is counted once. CB-FD / CB-LAUNDRY /
+    // CB-TOURS hold no separate cash (open 0); the merged money lives
+    // in CB-FB, the container's primary box.
     const cashBoxes = [
       { code: 'CB-MAIN', name_ar: 'الخزينة الرئيسية', name_en: 'Main Treasury', type: 'CASH', acc: '1101', open: 100000, parent: null as string | null, dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
-      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 15000, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
+      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 0, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
       { code: 'CB-BANK', name_ar: 'الحساب البنكي الرئيسي', name_en: 'Main Bank Account', type: 'BANK', acc: '1110', open: 350000, parent: null, dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
       { code: 'CB-POS', name_ar: 'حساب تسوية البطاقات', name_en: 'Card Terminal Clearing', type: 'POS_SETTLEMENT', acc: '1120', open: 0, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
-      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 5000, parent: 'CB-MAIN', dept: 'FB', provider: '', shared: 0, links: [['FB', 1]] as Array<[string, number]> },
-      { code: 'CB-LAUNDRY', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'CASH', acc: '1104', open: 3000, parent: 'CB-MAIN', dept: 'LAUNDRY', provider: '', shared: 0, links: [['LAUNDRY', 1]] as Array<[string, number]> },
+      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 23000, parent: 'CB-MAIN', dept: 'FB', provider: '', shared: 1, links: [['FB', 1]] as Array<[string, number]> },
+      { code: 'CB-LAUNDRY', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'CASH', acc: '1104', open: 0, parent: 'CB-MAIN', dept: 'LAUNDRY', provider: '', shared: 0, links: [['LAUNDRY', 1]] as Array<[string, number]> },
+      { code: 'CB-TOURS', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'CASH', acc: '1105', open: 0, parent: 'CB-MAIN', dept: 'TOURS', provider: '', shared: 0, links: [['TOURS', 1]] as Array<[string, number]> },
       { code: 'CB-INSTAPAY', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', type: 'BANK', acc: '1111', open: 20000, parent: null, dept: 'FRONT_DESK', provider: 'INSTAPAY', shared: 1, links: [['FRONT_DESK', 1], ['FB', 0]] as Array<[string, number]> },
       { code: 'CB-VODACASH', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', type: 'BANK', acc: '1112', open: 10000, parent: null, dept: 'FRONT_DESK', provider: 'VODAFONE_CASH', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> }
     ];
@@ -343,24 +351,40 @@ export function seedDatabase(db: DatabaseSync): void {
       }
     }
 
-    // Cash containers (migration 015): one container per cash box,
-    // carrying the box's balance, currency and GL account. The shared
-    // InstaPay wallet becomes ONE shared container linked to the boxes
-    // of the departments it serves (FRONT_DESK→CB-FD, FB→CB-FB) — its
-    // 20,000 is counted once in totals, not once per department.
-    // A container's live balance mirrors its primary box, so every
-    // existing flow that moves a box balance moves the container too.
+    // Cash containers (migration 015 + 021): one container per cash box,
+    // carrying the box's balance, currency and GL account — EXCEPT the
+    // four boxes that share the ONE cash container: CB-FD, CB-LAUNDRY
+    // and CB-TOURS have no own container; they use CNT-CB-FB
+    // ('النقدية المشتركة', 23,000 = 15,000 FD + 5,000 FB + 3,000
+    // LAUNDRY), linked to all four boxes and counted once in totals.
+    // The shared InstaPay wallet becomes ONE shared container linked
+    // to the boxes of the departments it serves (FRONT_DESK→CB-FD,
+    // FB→CB-FB) — its 20,000 is counted once in totals, not once per
+    // department. A container's live balance mirrors its primary box,
+    // so every existing flow that moves a box balance moves the
+    // container too.
     const deptBoxCode: Record<string, string> = { FRONT_DESK: 'CB-FD', FB: 'CB-FB', LAUNDRY: 'CB-LAUNDRY', ADMIN: 'CB-MAIN' };
+    const SHARED_CASH_BOX_CODES = ['CB-FD', 'CB-FB', 'CB-LAUNDRY', 'CB-TOURS'];
     for (const cb of cashBoxes) {
+      // No own container for the boxes served by the shared cash pot.
+      if (cb.code === 'CB-FD' || cb.code === 'CB-LAUNDRY' || cb.code === 'CB-TOURS') continue;
       const boxId = cashBoxIds[cb.code];
       const kind = cb.provider === 'INSTAPAY' ? 'INSTAPAY' : cb.provider ? 'WALLET' : cb.type === 'BANK' ? 'BANK' : cb.type === 'POS_SETTLEMENT' ? 'OTHER' : 'CASH';
+      const isSharedCash = cb.code === 'CB-FB';
       const res = db.prepare(`
         INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
         VALUES (?, ?, ?, ?, ?, 'EGP', ?, ?, ?, ?, ?, '', ?, 1)
-      `).run(propertyId, `CNT-${cb.code}`, cb.name_ar, cb.name_en, kind, coaIds[cb.acc], cb.open, cb.open, boxId, cb.provider, cb.shared);
+      `).run(
+        propertyId, `CNT-${cb.code}`,
+        isSharedCash ? 'النقدية المشتركة' : cb.name_ar,
+        isSharedCash ? 'Shared Cash' : cb.name_en,
+        kind, coaIds[cb.acc], cb.open, cb.open, boxId, cb.provider, isSharedCash ? 1 : cb.shared
+      );
       const containerId = Number(res.lastInsertRowid);
       const linkBoxIds = new Set<number>([boxId]);
-      if (cb.shared) {
+      if (isSharedCash) {
+        for (const code of SHARED_CASH_BOX_CODES) linkBoxIds.add(cashBoxIds[code]);
+      } else if (cb.shared) {
         for (const [dept] of cb.links) {
           const target = deptBoxCode[dept] ? cashBoxIds[deptBoxCode[dept]] : undefined;
           if (target) linkBoxIds.add(target);
@@ -373,13 +397,16 @@ export function seedDatabase(db: DatabaseSync): void {
         db.prepare(`
           INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description)
           VALUES (?, ?, ?, 'OPENING', ?, ?, ?, 'EGP', ?)
-        `).run(propertyId, containerId, boxId, cb.open, cb.open, cb.open, `رصيد افتتاحي — حاوية ${cb.name_ar} (CNT-${cb.code})`);
+        `).run(propertyId, containerId, boxId, cb.open, cb.open, cb.open, isSharedCash ? `رصيد افتتاحي — الحاوية النقدية المشتركة (CNT-${cb.code}) — تخدم الاستقبال والبوفيه واللاندري والرحلات` : `رصيد افتتاحي — حاوية ${cb.name_ar} (CNT-${cb.code})`);
       }
     }
 
-    // Opening Capital Journal Entry (balanced!) — 465,000 original +
-    // 38,000 new boxes/wallets (5,000 + 3,000 + 20,000 + 10,000) = 503,000.
-    const openTotal = 100000 + 15000 + 350000 + 5000 + 3000 + 20000 + 10000;
+    // Opening Capital Journal Entry (balanced!) — 503,000:
+    // الرئيسية 100,000 + البنك 350,000 + النقدية المشتركة 23,000
+    // (15,000 استقبال + 5,000 بوفيه + 3,000 لاندري) + إنستاباي
+    // 20,000 + فودافون كاش 10,000. خزينة الاستقبال واللاندري
+    // والرحلات بلا رصيد افتتاحي منفصل — فلوسها في الحاوية المشتركة.
+    const openTotal = 100000 + 350000 + 23000 + 20000 + 10000;
     const jeOpen = db.prepare(`
       INSERT INTO journal_entries (
         property_id, entry_number, entry_date, source_module, reference_number, description,
@@ -388,10 +415,8 @@ export function seedDatabase(db: DatabaseSync): void {
     `).run(propertyId, `${currentYear}-01-01`, openTotal, openTotal, userIds.admin, userIds.acc_manager);
     const jeOpenId = Number(jeOpen.lastInsertRowid);
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1101'], 100000, 'رصيد افتتاحي الخزينة الرئيسية');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1102'], 15000, 'رصيد افتتاحي خزينة الاستقبال');
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1110'], 350000, 'رصيد افتتاحي البنك');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1103'], 5000, 'رصيد افتتاحي خزينة البوفيه');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1104'], 3000, 'رصيد افتتاحي خزينة اللاندري');
+    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1103'], 23000, 'رصيد افتتاحي الحاوية النقدية المشتركة (استقبال + بوفيه + لاندري)');
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1111'], 20000, 'رصيد افتتاحي محفظة إنستا باي');
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1112'], 10000, 'رصيد افتتاحي محفظة فودافون كاش');
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, 0, ?, ?)').run(jeOpenId, coaIds['3101'], openTotal, 'رأس المال الافتتاحي');
