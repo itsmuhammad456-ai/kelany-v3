@@ -80,7 +80,7 @@ type StockItem = {
 };
 type ManagerData = {
   date: string; sales: number; cost: number; profit: number; discounts: number; ordersCount: number;
-  dueSplit: { guests: number; staff: number; credit: number; buffetDue: number };
+  dueSplit: { guests: number; staff: number; credit: number; buffetDue: number; fxUnconvertedCurrencies?: string[] };
   lowStock: Array<{ warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string; quantity: number }>;
   purchaseList: Array<{ item_id: number; name_ar: string; uom: string; total_qty: number; target_qty: number; to_buy: number; packs_to_buy: number; pack_unit: string; est_cost: number }>;
   bestSellers: Array<{ id: number; code: string; name_ar: string; qty_sold: number; revenue: number; cost: number; profit: number; margin: number }>;
@@ -113,6 +113,7 @@ type TreasuryData = {
   buffetWallet: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
   hotelTreasury: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
   buffetDue: number; staffDue: number; openRoomBuffet: number; creditDue: number; hotelDue: number;
+  fxUnconvertedCurrencies?: string[];
   settlements: { id: number; settlement_number: string; from_name_ar: string; to_name_ar: string; amount: number; created_at: string }[];
 };
 type FbLogRow = { id: number; log_date: string; operation_type: string; reference_number: string; amount: number; description_ar: string; employee_name?: string };
@@ -328,7 +329,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   // never a cash box — the box is derived from it on the server.
   const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [containerId, setContainerId] = useState<number | null>(null);
-  const baseContainers = containersForCurrency(containers, cur, cur);
+  const baseContainers = containersForCurrency(containers, cur);
   const [msg, setMsg] = useState('');
   const [cardModal, setCardModal] = useState<null | { kind: 'close' | 'reopen'; card: PosCard }>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -349,7 +350,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     setCreditCards(cRes.creditCards || []);
     setContainers(cntRes);
     setContainerId((prev) => {
-      const base = containersForCurrency(cntRes, cur, cur);
+      const base = containersForCurrency(cntRes, cur);
       if (prev && base.some((c) => c.id === prev)) return prev;
       const fbCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FB'));
       const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
@@ -1834,6 +1835,11 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                 </select>
               </label>
             )}
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length === 0 && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
+                {ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً، فالدفع المباشر يحتاج حاوية بنفس العملة.` : `No container in ${cur} — create one from the Cash page first; direct pay needs a same-currency container.`}
+              </div>
+            )}
             {!isWalkIn && !isStaff && !isCredit && (
               <div className="text-[11px] text-slate-500">{ar ? 'طلب الغرفة يُرحَّل على حساب النزيل (الفوليو) — السداد يُسجَّل من الحجوزات.' : 'Room orders post to the guest folio — settlement is recorded from Reservations.'}</div>
             )}
@@ -2128,6 +2134,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
                 </select>
               )}
+              {settleMode === 'CASH' && baseContainers.length === 0 && (
+                <span className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</span>
+              )}
               <button onClick={() => settleStaff()} className="px-3 py-1.5 rounded-lg bg-violet-600 text-white">{ar ? 'تحصيل كل المبالغ الآن' : 'Collect All Now'}</button>
             </div>
           </div>
@@ -2179,6 +2188,9 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
                   <div className="font-extrabold text-sm">{ar ? 'متبقي الفندق الكلي (حجوزات)' : 'Hotel Collections Due (bookings)'}</div>
                   <div className="flex justify-between text-sm pt-1"><span className="font-extrabold">{ar ? 'إجمالي متبقي الفندق' : 'Total hotel due'}</span><b>{fmtMoney(treasury.hotelDue, cur)}</b></div>
                   <p className="text-slate-500">{ar ? 'رقم الفندق معروض منفصلاً تماماً عن متبقي البوفيه — لا يُجمعان أبداً.' : 'The hotel figure is shown fully separate from buffet due — they are never summed.'}</p>
+                  {(treasury.fxUnconvertedCurrencies?.length || 0) > 0 && (
+                    <p className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">{ar ? `تنبيه: لا يوجد سعر صرف لـ ${treasury.fxUnconvertedCurrencies!.join('، ')} — حجوزات هذه العملات غير مشمولة في إجمالي المتبقي، حدّث الأسعار أولاً.` : `Warning: no FX rate for ${treasury.fxUnconvertedCurrencies!.join(', ')} — bookings in those currencies are excluded from the due total; update rates first.`}</p>
+                  )}
                 </div>
               </div>
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
@@ -2240,7 +2252,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'مبيعات اليوم' : 'Today sales'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.sales, cur)}</div><div className="text-slate-500">{managerData.ordersCount} {ar ? 'طلب' : 'orders'}</div></div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'ربح اليوم' : 'Today profit'}</div><div className={`text-lg font-extrabold ${managerData.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(managerData.profit, cur)}</div><div className="text-slate-500">{ar ? 'التكلفة' : 'Cost'} {fmtMoney(managerData.cost, cur)} • {ar ? 'خصومات' : 'Discounts'} {fmtMoney(managerData.discounts, cur)}</div></div>
-                <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.dueSplit.buffetDue, cur)}</div><div className="text-slate-500">{ar ? 'نزلاء' : 'Guests'} {fmtMoney(managerData.dueSplit.guests, cur)} • {ar ? 'موظفين' : 'Staff'} {fmtMoney(managerData.dueSplit.staff, cur)} • {ar ? 'آجل' : 'Credit'} {fmtMoney(managerData.dueSplit.credit, cur)}</div></div>
+                <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.dueSplit.buffetDue, cur)}</div><div className="text-slate-500">{ar ? 'نزلاء' : 'Guests'} {fmtMoney(managerData.dueSplit.guests, cur)} • {ar ? 'موظفين' : 'Staff'} {fmtMoney(managerData.dueSplit.staff, cur)} • {ar ? 'آجل' : 'Credit'} {fmtMoney(managerData.dueSplit.credit, cur)}</div>{(managerData.dueSplit.fxUnconvertedCurrencies?.length || 0) > 0 && (<div className="text-amber-700 dark:text-amber-300 font-semibold">{ar ? `تنبيه: لا يوجد سعر صرف لـ ${managerData.dueSplit.fxUnconvertedCurrencies!.join('، ')} — سقف الفوليو لهذه العملات غير محسوب` : `Warning: no FX rate for ${managerData.dueSplit.fxUnconvertedCurrencies!.join(', ')} — folio cap not computed for those currencies`}</div>)}</div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'هالك اليوم' : 'Waste today'}</div><div className="text-lg font-extrabold text-red-600">{fmtMoney(managerData.wasteToday.amount, cur)}</div><div className="text-slate-500">{managerData.wasteToday.count} {ar ? 'حركة هالك' : 'waste movements'}</div></div>
               </div>
               {/* Manager dashboard in two columns on desktop (shift + purchase
@@ -2635,6 +2647,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               <input type="number" min="0" value={staffPayForm.amount} onChange={(e) => setStaffPayForm({ ...staffPayForm, amount: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" /></label>
             <label className="block"><span className="font-bold block mb-1">{ar ? 'الحاوية' : 'Container'}</span>
               <select value={staffPayForm.containerId} onChange={(e) => setStaffPayForm({ ...staffPayForm, containerId: e.target.value })} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {baseContainers.length === 0 && <option value="">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
                 {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
               </select></label>
             <div className="flex gap-2">
@@ -2710,6 +2723,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
             </div>
             <label className="block"><span className="font-bold block mb-1">{ar ? 'تُدفع من حاوية' : 'Paid from container'}</span>
               <select value={containerId ?? ''} onChange={(e) => setContainerId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                {baseContainers.length === 0 && <option value="">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
                 {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
               </select></label>
             <div className="flex gap-2">
@@ -2869,6 +2883,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
             >
               <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
+              {baseContainers.length === 0 && <option value="" disabled>{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
               {baseContainers.map((c) => (
                 <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
               ))}
@@ -2922,6 +2937,7 @@ export const FbPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
               className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
             >
               <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
+              {baseContainers.length === 0 && <option value="" disabled>{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
               {baseContainers.map((c) => (
                 <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
               ))}
