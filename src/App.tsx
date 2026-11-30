@@ -215,7 +215,7 @@ export default function App() {
       onInstallPwa={handleInstallPwa}
     >
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} />}
+      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} refreshSignal={refreshSignal} />}
       {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
@@ -225,7 +225,7 @@ export default function App() {
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} />}
       {activeRoute === 'laundry' && <LaundryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'tours' && <ToursPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} />}
