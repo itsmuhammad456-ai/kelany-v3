@@ -16,6 +16,7 @@ import { migration015 } from './015_cash_containers.ts';
 import { migration016 } from './016_payment_containers.ts';
 import { migration017 } from './017_order_payments.ts';
 import { migration018 } from './018_wallet_payment_method.ts';
+import { migration019 } from './019_payment_change.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -35,5 +36,6 @@ export const ALL_MIGRATIONS = [
   migration015,
   migration016,
   migration017,
-  migration018
+  migration018,
+  migration019
 ];
