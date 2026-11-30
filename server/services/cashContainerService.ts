@@ -70,11 +70,25 @@ function loadBoxOrThrow(db: DatabaseSync, propertyId: number, boxId: number): Ca
 
 /** The box's own (mirror) container — one per box from migration 015. */
 export function getDefaultContainerForBox(db: DatabaseSync, propertyId: number, boxId: number): ContainerRow | null {
-  return (db
+  const primary = (db
     .prepare(
       `SELECT * FROM cash_containers
        WHERE property_id = ? AND primary_box_id = ? AND is_active = 1
        ORDER BY CASE WHEN kind = 'CASH' THEN 0 ELSE 1 END, id ASC LIMIT 1`
+    )
+    .get(propertyId, boxId) as ContainerRow | undefined) ?? null;
+  if (primary) return primary;
+  // Fallback (migration 021): a box with no own container may still be
+  // served by a SHARED container linked to it — e.g. CB-FD / CB-LAUNDRY
+  // / CB-TOURS all use the one shared cash container. Legacy
+  // box-based callers must land in the shared pot, not move the box
+  // balance alone (that would drift away from the container totals).
+  return (db
+    .prepare(
+      `SELECT cc.* FROM cash_containers cc
+       JOIN cash_box_containers cbc ON cbc.container_id = cc.id
+       WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = 1
+       ORDER BY CASE WHEN cc.kind = 'CASH' THEN 0 ELSE 1 END, cc.id ASC LIMIT 1`
     )
     .get(propertyId, boxId) as ContainerRow | undefined) ?? null;
 }
