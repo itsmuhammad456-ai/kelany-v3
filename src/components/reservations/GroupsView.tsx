@@ -19,6 +19,9 @@ export interface GroupRow {
   max_check_out?: string;
   total_amount?: number;
   paid_amount?: number;
+  /** Bookings in these currencies were excluded from the totals above — no stored FX rate. */
+  fx_unconverted?: number;
+  fx_unconverted_currencies?: string[];
   notes?: string;
   created_at: string;
 }
@@ -139,6 +142,11 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                   <div><div className="text-slate-400">{ar ? 'المدفوع' : 'Paid'}</div><div className="font-bold text-emerald-600">{fmtMoney(paid, currency)}</div></div>
                   <div><div className="text-slate-400">{ar ? 'المتبقي' : 'Due'}</div><div className={`font-bold ${due > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(due, currency)}</div></div>
                 </div>
+                {(g.fx_unconverted_currencies?.length || 0) > 0 && (
+                  <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/30 rounded-lg p-2">
+                    {ar ? `تنبيه: لا يوجد سعر صرف لـ ${g.fx_unconverted_currencies!.join('، ')} — حجوزات هذه العملات غير مشمولة في الإجمالي أعلاه` : `Warning: no FX rate for ${g.fx_unconverted_currencies!.join(', ')} — bookings in those currencies are excluded from the totals above`}
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <button onClick={() => openGroup(g)} className="btn-secondary text-xs flex-1 flex items-center justify-center gap-1">
