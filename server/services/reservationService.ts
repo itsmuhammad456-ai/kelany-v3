@@ -1453,70 +1453,48 @@ export function updateStayDatesOrRoom(
   return { stayId: stay.id, roomNumber: newRoom.room_number, checkInDate: targetIn, checkOutDate: targetOut, pricing };
 }
 
-export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
-  const stay = db
-    .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency
-       FROM stays s
-       JOIN rooms r ON r.id = s.room_id
-       JOIN bookings b ON b.id = s.booking_id
-       WHERE s.id = ? AND s.property_id = ?`
-    )
-    .get(stayId, propertyId) as
-    | {
-        id: number;
-        booking_id: number;
-        booking_number: string;
-        currency: string;
-        stay_number: string;
-        room_id: number;
-        room_number: string;
-        room_status: string;
-        primary_guest_id: number;
-        check_in_date: string;
-        check_out_date: string;
-        nightly_rate: number;
-        subtotal_room: number;
-        tax_amount: number;
-        service_charge_amount: number;
-        total_room_amount: number;
-        half_day_before: number;
-        half_day_after: number;
-        half_day_amount: number;
-        status: string;
-      }
-    | undefined;
+/**
+ * One stay row as loaded for check-in. The target stay and the
+ * whole-suite siblings share the shape.
+ */
+type CheckInStayRow = {
+  id: number;
+  booking_id: number;
+  booking_number: string;
+  currency: string;
+  stay_number: string;
+  room_id: number;
+  room_number: string;
+  room_status: string;
+  primary_guest_id: number;
+  check_in_date: string;
+  check_out_date: string;
+  nightly_rate: number;
+  subtotal_room: number;
+  tax_amount: number;
+  service_charge_amount: number;
+  total_room_amount: number;
+  half_day_before: number;
+  half_day_after: number;
+  half_day_amount: number;
+  status: string;
+  suite_id: number | null;
+  suite_mode: string;
+};
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
-  if (stay.status !== 'CONFIRMED') {
-    throw new ReservationError('INVALID_CHECKIN', `Cannot check in stay with status ${stay.status}`, 409);
-  }
-  if (stay.room_status === 'MAINTENANCE' || stay.room_status === 'OUT_OF_SERVICE' || stay.room_status === 'OCCUPIED') {
-    throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
-  }
-
-  // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
-  // allow check-in with an unpaid deposit): a stay cannot check in while
-  // its booking still has an unpaid deposit. Only approved, settled
-  // payments count — a pending-approval payment does not unlock check-in.
-  const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
-  if (getBookingPolicy(db, propertyId).depositBlockCheckin && depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
-    throw new ReservationError(
-      'DEPOSIT_REQUIRED',
-      `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
-      409
-    );
-  }
-
+/**
+ * Check in ONE stay: stay CHECKED_IN + room OCCUPIED + status history +
+ * room-charge posting (balanced journal entry) + stay history + Arabic
+ * audit row. Called by checkInStay for the target stay and, for a
+ * WHOLE-suite booking, for every CONFIRMED sibling stay as well.
+ */
+function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayRow, user: AuthUser): void {
   db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
   db.prepare("UPDATE rooms SET status = 'OCCUPIED' WHERE id = ?").run(stay.room_id);
   db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'OCCUPIED', ?, ?)`
   ).run(propertyId, stay.room_id, stay.room_status, `Check-in ${stay.stay_number}`, user.id);
-
-  // Sync booking status
-  syncBookingStatus(db, stay.booking_id);
 
   // Post room charge + balanced journal entry if not posted yet
   const alreadyPosted = db
@@ -1655,28 +1633,99 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
       : `تم تسجيل دخول النزيل في الحجز ${stay.booking_number} — غرفة ${stay.room_number} — تم ترحيل الإقامة بقيمة ${roomChargeTotal} ${stay.currency}`,
     after: { roomNumber: stay.room_number, status: 'CHECKED_IN', roomChargeTotal }
   });
-
-  broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_IN' });
-  return { stayId: stay.id, status: 'CHECKED_IN', roomNumber: stay.room_number };
 }
 
-export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
+export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number
-       FROM stays s JOIN rooms r ON r.id = s.room_id
+      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
        WHERE s.id = ? AND s.property_id = ?`
     )
-    .get(stayId, propertyId) as
-    | { id: number; booking_id: number; booking_number: string; stay_number: string; room_id: number; room_number: string; room_status: string; status: string }
-    | undefined;
+    .get(stayId, propertyId) as CheckInStayRow | undefined;
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
-  if (stay.status !== 'CHECKED_IN') {
-    throw new ReservationError('INVALID_CHECKOUT', `Cannot check out stay with status ${stay.status}`, 409);
+  if (stay.status !== 'CONFIRMED') {
+    throw new ReservationError('INVALID_CHECKIN', `Cannot check in stay with status ${stay.status}`, 409);
+  }
+  if (stay.room_status === 'MAINTENANCE' || stay.room_status === 'OUT_OF_SERVICE' || stay.room_status === 'OCCUPIED') {
+    throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
   }
 
+  // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
+  // allow check-in with an unpaid deposit): a stay cannot check in while
+  // its booking still has an unpaid deposit. Only approved, settled
+  // payments count — a pending-approval payment does not unlock check-in.
+  const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
+  if (getBookingPolicy(db, propertyId).depositBlockCheckin && depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
+    throw new ReservationError(
+      'DEPOSIT_REQUIRED',
+      `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
+      409
+    );
+  }
+
+  // Whole-suite booking: a WHOLE suite is one unit — checking in one
+  // room checks in every CONFIRMED room of the suite together, so the
+  // booking lands on CHECKED_IN (not PARTIAL_IN) and every room becomes
+  // OCCUPIED. All-or-nothing: every sibling room is validated BEFORE
+  // anything is mutated, so a blocked room rejects the whole check-in.
+  const suiteSiblings: CheckInStayRow[] =
+    stay.suite_mode === 'WHOLE' && stay.suite_id
+      ? (db
+          .prepare(
+            `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
+             FROM stays s
+             JOIN rooms r ON r.id = s.room_id
+             JOIN bookings b ON b.id = s.booking_id
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+          )
+          .all(stay.booking_id, stay.suite_id, stay.id) as CheckInStayRow[])
+      : [];
+  for (const sib of suiteSiblings) {
+    if (sib.room_status === 'MAINTENANCE' || sib.room_status === 'OUT_OF_SERVICE' || sib.room_status === 'OCCUPIED') {
+      throw new ReservationError('ROOM_NOT_READY', `Room ${sib.room_number} is currently ${sib.room_status}`, 409);
+    }
+  }
+
+  const staysToCheckIn = [stay, ...suiteSiblings];
+  for (const s of staysToCheckIn) {
+    checkInOneStay(db, propertyId, s, user);
+  }
+
+  // Sync booking status once, after all stays moved.
+  syncBookingStatus(db, stay.booking_id);
+
+  broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_IN', stayIds: staysToCheckIn.map((s) => s.id) });
+  return { stayId: stay.id, status: 'CHECKED_IN', roomNumber: stay.room_number, checkedInStayIds: staysToCheckIn.map((s) => s.id) };
+}
+
+/**
+ * One stay row as loaded for check-out. The target stay and the
+ * whole-suite siblings share the shape.
+ */
+type CheckOutStayRow = {
+  id: number;
+  booking_id: number;
+  booking_number: string;
+  stay_number: string;
+  room_id: number;
+  room_number: string;
+  room_status: string;
+  status: string;
+  suite_id: number | null;
+  suite_mode: string;
+};
+
+/**
+ * Check out ONE stay: stay CHECKED_OUT + room DIRTY + status history +
+ * automatic housekeeping task + stay history + Arabic audit row +
+ * housekeeping notification. Called by checkOutStay for the target
+ * stay and, for a WHOLE-suite booking, for every CHECKED_IN sibling.
+ */
+function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutStayRow, user: AuthUser): void {
   db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
   db.prepare("UPDATE rooms SET status = 'DIRTY' WHERE id = ?").run(stay.room_id);
   db.prepare(
@@ -1689,8 +1738,6 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
     `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes)
      VALUES (?, ?, ?, 'CHECKOUT_CLEAN', 'PENDING', '[{"item":"تغيير الملاءات","done":false},{"item":"تعقيم الحمام","done":false},{"item":"فحص المفقودات","done":false}]', ?)`
   ).run(propertyId, stay.room_id, stay.id, `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`);
-
-  syncBookingStatus(db, stay.booking_id);
 
   db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
@@ -1722,9 +1769,50 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
     entityType: 'ROOM',
     entityId: stay.room_id
   });
+}
 
-  broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT' });
-  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY' };
+export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
+  const stay = db
+    .prepare(
+      `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
+       FROM stays s JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(stayId, propertyId) as CheckOutStayRow | undefined;
+
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (stay.status !== 'CHECKED_IN') {
+    throw new ReservationError('INVALID_CHECKOUT', `Cannot check out stay with status ${stay.status}`, 409);
+  }
+
+  // Whole-suite booking: checking out one room checks out every
+  // CHECKED_IN room of the suite together, so the booking lands on
+  // CHECKED_OUT (not PARTIAL_OUT). Siblings in another status (e.g. a
+  // room checked out earlier, before this fix) are left alone — the
+  // sync below still lands the booking on the right status.
+  const suiteSiblings: CheckOutStayRow[] =
+    stay.suite_mode === 'WHOLE' && stay.suite_id
+      ? (db
+          .prepare(
+            `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
+             FROM stays s JOIN rooms r ON r.id = s.room_id
+             JOIN bookings b ON b.id = s.booking_id
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CHECKED_IN'`
+          )
+          .all(stay.booking_id, stay.suite_id, stay.id) as CheckOutStayRow[])
+      : [];
+
+  const staysToCheckOut = [stay, ...suiteSiblings];
+  for (const s of staysToCheckOut) {
+    checkOutOneStay(db, propertyId, s, user);
+  }
+
+  // Sync booking status once, after all stays moved.
+  syncBookingStatus(db, stay.booking_id);
+
+  broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT', stayIds: staysToCheckOut.map((s) => s.id) });
+  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id) };
 }
 
 export function cancelStay(
@@ -1861,8 +1949,6 @@ export function cancelStay(
     );
   }
 
-  syncBookingStatus(db, stay.booking_id);
-
   db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
@@ -1918,6 +2004,10 @@ export function cancelStay(
       after: { cancellationFee: 0, roomNumber: sib.room_number }
     });
   }
+
+  // Sync AFTER the siblings are cancelled: syncing before the loop saw
+  // [CANCELLED, CONFIRMED, CONFIRMED] and left the booking CONFIRMED.
+  syncBookingStatus(db, stay.booking_id);
 
   broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'CANCELLED', cancellationFee });
   return { stayId: stay.id, status: 'CANCELLED', cancellationFee };
@@ -2060,8 +2150,6 @@ export function markStayNoShow(
     );
   }
 
-  syncBookingStatus(db, stay.booking_id);
-
   db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'NO_SHOW', ?, ?)`
@@ -2106,10 +2194,18 @@ export function markStayNoShow(
     });
   }
 
+  // Sync AFTER the siblings are marked: syncing before the loop saw
+  // [NO_SHOW, CONFIRMED, CONFIRMED] and left the booking CONFIRMED.
+  syncBookingStatus(db, stay.booking_id);
+
   broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'NO_SHOW', noShowFee });
   return { stayId: stay.id, status: 'NO_SHOW', noShowFee };
 }
 
+// NO_SHOW: a booking whose stays are all NO_SHOW (or NO_SHOW/CANCELLED
+// mixed, nothing else) is itself NO_SHOW. It used to fall through to
+// the CONFIRMED default — that is why all-no-show bookings such as
+// BK-2026-0009 stayed CONFIRMED.
 export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
   const stays = db.prepare('SELECT status FROM stays WHERE booking_id = ?').all(bookingId) as { status: string }[];
   if (stays.length === 0) return;
@@ -2117,6 +2213,7 @@ export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
   const statuses = stays.map((s) => s.status);
   let nextStatus = 'CONFIRMED';
   if (statuses.every((s) => s === 'CANCELLED')) nextStatus = 'CANCELLED';
+  else if (statuses.every((s) => s === 'NO_SHOW' || s === 'CANCELLED')) nextStatus = 'NO_SHOW';
   else if (statuses.every((s) => s === 'CHECKED_OUT' || s === 'CANCELLED')) nextStatus = 'CHECKED_OUT';
   else if (statuses.every((s) => s === 'CHECKED_IN')) nextStatus = 'CHECKED_IN';
   else if (statuses.some((s) => s === 'CHECKED_OUT') && statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_OUT';
