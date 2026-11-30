@@ -919,7 +919,12 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
-    const { amount, cashBoxId, containerId, notes } = req.body || {};
+    const { amount, cashBoxId, containerId, notes, paymentMethod } = req.body || {};
+    // Payment method as chosen in the Sof-style pay window (Kelany rule:
+    // CASH = cash container, CARD = bank container, WALLET = wallet /
+    // InstaPay container). Stored on the payment row; the journal posts
+    // immediately, like every direct buffet collection.
+    const method = ['CASH', 'CARD', 'WALLET'].includes(String(paymentMethod || '')) ? String(paymentMethod) : 'CASH';
     const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
@@ -976,8 +981,8 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     }
     db.prepare(
       `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?, ?)`
-    ).run(pid, customerId, amt, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = creditBalance(db, pid, customerId);
     let closed = false;
@@ -1711,6 +1716,134 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   return out;
 });
 
+// ===== PAY A WHOLE BUFFET CARD (Sof-style "pay the card") =====
+// Pays the card's BUFFET remaining (base currency, buffet only — never
+// the room) by paying its open ROOM_CHARGE orders FIFO, oldest first.
+// Each allocation is a normal per-order payment (same createPaymentRecord
+// + manager-approval flow as POST /fb/orders/:id/pay), so approve/reject
+// stays correct per order. The amount may not exceed the card's buffet
+// remaining (open orders − approved − pending per-order payments).
+// A folio payment that settled the whole invoice already reduces this
+// remaining via the approved per-order payments — the card never asks
+// for money that was already collected.
+opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.bookingId);
+  const booking = db.prepare(
+    `SELECT bk.id, bk.booking_number, bk.currency AS booking_currency, g.full_name_ar AS guest_name_ar
+     FROM bookings bk JOIN guests g ON g.id = bk.primary_guest_id
+     WHERE bk.id = ? AND bk.property_id = ?`
+  ).get(bookingId, pid) as
+    | { id: number; booking_number: string; booking_currency: string; guest_name_ar: string }
+    | undefined;
+  if (!booking) {
+    return res.status(404).json({ error: { code: 'BOOKING_NOT_FOUND', message: 'الحجز غير موجود' } });
+  }
+  const openOrders = db.prepare(
+    `SELECT po.*,
+       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+         AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+         AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
+     FROM pos_orders po
+     WHERE po.booking_id = ? AND po.property_id = ? AND po.order_type = 'ROOM_CHARGE'
+       AND po.payment_status != 'VOIDED' AND po.is_archived = 0
+     ORDER BY po.id ASC`
+  ).all(pid, pid, bookingId, pid) as Array<{
+    id: number; order_number: string; total_amount: number; paid_amount: number; pending_amount: number;
+  }>;
+  const withRemaining = openOrders
+    .map((o) => ({ ...o, remaining: roundMoney(Number(o.total_amount || 0) - Number(o.paid_amount || 0) - Number(o.pending_amount || 0)) }))
+    .filter((o) => o.remaining > 0);
+  const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
+  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  if (!(amt > 0)) throw new Error('Amount must be positive');
+  if (cardRemaining <= 0) {
+    throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
+  }
+  if (amt > cardRemaining) {
+    throw new ReservationError(
+      'PAYMENT_EXCEEDS_REMAINING',
+      `المبلغ ${amt} أكبر من متبقي البوفيه على البطاقة (${cardRemaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+      409
+    );
+  }
+  const base = getBaseCurrency(db, pid);
+  // FX is resolved BEFORE the idempotent transaction (same pattern as
+  // the per-order pay endpoint).
+  const fx = await resolvePaymentFx(db, pid, req.user!, {
+    currency: base,
+    originalAmount: amt,
+    amount: amt,
+    bookingId
+  });
+  const out = runIdempotent(req, res, (txDb) => {
+    let left = amt;
+    const allocations: Array<{ orderId: number; orderNumber: string; amount: number }> = [];
+    for (const o of withRemaining) {
+      if (left <= 0) break;
+      const alloc = roundMoney(Math.min(o.remaining, left));
+      if (alloc <= 0) continue;
+      createPaymentRecord(txDb, {
+        propertyId: pid,
+        user: req.user!,
+        body: {
+          bookingId,
+          containerId: (req.body as Record<string, unknown>)?.containerId,
+          cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
+          paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
+          notes: `دفع بطاقة بوفيه ${booking.booking_number} — طلب ${o.order_number}`,
+          posOrderId: o.id
+        },
+        fx: {
+          // Per-allocation FX: the payment amount IS the allocation;
+          // bookingAmount scales linearly with it (the conversion is a
+          // straight rate multiply, so the ratio is exact up to cents).
+          ...fx,
+          originalAmount: alloc,
+          accountingAmount: alloc,
+          bookingAmount: roundMoney((fx.bookingAmount / amt) * alloc)
+        }
+      });
+      allocations.push({ orderId: o.id, orderNumber: o.order_number, amount: alloc });
+      left = roundMoney(left - alloc);
+    }
+    writeArabicAuditLog(txDb, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'FB_CARD_PAYMENT',
+      entityType: 'BOOKING',
+      entityId: bookingId,
+      entityLabel: booking.booking_number,
+      messageAr: `تم تسجيل دفع ${amt} ${base} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')}) — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
+      after: { bookingId, bookingNumber: booking.booking_number, amount: amt, allocations, remainingAfter: roundMoney(cardRemaining - amt), pendingApproval: true }
+    });
+    logFbOperation(txDb, {
+      propertyId: pid,
+      type: 'ORDER',
+      reference: booking.booking_number,
+      amount: amt,
+      descriptionAr: `دفع بطاقة بوفيه ${booking.booking_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      userId: req.user!.id
+    });
+    broadcastEvent(pid, 'FB_CARD_PAID', { bookingId, amount: amt, remainingAfter: roundMoney(cardRemaining - amt) });
+    return {
+      statusCode: 201,
+      body: {
+        bookingId,
+        bookingNumber: booking.booking_number,
+        amount: amt,
+        allocations,
+        remainingAfter: roundMoney(cardRemaining - amt),
+        pendingApproval: true
+      }
+    };
+  });
+  return out;
+});
+
 // ===== VOID A BUFFET ORDER (manager control) =====
 // Voiding needs a reason AND a manager (fb.manage permission). It
 // reverses the original journal entry, puts the deducted stock back
@@ -1940,7 +2073,12 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const employeeId = Number(req.params.employeeId);
-    const { amount, cashBoxId, containerId, notes } = req.body || {};
+    const { amount, cashBoxId, containerId, notes, paymentMethod } = req.body || {};
+    // Payment method as chosen in the Sof-style pay window (Kelany rule:
+    // CASH = cash container, CARD = bank container, WALLET = wallet /
+    // InstaPay container). Stored on the payment row; the journal posts
+    // immediately, like every direct buffet collection.
+    const method = ['CASH', 'CARD', 'WALLET'].includes(String(paymentMethod || '')) ? String(paymentMethod) : 'CASH';
     const emp = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(employeeId, pid) as
       | { id: number; full_name: string }
       | undefined;
@@ -1988,8 +2126,8 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     }
     db.prepare(
       `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, 'CASH', ?, ?, ?, ?, ?)`
-    ).run(pid, employeeId, amt, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = staffBalance(db, pid, employeeId);
     // Auto-archive: when the payment clears the whole remaining
