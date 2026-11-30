@@ -612,16 +612,24 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     // inbound payments linked to this order; pending_amount = payments
     // recorded but still awaiting manager approval. Both are derived —
     // never stored — so approve/reject stays correct automatically.
+    // pending_change / change_amount (migration 019): customer change
+    // recorded on those payments (tendered above the due) — also
+    // derived, so it survives approve/reject and stays visible on the
+    // card after the payment is approved.
     const orders = db
       .prepare(
         `SELECT po.*,
            COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
              AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
            COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
+             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount,
+           COALESCE((SELECT SUM(change_amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_change,
+           COALESCE((SELECT SUM(change_amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+             AND p.status IN ('APPROVED', 'PENDING_APPROVAL') AND p.direction = 'INBOUND'), 0) AS change_amount
          FROM pos_orders po WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
       )
-      .all(pid, pid, bk.id, pid) as Array<{
+      .all(pid, pid, pid, pid, bk.id, pid) as Array<{
         id: number;
         order_number: string;
         order_type: string;
@@ -635,6 +643,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
         created_at: string;
         paid_amount: number;
         pending_amount: number;
+        pending_change: number;
+        change_amount: number;
       }>;
     const withLines = orders.map((o) => ({
       ...o,
@@ -934,6 +944,9 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     }
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new Error('Amount must be positive');
+    // Customer change (migration 019): tendered above the due — recorded
+    // only, never collected into the container or the journal.
+    const changeAmount = roundMoney(Math.max(0, Number((req.body as Record<string, unknown>)?.changeAmount || 0)));
     const bal = creditBalance(db, pid, customerId);
     if (amt > bal.remaining) {
       throw new ReservationError(
@@ -980,9 +993,9 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
     }
     db.prepare(
-      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, change_amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, changeAmount, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = creditBalance(db, pid, customerId);
     let closed = false;
@@ -1002,8 +1015,8 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       reference: `CRD-${customerId}`,
       amount: amt,
       descriptionAr: closed
-        ? `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName} — تم سداد الكارت بالكامل وإغلاقه`
-        : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
+        ? `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — تم سداد الكارت بالكامل وإغلاقه`
+        : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -1015,12 +1028,12 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       entityId: customerId,
       entityLabel: cc.name_ar,
       messageAr: closed
-        ? `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar} — تم سداد الكارت بالكامل وإغلاقه`
-        : `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar} — المتبقي ${after.remaining}`,
-      after: { amount: amt, remaining: after.remaining, closed }
+        ? `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — تم سداد الكارت بالكامل وإغلاقه`
+        : `تم تحصيل ${amt} من العميل الآجل ${cc.name_ar}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — المتبقي ${after.remaining}`,
+      after: { amount: amt, changeAmount, remaining: after.remaining, closed }
     });
-    broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, remaining: after.remaining, closed });
-    return { body: { ok: true, remaining: after.remaining, closed, journalEntryId: je.id } };
+    broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, changeAmount, remaining: after.remaining, closed });
+    return { body: { ok: true, remaining: after.remaining, closed, changeAmount, journalEntryId: je.id } };
   });
   return out;
 });
@@ -1641,6 +1654,10 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   }
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
   if (!(amt > 0)) throw new Error('Amount must be positive');
+  // Customer change (migration 019): tendered above the due (e.g. 200
+  // on a 190 bill = 10 change). The modal already caps `amount` at the
+  // remaining, so the change is only recorded — never collected.
+  const changeAmount = roundMoney(Math.max(0, Number((req.body as Record<string, unknown>)?.changeAmount || 0)));
   const paidRow = db.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'`
@@ -1677,6 +1694,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
         paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
         notes: `دفع طلب بوفيه ${order.order_number} — حجز ${order.booking_number}`,
+        changeAmount,
         posOrderId: orderId
       },
       fx
@@ -1689,18 +1707,18 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       entityType: 'BOOKING',
       entityId: order.booking_id,
       entityLabel: order.booking_number,
-      messageAr: `تم تسجيل دفع ${amt} ${base} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}`,
-      after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), pendingApproval: true }
+      messageAr: `تم تسجيل دفع ${amt} ${base} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number})${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount} ${base}` : ''} — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}`,
+      after: { orderId, orderNumber: order.order_number, amount: amt, changeAmount, remainingAfter: roundMoney(remaining - amt), pendingApproval: true }
     });
     logFbOperation(txDb, {
       propertyId: pid,
       type: 'ORDER',
       reference: order.order_number,
       amount: amt,
-      descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${amt} ${base}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount} ${base}` : ''} — بانتظار اعتماد المدير`,
       userId: req.user!.id
     });
-    broadcastEvent(pid, 'FB_ORDER_PAID', { orderId, bookingId: order.booking_id, amount: amt, remainingAfter: roundMoney(remaining - amt) });
+    broadcastEvent(pid, 'FB_ORDER_PAID', { orderId, bookingId: order.booking_id, amount: amt, changeAmount, remainingAfter: roundMoney(remaining - amt) });
     return {
       statusCode: 201,
       body: {
@@ -1708,6 +1726,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         orderId,
         orderNumber: order.order_number,
         amount: amt,
+        changeAmount,
         remainingAfter: roundMoney(remaining - amt),
         pendingApproval: true
       }
@@ -1759,6 +1778,10 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
   const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
   if (!(amt > 0)) throw new Error('Amount must be positive');
+  // Customer change (migration 019): recorded once for the whole card
+  // payment — it is stored on the FIRST allocation's payment row, so
+  // the card's total change is never counted twice.
+  const changeAmount = roundMoney(Math.max(0, Number((req.body as Record<string, unknown>)?.changeAmount || 0)));
   if (cardRemaining <= 0) {
     throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
   }
@@ -1794,6 +1817,8 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
           cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
           paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
           notes: `دفع بطاقة بوفيه ${booking.booking_number} — طلب ${o.order_number}`,
+          // The whole card's change rides on the first allocation only.
+          changeAmount: allocations.length === 0 ? changeAmount : 0,
           posOrderId: o.id
         },
         fx: {
@@ -1817,24 +1842,25 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       entityType: 'BOOKING',
       entityId: bookingId,
       entityLabel: booking.booking_number,
-      messageAr: `تم تسجيل دفع ${amt} ${base} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')}) — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
-      after: { bookingId, bookingNumber: booking.booking_number, amount: amt, allocations, remainingAfter: roundMoney(cardRemaining - amt), pendingApproval: true }
+      messageAr: `تم تسجيل دفع ${amt} ${base} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')})${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount} ${base}` : ''} — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
+      after: { bookingId, bookingNumber: booking.booking_number, amount: amt, changeAmount, allocations, remainingAfter: roundMoney(cardRemaining - amt), pendingApproval: true }
     });
     logFbOperation(txDb, {
       propertyId: pid,
       type: 'ORDER',
       reference: booking.booking_number,
       amount: amt,
-      descriptionAr: `دفع بطاقة بوفيه ${booking.booking_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      descriptionAr: `دفع بطاقة بوفيه ${booking.booking_number} بقيمة ${amt} ${base}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount} ${base}` : ''} — بانتظار اعتماد المدير`,
       userId: req.user!.id
     });
-    broadcastEvent(pid, 'FB_CARD_PAID', { bookingId, amount: amt, remainingAfter: roundMoney(cardRemaining - amt) });
+    broadcastEvent(pid, 'FB_CARD_PAID', { bookingId, amount: amt, changeAmount, remainingAfter: roundMoney(cardRemaining - amt) });
     return {
       statusCode: 201,
       body: {
         bookingId,
         bookingNumber: booking.booking_number,
         amount: amt,
+        changeAmount,
         allocations,
         remainingAfter: roundMoney(cardRemaining - amt),
         pendingApproval: true
@@ -2085,6 +2111,9 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     if (!emp) throw new Error('Employee not found');
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new Error('Amount must be positive');
+    // Customer change (migration 019): tendered above the due — recorded
+    // only, never collected into the container or the journal.
+    const changeAmount = roundMoney(Math.max(0, Number((req.body as Record<string, unknown>)?.changeAmount || 0)));
     const bal = staffBalance(db, pid, employeeId);
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
 
@@ -2125,9 +2154,9 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
     }
     db.prepare(
-      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, change_amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, employeeId, amt, changeAmount, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
 
     const after = staffBalance(db, pid, employeeId);
     // Auto-archive: when the payment clears the whole remaining
@@ -2158,8 +2187,8 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       reference: `EMP-${employeeId}`,
       amount: amt,
       descriptionAr: staffClosed
-        ? `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
-        : `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
+        ? `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
+        : `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -2171,11 +2200,11 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       entityId: employeeId,
       entityLabel: emp.full_name,
       messageAr: staffClosed
-        ? `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
-        : `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — المتبقي ${after.remaining}`,
-      after: { amount: amt, remaining: after.remaining, closed: staffClosed }
+        ? `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — تم سداد الحساب بالكامل وإغلاقه تلقائياً`
+        : `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name}${changeAmount > 0 ? ` — الباقي للعميل ${changeAmount}` : ''} — المتبقي ${after.remaining}`,
+      after: { amount: amt, changeAmount, remaining: after.remaining, closed: staffClosed }
     });
-    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, changeAmount, journalEntryId: je.id } };
   });
   return out;
 });
