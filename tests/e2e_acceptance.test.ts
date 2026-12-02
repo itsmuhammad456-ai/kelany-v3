@@ -504,10 +504,13 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
   assert.equal(badJe.status, 400);
   assert.equal(badJe.json.error, 'UNBALANCED_JOURNAL');
 
-  // Balanced journal + Reversal — resolve the revenue account by code:
-  // the seed COA grew again (3201 owner drawings), shifting hardcoded
-  // id 25 from 4101 room revenue onto the 4000 header (non-postable).
+  // Balanced journal is now DRAFT until a different user approves it
+  // (G4 — no more self-approved manual journals). Resolve the revenue
+  // account by code: the seed COA grew again (3201 owner drawings),
+  // shifting hardcoded id 25 from 4101 room revenue onto the 4000
+  // header (non-postable).
   const roomRevId = (getDb().prepare(`SELECT id FROM chart_of_accounts WHERE code = '4101'`).get() as { id: number }).id;
+  const tbBeforeDraft = await api('/api/accounting/trial-balance', { token: accMgrToken });
   const goodJe = await api('/api/accounting/journals', {
     method: 'POST',
     token: accMgrToken,
@@ -520,6 +523,30 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
     }
   });
   assert.equal(goodJe.status, 201);
+  assert.equal(goodJe.json.status, 'DRAFT');
+  assert.ok(goodJe.json.approvalRequestId, 'draft must carry its approval request');
+
+  // The trial balance must NOT move for a draft (pending never touches the GL).
+  const tbDraft = await api('/api/accounting/trial-balance', { token: accMgrToken });
+  assert.equal((tbDraft.json.totals as { total_debit: number }).total_debit, (tbBeforeDraft.json.totals as { total_debit: number }).total_debit);
+
+  // The creator cannot approve their own journal (SoD, 403).
+  const mgrToken = await loginAs('manager');
+  const selfApprove = await api(`/api/approvals/${goodJe.json.approvalRequestId}/decide`, {
+    method: 'POST',
+    token: accMgrToken,
+    body: { decision: 'APPROVED' }
+  });
+  assert.equal(selfApprove.status, 403);
+
+  // A different manager approves -> POSTED, balances move.
+  const approve = await api(`/api/approvals/${goodJe.json.approvalRequestId}/decide`, {
+    method: 'POST',
+    token: mgrToken,
+    body: { decision: 'APPROVED' }
+  });
+  assert.equal(approve.status, 200);
+  assert.equal(approve.json.status, 'APPROVED');
   const revJe = await api(`/api/accounting/journals/${goodJe.json.id}/reverse`, {
     method: 'POST',
     token: accMgrToken,
@@ -531,6 +558,14 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
   const tb = await api('/api/accounting/trial-balance', { token: accMgrToken });
   assert.equal(tb.status, 200);
   assert.equal((tb.json.totals as { is_balanced: boolean }).is_balanced, true, 'System Trial Balance must always be balanced');
+
+  // G2: a February-only trial balance is a BALANCE snapshot — the
+  // 2026-01-01 opening JE (503,000) must be included, not dropped.
+  const febTb = await api('/api/accounting/trial-balance?startDate=2026-02-01&endDate=2026-02-28', { token: accMgrToken });
+  assert.equal(febTb.status, 200);
+  assert.equal((febTb.json.totals as { total_debit: number }).total_debit, 503000, 'February TB must include the opening balances');
+  assert.equal((febTb.json.totals as { total_credit: number }).total_credit, 503000);
+  assert.equal((febTb.json.totals as { is_balanced: boolean }).is_balanced, true);
 
   // Inventory: negative stock blocked, PO receive works
   const negRes = await api('/api/inventory/movements', {
@@ -562,12 +597,27 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
   });
   assert.equal(trRes.status, 200);
 
+  // Cash Transfer & Reconciliation — G3: a counted variance posts a
+  // balanced journal and moves the box/container balance; it no longer
+  // vanishes into a variance row.
+  const boxesBefore = await api('/api/cash/boxes', { token: treasToken });
+  const box1Before = (boxesBefore.json.boxes as Array<{ id: number; current_balance: number }>).find((b) => b.id === 1)!;
   const recCash = await api('/api/cash/reconcile', {
     method: 'POST',
     token: treasToken,
-    body: { cashBoxId: 1, reconcileType: 'CASH_COUNT', actualBalance: 100500, statementRef: 'SHIFT-CLOSE' }
+    body: { cashBoxId: 1, reconcileType: 'CASH_COUNT', actualBalance: box1Before.current_balance - 100, statementRef: 'SHIFT-CLOSE' }
   });
   assert.equal(recCash.status, 201);
+  assert.equal(recCash.json.variance, -100);
+  assert.ok(recCash.json.journalEntryId, 'a shortage must post a journal entry');
+  const boxesAfter = await api('/api/cash/boxes', { token: treasToken });
+  assert.equal(
+    (boxesAfter.json.boxes as Array<{ id: number; current_balance: number }>).find((b) => b.id === 1)!.current_balance,
+    box1Before.current_balance - 100,
+    'box balance must move by exactly the variance'
+  );
+  const tbAfterRec = await api('/api/accounting/trial-balance', { token: accMgrToken });
+  assert.equal((tbAfterRec.json.totals as { is_balanced: boolean }).is_balanced, true, 'TB must stay balanced after the variance posting');
 
   // Reports & Excel (.xlsx) export
   const repRes = await api('/api/reports/summary', { token: accMgrToken });
