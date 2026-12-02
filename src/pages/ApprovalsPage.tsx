@@ -74,7 +74,8 @@ const QUEUE_OF: Record<string, Exclude<QueueKey, 'all'>> = {
   INVOICE_VOID: 'cancellations',
   RATE_OVERRIDE: 'rate',
   CASH_ADJUSTMENT: 'other',
-  INVENTORY_ADJUSTMENT: 'other'
+  INVENTORY_ADJUSTMENT: 'other',
+  MANUAL_JOURNAL: 'other'
 };
 
 const QUEUE_META: { key: QueueKey; icon: React.ReactNode; ar: string; en: string }[] = [
@@ -97,7 +98,8 @@ const TYPE_LABEL: Record<string, { ar: string; en: string }> = {
   RATE_OVERRIDE: { ar: 'تجاوز سعر الغرفة', en: 'Room rate override' },
   CASH_ADJUSTMENT: { ar: 'تسوية خزنة', en: 'Cash box adjustment' },
   INVENTORY_ADJUSTMENT: { ar: 'تسوية مخزون', en: 'Inventory adjustment' },
-  BOOKING_CANCEL_FEE: { ar: 'رسوم إلغاء حجز', en: 'Booking cancellation fee' }
+  BOOKING_CANCEL_FEE: { ar: 'رسوم إلغاء حجز', en: 'Booking cancellation fee' },
+  MANUAL_JOURNAL: { ar: 'قيد يومية يدوي', en: 'Manual journal' }
 };
 
 const METHOD_LABEL: Record<string, string> = {
