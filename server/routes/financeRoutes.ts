@@ -20,8 +20,14 @@ import {
   applyContainerDelta,
   assertContainerCurrency,
   containerLiveBalance,
+  getBoxIdByDepartment,
   getContainerOrThrow,
+  getContainerPortions,
+  getDefaultContainerForBox,
+  getPortionBalance,
   resolveCashTarget,
+  resolvePortionBoxId,
+  type ContainerPortion,
   type ContainerRow
 } from '../services/cashContainerService.ts';
 import { getEnabledPaymentMethods } from '../services/settingsService.ts';
@@ -242,10 +248,13 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
   }
   // The user picks a CONTAINER, never a cash box: the box is derived
-  // from the container (primary_box_id). Old callers that still send
+  // from the container (primary_box_id) — except booking payments,
+  // which are front-desk events and always land in the reception
+  // (FD) box's portion of the container (migration 023). An explicit
+  // client cashBoxId still wins. Old callers that still send
   // cashBoxId keep working — the box's default (mirror) container is
   // resolved for them.
-  const target = resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId });
+  const target = resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (b.bookingId ? getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
   if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
   const container = target.container;
   const cb = target.box;
@@ -712,6 +721,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
         boxTxType: 'RECEIPT',
         description: `تسوية بطاقة ${p.payment_number}`,
         journalEntryId: je.id,
+        boxId: bankBox.id,
         userId: req.user!.id,
         referenceType: 'GATEWAY_SETTLEMENT',
         referenceId: String(p.id)
@@ -1763,7 +1773,11 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
 financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { fromBoxId, toBoxId, amount, notes } = req.body || {};
+    // fromBoxId/toBoxId are the canonical names; fromCashBoxId /
+    // toCashBoxId are accepted as aliases (same meaning).
+    const fromBoxId = (req.body || {}).fromBoxId ?? (req.body || {}).fromCashBoxId;
+    const toBoxId = (req.body || {}).toBoxId ?? (req.body || {}).toCashBoxId;
+    const { amount, notes } = req.body || {};
     const amt = roundMoney(Number(amount || 0));
     // Number() both sides: "5" vs 5 used to bypass the same-box check
     // (strict ===), then the second write overwrote the first and the
@@ -1791,6 +1805,19 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     if (fromBox.current_balance < amt) {
       throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${fromBox.name_ar}`, 409);
     }
+    // Portion-allocated transfer (migration 023): the money leaves the
+    // from-box's DEFAULT container's portion in that box and lands in
+    // the to-box's default container's portion in that box. The
+    // sufficiency check is against that portion, not the box total —
+    // a box total can hide money that sits in another container's
+    // portion. (POST /api/cash/transfer has no UI caller today — the
+    // Cash page transfer moves containers, not boxes — so this is an
+    // API/admin flow.)
+    const fromContainer = getDefaultContainerForBox(db, pid, fromBox.id);
+    const toContainer = getDefaultContainerForBox(db, pid, toBox.id);
+    if (!fromContainer || !toContainer) throw new AccountingError('CASH_CONTAINER_MISSING', 'إحدى الخزنتين بلا حاوية افتراضية للتحويل', 409);
+    const fromPortion = getPortionBalance(db, pid, fromContainer.id, fromBox.id);
+    if (fromPortion < amt) throw new AccountingError('INSUFFICIENT_CASH', `الرصيد في ${fromContainer.name_ar} بخزنة ${fromBox.name_ar} غير كافٍ (${fromPortion})`, 409);
 
     const je = postJournalEntry(db, {
       propertyId: pid,
@@ -1804,20 +1831,14 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
       ]
     });
 
-    const newFrom = roundMoney(fromBox.current_balance - amt);
-    const newTo = roundMoney(toBox.current_balance + amt);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newFrom, fromBox.id);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newTo, toBox.id);
-
-    db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'TRANSFER_OUT', ?, ?, ?, ?, ?, ?)`
-    ).run(pid, fromBox.id, amt, -amt, newFrom, `تحويل إلى ${toBox.name_ar}`, je.id, req.user!.id);
-
-    db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'TRANSFER_IN', ?, ?, ?, ?, ?, ?)`
-    ).run(pid, toBox.id, amt, amt, newTo, `تحويل من ${fromBox.name_ar}`, je.id, req.user!.id);
+    // applyContainerDelta maintains the portion balances, the
+    // container totals and the box balances (plus the box-tx rows) —
+    // no direct box updates, so box totals can no longer diverge
+    // from portion sums.
+    applyContainerDelta(db, pid, fromContainer, -amt, { txType: 'TRANSFER_OUT', boxTxType: 'TRANSFER_OUT', description: `تحويل إلى ${toBox.name_ar}`, journalEntryId: je.id, boxId: fromBox.id, counterContainerId: toContainer.id, userId: req.user!.id });
+    applyContainerDelta(db, pid, toContainer, amt, { txType: 'TRANSFER_IN', boxTxType: 'TRANSFER_IN', description: `تحويل من ${fromBox.name_ar}`, journalEntryId: je.id, boxId: toBox.id, counterContainerId: fromContainer.id, userId: req.user!.id });
+    const newFrom = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
+    const newTo = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
 
     return { body: { ok: true, fromBalance: newFrom, toBalance: newTo, journalEntryId: je.id } };
   });
@@ -1883,6 +1904,9 @@ type EnrichedContainer = ContainerRow & {
   balance_base: number;
   fx_unconverted: number;
   boxes: Array<{ box_id: number; box_code: string; box_name_ar: string; is_primary: number }>;
+  /** Per-box portions (migration 023). balance/total = sum of portions. */
+  portions: ContainerPortion[];
+  total: number;
 };
 
 function getContainerBoxes(db: DatabaseSync, propertyId: number, containerId: number, primaryBoxId: number | null) {
@@ -1907,15 +1931,16 @@ function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContain
     )
     .all(propertyId) as ContainerRow[];
   return rows.map((c) => {
-    // Mirror containers follow their primary box live; every other
-    // container keeps its own stored balance.
-    let balance = roundMoney(c.current_balance);
-    if (c.is_mirror && c.primary_box_id) {
-      const box = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(c.primary_box_id, propertyId) as
-        | { current_balance: number }
-        | undefined;
-      if (box) balance = roundMoney(box.current_balance);
-    }
+    // Migration 023: the container total is the sum of its per-box
+    // portions (cash_box_containers.balance). The old mirror rule
+    // (read the primary box's balance) is retired: the box balance
+    // is now the box's OWN total, which for a shared container is
+    // not the container total. A container with no links falls back
+    // to its stored current_balance.
+    const portions = getContainerPortions(db, propertyId, c.id);
+    let balance = portions.length > 0
+      ? roundMoney(portions.reduce((s, p) => s + p.balance, 0))
+      : roundMoney(c.current_balance);
     let balanceBase = balance;
     let fxUnconverted = 0;
     if (c.currency && c.currency.toUpperCase() !== base.toUpperCase()) {
@@ -1926,9 +1951,11 @@ function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContain
     return {
       ...c,
       balance,
+      total: balance,
       balance_base: balanceBase,
       fx_unconverted: fxUnconverted,
-      boxes: getContainerBoxes(db, propertyId, c.id, c.primary_box_id)
+      boxes: getContainerBoxes(db, propertyId, c.id, c.primary_box_id),
+      portions
     };
   });
 }
@@ -1949,25 +1976,31 @@ export function computeContainerTotals(containers: EnrichedContainer[], baseCurr
   for (const c of active) {
     byCurrencyMap.set(c.currency, roundMoney((byCurrencyMap.get(c.currency) || 0) + c.balance));
   }
-  // Per-box view: a box total = the sum of its linked containers
-  // (a shared container shows under every linked box, flagged مشترك —
-  // the box totals therefore overlap by design and must NOT be summed
-  // to reach the grand total; the grand total counts each container once).
+  // Per-box view (migration 023): a box total = the sum of its
+  // linked containers' PORTIONS in that box — opening a box shows
+  // only its portion, never another box's money. The portions
+  // partition each container's total, so the box totals add up to
+  // the grand total (each container counted once across boxes) —
+  // unlike the old view, where a shared container's FULL balance
+  // appeared under every linked box and the box totals overlapped
+  // by design. by_box[].containers[].balance is the PORTION balance
+  // for that box, not the container total.
   const boxMap = new Map<number, { box_id: number; box_code: string; box_name_ar: string; containers: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>();
   for (const c of active) {
-    for (const b of c.boxes) {
-      const entry = boxMap.get(b.box_id) || {
-        box_id: b.box_id, box_code: b.box_code, box_name_ar: b.box_name_ar,
+    const rate = c.balance !== 0 ? c.balance_base / c.balance : 0;
+    for (const p of c.portions) {
+      const entry = boxMap.get(p.box_id) || {
+        box_id: p.box_id, box_code: p.box_code, box_name_ar: p.box_name_ar,
         containers: [] as Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>,
         totals_by_currency: [] as Array<{ currency: string; total: number }>,
         total_base: 0
       };
-      entry.containers.push({ container_id: c.id, code: c.code, name_ar: c.name_ar, kind: c.kind, currency: c.currency, balance: c.balance, is_shared: c.is_shared });
+      entry.containers.push({ container_id: c.id, code: c.code, name_ar: c.name_ar, kind: c.kind, currency: c.currency, balance: p.balance, is_shared: c.is_shared });
       const tc = entry.totals_by_currency.find((t) => t.currency === c.currency);
-      if (tc) tc.total = roundMoney(tc.total + c.balance);
-      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(c.balance) });
-      entry.total_base = roundMoney(entry.total_base + c.balance_base);
-      boxMap.set(b.box_id, entry);
+      if (tc) tc.total = roundMoney(tc.total + p.balance);
+      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(p.balance) });
+      entry.total_base = roundMoney(entry.total_base + roundMoney(p.balance * rate));
+      boxMap.set(p.box_id, entry);
     }
   }
   return {
@@ -1976,8 +2009,8 @@ export function computeContainerTotals(containers: EnrichedContainer[], baseCurr
     fx_unconverted_container_ids: active.filter((c) => c.fx_unconverted).map((c) => c.id),
     by_container: active.map((c) => ({
       container_id: c.id, code: c.code, name_ar: c.name_ar, kind: c.kind, currency: c.currency,
-      balance: c.balance, balance_base: c.balance_base, is_shared: c.is_shared, is_mirror: c.is_mirror,
-      boxes: c.boxes
+      balance: c.balance, total: c.balance, balance_base: c.balance_base, is_shared: c.is_shared, is_mirror: c.is_mirror,
+      boxes: c.boxes, portions: c.portions
     })),
     by_kind: [...byKindMap.values()].sort((a, b) => `${a.kind}${a.currency}`.localeCompare(`${b.kind}${b.currency}`)),
     by_currency: [...byCurrencyMap.entries()].map(([currency, total]) => ({ currency, total })).sort((a, b) => a.currency.localeCompare(b.currency)),
@@ -2055,9 +2088,14 @@ financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'
 //     container is listed in fx_unconverted_container_ids and excluded
 //     from the base total — never added 1:1.
 //   - the shared container is counted ONCE in the grand total; the
-//     per-box view lists it under every linked box (overlapping by
-//     design, like the live totals) and must NOT be summed to reach
-//     the grand total.
+//     per-box view lists each container's PORTION in that box
+//     (migration 023), so the box totals partition the grand total
+//     instead of overlapping.
+//   - the portions are derived from movement history per
+//     (container, box) plus the migration-021 merge-JE credit
+//     allocation, with any unattributable difference absorbed by the
+//     primary box's portion (residual rule, computed as-of) — the
+//     same derivation as migration 023's backfill.
 // No data changes: no writes of any kind in this handler.
 financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
   const db = getDb();
@@ -2070,6 +2108,56 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
   }
   const atIso = atDate.toISOString();
   const atSqlite = atIso.slice(0, 19).replace('T', ' ');
+  const atDay = atIso.slice(0, 10);
+
+  // Migration 023 — the migration-021 merge journal, as of `at`:
+  // JE-MERGE-021 (reference MERGE-CASH-021). Its CREDIT lines are
+  // the true per-box split of the merged money (the merge ADJUSTMENT
+  // container rows were all logged against the buffet box, so
+  // history alone would misattribute them). The allocation only
+  // applies at/after the JE's entry_date — before the merge the
+  // money sat in its original boxes/containers. The JE's DEBIT line
+  // is the reclass receiving side (the shared container's own GL
+  // account), never a portion. (Note: the merge ADJUSTMENT rows
+  // carry no journal_entry_id, so they are identified by tx_type +
+  // the 'migration 021' marker in their description.)
+  let mergeJeId: number | null = null;
+  const mergeAllocByContainer = new Map<number, Map<number, number>>();
+  const mergeJe = db
+    .prepare(
+      `SELECT id, entry_date FROM journal_entries
+       WHERE property_id = ? AND (reference_number = 'MERGE-CASH-021' OR entry_number = 'JE-MERGE-021')
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(pid) as { id: number; entry_date: string } | undefined;
+  if (mergeJe && String(mergeJe.entry_date || '') <= atDay) {
+    mergeJeId = Number(mergeJe.id);
+    const mLines = db
+      .prepare(
+        `SELECT jl.account_id, jl.debit, jl.credit FROM journal_lines jl WHERE jl.journal_entry_id = ?`
+      )
+      .all(mergeJeId) as Array<{ account_id: number; debit: number; credit: number }>;
+    const debitAccounts = new Set(mLines.filter((l) => Number(l.debit) > 0).map((l) => l.account_id));
+    const mergedContainer = debitAccounts.size > 0
+      ? (db.prepare(`SELECT id FROM cash_containers WHERE property_id = ? AND account_id IN (${[...debitAccounts].map(() => '?').join(',')}) LIMIT 1`).get(pid, ...[...debitAccounts]) as { id: number } | undefined)
+      : undefined;
+    if (mergedContainer) {
+      const boxByAccount = new Map<number, number>();
+      for (const b of db.prepare('SELECT id, account_id FROM cash_boxes WHERE property_id = ?').all(pid) as Array<{ id: number; account_id: number }>) {
+        boxByAccount.set(b.account_id, b.id);
+      }
+      const alloc = new Map<number, number>();
+      for (const line of mLines) {
+        if (Number(line.credit) <= 0) continue;
+        const boxId = boxByAccount.get(line.account_id);
+        if (!boxId) continue;
+        const linked = db.prepare('SELECT 1 FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?').get(pid, mergedContainer.id, boxId);
+        if (!linked) continue;
+        alloc.set(boxId, roundMoney((alloc.get(boxId) || 0) + Number(line.credit)));
+      }
+      mergeAllocByContainer.set(mergedContainer.id, alloc);
+    }
+  }
 
   const rateAsOf = (
     from: string,
@@ -2126,9 +2214,11 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
     const balance = roundMoney(last ? last.balance_after : c.opening_balance);
     let balanceBase = balance;
     let fxNote = '';
+    let fxRate: { rate: number } | null = null;
     if (c.currency.toUpperCase() !== base.toUpperCase()) {
       const r = rateAsOf(c.currency, base);
       if (r) {
+        fxRate = r;
         balanceBase = roundMoney(balance * r.rate);
         fxNote = r.asof === 'latest' ? 'latest-rate' : '';
         if (r.asof === 'latest') fxRateAsof = 'latest';
@@ -2140,6 +2230,44 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
     }
     grandTotalBase = roundMoney(grandTotalBase + balanceBase);
     byCurrencyMap.set(c.currency, roundMoney((byCurrencyMap.get(c.currency) || 0) + balance));
+    // Migration 023 — as-of portions for this container: opening
+    // allocation + signed movements for that (container, box) up to
+    // `at`, excluding the migration-021 merge ADJUSTMENT rows, plus
+    // the merge-JE credit allocation when the JE existed by `at`.
+    // The residual is computed as-of: the primary box's portion
+    // absorbs the difference between the container's as-of total
+    // and the sum of the derived as-of portions (this also covers
+    // movements whose cash_box_id is NULL or points at a box that
+    // no longer exists).
+    const alloc = mergeAllocByContainer.get(c.id) || new Map<number, number>();
+    const portions: Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number; balance_base: number }> = [];
+    for (const p of c.portions) {
+      const sumRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(signed_amount), 0) AS s
+           FROM cash_container_transactions
+           WHERE property_id = ? AND container_id = ? AND cash_box_id = ? AND datetime(created_at) <= datetime(?)
+             AND NOT (tx_type = 'ADJUSTMENT' AND (description LIKE '%migration 021%' ${mergeJeId ? 'OR journal_entry_id = ?' : ''}))`
+        )
+        .get(pid, c.id, p.box_id, atSqlite, ...(mergeJeId ? [mergeJeId] : [])) as { s: number };
+      const portionBalance = roundMoney(sumRow.s + (alloc.get(p.box_id) || 0));
+      portions.push({
+        box_id: p.box_id,
+        box_code: p.box_code,
+        box_name_ar: p.box_name_ar,
+        balance: portionBalance,
+        balance_base: fxRate ? roundMoney(portionBalance * fxRate.rate) : portionBalance
+      });
+    }
+    if (portions.length > 0) {
+      const derivedSum = roundMoney(portions.reduce((s, p) => s + p.balance, 0));
+      const residual = roundMoney(balance - derivedSum);
+      if (residual !== 0) {
+        const primary = portions.find((p) => p.box_id === c.primary_box_id) || portions[0];
+        primary.balance = roundMoney(primary.balance + residual);
+        primary.balance_base = fxRate ? roundMoney(primary.balance * fxRate.rate) : primary.balance;
+      }
+    }
     byContainer.push({
       container_id: c.id,
       code: c.code,
@@ -2151,27 +2279,33 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
       is_shared: c.is_shared,
       is_mirror: c.is_mirror,
       fx_note: fxNote,
-      boxes: c.boxes
+      boxes: c.boxes,
+      portions: portions.map((p) => ({ box_id: p.box_id, box_code: p.box_code, box_name_ar: p.box_name_ar, balance: p.balance, balance_base: p.balance_base }))
     });
   }
   if (fxUnconverted.length === containers.filter((c) => c.currency.toUpperCase() !== base.toUpperCase()).length && fxUnconverted.length > 0) {
     fxRateAsof = 'none';
   }
-  // Per-box view (same overlapping semantics as the live totals: a
-  // shared container appears under every linked box).
+  // Per-box view (migration 023): a box shows the PORTIONS of the
+  // containers linked to it as of `at` — not each container's full
+  // balance. The portions partition the container totals, so the
+  // box totals add up to the grand total.
   const boxMap = new Map<number, { box_id: number; box_code: string; box_name_ar: string; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>();
   for (const c of byContainer) {
-    for (const b of c.boxes) {
-      const entry = boxMap.get(b.box_id) || {
-        box_id: b.box_id, box_code: b.box_code, box_name_ar: b.box_name_ar,
+    for (const p of (c as { portions: Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number; balance_base: number }> }).portions) {
+      const entry = boxMap.get(p.box_id) || {
+        box_id: p.box_id, box_code: p.box_code, box_name_ar: p.box_name_ar,
         totals_by_currency: [] as Array<{ currency: string; total: number }>,
         total_base: 0
       };
       const tc = entry.totals_by_currency.find((t) => t.currency === c.currency);
-      if (tc) tc.total = roundMoney(tc.total + c.balance);
-      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(c.balance) });
-      entry.total_base = roundMoney(entry.total_base + c.balance_base);
-      boxMap.set(b.box_id, entry);
+      if (tc) tc.total = roundMoney(tc.total + p.balance);
+      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(p.balance) });
+      // A foreign-currency container with no rate at `at` is
+      // excluded from base totals (never 1:1) — same as its
+      // container-level balance_base of 0.
+      entry.total_base = roundMoney(entry.total_base + (c.fx_note === 'no-rate' ? 0 : p.balance_base));
+      boxMap.set(p.box_id, entry);
     }
   }
   const currentTotals = computeContainerTotals(enrichContainers(db, pid), base);
@@ -2305,7 +2439,11 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
     ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared ? 1 : 0);
     const containerId = Number(ins.lastInsertRowid);
     for (const box of boxes) {
-      db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(pid, box.id, containerId);
+      // Migration 023: the opening money physically sits in the
+      // first linked box — that link carries the opening portion,
+      // the other links start at 0.
+      db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, ?)')
+        .run(pid, box.id, containerId, box.id === boxes[0].id ? opening : 0);
     }
 
     let journalEntryId: number | null = null;
@@ -2404,7 +2542,7 @@ financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('
       | { id: number; name_ar: string }
       | undefined;
     if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
-    db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(pid, box.id, containerId);
+    db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0)').run(pid, box.id, containerId);
     const links = db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
     const isShared = links.cnt > 1 ? 1 : c.is_shared;
     db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(isShared, containerId);
@@ -2439,6 +2577,14 @@ financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission
     if (c.primary_box_id && Number(boxId) === c.primary_box_id) {
       throw new AccountingError('VALIDATION_ERROR', 'لا يمكن فك ربط الخزنة الأساسية للحاوية (الخزنة التي تعكس رصيدها) — انقل الرصيد أولًا', 409);
     }
+    // Migration 023: unlinking a box that still holds a portion of
+    // this container would make that money vanish from the totals —
+    // move the portion out first (transfer / withdraw from that
+    // box's portion).
+    const portion = getPortionBalance(db, pid, containerId, Number(boxId));
+    if (portion !== 0) {
+      throw new AccountingError('NON_ZERO_PORTION', `لا يمكن فك ربط هذه الخزنة عن الحاوية — ما زال فيها ${portion} ${c.currency} من رصيد الحاوية، انقل الرصيد أولًا`, 409);
+    }
     const box = db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
       | { id: number; name_ar: string }
       | undefined;
@@ -2462,11 +2608,26 @@ financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission
 });
 
 // ===== CASH CONTAINERS — MONEY MOVEMENTS =====
+/**
+ * Optional explicit box for a container movement (migration 023):
+ * accepts `cashBoxId` or `cash_box_id` in the request body. When
+ * given, the movement lands in THAT box's portion of the container
+ * (the link is auto-created by applyContainerDelta when missing);
+ * when absent, the container's primary box portion is used.
+ * Returns null when no box was given.
+ */
+function cashBoxIdFromBody(b: Record<string, unknown>): number | null {
+  const v = b.cashBoxId ?? b.cash_box_id;
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const c = getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, notes } = (req.body || {}) as { amount?: number; notes?: string };
+    const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون أكبر من صفر');
     const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
@@ -2487,6 +2648,7 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       boxTxType: 'DEPOSIT',
       description: `إيداع من المالك${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
+      boxId,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -2500,7 +2662,8 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       messageAr: `تم إيداع ${amt} ${c.currency} في حاوية ${c.name_ar} — الرصيد الآن ${after} ${c.currency}`,
       after: { amount: amt, balanceAfter: after, journalEntryId: je.id }
     });
-    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
@@ -2509,6 +2672,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
     const pid = req.user!.propertyId;
     const c = getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: number; counterAccountId?: number; notes?: string };
+    const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر');
     if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
@@ -2536,6 +2700,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       boxTxType: 'WITHDRAWAL',
       description: `سحب إلى ${counter.name_ar}${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
+      boxId,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -2549,7 +2714,8 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       messageAr: `تم سحب ${amt} ${c.currency} من حاوية ${c.name_ar} إلى ${counter.name_ar} — الرصيد الآن ${after} ${c.currency}`,
       after: { amount: amt, counterAccountId: counter.id, balanceAfter: after, journalEntryId: je.id }
     });
-    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
@@ -2559,6 +2725,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
     const pid = req.user!.propertyId;
     const c = getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, recipient, reason } = (req.body || {}) as { amount?: number; recipient?: string; reason?: string };
+    const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون أكبر من صفر');
     const who = String(recipient || '').trim();
@@ -2583,6 +2750,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       boxTxType: 'WITHDRAWAL',
       description: `سحب أرباح للمالك ${who} — ${why}`,
       journalEntryId: je.id,
+      boxId,
       userId: req.user!.id
     });
     writeArabicAuditLog(db, {
@@ -2597,7 +2765,8 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       reason: why,
       after: { amount: amt, recipient: who, balanceAfter: after, journalEntryId: je.id }
     });
-    return { body: { ok: true, balance: after, journalEntryId: je.id } };
+    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
@@ -2608,6 +2777,16 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     const { fromContainerId, toContainerId, amount, notes, fxRate } = (req.body || {}) as {
       fromContainerId?: number; toContainerId?: number; amount?: number; notes?: string; fxRate?: number;
     };
+    // Optional explicit portion boxes (migration 023): the money
+    // leaves the FROM container's portion in fromCashBoxId and lands
+    // in the TO container's portion in toCashBoxId.
+    const optBox = (v: unknown): number | null => {
+      const n = Number(v);
+      return v !== undefined && v !== null && v !== '' && Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const rb = req.body as Record<string, unknown>;
+    const fromBoxId = optBox(rb.fromCashBoxId ?? rb.from_cash_box_id);
+    const toBoxId = optBox(rb.toCashBoxId ?? rb.to_cash_box_id);
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0 || Number(fromContainerId) === Number(toContainerId)) {
       throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
@@ -2659,6 +2838,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       description: `تحويل إلى حاوية ${to.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
       counterContainerId: to.id,
+      boxId: fromBoxId,
       fxRate: fx?.rate ?? null,
       fxSource: fx?.source || '',
       amountConverted: fx ? converted : null,
@@ -2670,6 +2850,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       description: `تحويل من حاوية ${from.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
       counterContainerId: from.id,
+      boxId: toBoxId,
       fxRate: fx?.rate ?? null,
       fxSource: fx?.source || '',
       amountConverted: fx ? amt : null,
@@ -2687,6 +2868,6 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       messageAr: `تم تحويل ${amt} ${from.currency} من حاوية ${from.name_ar} إلى حاوية ${to.name_ar}${fx ? ` = ${converted} ${to.currency} (سعر ${fx.rate})` : ''} — رصيد المصدر الآن ${fromAfter} ${from.currency} ورصيد المستلم ${toAfter} ${to.currency}`,
       after: { fromContainerId: from.id, toContainerId: to.id, amount: amt, converted, fxRate: fx?.rate ?? null, fromBalanceAfter: fromAfter, toBalanceAfter: toAfter, journalEntryId: je.id }
     });
-    return { body: { ok: true, fromBalance: fromAfter, toBalance: toAfter, converted, fxRate: fx?.rate ?? null, journalEntryId: je.id } };
+    return { body: { ok: true, fromBalance: fromAfter, toBalance: toAfter, converted, fxRate: fx?.rate ?? null, journalEntryId: je.id, fromBoxId: resolvePortionBoxId(db, pid, from, fromBoxId), toBoxId: resolvePortionBoxId(db, pid, to, toBoxId) } };
   });
 });
