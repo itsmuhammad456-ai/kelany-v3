@@ -68,6 +68,7 @@ export const HomePage: React.FC<{
   const [empCount, setEmpCount] = useState<number | null>(null);
   const [usersCount, setUsersCount] = useState<number | null>(null);
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
+  const [containersCount, setContainersCount] = useState<{ total: number; shared: number } | null>(null);
   const [offlineOpen, setOfflineOpen] = useState(false);
 
   useEffect(() => {
@@ -85,6 +86,10 @@ export const HomePage: React.FC<{
     apiFetch<{ guests: Array<unknown> }>('/api/guests?q=')
       .then((r) => setGuestsCount(r.guests?.length ?? null))
       .catch(() => setGuestsCount(null));
+    // Containers count for the Containers Management card.
+    apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')
+      .then((r) => setContainersCount({ total: r.containers?.length ?? 0, shared: (r.containers || []).filter((c) => c.is_shared === 1).length }))
+      .catch(() => setContainersCount(null));
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -111,6 +116,7 @@ export const HomePage: React.FC<{
       cards: [
         { key: 'accounting', route: 'accounting', icon: Calculator, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'accounting.view', titleAr: 'المحاسبة', titleEn: 'Accounting', value: fmtMoney(d?.revenueMonth || 0, cur), subAr: 'إيراد الشهر', subEn: 'Revenue this month' },
         { key: 'cash', route: 'cash', icon: Wallet, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'cash.view', titleAr: 'الخزائن والبنوك', titleEn: 'Cash & Banks', value: fmtMoney(d?.cashTotal || 0, cur), subAr: 'إجمالي الخزن والحاويات', subEn: 'Cash & containers total' },
+        { key: 'containers', route: 'containers', icon: Boxes, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: 'cash.view', titleAr: 'إدارة الحاويات', titleEn: 'Containers Management', value: containersCount === null ? '—' : String(containersCount.total), subAr: containersCount ? `حاوية • ${containersCount.shared} مشتركة` : 'إدارة وربط الحاويات', subEn: containersCount ? `${containersCount.total} containers • ${containersCount.shared} shared` : 'Manage & link containers' },
         { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
         { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: 'قيمة المخزون', subEn: 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]
