@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   X, BedDouble, User, CreditCard, History, FileText, LogIn, LogOut,
-  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell
+  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell, ScanText
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
+import { OcrScanModal } from '../OcrScanModal';
 import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow, type StaySummary } from './BookingCard';
 import type { ServicesSummary } from './MultiCurrencyPaymentModal';
 
@@ -99,6 +100,13 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   const canEdit = perms.has('reservations.edit');
   const canCancel = perms.has('reservations.cancel');
   const canPay = perms.has('payments.record');
+  const canScanId = perms.has('ocr.scan');
+  // Track 4 OCR (WP-6): scan an ID/passport for this booking's primary guest.
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrReloadKey, setOcrReloadKey] = useState(0);
+  const primaryGuestId = data?.stays
+    .flatMap((s) => s.guests || [])
+    .find((g) => g.is_primary === 1)?.id ?? null;
 
   useEffect(() => {
     if (!bookingId) { setData(null); setServices(null); setAuditLogs([]); return; }
@@ -120,7 +128,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
     apiFetch<any>(`/api/channels/bookings/${bookingId}/money`)
       .then(setChannelMoney)
       .catch(() => setChannelMoney(null));
-  }, [bookingId, refreshKey]);
+  }, [bookingId, refreshKey, ocrReloadKey]);
 
   if (!bookingId) return null;
 
@@ -172,6 +180,11 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                 {canEdit && onOpenEdit && data.booking.status !== 'CANCELLED' && (
                   <button onClick={() => { const b = asBookingRow(); if (b) onOpenEdit(b); }} className="btn-xs bg-blue-600 text-white flex items-center gap-1">
                     <PenLine className="w-3.5 h-3.5" /> {ar ? 'تعديل الحجز' : 'Edit Booking'}
+                  </button>
+                )}
+                {canScanId && data.booking.status !== 'CANCELLED' && (
+                  <button onClick={() => setOcrOpen(true)} className="btn-xs bg-amber-500 text-slate-950 flex items-center gap-1">
+                    <ScanText className="w-3.5 h-3.5" /> {ar ? 'مسح بطاقة' : 'Scan ID'}
                   </button>
                 )}
                 <button onClick={() => { const b = asBookingRow(); if (b) onPrint(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
@@ -607,6 +620,19 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Track 4 OCR (WP-6): popup modal above the drawer (z-70 > drawer z-50). */}
+      {ocrOpen && (
+        <OcrScanModal
+          open={ocrOpen}
+          lang={lang}
+          user={user}
+          bookingId={bookingId}
+          guestId={primaryGuestId}
+          onClose={() => setOcrOpen(false)}
+          onLinked={() => { setOcrReloadKey((k) => k + 1); }}
+        />
+      )}
     </div>
   );
 };
