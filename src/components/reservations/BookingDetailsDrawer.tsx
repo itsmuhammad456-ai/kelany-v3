@@ -233,6 +233,36 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                     </div>
                   </div>
 
+                  {/* Track 1 P0 — money exceptions, each its own line, only
+                      when it exists (same rules as the booking card). */}
+                  {data.financials.legacyFxUnknown && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-700 dark:text-amber-300 font-bold">
+                      {ar
+                        ? `⚠ لا يوجد سعر صرف لتحويل دفعة قديمة (${(data.financials.legacyFxCurrencies || []).join('، ') || 'عملة أجنبية'}) — لم تُحتسب في المدفوع، والمتبقي قد يكون أعلى من الحقيقي`
+                        : `⚠ No exchange rate for a legacy payment (${(data.financials.legacyFxCurrencies || []).join(', ') || 'foreign currency'}) — not counted in Paid, so Due may be overstated`}
+                    </div>
+                  )}
+                  {data.financials.approvedAwaitingGateway > 0 && (
+                    <div className="text-[11px] text-sky-600 dark:text-sky-400 font-semibold">
+                      {ar ? `بانتظار التسوية من البوابة: ${fmtMoney(data.financials.approvedAwaitingGateway, currency)}` : `Awaiting gateway settlement: ${fmtMoney(data.financials.approvedAwaitingGateway, currency)}`}
+                    </div>
+                  )}
+                  {(data.financials.overpayment || 0) > 0 && (
+                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                      {ar ? `مدفوع زيادة: ${fmtMoney(data.financials.overpayment || 0, currency)}` : `Overpaid: ${fmtMoney(data.financials.overpayment || 0, currency)}`}
+                    </div>
+                  )}
+                  {data.financials.rejectedAmount > 0 && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                      {ar ? `مدفوعات مرفوضة: ${fmtMoney(data.financials.rejectedAmount, currency)}` : `Rejected payments: ${fmtMoney(data.financials.rejectedAmount, currency)}`}
+                    </div>
+                  )}
+                  {data.financials.pendingApprovalAmount > 0 && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                      {ar ? `بانتظار موافقة: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}` : `Pending approval: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}`}
+                    </div>
+                  )}
+
                   {/* Channel split: channel nights (paid by the channel) vs
                       direct extension nights (paid by the guest) */}
                   {channelMoney && channelMoney.channelStays && channelMoney.channelStays.length > 0 && (
