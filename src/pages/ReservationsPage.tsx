@@ -91,6 +91,13 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [commissionAmount, setCommissionAmount] = useState('');
   const [stayBusy, setStayBusy] = useState(false);
   const [stayErr, setStayErr] = useState('');
+  // Track 1 P0 — check-out with balance: manager override (explicit,
+  // reason required) + cancel-fee policy fee shown before typing.
+  const [checkoutOverride, setCheckoutOverride] = useState(false);
+  const [overrideReason, setOverrideReason] = useState('');
+  const [cancelPolicyFee, setCancelPolicyFee] = useState<number | null>(null);
+  const [stayInfo, setStayInfo] = useState('');
+  const isManagerRole = ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
 
   const loadBookings = useCallback(async () => {
     setLoading(true);
@@ -199,21 +206,39 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     setStayReason('');
     setCancelFee('');
     setStayErr('');
+    setStayInfo('');
+    setCheckoutOverride(false);
+    setOverrideReason('');
+    setCancelPolicyFee(null);
+    if (action === 'cancel') {
+      // Show the policy fee before the receptionist types anything, so
+      // a waiver below it is a visible, approval-gated choice.
+      apiFetch<{ ok: boolean; policyFee: number }>(`/api/reservations/stays/${stay.id}/cancel-policy`)
+        .then(r => setCancelPolicyFee(r.policyFee))
+        .catch(() => setCancelPolicyFee(null));
+    }
   };
 
   const executeStayAction = async () => {
     if (!stayModal) return;
     setStayBusy(true);
     setStayErr('');
+    setStayInfo('');
     try {
       const { stay, action } = stayModal;
       if (action === 'checkin') {
         await apiFetch(`/api/reservations/stays/${stay.id}/check-in`, { method: 'POST', idempotent: true, body: '{}' });
       } else if (action === 'checkout') {
-        await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' });
+        await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify({
+            ...(checkoutOverride ? { forceWithBalance: true, overrideReason } : {})
+          })
+        });
       } else if (action === 'cancel') {
         const isChannelCollected = Boolean((stayModal.booking as any).channel_id) && (stayModal.booking as any).collection_mode === 'CHANNEL_COLLECTED';
-        await apiFetch(`/api/reservations/stays/${stay.id}/cancel`, {
+        const res = await apiFetch<{ ok: boolean; approvalRequired?: boolean; approvalRequestNumber?: string; policyFee?: number; requestedFee?: number; waivedAmount?: number; message?: string }>(`/api/reservations/stays/${stay.id}/cancel`, {
           method: 'POST',
           body: JSON.stringify({
             reason: stayReason || 'Cancelled by user',
@@ -224,6 +249,16 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
             } : {})
           })
         });
+        // Waiver below the policy fee: the server did NOT cancel — it
+        // sent a manager approval request. Keep the modal open with the
+        // confirmation so the receptionist knows the stay is still live.
+        if (res.approvalRequired) {
+          setStayInfo(ar
+            ? `تم إرسال طلب اعتماد للمدير (${res.approvalRequestNumber}) — الإعفاء من ${fmtMoney(res.policyFee ?? 0, cur)} إلى ${fmtMoney(res.requestedFee ?? 0, cur)}. الإقامة لم تُلغَ بعد، وستُلغى عند اعتماد المدير.`
+            : `Sent to the manager for approval (${res.approvalRequestNumber}) — waiving the fee from ${fmtMoney(res.policyFee ?? 0, cur)} to ${fmtMoney(res.requestedFee ?? 0, cur)}. The stay was NOT cancelled yet; it cancels when the manager approves.`);
+          setStayBusy(false);
+          return;
+        }
       } else if (action === 'edit') {
         await apiFetch(`/api/reservations/stays/${stay.id}`, {
           method: 'PATCH',
@@ -538,6 +573,16 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
             {stayErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 font-semibold">{stayErr}</div>}
 
+            {stayInfo && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-700 font-semibold">{stayInfo}</div>}
+
+            {stayModal.action === 'cancel' && cancelPolicyFee !== null && (
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
+                {ar
+                  ? `رسوم الإلغاء حسب السياسة: ${fmtMoney(cancelPolicyFee, cur)}${cancelFee !== '' && Number(cancelFee) < cancelPolicyFee ? ' — المبلغ المدخل أقل من السياسة، وسيُرسل لاعتماد المدير ولن تُلغى الإقامة حتى يعتمد.' : ''}`
+                  : `Policy cancellation fee: ${fmtMoney(cancelPolicyFee, cur)}${cancelFee !== '' && Number(cancelFee) < cancelPolicyFee ? ' — the entered fee is below policy; it will go to the manager for approval and the stay stays live until approved.' : ''}`}
+              </div>
+            )}
+
             {stayModal.action === 'edit' && (
               <div className="grid grid-cols-2 gap-3">
                 <div><label className="label">{ar ? 'تاريخ الوصول' : 'Check-in'}</label><input type="date" value={editIn} onChange={e => setEditIn(e.target.value)} className="input" /></div>
@@ -566,8 +611,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   {ar
-                    ? 'إذا كان الوصول اليوم أو غداً، الرسوم التلقائية = سعر ليلة واحدة، وتظهر في الفاتورة والرصيد.'
-                    : 'Auto fee is one night if check-in is today or tomorrow, and it posts to the folio and balance.'}
+                    ? 'إذا كان الوصول اليوم أو غداً، الرسوم التلقائية = سعر ليلة واحدة، وتظهر في الفاتورة والرصيد. تخفيض الرسوم عن سياسة الفندق يحتاج اعتماد مدير.'
+                    : 'Auto fee is one night if check-in is today or tomorrow, and it posts to the folio and balance. Reducing the fee below hotel policy needs a manager approval.'}
                 </p>
               </div>
             )}
@@ -603,9 +648,57 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               </div>
             )}
 
+            {/* Track 1 P0 — check-out with a balance due is blocked on the
+                server. The modal shows the exact due; a manager may
+                override explicitly, with a reason (audit-logged). */}
+            {stayModal.action === 'checkout' && (stayModal.booking.financials.balanceDue || 0) > 0.01 && (
+              <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 space-y-2">
+                <div className="font-bold text-rose-700 dark:text-rose-300">
+                  {ar
+                    ? `لا يمكن تسجيل المغادرة — يوجد رصيد مستحق ${fmtMoney(stayModal.booking.financials.balanceDue, cur)} من إجمالي ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (مدفوع ${fmtMoney(stayModal.booking.financials.approvedCollected || 0, cur)}). حصّل المبلغ أولاً.`
+                    : `Cannot check out — balance due ${fmtMoney(stayModal.booking.financials.balanceDue, cur)} of total ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (paid ${fmtMoney(stayModal.booking.financials.approvedCollected || 0, cur)}). Collect it first.`}
+                </div>
+                {isManagerRole ? (
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2 font-semibold text-rose-800 dark:text-rose-200 cursor-pointer">
+                      <input type="checkbox" checked={checkoutOverride} onChange={e => setCheckoutOverride(e.target.checked)} className="w-4 h-4 accent-rose-600" />
+                      {ar ? 'تجاوز مدير — تسجيل المغادرة رغم الرصيد المستحق (يُسجَّل في سجل التدقيق)' : 'Manager override — check out despite the balance due (recorded in the audit log)'}
+                    </label>
+                    {checkoutOverride && (
+                      <div>
+                        <label className="label">{ar ? 'سبب التجاوز (إلزامي)' : 'Override reason (required)'}</label>
+                        <input type="text" value={overrideReason} onChange={e => setOverrideReason(e.target.value)} placeholder={ar ? 'مثال: الضيف سيدفع بالتحويل غداً' : 'e.g. guest will pay by transfer tomorrow'} className="input" />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="font-semibold text-rose-800 dark:text-rose-200">
+                    {ar ? 'التجاوز للمدير فقط — اطلب من مدير الاستقبال أو مدير الفندق.' : 'Override is manager-only — ask the Front Desk Manager or Hotel Manager.'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {stayModal.action === 'checkout' && (stayModal.booking.financials.balanceDue || 0) <= 0.01 && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 font-semibold">
+                {ar
+                  ? `لا يوجد رصيد مستحق — الإجمالي ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} مدفوع بالكامل.`
+                  : `No balance due — total ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} is fully paid.`}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
               <button onClick={() => setStayModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Close'}</button>
-              <button onClick={executeStayAction} disabled={stayBusy} className={`btn-primary ${stayModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : ''}`}>
+              <button
+                onClick={executeStayAction}
+                disabled={
+                  stayBusy ||
+                  Boolean(stayInfo) ||
+                  (stayModal.action === 'checkout' &&
+                    (stayModal.booking.financials.balanceDue || 0) > 0.01 &&
+                    (!checkoutOverride || !overrideReason.trim()))
+                }
+                className={`btn-primary ${stayModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : ''}`}>
                 {stayBusy ? '…' : (ar ? 'تأكيد' : 'Confirm')}
               </button>
             </div>
