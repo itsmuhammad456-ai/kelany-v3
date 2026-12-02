@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, X } from 'lucide-react';
-import type { HotelProperty, Lang } from '../types';
+import { AlertTriangle, BedDouble, X } from 'lucide-react';
+import type { HotelProperty, Lang, RouteKey } from '../types';
 import { apiFetch } from '../lib/api';
 import type { BoardData, FrontDeskStay, HandoverRow } from './frontdesk/types';
 import KpiStrip from './frontdesk/KpiStrip';
@@ -19,7 +19,7 @@ import { ExchangeModal } from './frontdesk/ExchangeModal';
 // The five work-list sections can never all show at once in this
 // budget, so they live in tabs (same pattern as the app's open-pages
 // tabs bar). Below lg the page may scroll (standard mobile behaviour).
-export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({ lang, property, refreshSignal }) => {
+export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; onNavigate?: (route: RouteKey) => void }> = ({ lang, property, refreshSignal, onNavigate }) => {
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
   const [handovers, setHandovers] = useState<HandoverRow[]>([]);
@@ -130,8 +130,37 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
 
       {/* Row 2 — KPIs */}
       <div className="shrink-0">
-        <KpiStrip kpis={board.kpis} baseCurrency={board.baseCurrency} lang={lang} />
+        <KpiStrip kpis={board.kpis} baseCurrency={board.baseCurrency} lang={lang} hk={board.housekeeping} />
       </div>
+
+      {/* Housekeeping blocking strip (migration 029): arrivals today whose
+          room is not ready — top 3, tap to open the housekeeping board.
+          When nothing blocks, a calm green line instead of an empty box. */}
+      {board.housekeeping && (
+        <button
+          type="button"
+          onClick={() => onNavigate?.('housekeeping')}
+          className={`shrink-0 flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[11px] font-bold text-start ${
+            board.housekeeping.blockingArrivals > 0
+              ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+          }`}
+        >
+          <BedDouble className="h-3.5 w-3.5 shrink-0" />
+          {board.housekeeping.blockingArrivals > 0 ? (
+            <span className="truncate">
+              {ar ? `⚠ وصول محظور (${board.housekeeping.blockingArrivals}): ` : `⚠ Blocking arrivals (${board.housekeeping.blockingArrivals}): `}
+              {board.housekeeping.blockingList.map((b) => `#${b.room_number} ${b.guest_name}${b.assigned_name ? ` (${b.assigned_name})` : ''}`).join(' • ')}
+              {ar ? ' — اضغط لفتح النظافة' : ' — tap to open housekeeping'}
+            </span>
+          ) : (
+            <span>{ar ? '✓ كل غرف الوصول جاهزة' : '✓ All arrival rooms are ready'}</span>
+          )}
+          {board.housekeeping.slaDueNow > 0 && (
+            <span className="shrink-0 ms-auto">{ar ? `مستحقة الآن: ${board.housekeeping.slaDueNow}` : `SLA due: ${board.housekeeping.slaDueNow}`}</span>
+          )}
+        </button>
+      )}
 
       {/* Row 3 — money strip + FX warning chip when needed */}
       <div className="shrink-0">
