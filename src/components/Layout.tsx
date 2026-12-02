@@ -36,6 +36,14 @@ import {
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
 import { apiFetch } from '../lib/api';
+import {
+  markAllNotificationsRead,
+  markNotificationRead,
+  notificationsStore,
+  relativeTime,
+  severityMeta,
+  useNotifications
+} from '../lib/notifications';
 
 interface LayoutProps {
   lang: Lang;
@@ -51,6 +59,7 @@ interface LayoutProps {
   onLogout: () => void;
   online: boolean;
   wsConnected: boolean;
+  wsState: 'connected' | 'reconnecting' | 'failed';
   installPrompt: Event | null;
   onInstallPwa: () => void;
   children: React.ReactNode;
@@ -77,7 +86,8 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   hr: UserCog,
   reports: BarChart3,
   settings: Settings,
-  admin: Shield
+  admin: Shield,
+  notifications: Bell
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>
@@ -97,6 +107,7 @@ export const Layout: React.FC<LayoutProps> = ({
   onLogout,
   online,
   wsConnected,
+  wsState,
   installPrompt,
   onInstallPwa,
   children
@@ -104,18 +115,11 @@ export const Layout: React.FC<LayoutProps> = ({
   const [searchQ, setSearchQ] = useState('');
   const [searchResults, setSearchResults] = useState<Array<{ type: string; id: number; title: string; subtitle: string; route: string }>>([]);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [notifications, setNotifications] = useState<Array<{ id: number; title_ar: string; title_en: string; body_ar: string; body_en: string; is_read: number; link_route: string; severity: string; created_at: string }>>([]);
+  // The bell reads the shared notifications store (live over WS) —
+  // it no longer reloads only when the user navigates.
+  const { list: notifications, unreadCount } = useNotifications();
   const [fxRates, setFxRates] = useState<Array<{ from: string; to: string; rate: number }>>([]);
   const [shiftOpen, setShiftOpen] = useState<boolean | null>(null);
-
-  const loadNotifications = async () => {
-    try {
-      const data = await apiFetch<{ notifications: typeof notifications }>('/api/notifications');
-      setNotifications(data.notifications || []);
-    } catch {
-      // ignore
-    }
-  };
 
   const loadFx = async () => {
     try {
@@ -136,9 +140,14 @@ export const Layout: React.FC<LayoutProps> = ({
   };
 
   useEffect(() => {
-    loadNotifications();
     loadShift();
   }, [activeRoute]);
+
+  // Bell list: one resync on mount; after that the WebSocket keeps it
+  // live (App prepends NOTIFICATION_CREATED and resyncs on reconnect).
+  useEffect(() => {
+    notificationsStore.resync();
+  }, []);
 
   useEffect(() => {
     loadFx();
@@ -160,11 +169,28 @@ export const Layout: React.FC<LayoutProps> = ({
     return () => clearTimeout(timer);
   }, [searchQ]);
 
-  const unreadCount = notifications.filter((n) => !n.is_read).length;
-
   const markAllRead = async () => {
-    await apiFetch('/api/notifications/read', { method: 'POST', body: JSON.stringify({}) });
-    loadNotifications();
+    try {
+      await markAllNotificationsRead();
+    } catch {
+      // ignore — the store keeps the last good state
+    }
+  };
+
+  const openNotification = async (n: (typeof notifications)[number]) => {
+    // Per-row read: clicking a row marks THAT row read, then navigates.
+    if (!n.is_read) {
+      try {
+        await markNotificationRead(n.id);
+      } catch {
+        // ignore — navigation still happens
+      }
+    }
+    setNotifOpen(false);
+    if (n.link_route) {
+      const route = n.link_route.replace('/', '') as RouteKey;
+      if (route) onNavigate(route);
+    }
   };
 
   const tabs: RouteKey[] = ['dashboard', ...openTabs.filter((r) => r !== 'dashboard')];
@@ -254,16 +280,32 @@ export const Layout: React.FC<LayoutProps> = ({
             </button>
           )}
 
-          {/* Connection status */}
+          {/* Connection status — shows the live-sync state, including
+              "reconnecting…" while the socket retries with back-off and
+              "session ended" after AUTH_FAILED (retrying is pointless). */}
           <div
             className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium ${
               online && wsConnected
                 ? 'bg-emerald-400/20 text-emerald-300'
-                : 'bg-amber-400/20 text-amber-300'
+                : wsState === 'failed'
+                  ? 'bg-rose-400/20 text-rose-300'
+                  : 'bg-amber-400/20 text-amber-300'
             }`}
           >
             {online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-            <span>{online ? t(lang, 'online') : 'Offline'}</span>
+            <span>
+              {!online
+                ? 'Offline'
+                : wsConnected
+                  ? t(lang, 'online')
+                  : wsState === 'failed'
+                    ? lang === 'ar'
+                      ? 'انتهت الجلسة — سجّل الدخول مجدداً'
+                      : 'Session ended — sign in again'
+                    : lang === 'ar'
+                      ? 'إعادة الاتصال…'
+                      : 'Reconnecting…'}
+            </span>
           </div>
 
           {installPrompt && (
@@ -298,43 +340,70 @@ export const Layout: React.FC<LayoutProps> = ({
             <button
               onClick={() => setNotifOpen(!notifOpen)}
               className="p-2 rounded-lg border border-white/25 hover:bg-white/10 relative text-white"
+              title={t(lang, 'notifications')}
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -end-1 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center">
-                  {unreadCount > 9 ? '9+' : unreadCount}
+                <span className="absolute -top-1 -end-1 min-w-4 h-4 px-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center">
+                  {unreadCount > 99 ? '99+' : unreadCount}
                 </span>
               )}
             </button>
             {notifOpen && (
               <div className="absolute end-0 top-full mt-2 w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl z-50 overflow-hidden">
                 <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-bold">
-                  <span>{t(lang, 'notifications')}</span>
+                  <span>
+                    {t(lang, 'notifications')}
+                    {unreadCount > 0 && (
+                      <span className="ms-2 px-1.5 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-[10px]">
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    )}
+                  </span>
                   <button onClick={markAllRead} className="text-amber-600 hover:underline font-medium">
                     {t(lang, 'markAllRead')}
                   </button>
                 </div>
-                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                {/* Quick triage: max 5 rows, severity dot + label,
+                    relative time, per-row read on click. */}
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {notifications.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">{t(lang, 'noData')}</div>
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      {lang === 'ar' ? 'لا توجد إشعارات — كل شيء هادئ' : 'No notifications — all clear'}
+                    </div>
                   ) : (
-                    notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        onClick={() => {
-                          if (n.link_route) onNavigate(n.link_route.replace('/', '') as RouteKey);
-                          setNotifOpen(false);
-                        }}
-                        className={`p-3 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60 ${
-                          !n.is_read ? 'bg-amber-50/40 dark:bg-amber-950/20' : ''
-                        }`}
-                      >
-                        <div className="font-semibold">{lang === 'ar' ? n.title_ar : n.title_en}</div>
-                        <div className="text-slate-500 mt-0.5">{lang === 'ar' ? n.body_ar : n.body_en}</div>
-                      </div>
-                    ))
+                    notifications.slice(0, 5).map((n) => {
+                      const sev = severityMeta(n.severity);
+                      return (
+                        <div
+                          key={n.id}
+                          onClick={() => openNotification(n)}
+                          className={`px-3 py-2.5 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60 ${
+                            !n.is_read ? 'bg-amber-50/40 dark:bg-amber-950/20' : ''
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${sev.dot}`} />
+                            <span className="font-semibold truncate">{lang === 'ar' ? n.title_ar : n.title_en}</span>
+                            <span className="ms-auto shrink-0 text-[10px] text-slate-400 font-medium">
+                              {relativeTime(n.created_at, lang)}
+                            </span>
+                          </div>
+                          <div className="text-slate-500 mt-0.5 ps-3.5 line-clamp-1">{lang === 'ar' ? n.body_ar : n.body_en}</div>
+                        </div>
+                      );
+                    })
                   )}
                 </div>
+                <button
+                  onClick={() => {
+                    setNotifOpen(false);
+                    onNavigate('notifications');
+                  }}
+                  className="w-full px-3 py-2.5 text-xs font-bold text-[#0d2a45] dark:text-amber-300 bg-amber-50/60 dark:bg-amber-950/20 hover:bg-amber-100 dark:hover:bg-amber-950/40 border-t border-slate-200 dark:border-slate-800"
+                >
+                  {lang === 'ar' ? 'عرض كل الإشعارات' : 'View all notifications'}
+                </button>
               </div>
             )}
           </div>
