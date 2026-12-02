@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeAuditLog } from '../middleware/auth.ts';
+import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
+import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -220,19 +221,25 @@ export function recordStockMovement(
     params.user.id
   );
 
+  // Deduped: one open row per item (LOW_STOCK:<item>). While the row is
+  // unread a further movement below the level refreshes it in place;
+  // after the user reads/dismisses it and the item is still low, the
+  // next movement opens a fresh row. Restock above the level leaves
+  // the open row for the user to clear — it is not auto-resolved in v1.
   if (newQty <= item.reorder_level) {
-    createNotification(db, {
+    emitNotification(db, {
       propertyId: params.propertyId,
-      targetRoleCode: 'STOREKEEPER',
-      category: 'INVENTORY',
-      severity: 'warning',
+      type: 'LOW_STOCK',
+      audience: { roleCodes: ['STOREKEEPER', 'RESTAURANT_MANAGER', 'HOTEL_MANAGER'] },
       titleAr: `تنبيه حد إعادة الطلب: ${item.name_ar}`,
       titleEn: `Low Stock Alert: ${item.name_ar}`,
       bodyAr: `الرصيد الحالي ${newQty} أقل من أو يساوي حد إعادة الطلب (${item.reorder_level})`,
       bodyEn: `Current stock ${newQty} is at or below reorder level (${item.reorder_level})`,
       linkRoute: '/inventory',
       entityType: 'INVENTORY_ITEM',
-      entityId: item.id
+      entityId: item.id,
+      data: { itemId: item.id, quantity: newQty, reorderLevel: item.reorder_level },
+      dedupKey: `LOW_STOCK:${item.id}`
     });
   }
 
