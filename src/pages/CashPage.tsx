@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink, ChevronLeft } from 'lucide-react';
+import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -370,12 +370,19 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   // strip above (the mini-map was removed: containers live only
   // inside their boxes now).
   const sharedContainers = useMemo(() => activeContainers.filter((c) => c.boxes.length > 1), [activeContainers]);
-  const boxIcon = (b: CashBox) => {
-    if (b.kind === 'WALLET' || b.provider === 'INSTAPAY' || b.provider === 'VODAFONE_CASH' || b.provider === 'ORANGE_CASH') return <Smartphone className="w-5 h-5 text-violet-500" />;
-    if (b.box_type === 'BANK') return <Landmark className="w-5 h-5 text-sky-500" />;
-    if (b.box_type === 'POS_SETTLEMENT') return <CreditCard className="w-5 h-5 text-amber-500" />;
-    return <Banknote className="w-5 h-5 text-emerald-500" />;
+  // Box → container kind, so the box icon cards use the SAME color
+  // palette as the container cards inside the box popup (kindTheme):
+  // cash green, bank sky, InstaPay/wallet violet, Fawry amber, card
+  // settlement slate.
+  const boxKind = (b: CashBox): string => {
+    if (b.provider === 'FAWRY') return 'FAWRY';
+    if (b.kind === 'WALLET' || b.provider === 'INSTAPAY' || b.provider === 'VODAFONE_CASH' || b.provider === 'ORANGE_CASH') return 'WALLET';
+    if (b.box_type === 'BANK') return 'BANK';
+    if (b.box_type === 'POS_SETTLEMENT') return 'POS_SETTLEMENT';
+    return 'CASH';
   };
+  const boxTheme = (b: CashBox) => kindTheme(boxKind(b));
+  const boxBigIcon = (b: CashBox) => kindBigIcon(boxKind(b));
   const boxHasShared = (boxId: number) => boxContainers(boxId).some((c) => c.is_shared === 1);
 
   const doCreateContainer = async (e: React.FormEvent) => {
@@ -885,34 +892,43 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       {/* ===== دمج ب: قايمة بنكية للخزن | خريطة مصغّرة + آخر الحركات ===== */}
       <div className="flex-1 min-h-0 grid lg:grid-cols-[1.55fr_1fr] gap-2.5">
         {/* ----- الخزن — قايمة بنكية مرتبة حسب الرصيد، والضغطة تفتح نافذة الخزنة ----- */}
+        {/* ----- الخزن — شبكة أيقونات: الخزن فقط، والحاويات جوّه نافذة الخزنة ----- */}
         <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs flex flex-col min-h-0">
           <div className="flex items-center justify-between gap-2 mb-2 shrink-0">
             <h3 className="font-extrabold text-sm">{ar ? 'الخزن — اضغط أي خزنة لفتح نافذتها' : 'Cash Boxes — tap any box to open its window'}</h3>
-            <span className="text-[11px] text-slate-400">{ar ? 'مرتبة حسب الرصيد • الحاويات جوّه الصف' : 'Sorted by balance • containers inside the row'}</span>
+            <span className="text-[11px] text-slate-400">{ar ? 'مرتبة حسب الرصيد • الحاويات جوّه النافذة' : 'Sorted by balance • containers inside the window'}</span>
           </div>
-          <div className="flex-1 min-h-0 flex flex-col overflow-y-auto">
-            {sortedBoxes.map((b) => {
-              const conts = boxContainers(b.id);
-              return (
-                <button key={b.id} onClick={() => setBoxDetail(b)} className={`flex-1 min-h-[56px] flex items-center gap-3 px-3 py-1 text-start border-b border-slate-100 dark:border-slate-800 last:border-b-0 hover:bg-slate-50 dark:hover:bg-slate-800/60 ${b.is_active === 0 ? 'opacity-55' : ''}`}>
-                  <span className="w-11 h-11 shrink-0 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center">{boxIcon(b)}</span>
-                  <span className="flex-1 min-w-0">
-                    <span className="block font-extrabold text-sm truncate">
-                      {ar ? b.name_ar : b.name_en}
-                      {boxHasShared(b.id) && <span className="ms-2 text-[10px] font-extrabold text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300 rounded-full px-2 py-0.5">{ar ? 'مشترك' : 'shared'}</span>}
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2.5">
+              {sortedBoxes.map((b) => {
+                const conts = boxContainers(b.id);
+                const theme = boxTheme(b);
+                // Card total = the box's own total from its containers'
+                // portions (same logic as the box popup's detailBoxTotals:
+                // per-currency totals, plus the base total when
+                // multi-currency). CB-MAIN's card shows its own 100,000 —
+                // its popup hero is the one that shows the grand total.
+                const bt = totals?.by_box.find((x) => x.box_id === b.id);
+                const typeLabel = b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box');
+                return (
+                  <button key={b.id} onClick={() => setBoxDetail(b)} className={`text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3.5 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow ${b.is_active === 0 ? 'opacity-55' : ''}`}>
+                    <span className="w-14 h-14 rounded-2xl flex items-center justify-center" style={{ background: theme.bg, color: theme.fg }}>{boxBigIcon(b)}</span>
+                    <span className="block mt-2 font-extrabold text-sm truncate">{ar ? b.name_ar : b.name_en}</span>
+                    <span className="block text-[11px] text-slate-500 font-bold truncate">{b.code} • {typeLabel}{b.department ? ` • ${DEPT_AR[b.department] || b.department}` : ''}</span>
+                    <span className="block mt-1.5 text-xl font-black font-mono leading-tight text-slate-900 dark:text-white">
+                      {boxTotalText(b.id)}
                     </span>
-                    <span className="block text-[11px] text-slate-500 truncate">
-                      {b.code} • {b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box')} • {b.currency} — {conts.length > 0 ? conts.map((c) => `${ar ? c.name_ar : c.name_en} ${fmtMoney(portionOf(c, b.id), '')}`).join(' + ') : (ar ? 'لا توجد حاويات' : 'No containers')}
+                    {bt && bt.totals_by_currency.length > 1 && (
+                      <span className="block text-[11px] font-bold text-slate-500">{ar ? 'بالعملة الأساسية: ' : 'In base currency: '}{fmtMoney(bt.total_base, totals?.totals_currency || cur)}</span>
+                    )}
+                    <span className="flex items-center gap-1.5 mt-2">
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">{conts.length} {ar ? 'حاوية' : 'containers'}</span>
+                      {boxHasShared(b.id) && <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300">{ar ? 'مشترك' : 'shared'}</span>}
                     </span>
-                  </span>
-                  <span className="text-start shrink-0">
-                    <span className="block font-mono font-extrabold text-sm text-slate-900 dark:text-white">{boxTotalText(b.id)}</span>
-                    <span className="block text-[11px] text-slate-500">{conts.length} {ar ? 'حاوية' : 'containers'}</span>
-                  </span>
-                  <ChevronLeft className="w-5 h-5 shrink-0" style={{ color: '#c9a227' }} />
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })}
+            </div>
             {boxes.length === 0 && <p className="text-slate-500 text-center py-4">{ar ? 'لا توجد خزن بعد' : 'No boxes yet'}</p>}
           </div>
         </div>
