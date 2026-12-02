@@ -69,6 +69,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   tours: Compass,
   accounting: Calculator,
   cash: Wallet,
+  containers: Boxes,
   inventory: Boxes,
   housekeeping: Sparkles,
   hr: UserCog,
