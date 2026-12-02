@@ -432,6 +432,7 @@ export const ApprovalsPage: React.FC<{
           <div>
             <h2 className="text-lg font-extrabold">{ar ? 'مركز الموافقات' : 'Approval Center'}</h2>
             <p className="text-[11px] text-slate-500">{ar ? 'كل الطلبات التي تنتظر قراراً، والسجل الكامل للقرارات السابقة' : 'Every request awaiting a decision, plus the full decision history'}</p>
+            <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400">{ar ? 'مركز الموافقات = البوابة اللي بتقرر فيها إيه يعدّي قبل ما يحصل.' : 'The Approval Center is the gate that decides what passes — before it happens.'}</p>
           </div>
         </div>
         <button onClick={load} className="px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1">
