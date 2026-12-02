@@ -1878,10 +1878,13 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
+  const tomorrow = addDaysISO(today, 1);
+  const thirtyDaysAgo = addDaysISO(today, -30);
+  const baseCurrency = getBaseCurrency(db, pid);
 
   const baseQuery = `
     SELECT s.*, r.room_number, r.status AS room_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
-           bk.booking_number, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+           bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
     FROM stays s
     JOIN rooms r ON r.id = s.room_id
     JOIN room_types rt ON rt.id = s.room_type_id
@@ -1890,14 +1893,273 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     WHERE s.property_id = ?
   `;
 
+  // Balance still owed per booking, cached per booking_id so a booking
+  // with several stays is summarised once. Approved payments only, via
+  // the same summary the Reservations page and /dashboard use — pending
+  // payments never reduce a due balance.
+  const balanceCache = new Map<number, number>();
+  const balanceDueFor = (bookingId: number): number => {
+    const hit = balanceCache.get(bookingId);
+    if (hit !== undefined) return hit;
+    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
+    balanceCache.set(bookingId, due);
+    return due;
+  };
+  // Attach balance_due (booking currency) to every stay row. The
+  // booking_currency column is internal — stripped from the payload.
+  const withBalance = (rows: any[]) =>
+    rows.map((row) => {
+      const { booking_currency, ...rest } = row as Record<string, unknown>;
+      const currency = String((booking_currency as string) || baseCurrency);
+      return { ...rest, balance_due: balanceDueFor(Number((row as Record<string, unknown>).booking_id)), balance_currency: currency };
+    });
+
   const arrivals = db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
   const departures = db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today);
   const inHouse = db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid);
   const overdue = db
     .prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`)
     .all(pid, today, today);
+  const tomorrowArrivals = db
+    .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
+    .all(pid, tomorrow);
 
-  res.json({ today, arrivals, departures, inHouse, overdue });
+  // Checked out in the last 30 days, still owing money. Oldest
+  // check-out first, max 20 — the balance filter runs in JS because the
+  // due comes from getBookingFinancialSummary, not from a column.
+  const checkedOutWithBalance: Array<{
+    booking_id: number;
+    booking_number: string;
+    guest_name: string;
+    room_number: string;
+    check_out_date: string;
+    balance_due: number;
+    currency: string;
+  }> = [];
+  {
+    const checkedOutRows = db
+      .prepare(
+        `${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`
+      )
+      .all(pid, thirtyDaysAgo, today) as any[];
+    for (const row of checkedOutRows) {
+      const due = balanceDueFor(Number(row.booking_id));
+      if (due <= 0) continue;
+      checkedOutWithBalance.push({
+        booking_id: Number(row.booking_id),
+        booking_number: row.booking_number,
+        guest_name: row.full_name_ar || row.full_name,
+        room_number: row.room_number,
+        check_out_date: row.check_out_date,
+        balance_due: due,
+        currency: String(row.booking_currency || baseCurrency)
+      });
+      if (checkedOutWithBalance.length >= 20) break;
+    }
+  }
+
+  // ---- KPIs ----
+  const arrivalsDone = (
+    db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, today) as {
+      cnt: number;
+    }
+  ).cnt;
+  const departuresDone = (
+    db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, today) as {
+      cnt: number;
+    }
+  ).cnt;
+
+  // Same roomStats query as /dashboard (active rooms only).
+  const roomStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+         SUM(CASE WHEN status = 'OCCUPIED' THEN 1 ELSE 0 END) AS occupied,
+         SUM(CASE WHEN status = 'RESERVED' THEN 1 ELSE 0 END) AS reserved,
+         SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(pid) as Record<string, number>;
+
+  // POSTED revenue JE lines today (same query as /dashboard revToday).
+  // JE lines are already in the base currency — no FX conversion here.
+  const revenueToday = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'REVENUE'`
+      )
+      .get(pid, today) as { amt: number }
+  ).amt;
+  // POSTED expense JE lines today (same pattern as /dashboard expMonth).
+  const expensesToday = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'EXPENSE'`
+      )
+      .get(pid, today) as { amt: number }
+  ).amt;
+
+  // ---- Payments, FX-safe ----
+  // One row per payment with everything needed to convert it and to
+  // derive its collection method: the amount in the booking's currency
+  // (migration 007), the booking's currency, the payment's own currency
+  // and the container kind (migration 016). created_at is
+  // datetime('now') — 'YYYY-MM-DD HH:MM:SS' — so date(created_at) is
+  // the UTC calendar day, matching formatDateISO (also UTC-based).
+  const paymentCols = `
+    SELECT p.id, p.amount, p.currency, p.amount_booking_currency, p.payment_method,
+           p.container_id, p.created_at,
+           bk.currency AS booking_currency, cc.kind AS container_kind
+    FROM payments p
+    LEFT JOIN bookings bk ON bk.id = p.booking_id
+    LEFT JOIN cash_containers cc ON cc.id = p.container_id
+  `;
+  const approvedToday = db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND date(p.created_at) = ?`)
+    .all(pid, today) as any[];
+  const pendingRows = db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
+    .all(pid) as any[];
+
+  // Express a payment as { amount, currency } for sumInBaseCurrency.
+  // Prefer amount_booking_currency + booking currency (migration 007);
+  // when it was never backfilled, fall back to the original amount in
+  // its own currency — never a 1:1 guess across currencies.
+  const paymentBaseItem = (p: any): { amount: number; currency: string } => {
+    if (p.amount_booking_currency != null && p.booking_currency) {
+      return { amount: Number(p.amount_booking_currency), currency: String(p.booking_currency) };
+    }
+    return { amount: Number(p.amount), currency: String(p.currency) };
+  };
+
+  // Collected today: APPROVED payments created today, converted to base
+  // at the latest stored rate. A currency with no stored rate is
+  // EXCLUDED (never 1:1) and reported so the UI can warn.
+  const collectedConv = sumInBaseCurrency(db, pid, approvedToday.map(paymentBaseItem));
+  const collectedToday = roundMoney(collectedConv.total);
+  const collectedFxUnconvertedCurrencies = collectedConv.unconvertedCurrencies;
+
+  // Pending approvals: PENDING_APPROVAL payments, any date, same
+  // conversion. Pending never reduces any due balance.
+  const pendingConv = sumInBaseCurrency(db, pid, pendingRows.map(paymentBaseItem));
+  const pendingAmount = roundMoney(pendingConv.total);
+  const pendingCount = pendingRows.length;
+  const pendingFxUnconvertedCurrencies = pendingConv.unconvertedCurrencies;
+
+  // Receivables: what guests still owe, base currency, booking by
+  // booking with the same summary as /dashboard (reuses the per-booking
+  // balance cache built for the stay rows above).
+  const receivablesItems: Array<{ amount: number; currency: string }> = (
+    db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>
+  ).map((b) => ({ amount: balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }));
+  const receivablesConv = sumInBaseCurrency(db, pid, receivablesItems);
+  const receivablesBase = roundMoney(Math.max(0, receivablesConv.total));
+  const receivablesFxUnconvertedCurrencies = receivablesConv.unconvertedCurrencies;
+
+  // Collected by method: APPROVED payments created today, grouped by
+  // derived method. Unconverted-currency payments are excluded from
+  // both amount and count (already reported above).
+  const METHOD_LABELS: Record<string, string> = {
+    CASH: 'نقدي',
+    INSTAPAY: 'إنستاباي',
+    CARD: 'بطاقة',
+    BANK: 'تحويل بنكي',
+    WALLET: 'محفظة',
+    OTHER: 'أخرى'
+  };
+  const deriveMethod = (p: any): string => {
+    const kind = String(p.container_kind || '').toUpperCase();
+    if (kind) {
+      if (kind === 'INSTAPAY') return 'INSTAPAY';
+      if (kind === 'WALLET') return 'WALLET';
+      if (kind === 'CASH') return 'CASH';
+      if (kind === 'BANK') return 'BANK';
+      if (kind === 'FAWRY') return 'OTHER';
+      if (kind === 'POS_SETTLEMENT') return 'CARD';
+      // POS containers carry kind OTHER — fall back to the recorded
+      // payment method so a card payment is not mislabelled 'OTHER'.
+      if (kind === 'OTHER') {
+        const pm = String(p.payment_method || '').toUpperCase();
+        if (pm === 'CARD') return 'CARD';
+      }
+      return 'OTHER';
+    }
+    const pm = String(p.payment_method || '').toUpperCase();
+    if (pm === 'CASH') return 'CASH';
+    if (pm === 'CARD') return 'CARD';
+    if (pm === 'WALLET') return 'WALLET';
+    if (pm === 'BANK_TRANSFER') return 'BANK';
+    return 'OTHER';
+  };
+  const byMethod = new Map<string, { amount: number; count: number }>();
+  for (const p of approvedToday) {
+    const conv = sumInBaseCurrency(db, pid, [paymentBaseItem(p)]);
+    if (conv.unconvertedCurrencies.length > 0) continue;
+    const method = deriveMethod(p);
+    const cur = byMethod.get(method) || { amount: 0, count: 0 };
+    cur.amount = roundMoney(cur.amount + conv.total);
+    cur.count += 1;
+    byMethod.set(method, cur);
+  }
+  const collectedByMethod = [...byMethod.entries()]
+    .map(([method, v]) => ({ method, label_ar: METHOD_LABELS[method] || 'أخرى', amount: roundMoney(v.amount), count: v.count }))
+    .filter((m) => m.count > 0)
+    .sort((a, b) => b.amount - a.amount);
+
+  const pendingApprovalsCount = (
+    db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(pid) as { cnt: number }
+  ).cnt;
+
+  const totalRooms = roomStats.total || 1;
+  const occupancyPct = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
+
+  res.json({
+    today,
+    arrivals: withBalance(arrivals),
+    departures: withBalance(departures),
+    inHouse: withBalance(inHouse),
+    overdue: withBalance(overdue),
+    tomorrowArrivals: withBalance(tomorrowArrivals),
+    checkedOutWithBalance,
+    kpis: {
+      arrivalsTotal: arrivals.length,
+      arrivalsDone,
+      departuresTotal: departures.length,
+      departuresDone,
+      inHouse: inHouse.length,
+      occupancyPct,
+      roomsReady: roomStats.available || 0,
+      roomsDirty: (roomStats.dirty || 0) + (roomStats.cleaning || 0),
+      roomsOutOfService: roomStats.maintenance || 0,
+      revenueToday: roundMoney(revenueToday),
+      collectedToday,
+      pendingAmount,
+      pendingCount,
+      receivablesBase,
+      expensesToday: roundMoney(expensesToday)
+    },
+    collectedByMethod,
+    pendingApprovalsCount,
+    baseCurrency,
+    // Extra fields (not in src/pages/frontdesk/types.ts BoardData):
+    // currencies that could not be converted to base because no stored
+    // FX rate exists — excluded from the totals, never added 1:1.
+    collectedFxUnconvertedCurrencies,
+    pendingFxUnconvertedCurrencies,
+    receivablesFxUnconvertedCurrencies
+  });
 });
 
 pmsRouter.get('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
