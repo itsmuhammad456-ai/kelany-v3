@@ -3244,8 +3244,8 @@ export function getBookingBuffetSummary(db: DatabaseSync, bookingId: number) {
   const orders = db
     .prepare(
       `SELECT po.id, po.total_amount,
-         COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id
-           AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount
+         COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id
+           AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount
        FROM pos_orders po
        WHERE po.booking_id = ? AND po.order_type = 'ROOM_CHARGE' AND po.payment_status != 'VOIDED'`
     )
