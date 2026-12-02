@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { getBookingFinancialSummary } from './reservationService.ts';
+import { computeCollections, getWindowState } from './collectionService.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getStoredRate, rateAgeHours } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
 import { roundMoney } from '../utils/crypto.ts';
@@ -302,6 +303,58 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
         entityId: cur,
         data: { currency: cur, baseCurrency, staleHours: staleHours ?? null, missing },
         dedupKey: `FX_STALE:${today}:${cur}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- Collections overdue (manager alert, once per day) + due today
+  // (receptionist bell, only while the management-set window count for
+  // the period is not yet reached). Both read the same computation as
+  // the window/monitor — one source of truth, approved payments only.
+  // The digest NEVER stamps last_reminder_at: only a shown window does
+  // (recordWindowShown), so the bell and the window stay one event.
+  const collections = computeCollections(db, propertyId, today);
+  if (collections.overdueRows.length > 0) {
+    const worst = collections.overdueRows.sort((a, b) => b.daysLate - a.daysLate || b.overdue - a.overdue)[0];
+    note(
+      'COLLECTION_OVERDUE',
+      emitNotification(db, {
+        propertyId,
+        type: 'COLLECTION_OVERDUE',
+        audience: { roleCodes: ['HOTEL_MANAGER', 'FRONT_DESK_MANAGER'] },
+        titleAr: `تحصيل متأخر — ${collections.overdueRows.length} غرفة`,
+        titleEn: `Overdue collections — ${collections.overdueRows.length} room(s)`,
+        bodyAr: `${collections.overdueRows.length} غرفة عليها تحصيل متأخر بإجمالي ${roundMoney(collections.monitor.overdueTotal)} ${baseCurrency} — أقدمها غرفة ${worst.roomNumber} متأخرة ${worst.daysLate} ${worst.daysLate === 1 ? 'يوم' : 'أيام'}`,
+        bodyEn: `${collections.overdueRows.length} room(s) with overdue collections totalling ${roundMoney(collections.monitor.overdueTotal)} ${baseCurrency} — oldest is room ${worst.roomNumber}, ${worst.daysLate} day(s) late`,
+        linkRoute: '/frontdesk',
+        entityType: 'COLLECTION',
+        entityId: today,
+        data: { date: today, count: collections.overdueRows.length, totalBase: collections.monitor.overdueTotal, currency: baseCurrency },
+        dedupKey: `COLLECTION_OVERDUE:${today}`,
+        expiresAt
+      })
+    );
+  }
+  const dueTodayRows = collections.rows.filter((r) => r.dueToday > 0.005);
+  const windowState = getWindowState(db, propertyId, dueTodayRows.length, today);
+  if (dueTodayRows.length > 0 && windowState.show) {
+    const first = dueTodayRows[0];
+    note(
+      'COLLECTION_DUE_TODAY',
+      emitNotification(db, {
+        propertyId,
+        type: 'COLLECTION_DUE_TODAY',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `غرف عليها تحصيل النهاردة — ${dueTodayRows.length} غرفة`,
+        titleEn: `Rooms with collection due today — ${dueTodayRows.length} room(s)`,
+        bodyAr: `${dueTodayRows.length} غرفة عليها تحصيل النهاردة بإجمالي ${roundMoney(collections.monitor.expectedToday)} ${baseCurrency} — أول غرفة ${first.roomNumber} (${first.guestNameAr || first.guestName})`,
+        bodyEn: `${dueTodayRows.length} room(s) with collection due today totalling ${roundMoney(collections.monitor.expectedToday)} ${baseCurrency} — first room ${first.roomNumber} (${first.guestName || first.guestNameAr})`,
+        linkRoute: '/frontdesk',
+        entityType: 'COLLECTION',
+        entityId: today,
+        data: { date: today, count: dueTodayRows.length, totalBase: collections.monitor.expectedToday, currency: baseCurrency },
+        dedupKey: `COLLECTION_DUE:${windowState.periodKey}`,
         expiresAt
       })
     );
