@@ -75,4 +75,5 @@ export type RouteKey =
   | 'reports'
   | 'settings'
   | 'admin'
+  | 'channels'
   | 'notifications';
