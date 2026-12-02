@@ -67,6 +67,7 @@ type QueueKey = 'all' | 'payments' | 'discounts' | 'refunds' | 'cancellations' |
 const QUEUE_OF: Record<string, Exclude<QueueKey, 'all'>> = {
   PAYMENT_RECEIPT: 'payments',
   EXPENSE_PAYMENT: 'payments',
+  CURRENCY_EXCHANGE: 'payments',
   EXCEPTIONAL_DISCOUNT: 'discounts',
   REFUND: 'refunds',
   BOOKING_CANCEL_FEE: 'cancellations',
@@ -89,6 +90,7 @@ const QUEUE_META: { key: QueueKey; icon: React.ReactNode; ar: string; en: string
 const TYPE_LABEL: Record<string, { ar: string; en: string }> = {
   PAYMENT_RECEIPT: { ar: 'سند قبض', en: 'Payment receipt' },
   EXPENSE_PAYMENT: { ar: 'سند صرف', en: 'Expense payment' },
+  CURRENCY_EXCHANGE: { ar: 'تحويل عملة (صرافة)', en: 'Currency exchange' },
   REFUND: { ar: 'رد مبلغ للنزيل', en: 'Guest refund' },
   EXCEPTIONAL_DISCOUNT: { ar: 'خصم استثنائي', en: 'Exceptional discount' },
   INVOICE_VOID: { ar: 'إلغاء فاتورة', en: 'Invoice void' },
