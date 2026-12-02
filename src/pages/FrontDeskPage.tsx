@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
-import type { Lang } from '../types';
+import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import type { BoardData, FrontDeskStay, HandoverRow } from './frontdesk/types';
 import KpiStrip from './frontdesk/KpiStrip';
@@ -8,6 +8,7 @@ import MoneyStrip from './frontdesk/MoneyStrip';
 import { WorkLists, type SectionKind } from './frontdesk/WorkLists';
 import { ExceptionsPanel } from './frontdesk/ExceptionsPanel';
 import { HandoverPanel, type HandoverSubmitData } from './frontdesk/HandoverPanel';
+import { ExchangeModal } from './frontdesk/ExchangeModal';
 
 // Professional Reception Dashboard — no-scroll layout (content budget
 // ~641px at 1366x768, same as CashPage):
@@ -18,7 +19,7 @@ import { HandoverPanel, type HandoverSubmitData } from './frontdesk/HandoverPane
 // The five work-list sections can never all show at once in this
 // budget, so they live in tabs (same pattern as the app's open-pages
 // tabs bar). Below lg the page may scroll (standard mobile behaviour).
-export const FrontDeskPage: React.FC<{ lang: Lang; refreshSignal: number }> = ({ lang, refreshSignal }) => {
+export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({ lang, property, refreshSignal }) => {
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
   const [handovers, setHandovers] = useState<HandoverRow[]>([]);
@@ -27,6 +28,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; refreshSignal: number }> = ({
   const [msg, setMsg] = useState('');
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<SectionKind>('arrival');
+  const [exchangeOpen, setExchangeOpen] = useState(false);
 
   const load = async () => {
     const [b, h, cb] = await Promise.all([
@@ -107,13 +109,23 @@ export const FrontDeskPage: React.FC<{ lang: Lang; refreshSignal: number }> = ({
       {/* Row 1 — header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-extrabold">{ar ? `لوحة الاستقبال (${board.today})` : `Front Desk Operations (${board.today})`}</h2>
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder={ar ? 'بحث برقم الغرفة، النزيل، الهاتف، الحجز...' : 'Search room, guest, phone, booking...'}
-          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs w-72"
-        />
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={ar ? 'بحث برقم الغرفة، النزيل، الهاتف، الحجز...' : 'Search room, guest, phone, booking...'}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs w-72"
+          />
+          <button
+            type="button"
+            onClick={() => setExchangeOpen(true)}
+            className="px-3 py-1.5 rounded-lg text-sm font-extrabold text-slate-950 whitespace-nowrap shrink-0"
+            style={{ background: '#c9a227' }}
+          >
+            {ar ? '💱 تحويل عملة / صرافة' : '💱 Currency Exchange'}
+          </button>
+        </div>
       </div>
 
       {/* Row 2 — KPIs */}
@@ -213,6 +225,18 @@ export const FrontDeskPage: React.FC<{ lang: Lang; refreshSignal: number }> = ({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
+      )}
+
+      {/* Guest currency exchange (الصرافة) — reloads the board on success
+          so drawer-affecting exchanges show up immediately. */}
+      {exchangeOpen && (
+        <ExchangeModal
+          lang={lang}
+          property={property}
+          inHouse={board.inHouse}
+          onClose={() => setExchangeOpen(false)}
+          onDone={load}
+        />
       )}
     </div>
   );
