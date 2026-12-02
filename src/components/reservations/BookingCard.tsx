@@ -209,12 +209,25 @@ export const BookingCard: React.FC<BookingCardProps> = ({
         )}
 
         {/* Source & Group pills */}
-        {(booking.source_name_ar || booking.group_code) && (
+        {(booking.source_name_ar || booking.group_code || (booking as any).channel_id) && (
           <div className="flex flex-wrap items-center gap-1.5 mt-2">
             {booking.source_name_ar && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] font-medium text-slate-600 dark:text-slate-300">
                 <Globe className="w-3 h-3" /> {ar ? booking.source_name_ar : (booking.source_name_en || booking.source_name_ar)}
               </span>
+            )}
+            {/* Channel badge + collection mode: who collects the room rate */}
+            {(booking as any).channel_id && (
+              <>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                  <Globe className="w-3 h-3" /> {ar ? 'قناة' : 'Channel'}
+                </span>
+                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${(booking as any).collection_mode === 'CHANNEL_COLLECTED' ? 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300' : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'}`}>
+                  {(booking as any).collection_mode === 'CHANNEL_COLLECTED'
+                    ? (ar ? 'تحصيل القناة' : 'Channel collects')
+                    : (ar ? 'دفع في الفندق' : 'Pay at property')}
+                </span>
+              </>
             )}
             {booking.group_code && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-900/30 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
