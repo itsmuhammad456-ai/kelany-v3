@@ -25,6 +25,7 @@ import { migration024 } from './024_four_boxes_container_catalog.ts';
 import { migration025 } from './025_currency_exchanges.ts';
 import { migration026 } from './026_expenses.ts';
 import { migration027 } from './027_notifications_v2.ts';
+import { migration028 } from './028_channels.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -53,5 +54,6 @@ export const ALL_MIGRATIONS = [
   migration024,
   migration025,
   migration026,
-  migration027
+  migration027,
+  migration028
 ];
