@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Users, Plus, GitMerge, MessageSquarePlus } from 'lucide-react';
+import { Users, Plus, GitMerge, MessageSquarePlus, ScanText } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 
 interface GuestRow {
   id: number;
@@ -39,6 +40,15 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const [mergeTgt, setMergeTgt] = useState('');
   const [mergeReason, setMergeReason] = useState('');
   const [msg, setMsg] = useState('');
+  // Track 4 OCR (WP-6): scan an ID/passport into a guest profile.
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrGuestId, setOcrGuestId] = useState<number | null>(null);
+  const canScanId = user.permissions.includes('ocr.scan');
+
+  const handleOcrLinked = (g: OcrConfirmedGuest) => {
+    load();
+    if (g.guestId) openDetail(g.guestId);
+  };
 
   const canMerge = user.permissions.includes('guests.merge');
 
@@ -115,6 +125,14 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           placeholder={lang === 'ar' ? 'بحث بالاسم، الهوية، الهاتف...' : 'Search name, ID, phone...'}
           className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-64"
         />
+        {canScanId && (
+          <button
+            onClick={() => { setOcrGuestId(null); setOcrOpen(true); }}
+            className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center gap-1.5 cursor-pointer text-xs"
+          >
+            <ScanText className="w-4 h-4" /> {lang === 'ar' ? 'مسح بطاقة / جواز (OCR)' : 'Scan ID (OCR)'}
+          </button>
+        )}
       </div>
 
       {msg && <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold">{msg}</div>}
@@ -166,7 +184,17 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 <div className="font-extrabold text-sm">{selected.guest.full_name_ar || selected.guest.full_name}</div>
                 <div className="text-slate-500">{selected.guest.guest_code} • {selected.guest.nationality} • {selected.guest.id_number}</div>
               </div>
-              <button onClick={() => setSelected(null)} className="px-2 py-1 rounded border">✕</button>
+              <div className="flex items-center gap-1.5">
+                {canScanId && (
+                  <button
+                    onClick={() => { setOcrGuestId(selected.guest.id); setOcrOpen(true); }}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <ScanText className="w-3.5 h-3.5" /> {lang === 'ar' ? 'مسح بطاقة' : 'Scan ID'}
+                  </button>
+                )}
+                <button onClick={() => setSelected(null)} className="px-2 py-1 rounded border">✕</button>
+              </div>
             </div>
             <div className="font-bold">{lang === 'ar' ? 'الإقامات السابقة والحالية:' : 'Stays History:'}</div>
             {selected.stays.map((s) => (
@@ -209,6 +237,18 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           <input type="text" value={mergeReason} onChange={(e) => setMergeReason(e.target.value)} placeholder={lang === 'ar' ? 'سبب الدمج' : 'Merge reason'} className="px-2.5 py-1.5 rounded border bg-white dark:bg-slate-800" required />
           <button className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{lang === 'ar' ? 'تنفيذ الدمج' : 'Merge'}</button>
         </form>
+      )}
+
+      {/* Track 4 OCR (WP-6): popup modal for scanning an ID/passport. */}
+      {ocrOpen && (
+        <OcrScanModal
+          open={ocrOpen}
+          lang={lang}
+          user={user}
+          guestId={ocrGuestId}
+          onClose={() => { setOcrOpen(false); setOcrGuestId(null); }}
+          onLinked={handleOcrLinked}
+        />
       )}
     </div>
   );
