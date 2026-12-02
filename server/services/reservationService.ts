@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
-import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
 import { withTransaction } from '../db/connection.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
@@ -1143,15 +1143,9 @@ function postStayAdjustmentJournal(
 ): number | null {
   const diff = roundMoney(args.totalDiff);
   if (Math.abs(diff) <= 0.01) return null;
-  const lines: Array<{
-    accountId: number;
-    debit: number;
-    credit: number;
-    description: string;
-    partyType?: string;
-    partyId?: number | null;
-  }> = [];
+  const lines: JournalLineInput[] = [];
   const arAccount = getAccountIdByRole(db, args.propertyId, 'GUEST_AR');
+  const roomsCc = getCostCenterIdByCode(db, args.propertyId, 'CC-ROOMS');
   const guestId = (args.stay as { primary_guest_id?: number }).primary_guest_id ?? null;
   if (diff > 0) {
     lines.push({ accountId: arAccount, debit: diff, credit: 0, description: args.description, partyType: 'GUEST', partyId: guestId });
@@ -1166,9 +1160,9 @@ function postStayAdjustmentJournal(
     // opposite sign -> same side as the AR line.
     const sameSideAsAr = (amt > 0) !== (diff > 0);
     if (sameSideAsAr) {
-      lines.push({ accountId, debit: Math.abs(amt), credit: 0, description: args.description });
+      lines.push({ accountId, debit: Math.abs(amt), credit: 0, description: args.description, costCenterId: roomsCc });
     } else {
-      lines.push({ accountId, debit: 0, credit: Math.abs(amt), description: args.description });
+      lines.push({ accountId, debit: 0, credit: Math.abs(amt), description: args.description, costCenterId: roomsCc });
     }
   }
   if (lines.length < 2) return null;
@@ -1654,7 +1648,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     const receivableRole = isChannelCollected && channelRow
       ? channelRow.code === 'AIRBNB' ? 'CHANNEL_AR_AIRBNB' : 'CHANNEL_AR_BOOKING_COM'
       : 'GUEST_AR';
-    const lines = [
+    const lines: JournalLineInput[] = [
       {
         accountId: getAccountIdByRole(db, propertyId, receivableRole),
         debit: roundMoney(stay.total_room_amount + hdAmount),
@@ -1669,7 +1663,8 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
         accountId: getAccountIdByRole(db, propertyId, 'REV_ROOM'),
         debit: 0,
         credit: roundMoney(stay.subtotal_room + hdAmount),
-        description: `إيراد غرفة ${stay.room_number}`
+        description: `إيراد غرفة ${stay.room_number}`,
+        costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
       }
     ];
     if (stay.tax_amount > 0) {
@@ -1729,7 +1724,8 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
             accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_COMMISSION'),
             debit: channelMoney.commission,
             credit: 0,
-            description: `عمولة ${channelRow.name_ar} ${channelMoney.commission} على ${channelMoney.gross}`
+            description: `عمولة ${channelRow.name_ar} ${channelMoney.commission} على ${channelMoney.gross}`,
+            costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
           },
           {
             accountId: getAccountIdByRole(
@@ -2393,7 +2389,8 @@ export function cancelStay(
           accountId: getAccountIdByRole(db, propertyId, 'REV_OTHER'),
           debit: 0,
           credit: cancellationFee,
-          description: 'رسوم إلغاء حجز'
+          description: 'رسوم إلغاء حجز',
+          costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
         }
       ]
     });
@@ -2594,7 +2591,8 @@ export function markStayNoShow(
           accountId: getAccountIdByRole(db, propertyId, 'REV_OTHER'),
           debit: 0,
           credit: noShowFee,
-          description: 'رسوم عدم حضور حجز'
+          description: 'رسوم عدم حضور حجز',
+          costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
         }
       ]
     });
