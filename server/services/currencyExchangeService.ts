@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
-import { AccountingError, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import {
   applyContainerDelta,
   getBoxIdByDepartment,
@@ -24,12 +24,16 @@ import { getBaseCurrency, getStoredRate } from './fxService.ts';
  * time, and there is NO auto-cover: the drawer is the drawer, so a
  * shortfall is refused with the available amount named.
  *
- * The journal is posted in the base currency, following the
- * container-transfer route's baseAmount logic exactly: when the
- * source container is base currency the journal amount is the
- * source amount; when the destination is base currency it is the
- * destination amount; otherwise the source amount converted at
- * the stored from→base rate.
+ * The journal is posted in the base currency, with the spread going
+ * to the FX gain/loss accounts (G1 fix — migration 032 adds 4910/5910):
+ * each leg is valued at the CURRENT stored rate for its own currency,
+ * so the container GL accounts match their real balances exactly.
+ * The guest still gets exactly what was quoted — the frozen quoted
+ * amounts move the containers; only the GL valuation uses the stored
+ * rate, and the difference between the two valuations is a real FX
+ * gain/loss for the hotel, not something to bury in a container
+ * account. When the quoted rate equals the stored rate the spread is
+ * zero and no FX leg is posted.
  */
 
 export type ExchangeDirection = 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN';
@@ -259,33 +263,29 @@ export function computeExchangeQuote(
 }
 
 /**
- * The journal amount in base currency for a container movement,
- * following the transfer route's baseAmount logic exactly.
+ * Value of an amount in the base currency at the CURRENT stored rate.
+ * A base-currency amount is already base; a foreign amount is
+ * converted at the stored rate — and refuses (never 1:1) when no rate
+ * is known. This is the GL valuation of a container movement, NOT the
+ * quoted amount the guest was promised.
  */
-function exchangeBaseAmount(
+function valueInBaseCurrency(
   db: DatabaseSync,
   propertyId: number,
-  from: ContainerRow,
-  to: ContainerRow,
-  fromAmount: number,
-  toAmount: number
+  currency: string,
+  amount: number
 ): number {
   const base = getBaseCurrency(db, propertyId);
-  if (String(from.currency).toUpperCase() === base.toUpperCase()) {
-    return fromAmount; // the source amount already is base currency
-  }
-  if (String(to.currency).toUpperCase() === base.toUpperCase()) {
-    return toAmount; // converted into base by the frozen quote
-  }
-  const fromBase = getStoredRate(db, propertyId, from.currency, base);
-  if (!fromBase) {
+  if (String(currency).toUpperCase() === base.toUpperCase()) return roundMoney(amount);
+  const stored = getStoredRate(db, propertyId, currency, base);
+  if (!stored) {
     throw new AccountingError(
       'FX_RATE_UNKNOWN',
-      `لا يوجد سعر صرف معروف من ${from.currency} إلى ${base} لترحيل القيد`,
+      `لا يوجد سعر صرف معروف من ${currency} إلى ${base} لترحيل القيد`,
       400
     );
   }
-  return roundMoney(fromAmount * fromBase.rate);
+  return roundMoney(amount * stored.rate);
 }
 
 /**
@@ -326,7 +326,15 @@ export function executeExchangeTransfer(
     );
   }
 
-  const baseAmount = exchangeBaseAmount(db, propertyId, from, to, fromAmount, toAmount);
+  // G1: value EACH leg at the CURRENT stored rate for its own
+  // currency. The frozen quote decides what the guest receives (the
+  // container movements above); the GL legs must reflect what those
+  // movements are worth now, or the foreign container's GL account
+  // drifts from its real balance by the spread. The spread itself is
+  // a real FX gain/loss (4910/5910), never absorbed into a container.
+  const valueGivenBase = valueInBaseCurrency(db, propertyId, from.currency, fromAmount);
+  const valueReceivedBase = valueInBaseCurrency(db, propertyId, to.currency, toAmount);
+  const fxGainLoss = roundMoney(valueReceivedBase - valueGivenBase);
 
   // from→to stored rate for the movement rows (falls back to the
   // frozen quote, inverted when the quote runs the other way).
@@ -336,19 +344,36 @@ export function executeExchangeTransfer(
     (exchange.direction === 'FOREIGN_TO_BASE' ? 1 / exchange.fx_rate : exchange.fx_rate);
   const fxSource = storedFx?.source ?? exchange.fx_source;
 
+  const jeLines: Array<{ accountId: number; debit: number; credit: number; description: string }> = [
+    { accountId: to.account_id, debit: valueReceivedBase, credit: 0, description: `صرافة وارد من ${from.name_ar}` },
+    { accountId: from.account_id, debit: 0, credit: valueGivenBase, description: `صرافة صادر إلى ${to.name_ar}` }
+  ];
+  if (fxGainLoss > 0) {
+    jeLines.push({
+      accountId: getAccountIdByRole(db, propertyId, 'FX_GAIN'),
+      debit: 0,
+      credit: fxGainLoss,
+      description: `أرباح فرق صرف — سعر التنفيذ ${exchange.fx_rate} مقابل السعر المخزّن`
+    });
+  } else if (fxGainLoss < 0) {
+    jeLines.push({
+      accountId: getAccountIdByRole(db, propertyId, 'FX_LOSS'),
+      debit: Math.abs(fxGainLoss),
+      credit: 0,
+      description: `خسائر فرق صرف — سعر التنفيذ ${exchange.fx_rate} مقابل السعر المخزّن`
+    });
+  }
+
   const je = postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'CURRENCY_EXCHANGE',
     sourceId: exchange.id,
     referenceNumber: exchange.exchange_number,
-    description: `صرافة للضيف ${exchange.guest_name}: ${exchange.foreign_amount} ${exchange.foreign_currency} = ${exchange.base_amount} ${exchange.base_currency} بسعر ${exchange.fx_rate}`,
+    description: `صرافة للضيف ${exchange.guest_name}: ${exchange.foreign_amount} ${exchange.foreign_currency} = ${exchange.base_amount} ${exchange.base_currency} بسعر ${exchange.fx_rate}${fxGainLoss !== 0 ? ` — فرق صرف ${fxGainLoss > 0 ? '+' : ''}${fxGainLoss}` : ''}`,
     createdBy: exchange.requested_by,
     approvedBy: approver.id,
-    lines: [
-      { accountId: to.account_id, debit: baseAmount, credit: 0, description: `صرافة وارد من ${from.name_ar}` },
-      { accountId: from.account_id, debit: 0, credit: baseAmount, description: `صرافة صادر إلى ${to.name_ar}` }
-    ]
+    lines: jeLines
   });
 
   const outDescription = `صرافة ${exchange.exchange_number} — ${fromAmount} ${from.currency} = ${toAmount} ${to.currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — الضيف ${exchange.guest_name}`;
@@ -399,6 +424,9 @@ export function executeExchangeTransfer(
       baseAmount: exchange.base_amount,
       baseCurrency: exchange.base_currency,
       fxRate: exchange.fx_rate,
+      valueGivenBase,
+      valueReceivedBase,
+      fxGainLoss,
       journalEntryId: je.id,
       journalNumber: je.entryNumber
     }
