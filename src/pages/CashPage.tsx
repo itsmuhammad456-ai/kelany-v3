@@ -898,7 +898,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const [profitModal, setProfitModal] = useState<{ containerId: string; amount: string; recipient: string; reason: string; cashBoxId: number | null } | null>(null);
   const [moveModal, setMoveModal] = useState<{ containerId: string; kind: 'deposit' | 'withdraw'; amount: string; counterAccountId: string; notes: string; cashBoxId: number | null } | null>(null);
   const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
-  const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string } | null>(null);
+  const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string; containerId: string } | null>(null);
   const [boxForm, setBoxForm] = useState<{ code: string; nameAr: string; nameEn: string; kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT'; parentBoxId: string; department: string; provider: string; currency: string; openingBalance: string } | null>(null);
   // Confirmed vs pending / FX strip / historical snapshot
   const [pendingSummary, setPendingSummary] = useState<PendingSummary | null>(null);
@@ -1185,21 +1185,24 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     e.preventDefault();
     if (!recModal) return;
     try {
-      const out = await apiFetch<{ id: number; systemBalance: number; actualBalance: number; variance: number }>('/api/cash/reconcile', {
+      const out = await apiFetch<{ id: number; systemBalance: number; actualBalance: number; variance: number; journalEntryId?: number | null; journalNumber?: string | null; containerId?: number | null; containerNameAr?: string | null }>('/api/cash/reconcile', {
         method: 'POST',
         body: JSON.stringify({
           cashBoxId: Number(recModal.boxId),
           reconcileType: recModal.type,
           actualBalance: Number(recModal.actual),
           statementRef: recModal.ref,
-          notes: recModal.notes
+          notes: recModal.notes,
+          containerId: recModal.containerId ? Number(recModal.containerId) : undefined
         })
       });
       flash(
         out.variance === 0
           ? (ar ? 'تم تسجيل المطابقة — الرصيد مطابق تمامًا ✓' : 'Reconciliation saved — balances match ✓')
-          : (ar ? `تم تسجيل المطابقة — فرق ${fmtMoney(out.variance, cur)} (${out.variance > 0 ? 'زيادة' : 'عجز'})` : `Reconciliation saved — variance ${fmtMoney(out.variance, cur)}`),
-        out.variance === 0 ? 'ok' : 'err'
+          : (ar
+            ? `تم ترحيل قيد الفرق ${out.journalNumber || ''} — ${out.variance > 0 ? 'زيادة' : 'عجز'} ${fmtMoney(Math.abs(out.variance), cur)}${out.containerNameAr ? ` على حاوية ${out.containerNameAr}` : ''} ✓`
+            : `Variance journal ${out.journalNumber || ''} posted — ${out.variance > 0 ? 'surplus' : 'shortage'} ${fmtMoney(Math.abs(out.variance), cur)} ✓`),
+        out.variance === 0 ? 'ok' : 'ok'
       );
       setRecModal(null);
       load();
@@ -1724,7 +1727,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 <Plus className="w-3.5 h-3.5" /> {ar ? 'أضف حاوية لهذه الخزنة' : 'Add container to this box'}
               </button>
               <button
-                onClick={() => { setBoxDetail(null); setRecModal({ boxId: String(boxDetail.id), type: boxDetail.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '' }); }}
+                onClick={() => { setBoxDetail(null); setRecModal({ boxId: String(boxDetail.id), type: boxDetail.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '', containerId: '' }); }}
                 className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold flex items-center gap-1"
               >
                 <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزنة' : 'Count / reconcile this box'}
@@ -2059,6 +2062,15 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 <option value="BANK_STATEMENT">{ar ? 'مطابقة كشف بنكي' : 'Bank statement'}</option>
               </select>
             </div>
+            <div>
+              <label className={labelCls}>{ar ? 'الحاوية التي يُرحَّل عليها الفرق (اختياري)' : 'Container the variance posts to (optional)'}</label>
+              <select value={recModal.containerId} onChange={(e) => setRecModal({ ...recModal, containerId: e.target.value })} className={inputCls}>
+                <option value="">{ar ? 'تلقائي — أكبر حصة نقدية في هذه الخزينة' : 'Automatic — largest cash portion in this box'}</option>
+                {(totals?.by_box.find((x) => x.box_id === Number(recModal.boxId))?.containers || [])
+                  .filter((c) => !recBox || c.currency === recBox.currency)
+                  .map((c) => <option key={c.container_id} value={c.container_id}>{c.name_ar} ({c.currency}) — {fmtMoney(c.balance, '')}</option>)}
+              </select>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className={labelCls}>{ar ? 'الرصيد النظامي' : 'System balance'}</label>
@@ -2083,7 +2095,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
               <input value={recModal.notes} onChange={(e) => setRecModal({ ...recModal, notes: e.target.value })} className={inputCls} />
             </div>
-            <p className="text-[11px] text-slate-500">{ar ? 'يتم حفظ المطابقة بسجلها — ولا يتم تعديل رصيد الخزينة تلقائيًا؛ أي فرق يُعالج بقيد تسوية من المحاسب.' : 'The reconciliation is saved — the box balance is not changed automatically.'}</p>
+            <p className="text-[11px] text-slate-500">{ar ? 'أي فرق يُرحَّل تلقائيًا بقيد متوازن إلى الأستاذ العام: العجز إلى مصروف الهالك (5401) والزيادة إلى إيراد زيادة الجرد (4911)، مع تعديل رصيد الحاوية والخزينة بنفس المبلغ.' : 'Any variance posts automatically as a balanced journal: shortage to waste expense (5401), surplus to count-overage gain (4911), adjusting the container and box by the same amount.'}</p>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setRecModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button className="px-4 py-2 rounded bg-emerald-600 text-white font-bold">{ar ? 'تسجيل المطابقة' : 'Record Reconciliation'}</button>
