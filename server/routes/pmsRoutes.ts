@@ -1176,7 +1176,18 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     return { ...s, effectiveCheckInDate: effectiveIn, effectiveCheckOutDate: effectiveOut };
   });
 
-  res.json({ rooms, stays: staysWithEffective, suites });
+  res.json({ rooms, stays: staysWithEffective, suites, channelBlocks: db
+    .prepare(
+      `SELECT cb.*, c.code AS channel_code, c.name_ar AS channel_name_ar, r.room_number
+       FROM channel_blocks cb
+       JOIN channel_listings cl ON cl.id = cb.channel_listing_id
+       JOIN channels c ON c.id = cl.channel_id
+       JOIN rooms r ON r.id = cb.room_id
+       WHERE cb.property_id = ? AND cb.status IN ('ACTIVE','CONFLICT')
+         AND cb.start_date <= ? AND cb.end_date >= ?
+       ORDER BY cb.start_date ASC`
+    )
+    .all(pid, endDate, startDate) });
 });
 
 pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -1521,6 +1532,8 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       ratePlanId: b.ratePlanId !== undefined && b.ratePlanId !== null ? Number(b.ratePlanId) : undefined,
       halfDayMode: b.halfDayMode,
       fxRate,
+      commissionTreatment: b.commissionTreatment,
+      commissionAmount: b.commissionAmount !== undefined && b.commissionAmount !== null ? Number(b.commissionAmount) : undefined,
       stays: Array.isArray(b.stays)
         ? b.stays.map((s: Record<string, unknown>) => ({
             id: s.id ? Number(s.id) : undefined,
@@ -1533,6 +1546,9 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
             guestIds: Array.isArray(s.guestIds) ? (s.guestIds as number[]) : undefined,
             notes: s.notes as string | undefined,
+            channelId: s.channelId !== undefined && s.channelId !== null ? Number(s.channelId) : undefined,
+            collectionMode: s.collectionMode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' | undefined,
+            extensionOfStayId: s.extensionOfStayId ? Number(s.extensionOfStayId) : undefined,
             halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
             halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
           }))
@@ -1569,9 +1585,18 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       suiteId: b.suiteId ? Number(b.suiteId) : null,
       suiteMode: b.suiteMode || 'NONE',
       fxRate,
+      // Channel identity (migration 028): the booking's channel + how its
+      // money is collected. Direct bookings stay PROPERTY_COLLECTED.
+      channelId: b.channelId ? Number(b.channelId) : null,
+      collectionMode: b.collectionMode,
+      externalReservationCode: b.externalReservationCode ? String(b.externalReservationCode) : '',
       stays: (b.stays || []).map((s: Record<string, unknown>) => ({
         ...s,
         roomId: Number(s.roomId),
+        channelId: s.channelId !== undefined && s.channelId !== null ? Number(s.channelId) : undefined,
+        collectionMode: s.collectionMode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' | undefined,
+        extensionOfStayId: s.extensionOfStayId ? Number(s.extensionOfStayId) : undefined,
+        extensionOfStayIndex: s.extensionOfStayIndex !== undefined && s.extensionOfStayIndex !== null ? Number(s.extensionOfStayIndex) : undefined,
         halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
         halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
       })),
@@ -1749,7 +1774,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
-  const { reason, cancellationFee } = req.body || {};
+  const { reason, cancellationFee, commissionTreatment, commissionAmount } = req.body || {};
   const result = withTransaction(db, () =>
     cancelStay(
       db,
@@ -1757,7 +1782,9 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
       stayId,
       req.user!,
       reason || 'Cancelled',
-      cancellationFee !== undefined && cancellationFee !== null ? Number(cancellationFee) : undefined
+      cancellationFee !== undefined && cancellationFee !== null ? Number(cancellationFee) : undefined,
+      commissionTreatment,
+      commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
     )
   );
   res.json({ ok: true, ...result });
