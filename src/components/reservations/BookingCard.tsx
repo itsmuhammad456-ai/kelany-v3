@@ -52,6 +52,12 @@ export interface BookingRow {
   discount_value?: number;
   deposit_expected?: number;
   tax_exempt?: number;
+  /** Payment schedule (migration 034): FULL | DEPOSIT_BALANCE | PER_DAY. */
+  payment_schedule?: string;
+  reminder_interval_days?: number;
+  /** Trusted guest — pays later; reminder is a manager follow-up. */
+  pay_later?: number;
+  pay_later_note?: string;
   full_name: string;
   full_name_ar: string;
   phone: string;
@@ -296,6 +302,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             bits.push(<span key="suite" className="inline-flex items-center gap-1"><BedDouble className="w-3 h-3" />{booking.suite_mode === 'WHOLE' ? (ar ? `سويت كامل: ${booking.stays[0].suite_name_ar}` : `Whole suite: ${booking.stays[0].suite_name_en || ''}`) : (ar ? `غرفة من سويت: ${booking.stays[0].suite_name_ar}` : `Room from suite: ${booking.stays[0].suite_name_en || ''}`)}</span>);
           }
           if ((booking as any).channel_id) bits.push(<span key="ch">{(booking as any).collection_mode === 'CHANNEL_COLLECTED' ? (ar ? 'تحصيل القناة' : 'Channel collects') : (ar ? 'دفع في الفندق' : 'Pay at property')}</span>);
+          // Payment schedule + trusted pay-later (migration 034): quiet
+          // chips on the same grey meta line — the balance due itself
+          // never changes because the guest is trusted.
+          if (booking.payment_schedule === 'PER_DAY') bits.push(<span key="sched" className="inline-flex items-center gap-1 font-bold text-[#0d2a45] dark:text-amber-300">{ar ? 'دفع يومي' : 'Pay per day'}</span>);
+          if (booking.payment_schedule === 'DEPOSIT_BALANCE') bits.push(<span key="sched" className="inline-flex items-center gap-1 font-bold text-[#0d2a45] dark:text-amber-300">{ar ? 'عربون + باقي' : 'Deposit + balance'}</span>);
+          if (Number(booking.pay_later || 0) === 1) bits.push(<span key="pl" className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300">{ar ? `دفع آجل${booking.pay_later_note ? ` — ${booking.pay_later_note}` : ''}` : `Pay later${booking.pay_later_note ? ` — ${booking.pay_later_note}` : ''}`}</span>);
           if (bits.length === 0) return null;
           return <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 dark:text-slate-400">{bits}</div>;
         })()}
