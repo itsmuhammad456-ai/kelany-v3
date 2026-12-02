@@ -31,6 +31,7 @@ interface RoomRow {
   id: number;
   room_number: string;
   status: string;
+  hk_status?: string;
   building_id: number;
   floor_id: number;
   room_type_id: number;
@@ -513,9 +514,16 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               <div key={r.id} className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs ${r.is_active ? '' : 'opacity-55'}`}>
                 <div className="flex items-center justify-between">
                   <div className="font-extrabold text-base">#{r.room_number}</div>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${STATUS_BADGE[r.status] || ''}`}>
-                    {ar ? (STATUS_AR[r.status] || r.status) : r.status}
-                  </span>
+                  <div className="flex items-center gap-1">
+                    {r.hk_status && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${r.hk_status === 'DIRTY' ? 'bg-rose-100 text-rose-800 border-rose-200' : r.hk_status === 'CLEANING' ? 'bg-amber-100 text-amber-800 border-amber-200' : r.hk_status === 'INSPECTED' ? 'bg-sky-100 text-sky-800 border-sky-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>
+                        {ar ? ({ CLEAN: 'نظيفة', DIRTY: 'متسخة', CLEANING: 'قيد التنظيف', INSPECTED: 'بانتظار الفحص', READY: 'جاهزة' } as Record<string, string>)[r.hk_status] || r.hk_status : r.hk_status}
+                      </span>
+                    )}
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${STATUS_BADGE[r.status] || ''}`}>
+                      {ar ? (STATUS_AR[r.status] || r.status) : r.status}
+                    </span>
+                  </div>
                 </div>
                 <div className="text-slate-600 dark:text-slate-300 font-semibold">{ar ? r.room_type_name_ar : r.room_type_name_en}</div>
                 <div className="text-[11px] text-slate-500">{r.building_name_ar} • {r.floor_name_ar}</div>
