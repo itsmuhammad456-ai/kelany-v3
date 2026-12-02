@@ -3,8 +3,9 @@ import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/cry
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { withTransaction } from '../db/connection.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
-import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull } from './fxService.ts';
+import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -2688,6 +2689,297 @@ export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
   else if (statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_IN';
 
   db.prepare("UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?").run(nextStatus, bookingId);
+}
+
+// ===== GROUP OPERATIONS (Track 1 P1) =====
+// A group used to be six separate everythings. These functions treat the
+// group as one unit: one folio (the sum of its bookings' financial
+// summaries, converted to base at the STORED rate — never 1:1), one
+// balance, one bulk check-in/out, one cancel. Money rules are inherited
+// from getBookingFinancialSummary, so approved-only paid / pending-never-
+// reduces-due / FX-safe conversion hold at group level exactly as they do
+// per booking.
+
+export interface GroupBookingLine {
+  bookingId: number;
+  bookingNumber: string;
+  guestName: string;
+  currency: string;
+  status: string;
+  checkInDate: string;
+  checkOutDate: string;
+  rooms: Array<{ stayId: number; roomNumber: string; status: string; checkInDate: string; checkOutDate: string }>;
+  totalAmount: number;
+  netCollected: number;
+  balanceDue: number;
+  pendingApprovalAmount: number;
+  overpayment: number;
+}
+
+export interface GroupFinancialSummary {
+  groupId: number;
+  groupCode: string;
+  groupName: string;
+  status: string;
+  derivedStatus: string;
+  baseCurrency: string;
+  bookings: GroupBookingLine[];
+  counts: { bookings: number; stays: number; guests: number; confirmedStays: number; checkedInStays: number; checkedOutStays: number };
+  totalsBase: { total: number; paid: number; due: number; pending: number; overpayment: number };
+  fxUnconvertedCurrencies: string[];
+}
+
+/** Derive the group lifecycle status from its bookings — the
+ * `booking_groups.status` enum existed for years but nothing ever wrote
+ * it. Same shape as syncBookingStatus, at group level. */
+export function deriveGroupStatus(bookingStatuses: string[]): string {
+  if (bookingStatuses.length === 0) return 'ACTIVE';
+  if (bookingStatuses.every((s) => s === 'CANCELLED')) return 'CANCELLED';
+  if (bookingStatuses.every((s) => s === 'NO_SHOW' || s === 'CANCELLED')) return 'CANCELLED';
+  if (bookingStatuses.every((s) => s === 'CHECKED_OUT' || s === 'CANCELLED')) return 'CHECKED_OUT';
+  if (bookingStatuses.some((s) => s === 'CHECKED_IN' || s === 'PARTIAL_IN')) return 'CHECKED_IN';
+  if (bookingStatuses.some((s) => s === 'CHECKED_OUT')) return 'CHECKED_IN';
+  return 'CONFIRMED';
+}
+
+/** Write the derived status back to the master row (only when changed). */
+export function syncGroupStatus(db: DatabaseSync, groupId: number): string {
+  const rows = db
+    .prepare('SELECT status FROM bookings WHERE booking_group_id = ?')
+    .all(groupId) as Array<{ status: string }>;
+  const derived = deriveGroupStatus(rows.map((r) => r.status));
+  db.prepare("UPDATE booking_groups SET status = ? WHERE id = ? AND status != ?").run(derived, groupId, derived);
+  return derived;
+}
+
+export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, groupId: number): GroupFinancialSummary {
+  const group = db
+    .prepare('SELECT id, group_code, group_name, status FROM booking_groups WHERE id = ? AND property_id = ?')
+    .get(groupId, propertyId) as { id: number; group_code: string; group_name: string; status: string } | undefined;
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  const base = getBaseCurrency(db, propertyId);
+
+  const bookingRows = db
+    .prepare(
+      `SELECT bk.id, bk.booking_number, bk.currency, bk.status, g.full_name_ar, g.full_name,
+              MIN(s.check_in_date) AS min_in, MAX(s.check_out_date) AS max_out
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       LEFT JOIN stays s ON s.booking_id = bk.id AND s.status != 'CANCELLED'
+       WHERE bk.property_id = ? AND bk.booking_group_id = ?
+       GROUP BY bk.id ORDER BY min_in ASC, bk.id ASC`
+    )
+    .all(propertyId, groupId) as Array<Record<string, unknown>>;
+
+  const bookings: GroupBookingLine[] = bookingRows.map((b) => {
+    const fin = getBookingFinancialSummary(db, Number(b.id));
+    const stays = db
+      .prepare(
+        `SELECT s.id AS stay_id, r.room_number, s.status, s.check_in_date, s.check_out_date
+         FROM stays s JOIN rooms r ON r.id = s.room_id
+         WHERE s.booking_id = ? AND s.status != 'CANCELLED' ORDER BY s.id ASC`
+      )
+      .all(Number(b.id)) as Array<{ stay_id: number; room_number: string; status: string; check_in_date: string; check_out_date: string }>;
+    return {
+      bookingId: Number(b.id),
+      bookingNumber: String(b.booking_number),
+      guestName: String(b.full_name_ar || b.full_name || ''),
+      currency: String(b.currency || base),
+      status: String(b.status),
+      checkInDate: String(b.min_in || ''),
+      checkOutDate: String(b.max_out || ''),
+      rooms: stays.map((s) => ({ stayId: s.stay_id, roomNumber: s.room_number, status: s.status, checkInDate: s.check_in_date, checkOutDate: s.check_out_date })),
+      totalAmount: fin.totalAmount,
+      netCollected: fin.netCollected,
+      balanceDue: fin.balanceDue,
+      pendingApprovalAmount: fin.pendingApprovalAmount,
+      overpayment: fin.overpayment
+    };
+  });
+
+  // Convert each booking's own-currency figures to base at the STORED
+  // rate. A booking in a currency with no stored rate is EXCLUDED from
+  // the totals (never 1:1) and its currency is flagged — the headline
+  // due is then incomplete, and the UI says so next to the number.
+  const toBase = (pick: (l: GroupBookingLine) => number) =>
+    sumInBaseCurrency(db, propertyId, bookings.map((l) => ({ amount: pick(l), currency: l.currency })));
+  const totalConv = toBase((l) => l.totalAmount);
+  const paidConv = toBase((l) => l.netCollected);
+  const dueConv = toBase((l) => l.balanceDue);
+  const pendingConv = toBase((l) => l.pendingApprovalAmount);
+  const overConv = toBase((l) => l.overpayment);
+  const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies, ...dueConv.unconvertedCurrencies, ...pendingConv.unconvertedCurrencies, ...overConv.unconvertedCurrencies])].sort();
+
+  const counts = {
+    bookings: bookings.length,
+    stays: bookings.reduce((s, l) => s + l.rooms.length, 0),
+    guests: Number(
+      (db
+        .prepare(
+          `SELECT COALESCE(SUM(s.adults + s.children), 0) AS g FROM stays s JOIN bookings b ON b.id = s.booking_id
+           WHERE b.booking_group_id = ? AND s.status != 'CANCELLED'`
+        )
+        .get(groupId) as { g: number }).g || 0
+    ),
+    confirmedStays: bookings.reduce((s, l) => s + l.rooms.filter((r) => r.status === 'CONFIRMED').length, 0),
+    checkedInStays: bookings.reduce((s, l) => s + l.rooms.filter((r) => r.status === 'CHECKED_IN').length, 0),
+    checkedOutStays: bookings.reduce((s, l) => s + l.rooms.filter((r) => r.status === 'CHECKED_OUT').length, 0)
+  };
+
+  return {
+    groupId: group.id,
+    groupCode: group.group_code,
+    groupName: group.group_name,
+    status: group.status,
+    derivedStatus: deriveGroupStatus(bookings.map((l) => l.status)),
+    baseCurrency: base,
+    bookings,
+    counts,
+    totalsBase: {
+      total: roundMoney(totalConv.total),
+      paid: roundMoney(paidConv.total),
+      due: roundMoney(dueConv.total),
+      pending: roundMoney(pendingConv.total),
+      overpayment: roundMoney(overConv.total)
+    },
+    fxUnconvertedCurrencies
+  };
+}
+
+export interface BulkStayResult {
+  stayId: number;
+  bookingId: number;
+  bookingNumber: string;
+  roomNumber: string;
+  ok: boolean;
+  error?: string;
+  errorCode?: string;
+}
+
+/**
+ * Bulk check-in for a whole group: every CONFIRMED stay, one action.
+ * Each stay runs in its own transaction inside checkInStay (deposit
+ * block, dirty-room gate, whole-suite cascade all still apply per stay),
+ * so one blocked room never cancels the rest — the result lists what
+ * moved and what failed, with the reason, per room. Stays already moved
+ * by a whole-suite cascade are skipped, not re-attempted.
+ */
+export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedIn: number; failed: number } {
+  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  const stays = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
+       FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
+       WHERE bk.property_id = ? AND bk.booking_group_id = ? AND s.status = 'CONFIRMED'
+       ORDER BY r.room_number`
+    )
+    .all(propertyId, groupId) as Array<{ stay_id: number; booking_id: number; booking_number: string; room_number: string }>;
+  const results: BulkStayResult[] = [];
+  for (const st of stays) {
+    // A whole-suite cascade may already have checked this stay in.
+    const current = db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
+    if (current?.status !== 'CONFIRMED') {
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: current?.status === 'CHECKED_IN', error: current?.status === 'CHECKED_IN' ? undefined : `Stay is now ${current?.status}` });
+      continue;
+    }
+    try {
+      withTransaction(db, () => checkInStay(db, propertyId, st.stay_id, user));
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
+    } catch (e: unknown) {
+      const err = e as { code?: string; message?: string };
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Check-in failed', errorCode: err.code });
+    }
+  }
+  syncGroupStatus(db, groupId);
+  return { results, checkedIn: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
+}
+
+/**
+ * Bulk check-out for a whole group: every CHECKED_IN stay, one action.
+ * The per-booking balance block still applies (checkOutStay refuses a
+ * stay whose booking still owes money) — a guest who has not paid stays
+ * listed as failed with the exact due, and the receptionist pays then
+ * retries. No manager override in bulk: an override is a per-guest
+ * decision with a reason, made on the single-stay flow.
+ */
+export function bulkGroupCheckOut(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedOut: number; failed: number } {
+  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  const stays = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
+       FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
+       WHERE bk.property_id = ? AND bk.booking_group_id = ? AND s.status = 'CHECKED_IN'
+       ORDER BY r.room_number`
+    )
+    .all(propertyId, groupId) as Array<{ stay_id: number; booking_id: number; booking_number: string; room_number: string }>;
+  const results: BulkStayResult[] = [];
+  for (const st of stays) {
+    const current = db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
+    if (current?.status !== 'CHECKED_IN') {
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: current?.status === 'CHECKED_OUT', error: current?.status === 'CHECKED_OUT' ? undefined : `Stay is now ${current?.status}` });
+      continue;
+    }
+    try {
+      withTransaction(db, () => checkOutStay(db, propertyId, st.stay_id, user));
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
+    } catch (e: unknown) {
+      const err = e as { code?: string; message?: string };
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Check-out failed', errorCode: err.code });
+    }
+  }
+  syncGroupStatus(db, groupId);
+  return { results, checkedOut: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
+}
+
+/**
+ * Cancel a whole group: every CONFIRMED stay of every member booking is
+ * cancelled with the policy fee (cancelStay — folio charge + balanced
+ * journal, same as the single-stay flow). CHECKED_IN stays are NOT
+ * cancelled here — a guest who is already in the hotel cannot be
+ * "cancelled" by a group action; they are reported as skipped. The
+ * group status lands on CANCELLED once every booking is cancelled.
+ */
+export function cancelGroup(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser, reason?: string): { results: BulkStayResult[]; cancelled: number; skipped: number } {
+  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  const stays = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number, s.status
+       FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
+       WHERE bk.property_id = ? AND bk.booking_group_id = ? AND s.status IN ('CONFIRMED','CHECKED_IN')
+       ORDER BY r.room_number`
+    )
+    .all(propertyId, groupId) as Array<{ stay_id: number; booking_id: number; booking_number: string; room_number: string; status: string }>;
+  const results: BulkStayResult[] = [];
+  for (const st of stays) {
+    if (st.status !== 'CONFIRMED') {
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: 'Guest is already checked in — check out instead of cancelling' });
+      continue;
+    }
+    try {
+      withTransaction(db, () => cancelStay(db, propertyId, st.stay_id, user, reason || 'Group cancelled'));
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
+    } catch (e: unknown) {
+      const err = e as { code?: string; message?: string };
+      results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Cancel failed', errorCode: err.code });
+    }
+  }
+  syncGroupStatus(db, groupId);
+  writeArabicAuditLog(db, {
+    propertyId,
+    userId: user.id,
+    username: user.username,
+    action: 'GROUP_CANCELLED',
+    entityType: 'GROUP',
+    entityId: groupId,
+    entityLabel: `GRP-${groupId}`,
+    messageAr: `تم إلغاء المجموعة — ${results.filter((r) => r.ok).length} غرفة أُلغيت، ${results.filter((r) => !r.ok).length} لم تُلغَ`,
+    reason: reason || 'Group cancelled',
+    after: { cancelled: results.filter((r) => r.ok).length, skipped: results.filter((r) => !r.ok).length }
+  });
+  return { results, cancelled: results.filter((r) => r.ok).length, skipped: results.filter((r) => !r.ok).length };
 }
 
 export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
