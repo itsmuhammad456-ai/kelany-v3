@@ -37,7 +37,11 @@ interface CalStay {
   suite_name_ar?: string; suite_name_en?: string;
 }
 
-/** Effective occupied range: half-day before arrival blocks the previous day, after departure blocks one extra day. */
+interface CalBlock {
+  id: number; channel_code: string; channel_name_ar: string; room_id: number;
+  room_number: string; start_date: string; end_date: string; kind: string;
+  indistinguishable: number; summary: string; status: string;
+}
 function effectiveRange(stay: CalStay): { effectiveIn: string; effectiveOut: string } {
   if (stay.effectiveCheckInDate || stay.effectiveCheckOutDate) {
     return { effectiveIn: stay.effectiveCheckInDate || stay.check_in_date, effectiveOut: stay.effectiveCheckOutDate || stay.check_out_date };
@@ -125,6 +129,8 @@ export const CalendarPage: React.FC<{
   const [rooms, setRooms] = useState<CalRoom[]>([]);
   const [suites, setSuites] = useState<CalSuite[]>([]);
   const [stays, setStays] = useState<CalStay[]>([]);
+  const [channelBlocks, setChannelBlocks] = useState<CalBlock[]>([]);
+  const [selectedBlock, setSelectedBlock] = useState<CalBlock | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Filters
@@ -153,12 +159,13 @@ export const CalendarPage: React.FC<{
     try {
       const startDate = dates[0];
       const endDate = dates[dates.length - 1];
-      const data = await apiFetch<{ rooms: CalRoom[]; stays: CalStay[]; suites?: CalSuite[] }>(
+      const data = await apiFetch<{ rooms: CalRoom[]; stays: CalStay[]; suites?: CalSuite[]; channelBlocks?: CalBlock[] }>(
         `/api/reservations/calendar?startDate=${startDate}&endDate=${endDate}`
       );
       setRooms(data.rooms || []);
       setSuites(data.suites || []);
       setStays(data.stays || []);
+      setChannelBlocks(data.channelBlocks || []);
     } catch { /* ignore */ } finally { setLoading(false); }
   }, [anchorDate, viewMode, customDays]);
 
@@ -668,6 +675,35 @@ export const CalendarPage: React.FC<{
                         </div>
                       );
                     })}
+
+                    {/* Channel blocks (iCal): hatched bars, visually distinct
+                        from Kelany stays — grey-blue Booking.com, coral Airbnb,
+                        red-hatched on conflict. Clicking opens the detail panel. */}
+                    {channelBlocks.filter(b => b.room_id === room.id).map(block => {
+                      const startCol = Math.max(0, dateToCol(block.start_date));
+                      const endCol = Math.min(daysCount, dateToCol(block.end_date));
+                      const width = Math.max(0, (endCol - startCol) * colWidth - 4);
+                      const left = startCol * colWidth + 2;
+                      if (width <= 0) return null;
+                      const isConflict = block.status === 'CONFLICT';
+                      const isAirbnb = block.channel_code === 'AIRBNB';
+                      return (
+                        <div
+                          key={`ch-${block.id}`}
+                          className={`absolute top-1 rounded-md text-white text-[11px] overflow-hidden cursor-pointer select-none z-10 border border-dashed border-white/70 ${isConflict ? 'bg-rose-500/85' : isAirbnb ? 'bg-orange-400/85' : 'bg-slate-500/85'}`}
+                          style={{ left, width, height: ROW_HEIGHT - 8, backgroundImage: 'repeating-linear-gradient(45deg, rgba(255,255,255,0.25) 0 6px, transparent 6px 12px)' }}
+                          title={`${block.channel_name_ar} — ${block.start_date} → ${block.end_date}${isConflict ? ' — ⚠ تعارض' : ''}`}
+                          onClick={e => { e.stopPropagation(); setSelectedBlock(block); setSelectedStay(null); }}
+                        >
+                          <div className="px-2 py-1 h-full flex flex-col justify-center overflow-hidden">
+                            <div className="font-bold truncate leading-tight">
+                              {isConflict ? '⚠ ' : ''}{block.channel_name_ar}{block.kind === 'BLOCK' ? (ar ? ' — حظر' : ' — block') : ''}
+                            </div>
+                            <div className="opacity-80 truncate">{block.start_date} → {block.end_date}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -752,6 +788,30 @@ export const CalendarPage: React.FC<{
               )}
               <button onClick={() => setSelectedStay(null)} className="text-slate-400 hover:text-slate-600 px-1 cursor-pointer">✕</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── SELECTED CHANNEL BLOCK DETAIL PANEL ───────────────────────────── */}
+      {selectedBlock && (
+        <div className="card p-4 border-2 border-rose-200 dark:border-rose-700 bg-white dark:bg-slate-900 shadow-md">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex-1 min-w-[220px]">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-[#0d2a45] dark:text-white">{selectedBlock.channel_name_ar} — {ar ? 'محظور من القناة' : 'Channel block'}</span>
+                <span className={`px-2 py-0.5 rounded-full text-xs font-medium text-white ${selectedBlock.status === 'CONFLICT' ? 'bg-rose-500' : 'bg-slate-500'}`}>
+                  {selectedBlock.status === 'CONFLICT' ? (ar ? '⚠ تعارض مع حجز كيلاني' : '⚠ Conflict with a Kelany stay') : (ar ? 'محظور' : 'Blocked')}
+                </span>
+              </div>
+              <div className="text-xs text-slate-500 mt-1 flex flex-wrap gap-3">
+                <span>🛏 #{selectedBlock.room_number}</span>
+                <span>📅 {selectedBlock.start_date} → {selectedBlock.end_date}</span>
+                <span>{selectedBlock.kind === 'BLOCK' ? (ar ? 'حظر يدوي في القناة' : 'Manual block on the channel') : (ar ? 'حجز من القناة' : 'Channel reservation')}</span>
+                {selectedBlock.indistinguishable ? <span>{ar ? 'بوكينج: لا يُميَّز الحجز عن الإغلاق اليدوي' : 'Booking.com: booking vs manual close indistinguishable'}</span> : null}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">{ar ? 'هذا الحظر يمنع حجزاً مباشراً جديداً على هذه الليالي. إدارته (تحرير/حل تعارض) من صفحة القنوات.' : 'This block prevents a new direct booking on these nights. Manage it (release / resolve conflict) from the Channels page.'}</p>
+            </div>
+            <button onClick={() => setSelectedBlock(null)} className="text-slate-400 hover:text-slate-600 px-1 cursor-pointer">✕</button>
           </div>
         </div>
       )}
