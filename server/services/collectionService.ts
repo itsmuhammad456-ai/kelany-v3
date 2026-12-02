@@ -1,0 +1,573 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { getBaseCurrency, getSetting, sumInBaseCurrency } from './fxService.ts';
+import { getBookingFinancialSummary, normalizePaymentSchedule, clampReminderInterval } from './reservationService.ts';
+import type { PaymentSchedule } from './reservationService.ts';
+
+/**
+ * Daily collection reminders — the computation core.
+ *
+ * Real case: a guest books 4 days and pays DAY BY DAY.
+ *
+ * MONEY RULES (no loopholes):
+ * - Installments are per-night amounts: the stay's room total
+ *   (total_room_amount, booking currency) split across its nights,
+ *   remainder on the last night. Half-day / services / buffet are NOT
+ *   installments — they live in the booking's balance due.
+ * - Approved, settled payments only (via getBookingFinancialSummary —
+ *   the same source as the booking card). Pending-approval payments
+ *   NEVER reduce a due. FIFO: approved net paid is allocated to the
+ *   earliest unpaid installments first.
+ * - due_today = today's installment minus approved payments not already
+ *   allocated to earlier installments. Past unpaid installments =
+ *   overdue. Both are capped by the booking's real balance due
+ *   (discounts respected; a fully-paid booking shows 0 even if an
+ *   installment looks unpaid in isolation).
+ * - Channel-collected stays are excluded (the channel owes, not the
+ *   guest). Trusted / pay-later bookings are excluded from the
+ *   receptionist rows — they become a MANAGER follow-up instead, but
+ *   their balance stays in the monitor's remaining total.
+ *
+ * "Today" is the HOTEL date (property timezone, Africa/Cairo default),
+ * the same convention as the notification digests. "Collected today"
+ * matches payments by their UTC created_at converted into the property
+ * timezone, so a payment at 01:00 Cairo counts for the Cairo day.
+ */
+
+export type { PaymentSchedule } from './reservationService.ts';
+export { normalizePaymentSchedule, clampReminderInterval } from './reservationService.ts';
+
+/** Management frequency setting: how many times the window appears. */
+export type CollectionFrequency = { mode: 'day' | 'shift'; times: number; raw: string };
+
+export function getCollectionReminderFrequency(db: DatabaseSync, propertyId: number): CollectionFrequency {
+  const raw = getSetting(db, propertyId, 'collection_reminder_frequency', 'day2').trim();
+  const m = /^(day|shift)([123])$/.exec(raw);
+  if (!m) return { mode: 'day', times: 2, raw: 'day2' };
+  return { mode: m[1] as 'day' | 'shift', times: Number(m[2]), raw };
+}
+
+export const COLLECTION_FREQUENCY_OPTIONS: Array<{ value: string; labelAr: string; labelEn: string }> = [
+  { value: 'day1', labelAr: 'مرة في اليوم', labelEn: 'Once per day' },
+  { value: 'day2', labelAr: 'مرتين في اليوم', labelEn: 'Twice per day' },
+  { value: 'day3', labelAr: '٣ مرات في اليوم', labelEn: '3 times per day' },
+  { value: 'shift1', labelAr: 'مرة كل وردية', labelEn: 'Once per shift' },
+  { value: 'shift2', labelAr: 'مرتين كل وردية', labelEn: 'Twice per shift' }
+];
+
+export function collectionFrequencyLabel(raw: string, lang: 'ar' | 'en'): string {
+  const opt = COLLECTION_FREQUENCY_OPTIONS.find((o) => o.value === raw);
+  if (!opt) return lang === 'ar' ? 'مرتين في اليوم' : 'Twice per day';
+  return lang === 'ar' ? opt.labelAr : opt.labelEn;
+}
+
+export function todayInPropertyTimezone(db: DatabaseSync, propertyId: number): string {
+  const prop = db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+    | { timezone: string }
+    | undefined;
+  const timezone = prop?.timezone || 'Africa/Cairo';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+export function propertyTimezone(db: DatabaseSync, propertyId: number): string {
+  const prop = db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+    | { timezone: string }
+    | undefined;
+  return prop?.timezone || 'Africa/Cairo';
+}
+
+/** UTC 'YYYY-MM-DD HH:MM:SS' -> calendar date in the given timezone. */
+export function utcTimestampToTimezoneDate(utcTs: string, timezone: string): string {
+  const d = new Date(`${utcTs.replace(' ', 'T')}Z`);
+  if (Number.isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+export function daysBetween(a: string, b: string): number {
+  const da = new Date(`${a}T12:00:00Z`).getTime();
+  const db = new Date(`${b}T12:00:00Z`).getTime();
+  return Math.round((db - da) / 86400000);
+}
+
+/** Split a total across N nights: equal shares, remainder on the last night. */
+export function splitAcrossNights(total: number, nights: number): number[] {
+  if (nights <= 0) return [];
+  const per = Math.floor((Math.round(total * 100) / nights) * 1) / 100;
+  const amounts = Array.from({ length: nights }, () => per);
+  const remainder = roundMoney(total - per * nights);
+  amounts[amounts.length - 1] = roundMoney(amounts[amounts.length - 1] + remainder);
+  return amounts;
+}
+
+export interface CollectionRow {
+  stayId: number;
+  bookingId: number;
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  currency: string;
+  schedule: PaymentSchedule;
+  /** Amount due for today's installment (booking currency). */
+  dueToday: number;
+  /** Unpaid installments whose day already passed (booking currency). */
+  overdue: number;
+  /** dueToday + overdue. */
+  totalDue: number;
+  /** Days since the earliest unpaid installment (0 = not overdue). */
+  daysLate: number;
+  /** Whole-booking balance due (approved only) — the cap. */
+  balanceDue: number;
+  checkInDate: string;
+  checkOutDate: string;
+  /** Date of the earliest unpaid installment, '' when none. */
+  earliestUnpaidDate: string;
+  remindable: boolean;
+  lastReminderAt: string | null;
+  intervalDays: number;
+  payLater: boolean;
+  payLaterNote: string;
+}
+
+export interface FollowUpRow {
+  bookingId: number;
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  currency: string;
+  schedule: PaymentSchedule;
+  balanceDue: number;
+  checkInDate: string;
+  checkOutDate: string;
+  payLaterNote: string;
+}
+
+export interface CollectionsResult {
+  date: string;
+  baseCurrency: string;
+  /** Receptionist rows: remindable due-today + ALL overdue, never trusted. */
+  rows: CollectionRow[];
+  overdueRows: CollectionRow[];
+  /** Trusted / pay-later bookings with a balance — manager follow-up only. */
+  followUpRows: FollowUpRow[];
+  monitor: {
+    expectedToday: number;
+    collectedToday: number;
+    remaining: number;
+    overdueTotal: number;
+    overdueCount: number;
+    dueTodayCount: number;
+    followUpCount: number;
+    unconvertedCurrencies: string[];
+  };
+  frequency: CollectionFrequency;
+}
+
+interface StayRow {
+  id: number;
+  booking_id: number;
+  check_in_date: string;
+  check_out_date: string;
+  total_room_amount: number;
+  status: string;
+  room_number: string;
+  booking_number: string;
+  currency: string;
+  payment_schedule: string;
+  reminder_interval_days: number;
+  last_reminder_at: string | null;
+  pay_later: number;
+  pay_later_note: string;
+  full_name: string;
+  full_name_ar: string;
+  phone: string;
+}
+
+export function computeCollections(db: DatabaseSync, propertyId: number, todayOverride?: string): CollectionsResult {
+  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
+  const baseCurrency = getBaseCurrency(db, propertyId);
+  const timezone = propertyTimezone(db, propertyId);
+  const frequency = getCollectionReminderFrequency(db, propertyId);
+
+  const stays = db
+    .prepare(
+      `SELECT s.id, s.booking_id, s.check_in_date, s.check_out_date, s.total_room_amount, s.status,
+              r.room_number, b.booking_number, b.currency, b.payment_schedule,
+              b.reminder_interval_days, b.last_reminder_at, b.pay_later, b.pay_later_note,
+              g.full_name, g.full_name_ar, g.phone
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN guests g ON g.id = b.primary_guest_id
+       WHERE s.property_id = ? AND s.status IN ('CONFIRMED', 'CHECKED_IN')
+         AND b.payment_schedule IN ('PER_DAY', 'DEPOSIT_BALANCE')
+         AND s.collection_mode != 'CHANNEL_COLLECTED'
+       ORDER BY r.room_number ASC`
+    )
+    .all(propertyId) as unknown as StayRow[];
+
+  // Booking-level money, cached: approved-only summary, the same source
+  // as the booking card — pending payments never reduce a due.
+  const finCache = new Map<number, { netCollected: number; balanceDue: number }>();
+  const finFor = (bookingId: number) => {
+    const hit = finCache.get(bookingId);
+    if (hit) return hit;
+    const fin = getBookingFinancialSummary(db, bookingId);
+    const v = { netCollected: fin.netCollected, balanceDue: fin.balanceDue };
+    finCache.set(bookingId, v);
+    return v;
+  };
+
+  const isRemindable = (lastReminderAt: string | null, intervalDays: number): boolean => {
+    if (!lastReminderAt) return true;
+    // Same-day: the per-booking interval throttles ACROSS days, not
+    // within a day — the management window frequency governs same-day
+    // repeats (e.g. 2x/day shows the same due rows twice). Without this,
+    // stamping last_reminder_at on the first showing would hide the row
+    // from the second showing of the same day and the frequency setting
+    // could never take effect for that booking.
+    if (lastReminderAt === today) return true;
+    return daysBetween(lastReminderAt, today) >= clampReminderInterval(intervalDays);
+  };
+
+  // Per-booking FIFO allocation for PER_DAY stays: all installments of
+  // the booking (every stay), earliest due date first, net approved paid
+  // covers them in order.
+  const perDayByBooking = new Map<number, StayRow[]>();
+  for (const s of stays) {
+    if (normalizePaymentSchedule(s.payment_schedule) !== 'PER_DAY') continue;
+    const list = perDayByBooking.get(s.booking_id) || [];
+    list.push(s);
+    perDayByBooking.set(s.booking_id, list);
+  }
+
+  interface Inst {
+    stayId: number;
+    dueDate: string;
+    amount: number;
+    covered: number;
+  }
+  const installmentsByStay = new Map<number, Inst[]>();
+  for (const [bookingId, bookingStays] of perDayByBooking) {
+    const all: Inst[] = [];
+    for (const s of bookingStays) {
+      const nights = daysBetween(s.check_in_date, s.check_out_date);
+      if (nights <= 0) continue;
+      const amounts = splitAcrossNights(roundMoney(Number(s.total_room_amount || 0)), nights);
+      const list: Inst[] = amounts.map((amount, i) => ({
+        stayId: s.id,
+        dueDate: addDaysISO(s.check_in_date, i),
+        amount,
+        covered: 0
+      }));
+      installmentsByStay.set(s.id, list);
+      all.push(...list);
+    }
+    all.sort((a, b) => (a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : a.stayId - b.stayId));
+    let remaining = Math.max(0, finFor(bookingId).netCollected);
+    for (const inst of all) {
+      if (remaining <= 0) break;
+      inst.covered = Math.min(inst.amount, roundMoney(remaining));
+      remaining = roundMoney(remaining - inst.covered);
+    }
+  }
+
+  const rows: CollectionRow[] = [];
+  const followUpRows: FollowUpRow[] = [];
+  /** In-scope bookings for the monitor totals (see the PER_DAY note in
+      the stays loop): every collection-cycle booking, even one with no
+      due today, so "remaining" and "collected today" survive a cleared day. */
+  const monitorBookings = new Map<number, { amount: number; currency: string }>();
+  const seenFollowUpBookings = new Set<number>();
+
+  for (const s of stays) {
+    const schedule = normalizePaymentSchedule(s.payment_schedule);
+    const fin = finFor(s.booking_id);
+    const balanceDue = roundMoney(fin.balanceDue);
+    const intervalDays = clampReminderInterval(s.reminder_interval_days);
+    const remindable = isRemindable(s.last_reminder_at, intervalDays);
+    const payLater = Number(s.pay_later || 0) === 1;
+
+    // Trusted / pay-later: never a receptionist collection row. It
+    // becomes a manager follow-up (balance stays real and visible).
+    if (payLater) {
+      if (balanceDue > 0.01 && !seenFollowUpBookings.has(s.booking_id)) {
+        seenFollowUpBookings.add(s.booking_id);
+        followUpRows.push({
+          bookingId: s.booking_id,
+          bookingNumber: s.booking_number,
+          roomNumber: s.room_number,
+          guestName: s.full_name || '',
+          guestNameAr: s.full_name_ar || '',
+          phone: s.phone || '',
+          currency: s.currency,
+          schedule,
+          balanceDue,
+          checkInDate: s.check_in_date,
+          checkOutDate: s.check_out_date,
+          payLaterNote: s.pay_later_note || ''
+        });
+      }
+      continue;
+    }
+
+    let dueToday = 0;
+    let overdue = 0;
+    let earliestUnpaidDate = '';
+
+    if (schedule === 'PER_DAY') {
+      const insts = installmentsByStay.get(s.id) || [];
+      // A CONFIRMED stay only joins on its arrival day (first night due
+      // at arrival). A CHECKED_IN stay joins once it started.
+      if (s.status === 'CONFIRMED' && s.check_in_date !== today) continue;
+      if (s.status === 'CHECKED_IN' && s.check_in_date > today) continue;
+      for (const inst of insts) {
+        const unpaid = roundMoney(Math.max(0, inst.amount - inst.covered));
+        if (unpaid <= 0.005) continue;
+        if (inst.dueDate < today) {
+          overdue = roundMoney(overdue + unpaid);
+          if (!earliestUnpaidDate || inst.dueDate < earliestUnpaidDate) earliestUnpaidDate = inst.dueDate;
+        } else if (inst.dueDate === today) {
+          dueToday = roundMoney(dueToday + unpaid);
+        }
+      }
+    } else {
+      // DEPOSIT_BALANCE: the balance falls due on checkout day; past
+      // checkout day with a balance still CHECKED_IN, it is overdue.
+      if (s.status !== 'CHECKED_IN') continue;
+      if (balanceDue <= 0.01) continue;
+      if (s.check_out_date === today) {
+        dueToday = balanceDue;
+      } else if (s.check_out_date < today) {
+        overdue = balanceDue;
+        earliestUnpaidDate = s.check_out_date;
+      } else {
+        continue;
+      }
+    }
+
+    // Monitor scope (not the same as rows): a PER_DAY stay that is in its
+    // collection cycle stays in the monitor even on a day it has nothing
+    // due — it still owes future nights, and today's collections on it
+    // still count. Without this, paying the last due of the day made the
+    // booking vanish from the monitor: "remaining" lost its future
+    // balance and "collected today" read 0 on a day money was collected.
+    // (DEPOSIT_BALANCE stays only join on/after checkout day, so they
+    // never reach here with a balance and no due.)
+    if (schedule === 'PER_DAY') {
+      monitorBookings.set(s.booking_id, { amount: balanceDue, currency: s.currency });
+    }
+
+    if (dueToday <= 0.005 && overdue <= 0.005) continue;
+
+    // Cap by the booking's real balance due: overdue first, then today.
+    let budget = balanceDue;
+    const overdueCapped = Math.min(overdue, Math.max(0, budget));
+    budget = roundMoney(Math.max(0, budget - overdueCapped));
+    const dueTodayCapped = Math.min(dueToday, Math.max(0, budget));
+    if (overdueCapped <= 0.005 && dueTodayCapped <= 0.005) continue;
+
+    rows.push({
+      stayId: s.id,
+      bookingId: s.booking_id,
+      bookingNumber: s.booking_number,
+      roomNumber: s.room_number,
+      guestName: s.full_name || '',
+      guestNameAr: s.full_name_ar || '',
+      phone: s.phone || '',
+      currency: s.currency,
+      schedule,
+      dueToday: roundMoney(dueTodayCapped),
+      overdue: roundMoney(overdueCapped),
+      totalDue: roundMoney(dueTodayCapped + overdueCapped),
+      daysLate: earliestUnpaidDate ? Math.max(0, daysBetween(earliestUnpaidDate, today)) : 0,
+      balanceDue,
+      checkInDate: s.check_in_date,
+      checkOutDate: s.check_out_date,
+      earliestUnpaidDate,
+      remindable,
+      lastReminderAt: s.last_reminder_at,
+      intervalDays,
+      payLater: false,
+      payLaterNote: ''
+    });
+  }
+
+  // The receptionist window/list: overdue ALWAYS shows (lateness
+  // escalates — the per-booking interval never silences it); a due-today
+  // row shows only when the booking is remindable per its own rhythm.
+  const receptionRows = rows.filter((r) => r.overdue > 0.005 || r.remindable);
+  const overdueRows = rows.filter((r) => r.overdue > 0.005);
+
+  // --- Manager monitor (base currency, stored rates only) ---
+  const toBase = (items: Array<{ amount: number; currency: string }>) => sumInBaseCurrency(db, propertyId, items);
+  const expectedConv = toBase(rows.map((r) => ({ amount: r.dueToday, currency: r.currency })));
+  const overdueConv = toBase(rows.map((r) => ({ amount: r.overdue, currency: r.currency })));
+  // Remaining = whole balance due on every in-scope booking (collection
+  // rows + trusted follow-ups + PER_DAY bookings with no due today),
+  // each booking once.
+  const remainingBookings = new Map<number, { amount: number; currency: string }>();
+  for (const [bid, v] of monitorBookings) remainingBookings.set(bid, v);
+  for (const r of rows) remainingBookings.set(r.bookingId, { amount: r.balanceDue, currency: r.currency });
+  for (const f of followUpRows) {
+    if (!remainingBookings.has(f.bookingId)) remainingBookings.set(f.bookingId, { amount: f.balanceDue, currency: f.currency });
+  }
+  const remainingConv = toBase([...remainingBookings.values()]);
+  const unconverted = [...new Set([...expectedConv.unconvertedCurrencies, ...overdueConv.unconvertedCurrencies, ...remainingConv.unconvertedCurrencies])];
+
+  // Collected today: APPROVED, settled, INBOUND payments created today
+  // (property timezone) on in-scope bookings. Pending never counts.
+  const inScopeBookingIds = [...remainingBookings.keys()];
+  let collectedToday = 0;
+  if (inScopeBookingIds.length > 0) {
+    const utcToday = formatDateISO();
+    const placeholders = inScopeBookingIds.map(() => '?').join(',');
+    const pays = db
+      .prepare(
+        `SELECT p.original_amount, p.amount_booking_currency, p.currency, p.created_at, b.currency AS booking_currency
+         FROM payments p JOIN bookings b ON b.id = p.booking_id
+         WHERE p.property_id = ? AND p.booking_id IN (${placeholders})
+           AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'
+           AND date(p.created_at) BETWEEN date(?, '-1 day') AND date(?, '+1 day')`
+      )
+      .all(propertyId, ...inScopeBookingIds, utcToday, utcToday) as Array<{
+      original_amount: number | null;
+      amount_booking_currency: number | null;
+      currency: string;
+      created_at: string;
+      booking_currency: string;
+    }>;
+    const todays = pays.filter((p) => utcTimestampToTimezoneDate(p.created_at, timezone) === today);
+    // Prefer the frozen booking-currency amount (migration 007). A
+    // legacy row without one is valued at its original amount ONLY when
+    // the payment currency matches the booking currency — otherwise it
+    // is excluded (never converted 1:1, never guessed).
+    const items = todays
+      .map((p) => ({
+        amount:
+          p.amount_booking_currency != null
+            ? Number(p.amount_booking_currency)
+            : String(p.currency).toUpperCase() === String(p.booking_currency).toUpperCase()
+              ? Number(p.original_amount || 0)
+              : 0,
+        currency: p.booking_currency
+      }))
+      .filter((i) => i.amount > 0);
+    const collectedConv = toBase(items);
+    collectedToday = roundMoney(collectedConv.total);
+    for (const c of collectedConv.unconvertedCurrencies) if (!unconverted.includes(c)) unconverted.push(c);
+  }
+
+  return {
+    date: today,
+    baseCurrency,
+    rows: receptionRows,
+    overdueRows,
+    followUpRows,
+    monitor: {
+      expectedToday: roundMoney(expectedConv.total),
+      collectedToday,
+      remaining: roundMoney(remainingConv.total),
+      overdueTotal: roundMoney(overdueConv.total),
+      overdueCount: overdueRows.length,
+      dueTodayCount: rows.filter((r) => r.dueToday > 0.005).length,
+      followUpCount: followUpRows.length,
+      unconvertedCurrencies: unconverted
+    },
+    frequency
+  };
+}
+
+/** Currently open front-desk shift id (fd_shifts), or null. */
+export function getCurrentOpenShiftId(db: DatabaseSync, propertyId: number): number | null {
+  try {
+    const row = db
+      .prepare(`SELECT id FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1`)
+      .get(propertyId) as { id: number } | undefined;
+    return row ? Number(row.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Period key the management count is tracked against. */
+export function currentPeriodKey(db: DatabaseSync, propertyId: number, today: string): string {
+  const freq = getCollectionReminderFrequency(db, propertyId);
+  if (freq.mode === 'shift') {
+    const shiftId = getCurrentOpenShiftId(db, propertyId);
+    if (shiftId !== null) return `SHIFT:${shiftId}`;
+  }
+  return `DAY:${today}`;
+}
+
+export interface WindowState {
+  show: boolean;
+  periodKey: string;
+  shownCount: number;
+  times: number;
+  mode: 'day' | 'shift';
+  rowsCount: number;
+}
+
+export function getWindowState(db: DatabaseSync, propertyId: number, rowsCount: number, todayOverride?: string): WindowState {
+  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
+  const freq = getCollectionReminderFrequency(db, propertyId);
+  const periodKey = currentPeriodKey(db, propertyId, today);
+  const row = db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
+    | { period_key: string; shown_count: number }
+    | undefined;
+  const shownCount = row && row.period_key === periodKey ? Number(row.shown_count || 0) : 0;
+  return {
+    show: rowsCount > 0 && shownCount < freq.times,
+    periodKey,
+    shownCount,
+    times: freq.times,
+    mode: freq.mode,
+    rowsCount
+  };
+}
+
+/**
+ * Record one window showing for the current period (called by the client
+ * when the window actually renders). Resets the count when the period
+ * changed. Also stamps last_reminder_at = today on the shown bookings,
+ * which drives their per-booking reminder interval.
+ */
+export function recordWindowShown(db: DatabaseSync, propertyId: number, bookingIds: number[], todayOverride?: string): WindowState {
+  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
+  const periodKey = currentPeriodKey(db, propertyId, today);
+  const freq = getCollectionReminderFrequency(db, propertyId);
+  const row = db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
+    | { period_key: string; shown_count: number }
+    | undefined;
+  const nextCount = row && row.period_key === periodKey ? Number(row.shown_count || 0) + 1 : 1;
+  db.prepare(
+    `INSERT INTO collection_reminder_state (property_id, period_key, shown_count, last_shown_at, updated_at)
+     VALUES (?, ?, ?, datetime('now'), datetime('now'))
+     ON CONFLICT(property_id) DO UPDATE
+       SET period_key = excluded.period_key, shown_count = excluded.shown_count,
+           last_shown_at = excluded.last_shown_at, updated_at = datetime('now')`
+  ).run(propertyId, periodKey, nextCount);
+  const uniqueIds = [...new Set(bookingIds.map(Number).filter((n) => Number.isFinite(n)))];
+  for (const bid of uniqueIds) {
+    db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ? AND property_id = ?').run(today, bid, propertyId);
+  }
+  return { show: nextCount < freq.times, periodKey, shownCount: nextCount, times: freq.times, mode: freq.mode, rowsCount: 0 };
+}
