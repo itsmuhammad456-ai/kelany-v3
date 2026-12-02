@@ -2027,7 +2027,13 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
   });
 }
 
-export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
+export function checkOutStay(
+  db: DatabaseSync,
+  propertyId: number,
+  stayId: number,
+  user: AuthUser,
+  opts?: { forceWithBalance?: boolean; overrideReason?: string }
+) {
   const stay = db
     .prepare(
       `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
@@ -2040,6 +2046,48 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
   if (stay.status !== 'CHECKED_IN') {
     throw new ReservationError('INVALID_CHECKOUT', `Cannot check out stay with status ${stay.status}`, 409);
+  }
+
+  // P0 (Track 1): a guest must never leave with a balance due. The
+  // check-out refuses while the booking's balance due > 0 — the amount
+  // is named in the error so the receptionist knows exactly what to
+  // collect. Only a manager may override, explicitly, with a reason,
+  // and the override is audit-logged (same pattern as the dirty-room
+  // check-in override). The manager alert below still fires on an
+  // override, so the balance stays visible after the guest leaves.
+  const checkoutFinPre = getBookingFinancialSummary(db, stay.booking_id);
+  if (checkoutFinPre.balanceDue > 0.01) {
+    if (!opts?.forceWithBalance) {
+      throw new ReservationError(
+        'CHECKOUT_BALANCE_DUE',
+        `Cannot check out ${stay.booking_number} (room ${stay.room_number}) with balance due ${roundMoney(checkoutFinPre.balanceDue)} ${checkoutFinPre.currency} of total ${roundMoney(checkoutFinPre.totalAmount || 0)} ${checkoutFinPre.currency} — collect the payment first`,
+        409
+      );
+    }
+    const managerRoles = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER']);
+    if (!managerRoles.has(user.roleCode)) {
+      throw new ReservationError(
+        'CHECKOUT_OVERRIDE_DENIED',
+        'Only a manager (Hotel Manager / Front Desk Manager) can check out a guest with a balance due',
+        403
+      );
+    }
+    const overrideReason = (opts.overrideReason || '').trim();
+    if (!overrideReason) {
+      throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'A reason is required to check out with a balance due', 400);
+    }
+    writeArabicAuditLog(db, {
+      propertyId,
+      userId: user.id,
+      username: user.username,
+      action: 'CHECKOUT_BALANCE_OVERRIDE',
+      entityType: 'STAY',
+      entityId: stay.id,
+      entityLabel: stay.stay_number,
+      messageAr: `تجاوز مدير: تم تسجيل مغادرة الحجز ${stay.booking_number} — غرفة ${stay.room_number} — رغم وجود رصيد مستحق ${roundMoney(checkoutFinPre.balanceDue)} ${checkoutFinPre.currency} — السبب: ${overrideReason}`,
+      reason: overrideReason,
+      after: { roomNumber: stay.room_number, balanceDue: checkoutFinPre.balanceDue, currency: checkoutFinPre.currency }
+    });
   }
 
   // Whole-suite booking: checking out one room checks out every
@@ -2093,6 +2141,104 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
 
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT', stayIds: staysToCheckOut.map((s) => s.id) });
   return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id) };
+}
+
+/**
+ * The policy cancellation fee for a stay, from the hotel's Settings
+ * (bookingPolicy): free if check-in is more than `cancelFreeDays` away,
+ * else `cancelFeeNights` nights' rate. Defaults (1 free day, 1 night)
+ * reproduce the old hardcoded rule exactly. Shared by `cancelStay` and
+ * by the cancel route's waiver check, so the policy fee the manager
+ * approves is exactly the fee the stay would have paid.
+ */
+function policyCancellationFee(
+  db: DatabaseSync,
+  propertyId: number,
+  stay: { check_in_date: string },
+  suiteNightlyTotal: number
+): number {
+  const policy = getBookingPolicy(db, propertyId);
+  const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
+  return daysUntilCheckIn > policy.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * policy.cancelFeeNights);
+}
+
+export type PolicyCancellationFee = {
+  policyFee: number;
+  currency: string;
+  bookingId: number;
+  bookingNumber: string;
+  stayNumber: string;
+  roomNumber: string;
+  channelId: number | null;
+  collectionMode: string;
+};
+
+/**
+ * The policy fee for a stay WITHOUT cancelling it — the cancel route
+ * uses it to detect a waiver (explicit fee below the policy fee) before
+ * anything is mutated. Status guards mirror `cancelStay` exactly, so a
+ * waiver request for an un-cancellable stay fails the same way a direct
+ * cancel would.
+ */
+export function getPolicyCancellationFee(db: DatabaseSync, propertyId: number, stayId: number): PolicyCancellationFee {
+  const stay = db
+    .prepare(
+      `SELECT s.*, r.room_number, b.booking_number, b.currency, b.suite_id, b.suite_mode,
+              b.channel_id, b.collection_mode AS booking_collection_mode
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(stayId, propertyId) as
+    | {
+        id: number;
+        booking_id: number;
+        booking_number: string;
+        currency: string;
+        stay_number: string;
+        room_number: string;
+        check_in_date: string;
+        nightly_rate: number;
+        status: string;
+        suite_id: number | null;
+        suite_mode: string;
+        channel_id: number | null;
+        booking_collection_mode: string;
+      }
+    | undefined;
+
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
+    throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
+  }
+  if (stay.status === 'CANCELLED') {
+    throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
+  }
+
+  const suiteSiblings =
+    stay.suite_mode === 'WHOLE' && stay.suite_id
+      ? (db
+          .prepare(
+            `SELECT s.nightly_rate FROM stays s
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+          )
+          .all(stay.booking_id, stay.suite_id, stay.id) as Array<{ nightly_rate: number }>)
+      : [];
+  const suiteNightlyTotal = roundMoney(
+    stay.nightly_rate + suiteSiblings.reduce((sum, s) => sum + (s.nightly_rate || 0), 0)
+  );
+
+  return {
+    policyFee: policyCancellationFee(db, propertyId, stay, suiteNightlyTotal),
+    currency: stay.currency,
+    bookingId: stay.booking_id,
+    bookingNumber: stay.booking_number,
+    stayNumber: stay.stay_number,
+    roomNumber: stay.room_number,
+    channelId: stay.channel_id,
+    collectionMode: stay.booking_collection_mode
+  };
 }
 
 export function cancelStay(
@@ -2189,18 +2335,18 @@ export function cancelStay(
 
   // Cancellation-fee policy, from the hotel's Settings (bookingPolicy):
   // - An explicit fee in the request always wins, if >= 0.
-  // - Otherwise: free if check-in is more than cancel_free_days away,
-  //   else cancel_fee_nights nights' rate. Defaults (1 free day, 1 night)
-  //   reproduce the old hardcoded rule exactly.
+  // - Otherwise the policy fee (see `policyCancellationFee`).
   // - No-show handling is the same rule applied at check-in date.
+  // NOTE: waiving/reducing the fee below the policy fee is NOT decided
+  // here — the cancel route intercepts it first and routes it to a
+  // manager approval (BOOKING_CANCEL_FEE); an approved waiver arrives
+  // back here through the approval executor with the approved fee.
   let cancellationFee = 0;
   if (cancellationFeeOverride !== undefined && cancellationFeeOverride !== null) {
     cancellationFee = roundMoney(Number(cancellationFeeOverride));
     if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
   } else {
-    const policy = getBookingPolicy(db, propertyId);
-    const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
-    cancellationFee = daysUntilCheckIn > policy.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * policy.cancelFeeNights);
+    cancellationFee = policyCancellationFee(db, propertyId, stay, suiteNightlyTotal);
   }
 
   db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
@@ -2630,6 +2776,19 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
          WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ?`
       )
       .get(bookingId, currency.toUpperCase()) as { cnt: number }).cnt > 0;
+  // Which currencies could not be converted (for the card warning):
+  // the unconverted amounts are NOT in the paid totals above — the due
+  // may be overstated, never understated, and never converted 1:1.
+  const legacyFxCurrencies = legacyFxUnknown
+    ? (
+        db
+          .prepare(
+            `SELECT DISTINCT UPPER(currency) AS c FROM payments
+             WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ?`
+          )
+          .all(bookingId, currency.toUpperCase()) as Array<{ c: string }>
+      ).map((r) => r.c)
+    : [];
   const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE round(amount * ?, 2) END)`;
   const paidRow = db
     .prepare(
@@ -2765,7 +2924,9 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     // no stored base→booking rate exists — its amount is NOT counted
     // in the paid totals above, so the due may be overstated. The UI
     // should warn "no exchange rate" instead of trusting the figure.
-    legacyFxUnknown
+    // `legacyFxCurrencies` names the unconverted payment currencies.
+    legacyFxUnknown,
+    legacyFxCurrencies
   };
 }
 
