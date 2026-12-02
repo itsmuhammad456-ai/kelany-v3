@@ -53,15 +53,16 @@ test.after(async () => {
   }
 });
 
-async function checkedInBooking(recToken: string) {
-  const today = new Date().toISOString().slice(0, 10);
-  const d2 = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+async function checkedInBooking(recToken: string, roomIndex = 0) {
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  const d2 = new Date(base + 2 * 86400000).toISOString().slice(0, 10);
   const avail = await api(`/api/reservations/availability?checkInDate=${today}&checkOutDate=${d2}`, { token: recToken });
   assert.equal(avail.status, 200);
   const rooms = avail.json.rooms as Array<{ id: number }>;
   const bkRes = await api('/api/reservations/bookings', {
     method: 'POST', token: recToken,
-    body: { primaryGuestId: 1, stays: [{ roomId: rooms[0].id, checkInDate: today, checkOutDate: d2, guestIds: [1] }] }
+    body: { primaryGuestId: 1, stays: [{ roomId: rooms[roomIndex].id, checkInDate: today, checkOutDate: d2, guestIds: [1] }] }
   });
   assert.equal(bkRes.status, 201);
   const bookingId = Number(bkRes.json.bookingId);
@@ -84,7 +85,7 @@ test('P0-1: void refuses an order with an APPROVED payment; void with a PENDING 
   const mgrToken = await loginAs('manager');
   const db = getDb();
   const cashContainer = containerId('CASH');
-  const { bookingId, stayId } = await checkedInBooking(recToken);
+  const { bookingId, stayId } = await checkedInBooking(recToken, 0);
 
   // Order 1: pay 100, approve it, then void must refuse 409.
   const o1 = await api('/api/fb/orders', {
@@ -222,4 +223,167 @@ test('P0-2: shift close counts CASH only — card collection does not inflate ex
   const balanced = (tb.json as { balanced?: boolean }).balanced;
   if (balanced !== undefined) assert.equal(balanced, true);
   void mgrToken;
+});
+
+test('P1-2: posted order edit — reduce qty as cashier, raise total needs manager, payment blocks edit, KOT state moves', async () => {
+  const recToken = await loginAs('reception');
+  const fbToken = await loginAs('buffet');
+  const mgrToken = await loginAs('manager');
+  const db = getDb();
+  const { bookingId, stayId } = await checkedInBooking(recToken, 1);
+  const chicken = () => (db.prepare("SELECT sb.quantity FROM stock_balances sb JOIN inventory_items ii ON ii.id = sb.item_id WHERE ii.sku = 'FOOD-CHICK'").get() as { quantity: number }).quantity;
+  const chickenBefore = chicken();
+  const o = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-edit-01' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 2 }] }
+  });
+  assert.equal(o.status, 201, JSON.stringify(o.json));
+  const orderId = Number(o.json.orderId);
+  assert.equal(Number(o.json.totalAmount), 580);
+  assert.equal(chicken(), chickenBefore - 0.5, 'creation deducts 0.25kg x 2');
+
+  // Cashier reduces qty 2 -> 1: allowed (total goes down), stock comes back.
+  const editDown = await api(`/api/fb/orders/${orderId}`, {
+    method: 'PATCH', token: fbToken, headers: { 'Idempotency-Key': 't2-edit-down' },
+    body: { items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(editDown.status, 200, JSON.stringify(editDown.json));
+  assert.equal(editDown.json.totalAmount, 290);
+  assert.equal(chicken(), chickenBefore - 0.25, 'edit restores 0.25kg then re-deducts 0.25kg');
+  const folio = db.prepare("SELECT total_amount FROM folio_charges WHERE source_module = 'FB_POS' AND source_id = ?").get(String(orderId)) as { total_amount: number };
+  assert.equal(folio.total_amount, 290, 'folio charge replaced with the new total');
+
+  // Cashier raising the total needs a manager.
+  const editUpCashier = await api(`/api/fb/orders/${orderId}`, {
+    method: 'PATCH', token: fbToken, headers: { 'Idempotency-Key': 't2-edit-up-cashier' },
+    body: { items: [{ menuItemId: 1, quantity: 3 }] }
+  });
+  assert.equal(editUpCashier.status, 403);
+  assert.equal(editUpCashier.json.error, 'ORDER_EDIT_NEEDS_MANAGER');
+  const editUpMgr = await api(`/api/fb/orders/${orderId}`, {
+    method: 'PATCH', token: mgrToken, headers: { 'Idempotency-Key': 't2-edit-up-mgr' },
+    body: { items: [{ menuItemId: 1, quantity: 3 }] }
+  });
+  assert.equal(editUpMgr.status, 200, JSON.stringify(editUpMgr.json));
+  assert.equal(editUpMgr.json.totalAmount, 870);
+
+  // KOT: fetch single order, move ticket state.
+  const kot = await api(`/api/fb/orders/${orderId}/kot`, { method: 'PATCH', token: fbToken, body: { status: 'PREPARING' } });
+  assert.equal(kot.status, 200);
+  assert.equal(kot.json.kotStatus, 'PREPARING');
+  const one = await api(`/api/fb/orders/${orderId}`, { token: fbToken });
+  assert.equal(one.status, 200);
+  assert.equal((one.json.order as { kot_status: string }).kot_status, 'PREPARING');
+  assert.equal(((one.json.order as { lines: unknown[] }).lines || []).length, 1);
+
+  // A linked pending payment blocks the edit.
+  const cashContainer = containerId('CASH');
+  const o2 = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-edit-02' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(o2.status, 201);
+  const order2Id = Number(o2.json.orderId);
+  const pay2 = await api(`/api/fb/orders/${order2Id}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-edit-pay-02' },
+    body: { amount: 50, containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(pay2.status, 201);
+  const editBlocked = await api(`/api/fb/orders/${order2Id}`, {
+    method: 'PATCH', token: mgrToken, headers: { 'Idempotency-Key': 't2-edit-blocked' },
+    body: { items: [{ menuItemId: 1, quantity: 2 }] }
+  });
+  assert.equal(editBlocked.status, 409);
+  assert.equal(editBlocked.json.error, 'ORDER_HAS_PAYMENTS');
+});
+
+test('P1-3 + P2-5: per-order credit/staff pay settles only that order; credit limit refuses over-limit orders', async () => {
+  const fbToken = await loginAs('buffet');
+  const db = getDb();
+  const cashContainer = containerId('CASH');
+  // Credit card, two orders of 290 each.
+  const cc = await api('/api/fb/credit-customers', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-perorder-cc' },
+    body: { name: 'Per-Order Test', phone: '01000000001', notes: '' }
+  });
+  assert.equal(cc.status, 201);
+  const ccId = Number(cc.json.id);
+  const mkOrder = async (key: string) => {
+    const r = await api('/api/fb/orders', {
+      method: 'POST', token: fbToken, headers: { 'Idempotency-Key': key },
+      body: { orderType: 'CREDIT', creditCustomerId: ccId, items: [{ menuItemId: 1, quantity: 1 }] }
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    return Number(r.json.orderId);
+  };
+  const co1 = await mkOrder('t2-perorder-co1');
+  const co2 = await mkOrder('t2-perorder-co2');
+  const payOne = await api(`/api/fb/credit-customers/${ccId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-perorder-pay1' },
+    body: { amount: 290, containerId: cashContainer, paymentMethod: 'CASH', orderId: co1 }
+  });
+  assert.equal(payOne.status, 200, JSON.stringify(payOne.json));
+  assert.equal(payOne.json.orderSettled, true);
+  assert.equal(payOne.json.closed, false, 'card stays open while the second order is unpaid');
+  const cardAfter = db.prepare('SELECT status FROM fb_credit_customers WHERE id = ?').get(ccId) as { status: string };
+  assert.equal(cardAfter.status, 'OPEN');
+  const ord1 = db.prepare('SELECT is_archived, credit_pay_status FROM pos_orders WHERE id = ?').get(co1) as { is_archived: number; credit_pay_status: string };
+  assert.equal(ord1.is_archived, 1);
+  assert.equal(ord1.credit_pay_status, 'SETTLED');
+  const ord2 = db.prepare('SELECT is_archived FROM pos_orders WHERE id = ?').get(co2) as { is_archived: number };
+  assert.equal(ord2.is_archived, 0, 'the unpaid order stays open');
+  // Overpaying that one order is refused.
+  const overpay = await api(`/api/fb/credit-customers/${ccId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-perorder-over' },
+    body: { amount: 10, containerId: cashContainer, paymentMethod: 'CASH', orderId: co1 }
+  });
+  assert.equal(overpay.status, 409);
+
+  // Staff per-order pay.
+  const emp = db.prepare('SELECT id FROM employees WHERE is_active = 1 ORDER BY id LIMIT 1').get() as { id: number };
+  const so = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-perorder-staff' },
+    body: { orderType: 'STAFF', staffEmployeeId: emp.id, payMode: 'ON_ACCOUNT', items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(so.status, 201, JSON.stringify(so.json));
+  const staffOrderId = Number(so.json.orderId);
+  const staffPay = await api(`/api/fb/staff/${emp.id}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-perorder-staffpay' },
+    body: { amount: 290, containerId: cashContainer, paymentMethod: 'CASH', orderId: staffOrderId }
+  });
+  assert.equal(staffPay.status, 200, JSON.stringify(staffPay.json));
+  assert.equal(staffPay.json.orderSettled, true);
+
+  // Credit limit: card capped at 300 takes one 290 order, refuses the next.
+  const ccLim = await api('/api/fb/credit-customers', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-limit-cc' },
+    body: { name: 'Limited Test', phone: '', notes: '', creditLimit: 300 }
+  });
+  assert.equal(ccLim.status, 201);
+  const limId = Number(ccLim.json.id);
+  const limOrder1 = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-limit-o1' },
+    body: { orderType: 'CREDIT', creditCustomerId: limId, items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(limOrder1.status, 201);
+  const limOrder2 = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-limit-o2' },
+    body: { orderType: 'CREDIT', creditCustomerId: limId, items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(limOrder2.status, 409);
+  assert.equal(limOrder2.json.error, 'CREDIT_LIMIT_EXCEEDED');
+});
+
+test('P1-6/7: manager range + method flow and exception report', async () => {
+  const fbToken = await loginAs('buffet');
+  const today = new Date().toISOString().slice(0, 10);
+  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: fbToken });
+  assert.equal(mgr.status, 200, JSON.stringify(mgr.json));
+  assert.ok((mgr.json as { methodFlow: unknown }).methodFlow, 'method flow must be present');
+  assert.ok((mgr.json as { comparison: unknown }).comparison, 'previous-period comparison must be present');
+  assert.equal((mgr.json as { from: string }).from, today);
+  const exc = await api(`/api/fb/exceptions?from=${today}&to=${today}`, { token: fbToken });
+  assert.equal(exc.status, 200, JSON.stringify(exc.json));
+  const voids = (exc.json as { voidsByUser: Array<{ count: number }> }).voidsByUser;
+  assert.ok(voids.reduce((s, v) => s + v.count, 0) >= 1, 'the P0-1 void must appear in the exception report');
 });
