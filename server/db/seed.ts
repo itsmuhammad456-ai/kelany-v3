@@ -76,6 +76,10 @@ export const PERMISSIONS_SEED = [
   { code: 'maintenance.operate', module: 'maintenance', name_ar: 'تشغيل طلبات الصيانة', name_en: 'Operate Maintenance' },
   { code: 'housekeeping.view', module: 'housekeeping', name_ar: 'عرض النظافة', name_en: 'View Housekeeping' },
   { code: 'housekeeping.operate', module: 'housekeeping', name_ar: 'تحديث مهام النظافة واعتماد الجاهزية', name_en: 'Operate Housekeeping' },
+  { code: 'housekeeping.assign', module: 'housekeeping', name_ar: 'تعيين مهام النظافة وتوزيع اليوم', name_en: 'Assign Housekeeping Tasks & Day Board' },
+  { code: 'housekeeping.inspect', module: 'housekeeping', name_ar: 'فحص الغرف واعتماد الجاهزية وتسجيل الدرجات', name_en: 'Inspect Rooms & Approve Readiness' },
+  { code: 'housekeeping.points_manage', module: 'housekeeping', name_ar: 'إدارة إعدادات النقاط والمكافآت', name_en: 'Manage Points Settings & Rewards' },
+  { code: 'housekeeping.view_team', module: 'housekeeping', name_ar: 'عرض فريق النظافة ولوحة النقاط الكاملة', name_en: 'View Housekeeping Team & Full Leaderboard' },
   { code: 'hr.view', module: 'hr', name_ar: 'عرض الموظفين والرواتب', name_en: 'View HR & Payroll' },
   { code: 'hr.manage', module: 'hr', name_ar: 'إدارة الموظفين والحضور والرواتب', name_en: 'Manage HR & Payroll' },
   // Reports, Printing, Admin
@@ -146,7 +150,8 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'dashboard.view', 'maintenance.view', 'maintenance.operate', 'rooms.view', 'inventory.view'
   ],
   HOUSEKEEPING_STAFF: [
-    'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'rooms.view', 'maintenance.operate'
+    'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign', 'housekeeping.inspect', 'housekeeping.view_team',
+    'rooms.view', 'maintenance.operate'
   ],
   HR_STAFF: [
     'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export'
@@ -543,10 +548,14 @@ export function seedDatabase(db: DatabaseSync): void {
     ];
     const roomIds: Record<string, number> = {};
     for (const r of roomsSeed) {
+      // hk_status (migration 029) mirrors the occupancy status at seed
+      // time: DIRTY/CLEANING rooms are dirty, MAINTENANCE rooms are dirty
+      // until fixed, everything else starts clean.
+      const hkStatus = r.status === 'CLEANING' ? 'CLEANING' : r.status === 'DIRTY' || r.status === 'MAINTENANCE' ? 'DIRTY' : 'CLEAN';
       const res = db.prepare(`
-        INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, status, amenities_json)
-        VALUES (?, ?, ?, ?, ?, ?, '["WiFi","AC","TV"]')
-      `).run(propertyId, r.b, r.f, r.rt, r.num, r.status);
+        INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, status, hk_status, amenities_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '["WiFi","AC","TV"]')
+      `).run(propertyId, r.b, r.f, r.rt, r.num, r.status, hkStatus);
       roomIds[r.num] = Number(res.lastInsertRowid);
     }
 
@@ -823,13 +832,61 @@ export function seedDatabase(db: DatabaseSync): void {
 
     // Housekeeping & Maintenance tasks matching room states
     db.prepare(`
-      INSERT INTO housekeeping_tasks (property_id, room_id, task_type, assigned_to, status, checklist_json, notes)
-      VALUES (?, ?, 'CHECKOUT_CLEAN', ?, 'PENDING', '[{"item":"تغيير الملاءات","done":false},{"item":"تعقيم الحمام","done":false},{"item":"فحص الميني بار","done":false}]', 'مغادرة مبكرة - يرجى التجهيز')
-    `).run(propertyId, roomIds['103'], userIds.housekeeping);
+      INSERT INTO housekeeping_tasks (property_id, room_id, task_type, assigned_to, status, checklist_json, notes, work_date, priority, due_at)
+      VALUES (?, ?, 'CHECKOUT_CLEAN', ?, 'PENDING', '[{"id":"item-1","label_ar":"تغيير الملاءات","done":false,"required":true},{"id":"item-2","label_ar":"تعقيم الحمام","done":false,"required":true},{"id":"item-3","label_ar":"فحص المفقودات","done":false,"required":true}]', 'مغادرة مبكرة - يرجى التجهيز', ?, 'MEDIUM', ?)
+    `).run(propertyId, roomIds['103'], userIds.housekeeping, today, `${today} 14:00`);
+    const checklist204 = JSON.stringify([
+      { id: 'item-1', label_ar: 'تنظيف الجاكوزي', done: true, done_by: userIds.housekeeping, required: true },
+      { id: 'item-2', label_ar: 'تلميع الزجاج', done: false, required: false }
+    ]);
     db.prepare(`
-      INSERT INTO housekeeping_tasks (property_id, room_id, task_type, assigned_to, status, checklist_json, started_at)
-      VALUES (?, ?, 'DEEP_CLEAN', ?, 'IN_PROGRESS', '[{"item":"تنظيف الجاكوزي","done":true},{"item":"تلميع الزجاج","done":false}]', datetime('now','-20 minutes'))
-    `).run(propertyId, roomIds['204'], userIds.housekeeping);
+      INSERT INTO housekeeping_tasks (property_id, room_id, task_type, assigned_to, status, checklist_json, started_at, work_date, priority, due_at)
+      VALUES (?, ?, 'DEEP_CLEAN', ?, 'IN_PROGRESS', ?, datetime('now','-20 minutes'), ?, 'LOW', ?)
+    `).run(propertyId, roomIds['204'], userIds.housekeeping, checklist204, today, `${today} 18:00`);
+
+    // Housekeeping points & flow defaults (migration 029 seeds these for
+    // existing DBs; the seed covers fresh DBs, where the migration runs
+    // before any property exists so its INSERT ... SELECT finds nothing).
+    const hkDefaults: Array<[string, string]> = [
+      ['hk_points_enabled', '1'], ['hk_points_checkout_clean', '10'], ['hk_points_stayover', '4'],
+      ['hk_points_deep_clean', '20'], ['hk_points_turnover', '15'], ['hk_points_touch_up', '3'],
+      ['hk_points_blocking_bonus', '5'], ['hk_points_early_bonus', '2'], ['hk_points_early_minutes', '30'],
+      ['hk_points_score_bonus', '3'], ['hk_points_score_threshold', '90'], ['hk_points_fail_penalty', '5'],
+      ['hk_points_late_penalty', '2'], ['hk_points_cover_bonus', '3'], ['hk_inspection_required', '1'],
+      ['hk_inspection_pass_score', '70'], ['hk_max_rooms_per_housekeeper_per_shift', '12'],
+      ['hk_default_deadline_time', '14:00'], ['hk_sla_minutes_turnover', '120'], ['hk_zones', '[]'],
+      ['hk_require_clean_for_checkin', '1']
+    ];
+    const insHk = db.prepare(`INSERT OR IGNORE INTO hotel_settings (property_id, setting_key, setting_value) VALUES (?, ?, ?)`);
+    for (const [k, v] of hkDefaults) insHk.run(propertyId, k, v);
+
+    // Housekeeping checklist templates (migration 029 also seeds these
+    // for existing DBs; the seed covers fresh DBs).
+    const hkTplSeed: Array<[string, string, string, number, number]> = [
+      ['CHECKOUT_CLEAN', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['CHECKOUT_CLEAN', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['CHECKOUT_CLEAN', 'فحص المفقودات', 'Check for lost items', 1, 3],
+      ['CHECKOUT_CLEAN', 'فحص الميني بار', 'Check minibar', 0, 4],
+      ['CHECKOUT_CLEAN', 'ترتيب الستائر والأثاث', 'Arrange curtains & furniture', 0, 5],
+      ['TURNOVER', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['TURNOVER', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['TURNOVER', 'فحص المفقودات', 'Check for lost items', 1, 3],
+      ['TURNOVER', 'فحص الميني بار', 'Check minibar', 0, 4],
+      ['STAYOVER', 'ترتيب السرير', 'Make the bed', 1, 1],
+      ['STAYOVER', 'تغيير المناشف', 'Change towels', 1, 2],
+      ['STAYOVER', 'إفراغ سلة المهملات', 'Empty bins', 0, 3],
+      ['DEEP_CLEAN', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['DEEP_CLEAN', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['DEEP_CLEAN', 'تنظيف عميق للأرضيات والسجاد', 'Deep clean floors & carpet', 1, 3],
+      ['DEEP_CLEAN', 'غسيل الستائر', 'Wash curtains', 0, 4],
+      ['DEEP_CLEAN', 'فحص التكييف والإضاءة', 'Check AC & lighting', 0, 5],
+      ['DEEP_CLEAN', 'فحص المفقودات', 'Check for lost items', 1, 6]
+    ];
+    const insTpl = db.prepare(
+      `INSERT INTO housekeeping_checklist_templates (property_id, task_type, item_label_ar, item_label_en, is_required, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const [tt, ar, en, req, ord] of hkTplSeed) insTpl.run(propertyId, tt, ar, en, req, ord);
 
     db.prepare(`
       INSERT INTO maintenance_requests (property_id, ticket_number, room_id, category, priority, title, description, assigned_to, stop_sale_room, status, reported_by)
