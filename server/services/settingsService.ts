@@ -147,6 +147,18 @@ export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number):
   return Number.isFinite(raw) && raw >= 0 ? raw : 500;
 }
 
+/**
+ * Shifts policy (migration 033) — the drawer float that stays in the
+ * front-desk drawer at receive time, in the base currency. Default 0:
+ * «استلام الدرج» moves everything to the main treasury. A manager may
+ * set e.g. 2,000 later in Settings; the float applies to the base-
+ * currency cash container only, never to wallets/bank.
+ */
+export function getShiftDrawerFloat(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'shift_drawer_float', '0'));
+  return Number.isFinite(raw) && raw >= 0 ? raw : 0;
+}
+
 /** Everything the Settings page needs, in one call. */
 export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
   const property = getPropertyRow(db, propertyId);
