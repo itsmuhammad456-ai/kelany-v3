@@ -2445,7 +2445,11 @@ function nextContainerCode(db: DatabaseSync, propertyId: number): string {
 }
 
 // ===== CASH CONTAINERS — READ =====
-financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+// The container list is also the picker for recording a payment, so a
+// user with payments.record may list containers (names / currencies /
+// balances to pick from) even without cash.view. Cash management itself
+// (boxes, transfers, per-container transactions) stays cash.view-only.
+financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view', 'payments.record'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containers = enrichContainers(db, pid);
