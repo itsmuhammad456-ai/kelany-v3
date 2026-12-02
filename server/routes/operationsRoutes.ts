@@ -1913,6 +1913,64 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     if (!order) throw new Error('Order not found');
     if (order.payment_status === 'VOIDED') throw new Error('Order is already voided');
 
+    // P0-1 (Track 2): the void path NEVER looked at the order's
+    // payments. A paid ROOM_CHARGE order could be voided — folio
+    // charge deleted, journal reversed — while the approved payment
+    // stayed on the booking (guest left overpaid), and a pending
+    // payment could later be approved against a voided order.
+    // - Any APPROVED linked payment → refuse 409 ORDER_HAS_PAYMENTS:
+    //   the money must be refunded first (manager refund path), the
+    //   void must never silently orphan it.
+    // - PENDING_APPROVAL linked payments → cancelled here, inside
+    //   this same transaction, with the void reason recorded; their
+    //   approval requests are cancelled too, so the approval flow
+    //   can never settle them afterwards (and decideApprovalRequest
+    //   also refuses a payment whose order is VOIDED, as a backstop).
+    // - Staff / credit per-order payments (pos_order_id, migration
+    //   031) are checked the same way — they settle immediately, so
+    //   any linked row blocks the void.
+    const linkedPayments = db
+      .prepare(
+        `SELECT id, payment_number, amount, status, approval_request_id FROM payments
+         WHERE pos_order_id = ? AND property_id = ? AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')`
+      )
+      .all(orderId, pid) as Array<{ id: number; payment_number: string; amount: number; status: string; approval_request_id: number | null }>;
+    const approvedLinked = linkedPayments.filter((p) => p.status === 'APPROVED');
+    if (approvedLinked.length > 0) {
+      const total = roundMoney(approvedLinked.reduce((s, p) => s + Number(p.amount || 0), 0));
+      throw new ReservationError(
+        'ORDER_HAS_PAYMENTS',
+        `لا يمكن إلغاء الطلب ${order.order_number} — عليه دفعات معتمدة بقيمة ${total} (${approvedLinked.map((p) => `${p.payment_number}: ${p.amount}`).join('، ')}) — ردّ المبلغ للنزيل أولاً (دفعة رد من صفحة الحجوزات) ثم ألغِ الطلب`,
+        409
+      );
+    }
+    const linkedStaffPaid = db
+      .prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`)
+      .get(orderId, pid) as { t: number };
+    const linkedCreditPaid = db
+      .prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`)
+      .get(orderId, pid) as { t: number };
+    const linkedDirectPaid = roundMoney(Number(linkedStaffPaid.t || 0) + Number(linkedCreditPaid.t || 0));
+    if (linkedDirectPaid > 0) {
+      throw new ReservationError(
+        'ORDER_HAS_PAYMENTS',
+        `لا يمكن إلغاء الطلب ${order.order_number} — عليه تحصيل مباشر بقيمة ${linkedDirectPaid} (موظف / عميل آجل) — ردّ المبلغ أولاً ثم ألغِ الطلب`,
+        409
+      );
+    }
+    const pendingLinked = linkedPayments.filter((p) => p.status === 'PENDING_APPROVAL');
+    let cancelledPending = 0;
+    for (const p of pendingLinked) {
+      db.prepare(`UPDATE payments SET status = 'CANCELLED', rejection_reason = ? WHERE id = ?`).run(
+        `أُلغيت مع إلغاء الطلب ${order.order_number}: ${why}`,
+        p.id
+      );
+      if (p.approval_request_id) {
+        db.prepare(`UPDATE approval_requests SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING_APPROVAL'`).run(p.approval_request_id);
+      }
+      cancelledPending += 1;
+    }
+
     // 1. Reverse the original journal entry (balanced reversal).
     if (order.journal_entry_id) {
       reverseJournalEntry(db, pid, order.journal_entry_id, req.user!.id, req.user!.username, `إلغاء طلب بوفيه ${order.order_number}: ${why}`);
@@ -2049,8 +2107,8 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       }
     }
     db.prepare(
-      `UPDATE pos_orders SET payment_status = 'VOIDED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`
-    ).run(orderId);
+      `UPDATE pos_orders SET payment_status = 'VOIDED', is_archived = 1, archived_at = datetime('now'), void_reason = ?, voided_by = ? WHERE id = ?`
+    ).run(why, req.user!.id, orderId);
     if (order.booking_id) {
       db.prepare(
         `DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ?`
@@ -2071,10 +2129,10 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       type: 'ORDER',
       reference: order.order_number,
       amount: -order.total_amount,
-      descriptionAr: `إلغاء طلب بوفيه ${order.order_number} بقيمة ${order.total_amount} — السبب: ${why} — بواسطة ${req.user!.fullName}`,
+      descriptionAr: `إلغاء طلب بوفيه ${order.order_number} بقيمة ${order.total_amount} — السبب: ${why} — بواسطة ${req.user!.fullName}${cancelledPending > 0 ? ` — أُلغيت ${cancelledPending} دفعة معلقة كانت على الطلب` : ''}`,
       userId: req.user!.id
     });
-    return { body: { ok: true, orderNumber: order.order_number } };
+    return { body: { ok: true, orderNumber: order.order_number, cancelledPendingPayments: cancelledPending } };
   });
   return out;
 });
@@ -2918,6 +2976,35 @@ opsRouter.get('/fb/shift/current', requireAuth, requirePermission('fb.view'), (r
   res.json({ shift: shift || null });
 });
 
+opsRouter.get('/fb/shifts', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const from = String((req.query as Record<string, unknown>).from || '');
+  const to = String((req.query as Record<string, unknown>).to || '');
+  const rows = db
+    .prepare(
+      `SELECT s.*, u1.full_name AS opened_by_name, u2.full_name AS closed_by_name
+       FROM fb_shifts s
+       LEFT JOIN users u1 ON u1.id = s.opened_by
+       LEFT JOIN users u2 ON u2.id = s.closed_by
+       WHERE s.property_id = ? AND (? = '' OR date(s.opened_at) >= ?) AND (? = '' OR date(s.opened_at) <= ?)
+       ORDER BY s.id DESC LIMIT 60`
+    )
+    .all(pid, from, from, to, to) as Array<Record<string, unknown>>;
+  res.json({
+    shifts: rows.map((s) => ({
+      ...s,
+      methodBreakdown: (() => {
+        try {
+          return s.method_breakdown_json ? JSON.parse(String(s.method_breakdown_json)) : null;
+        } catch {
+          return null;
+        }
+      })()
+    }))
+  });
+});
+
 opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   const out = withTransaction(getDb(), () => {
     const db = getDb();
@@ -2934,36 +3021,80 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     // (The `? IS NULL OR cash_box_id = ?` pair is that filter: NULL box
     // means "all boxes", as before.)
     const boxId = shift.cash_box_id ?? null;
-    // Cash sales during the shift: direct-pay POS orders (walk-in +
-    // staff pay-now) created after the shift opened, plus staff cash
-    // collections in the same window.
-    const direct = db
+    const baseCurrency = getBaseCurrency(db, pid);
+    // P0-2 (Track 2): expected DRAWER CASH must count CASH-container
+    // money ONLY, in the base currency, at stored FX (never 1:1).
+    // The old code summed ALL credit payments (creditCash had no
+    // payment_method filter) and ALL PAID_DIRECT orders regardless of
+    // container kind — a card/wallet collection inflated the expected
+    // drawer, so every shift with non-cash collection showed a phantom
+    // shortage (or masked a real one) and fired false CASH_SHORTAGE
+    // alerts. The container kind is read from the order/purchase
+    // journal entry's cash_container_transactions row (the DEPOSIT /
+    // WITHDRAWAL that moved the money); orders recorded before
+    // container portions existed have no such row and keep the legacy
+    // treatment (counted as cash — they were cash-box sales).
+    // Direct-pay sales by container kind (walk-in + staff pay-now).
+    const directByKind = db
+      .prepare(
+        `SELECT cc.kind AS kind, COALESCE(SUM(po.total_amount), 0) AS t
+         FROM pos_orders po
+         JOIN cash_container_transactions cct ON cct.journal_entry_id = po.journal_entry_id AND cct.tx_type = 'DEPOSIT'
+         JOIN cash_containers cc ON cc.id = cct.container_id
+         WHERE po.property_id = ? AND po.payment_status = 'PAID_DIRECT' AND po.created_at >= ?
+           AND (? IS NULL OR po.cash_box_id = ?) AND cc.currency = ?
+         GROUP BY cc.kind`
+      )
+      .all(pid, shift.opened_at, boxId, boxId, baseCurrency) as Array<{ kind: string; t: number }>;
+    const directTotal = db
       .prepare(
         `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
-         WHERE property_id = ? AND payment_status = 'PAID_DIRECT' AND created_at >= ? AND payment_status != 'VOIDED'
+         WHERE property_id = ? AND payment_status = 'PAID_DIRECT' AND created_at >= ?
          AND (? IS NULL OR cash_box_id = ?)`
       )
       .get(pid, shift.opened_at, boxId, boxId) as { t: number };
-    const staffCash = db
+    const kindSum = (rows: Array<{ kind: string; t: number }>, kinds: string[]) =>
+      roundMoney(rows.filter((r) => kinds.includes(r.kind)).reduce((s, r) => s + Number(r.t || 0), 0));
+    const directTracedTotal = roundMoney(directByKind.reduce((s, r) => s + Number(r.t || 0), 0));
+    // Untraced (legacy) direct sales are cash, as before.
+    const directLegacyCash = roundMoney(Math.max(0, Number(directTotal.t || 0) - directTracedTotal));
+    const directCash = roundMoney(kindSum(directByKind, ['CASH']) + directLegacyCash);
+    const directCard = kindSum(directByKind, ['BANK']);
+    const directWallet = kindSum(directByKind, ['WALLET', 'INSTAPAY', 'FAWRY']);
+    const directOther = roundMoney(directTracedTotal - kindSum(directByKind, ['CASH', 'BANK', 'WALLET', 'INSTAPAY', 'FAWRY']));
+    // Staff + credit collections, grouped by their recorded method
+    // (CASH only reaches the drawer; CARD/WALLET go to bank/wallet).
+    const byMethod = (table: string) =>
+      db
+        .prepare(
+          `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM ${table}
+           WHERE property_id = ? AND created_at >= ? AND (? IS NULL OR cash_box_id = ?)
+           GROUP BY payment_method`
+        )
+        .all(pid, shift.opened_at, boxId, boxId) as Array<{ m: string; t: number }>;
+    const staffByMethod = byMethod('staff_buffet_payments');
+    const creditByMethod = byMethod('fb_credit_payments');
+    const methodSum = (rows: Array<{ m: string; t: number }>, m: string) =>
+      roundMoney(rows.filter((r) => r.m === m).reduce((s, r) => s + Number(r.t || 0), 0));
+    const staffCash = methodSum(staffByMethod, 'CASH');
+    const staffWallet = methodSum(staffByMethod, 'WALLET');
+    const staffPayroll = methodSum(staffByMethod, 'PAYROLL');
+    const creditCash = methodSum(creditByMethod, 'CASH');
+    const creditCard = methodSum(creditByMethod, 'CARD');
+    const creditWallet = methodSum(creditByMethod, 'WALLET');
+    // External purchases: only the part paid from a CASH container
+    // leaves the drawer (a card-paid purchase never touches it).
+    const externalCash = db
       .prepare(
-        `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments
-         WHERE property_id = ? AND payment_method = 'CASH' AND created_at >= ?
-         AND (? IS NULL OR cash_box_id = ?)`
+        `SELECT COALESCE(SUM(cbt.amount), 0) AS t FROM cash_box_transactions cbt
+         WHERE cbt.property_id = ? AND cbt.reference_type = 'FB_EXTERNAL_PURCHASE' AND cbt.created_at >= ?
+         AND (? IS NULL OR cbt.cash_box_id = ?)
+         AND (EXISTS (SELECT 1 FROM cash_container_transactions cct JOIN cash_containers cc ON cc.id = cct.container_id
+                       WHERE cct.journal_entry_id = cbt.journal_entry_id AND cc.kind = 'CASH')
+              OR NOT EXISTS (SELECT 1 FROM cash_container_transactions cct2 WHERE cct2.journal_entry_id = cbt.journal_entry_id))`
       )
       .get(pid, shift.opened_at, boxId, boxId) as { t: number };
-    // Credit-customer cash collected during the shift lands in the drawer
-    // too — ignoring it made every shift with a credit collection look
-    // over by exactly that amount.
-    const creditCash = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments
-         WHERE property_id = ? AND created_at >= ?
-         AND (? IS NULL OR cash_box_id = ?)`
-      )
-      .get(pid, shift.opened_at, boxId, boxId) as { t: number };
-    // External purchases paid in cash during the shift leave the drawer —
-    // ignoring them made the shift look short by the purchase total.
-    const externalOut = db
+    const externalTotal = db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM cash_box_transactions
          WHERE property_id = ? AND reference_type = 'FB_EXTERNAL_PURCHASE' AND created_at >= ?
@@ -2980,31 +3111,43 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
          AND (? IS NULL OR from_box_id = ?)`
       )
       .get(pid, shift.opened_at, boxId, boxId) as { t: number };
+    const cashIn = roundMoney(directCash + staffCash + creditCash);
+    const externalOutCash = roundMoney(Number(externalCash.t || 0));
+    const settlementsOutAmt = roundMoney(Number(settlementsOut.t || 0));
     const expected = roundMoney(
-      Number(shift.opening_cash || 0) +
-        Number(direct.t || 0) +
-        Number(staffCash.t || 0) +
-        Number(creditCash.t || 0) -
-        Number(externalOut.t || 0) -
-        Number(settlementsOut.t || 0)
+      Number(shift.opening_cash || 0) + cashIn - externalOutCash - settlementsOutAmt
     );
+    // Per-method expected figures (base currency): the manager sees
+    // where the non-cash money went instead of it hiding in the drawer.
+    const methodBreakdown = {
+      currency: baseCurrency,
+      cash: { in: cashIn, out: roundMoney(externalOutCash + settlementsOutAmt), net: roundMoney(cashIn - externalOutCash - settlementsOutAmt) },
+      card: { in: roundMoney(directCard + creditCard) },
+      wallet: { in: roundMoney(directWallet + creditWallet + staffWallet) },
+      other: { in: directOther },
+      payroll: { in: staffPayroll },
+      direct: { cash: directCash, card: directCard, wallet: directWallet, other: directOther, legacyCash: directLegacyCash },
+      staff: { cash: staffCash, wallet: staffWallet, payroll: staffPayroll },
+      credit: { cash: creditCash, card: creditCard, wallet: creditWallet },
+      externalPurchases: { cash: externalOutCash, total: roundMoney(Number(externalTotal.t || 0)) },
+      settlementsOut: settlementsOutAmt
+    };
     const difference = roundMoney(counted - expected);
     db.prepare(
-      `UPDATE fb_shifts SET closed_by = ?, closed_at = datetime('now'), counted_cash = ?, expected_cash = ?, difference = ?, status = 'CLOSED' WHERE id = ?`
-    ).run(req.user!.id, counted, expected, difference, shift.id);
+      `UPDATE fb_shifts SET closed_by = ?, closed_at = datetime('now'), counted_cash = ?, expected_cash = ?, difference = ?, method_breakdown_json = ?, status = 'CLOSED' WHERE id = ?`
+    ).run(req.user!.id, counted, expected, difference, JSON.stringify(methodBreakdown), shift.id);
     logFbOperation(db, {
       propertyId: pid,
       type: 'ORDER',
       reference: `SHIFT-${shift.id}`,
       amount: counted,
-      descriptionAr: `إغلاق وردية بوفيه — المتوقع ${expected} (افتتاحية ${shift.opening_cash} + مبيعات نقدية ${roundMoney(Number(direct.t || 0) + Number(staffCash.t || 0))} + تحصيل آجل ${roundMoney(Number(creditCash.t || 0))} − مشتريات خارجية ${roundMoney(Number(externalOut.t || 0))} − تسويات ${roundMoney(Number(settlementsOut.t || 0))}) — المعدود ${counted} — الفرق ${difference >= 0 ? `زيادة ${difference}` : `عجز ${-difference}`}`,
+      descriptionAr: `إغلاق وردية بوفيه — المتوقع نقداً ${expected} (افتتاحية ${shift.opening_cash} + نقدي داخل ${cashIn} − مشتريات نقدية ${externalOutCash} − تسويات ${settlementsOutAmt}) — بطاقات ${methodBreakdown.card.in} — محافظ ${methodBreakdown.wallet.in} — المعدود ${counted} — الفرق ${difference >= 0 ? `زيادة ${difference}` : `عجز ${-difference}`}`,
       userId: req.user!.id
     });
     // Cash shortage on shift close (error): counted cash ≠ expected
     // cash. Amounts are in the hotel base currency — the shift drawer
     // is base-currency cash.
     if (difference !== 0) {
-      const baseCurrency = getBaseCurrency(db, pid);
       emitNotification(db, {
         propertyId: pid,
         type: 'CASH_SHORTAGE',
@@ -3021,7 +3164,7 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
         dedupKey: `CASH_SHORTAGE:FB_SHIFT:${shift.id}`
       });
     }
-    return { ok: true, shiftId: shift.id, openingCash: shift.opening_cash, cashSales: roundMoney(Number(direct.t || 0) + Number(staffCash.t || 0)), creditCash: roundMoney(Number(creditCash.t || 0)), externalPurchases: roundMoney(Number(externalOut.t || 0)), settlementsOut: roundMoney(Number(settlementsOut.t || 0)), expectedCash: expected, countedCash: counted, difference };
+    return { ok: true, shiftId: shift.id, openingCash: shift.opening_cash, cashSales: roundMoney(directCash + staffCash), creditCash: roundMoney(creditCash), cashIn, externalPurchases: externalOutCash, settlementsOut: settlementsOutAmt, methodBreakdown, expectedCash: expected, countedCash: counted, difference };
   });
   res.json(out);
 });
