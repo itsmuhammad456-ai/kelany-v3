@@ -13,7 +13,8 @@ import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getHalfDayPercen
  * - `properties` columns for the hotel's own policy (rates, times, flags).
  * - `hotel_settings` KV for the remaining knobs (half_day_percent,
  *   fx_stale_hours, active_currencies, payment_methods_enabled,
- *   fx_auto_refresh_hours, onboarding_completed).
+ *   fx_auto_refresh_hours, onboarding_completed, expense_receipt_threshold,
+ *   expense_receptionist_cap).
  * - `approval_rules` rows for who approves what, at which amount.
  */
 
@@ -130,6 +131,26 @@ export function getOnboardingCompleted(db: DatabaseSync, propertyId: number): bo
   return getSetting(db, propertyId, 'onboarding_completed', '1') === '1';
 }
 
+/**
+ * Expenses policy (migration: expenses page) — both in the hotel's base
+ * currency, never FX-converted. Both limits are OPTIONAL and default to
+ * OFF (no limit): a stored value of '' or 0 means "بدون حد". When a
+ * receipt threshold IS set, a receipt photo becomes mandatory at or
+ * above it; when a receptionist cap IS set, it is the largest single
+ * expense a receptionist may record (above it needs a manager). The
+ * written no-receipt reason is ALWAYS required when no receipt is
+ * attached, limit or no limit.
+ */
+export function getExpenseReceiptThreshold(db: DatabaseSync, propertyId: number): number | null {
+  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', ''));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
+}
+
+export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number): number | null {
+  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', ''));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
+}
+
 /** Everything the Settings page needs, in one call. */
 export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
   const property = getPropertyRow(db, propertyId);
@@ -153,7 +174,9 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       active_currencies: settings.active_currencies ?? '',
       payment_methods_enabled: settings.payment_methods_enabled ?? '',
       fx_auto_refresh_hours: settings.fx_auto_refresh_hours ?? '24',
-      onboarding_completed: settings.onboarding_completed ?? '1'
+      onboarding_completed: settings.onboarding_completed ?? '1',
+      expense_receipt_threshold: settings.expense_receipt_threshold ?? '',
+      expense_receptionist_cap: settings.expense_receptionist_cap ?? ''
     },
     taxPolicy: getTaxPolicy(db, propertyId),
     bookingPolicy: getBookingPolicy(db, propertyId),
@@ -174,7 +197,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed'] as const;
+const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -247,6 +270,8 @@ export function updateEffectiveSettings(
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
   if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(clamp(Number(kv.fx_stale_hours), 1, 720, 'fx_stale_hours'));
   if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
+  if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
+  if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));
   if (kv.active_currencies !== undefined) {
     const list = String(kv.active_currencies).split(',').map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c));
     kv.active_currencies = [...new Set(list)].join(',');
