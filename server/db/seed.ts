@@ -112,7 +112,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   RECEPTIONIST: [
     'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
-    'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
+    'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open'
   ],
