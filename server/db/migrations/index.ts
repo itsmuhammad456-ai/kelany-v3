@@ -22,6 +22,7 @@ import { migration021 } from './021_shared_cash_container.ts';
 import { migration022 } from './022_resync_booking_statuses.ts';
 import { migration023 } from './023_per_box_container_balances.ts';
 import { migration024 } from './024_four_boxes_container_catalog.ts';
+import { migration025 } from './025_currency_exchanges.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -47,5 +48,6 @@ export const ALL_MIGRATIONS = [
   migration021,
   migration022,
   migration023,
-  migration024
+  migration024,
+  migration025,
 ];
