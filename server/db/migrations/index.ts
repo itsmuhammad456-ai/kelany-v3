@@ -31,6 +31,7 @@ import { migration030 } from './030_group_operations.ts';
 import { migration031 } from './031_buffet_track2.ts';
 import { migration032 } from './032_gl_track3.ts';
 import { migration033 } from './033_fd_shifts.ts';
+import { migration034 } from './034_collections.ts';
 import { migration035 } from './035_receptionist_cash_view.ts';
 
 export const ALL_MIGRATIONS = [
@@ -67,5 +68,6 @@ export const ALL_MIGRATIONS = [
   migration031,
   migration032,
   migration033,
+  migration034,
   migration035
 ];
