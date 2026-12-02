@@ -18,6 +18,7 @@ import {
   getBookingBuffetSummary,
   getBookingFinancialSummary,
   getBookingServicesSummary,
+  getPolicyCancellationFee,
   getSuiteAvailability,
   getSuiteChildren,
   getSuiteWithChildren,
@@ -1773,8 +1774,20 @@ pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermissio
 
 pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => ({
-    body: checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!)
+    body: checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
+      forceWithBalance: Boolean((req.body || {}).forceWithBalance),
+      overrideReason: (req.body || {}).overrideReason
+    })
   }));
+});
+
+// The policy fee for a stay (read-only): the cancel dialog shows it
+// before the receptionist types a fee, so a waiver is a visible choice,
+// not a silent zero.
+pmsRouter.get('/reservations/stays/:id/cancel-policy', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pol = getPolicyCancellationFee(db, req.user!.propertyId, Number(req.params.id));
+  res.json({ ok: true, ...pol });
 });
 
 pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
@@ -1782,6 +1795,62 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
   const { reason, cancellationFee, commissionTreatment, commissionAmount } = req.body || {};
+  const override = cancellationFee !== undefined && cancellationFee !== null ? Number(cancellationFee) : undefined;
+
+  // P0 (Track 1): waiving/reducing the fee below the policy fee needs a
+  // manager approval — it never cancels silently. The stay is NOT
+  // cancelled here: a BOOKING_CANCEL_FEE approval request is created
+  // (rule: FRONT_DESK_MANAGER, 1 level) and the manager's approval
+  // executes the cancellation with the approved fee. Fees at or above
+  // the policy fee, and no explicit fee (policy applies), cancel
+  // directly exactly as before. A negative fee still falls through to
+  // cancelStay, which rejects it.
+  if (override !== undefined && !Number.isNaN(override) && override >= 0) {
+    const pol = getPolicyCancellationFee(db, pid, stayId);
+    const isChannelCollected = Boolean(pol.channelId) && pol.collectionMode === 'CHANNEL_COLLECTED';
+    const commissionOk =
+      !isChannelCollected ||
+      (commissionTreatment && ['WAIVED', 'CHARGED', 'CHARGED_PARTIAL'].includes(commissionTreatment));
+    if (override < pol.policyFee - 0.005 && commissionOk) {
+      const waivedAmount = roundMoney(pol.policyFee - override);
+      const approval = withTransaction(db, () =>
+        createApprovalRequest(db, {
+          propertyId: pid,
+          operationType: 'BOOKING_CANCEL_FEE',
+          entityType: 'STAY',
+          entityId: stayId,
+          bookingId: pol.bookingId,
+          amount: waivedAmount,
+          currency: pol.currency,
+          reason: (reason || 'Cancelled').trim() || 'Cancellation fee waived below policy',
+          payload: {
+            stayId,
+            bookingId: pol.bookingId,
+            policyFee: pol.policyFee,
+            requestedFee: override,
+            waivedAmount,
+            reason: (reason || 'Cancelled').trim() || 'Cancelled',
+            commissionTreatment,
+            commissionAmount: commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
+          },
+          requestedBy: req.user!.id
+        })
+      );
+      return res.status(202).json({
+        ok: false,
+        approvalRequired: true,
+        approvalRequestId: approval.id,
+        approvalRequestNumber: approval.requestNumber,
+        policyFee: pol.policyFee,
+        requestedFee: override,
+        waivedAmount,
+        currency: pol.currency,
+        bookingNumber: pol.bookingNumber,
+        message: `Waiving the cancellation fee from ${pol.policyFee} to ${override} ${pol.currency} needs a manager approval — request ${approval.requestNumber} was sent, the stay was NOT cancelled yet`
+      });
+    }
+  }
+
   const result = withTransaction(db, () =>
     cancelStay(
       db,
@@ -1789,7 +1858,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
       stayId,
       req.user!,
       reason || 'Cancelled',
-      cancellationFee !== undefined && cancellationFee !== null ? Number(cancellationFee) : undefined,
+      override,
       commissionTreatment,
       commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
     )
