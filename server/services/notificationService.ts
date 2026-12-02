@@ -31,6 +31,8 @@ export type NotificationType =
   | 'OVERDUE_CHECKOUT'
   | 'CHECKED_OUT_WITH_BALANCE'
   | 'DEPOSIT_UNPAID'
+  | 'COLLECTION_DUE_TODAY'
+  | 'COLLECTION_OVERDUE'
   | 'LOW_STOCK'
   | 'CASH_SHORTAGE'
   | 'SHIFT_HANDOVER_SUBMITTED'
@@ -63,6 +65,8 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   OVERDUE_CHECKOUT: 'warning',
   CHECKED_OUT_WITH_BALANCE: 'error',
   DEPOSIT_UNPAID: 'warning',
+  COLLECTION_DUE_TODAY: 'warning',
+  COLLECTION_OVERDUE: 'error',
   LOW_STOCK: 'warning',
   CASH_SHORTAGE: 'error',
   SHIFT_HANDOVER_SUBMITTED: 'warning',
