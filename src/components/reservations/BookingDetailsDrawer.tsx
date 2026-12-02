@@ -83,6 +83,16 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   const [tab, setTab] = useState<'overview' | 'stays' | 'finance' | 'history'>('overview');
   const [services, setServices] = useState<ServicesSummary | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  // Channel money split (channel nights vs direct extension nights) — only
+  // fetched when the booking belongs to a channel. Shape mirrors the
+  // /api/channels/bookings/:id/money endpoint (raw stay rows + totals).
+  const [channelMoney, setChannelMoney] = useState<{
+    channelName?: string; channelGross?: number; channelCommission?: number; channelNet?: number;
+    extensionTotal?: number; outstanding?: number;
+    channelStays?: { id: number; room_number: string; check_in_date: string; check_out_date: string; nightly_rate: number; channel_gross: number; channel_commission: number; channel_net_receivable: number; status: string }[];
+    extensionStays?: { id: number; room_number: string; check_in_date: string; check_out_date: string; nightly_rate: number; total_room_amount: number; half_day_amount?: number; status: string }[];
+    booking?: { collection_mode?: string };
+  } | null>(null);
 
   const perms = new Set(user.permissions);
   const canOperate = perms.has('frontdesk.operate');
@@ -105,6 +115,11 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
     apiFetch<{ audit?: AuditLogEntry[]; logs?: AuditLogEntry[] }>(`/api/reservations/bookings/${bookingId}/audit`)
       .then(res => setAuditLogs(res.audit || res.logs || []))
       .catch(() => setAuditLogs([]));
+    // Channel money split (channel vs direct extension nights).
+    setChannelMoney(null);
+    apiFetch<any>(`/api/channels/bookings/${bookingId}/money`)
+      .then(setChannelMoney)
+      .catch(() => setChannelMoney(null));
   }, [bookingId, refreshKey]);
 
   if (!bookingId) return null;
@@ -217,6 +232,51 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                       <div className="font-extrabold text-sm text-rose-700 dark:text-rose-300">{fmtMoney(data.financials.balanceDue, currency)}</div>
                     </div>
                   </div>
+
+                  {/* Channel split: channel nights (paid by the channel) vs
+                      direct extension nights (paid by the guest) */}
+                  {channelMoney && channelMoney.channelStays && channelMoney.channelStays.length > 0 && (
+                    <div className="p-4 rounded-xl border-2 border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/20 space-y-3 text-xs">
+                      <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
+                        <Globe className="w-4 h-4 text-amber-500" /> {ar ? `حجز قناة — ${channelMoney.channelName || ''}` : `Channel booking — ${channelMoney.channelName || ''}`}
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold text-white ${channelMoney.booking?.collection_mode === 'CHANNEL_COLLECTED' ? 'bg-sky-500' : 'bg-emerald-500'}`}>
+                          {channelMoney.booking?.collection_mode === 'CHANNEL_COLLECTED' ? (ar ? 'تحصيل القناة' : 'Channel collects') : (ar ? 'دفع في الفندق' : 'Pay at property')}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="font-semibold text-amber-800 dark:text-amber-200">{ar ? 'ليالي القناة — يدفعها الضيف للقناة' : 'Channel nights — paid to the channel'}</div>
+                        {channelMoney.channelStays.map(s => (
+                          <div key={s.id} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 rounded-lg px-2.5 py-1.5">
+                            <span>#{s.room_number} • {s.check_in_date} → {s.check_out_date} • {fmtMoney(s.nightly_rate, currency)}{ar ? ' / ليلة' : ' / night'}</span>
+                            <span className="font-bold">{fmtMoney(s.channel_gross, currency)} − {fmtMoney(s.channel_commission, currency)} = {fmtMoney(s.channel_net_receivable, currency)}</span>
+                          </div>
+                        ))}
+                        <div className="flex justify-between font-bold px-1">
+                          <span>{ar ? 'إجمالي ليالي القناة' : 'Channel nights total'}</span>
+                          <span>{fmtMoney(channelMoney.channelGross || 0, currency)} − {fmtMoney(channelMoney.channelCommission || 0, currency)} = {fmtMoney(channelMoney.channelNet || 0, currency)}</span>
+                        </div>
+                      </div>
+                      {(channelMoney.extensionStays?.length || 0) > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="font-semibold text-emerald-800 dark:text-emerald-200">{ar ? 'ليالي التمديد المباشرة — يدفعها الضيف في الفندق (لا عمولة عليها)' : 'Direct extension nights — paid at the hotel (no commission)'}</div>
+                          {channelMoney.extensionStays!.map(s => (
+                            <div key={s.id} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 rounded-lg px-2.5 py-1.5">
+                              <span>#{s.room_number} • {s.check_in_date} → {s.check_out_date} • {fmtMoney(s.nightly_rate, currency)}{ar ? ' / ليلة' : ' / night'}</span>
+                              <span className="font-bold">{fmtMoney(s.total_room_amount + (s.half_day_amount || 0), currency)}</span>
+                            </div>
+                          ))}
+                          <div className="flex justify-between font-bold px-1">
+                            <span>{ar ? 'إجمالي التمديد المباشر' : 'Direct extension total'}</span>
+                            <span>{fmtMoney(channelMoney.extensionTotal || 0, currency)}</span>
+                          </div>
+                        </div>
+                      )}
+                      <div className="flex justify-between font-bold border-t border-amber-200 dark:border-amber-800 pt-2">
+                        <span>{ar ? 'مستحق على القناة (لم يُستلم بعد)' : 'Outstanding receivable from channel'}</span>
+                        <span className={channelMoney.outstanding ? 'text-rose-600' : 'text-emerald-600'}>{fmtMoney(channelMoney.outstanding || 0, currency)}</span>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Guest card */}
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
