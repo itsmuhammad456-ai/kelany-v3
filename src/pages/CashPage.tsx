@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Wallet, ArrowLeftRight, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Wallet, ArrowLeftRight, ArrowUpDown, ChevronDown, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink, AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { downloadCsv } from '../lib/csv';
@@ -212,6 +212,665 @@ const kindBigIcon = (kind: string) => {
   return <Banknote className="w-6 h-6" />;
 };
 
+// ===== Transfer between containers — two-column popup =====
+// "مسار التحويل" (route) on one side, live "معاينة التنفيذ" (execution
+// preview) on the other. The preview endpoint
+// POST /api/cash/containers/transfer/preview is the authority; while it
+// is not deployed yet the same preview is computed locally from the
+// page's own portion balances + stored FX rates (flagged `local`) so
+// the window stays fully usable and testable. Balances shown are always
+// the PORTION in the chosen box — never the container's full total.
+type TransferPreviewIssue = { code: string; message: string; maxAvailable?: number };
+type TransferPreviewSide = {
+  containerId: number; containerCode: string; nameAr: string; currency: string;
+  boxId: number; boxCode: string; boxName: string; balanceBefore: number; balanceAfter: number;
+};
+type TransferCover = { needed: number; legs: Array<{ boxId: number; boxCode: string; boxName: string; amount: number }> };
+type TransferPreview = {
+  from: TransferPreviewSide; to: TransferPreviewSide;
+  amount: number; amountConverted: number; fxRate: number | null; fxSource: string; fxRateAt: string | null;
+  boxTotalsBefore: Array<{ boxCode: string; total: number }>;
+  boxTotalsAfter: Array<{ boxCode: string; total: number }>;
+  grandTotalUnchanged: boolean;
+  cover: TransferCover | null;
+  issues: TransferPreviewIssue[]; warnings: TransferPreviewIssue[]; canExecute: boolean;
+  local?: boolean;
+};
+type TransferSuccess = {
+  journalNumber: number | string; fromName: string; fromBoxName: string; fromAfter: number; fromCurrency: string;
+  toName: string; toBoxName: string; toAfter: number; toCurrency: string; converted: number | null;
+  cover: TransferCover | null;
+};
+
+const QUICK_AMOUNTS = [5, 10, 20, 50, 100, 200, 500];
+const round2 = (v: number) => Math.round(v * 100) / 100;
+// FX rates below 1 need more decimals — round2 would show 0.0037 as 0.
+const fmtRate = (v: number) => (v >= 1 ? String(round2(v)) : v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') || '0');
+
+function TransferModal({ initial, containers, boxes, totals, fxRates, baseCurrency, ar, onClose, onDone, flash, portionOf, boxTotalBase }: {
+  initial: { from: string; to: string; amount: string; fxRate: string; notes: string; fromCashBoxId: number | null; toCashBoxId: number | null; autoCover: boolean };
+  containers: CashContainer[]; boxes: CashBox[]; totals: ContainerTotals | null;
+  fxRates: FxRateRow[]; baseCurrency: string; ar: boolean;
+  onClose: () => void; onDone: () => void; flash: (text: string, kind?: 'ok' | 'err') => void;
+  portionOf: (c: CashContainer, boxId: number) => number;
+  boxTotalBase: (boxId: number) => number;
+}) {
+  const activeContainers = useMemo(() => containers.filter((c) => c.is_active === 1), [containers]);
+  const containerById = (id: string) => activeContainers.find((c) => c.id === Number(id));
+  const boxById = (id: number | null | undefined) => boxes.find((b) => b.id === id);
+  // A container's box defaults to the box the user acted in (when it is
+  // linked there), else its primary box, else its first linked box.
+  const defaultBoxId = (c: CashContainer | undefined, preferred: number | null): number | null => {
+    if (!c) return null;
+    if (preferred && c.boxes.some((b) => b.box_id === preferred)) return preferred;
+    const prim = c.boxes.find((b) => b.is_primary === 1);
+    return prim ? prim.box_id : (c.boxes[0]?.box_id ?? c.primary_box_id ?? null);
+  };
+  const [fromId, setFromId] = useState(initial.from);
+  const [toId, setToId] = useState(initial.to);
+  const [fromBoxId, setFromBoxId] = useState<number | null>(() => defaultBoxId(containerById(initial.from), initial.fromCashBoxId));
+  const [toBoxId, setToBoxId] = useState<number | null>(() => defaultBoxId(containerById(initial.to), initial.toCashBoxId));
+  const [amount, setAmount] = useState(initial.amount);
+  const [fxRate, setFxRate] = useState(initial.fxRate);
+  const [notes, setNotes] = useState(initial.notes);
+  const [autoCover, setAutoCover] = useState(initial.autoCover);
+  const [preview, setPreview] = useState<TransferPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  // On mobile the preview details collapse behind a toggle so the whole
+  // window fits without internal scrolling; the summary stays visible.
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [executing, setExecuting] = useState(false);
+  const [execError, setExecError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<TransferSuccess | null>(null);
+
+  const fromC = containerById(fromId);
+  const toC = containerById(toId);
+  const crossCurrency = !!fromC && !!toC && fromC.currency !== toC.currency;
+  const fromPortion = fromC && fromBoxId ? portionOf(fromC, fromBoxId) : 0;
+
+  // Stored FX rate for a pair (rows are stored vs the base currency, so
+  // the inverse row is used when the direct pair is not stored).
+  const storedRate = (fromCur: string, toCur: string): { rate: number; at: string | null; manual: boolean } | null => {
+    if (fromCur === toCur) return { rate: 1, at: null, manual: false };
+    const direct = fxRates.find((r) => r.from === fromCur && r.to === toCur && r.rate);
+    if (direct?.rate) return { rate: direct.rate, at: direct.fetchedAt, manual: !!direct.isManual };
+    const inv = fxRates.find((r) => r.from === toCur && r.to === fromCur && r.rate);
+    if (inv?.rate) return { rate: 1 / inv.rate, at: inv.fetchedAt, manual: !!inv.isManual };
+    return null;
+  };
+  const storedPair = crossCurrency && fromC && toC ? storedRate(fromC.currency, toC.currency) : null;
+  const fxBounds = storedPair ? { min: fmtRate(0.2 * storedPair.rate), max: fmtRate(5 * storedPair.rate) } : null;
+
+  // Local preview — same shape/rules as the server contract, computed
+  // from the page's own data. Used while the preview endpoint is not
+  // deployed yet (404) and as a fallback if the preview call fails.
+  const buildLocalPreview = (): TransferPreview | null => {
+    if (!fromC || !toC) return null;
+    const issues: TransferPreviewIssue[] = [];
+    const amt = Number(amount);
+    const fromBox = fromBoxId ?? defaultBoxId(fromC, null);
+    const toBox = toBoxId ?? defaultBoxId(toC, null);
+    const fromBal = fromBox ? portionOf(fromC, fromBox) : 0;
+    const toBal = toBox ? portionOf(toC, toBox) : 0;
+    const side = (c: CashContainer, boxId: number | null, before: number, after: number): TransferPreviewSide => ({
+      containerId: c.id, containerCode: c.code, nameAr: c.name_ar, currency: c.currency,
+      boxId: boxId ?? 0, boxCode: boxById(boxId)?.code ?? '', boxName: boxById(boxId)?.name_ar ?? '',
+      balanceBefore: before, balanceAfter: after
+    });
+    if (!Number.isFinite(amt) || amt <= 0) {
+      issues.push({ code: 'AMOUNT_INVALID', message: ar ? 'أدخل مبلغًا أكبر من صفر' : 'Enter an amount greater than zero' });
+    }
+    if (fromId === toId) {
+      issues.push({ code: 'SAME_CONTAINER', message: ar ? 'حاويتا المصدر والوجهة متطابقتان — اختر حاويتين مختلفتين' : 'Source and destination containers are the same' });
+    }
+    const cross = fromC.currency !== toC.currency;
+    let rate: number | null = null;
+    let source = 'same-currency';
+    let rateAt: string | null = null;
+    let converted = amt;
+    if (cross) {
+      const stored = storedRate(fromC.currency, toC.currency);
+      const manual = fxRate.trim() ? Number(fxRate) : NaN;
+      if (Number.isFinite(manual) && manual > 0) {
+        rate = manual;
+        source = 'manual';
+        if (stored && (manual < 0.2 * stored.rate || manual > 5 * stored.rate)) {
+          issues.push({
+            code: 'FX_RATE_OUT_OF_RANGE',
+            message: ar
+              ? `السعر اليدوي خارج الحدود المسموح بها (${fmtRate(0.2 * stored.rate)} – ${fmtRate(5 * stored.rate)} ${toC.currency} لكل 1 ${fromC.currency})`
+              : `Manual rate is outside the allowed range`
+          });
+        }
+      } else if (stored) {
+        rate = stored.rate;
+        source = stored.manual ? 'manual' : 'stored';
+        rateAt = stored.at;
+      } else {
+        issues.push({
+          code: 'FX_RATE_UNKNOWN',
+          message: ar ? `لا يوجد سعر صرف معروف من ${fromC.currency} إلى ${toC.currency} — حدّث الأسعار أو أدخل سعرًا يدويًا` : `No known FX rate from ${fromC.currency} to ${toC.currency}`
+        });
+      }
+      if (rate) converted = round2(amt * rate);
+    } else {
+      rate = 1;
+    }
+    // Auto-cover: draw the shortfall from the same container in other boxes.
+    let cover: TransferCover | null = null;
+    const shortfall = round2(amt - fromBal);
+    if (amt > 0 && shortfall > 0) {
+      if (autoCover) {
+        const legs: TransferCover['legs'] = [];
+        let remaining = shortfall;
+        (fromC.portions || [])
+          .filter((p) => p.box_id !== fromBox && p.balance > 0)
+          .sort((a, b) => a.box_code.localeCompare(b.box_code))
+          .forEach((p) => {
+            if (remaining <= 0) return;
+            const take = Math.min(round2(p.balance), remaining);
+            legs.push({ boxId: p.box_id, boxCode: p.box_code, boxName: p.box_name_ar, amount: take });
+            remaining = round2(remaining - take);
+          });
+        const covered = legs.reduce((s, l) => s + l.amount, 0);
+        if (remaining <= 0) {
+          cover = { needed: shortfall, legs };
+        } else {
+          issues.push({
+            code: 'INSUFFICIENT_PORTION',
+            message: ar
+              ? `الرصيد المتاح في ${boxById(fromBox)?.name_ar ?? ''} هو ${fmtMoney(fromBal, fromC.currency)} فقط، وحتى مع التغطية من الخزن الأخرى المتاح ${fmtMoney(round2(fromBal + covered), fromC.currency)}`
+              : 'Insufficient portion balance, even with auto-cover',
+            maxAvailable: round2(fromBal + covered)
+          });
+        }
+      } else {
+        issues.push({
+          code: 'INSUFFICIENT_PORTION',
+          message: ar
+            ? `الرصيد المتاح في ${boxById(fromBox)?.name_ar ?? ''} هو ${fmtMoney(fromBal, fromC.currency)} فقط`
+            : 'Insufficient portion balance',
+          maxAvailable: fromBal
+        });
+      }
+    }
+    // Box totals in base currency, valued the way the Cash page values
+    // them: foreign balances at the latest STORED rate only — never at
+    // the transfer rate. A manual rate decides how much destination
+    // currency arrives, not the value of the balances.
+    const baseValue = (v: number, ccy: string): number | null => {
+      if (ccy === baseCurrency) return v;
+      const s = storedRate(ccy, baseCurrency);
+      return s ? round2(v * s.rate) : null;
+    };
+    const takenFromMain = Math.min(Math.max(amt, 0), fromBal);
+    const affectedBoxIds = [...new Set([fromBox, toBox, ...(cover?.legs.map((l) => l.boxId) || [])].filter((x): x is number => x != null))];
+    const boxTotalsBefore = affectedBoxIds.map((id) => ({ boxCode: boxById(id)?.code ?? '', total: round2(boxTotalBase(id)) }));
+    const boxTotalsAfter = affectedBoxIds.map((id) => {
+      let after = boxTotalBase(id);
+      if (id === fromBox) {
+        const out = baseValue(takenFromMain, fromC.currency);
+        if (out !== null) after -= out;
+      }
+      if (cover) {
+        cover.legs.forEach((l) => {
+          if (l.boxId === id) {
+            const out = baseValue(l.amount, fromC.currency);
+            if (out !== null) after -= out;
+          }
+        });
+      }
+      if (id === toBox) {
+        const inn = baseValue(converted, toC.currency);
+        if (inn !== null) after += inn;
+      }
+      return { boxCode: boxById(id)?.code ?? '', total: round2(after) };
+    });
+    const totalBefore = round2(boxTotalsBefore.reduce((s, t) => s + t.total, 0));
+    const totalAfter = round2(boxTotalsAfter.reduce((s, t) => s + t.total, 0));
+    const warnings: TransferPreviewIssue[] = [];
+    if (cross && source === 'manual' && storedPair && rate !== null && rate !== storedPair.rate && totalAfter !== totalBefore) {
+      warnings.push({
+        code: 'MANUAL_RATE_TOTAL_SHIFT',
+        message: ar
+          ? `السعر اليدوي (${rate}) يختلف عن آخر سعر مخزّن (${storedPair.rate}) — إجمالي صفحة الخزائن سيتغير بمقدار ${totalAfter - totalBefore > 0 ? '+' : ''}${round2(totalAfter - totalBefore)} ${baseCurrency} بعد التنفيذ`
+          : `Manual rate (${rate}) differs from the last stored rate (${storedPair.rate}) — the Cash page total will move by ${round2(totalAfter - totalBefore)} ${baseCurrency}`
+      });
+    }
+    return {
+      from: side(fromC, fromBox, fromBal, round2(Math.max(fromBal - amt, 0))),
+      to: side(toC, toBox, toBal, round2(toBal + (Number.isFinite(converted) ? converted : 0))),
+      amount: amt, amountConverted: Number.isFinite(converted) ? converted : amt,
+      fxRate: rate, fxSource: source, fxRateAt: rateAt,
+      boxTotalsBefore, boxTotalsAfter,
+      grandTotalUnchanged: totalBefore === totalAfter,
+      cover, issues, warnings, canExecute: issues.length === 0, local: true
+    };
+  };
+
+  // Live preview: debounce ~400ms on every change; the server endpoint
+  // is the authority, the local preview is the fallback.
+  const localPreviewRef = useRef(buildLocalPreview);
+  localPreviewRef.current = buildLocalPreview;
+  const reqSeq = useRef(0);
+  useEffect(() => {
+    const amt = Number(amount);
+    if (!fromC || !toC) {
+      setPreview(null);
+      setPreviewLoading(false);
+      return;
+    }
+    if (!Number.isFinite(amt) || amt <= 0 || fromId === toId) {
+      const lp = localPreviewRef.current();
+      if (lp) setPreview(lp);
+      setPreviewLoading(false);
+      setPreviewError(null);
+      return;
+    }
+    setPreviewLoading(true);
+    const mySeq = ++reqSeq.current;
+    const t = setTimeout(() => {
+      apiFetch<TransferPreview>('/api/cash/containers/transfer/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          fromContainerId: Number(fromId),
+          toContainerId: Number(toId),
+          amount: amt,
+          fromCashBoxId: fromBoxId ?? undefined,
+          toCashBoxId: toBoxId ?? undefined,
+          fxRate: fxRate.trim() ? Number(fxRate) : undefined,
+          autoCover
+        })
+      }).then((p) => {
+        if (reqSeq.current !== mySeq) return;
+        setPreview({ ...p, local: false });
+        setPreviewError(null);
+        setPreviewLoading(false);
+      }).catch((err) => {
+        if (reqSeq.current !== mySeq) return;
+        const lp = localPreviewRef.current();
+        if (lp) setPreview(lp);
+        // 404 = the preview endpoint is not deployed yet: the local
+        // preview is expected. Any other failure is shown as a note.
+        setPreviewError((err as ApiError).status === 404 ? null : (err as Error).message);
+        setPreviewLoading(false);
+      });
+    }, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fromId, toId, fromBoxId, toBoxId, amount, fxRate, autoCover]);
+
+  const changeFrom = (id: string) => {
+    setFromId(id);
+    setFromBoxId(defaultBoxId(containerById(id), null));
+  };
+  const changeTo = (id: string) => {
+    setToId(id);
+    setToBoxId(defaultBoxId(containerById(id), null));
+  };
+  const swapDirection = () => {
+    setFromId(toId);
+    setToId(fromId);
+    setFromBoxId(toBoxId);
+    setToBoxId(fromBoxId);
+    setFxRate(''); // a manual rate is directional — it does not survive a swap
+  };
+
+  const canExecuteNow = !!preview && preview.canExecute && !previewLoading && !executing && Number(amount) > 0 && fromId !== toId;
+
+  const execute = async () => {
+    if (!canExecuteNow || !preview) return;
+    setExecuting(true);
+    setExecError(null);
+    try {
+      const out = await apiFetch<{ fromBalance: number; toBalance: number; converted: number; fxRate: number | null; journalEntryId?: number; journalNumber?: number | string; cover?: TransferCover }>('/api/cash/containers/transfer', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          fromContainerId: Number(fromId),
+          toContainerId: Number(toId),
+          amount: Number(amount),
+          fxRate: fxRate.trim() ? Number(fxRate) : undefined,
+          fromCashBoxId: fromBoxId ?? undefined,
+          toCashBoxId: toBoxId ?? undefined,
+          autoCover,
+          notes: notes.trim() || undefined
+        })
+      });
+      const journalNumber = out.journalNumber ?? out.journalEntryId ?? 0;
+      setSuccess({
+        journalNumber,
+        fromName: preview.from.nameAr, fromBoxName: preview.from.boxName,
+        fromAfter: out.fromBalance, fromCurrency: preview.from.currency,
+        toName: preview.to.nameAr, toBoxName: preview.to.boxName,
+        toAfter: out.toBalance, toCurrency: preview.to.currency,
+        converted: out.converted, cover: out.cover ?? preview.cover ?? null
+      });
+      flash(ar ? `تم التحويل — قيد رقم ${journalNumber}` : `Transfer posted (journal ${journalNumber})`);
+      onDone();
+    } catch (err) {
+      const m = (err as Error).message;
+      setExecError(m);
+      flash(m, 'err');
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  const fxSourceLabel = (s: string) => s === 'manual' ? (ar ? 'يدوي' : 'Manual') : s === 'stored' ? (ar ? 'مخزّن' : 'Stored') : (ar ? 'نفس العملة' : 'Same currency');
+
+  // One from/to card: container + kind + currency + its PORTION in the
+  // chosen box, with a box picker when the container is shared.
+  const sideCard = (side: 'from' | 'to') => {
+    const c = side === 'from' ? fromC : toC;
+    const id = side === 'from' ? fromId : toId;
+    const boxId = side === 'from' ? fromBoxId : toBoxId;
+    const setId = side === 'from' ? changeFrom : changeTo;
+    const setBox = side === 'from' ? setFromBoxId : setToBoxId;
+    const theme = c ? kindTheme(c.kind) : null;
+    const portion = c && boxId ? portionOf(c, boxId) : 0;
+    const border = side === 'from' ? 'border-rose-200 dark:border-rose-900' : 'border-emerald-200 dark:border-emerald-900';
+    return (
+      <div className={`rounded-xl border-2 ${border} bg-slate-50/60 dark:bg-slate-800/40 p-2 sm:p-2.5 space-y-2`}>
+        <div className="flex items-center gap-2">
+          <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-full ${side === 'from' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'}`}>
+            {side === 'from' ? (ar ? 'من' : 'From') : (ar ? 'إلى' : 'To')}
+          </span>
+          <select value={id} onChange={(e) => setId(e.target.value)} className={`${inputCls} flex-1 !py-1 font-bold`}>
+            {activeContainers.map((x) => <option key={x.id} value={x.id}>{ar ? x.name_ar : x.name_en} ({x.currency})</option>)}
+          </select>
+        </div>
+        {c && theme && (
+          <div className="flex items-center gap-2">
+            <span className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center shrink-0" style={{ background: theme.bg, color: theme.fg }}>{kindBigIcon(c.kind)}</span>
+            <div className="min-w-0">
+              <div className="font-extrabold text-xs sm:text-[13px] truncate">{ar ? c.name_ar : c.name_en}</div>
+              <div className="text-[11px] text-slate-500 hidden sm:block">{KIND_AR[c.kind] || c.kind}{c.provider ? ` • ${PROVIDER_AR[c.provider] || c.provider}` : ''} • {c.currency}</div>
+            </div>
+            <span className="ms-auto font-mono font-black text-[13px] text-slate-900 dark:text-white whitespace-nowrap">{fmtMoney(portion, c.currency)}</span>
+          </div>
+        )}
+        {c && (
+          <div className="flex items-center gap-2 text-[11px]">
+            <span className="text-slate-500 shrink-0">{ar ? 'الحصة في خزنة:' : 'Portion in box:'}</span>
+            {c.boxes.length > 1 ? (
+              <select value={boxId ?? ''} onChange={(e) => setBox(Number(e.target.value))} className={`${inputCls} flex-1 !py-1`}>
+                {c.boxes.map((b) => (
+                  <option key={b.box_id} value={b.box_id}>{b.box_name_ar} — {fmtMoney(portionOf(c, b.box_id), c.currency)}</option>
+                ))}
+              </select>
+            ) : (
+              <strong>{boxById(boxId)?.name_ar ?? '—'}</strong>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-2 sm:p-4">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[94vh] flex flex-col shadow-2xl">
+        <div className="px-4 py-2.5 sm:py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+          <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{ar ? 'تحويل بين حاويتين' : 'Transfer Between Containers'}</h3>
+          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
+        </div>
+
+        {success ? (
+          <>
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-8 h-8 text-emerald-600 shrink-0" />
+                <div>
+                  <div className="font-extrabold text-base">{ar ? 'تم التحويل بنجاح' : 'Transfer completed'}</div>
+                  <div className="text-slate-500">{ar ? 'قيد اليومية رقم' : 'Journal entry'} <span className="font-mono font-black text-amber-600 text-sm">{success.journalNumber}</span></div>
+                </div>
+              </div>
+              <div className="rounded-xl border p-3 space-y-2 bg-slate-50 dark:bg-slate-800/50">
+                <div className="flex justify-between gap-2"><span>{ar ? 'من:' : 'From:'} {success.fromName} • {success.fromBoxName}</span><strong className="font-mono">{fmtMoney(success.fromAfter, success.fromCurrency)}</strong></div>
+                <div className="flex justify-between gap-2"><span>{ar ? 'إلى:' : 'To:'} {success.toName} • {success.toBoxName}</span><strong className="font-mono">{fmtMoney(success.toAfter, success.toCurrency)}</strong></div>
+                <p className="text-[11px] text-slate-500">{ar ? 'الأرصدة أعلاه هي إجمالي كل حاوية (مجموع حصصها) بعد التحويل.' : 'Balances above are each container’s total (sum of its portions) after the transfer.'}</p>
+                {success.converted !== null && <div className="flex justify-between gap-2 text-slate-500"><span>{ar ? 'قيمة الحركة الواصلة' : 'Amount received'}</span><strong className="font-mono">{fmtMoney(success.converted, success.toCurrency)}</strong></div>}
+                {success.cover && success.cover.legs.length > 0 && (
+                  <div className="border-t pt-2">
+                    <div className="font-bold mb-1">{ar ? 'تغطية النقص:' : 'Auto-cover:'}</div>
+                    {success.cover.legs.map((l) => (
+                      <div key={l.boxId} className="flex justify-between gap-2 text-slate-600 dark:text-slate-300"><span>{l.boxName} ({l.boxCode})</span><strong className="font-mono">{fmtMoney(l.amount, success.fromCurrency)}</strong></div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500">{ar ? 'تم تحديث أرصدة الصفحة فورًا.' : 'Page balances were refreshed.'}</p>
+            </div>
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end shrink-0">
+              <button onClick={onClose} className="px-5 py-2 rounded bg-[#0d2a45] text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'إغلاق' : 'Close'}</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="p-2.5 sm:p-4 overflow-y-auto flex-1">
+              <div className="grid gap-2 sm:gap-3 md:grid-cols-[1.05fr_1fr]">
+                {/* ===== Column 1: transfer route ===== */}
+                <div className="space-y-2 sm:space-y-2.5">
+                  <h4 className="font-extrabold text-[13px] text-slate-700 dark:text-slate-200 hidden md:block">{ar ? 'مسار التحويل' : 'Transfer route'}</h4>
+                  {sideCard('from')}
+                  <div className="flex justify-center -my-0.5">
+                    <button type="button" onClick={swapDirection} title={ar ? 'تبديل الاتجاه' : 'Swap direction'} className="w-7 h-7 sm:w-8 sm:h-8 rounded-full border-2 flex items-center justify-center cursor-pointer hover:bg-amber-50 dark:hover:bg-amber-900/30" style={{ borderColor: '#c9a227', color: '#c9a227' }}>
+                      <ArrowUpDown className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    </button>
+                  </div>
+                  {sideCard('to')}
+                  <div>
+                    <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'}</label>
+                    <div className="flex items-center gap-2">
+                      <input type="number" step="0.01" min="0" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} className={`${inputCls} !py-1.5 sm:!py-2 !text-base sm:!text-lg font-black text-center`} placeholder="0.00" autoFocus />
+                      {fromC && <span className="font-bold text-slate-500 shrink-0">{fromC.currency}</span>}
+                    </div>
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      {QUICK_AMOUNTS.map((q) => (
+                        <button key={q} type="button" onClick={() => setAmount(String(q))} className="px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md border border-slate-300 dark:border-slate-600 text-[10px] sm:text-[11px] font-bold hover:border-amber-500 hover:text-amber-700 dark:hover:text-amber-400 cursor-pointer">{q}</button>
+                      ))}
+                      <button type="button" disabled={fromPortion <= 0} onClick={() => setAmount(String(round2(fromPortion)))} className="px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md text-[10px] sm:text-[11px] font-extrabold text-slate-950 disabled:opacity-40 cursor-pointer" style={{ background: '#c9a227' }}>
+                        {ar ? 'تحويل كل الرصيد' : 'Transfer full balance'}
+                      </button>
+                    </div>
+                  </div>
+                  {crossCurrency && fromC && toC && (
+                    <div>
+                      <label className={labelCls}>{ar ? `سعر الصرف اليدوي (${fromC.currency} ← ${toC.currency}) — اختياري` : `Manual FX rate (${fromC.currency} → ${toC.currency}) — optional`}</label>
+                      <input type="number" step="0.000001" min="0" value={fxRate} onChange={(e) => setFxRate(e.target.value)} className={inputCls} placeholder={storedPair ? (ar ? `آخر سعر مخزّن: ${fmtRate(storedPair.rate)}` : `Last stored rate: ${fmtRate(storedPair.rate)}`) : (ar ? 'لا يوجد سعر مخزّن — أدخل سعرًا' : 'No stored rate — enter one')} />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        {storedPair
+                          ? (ar ? `آخر سعر معروف: ${fmtRate(storedPair.rate)} — النطاق المقبول ${fxBounds!.min} – ${fxBounds!.max}. السعر اليدوي يحتاج صلاحية، وإلا يُستخدم آخر سعر مخزّن.` : `Last known rate: ${fmtRate(storedPair.rate)} — accepted range ${fxBounds!.min} – ${fxBounds!.max}. A manual rate needs permission; otherwise the last stored rate is used.`)
+                          : (ar ? 'لا يوجد سعر صرف مخزّن لهذا الزوج — أدخل سعرًا يدويًا (يحتاج صلاحية).' : 'No stored rate for this pair — enter a manual rate (needs permission).')}
+                      </p>
+                    </div>
+                  )}
+                  <label className="flex items-start gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-900/10 px-2.5 py-2 cursor-pointer">
+                    <input type="checkbox" checked={autoCover} onChange={(e) => setAutoCover(e.target.checked)} className="mt-0.5 w-4 h-4 accent-amber-600 shrink-0" />
+                    <span className="text-[11px] leading-snug">
+                      <strong>{ar ? 'تغطية النقص تلقائيًا من نفس الحاوية في خزنة أخرى' : 'Auto-cover a shortfall from the same container in another box'}</strong>
+                      <span className="hidden sm:block text-slate-500">{ar ? 'إن لم تكفِ حصة خزنة المصدر، يُكمَّل المبلغ من حصص الحاوية نفسها في الخزن الأخرى.' : 'If the source box portion is not enough, the rest is taken from the same container’s portions in other boxes.'}</span>
+                    </span>
+                  </label>
+                  {/* Notes stay on tablet/desktop — on phones the window
+                      must fit without scrolling, so they are hidden there. */}
+                  <div className="hidden sm:block">
+                    <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
+                    <input value={notes} onChange={(e) => setNotes(e.target.value)} className={inputCls} />
+                  </div>
+                </div>
+
+                {/* ===== Column 2: live execution preview ===== */}
+                <div className="space-y-2 sm:space-y-2.5">
+                  <h4 className="font-extrabold text-[13px] text-slate-700 dark:text-slate-200 hidden md:flex items-center gap-2">
+                    {ar ? 'معاينة التنفيذ' : 'Execution preview'}
+                    {previewLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />}
+                    {preview?.local && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">{ar ? 'محلية' : 'Local'}</span>}
+                  </h4>
+                  {previewError && (
+                    <p className="text-[11px] rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-200 px-2.5 py-2">
+                      {ar ? 'تعذّر جلب المعاينة من الخادم — تُعرض معاينة محلية تقديرية: ' : 'Server preview failed — showing a local estimate: '}{previewError}
+                    </p>
+                  )}
+                  {!preview && (
+                    <p className="text-slate-500 text-xs">{ar ? 'اختر حاويتين ومبلغًا لعرض المعاينة.' : 'Pick two containers and an amount to see the preview.'}</p>
+                  )}
+                  {preview && (
+                    <div className="space-y-2 text-xs">
+                      {/* Summary — always visible on every screen */}
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1.5">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-500">{ar ? 'سيتم الخصم من' : 'Will be deducted from'}</span>
+                          <strong className="text-end">{preview.from.nameAr} • {preview.from.boxName}</strong>
+                        </div>
+                        <div className="flex justify-between gap-2 font-mono">
+                          <span className="text-rose-600 font-bold">− {fmtMoney(preview.amount, preview.from.currency)}</span>
+                          <span>{fmtMoney(preview.from.balanceBefore, preview.from.currency)} ← {fmtMoney(preview.from.balanceAfter, preview.from.currency)}</span>
+                        </div>
+                        <div className="flex justify-between gap-2 border-t border-slate-100 dark:border-slate-800 pt-1.5">
+                          <span className="text-slate-500">{ar ? 'سيتم الإضافة إلى' : 'Will be added to'}</span>
+                          <strong className="text-end">{preview.to.nameAr} • {preview.to.boxName}</strong>
+                        </div>
+                        <div className="flex justify-between gap-2 font-mono">
+                          <span className="text-emerald-600 font-bold">+ {fmtMoney(preview.amountConverted, preview.to.currency)}</span>
+                          <span>{fmtMoney(preview.to.balanceBefore, preview.to.currency)} ← {fmtMoney(preview.to.balanceAfter, preview.to.currency)}</span>
+                        </div>
+                      </div>
+                      <div className="rounded-xl border-2 px-2.5 py-2 flex items-center gap-1.5 font-extrabold text-[13px]" style={{ borderColor: '#c9a227', background: '#fffbeb', color: '#8a6d1a' }}>
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        {preview.grandTotalUnchanged
+                          ? (ar ? 'لا يغيّر الإجمالي العام' : 'Does not change the grand total')
+                          : (ar ? 'قد يتغيّر الإجمالي العام بسبب فرق سعر الصرف' : 'Grand total may change due to FX difference')}
+                      </div>
+                      {preview.warnings && preview.warnings.length > 0 && (
+                        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 px-2.5 py-2 space-y-1">
+                          {preview.warnings.map((w, i) => (
+                            <p key={`${w.code}-${i}`} className="flex items-start gap-1.5 text-amber-800 dark:text-amber-200 font-bold text-[11px]">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{w.message}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                      {/* Mobile verdict + details toggle in one row (desktop
+                          shows the full review list in the details below) */}
+                      <button type="button" onClick={() => setPreviewExpanded(!previewExpanded)} className="md:hidden w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 font-bold flex items-center gap-1.5 cursor-pointer text-start">
+                        {preview.issues.length === 0 ? (
+                          <><CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /><span className="text-emerald-600">{ar ? 'كل البيانات سليمة — جاهز للتنفيذ' : 'Everything checks out — ready to execute'}</span></>
+                        ) : (
+                          <><AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" /><span className="text-rose-600">{ar ? `${preview.issues.length} ${preview.issues.length === 1 ? 'مشكلة' : 'مشاكل'} — تمنع التنفيذ` : `${preview.issues.length} issue(s) — blocking`}</span></>
+                        )}
+                        <span className="ms-auto text-slate-500 shrink-0">{previewExpanded ? (ar ? 'إخفاء التفاصيل' : 'Hide details') : (ar ? 'عرض التفاصيل' : 'Show details')}</span>
+                        <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${previewExpanded ? 'rotate-180' : ''}`} />
+                      </button>
+                      {/* Details — always open on desktop, toggled on mobile.
+                          On mobile the FX + box-totals panels stay desktop-only:
+                          the summary above already carries the amounts, and the
+                          window must fit a phone screen with no internal scroll. */}
+                      <div className={`${previewExpanded ? '' : 'hidden md:block'} space-y-1.5 md:space-y-2`}>
+                        <div className="hidden md:block rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1">
+                          <div className="flex justify-between gap-2">
+                            <span className="text-slate-500">{ar ? 'قيمة الحركة' : 'Movement value'}</span>
+                            <strong className="font-mono">{fmtMoney(preview.amountConverted, preview.to.currency)}</strong>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-slate-500">{ar ? 'سعر الصرف' : 'FX rate'}</span>
+                            <strong>{preview.fxRate !== null ? fmtRate(preview.fxRate) : '—'} <span className="text-slate-500 font-normal">({fxSourceLabel(preview.fxSource)})</span></strong>
+                          </div>
+                          {preview.fxRateAt && (
+                            <div className="flex justify-between gap-2">
+                              <span className="text-slate-500">{ar ? 'وقت السعر' : 'Rate time'}</span>
+                              <span>{new Date(preview.fxRateAt).toLocaleString(ar ? 'ar-EG' : 'en-GB')}</span>
+                            </div>
+                          )}
+                        </div>
+                        {preview.cover && preview.cover.legs.length > 0 && (
+                          <div className="rounded-xl border border-violet-200 dark:border-violet-900/60 bg-violet-50/60 dark:bg-violet-900/10 p-2.5 space-y-1">
+                            <div className="font-extrabold">{ar ? `تغطية النقص (${fmtMoney(preview.cover.needed, preview.from.currency)})` : `Auto-cover (${fmtMoney(preview.cover.needed, preview.from.currency)})`}</div>
+                            {preview.cover.legs.map((l) => (
+                              <div key={l.boxId} className="flex justify-between gap-2"><span>{l.boxName} ({l.boxCode})</span><strong className="font-mono">{fmtMoney(l.amount, preview.from.currency)}</strong></div>
+                            ))}
+                          </div>
+                        )}
+                        {(() => {
+                          // Only the boxes whose totals actually move — the
+                          // rest are unchanged by definition of a transfer.
+                          const changed = preview.boxTotalsBefore
+                            .map((b, i) => ({ code: b.boxCode, before: b.total, after: preview.boxTotalsAfter[i]?.total ?? b.total }))
+                            .filter((x) => Math.abs(x.after - x.before) > 0.005);
+                          if (changed.length === 0) return null;
+                          return (
+                            <div className="hidden md:block rounded-xl border border-amber-200 dark:border-amber-900/60 p-2.5 space-y-1">
+                              <div className="font-extrabold text-[11px] text-slate-500">{ar ? 'إجمالي الخزن المتأثرة' : 'Affected box totals'}</div>
+                              {changed.map((x) => (
+                                <div key={x.code} className="flex justify-between gap-2 text-[11px]">
+                                  <span className="text-slate-600">{x.code}</span>
+                                  <span className="font-mono">{fmtMoney(x.before, baseCurrency)} ← {fmtMoney(x.after, baseCurrency)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
+                        {/* When clean, the mobile toggle button above already says
+                            "ready to execute" — this duplicate line is desktop-only
+                            so the window still fits a phone with no scroll. Issues
+                            always stay visible on every screen. */}
+                        <div className={preview.issues.length === 0 ? 'hidden md:block' : ''}>
+                          <div className="font-extrabold mb-1">{ar ? 'راجع بيانات التحويل' : 'Review transfer details'}</div>
+                        {preview.issues.length === 0 ? (
+                          <p className="flex items-center gap-1.5 text-emerald-600 font-bold"><CheckCircle2 className="w-4 h-4" />{ar ? 'كل البيانات سليمة — جاهز للتنفيذ' : 'Everything checks out — ready to execute'}</p>
+                        ) : (
+                          <ul className="space-y-1">
+                            {preview.issues.map((iss, i) => (
+                              <li key={`${iss.code}-${i}`} className="flex items-start gap-1.5 text-rose-600 font-bold bg-rose-50 dark:bg-rose-900/20 rounded-lg px-2 py-1.5">
+                                <AlertTriangle className="w-4 h-4 shrink-0 mt-px" />
+                                <span>
+                                  {iss.message}
+                                  {iss.maxAvailable !== undefined && (
+                                    <span className="block text-slate-600 dark:text-slate-300 font-normal">{ar ? 'المتاح: ' : 'Available: '}{fmtMoney(iss.maxAvailable, preview.from.currency)}</span>
+                                  )}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="px-4 py-2 sm:py-3 border-t border-slate-200 dark:border-slate-800 shrink-0">
+              {execError && (
+                <p className="text-[11px] text-rose-600 font-bold mb-2">{execError}</p>
+              )}
+              <p className="text-[11px] text-slate-500 mb-2 hidden sm:block">
+                {ar
+                  ? 'يُرحَّل قيد يومية متوازن تلقائيًا، وتُسجَّل حركتان في سجل الحاويتين (من فين / رايحة فين). التحويل بين عملتين مختلفتين يستخدم آخر سعر صرف مخزّن ويُسجَّل السعر في الحركة.'
+                  : 'A balanced journal entry is posted automatically and both container logs are updated. Cross-currency transfers use the last stored FX rate, recorded on the movement.'}
+              </p>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={onClose} className="px-4 py-2 rounded border font-bold text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
+                <button
+                  type="button"
+                  onClick={execute}
+                  disabled={!canExecuteNow}
+                  className="px-5 py-2 rounded bg-[#0d2a45] text-white dark:bg-amber-500 dark:text-slate-950 font-bold text-xs disabled:opacity-40 flex items-center gap-1.5"
+                >
+                  {executing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {executing ? (ar ? 'جارٍ التنفيذ…' : 'Executing…') : (ar ? 'تنفيذ التحويل' : 'Transfer')}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
   property,
@@ -235,7 +894,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   // box popup — cash moves opened from there land in THIS box's portion.
   const [containerDetailBoxId, setContainerDetailBoxId] = useState<number | null>(null);
   const [containerForm, setContainerForm] = useState<{ nameAr: string; nameEn: string; kind: string; provider: string; accountRef: string; currency: string; openingBalance: string; boxIds: number[] } | null>(null);
-  const [transferModal, setTransferModal] = useState<{ from: string; to: string; amount: string; fxRate: string; notes: string; fromCashBoxId: number | null } | null>(null);
+  const [transferModal, setTransferModal] = useState<{ from: string; to: string; amount: string; fxRate: string; notes: string; fromCashBoxId: number | null; toCashBoxId: number | null; autoCover: boolean } | null>(null);
   const [profitModal, setProfitModal] = useState<{ containerId: string; amount: string; recipient: string; reason: string; cashBoxId: number | null } | null>(null);
   const [moveModal, setMoveModal] = useState<{ containerId: string; kind: 'deposit' | 'withdraw'; amount: string; counterAccountId: string; notes: string; cashBoxId: number | null } | null>(null);
   const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
@@ -414,39 +1073,6 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       });
       flash(ar ? `تم إنشاء حاوية ${out.container.name_ar} (${out.container.code}) — وظهرت فورًا في الإجماليات` : `Created container ${out.container.code}`);
       setContainerForm(null);
-      load();
-    } catch (err) {
-      flash((err as Error).message, 'err');
-    }
-  };
-
-  const doTransfer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!transferModal) return;
-    const amt = Number(transferModal.amount);
-    const from = containerOf(Number(transferModal.from));
-    if (!from || amt <= 0) return;
-    if (amt > from.balance) {
-      flash(ar ? `المبلغ أكبر من رصيد ${from.name_ar} (${fmtMoney(from.balance, from.currency)})` : 'Amount exceeds source balance', 'err');
-      return;
-    }
-    try {
-      const out = await apiFetch<{ fromBalance: number; toBalance: number; converted: number; fxRate: number | null; journalEntryId: number }>('/api/cash/containers/transfer', {
-        method: 'POST',
-        idempotent: true,
-        body: JSON.stringify({
-          fromContainerId: Number(transferModal.from),
-          toContainerId: Number(transferModal.to),
-          amount: amt,
-          fxRate: transferModal.fxRate ? Number(transferModal.fxRate) : undefined,
-          // The money leaves the SOURCE container from the box the user
-          // acted in; the destination defaults to its primary box.
-          fromCashBoxId: transferModal.fromCashBoxId ?? undefined,
-          notes: transferModal.notes
-        })
-      });
-      flash(ar ? `تم التحويل — قيد رقم ${out.journalEntryId}${out.fxRate ? ` بسعر ${out.fxRate}` : ''}` : `Transfer posted (journal ${out.journalEntryId})`);
-      setTransferModal(null);
       load();
     } catch (err) {
       flash((err as Error).message, 'err');
@@ -667,9 +1293,6 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       list.map((t) => [t.created_at, t.container_name_ar, t.tx_type, t.description, t.counter_name_ar || '', t.signed_amount, t.balance_after]));
   };
 
-  const transferFrom = transferModal ? containerOf(Number(transferModal.from)) : undefined;
-  const transferTo = transferModal ? containerOf(Number(transferModal.to)) : undefined;
-  const crossCurrency = transferFrom && transferTo && transferFrom.currency !== transferTo.currency;
   const recBox = recModal ? boxOf(Number(recModal.boxId)) : undefined;
   const recVariance = recModal && recBox ? Math.round((Number(recModal.actual || 0) - recBox.current_balance) * 100) / 100 : 0;
   const profitContainer = profitModal ? containerOf(Number(profitModal.containerId)) : undefined;
@@ -703,7 +1326,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             <Plus className="w-3.5 h-3.5" /> {ar ? 'حاوية جديدة' : 'New Container'}
           </button>
           <button
-            onClick={() => setTransferModal({ from: activeContainers[0] ? String(activeContainers[0].id) : '', to: activeContainers[1] ? String(activeContainers[1].id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: null })}
+            onClick={() => setTransferModal({ from: activeContainers[0] ? String(activeContainers[0].id) : '', to: activeContainers[1] ? String(activeContainers[1].id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: null, toCashBoxId: null, autoCover: false })}
             className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"
           >
             <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
@@ -1109,7 +1732,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             </button>
             <button
               disabled={!detailFirstContainer}
-              onClick={() => { setBoxDetail(null); setTransferModal({ from: String(detailFirstContainer!.id), to: activeContainers.find((c) => c.id !== detailFirstContainer!.id) ? String(activeContainers.find((c) => c.id !== detailFirstContainer!.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: boxDetail.id }); }}
+              onClick={() => { setBoxDetail(null); setTransferModal({ from: String(detailFirstContainer!.id), to: activeContainers.find((c) => c.id !== detailFirstContainer!.id) ? String(activeContainers.find((c) => c.id !== detailFirstContainer!.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: boxDetail.id, toCashBoxId: null, autoCover: false }); }}
               className="px-3 py-1.5 rounded border font-bold flex items-center gap-1 disabled:opacity-40"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
@@ -1165,7 +1788,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold">{ar ? 'إيداع' : 'Deposit'}</button>
             <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'سحب' : 'Withdraw'}</button>
             <button onClick={() => { setContainerDetail(null); setProfitModal({ containerId: String(containerDetail.id), amount: '', recipient: '', reason: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{ar ? 'سحب أرباح' : 'Profit Withdrawal'}</button>
-            <button onClick={() => { setContainerDetail(null); setTransferModal({ from: String(containerDetail.id), to: activeContainers.find((c) => c.id !== containerDetail.id) ? String(activeContainers.find((c) => c.id !== containerDetail.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل منها' : 'Transfer from'}</button>
+            <button onClick={() => { setContainerDetail(null); setTransferModal({ from: String(containerDetail.id), to: activeContainers.find((c) => c.id !== containerDetail.id) ? String(activeContainers.find((c) => c.id !== containerDetail.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null, toCashBoxId: null, autoCover: false }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل منها' : 'Transfer from'}</button>
             <button onClick={() => { setContainerDetail(null); setLinkModal({ containerId: String(containerDetail.id), boxId: boxes[0] ? String(boxes[0].id) : '' }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Link2 className="w-3.5 h-3.5" /> {ar ? 'ربط بخزنة أخرى' : 'Link to another box'}</button>
           </div>
           <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'حركات الحاوية — جاية من فين ورايحة فين (20)' : 'Container Movements — from where / to where (20)'}</h4>
@@ -1273,54 +1896,22 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         </ModalShell>
       )}
 
-      {/* --- Transfer between containers popup --- */}
+      {/* --- Transfer between containers popup (two-column: route + live preview) --- */}
       {transferModal && (
-        <ModalShell title={ar ? 'تحويل بين حاويتين' : 'Transfer Between Containers'} onClose={() => setTransferModal(null)}>
-          <form onSubmit={doTransfer} className="space-y-3">
-            <div>
-              <label className={labelCls}>{ar ? 'من حاوية' : 'From container'}</label>
-              <select value={transferModal.from} onChange={(e) => setTransferModal({ ...transferModal, from: e.target.value })} className={inputCls}>
-                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className={labelCls}>{ar ? 'إلى حاوية' : 'To container'}</label>
-              <select value={transferModal.to} onChange={(e) => setTransferModal({ ...transferModal, to: e.target.value })} className={inputCls}>
-                {activeContainers.map((c) => <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} — {fmtMoney(c.balance, c.currency)}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'}</label>
-              <input type="number" step="0.01" min="0.01" value={transferModal.amount} onChange={(e) => setTransferModal({ ...transferModal, amount: e.target.value })} className={inputCls} required />
-              {transferFrom && Number(transferModal.amount) > 0 && (
-                <p className={`text-[11px] mt-1 font-bold ${Number(transferModal.amount) > transferFrom.balance ? 'text-rose-600' : 'text-emerald-600'}`}>
-                  {Number(transferModal.amount) > transferFrom.balance
-                    ? (ar ? 'المبلغ أكبر من الرصيد المتاح — لن يتم تنفيذ التحويل' : 'Amount exceeds available balance')
-                    : (ar ? 'الرصيد بعد التحويل: ' : 'Balance after transfer: ') + fmtMoney(transferFrom.balance - Number(transferModal.amount), transferFrom.currency)}
-                </p>
-              )}
-            </div>
-            {crossCurrency && (
-              <div>
-                <label className={labelCls}>{ar ? `سعر الصرف اليدوي (${transferFrom.currency} ← ${transferTo!.currency}) — اختياري، وإلا يُستخدم آخر سعر مخزّن` : `Manual FX rate (${transferFrom.currency} → ${transferTo!.currency}) — optional, otherwise the last stored rate is used`}</label>
-                <input type="number" step="0.000001" min="0" value={transferModal.fxRate} onChange={(e) => setTransferModal({ ...transferModal, fxRate: e.target.value })} className={inputCls} placeholder={ar ? 'اتركه فارغًا لاستخدام آخر سعر معروف' : 'Leave empty to use the last known rate'} />
-              </div>
-            )}
-            <div>
-              <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
-              <input value={transferModal.notes} onChange={(e) => setTransferModal({ ...transferModal, notes: e.target.value })} className={inputCls} />
-            </div>
-            <p className="text-[11px] text-slate-500">
-              {ar
-                ? 'يُرحَّل قيد يومية متوازن تلقائيًا، وتُسجَّل حركتان في سجل الحاويتين (من فين / رايحة فين). التحويل بين عملتين مختلفتين يستخدم آخر سعر صرف مخزّن ويُسجَّل السعر في الحركة.'
-                : 'A balanced journal entry is posted automatically and both container logs are updated. Cross-currency transfers use the last stored FX rate, recorded on the movement.'}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setTransferModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-              <button disabled={!transferModal.amount || Number(transferModal.amount) <= 0 || transferModal.from === transferModal.to} className="px-4 py-2 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">{ar ? 'تنفيذ التحويل' : 'Transfer'}</button>
-            </div>
-          </form>
-        </ModalShell>
+        <TransferModal
+          initial={transferModal}
+          containers={containers}
+          boxes={boxes}
+          totals={totals}
+          fxRates={fxRates}
+          baseCurrency={fxBase || cur}
+          ar={ar}
+          onClose={() => setTransferModal(null)}
+          onDone={load}
+          flash={flash}
+          portionOf={portionOf}
+          boxTotalBase={boxTotalBase}
+        />
       )}
 
       {/* --- Profit withdrawal popup --- */}
