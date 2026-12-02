@@ -148,6 +148,17 @@ export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number):
 }
 
 /**
+ * Collection reminder frequency (migration 034) — how many times the
+ * reminder window appears, per day or per shift. Management-owned,
+ * never hard-coded. Values: 'day1' | 'day2' | 'day3' | 'shift1' |
+ * 'shift2'. Default 'day2' (twice per day).
+ */
+export function getCollectionReminderFrequencySetting(db: DatabaseSync, propertyId: number): string {
+  const raw = getSetting(db, propertyId, 'collection_reminder_frequency', 'day2').trim();
+  return /^(day|shift)[123]$/.test(raw) ? raw : 'day2';
+}
+
+/**
  * Shifts policy (migration 033) — the drawer float that stays in the
  * front-desk drawer at receive time, in the base currency. Default 0:
  * «استلام الدرج» moves everything to the main treasury. A manager may
@@ -185,6 +196,7 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       onboarding_completed: settings.onboarding_completed ?? '1',
       expense_receipt_threshold: settings.expense_receipt_threshold ?? '1000',
       expense_receptionist_cap: settings.expense_receptionist_cap ?? '500',
+      collection_reminder_frequency: settings.collection_reminder_frequency ?? 'day2',
       hk_points_enabled: settings.hk_points_enabled ?? '1',
       hk_points_checkout_clean: settings.hk_points_checkout_clean ?? '10',
       hk_points_stayover: settings.hk_points_stayover ?? '4',
@@ -226,7 +238,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap',
+const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
   // Housekeeping points & flow (migration 029) — all values live in
   // hotel_settings, never hard-coded; the Points settings popup saves here.
   'hk_points_enabled', 'hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up',
@@ -305,6 +317,11 @@ export function updateEffectiveSettings(
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
   if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(clamp(Number(kv.fx_stale_hours), 1, 720, 'fx_stale_hours'));
   if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
+  // Collection reminder frequency (migration 034): management sets how
+  // many times the reminder window appears, per day or per shift.
+  if (kv.collection_reminder_frequency !== undefined && !/^(day|shift)[123]$/.test(kv.collection_reminder_frequency)) {
+    throw new Error('INVALID_SETTING_collection_reminder_frequency');
+  }
   if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
   if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));
   // Housekeeping points & flow (migration 029): points are settings, not
