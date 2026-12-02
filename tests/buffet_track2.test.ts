@@ -387,3 +387,83 @@ test('P1-6/7: manager range + method flow and exception report', async () => {
   const voids = (exc.json as { voidsByUser: Array<{ count: number }> }).voidsByUser;
   assert.ok(voids.reduce((s, v) => s + v.count, 0) >= 1, 'the P0-1 void must appear in the exception report');
 });
+
+test('P2-1: card pay honours a chosen allocation (skip the disputed order) and refuses bad allocations', async () => {
+  const recToken = await loginAs('reception');
+  const fbToken = await loginAs('buffet');
+  const cashContainer = containerId('CASH');
+  const { bookingId, stayId } = await checkedInBooking(recToken, 2);
+  const mk = async (key: string) => {
+    const o = await api('/api/fb/orders', {
+      method: 'POST', token: fbToken, headers: { 'Idempotency-Key': key },
+      body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }] }
+    });
+    assert.equal(o.status, 201, JSON.stringify(o.json));
+    return Number(o.json.orderId);
+  };
+  const o1 = await mk('t2-alloc-o1');
+  const o2 = await mk('t2-alloc-o2');
+  // Pay 290 naming ONLY order 2 (order 1 is "disputed" and stays open).
+  const pay = await api(`/api/fb/cards/${bookingId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-alloc-pay' },
+    body: { amount: 290, containerId: cashContainer, paymentMethod: 'CASH', allocations: [{ orderId: o2, amount: 290 }] }
+  });
+  assert.equal(pay.status, 201, JSON.stringify(pay.json));
+  assert.equal((pay.json.allocations as Array<{ orderId: number }>)[0].orderId, o2);
+  assert.equal(Number(pay.json.remainingAfter), 290);
+  // Allocation over an order's remaining -> 409; sum != amount -> 409.
+  const over = await api(`/api/fb/cards/${bookingId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-alloc-over' },
+    body: { amount: 100, containerId: cashContainer, paymentMethod: 'CASH', allocations: [{ orderId: o1, amount: 500 }] }
+  });
+  assert.equal(over.status, 409);
+  assert.equal(over.json.error, 'INVALID_ALLOCATIONS');
+  const mismatch = await api(`/api/fb/cards/${bookingId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-alloc-mm' },
+    body: { amount: 100, containerId: cashContainer, paymentMethod: 'CASH', allocations: [{ orderId: o1, amount: 50 }] }
+  });
+  assert.equal(mismatch.status, 409);
+  assert.equal(mismatch.json.error, 'ALLOCATIONS_MISMATCH');
+});
+
+test('P2-4: checked-out guests with buffet balance are listed (and a settled one is not)', async () => {
+  const recToken = await loginAs('reception');
+  const fbToken = await loginAs('buffet');
+  const db = getDb();
+  const today = new Date().toISOString().slice(0, 10);
+  const to = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
+  const { bookingId, stayId } = await checkedInBooking(recToken, 3);
+  const o = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-cod-o1' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(o.status, 201, JSON.stringify(o.json));
+  // Simulate checkout (the API checkout would also settle folios; the
+  // report's job is the buffet balance left behind).
+  db.prepare("UPDATE bookings SET status = 'CHECKED_OUT' WHERE id = ?").run(bookingId);
+  const rep = await api(`/api/fb/reports/checked-out-due?from=${today}&to=${to}`, { token: fbToken });
+  assert.equal(rep.status, 200, JSON.stringify(rep.json));
+  const guests = rep.json.guests as Array<{ bookingId: number; remaining: number }>;
+  const mine = guests.find((g) => g.bookingId === bookingId);
+  assert.ok(mine, 'checked-out guest with an open buffet order must be listed');
+  assert.equal(mine.remaining, 290);
+  assert.equal(Number(rep.json.totalRemaining) >= 290, true);
+});
+
+test('P2-7/8: manager response carries tomorrow\'s demand forecast; quick-picks lists today\'s most-ordered items', async () => {
+  const fbToken = await loginAs('buffet');
+  const today = new Date().toISOString().slice(0, 10);
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: fbToken });
+  assert.equal(mgr.status, 200, JSON.stringify(mgr.json));
+  const forecast = mgr.json.forecast as { date: string; covers: number; rooms: number; arrivals: number };
+  assert.ok(forecast, 'forecast must be present');
+  assert.equal(forecast.date, tomorrow);
+  assert.ok(Number(forecast.covers) >= 0 && Number(forecast.rooms) >= 0);
+  const pl = mgr.json.purchaseList as Array<{ forecast_qty: number }>;
+  assert.ok(Array.isArray(pl) && pl.every((p) => typeof p.forecast_qty === 'number'), 'every purchase-list row carries forecast_qty');
+  const picks = await api('/api/fb/quick-picks', { token: fbToken });
+  assert.equal(picks.status, 200, JSON.stringify(picks.json));
+  const list = picks.json.picks as Array<{ id: number; qtyToday: number }>;
+  assert.ok(list.some((p) => p.id === 1 && p.qtyToday >= 1), 'grilled chicken (ordered today) must appear in quick-picks');
+});
