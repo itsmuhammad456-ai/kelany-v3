@@ -34,6 +34,9 @@ export type NotificationType =
   | 'LOW_STOCK'
   | 'CASH_SHORTAGE'
   | 'SHIFT_HANDOVER_SUBMITTED'
+  | 'SHIFT_OPENED'
+  | 'SHIFT_CLOSED'
+  | 'SHIFT_RECEIVED'
   | 'FX_STALE'
   | 'NEW_BOOKING'
   | 'ROOM_READY_CLEANING'
@@ -63,6 +66,9 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   LOW_STOCK: 'warning',
   CASH_SHORTAGE: 'error',
   SHIFT_HANDOVER_SUBMITTED: 'warning',
+  SHIFT_OPENED: 'info',
+  SHIFT_CLOSED: 'warning',
+  SHIFT_RECEIVED: 'success',
   FX_STALE: 'warning',
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',
