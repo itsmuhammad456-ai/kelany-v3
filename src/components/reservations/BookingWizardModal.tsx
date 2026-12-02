@@ -92,6 +92,11 @@ interface BookingWizardModalProps {
   corporateAccounts: Array<{ id: number; name: string }>;
   groups: Array<{ id: number; group_code: string; group_name: string }>;
   initialGroupId?: number | null;
+  /** Rooming pre-fill: open the wizard with this room + dates already
+   *  chosen — the room is auto-selected once availability loads. */
+  initialCheckInDate?: string;
+  initialCheckOutDate?: string;
+  initialRoomId?: number | null;
   onClose: () => void;
   onCreated: (bookingId: number) => void;
 }
@@ -99,7 +104,7 @@ interface BookingWizardModalProps {
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 
 export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
-  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, onClose, onCreated
+  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, onClose, onCreated
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
@@ -179,8 +184,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       // the previous booking's step, dates and rooms when reopened, so
       // a second booking started on the old review step.
       setStep(1);
-      setCheckIn(todayStr);
-      setCheckOut(tomorrowStr);
+      setCheckIn(initialCheckInDate ?? todayStr);
+      setCheckOut(initialCheckOutDate ?? tomorrowStr);
       setAvailRooms([]);
       setAvailSuites([]);
       setFetchedRange(null);
@@ -215,7 +220,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         })
         .catch(() => { setTaxRates(null); setDepositPercent(0); });
     }
-  }, [open, initialGroupId, baseCurrency]);
+  }, [open, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, baseCurrency]);
 
   useEffect(() => {
     if (!open || stays.length === 0) return;
@@ -270,22 +275,41 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       .catch(() => {});
   };
 
-  const fetchAvailability = async () => {
-    if (checkOut <= checkIn) {
+  const fetchAvailability = async (ci: string = checkIn, co: string = checkOut, preselectRoomId?: number) => {
+    if (co <= ci) {
       setError(ar ? 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول' : 'Check-out must be after check-in');
       return;
     }
     setError('');
     setAvailLoading(true);
     try {
-      const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[] }>(`/api/reservations/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+      const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[] }>(`/api/reservations/availability?checkInDate=${ci}&checkOutDate=${co}`);
       setAvailRooms(res.rooms || []);
       setAvailSuites(res.suites || []);
-      setFetchedRange({ in: checkIn, out: checkOut });
+      setFetchedRange({ in: ci, out: co });
       setStays([]);
       setSuiteChoice(null);
       setSuiteId(null);
       setSuiteMode('NONE');
+      // Rooming pre-fill: auto-select the room the wizard was opened
+      // for (it is in the available list or the server refused it —
+      // either way the list on screen is the truth).
+      if (preselectRoomId) {
+        const target = (res.rooms || []).find((r) => r.id === preselectRoomId);
+        if (target) {
+          if (target.suite_id) { setSuiteId(target.suite_id); setSuiteMode('ROOMS'); }
+          setStays([{
+            roomId: target.id,
+            roomNumber: target.room_number,
+            roomTypeName: ar ? target.room_type_name_ar : target.room_type_name_en,
+            checkInDate: ci,
+            checkOutDate: co,
+            adults: 1,
+            children: 0,
+            guestIds: []
+          }]);
+        }
+      }
       // D-3: step 1 IS dates + rooms — the room list appears on this
       // same step, the wizard does not advance.
     } catch (e: unknown) {
@@ -294,6 +318,15 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setAvailLoading(false);
     }
   };
+
+  // Rooming pre-fill: when the wizard opens for a specific room, fetch
+  // availability for the pre-filled dates right away so the room is
+  // already selected (placed after fetchAvailability's definition).
+  useEffect(() => {
+    if (!open || !initialRoomId) return;
+    fetchAvailability(initialCheckInDate ?? todayStr, initialCheckOutDate ?? tomorrowStr, initialRoomId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   /** Split the whole-suite nightly rate across its children, to the cent. */
   const splitSuiteRate = (wholeRate: number, count: number): number[] => {
@@ -550,7 +583,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <label className="label">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</label>
                   <input type="date" value={checkOut} onChange={e => setCheckOut(e.target.value)} className="input" />
                 </div>
-                <button onClick={fetchAvailability} disabled={availLoading} className="btn-primary flex items-center justify-center gap-2">
+                <button onClick={() => fetchAvailability()} disabled={availLoading} className="btn-primary flex items-center justify-center gap-2">
                   {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
                 </button>
               </div>
