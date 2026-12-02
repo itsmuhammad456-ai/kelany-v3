@@ -6,6 +6,7 @@ interface ClientMeta {
   ws: WebSocket;
   userId?: number;
   propertyId?: number;
+  roleCode?: string;
 }
 
 const clients = new Set<ClientMeta>();
@@ -32,13 +33,21 @@ export function setupWebSocket(server: Server): WebSocketServer {
           const db = getDb();
           const session = db
             .prepare(
-              `SELECT user_id, property_id FROM user_sessions
-               WHERE token = ? AND revoked_at IS NULL AND expires_at > datetime('now')`
+              `SELECT s.user_id, s.property_id, r.code AS role_code
+               FROM user_sessions s
+               JOIN users u ON u.id = s.user_id
+               JOIN roles r ON r.id = u.role_id
+               WHERE s.token = ? AND s.revoked_at IS NULL AND s.expires_at > datetime('now')`
             )
-            .get(String(msg.token)) as { user_id: number; property_id: number } | undefined;
+            .get(String(msg.token)) as
+            | { user_id: number; property_id: number; role_code: string }
+            | undefined;
           if (session) {
             meta.userId = session.user_id;
             meta.propertyId = session.property_id;
+            // Stored at AUTH time so notification delivery can be scoped
+            // to the row's audience (see broadcastNotification below).
+            meta.roleCode = session.role_code;
             ws.send(JSON.stringify({ type: 'CONNECTED', timestamp: new Date().toISOString() }));
           } else {
             ws.send(JSON.stringify({ type: 'AUTH_FAILED', timestamp: new Date().toISOString() }));
@@ -74,6 +83,48 @@ export function broadcastEvent(
     // Unauthenticated clients receive no property events at all.
     if (client.propertyId === undefined) continue;
     if (client.propertyId !== propertyId) continue;
+    try {
+      client.ws.send(message);
+    } catch {
+      // ignore broken socket
+    }
+  }
+}
+
+export interface NotificationAudience {
+  userId?: number | null;
+  roleCode?: string | null;
+}
+
+/**
+ * Audience-scoped notification delivery (notifications v2).
+ * A client receives NOTIFICATION_CREATED only when the row targets
+ * them: their user id, their role, or a hotel-wide broadcast
+ * (both null). Every other authenticated client in the property is
+ * skipped, so a receptionist's browser no longer receives (and
+ * refreshes for) the manager's approval events.
+ */
+export function broadcastNotification(
+  propertyId: number,
+  audience: NotificationAudience,
+  notification: Record<string, unknown>
+): void {
+  const message = JSON.stringify({
+    type: 'NOTIFICATION_CREATED',
+    propertyId,
+    payload: { notification },
+    timestamp: new Date().toISOString()
+  });
+
+  const isBroadcast = audience.userId == null && audience.roleCode == null;
+  for (const client of clients) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
+    if (client.propertyId === undefined) continue;
+    if (client.propertyId !== propertyId) continue;
+    if (!isBroadcast) {
+      if (audience.userId != null && client.userId !== audience.userId) continue;
+      if (audience.userId == null && audience.roleCode != null && client.roleCode !== audience.roleCode) continue;
+    }
     try {
       client.ws.send(message);
     } catch {
