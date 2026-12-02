@@ -32,6 +32,27 @@ export function validateDateRange(checkInDate: string, checkOutDate: string): nu
 
 export type HalfDayMode = 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH';
 
+/**
+ * Payment schedule (migration 034 — daily collection reminders).
+ * FULL = pay everything (the old behaviour); DEPOSIT_BALANCE = deposit
+ * now, balance at checkout; PER_DAY = one night's amount due each
+ * morning, paid day by day. First-class on the booking: chosen in the
+ * wizard, shown on the card, editable.
+ */
+export type PaymentSchedule = 'FULL' | 'DEPOSIT_BALANCE' | 'PER_DAY';
+
+export function normalizePaymentSchedule(raw?: string | null): PaymentSchedule {
+  if (raw === 'PER_DAY' || raw === 'DEPOSIT_BALANCE') return raw;
+  return 'FULL';
+}
+
+/** Per-booking reminder rhythm, in days (1 = daily). Clamped to 1–30. */
+export function clampReminderInterval(raw?: number | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(30, Math.max(1, Math.floor(n)));
+}
+
 export function halfDayFlagsFromMode(mode?: HalfDayMode | string | null): { before: boolean; after: boolean } {
   return {
     before: mode === 'BEFORE' || mode === 'BOTH',
@@ -654,6 +675,11 @@ export function createBooking(
     channelId?: number | null;
     collectionMode?: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED';
     externalReservationCode?: string;
+    /** Daily collection reminders (migration 034). */
+    paymentSchedule?: PaymentSchedule;
+    reminderIntervalDays?: number;
+    payLater?: boolean;
+    payLaterNote?: string;
     stays: StayInput[];
     user: AuthUser;
   }
@@ -753,8 +779,9 @@ export function createBooking(
         property_id, booking_number, booking_group_id, primary_guest_id,
         booking_source_id, corporate_account_id, rate_plan_id, status,
         currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by,
-        suite_id, suite_mode, channel_id, collection_mode, external_reservation_code
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        suite_id, suite_mode, channel_id, collection_mode, external_reservation_code,
+        payment_schedule, reminder_interval_days, pay_later, pay_later_note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -776,7 +803,11 @@ export function createBooking(
       suiteMode,
       bookingChannel ? bookingChannel.id : null,
       bookingCollectionMode,
-      params.externalReservationCode || ''
+      params.externalReservationCode || '',
+      normalizePaymentSchedule(params.paymentSchedule),
+      clampReminderInterval(params.reminderIntervalDays),
+      params.payLater ? 1 : 0,
+      params.payLater && params.payLaterNote ? params.payLaterNote.trim() : ''
     );
 
   const bookingId = Number(bkRes.lastInsertRowid);
@@ -3357,6 +3388,11 @@ export function updateBooking(
     bookingGroupId?: number | null;
     ratePlanId?: number | null;
     halfDayMode?: HalfDayMode;
+    /** Daily collection reminders (migration 034). */
+    paymentSchedule?: PaymentSchedule;
+    reminderIntervalDays?: number;
+    payLater?: boolean;
+    payLaterNote?: string;
     stays?: BookingStayPatch[];
     /** Base→booking FX rate resolved by the route (1 = booking in base currency). */
     fxRate?: number;
@@ -3386,6 +3422,10 @@ export function updateBooking(
         rate_plan_id: number | null;
         suite_id: number | null;
         suite_mode: string;
+        payment_schedule: string;
+        reminder_interval_days: number;
+        pay_later: number;
+        pay_later_note: string;
       }
     | undefined;
   if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
@@ -3680,6 +3720,54 @@ export function updateBooking(
       { halfDayMode: booking.half_day_mode },
       { halfDayMode: params.halfDayMode }
     );
+  }
+  // --- Payment schedule + reminder rhythm + trusted pay-later (migration 034). ---
+  if (params.paymentSchedule !== undefined) {
+    const schedule = normalizePaymentSchedule(params.paymentSchedule);
+    if (schedule !== booking.payment_schedule) {
+      setField('payment_schedule', schedule);
+      auditAr(
+        'BOOKING_UPDATED',
+        'BOOKING',
+        params.bookingId,
+        booking.booking_number,
+        `تم تغيير طريقة الدفع إلى: ${schedule === 'PER_DAY' ? 'دفع يومي' : schedule === 'DEPOSIT_BALANCE' ? 'عربون + باقي' : 'دفع كامل'}`,
+        { paymentSchedule: booking.payment_schedule },
+        { paymentSchedule: schedule }
+      );
+    }
+  }
+  if (params.reminderIntervalDays !== undefined) {
+    const interval = clampReminderInterval(params.reminderIntervalDays);
+    if (interval !== Number(booking.reminder_interval_days ?? 1)) {
+      setField('reminder_interval_days', interval);
+      auditAr(
+        'BOOKING_UPDATED',
+        'BOOKING',
+        params.bookingId,
+        booking.booking_number,
+        `تم تغيير التذكير بالتحصيل إلى كل ${interval} يوم`,
+        { reminderIntervalDays: booking.reminder_interval_days },
+        { reminderIntervalDays: interval }
+      );
+    }
+  }
+  if (params.payLater !== undefined) {
+    const payLater = params.payLater ? 1 : 0;
+    const note = params.payLater && params.payLaterNote ? params.payLaterNote.trim() : '';
+    if (payLater !== Number(booking.pay_later ?? 0) || note !== String(booking.pay_later_note ?? '')) {
+      setField('pay_later', payLater);
+      setField('pay_later_note', note);
+      auditAr(
+        'BOOKING_UPDATED',
+        'BOOKING',
+        params.bookingId,
+        booking.booking_number,
+        payLater ? `تم تمييز الحجز كدفع آجل: ${note || 'بدون ملاحظة'}` : 'تم إلغاء تمييز الحجز كدفع آجل',
+        { payLater: booking.pay_later },
+        { payLater }
+      );
+    }
   }
   if (bookingSets.length > 0) {
     db.prepare(`UPDATE bookings SET ${bookingSets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(
