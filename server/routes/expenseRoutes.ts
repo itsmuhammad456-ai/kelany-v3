@@ -1,0 +1,656 @@
+import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import multer from 'multer';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { getDb, withTransaction } from '../db/connection.ts';
+import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import {
+  type AuthedRequest,
+  requireAuth,
+  requirePermission,
+  runIdempotent,
+  writeArabicAuditLog
+} from '../middleware/auth.ts';
+import { AccountingError } from '../services/accountingService.ts';
+import { createApprovalRequest } from '../services/approvalService.ts';
+import {
+  canPostDirectly,
+  executeExpensePosting,
+  findDuplicate,
+  getCategoryOrThrow,
+  getReceiptThreshold,
+  getReceptionistCap,
+  nextVoucherNumber,
+  type ExpenseRow
+} from '../services/expenseService.ts';
+import { getContainerOrThrow, resolvePortionBoxId } from '../services/cashContainerService.ts';
+import { getBaseCurrency } from '../services/fxService.ts';
+import { broadcastEvent } from '../ws.ts';
+
+/**
+ * Expenses API (backend for the Expenses page).
+ *
+ * Money rules (see expenseService.ts):
+ * - Base currency ONLY — no FX anywhere here.
+ * - Recording creates NO journal entry and touches NO balance.
+ * - A manager/admin recorder posts DIRECTLY (status APPROVED, JE +
+ *   portion move, logged under their name).
+ * - Anyone else records PENDING_APPROVAL + an approval_requests row
+ *   (operation EXPENSE_PAYMENT, سند صرف) so the expense appears in
+ *   the existing Approvals Center. Approval/rejection happen ONLY
+ *   there, via POST /api/approvals/:id/decide — there is deliberately
+ *   NO second approve endpoint here. Recorder ≠ approver is enforced
+ *   by approvalService (SoD) and the EXPENSE_PAYMENT rule approver is
+ *   HOTEL_MANAGER (migration 026).
+ *
+ * All routes requireAuth + property-scoped (req.user.propertyId).
+ */
+
+export const expenseRouter = Router();
+
+const SECTIONS = ['BUFFET', 'OPERATIONS', 'FIXED'] as const;
+
+type ExpenseShape = {
+  id: number;
+  voucher_number: string;
+  section: string;
+  category_id: number;
+  category_name_ar: string;
+  amount: number;
+  currency: string;
+  container_id: number;
+  container_name: string;
+  box_name: string;
+  payee: string;
+  expense_date: string;
+  notes: string;
+  receipt_path: string | null;
+  no_receipt_reason: string | null;
+  status: string;
+  recorded_by: number;
+  recorded_by_name: string;
+  approved_by_name: string | null;
+  created_at: string;
+  journal_entry_id: number | null;
+  duplicate_warning: number;
+  approval_request_id: number | null;
+};
+
+function shapeExpense(db: DatabaseSync, propertyId: number, expenseId: number): ExpenseShape {
+  const row = db
+    .prepare(
+      `SELECT e.*, ec.name_ar AS category_name_ar,
+              cc.name_ar AS container_name, cb.name_ar AS box_name,
+              u1.full_name AS recorded_by_name, u2.full_name AS approved_by_name
+       FROM expenses e
+       JOIN expense_categories ec ON ec.id = e.category_id
+       JOIN cash_containers cc ON cc.id = e.container_id
+       LEFT JOIN cash_boxes cb ON cb.id = cc.primary_box_id
+       JOIN users u1 ON u1.id = e.recorded_by
+       LEFT JOIN users u2 ON u2.id = e.approved_by
+       WHERE e.id = ? AND e.property_id = ?`
+    )
+    .get(expenseId, propertyId) as
+    | (ExpenseRow & {
+        category_name_ar: string;
+        container_name: string;
+        box_name: string | null;
+        recorded_by_name: string;
+        approved_by_name: string | null;
+      })
+    | undefined;
+  if (!row) throw new AccountingError('NOT_FOUND', 'المصروف غير موجود', 404);
+  return {
+    id: row.id,
+    voucher_number: row.voucher_number,
+    section: row.section,
+    category_id: row.category_id,
+    category_name_ar: row.category_name_ar,
+    amount: roundMoney(row.amount),
+    currency: row.currency,
+    container_id: row.container_id,
+    container_name: row.container_name,
+    box_name: row.box_name || '',
+    payee: row.payee,
+    expense_date: row.expense_date,
+    notes: row.notes,
+    receipt_path: row.receipt_path,
+    no_receipt_reason: row.no_receipt_reason,
+    status: row.status,
+    recorded_by: row.recorded_by,
+    recorded_by_name: row.recorded_by_name,
+    approved_by_name: row.approved_by_name,
+    created_at: row.created_at,
+    journal_entry_id: row.journal_entry_id,
+    duplicate_warning: row.duplicate_warning ? 1 : 0,
+    approval_request_id: row.approval_request_id
+  };
+}
+
+function isValidDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+function isValidMonth(s: string): boolean {
+  if (!/^\d{4}-\d{2}$/.test(s)) return false;
+  const m = Number(s.slice(5, 7));
+  return m >= 1 && m <= 12;
+}
+
+/** Shared record-time validation + insert (no money moves here). */
+function insertExpenseRecord(
+  db: DatabaseSync,
+  propertyId: number,
+  user: NonNullable<AuthedRequest['user']>,
+  input: {
+    section: string;
+    categoryId: number;
+    amount: number;
+    containerId: number;
+    payee: string;
+    date: string;
+    notes: string;
+    receiptPath: string | null;
+    noReceiptReason: string | null;
+    generatedFromTemplateId?: number | null;
+    generatedMonth?: string | null;
+    /** Template-generated fixed drafts (rent, salaries): the manager-
+     * approved template IS the evidence, so the receipt hard block
+     * above the threshold does not apply — the written no-receipt
+     * reason below still does. */
+    skipReceiptThreshold?: boolean;
+  }
+): { expenseId: number; duplicateWarning: boolean } {
+  const base = getBaseCurrency(db, propertyId);
+  if (!SECTIONS.includes(input.section as (typeof SECTIONS)[number])) {
+    throw new AccountingError('INVALID_SECTION', 'قسم المصروف غير صحيح — يجب أن يكون بوفيه أو تشغيل أو ثابت', 400);
+  }
+  const category = getCategoryOrThrow(db, propertyId, input.categoryId);
+  if (category.section !== input.section) {
+    throw new AccountingError('CATEGORY_SECTION_MISMATCH', `الفئة ${category.name_ar} لا تنتمي إلى قسم ${input.section}`, 400);
+  }
+  const amount = roundMoney(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون رقمًا أكبر من صفر', 400);
+  }
+  if (!isValidDate(input.date)) {
+    throw new AccountingError('INVALID_DATE', 'تاريخ المصروف غير صحيح — الصيغة YYYY-MM-DD', 400);
+  }
+  const payee = String(input.payee || '').trim();
+  if (!payee) {
+    throw new AccountingError('PAYEE_REQUIRED', 'اسم المستفيد (الجهة المدفوع لها) مطلوب', 400);
+  }
+  const container = getContainerOrThrow(db, propertyId, input.containerId);
+  if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
+    throw new AccountingError(
+      'CURRENCY_MISMATCH',
+      `المصروفات بالعملة الأساسية فقط (${base}) — الحاوية ${container.name_ar} بعملة ${container.currency}`,
+      409
+    );
+  }
+
+  // Per-expense cap for non-manager recorders (setting
+  // expense_receptionist_cap; null = OFF / "بدون حد", the default).
+  const receptionistCap = getReceptionistCap(db, propertyId);
+  if (receptionistCap !== null && !canPostDirectly(user) && amount > receptionistCap) {
+    throw new AccountingError(
+      'EXPENSE_CAP_EXCEEDED',
+      `المبلغ ${amount} ${base} يتجاوز الحد المسموح به للمصروف الواحد (${receptionistCap} ${base}) — اطلب من المدير تسجيله أو اعتماده`,
+      409
+    );
+  }
+
+  // Evidence is mandatory: receipt photo at/above the threshold
+  // (setting expense_receipt_threshold; null = OFF / "بدون حد", the
+  // default) is a HARD block; a written no-receipt reason (≥ 10 chars)
+  // is ALWAYS required when no receipt is attached, limit or no limit.
+  const receiptPath = input.receiptPath ? String(input.receiptPath).trim() : null;
+  const noReceiptReason = input.noReceiptReason ? String(input.noReceiptReason).trim() : null;
+  const threshold = getReceiptThreshold(db, propertyId);
+  if (threshold !== null && amount >= threshold && !receiptPath && !input.skipReceiptThreshold) {
+    throw new AccountingError(
+      'RECEIPT_REQUIRED',
+      `المبلغ ${amount} ${base} يساوي أو يتجاوز حد الإيصال (${threshold} ${base}) — إرفاق صورة الإيصال إلزامي`,
+      409
+    );
+  }
+  if (!receiptPath && (!noReceiptReason || noReceiptReason.length < 10)) {
+    throw new AccountingError(
+      'NO_RECEIPT_REASON_REQUIRED',
+      'بدون إيصال يجب كتابة سبب واضح (10 أحرف على الأقل) — مثال: لا يوجد إيصال، بائع متجول في السوق',
+      400
+    );
+  }
+
+  const duplicateWarning = findDuplicate(db, propertyId, input.categoryId, amount, input.date);
+  const voucher = nextVoucherNumber(db, propertyId);
+  const ins = db
+    .prepare(
+      `INSERT INTO expenses (
+        property_id, voucher_number, section, category_id, amount, currency, container_id,
+        payee, expense_date, notes, receipt_path, no_receipt_reason, status,
+        recorded_by, generated_from_template_id, generated_month, duplicate_warning
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+    )
+    .run(
+      propertyId,
+      voucher,
+      input.section,
+      input.categoryId,
+      amount,
+      base,
+      input.containerId,
+      payee,
+      input.date,
+      String(input.notes || ''),
+      receiptPath,
+      noReceiptReason,
+      user.id,
+      input.generatedFromTemplateId ?? null,
+      input.generatedMonth ?? null,
+      duplicateWarning ? 1 : 0
+    );
+  return { expenseId: Number(ins.lastInsertRowid), duplicateWarning };
+}
+
+/** Create the Approvals Center row for a pending expense. */
+function createExpenseApproval(
+  db: DatabaseSync,
+  propertyId: number,
+  user: NonNullable<AuthedRequest['user']>,
+  expense: ExpenseRow,
+  categoryNameAr: string
+): number {
+  const container = getContainerOrThrow(db, propertyId, expense.container_id);
+  const boxId = resolvePortionBoxId(db, propertyId, container, null);
+  const category = getCategoryOrThrow(db, propertyId, expense.category_id);
+  const approval = createApprovalRequest(db, {
+    propertyId,
+    operationType: 'EXPENSE_PAYMENT',
+    entityType: 'EXPENSE',
+    entityId: expense.id,
+    cashBoxId: boxId,
+    amount: expense.amount,
+    currency: expense.currency,
+    reason: `سند صرف ${expense.voucher_number} — ${categoryNameAr} — ${expense.payee}`,
+    payload: {
+      expenseId: expense.id,
+      voucherNumber: expense.voucher_number,
+      categoryId: expense.category_id,
+      containerId: expense.container_id,
+      expenseAccountId: category.gl_account_id
+    },
+    requestedBy: user.id
+  });
+  db.prepare('UPDATE expenses SET approval_request_id = ? WHERE id = ?').run(approval.id, expense.id);
+  return approval.id;
+}
+
+// ===== LIST / DETAIL =====
+expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const section = req.query.section ? String(req.query.section) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+  const categoryId = req.query.categoryId ? Number(req.query.categoryId) : 0;
+  const recorderId = req.query.recorderId ? Number(req.query.recorderId) : 0;
+  const from = req.query.from ? String(req.query.from) : '';
+  const to = req.query.to ? String(req.query.to) : '';
+  const q = req.query.q ? String(req.query.q).trim() : '';
+  const page = Math.max(1, Number(req.query.page || 1) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 10) || 10));
+  const offset = (page - 1) * pageSize;
+
+  const where = ['e.property_id = ?'];
+  const params: Array<string | number> = [pid];
+  if (section) {
+    where.push('e.section = ?');
+    params.push(section);
+  }
+  if (status) {
+    where.push('e.status = ?');
+    params.push(status);
+  }
+  if (categoryId) {
+    where.push('e.category_id = ?');
+    params.push(categoryId);
+  }
+  if (recorderId) {
+    where.push('e.recorded_by = ?');
+    params.push(recorderId);
+  }
+  if (from) {
+    where.push('e.expense_date >= ?');
+    params.push(from);
+  }
+  if (to) {
+    where.push('e.expense_date <= ?');
+    params.push(to);
+  }
+  if (q) {
+    where.push('(e.voucher_number LIKE ? OR e.payee LIKE ? OR e.notes LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const whereSql = where.join(' AND ');
+  const totalRow = db.prepare(`SELECT COUNT(*) AS n FROM expenses e WHERE ${whereSql}`).get(...params) as { n: number };
+  const rows = db
+    .prepare(
+      `SELECT e.id FROM expenses e WHERE ${whereSql} ORDER BY e.created_at DESC, e.id DESC LIMIT ? OFFSET ?`
+    )
+    .all(...params, pageSize, offset) as Array<{ id: number }>;
+  const expenses = rows.map((r) => shapeExpense(db, pid, r.id));
+  res.json({ expenses, total: Number(totalRow.n || 0), page, pageSize });
+});
+
+expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const month = req.query.month ? String(req.query.month) : formatDateISO().slice(0, 7);
+  if (!isValidMonth(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month غير صحيح — الصيغة YYYY-MM' });
+    return;
+  }
+  // APPROVED only: pending expenses never count as spent.
+  const bySection = db
+    .prepare(
+      `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+       FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND substr(expense_date, 1, 7) = ?
+       GROUP BY section ORDER BY section ASC`
+    )
+    .all(pid, month) as Array<{ section: string; total: number; count: number }>;
+  const byCategory = db
+    .prepare(
+      `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar,
+              COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
+       FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
+       WHERE e.property_id = ? AND e.status = 'APPROVED' AND substr(e.expense_date, 1, 7) = ?
+       GROUP BY e.category_id, ec.name_ar ORDER BY total DESC`
+    )
+    .all(pid, month) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+  const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
+  res.json({
+    bySection: bySection.map((r) => ({ section: r.section, total: roundMoney(r.total), count: r.count })),
+    byCategory: byCategory.map((r) => ({ categoryId: r.categoryId, name_ar: r.name_ar, total: roundMoney(r.total), count: r.count })),
+    monthTotal
+  });
+});
+
+expenseRouter.get('/expenses/categories', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const section = req.query.section ? String(req.query.section) : '';
+  const rows = db
+    .prepare(
+      `SELECT id, section, name_ar, gl_account_id FROM expense_categories
+       WHERE property_id = ? AND is_active = 1 AND (? = '' OR section = ?)
+       ORDER BY section ASC, id ASC`
+    )
+    .all(pid, section, section) as Array<{ id: number; section: string; name_ar: string; gl_account_id: number }>;
+  res.json({ categories: rows });
+});
+
+// ===== RECORD =====
+expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'), (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  runIdempotent(req, res, (db) => {
+    const user = req.user!;
+    const pid = user.propertyId;
+    const { expenseId, duplicateWarning } = insertExpenseRecord(db, pid, user, {
+      section: String(b.section || ''),
+      categoryId: Number(b.categoryId),
+      amount: Number(b.amount),
+      containerId: Number(b.containerId),
+      payee: String(b.payee || ''),
+      date: String(b.date || b.expenseDate || formatDateISO()),
+      notes: String(b.notes || ''),
+      receiptPath: b.receiptPath ? String(b.receiptPath) : null,
+      noReceiptReason: b.noReceiptReason ? String(b.noReceiptReason) : null
+    });
+    const expense = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
+    const category = getCategoryOrThrow(db, pid, expense.category_id);
+
+    if (canPostDirectly(user)) {
+      // Manager/admin: posts directly under their own name — no
+      // approval row, no pending state. executeExpensePosting does
+      // the JE + portion move + APPROVED status in this transaction.
+      const exec = executeExpensePosting(db, pid, expense, user);
+      writeArabicAuditLog(db, {
+        propertyId: pid,
+        userId: user.id,
+        username: user.username,
+        action: 'EXPENSE_RECORDED_DIRECT',
+        entityType: 'EXPENSE',
+        entityId: expense.id,
+        entityLabel: expense.voucher_number,
+        messageAr: `سجّل المدير مصروفًا مباشرًا ${expense.voucher_number} — ${category.name_ar} — ${expense.payee} بقيمة ${expense.amount} ${expense.currency} — قيد ${exec.journalNumber}`,
+        after: { voucherNumber: expense.voucher_number, amount: expense.amount, journalEntryId: exec.journalEntryId }
+      });
+      return { statusCode: 201, body: { expense: shapeExpense(db, pid, expenseId), duplicateWarning } };
+    }
+
+    const approvalId = createExpenseApproval(db, pid, user, expense, category.name_ar);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: user.id,
+      username: user.username,
+      action: 'EXPENSE_RECORDED_PENDING',
+      entityType: 'EXPENSE',
+      entityId: expense.id,
+      entityLabel: expense.voucher_number,
+      messageAr: `تم تسجيل مصروف ${expense.voucher_number} — ${category.name_ar} — ${expense.payee} بقيمة ${expense.amount} ${expense.currency} — بانتظار الاعتماد (لم يتحرك أي رصيد)`,
+      after: { voucherNumber: expense.voucher_number, amount: expense.amount, status: 'PENDING_APPROVAL', approvalRequestId: approvalId }
+    });
+    broadcastEvent(pid, 'EXPENSE_RECORDED', { expenseId, voucherNumber: expense.voucher_number });
+    return { statusCode: 201, body: { expense: shapeExpense(db, pid, expenseId), duplicateWarning } };
+  });
+});
+
+// ===== RECEIPT UPLOAD =====
+// Local disk for now: data/uploads/expense-receipts/. This local dir
+// is the field that moves to Supabase Storage (a bucket, e.g.
+// expense-receipts) in the migration phase — no Supabase project
+// exists yet, so the DB stores only this relative path.
+const receiptUploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', 'expense-receipts');
+fs.mkdirSync(receiptUploadDir, { recursive: true });
+const receiptUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, receiptUploadDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase().slice(0, 10) || '';
+      cb(null, `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+    }
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/') || file.mimetype === 'application/pdf') cb(null, true);
+    else cb(new AccountingError('INVALID_FILE_TYPE', 'ملف الإيصال يجب أن يكون صورة أو PDF', 400));
+  }
+});
+
+expenseRouter.post(
+  '/expenses/receipts',
+  requireAuth,
+  requirePermission('expenses.record'),
+  receiptUpload.single('file'),
+  (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الإيصال مطلوب (حقل file)' });
+      return;
+    }
+    const rel = path.relative(path.resolve('.'), req.file.path).split(path.sep).join('/');
+    res.status(201).json({ path: rel });
+  }
+);
+
+// ===== TEMPLATES (fixed / recurring expenses) =====
+expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT t.*, ec.name_ar AS category_name_ar, ec.section AS section,
+              cc.name_ar AS container_name
+       FROM expense_templates t
+       JOIN expense_categories ec ON ec.id = t.category_id
+       JOIN cash_containers cc ON cc.id = t.container_id
+       WHERE t.property_id = ? ORDER BY t.active DESC, t.id ASC`
+    )
+    .all(req.user!.propertyId);
+  res.json({ templates: rows });
+});
+
+function validateTemplateInput(db: DatabaseSync, pid: number, b: Record<string, unknown>) {
+  const categoryId = Number(b.categoryId);
+  const category = getCategoryOrThrow(db, pid, categoryId);
+  const amount = roundMoney(Number(b.amount));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ القالب يجب أن يكون رقمًا أكبر من صفر', 400);
+  }
+  const day = Number(b.day_of_month ?? b.dayOfMonth);
+  if (!Number.isInteger(day) || day < 1 || day > 31) {
+    throw new AccountingError('INVALID_DAY', 'يوم الشهر يجب أن يكون بين 1 و 31', 400);
+  }
+  const containerId = Number(b.containerId);
+  const container = getContainerOrThrow(db, pid, containerId);
+  const base = getBaseCurrency(db, pid);
+  if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
+    throw new AccountingError('CURRENCY_MISMATCH', `قوالب المصروفات بالعملة الأساسية فقط (${base})`, 409);
+  }
+  const nameAr = String(b.name_ar || b.nameAr || '').trim();
+  if (!nameAr) throw new AccountingError('NAME_REQUIRED', 'اسم القالب مطلوب', 400);
+  return { category, categoryId, amount, day, containerId, nameAr };
+}
+
+expenseRouter.post('/expenses/templates', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = withTransaction(db, () => {
+    const v = validateTemplateInput(db, req.user!.propertyId, req.body || {});
+    const ins = db
+      .prepare(
+        `INSERT INTO expense_templates (property_id, name_ar, category_id, amount, day_of_month, container_id, active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+      )
+      .run(req.user!.propertyId, v.nameAr, v.categoryId, v.amount, v.day, v.containerId);
+    return db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(Number(ins.lastInsertRowid));
+  });
+  res.status(201).json({ template: out });
+});
+
+expenseRouter.put('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = req.body || {};
+  const out = withTransaction(db, () => {
+    const pid = req.user!.propertyId;
+    const tpl = db.prepare('SELECT * FROM expense_templates WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+      | { id: number; category_id: number; amount: number; day_of_month: number; container_id: number; name_ar: string; active: number }
+      | undefined;
+    if (!tpl) throw new AccountingError('NOT_FOUND', 'القالب غير موجود', 404);
+    const merged = {
+      categoryId: b.categoryId !== undefined ? b.categoryId : tpl.category_id,
+      amount: b.amount !== undefined ? b.amount : tpl.amount,
+      day_of_month: b.day_of_month !== undefined ? b.day_of_month : b.dayOfMonth !== undefined ? b.dayOfMonth : tpl.day_of_month,
+      containerId: b.containerId !== undefined ? b.containerId : tpl.container_id,
+      name_ar: b.name_ar !== undefined ? b.name_ar : b.nameAr !== undefined ? b.nameAr : tpl.name_ar
+    };
+    const v = validateTemplateInput(db, pid, merged);
+    const active = b.active !== undefined ? (b.active ? 1 : 0) : tpl.active;
+    db.prepare(
+      `UPDATE expense_templates
+       SET name_ar = ?, category_id = ?, amount = ?, day_of_month = ?, container_id = ?, active = ?, updated_at = datetime('now')
+       WHERE id = ? AND property_id = ?`
+    ).run(v.nameAr, v.categoryId, v.amount, v.day, v.containerId, active, tpl.id, pid);
+    return db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(tpl.id);
+  });
+  res.json({ template: out });
+});
+
+expenseRouter.delete('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = withTransaction(db, () => {
+    const pid = req.user!.propertyId;
+    const upd = db
+      .prepare("UPDATE expense_templates SET active = 0, updated_at = datetime('now') WHERE id = ? AND property_id = ? AND active = 1")
+      .run(Number(req.params.id), pid);
+    if (upd.changes !== 1) throw new AccountingError('NOT_FOUND', 'القالب غير موجود أو معطّل بالفعل', 404);
+    return { ok: true };
+  });
+  res.json(out);
+});
+
+// ===== GENERATE MONTH (templates -> PENDING drafts, never auto-post) =====
+expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String(req.body?.month || '');
+  if (!isValidMonth(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month غير صحيح — الصيغة YYYY-MM' });
+    return;
+  }
+  const out = withTransaction(db, () => {
+    const pid = req.user!.propertyId;
+    const user = req.user!;
+    const [y, m] = month.split('-').map(Number);
+    const daysInMonth = new Date(y, m, 0).getDate();
+    const templates = db
+      .prepare('SELECT * FROM expense_templates WHERE property_id = ? AND active = 1 ORDER BY id ASC')
+      .all(pid) as Array<{
+      id: number; name_ar: string; category_id: number; amount: number; day_of_month: number; container_id: number;
+    }>;
+    let created = 0;
+    let skipped = 0;
+    for (const tpl of templates) {
+      const existing = db
+        .prepare(
+          'SELECT id FROM expenses WHERE property_id = ? AND generated_from_template_id = ? AND generated_month = ? LIMIT 1'
+        )
+        .get(pid, tpl.id, month) as { id: number } | undefined;
+      if (existing) {
+        skipped += 1;
+        continue;
+      }
+      const day = Math.min(tpl.day_of_month, daysInMonth);
+      const date = `${month}-${String(day).padStart(2, '0')}`;
+      const category = getCategoryOrThrow(db, pid, tpl.category_id);
+      try {
+        const { expenseId } = insertExpenseRecord(db, pid, user, {
+          section: category.section,
+          categoryId: tpl.category_id,
+          amount: tpl.amount,
+          containerId: tpl.container_id,
+          payee: tpl.name_ar,
+          date,
+          notes: `مصروف ثابت شهري — قالب: ${tpl.name_ar}`,
+          receiptPath: null,
+          // Fixed monthly expenses (rent, salaries, internet) are
+          // manager-configured and carry no shop receipt; the
+          // template itself is the evidence, stated in writing here.
+          noReceiptReason: 'مصروف ثابت شهري من قالب معتمد من المدير — بدون إيصال شراء',
+          generatedFromTemplateId: tpl.id,
+          generatedMonth: month,
+          skipReceiptThreshold: true
+        });
+        const expense = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
+        createExpenseApproval(db, pid, user, expense, category.name_ar);
+        created += 1;
+      } catch (err) {
+        // Unique-index race (two generates at once): the other run
+        // created it — count as skipped, not a failure.
+        if ((err as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE' || String((err as Error).message || '').includes('UNIQUE constraint failed')) {
+          skipped += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { created, skipped };
+  });
+  res.status(201).json(out);
+});
+
+// ===== DETAIL (after the specific /expenses/* routes) =====
+expenseRouter.get('/expenses/:id', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ expense: shapeExpense(db, req.user!.propertyId, Number(req.params.id)) });
+});
