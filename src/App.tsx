@@ -13,6 +13,7 @@ import { OcrPage } from './pages/OcrPage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
 import { AccountingPage } from './pages/AccountingPage';
 import { CashPage } from './pages/CashPage';
+import { ContainersPage } from './pages/ContainersPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
 import { AdminPage, HousekeepingPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
@@ -32,7 +33,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -224,6 +225,7 @@ export default function App() {
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} />}
       {activeRoute === 'laundry' && <LaundryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
