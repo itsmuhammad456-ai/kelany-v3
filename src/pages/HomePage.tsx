@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -66,6 +66,8 @@ export const HomePage: React.FC<{
   const cur = property?.currency || 'EGP';
   const [data, setData] = useState<DashboardData | null>(null);
   const [shift, setShift] = useState<ShiftInfo | null>(null);
+  // FD shift (drawer → treasury): current shift + pending envelope ops.
+  const [fdShift, setFdShift] = useState<{ number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
   const [empCount, setEmpCount] = useState<number | null>(null);
   const [usersCount, setUsersCount] = useState<number | null>(null);
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
@@ -80,6 +82,24 @@ export const HomePage: React.FC<{
     apiFetch<{ shift: ShiftInfo | null }>('/api/fb/shift/current')
       .then((r) => setShift(r.shift || null))
       .catch(() => setShift(null));
+    // FD shift card: current shift + live pending envelope totals.
+    apiFetch<{ shift: { id: number; shift_number: string; shift_name: string; status: string } | null }>('/api/shifts/current')
+      .then(async (r) => {
+        const s = r.shift;
+        if (!s) { setFdShift(null); return; }
+        try {
+          const env = await apiFetch<{ operations: Array<{ status: string; direction: string; amount: number }> }>(`/api/shifts/${s.id}`);
+          const pending = env.operations.filter((o) => o.status === 'PENDING');
+          setFdShift({
+            number: s.shift_number, name: s.shift_name, status: s.status,
+            pendingCount: pending.length,
+            pendingTotal: pending.reduce((sum, o) => sum + (o.direction === 'OUTBOUND' ? -Number(o.amount || 0) : Number(o.amount || 0)), 0)
+          });
+        } catch {
+          setFdShift({ number: s.shift_number, name: s.shift_name, status: s.status, pendingCount: 0, pendingTotal: 0 });
+        }
+      })
+      .catch(() => setFdShift(null));
     apiFetch<{ employees: Array<unknown> }>('/api/hr/overview')
       .then((r) => setEmpCount(r.employees?.length ?? null))
       .catch(() => setEmpCount(null));
@@ -130,6 +150,7 @@ export const HomePage: React.FC<{
         { key: 'expenses', route: 'expenses', icon: Receipt, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'المصروفات', titleEn: 'Expenses', value: fmtMoney(d?.expensesMonth || 0, cur), subAr: 'مصروفات الشهر', subEn: 'Expenses this month' },
         { key: 'containers', route: 'containers', icon: Boxes, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: 'cash.view', titleAr: 'إدارة الحاويات', titleEn: 'Containers Management', value: containersCount === null ? '—' : String(containersCount.total), subAr: containersCount ? `حاوية • ${containersCount.shared} مشتركة` : 'إدارة وربط الحاويات', subEn: containersCount ? `${containersCount.total} containers • ${containersCount.shared} shared` : 'Manage & link containers' },
         { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
+        { key: 'shifts', route: 'shifts', icon: Clock3, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'shifts.view', titleAr: 'الورديات', titleEn: 'Shifts', value: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount}` : fdShift.status === 'CLOSED' ? '!' : '✓') : '—', subAr: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.name === 'MORNING' ? 'صباحية' : fdShift.name === 'EVENING' ? 'مسائية' : 'ليلية'} مفتوحة • ${fdShift.pendingCount} معلّقة • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'وردية مغلقة بانتظار الاستلام' : 'آخر وردية مُستلَمة') : 'لا توجد وردية', subEn: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount} pending • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'Closed shift awaiting receive' : 'Last shift received') : 'No shift' },
         { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: 'قيمة المخزون', subEn: 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]
     },
