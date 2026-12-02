@@ -4,6 +4,8 @@ import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import type { ContainerOption } from '../../lib/containers';
+import { needsProof } from '../payments/MethodButtons';
+import { ProofCapture } from '../payments/ProofCapture';
 
 export interface GroupPaymentAllocation {
   bookingNumber: string;
@@ -49,8 +51,26 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
   const [containerId, setContainerId] = useState<number | ''>(baseContainers[0]?.id ?? '');
   const [reference, setReference] = useState('');
   const [notes, setNotes] = useState('');
+  const [proofPhotoPath, setProofPhotoPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+
+  // D6: there is no INSTAPAY payment_method — the InstaPay button
+  // records method WALLET and pre-selects the InstaPay container.
+  const serverMethod = method === 'INSTAPAY' ? 'WALLET' : method;
+  const need = needsProof(serverMethod, baseContainers.find((c) => c.id === containerId)?.kind ?? null);
+
+  /** Pick an app button: set the method and pre-select the first
+   *  container of that app's kind. */
+  const pickMethod = (m: string) => {
+    setMethod(m);
+    const kindForButton: Record<string, string> = { CASH: 'CASH', CARD: 'BANK', BANK_TRANSFER: 'BANK', WALLET: 'WALLET', INSTAPAY: 'INSTAPAY' };
+    const kind = kindForButton[m];
+    if (kind) {
+      const first = baseContainers.find((c) => c.kind === kind);
+      if (first) setContainerId(first.id);
+    }
+  };
   const [result, setResult] = useState<{
     paymentNumber: string;
     totalBase: number;
@@ -65,6 +85,10 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
     const amt = Number(amount);
     if (!(amt > 0)) { setErr(ar ? 'أدخل مبلغاً أكبر من صفر' : 'Enter an amount greater than zero'); return; }
     if (!containerId) { setErr(ar ? 'اختر الحاوية التي سيُودع فيها المبلغ' : 'Pick the container the money goes into'); return; }
+    // D6: the server refuses electronic payments without reference +
+    // proof photo — block here with the same Arabic message.
+    if (need.reference && !reference.trim()) { setErr(ar ? 'رقم المرجع إجباري للمدفوعات الإلكترونية — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for electronic payments'); return; }
+    if (need.photo && !proofPhotoPath) { setErr(ar ? 'صورة إثبات التحويل إجبارية — الصق لقطة واتساب (Ctrl+V) في خانة الصورة' : 'Transfer proof photo is mandatory — paste the WhatsApp screenshot (Ctrl+V)'); return; }
     setBusy(true);
     try {
       const r = await apiFetch<{
@@ -73,7 +97,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
         dueAfter: number; pendingAfter: number;
       }>(`/api/reservations/groups/${groupId}/pay`, {
         method: 'POST',
-        body: JSON.stringify({ amountBase: amt, containerId, paymentMethod: method, gatewayReference: reference, notes })
+        body: JSON.stringify({ amountBase: amt, containerId, paymentMethod: serverMethod, gatewayReference: reference, proofPhotoPath: proofPhotoPath || undefined, notes })
       });
       setResult(r);
       onPaid();
@@ -152,7 +176,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
               <label className="label">{ar ? 'طريقة الدفع' : 'Payment method'}</label>
               <div className="flex flex-wrap gap-1.5">
                 {['CASH', 'CARD', 'BANK_TRANSFER', 'WALLET', 'INSTAPAY'].map(m => (
-                  <button key={m} onClick={() => setMethod(m)}
+                  <button key={m} onClick={() => pickMethod(m)}
                     className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${method === m ? 'bg-[#0d2a45] text-white border-[#0d2a45]' : 'border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}>
                     {m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'BANK_TRANSFER' ? (ar ? 'تحويل بنكي' : 'Bank') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : 'InstaPay'}
                   </button>
@@ -174,9 +198,20 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
             </div>
 
             <div>
-              <label className="label">{ar ? 'مرجع التحويل (اختياري)' : 'Transfer reference (optional)'}</label>
+              <label className="label">{ar ? 'مرجع التحويل' : 'Transfer reference'}{need.reference ? ' *' : ''}</label>
               <input type="text" value={reference} onChange={e => setReference(e.target.value)} className="input" placeholder={ar ? 'رقم العملية / الإيصال' : 'Transaction / receipt number'} />
+              {need.reference && !reference.trim() && (
+                <div className="text-[11px] text-rose-600 mt-1 font-semibold">{ar ? 'المرجع إجباري لهذه الطريقة — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for this method'}</div>
+              )}
             </div>
+            {method === 'CASH' && (
+              <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                {ar ? 'النقدي لا يحتاج صورة — العدّ هو الإثبات.' : 'Cash needs no photo — the count is the proof.'}
+              </div>
+            )}
+            {need.photo && (
+              <ProofCapture ar={ar} value={proofPhotoPath} onChange={setProofPhotoPath} />
+            )}
             <div>
               <label className="label">{ar ? 'ملاحظات (اختياري)' : 'Notes (optional)'}</label>
               <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className="input" />
