@@ -986,10 +986,19 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   // box, the rest of its total belongs to other boxes).
   const boxTotalText = (boxId: number) => {
     const fromServer = totals?.by_box.find((x) => x.box_id === boxId);
-    if (fromServer) return fromServer.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ');
-    const byCur = new Map<string, number>();
-    boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + portionOf(c, boxId)));
-    return [...byCur.entries()].map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
+    const entries: Array<[string, number]> = fromServer
+      ? fromServer.totals_by_currency.map((t) => [t.currency, t.total] as [string, number])
+      : (() => {
+          const byCur = new Map<string, number>();
+          boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + portionOf(c, boxId)));
+          return [...byCur.entries()];
+        })();
+    // Zero foreign balances are noise on the card (e.g. "0.00 USD +
+    // 0.00 EUR"); show only non-zero currencies, falling back to the
+    // first entry when everything is zero so the card never reads empty.
+    const nonZero = entries.filter(([, v]) => Math.abs(v) > 0.005);
+    const show = nonZero.length > 0 ? nonZero : entries.slice(0, 1);
+    return show.map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
   };
   const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
   const containerOf = (id: number) => containers.find((c) => c.id === id);
@@ -1312,7 +1321,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const detailFirstContainer = popupContainers[0];
 
   return (
-    <div className="h-full flex flex-col gap-2.5 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
+    <div className="h-full flex flex-col gap-2 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Boxes className="w-5 h-5 text-amber-500" />
@@ -1354,14 +1363,14 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           المؤكد = رصيد الحاويات الحالي (معتمد/مسوّى فقط، المشترك مرة
           واحدة). المعلق = دفعات بانتظار اعتماد المدير — غير داخل أبدًا
           في المؤكد، ولا في إجمالي الخزائن. */}
-      <div className="shrink-0 rounded-2xl border-2 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2 shadow-sm" style={{ borderColor: '#c9a227' }}>
+      <div className="shrink-0 rounded-2xl border-2 bg-white dark:bg-slate-900 px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-2 shadow-sm" style={{ borderColor: '#c9a227' }}>
         <div>
           <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{ar ? '✓ مؤكَّد — فلوس فعلية معتمدة/مسوّاة (المعلق غير داخل فيه)' : '✓ Confirmed — approved / settled money (pending NOT included)'}</div>
-          <div className="text-2xl font-black leading-tight text-emerald-700 dark:text-emerald-400">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
+          <div className="text-xl font-black leading-tight text-emerald-700 dark:text-emerald-400">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
         </div>
         <div className="border-s-2 border-dashed border-amber-300 ps-5">
           <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400">{ar ? '⏳ معلَّق — دفعات بانتظار اعتماد المدير' : '⏳ Pending — payments awaiting manager approval'}</div>
-          <div className="text-2xl font-black leading-tight text-amber-600">{pendingSummary ? fmtMoney(pendingSummary.total_pending, pendingSummary.baseCurrency || cur) : '…'}</div>
+          <div className="text-xl font-black leading-tight text-amber-600">{pendingSummary ? fmtMoney(pendingSummary.total_pending, pendingSummary.baseCurrency || cur) : '…'}</div>
           <div className="text-[11px] font-bold text-slate-500">
             {pendingSummary
               ? (ar ? `${pendingSummary.pending_count} دفعة معلقة • في ${pendingSummary.boxes_with_pending} ${pendingSummary.boxes_with_pending === 1 ? 'خزنة' : 'خزن'}` : `${pendingSummary.pending_count} pending payments • in ${pendingSummary.boxes_with_pending} boxes`)
@@ -1379,10 +1388,10 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       </div>
 
       {/* ===== شريط الإجماليات الملوّن (دمج ب) — نفس إجماليات السيرفر، المشترك مرة واحدة ===== */}
-      <div className="shrink-0 rounded-2xl text-white px-4 py-3 flex flex-wrap items-center gap-4 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
+      <div className="shrink-0 rounded-2xl text-white px-4 py-2 flex flex-wrap items-center gap-4 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
         <div>
           <div className="text-[11px] font-bold" style={{ color: '#c9a227' }}>{ar ? 'الإجمالي العام — كل الحاويات (المشترك مرة واحدة)' : 'Grand Total — all containers (shared counted once)'}</div>
-          <div className="text-3xl font-black leading-tight">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
+          <div className="text-2xl font-black leading-tight">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
         </div>
         <div className="text-[11px] text-slate-300 max-w-[210px] leading-relaxed hidden xl:block">
           {ar ? 'الحاوية المشتركة (مثل إنستاباي) تُحسب مرة واحدة في الإجمالي، مهما ارتبطت بعدة خزن.' : 'A shared container is counted once in the total, however many boxes link to it.'}
@@ -1393,9 +1402,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             { key: 'bank', label: ar ? 'بنكي' : 'Bank', val: typeGroups.bank, bg: 'linear-gradient(135deg,#1d4ed8,#38bdf8)' },
             { key: 'wallet', label: ar ? 'محافظ' : 'Wallets', val: typeGroups.wallet, bg: 'linear-gradient(135deg,#7e22ce,#c084fc)' }
           ].map((t) => (
-            <div key={t.key} className="rounded-xl px-3 py-2 min-w-[170px] border border-white/25" style={{ background: t.bg }}>
+            <div key={t.key} className="rounded-xl px-3 py-1 min-w-[150px] border border-white/25" style={{ background: t.bg }}>
               <div className="flex justify-between text-[11px] font-bold"><span>{t.label}</span><span>{typePct(t.val).toFixed(1)}%</span></div>
-              <div className="text-lg font-black leading-tight">{fmtMoney(t.val, totals?.totals_currency || cur)}</div>
+              <div className="text-base font-black leading-tight">{fmtMoney(t.val, totals?.totals_currency || cur)}</div>
               <div className="h-1.5 rounded-full bg-white/30 overflow-hidden mt-1"><div className="h-full bg-white rounded-full" style={{ width: `${Math.min(100, typePct(t.val))}%` }} /></div>
             </div>
           ))}
@@ -1406,40 +1415,47 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/50 text-center"><b style={{ color: '#c9a227' }}>{sharedContainers.length}</b> {ar ? 'مشترك' : 'shared'}</span>
         </div>
       </div>
-      {/* ===== شريط أسعار الصرف — مخزّنة فقط، والتعديل اليدوي بنفس قواعد الدفعات ===== */}
-      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 text-xs">
+      {/* ===== شريط أسعار الصرف — صف واحد مضغوط: السعر المخزّن فقط.
+          التفاصيل (المصدر/العمر) في التلميح، وقواعد التعديل اليدوي في
+          نافذة التعديل نفسها — عشان الصفحة تدخل في شاشة واحدة بلا سكرول. ===== */}
+      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-extrabold text-sm">{ar ? 'أسعار الصرف' : 'Exchange Rates'}</span>
-          <span className="text-[11px] font-bold text-slate-500">{ar ? `مقابل العملة الأساسية (${fxBase || cur}) — الأسعار المخزّنة فقط` : `vs base currency (${fxBase || cur}) — stored rates only`}</span>
-          <button onClick={doRefreshFx} disabled={fxRefreshing} className="ms-auto px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">
-            {fxRefreshing ? (ar ? 'جارٍ التحديث…' : 'Refreshing…') : (ar ? '↻ تحديث الأسعار' : '↻ Refresh rates')}
-          </button>
-        </div>
-        <div className="flex flex-wrap gap-2 mt-2">
+          <span className="text-[11px] font-bold text-slate-500">{ar ? `مقابل ${fxBase || cur} — مخزّنة فقط` : `vs ${fxBase || cur} — stored only`}</span>
+          {totals && totals.fx_unconverted_container_ids.length > 0 && (
+            <span
+              className="font-bold text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300 rounded-full px-2 py-0.5"
+              title={ar ? `${totals.fx_unconverted_container_ids.length} حاوية بعملة أجنبية بلا سعر صرف مخزّن — إجماليها بالعملة الأساسية غير محسوب بدقة، حدّث الأسعار أولًا.` : `${totals.fx_unconverted_container_ids.length} foreign-currency containers have no stored FX rate — their base-currency total is not exact, refresh rates first.`}
+            >
+              {ar ? `⚠ ${totals.fx_unconverted_container_ids.length} بلا سعر صرف` : `⚠ ${totals.fx_unconverted_container_ids.length} no FX rate`}
+            </span>
+          )}
           {fxRates.map((r) => (
-            <div key={r.from} className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className="font-extrabold text-[13px]">1 {r.from} = {r.rate !== null ? Number(r.rate).toFixed(4) : '—'} {r.to}</span>
+            <div
+              key={r.from}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2 py-1 flex items-center gap-x-1.5"
+              title={r.unknown ? (ar ? 'لا يوجد سعر مخزّن' : 'No stored rate') : `${r.source}${r.isManual ? (ar ? ' • يدوي' : ' • manual') : ''}${r.fetchedAt ? (r.staleHours !== null ? (ar ? ` • منذ ${r.staleHours} ساعة` : ` • ${r.staleHours}h ago`) : ` • ${r.fetchedAt}`) : ''}`}
+            >
+              <span className="font-extrabold text-[13px]">{r.from} {r.rate !== null ? Number(r.rate).toFixed(4) : '—'}</span>
               {r.unknown ? (
                 <span className="font-bold text-rose-600">{ar ? 'لا يوجد سعر مخزّن' : 'No stored rate'}</span>
-              ) : (
-                <>
-                  <span className="text-slate-500 font-bold">{r.source}{r.isManual ? (ar ? ' • يدوي' : ' • manual') : ''}</span>
-                  {r.fetchedAt && <span className="text-slate-500">{r.staleHours !== null ? (ar ? `منذ ${r.staleHours} ساعة` : `${r.staleHours}h ago`) : r.fetchedAt}</span>}
-                  {r.stale && <span className="font-extrabold text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300 rounded-full px-2 py-0.5">{ar ? '⚠ قديم — أكثر من 24 ساعة' : '⚠ Stale — over 24h'}</span>}
-                </>
-              )}
-              <button onClick={() => setFxEdit({ from: r.from, rate: r.rate !== null ? String(r.rate) : '', lastKnown: r.rate })} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border font-bold flex items-center gap-1">
+              ) : r.stale ? (
+                <span className="font-extrabold text-amber-700" title={ar ? 'قديم — أكثر من 24 ساعة' : 'Stale — over 24h'}>⚠</span>
+              ) : null}
+              <button onClick={() => setFxEdit({ from: r.from, rate: r.rate !== null ? String(r.rate) : '', lastKnown: r.rate })} className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border font-bold flex items-center gap-1">
                 <Pencil className="w-3 h-3" /> {ar ? 'تعديل' : 'Edit'}
               </button>
             </div>
           ))}
           {fxRates.length === 0 && <span className="text-slate-500">{ar ? 'لا توجد عملات أجنبية مفعّلة، أو تعذر تحميل الأسعار المخزّنة.' : 'No foreign currencies enabled, or stored rates could not be loaded.'}</span>}
+          <button onClick={doRefreshFx} disabled={fxRefreshing} className="ms-auto px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">
+            {fxRefreshing ? (ar ? 'جارٍ التحديث…' : 'Refreshing…') : (ar ? '↻ تحديث الأسعار' : '↻ Refresh rates')}
+          </button>
         </div>
-        <p className="text-[11px] text-slate-400 mt-1.5">{ar ? 'التعديل اليدوي يتطلب صلاحية «تعديل سعر الصرف»، ويُقبل فقط ضمن نطاق معقول من آخر سعر معروف (0.2× إلى 5×)، ويُحفظ كمعدل يدوي — ولا يغيّر أي دفعة قديمة.' : 'Manual edits need the FX-override permission, are accepted only within 0.2×–5× of the last known rate, and never change old payments.'}</p>
       </div>
 
       {/* ===== اللقطة التاريخية — أرصدة لحظة سابقة من سجل الحركات (قراءة فقط) ===== */}
-      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 text-xs">
+      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-extrabold text-sm">{ar ? 'لقطة تاريخية' : 'Historical Snapshot'}</span>
           <span className="text-[11px] font-bold text-slate-500">{ar ? 'أرصدة لحظة سابقة من سجل الحركات — قراءة فقط، وليست الأرصدة الحالية' : 'Balances at a past moment, from the movement history — read-only, not current balances'}</span>
@@ -1456,6 +1472,16 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           </button>
           {snapshot && (
             <button onClick={() => { setSnapshot(null); setSnapshotAt(''); }} className="px-2.5 py-1.5 rounded border font-bold">{ar ? 'مسح' : 'Clear'}</button>
+          )}
+          {/* Per-currency totals live in this row now (was a separate row) — currencies are never mixed. */}
+          {(totals?.by_currency?.length ?? 0) > 1 && (
+            <span className="ms-auto flex flex-wrap gap-2">
+              {totals!.by_currency.map((c) => (
+                <span key={c.currency} className="bg-slate-50 dark:bg-slate-800/60 rounded-lg border px-2 py-0.5 font-bold text-slate-600 dark:text-slate-300">
+                  {ar ? `إجمالي ${c.currency}: ` : `Total ${c.currency}: `}<span className="text-slate-900 dark:text-white">{fmtMoney(c.total, c.currency)}</span>
+                </span>
+              ))}
+            </span>
           )}
         </div>
         {snapshot && (
@@ -1495,22 +1521,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         )}
       </div>
 
-      {/* With more than one currency the per-currency totals stay visible
-          as small chips — currencies are never mixed. */}
-      {(totals?.by_currency?.length ?? 0) > 1 && (
-        <div className="flex flex-wrap gap-2 text-xs shrink-0">
-          {totals!.by_currency.map((c) => (
-            <div key={c.currency} className="bg-white dark:bg-slate-900 rounded-xl border px-3 py-1.5 font-bold text-slate-600 dark:text-slate-300">
-              {ar ? `إجمالي ${c.currency}: ` : `Total ${c.currency}: `}<span className="text-slate-900 dark:text-white">{fmtMoney(c.total, c.currency)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      {totals && totals.fx_unconverted_container_ids.length > 0 && (
-        <div className="p-2.5 rounded-lg text-xs font-semibold bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200">
-          {ar ? `تنبيه: ${totals.fx_unconverted_container_ids.length} حاوية بعملة أجنبية بلا سعر صرف مخزّن — إجماليها بالعملة الأساسية غير محسوب بدقة، حدّث الأسعار أولًا.` : `Warning: ${totals.fx_unconverted_container_ids.length} foreign-currency containers have no stored FX rate.`}
-        </div>
-      )}
+      {/* The no-FX-rate warning now lives as a compact badge in the FX strip above. */}
 
       {/* ===== دمج ب: قايمة بنكية للخزن | خريطة مصغّرة + آخر الحركات ===== */}
       <div className="flex-1 min-h-0 grid lg:grid-cols-[1.55fr_1fr] gap-2.5">
@@ -1535,14 +1546,14 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 const bt = totals?.by_box.find((x) => x.box_id === b.id);
                 const typeLabel = b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box');
                 return (
-                  <button key={b.id} onClick={() => setBoxDetail(b)} className={`text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3.5 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow ${b.is_active === 0 ? 'opacity-55' : ''}`}>
-                    <span className="w-14 h-14 rounded-2xl flex items-center justify-center" style={{ background: theme.bg, color: theme.fg }}>{boxBigIcon(b)}</span>
+                  <button key={b.id} onClick={() => setBoxDetail(b)} className={`text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow ${b.is_active === 0 ? 'opacity-55' : ''}`}>
+                    <span className="w-11 h-11 rounded-2xl flex items-center justify-center" style={{ background: theme.bg, color: theme.fg }}>{boxBigIcon(b)}</span>
                     <span className="block mt-2 font-extrabold text-sm truncate">{ar ? b.name_ar : b.name_en}</span>
                     <span className="block text-[11px] text-slate-500 font-bold truncate">{b.code} • {typeLabel}{b.department ? ` • ${DEPT_AR[b.department] || b.department}` : ''}</span>
                     <span className="block mt-1.5 text-xl font-black font-mono leading-tight text-slate-900 dark:text-white">
                       {boxTotalText(b.id)}
                     </span>
-                    {bt && bt.totals_by_currency.length > 1 && (
+                    {bt && bt.totals_by_currency.some((t) => t.currency !== (totals?.totals_currency || cur) && Math.abs(t.total) > 0.005) && (
                       <span className="block text-[11px] font-bold text-slate-500">{ar ? 'بالعملة الأساسية: ' : 'In base currency: '}{fmtMoney(bt.total_base, totals?.totals_currency || cur)}</span>
                     )}
                     <span className="flex items-center gap-1.5 mt-2">
@@ -1573,7 +1584,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 const isSwap = t.tx_type === 'TRANSFER_IN' || t.tx_type === 'TRANSFER_OUT';
                 const isIn = t.signed_amount >= 0;
                 return (
-                  <div key={t.id} className="flex-1 min-h-[52px] flex items-center gap-3 px-1 py-0.5 border-b border-slate-100 dark:border-slate-800 last:border-b-0">
+                  <div key={t.id} className="flex-1 min-h-[48px] flex items-center gap-3 px-1 py-0.5 border-b border-slate-100 dark:border-slate-800 last:border-b-0">
                     <span className={`w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-base font-black ${isSwap ? 'bg-sky-100 text-sky-700 dark:bg-sky-950' : isIn ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950' : 'bg-rose-100 text-rose-700 dark:bg-rose-950'}`}>
                       {isSwap ? '⇄' : isIn ? '↓' : '↑'}
                     </span>
