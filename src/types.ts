@@ -58,6 +58,7 @@ export type RouteKey =
   | 'calendar'
   | 'reservations'
   | 'frontdesk'
+  | 'shifts'
   | 'rooming'
   | 'rooms'
   | 'guests'
