@@ -640,7 +640,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
           method: 'POST', idempotent: true,
-          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, notes: '', orderId: creditPayModal.order?.id })
+          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', notes: '', orderId: creditPayModal.order?.id })
         });
       }
       if (!res) throw new Error('No payment recorded');
@@ -715,7 +715,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
           `/api/fb/orders/${orderPayModal.order.id}/pay`,
-          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method }) }
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '' }) }
         );
       }
       if (!res) throw new Error('No payment recorded');
@@ -777,7 +777,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         const one = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
           `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
-          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, allocations: sliceFor(t.amount) }) }
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', allocations: sliceFor(t.amount) }) }
         );
         allAllocations.push(...one.allocations);
         res = one;
@@ -1289,7 +1289,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
           method: 'POST', idempotent: true,
-          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, orderId: staffPayModal.order?.id })
+          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', orderId: staffPayModal.order?.id })
         });
       }
       if (!res) throw new Error('No payment recorded');
