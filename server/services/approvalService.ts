@@ -8,6 +8,7 @@ import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
 import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
 import { cancelStay } from './reservationService.ts';
+import { createFbOrder } from './fbOrderService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -407,6 +408,22 @@ export function decideApprovalRequest(
         messageAr: `تم اعتماد خصم استثنائي بقيمة ${exec.discountAmount ?? reqRow.amount} ${reqRow.currency} على الحجز ${bk.booking_number} — السبب: ${reqRow.reason}`,
         reason: params.reason || '',
         after: { discountAmount: exec.discountAmount ?? reqRow.amount }
+      });
+    }
+  } else if (reqRow.operation_type === 'FB_ORDER_DISCOUNT') {
+    const exec = executionResult as { orderId?: number; orderNumber?: string; totalAmount?: number; discountAmount?: number };
+    if (exec.orderId) {
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'FB_ORDER_DISCOUNT_APPROVED',
+        entityType: 'FB_ORDER',
+        entityId: exec.orderId,
+        entityLabel: exec.orderNumber || '',
+        messageAr: `تم اعتماد طلب بوفيه ${exec.orderNumber || ''} بخصم ${exec.discountAmount ?? reqRow.amount} ${reqRow.currency} (أكثر من 10%) — الإجمالي بعد الخصم ${exec.totalAmount ?? ''} — السبب: ${reqRow.reason}`,
+        reason: params.reason || '',
+        after: { orderId: exec.orderId, orderNumber: exec.orderNumber, totalAmount: exec.totalAmount, discountAmount: exec.discountAmount ?? reqRow.amount }
       });
     }
   } else if (reqRow.operation_type === 'BOOKING_CANCEL_FEE') {
@@ -918,6 +935,26 @@ function executeApprovedOperation(
     });
 
     return { exchangeId: exchange.id, voucherNumber: exchange.exchange_number, journalEntryId: exec.journalEntryId };
+  }
+
+  // P2-2 (Track 2) — a >10% discount order submitted as a draft: the
+  // manager's approval CREATES the order here, with exactly the same
+  // createFbOrder the route uses (same pricing, stock deduction,
+  // journal, folio charge, cash move) — nothing was deducted or
+  // posted when the cashier submitted the draft. Re-validated fresh
+  // at approval time: a guest who checked out since, stock that ran
+  // out, or a credit limit since breached all refuse here instead of
+  // posting a stale order.
+  if (reqRow.operation_type === 'FB_ORDER_DISCOUNT') {
+    const draft = (payload.draft || {}) as Record<string, unknown>;
+    const result = createFbOrder(db, propertyId, approver, draft);
+    return {
+      orderId: result.body.orderId,
+      orderNumber: result.body.orderNumber,
+      totalAmount: result.body.totalAmount,
+      discountAmount: reqRow.amount,
+      requestedBy: reqRow.requested_by
+    };
   }
 
   return { approved: true };
