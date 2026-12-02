@@ -72,6 +72,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   calendar: CalendarDays,
   reservations: BookOpen,
   frontdesk: DoorOpen,
+  shifts: Clock3,
   rooming: LayoutGrid,
   rooms: BedDouble,
   guests: Users,
