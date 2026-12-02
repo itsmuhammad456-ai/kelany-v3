@@ -166,7 +166,65 @@ function storeRate(
   ).run(propertyId, from.toUpperCase(), to.toUpperCase(), rate, source, fetchedAt);
 }
 
-function rateAgeHours(fetchedAt: string): number {
+/**
+ * Store a manually entered rate (Cash page FX edit). Manual rows are
+ * marked is_manual=1 / source MANUAL so they are distinguishable from
+ * live-fetched rates; later live refreshes append new rows and the
+ * latest row wins, so a manual rate never silently rewrites history.
+ */
+export function storeManualRate(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string,
+  rate: number,
+  userId?: number
+): { rate: number; source: string; fetchedAt: string } {
+  const fetchedAt = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at, is_manual, updated_by)
+     VALUES (?, ?, ?, ?, 'MANUAL', ?, 1, ?)`
+  ).run(propertyId, from.toUpperCase(), to.toUpperCase(), rate, fetchedAt, userId ?? null);
+  return { rate, source: 'MANUAL', fetchedAt };
+}
+
+/**
+ * Latest stored rate row (direct, then inverted reverse row) with its
+ * manual flag — the Cash page FX strip reads stored rates only, so it
+ * never triggers a live fetch just by opening the page.
+ */
+export function getStoredRateDetail(
+  db: DatabaseSync,
+  propertyId: number,
+  from: string,
+  to: string
+): { rate: number; source: string; fetchedAt: string; isManual: boolean } | null {
+  const row = db
+    .prepare(
+      `SELECT rate, source, fetched_at, is_manual FROM exchange_rates
+       WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, from.toUpperCase(), to.toUpperCase()) as
+    | { rate: number; source: string; fetched_at: string; is_manual: number }
+    | undefined;
+  if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at, isManual: row.is_manual === 1 };
+  const reverse = db
+    .prepare(
+      `SELECT rate, source, fetched_at, is_manual FROM exchange_rates
+       WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, to.toUpperCase(), from.toUpperCase()) as
+    | { rate: number; source: string; fetched_at: string; is_manual: number }
+    | undefined;
+  if (reverse && Number(reverse.rate) > 0) {
+    return { rate: 1 / Number(reverse.rate), source: `${reverse.source} (inverted)`, fetchedAt: reverse.fetched_at, isManual: reverse.is_manual === 1 };
+  }
+  return null;
+}
+
+export function rateAgeHours(fetchedAt: string): number {
   // Timestamps arrive in two shapes: ISO with a zone ('...T17:45:22.224Z')
   // from live fetches, and SQLite 'YYYY-MM-DD HH:MM:SS' from older rows.
   // The old code blindly appended 'Z', which made ISO timestamps invalid
