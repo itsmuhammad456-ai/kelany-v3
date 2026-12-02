@@ -271,11 +271,22 @@ test('2. Independent room check-in/out, stay modification, F&B recipe stock dedu
   });
   assert.equal(turRes.status, 201);
 
-  // Check out Stay 1 -> Room becomes DIRTY and Housekeeping task is auto-created
-  const coRes = await api(`/api/reservations/stays/${stays[0].id}/check-out`, {
+  // Check out Stay 1 -> Track 1 P0: a guest with a balance due (room +
+  // F&B + laundry + tour charges, nothing paid) CANNOT check out as a
+  // receptionist — 409 naming the due. A manager override with a reason
+  // checks out, the room becomes DIRTY and a Housekeeping task is created.
+  const coRefused = await api(`/api/reservations/stays/${stays[0].id}/check-out`, {
     method: 'POST',
     token: recToken,
     body: {}
+  });
+  assert.equal(coRefused.status, 409);
+  assert.equal(coRefused.json.error, 'CHECKOUT_BALANCE_DUE');
+  const mgrToken = await loginAs('manager');
+  const coRes = await api(`/api/reservations/stays/${stays[0].id}/check-out`, {
+    method: 'POST',
+    token: mgrToken,
+    body: { forceWithBalance: true, overrideReason: 'E2E test: manager override for checkout with balance' }
   });
   assert.equal(coRes.status, 200);
   assert.equal(coRes.json.roomStatus, 'DIRTY');
