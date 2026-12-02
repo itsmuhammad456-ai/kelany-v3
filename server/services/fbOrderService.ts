@@ -12,7 +12,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { getDb } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
-import { assertCashBoxBaseCurrency, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
 import { ReservationError } from './reservationService.ts';
 import { getBaseCurrency, getStoredRate } from './fxService.ts';
 import { recordStockMovement } from './inventoryService.ts';
@@ -404,7 +404,7 @@ export function createFbOrder(
   // lines are added only when they are positive, and when the order
   // is entirely free (no stocked cost either) there is simply no
   // journal entry — the stock deduction below still happens.
-  const jeLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
+  const jeLines: JournalLineInput[] = [];
   if (totalAmount > 0) {
     jeLines.push({
       accountId: debitAccountId,
@@ -416,7 +416,7 @@ export function createFbOrder(
     });
   }
   if (netSub > 0) {
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}` });
+    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}`, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') });
   }
   if (taxAmount > 0) {
     jeLines.push({ accountId: getAccountIdByRole(db, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
@@ -426,7 +426,7 @@ export function createFbOrder(
   // expensed at external purchase time — posting it here too would
   // double-count it.
   if (stockedCost > 0) {
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${orderNumber}`, partyType: '', partyId: null });
+    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${orderNumber}`, partyType: '', partyId: null, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') });
     jeLines.push({ accountId: getAccountIdByRole(db, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${orderNumber}`, partyType: '', partyId: null });
   }
 
