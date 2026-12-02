@@ -190,6 +190,22 @@ const kindIcon = (kind: string) => {
   return <Banknote className="w-4 h-4 text-emerald-500" />;
 };
 
+// Big icon + colors for the box-popup container cards (one color per kind).
+const kindTheme = (kind: string): { bg: string; fg: string; bar: string } => {
+  if (kind === 'INSTAPAY' || kind === 'WALLET') return { bg: '#ede9fe', fg: '#7c3aed', bar: '#8b5cf6' };
+  if (kind === 'BANK') return { bg: '#e0f2fe', fg: '#0284c7', bar: '#38bdf8' };
+  if (kind === 'FAWRY') return { bg: '#fef3c7', fg: '#d97706', bar: '#f59e0b' };
+  if (kind === 'POS_SETTLEMENT') return { bg: '#f1f5f9', fg: '#475569', bar: '#94a3b8' };
+  return { bg: '#d1fae5', fg: '#059669', bar: '#10b981' };
+};
+
+const kindBigIcon = (kind: string) => {
+  if (kind === 'INSTAPAY' || kind === 'WALLET') return <Smartphone className="w-6 h-6" />;
+  if (kind === 'BANK') return <Landmark className="w-6 h-6" />;
+  if (kind === 'FAWRY') return <CreditCard className="w-6 h-6" />;
+  return <Banknote className="w-6 h-6" />;
+};
+
 export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
   property,
@@ -932,40 +948,105 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         </div>
       </div>
 
-      {/* --- Box detail popup: its containers + movements + actions --- */}
+      {/* --- Box detail popup: hero total + container icon cards + actions --- */}
       {boxDetail && (
         <ModalShell title={`${boxDetail.code} — ${ar ? boxDetail.name_ar : boxDetail.name_en}`} onClose={() => setBoxDetail(null)} wide>
-          <div className="grid grid-cols-2 gap-2">
-            <div><span className="text-slate-500">{ar ? 'العملة: ' : 'Currency: '}</span><strong>{boxDetail.currency}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'الحساب المحاسبي: ' : 'GL account: '}</span><strong>{boxDetail.account_code} — {boxDetail.account_name_ar}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'إجمالي الخزنة (من حاوياتها): ' : 'Box total (from its containers): '}</span><strong className="text-emerald-600">{detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}</strong></div>
-            <div><span className="text-slate-500">{ar ? 'معلق غير معتمد: ' : 'Pending: '}</span><strong className="text-amber-600">{fmtMoney(boxDetail.pending_amount, cur)}</strong></div>
-          </div>
-          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'حاويات الخزنة' : 'Box Containers'}</h4>
-          {boxContainers(boxDetail.id).length === 0 && <p className="text-slate-500">{ar ? 'لا توجد حاويات بعد' : 'No containers yet'}</p>}
-          {boxContainers(boxDetail.id).map((c) => (
-            <div key={c.id} className="flex justify-between items-center gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
-              <button onClick={() => { setBoxDetail(null); setContainerDetail(c); }} className="font-bold hover:underline text-start flex items-center gap-1.5">
-                {kindIcon(c.kind)} {ar ? c.name_ar : c.name_en} <span className="text-slate-400 font-normal">({c.code} • {c.currency})</span>
-                {c.is_shared === 1 && <span className="text-violet-600 font-normal">• {ar ? 'مشترك' : 'shared'}</span>}
-              </button>
-              <span className="font-mono font-bold">{fmtMoney(c.balance, c.currency)}</span>
+          {/* Hero: box identity + big total */}
+          <div className="rounded-2xl text-white px-4 py-3.5 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0" style={{ background: '#c9a227' }}>
+                  {boxDetail.box_type === 'BANK' ? <Landmark className="w-6 h-6 text-white" /> : boxDetail.box_type === 'POS_SETTLEMENT' ? <CreditCard className="w-6 h-6 text-white" /> : <Banknote className="w-6 h-6 text-white" />}
+                </div>
+                <div>
+                  <div className="text-base font-black leading-tight">{ar ? boxDetail.name_ar : boxDetail.name_en}</div>
+                  <div className="text-[11px] text-white/70 font-bold">{boxDetail.code} • {boxDetail.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : boxDetail.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box')} • {boxDetail.currency}{boxDetail.department ? ` • ${DEPT_AR[boxDetail.department] || boxDetail.department}` : ''}</div>
+                </div>
+              </div>
+              <div className="text-end">
+                <div className="text-[11px] font-bold text-white/70">{ar ? 'إجمالي الخزنة' : 'Box total'}</div>
+                <div className="text-2xl font-black leading-tight" style={{ color: '#c9a227' }}>
+                  {detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}
+                </div>
+                {detailBoxTotals && detailBoxTotals.totals_by_currency.length > 1 && (
+                  <div className="text-[11px] font-bold text-white/70">{ar ? 'بالعملة الأساسية: ' : 'In base currency: '}{fmtMoney(detailBoxTotals.total_base, cur)}</div>
+                )}
+              </div>
             </div>
-          ))}
-          <div className="flex gap-2 flex-wrap">
-            <button
-              onClick={() => { setBoxDetail(null); setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: boxDetail.currency, openingBalance: '0', boxIds: [boxDetail.id] }); }}
-              className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
-            >
-              <Plus className="w-3.5 h-3.5" /> {ar ? 'أضف حاوية لهذه الخزنة' : 'Add container to this box'}
-            </button>
-            <button
-              onClick={() => { setBoxDetail(null); setRecModal({ boxId: String(boxDetail.id), type: boxDetail.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '' }); }}
-              className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold flex items-center gap-1"
-            >
-              <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزنة' : 'Count / reconcile this box'}
-            </button>
+            <div className="flex flex-wrap gap-1.5 mt-2.5 text-[11px] font-bold">
+              <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20">{boxContainers(boxDetail.id).length} {ar ? 'حاوية' : 'containers'}</span>
+              <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20">{ar ? 'الحساب المحاسبي: ' : 'GL: '}{boxDetail.account_code}</span>
+              {boxDetail.pending_amount > 0 && <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-200">{ar ? '⏳ معلق غير معتمد: ' : '⏳ Pending: '}{fmtMoney(boxDetail.pending_amount, cur)}</span>}
+              {boxContainers(boxDetail.id).some((c) => c.is_shared === 1) && <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/60" style={{ color: '#c9a227' }}>{ar ? 'فيها حاوية مشتركة' : 'Has a shared container'}</span>}
+            </div>
           </div>
+
+          {/* Containers as icon cards — click any card for its details */}
+          <h4 className="font-extrabold text-sm">{ar ? 'حاويات الخزنة — اضغط أي حاوية لفتح تفاصيلها' : 'Box Containers — tap any container for its details'}</h4>
+          {boxContainers(boxDetail.id).length === 0 && (
+            <div className="rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 px-4 py-6 text-center">
+              <Wallet className="w-8 h-8 mx-auto text-slate-400" />
+              <p className="text-slate-500 font-bold mt-2">{ar ? 'لا توجد حاويات في هذه الخزنة بعد' : 'No containers in this box yet'}</p>
+              <button
+                onClick={() => { setBoxDetail(null); setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: boxDetail.currency, openingBalance: '0', boxIds: [boxDetail.id] }); }}
+                className="mt-3 px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold inline-flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> {ar ? 'أضف أول حاوية' : 'Add the first container'}
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {boxContainers(boxDetail.id).map((c) => {
+              const theme = kindTheme(c.kind);
+              const share = detailBoxTotals && detailBoxTotals.total_base > 0 ? Math.round((c.balance_base / detailBoxTotals.total_base) * 100) : 0;
+              const isPrimary = (c.boxes || []).some((b) => b.box_id === boxDetail.id && b.is_primary === 1);
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => { setBoxDetail(null); setContainerDetail(c); }}
+                  className="text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-11 h-11 rounded-full flex items-center justify-center shrink-0" style={{ background: theme.bg, color: theme.fg }}>
+                      {kindBigIcon(c.kind)}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-sm truncate">{ar ? c.name_ar : c.name_en}</div>
+                      <div className="text-[11px] text-slate-500 font-bold truncate">{KIND_AR[c.kind] || c.kind}{c.provider && (PROVIDER_AR[c.provider] || c.provider) !== (KIND_AR[c.kind] || c.kind) ? ` • ${PROVIDER_AR[c.provider] || c.provider}` : ''} • {c.code}</div>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xl font-black leading-tight">{fmtMoney(c.balance, c.currency)}</div>
+                  {c.currency !== cur && <div className="text-[11px] font-bold text-slate-500">≈ {fmtMoney(c.balance_base, cur)}</div>}
+                  <div className="mt-2 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div className="h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, share))}%`, background: theme.bar }} />
+                  </div>
+                  <div className="flex items-center justify-between gap-1 mt-1.5">
+                    <span className="text-[11px] font-bold text-slate-500">{share}% {ar ? 'من الخزنة' : 'of the box'}</span>
+                    <span className="flex gap-1">
+                      {c.is_shared === 1 && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300">{ar ? 'مشترك' : 'shared'}</span>}
+                      {isPrimary && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">{ar ? 'أساسية' : 'primary'}</span>}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          {boxContainers(boxDetail.id).length > 0 && (
+            <div className="flex gap-2 flex-wrap">
+              <button
+                onClick={() => { setBoxDetail(null); setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: boxDetail.currency, openingBalance: '0', boxIds: [boxDetail.id] }); }}
+                className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> {ar ? 'أضف حاوية لهذه الخزنة' : 'Add container to this box'}
+              </button>
+              <button
+                onClick={() => { setBoxDetail(null); setRecModal({ boxId: String(boxDetail.id), type: boxDetail.box_type === 'BANK' ? 'BANK_STATEMENT' : 'CASH_COUNT', actual: '', ref: '', notes: '' }); }}
+                className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold flex items-center gap-1"
+              >
+                <Scale className="w-3.5 h-3.5" /> {ar ? 'جرد / مطابقة هذه الخزنة' : 'Count / reconcile this box'}
+              </button>
+            </div>
+          )}
           {/* كل إجراءات الخزنة جوّه نافذتها — مفيش خروج لبرّه */}
           <div className="flex gap-2 flex-wrap">
             <button
