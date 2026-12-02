@@ -1,7 +1,6 @@
 import React from 'react';
 import {
-  Eye, LogIn, LogOut, CreditCard, Edit3, Printer, XCircle,
-  BedDouble, Calendar, Users, Globe, Layers, Clock, PenLine, UtensilsCrossed
+  Eye, LogIn, LogOut, CreditCard, BedDouble, Calendar, Users, Globe, Layers, Clock, UtensilsCrossed, XCircle, ChevronLeft
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
@@ -105,7 +104,7 @@ export const BOOKING_STATUS_META: Record<string, { ar: string; en: string; cls: 
   CONFIRMED:   { ar: 'مؤكد',         en: 'Confirmed',   cls: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300' },
   PARTIAL_IN:  { ar: 'وصول جزئي',    en: 'Partial In',  cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
   CHECKED_IN:  { ar: 'مقيم',         en: 'Checked In',  cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' },
-  PARTIAL_OUT: { ar: 'مغادرة جزئية', en: 'Partial Out', cls: 'bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300' },
+  PARTIAL_OUT: { ar: 'مغادرة جزئية', en: 'Partial Out', cls: 'bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-300' },
   CHECKED_OUT: { ar: 'غادر',         en: 'Checked Out', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300' },
   CANCELLED:   { ar: 'ملغى',         en: 'Cancelled',   cls: 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300' },
   NO_SHOW:     { ar: 'لم يحضر',      en: 'No Show',     cls: 'bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300' },
@@ -144,15 +143,41 @@ interface BookingCardProps {
   onOpenBuffet?: (b: BookingRow) => void;
 }
 
+/**
+ * Booking card — Track 1 P1 redesign (D-6 / D-7 / D-8).
+ *
+ * The old card stacked ~10 bands (10–11px type, four competing accents,
+ * an internally-scrolling room list) so the Due — the one number a
+ * receptionist needs in 3 seconds — was the same size as the services
+ * footnote. The redesign keeps every money behaviour (P0: check-out
+ * block, FX warning, gateway / overpayment / rejected lines; pending
+ * never reduces Due) and subtracts everything else:
+ *
+ * - ONE primary action per card (the context's next step: Check-in, or
+ *   Check-out, or Pay when there is a due, else Details). Everything
+ *   else lives in the details drawer (pay / edit / amend / cancel /
+ *   print are one click away there).
+ * - Due is the single large number, with the booking currency code next
+ *   to it (P1-15); Total / Paid are small grey text underneath, not a
+ *   3-equal-column grid.
+ * - Half-day, services and buffet collapse into ONE quiet "extras" line;
+ *   the details live in the drawer.
+ * - No internal scroll: the room list shows at most 2 rows, then
+ *   "+N more rooms" opens the drawer. All cards share one height
+ *   (h-full + flex column), so the wall reads as a calm table.
+ */
 export const BookingCard: React.FC<BookingCardProps> = ({
   booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onOpenEdit, onOpenBuffet
 }) => {
   const ar = lang === 'ar';
   const perms = new Set(user.permissions);
   const canOperate = perms.has('frontdesk.operate');
-  const canEdit = perms.has('reservations.edit');
-  const canCancel = perms.has('reservations.cancel');
   const canPay = perms.has('payments.record');
+
+  // Amounts on this card are in the BOOKING's currency — format them
+  // with its code (P1-15), not the property currency: a USD booking in
+  // an EGP hotel used to show USD amounts with no "USD" label at all.
+  const cur = booking.currency || currency;
 
   const statusMeta = BOOKING_STATUS_META[booking.status] || BOOKING_STATUS_META.CONFIRMED;
   const activeStays = booking.stays.filter(s => s.status !== 'CANCELLED');
@@ -170,7 +195,6 @@ export const BookingCard: React.FC<BookingCardProps> = ({
 
   const firstConfirmedStay = booking.stays.find(s => s.status === 'CONFIRMED');
   const firstCheckedInStay = booking.stays.find(s => s.status === 'CHECKED_IN');
-  const primaryEditableStay = firstConfirmedStay || firstCheckedInStay || firstStay;
 
   const payIndicator =
     balanceDue <= 0.01 && totalAmount > 0
@@ -179,321 +203,224 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       ? { label: ar ? 'مدفوع جزئياً' : 'Partial', bar: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400' }
       : { label: ar ? 'غير مدفوع' : 'Unpaid', bar: 'bg-rose-500', text: 'text-rose-600 dark:text-rose-400' };
 
+  // One quiet "extras" line (D-7): half-day + services + buffet, each
+  // only when it exists. The buffet link opens the buffet card.
+  const extras: React.ReactNode[] = [];
+  if ((booking.financials.halfDayTotal || 0) > 0) {
+    extras.push(<span key="hd">{ar ? `نصف يوم +${fmtMoney(booking.financials.halfDayTotal || 0, cur)}` : `Half-day +${fmtMoney(booking.financials.halfDayTotal || 0, cur)}`}</span>);
+  }
+  const serviceItems = (booking.servicesSummary?.items || []).filter(i => i.count > 0);
+  const servicesTotal = booking.financials.servicesTotal ?? booking.servicesSummary?.total ?? 0;
+  if (serviceItems.length > 0 || servicesTotal > 0) {
+    extras.push(
+      <span key="sv">
+        {serviceItems.length > 0
+          ? serviceItems.map(i => `${ar ? i.labelAr : i.labelEn} ${i.count}`).join(' • ')
+          : (ar ? 'خدمات' : 'Services')}
+        {` • ${fmtMoney(servicesTotal, cur)}`}
+      </span>
+    );
+  }
+  if (booking.buffet && booking.buffet.total > 0) {
+    extras.push(
+      <button key="bf" onClick={() => onOpenBuffet?.(booking)} className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer">
+        <UtensilsCrossed className="w-3 h-3" />
+        {ar ? `بوفيه ${fmtMoney(booking.buffet.total, cur)}` : `Buffet ${fmtMoney(booking.buffet.total, cur)}`}
+        {booking.buffet.remaining > 0 && <span className="text-rose-600 dark:text-rose-400">({ar ? `متبقٍ ${fmtMoney(booking.buffet.remaining, cur)}` : `due ${fmtMoney(booking.buffet.remaining, cur)}`})</span>}
+      </button>
+    );
+  }
+
+  const roomRows = displayStays.slice(0, 2);
+  const extraRooms = displayStays.length - roomRows.length;
+
+  // D-6: one primary action — the context's next step. Everything else
+  // (pay / edit / amend / cancel / print) lives in the details drawer.
+  const primaryAction =
+    canOperate && firstConfirmedStay
+      ? { kind: 'checkin' as const, label: ar ? 'تسجيل وصول' : 'Check-in', cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <LogIn className="w-4 h-4" /> }
+      : canOperate && firstCheckedInStay
+      ? { kind: 'checkout' as const, label: ar ? 'تسجيل مغادرة' : 'Check-out', cls: 'bg-blue-600 hover:bg-blue-700 text-white', icon: <LogOut className="w-4 h-4" /> }
+      : canPay && balanceDue > 0.01 && booking.status !== 'CANCELLED'
+      ? { kind: 'pay' as const, label: ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`, cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <CreditCard className="w-4 h-4" /> }
+      : { kind: 'details' as const, label: ar ? 'التفاصيل' : 'Details', cls: 'bg-[#0d2a45] hover:bg-[#123a5e] text-white', icon: <Eye className="w-4 h-4" /> };
+
+  const runPrimary = () => {
+    if (primaryAction.kind === 'checkin' && firstConfirmedStay) onStayAction(booking, firstConfirmedStay, 'checkin');
+    else if (primaryAction.kind === 'checkout' && firstCheckedInStay) onStayAction(booking, firstCheckedInStay, 'checkout');
+    else if (primaryAction.kind === 'pay') onOpenPayment(booking);
+    else onOpenDetails(booking);
+  };
+
   return (
-    <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md hover:border-blue-300 dark:hover:border-blue-700 transition-all flex flex-col justify-between overflow-hidden">
-      {/* Top Header */}
-      <div className="p-3.5 pb-2.5 border-b border-slate-100 dark:border-slate-800/80">
+    <div className="h-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md hover:border-blue-300 dark:hover:border-blue-700 transition-all flex flex-col overflow-hidden">
+      {/* Header: guest + status */}
+      <div className="px-4 pt-3.5 pb-2.5">
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <button
-              onClick={() => onOpenDetails(booking)}
-              className="text-start font-bold text-sm text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 truncate block w-full cursor-pointer"
-            >
-              {booking.full_name_ar || booking.full_name}
-            </button>
-            <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-slate-500">
-              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">{booking.booking_number}</span>
-              {booking.phone && <span>• {booking.phone}</span>}
-            </div>
-          </div>
+          <button
+            onClick={() => onOpenDetails(booking)}
+            className="min-w-0 text-start font-bold text-[15px] leading-5 text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 truncate cursor-pointer"
+          >
+            {booking.full_name_ar || booking.full_name}
+          </button>
           <span className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-bold ${statusMeta.cls}`}>
             {ar ? statusMeta.ar : statusMeta.en}
           </span>
         </div>
-
-        {/* Suite pill: whole-suite booking vs individual rooms of a suite */}
-        {(booking.suite_mode === 'WHOLE' || booking.suite_mode === 'ROOMS') && (
-          <div className="flex flex-wrap items-center gap-1.5 mt-2">
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-[10px] font-bold text-violet-700 dark:text-violet-300">
-              <BedDouble className="w-3 h-3" />
-              {booking.suite_mode === 'WHOLE'
-                ? (ar ? `سويت كامل: ${booking.stays[0]?.suite_name_ar || ''}` : `Whole suite: ${booking.stays[0]?.suite_name_en || ''}`)
-                : (ar ? `غرفة من سويت: ${booking.stays[0]?.suite_name_ar || ''}` : `Room from suite: ${booking.stays[0]?.suite_name_en || ''}`)}
-            </span>
-          </div>
-        )}
-
-        {/* Source & Group pills */}
-        {(booking.source_name_ar || booking.group_code || (booking as any).channel_id) && (
-          <div className="flex flex-wrap items-center gap-1.5 mt-2">
-            {booking.source_name_ar && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] font-medium text-slate-600 dark:text-slate-300">
-                <Globe className="w-3 h-3" /> {ar ? booking.source_name_ar : (booking.source_name_en || booking.source_name_ar)}
-              </span>
-            )}
-            {/* Channel badge + collection mode: who collects the room rate */}
-            {(booking as any).channel_id && (
-              <>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                  <Globe className="w-3 h-3" /> {ar ? 'قناة' : 'Channel'}
-                </span>
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${(booking as any).collection_mode === 'CHANNEL_COLLECTED' ? 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300' : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'}`}>
-                  {(booking as any).collection_mode === 'CHANNEL_COLLECTED'
-                    ? (ar ? 'تحصيل القناة' : 'Channel collects')
-                    : (ar ? 'دفع في الفندق' : 'Pay at property')}
-                </span>
-              </>
-            )}
-            {booking.group_code && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-900/30 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
-                <Layers className="w-3 h-3" /> {booking.group_name || booking.group_code}
-              </span>
-            )}
-          </div>
-        )}
+        <div className="flex items-center gap-1.5 mt-0.5 text-xs text-slate-500">
+          <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">{booking.booking_number}</span>
+          {booking.phone && <span>• {booking.phone}</span>}
+        </div>
+        {/* One quiet meta line: source / group / suite / channel — only
+            when present, grey, never a row of coloured pills. */}
+        {(() => {
+          const bits: React.ReactNode[] = [];
+          if (booking.source_name_ar) bits.push(<span key="src" className="inline-flex items-center gap-1"><Globe className="w-3 h-3" />{ar ? booking.source_name_ar : (booking.source_name_en || booking.source_name_ar)}</span>);
+          if (booking.group_code) bits.push(<span key="grp" className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-300"><Layers className="w-3 h-3" />{booking.group_name || booking.group_code}</span>);
+          if ((booking.suite_mode === 'WHOLE' || booking.suite_mode === 'ROOMS') && booking.stays[0]?.suite_name_ar) {
+            bits.push(<span key="suite" className="inline-flex items-center gap-1"><BedDouble className="w-3 h-3" />{booking.suite_mode === 'WHOLE' ? (ar ? `سويت كامل: ${booking.stays[0].suite_name_ar}` : `Whole suite: ${booking.stays[0].suite_name_en || ''}`) : (ar ? `غرفة من سويت: ${booking.stays[0].suite_name_ar}` : `Room from suite: ${booking.stays[0].suite_name_en || ''}`)}</span>);
+          }
+          if ((booking as any).channel_id) bits.push(<span key="ch">{(booking as any).collection_mode === 'CHANNEL_COLLECTED' ? (ar ? 'تحصيل القناة' : 'Channel collects') : (ar ? 'دفع في الفندق' : 'Pay at property')}</span>);
+          if (bits.length === 0) return null;
+          return <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 dark:text-slate-400">{bits}</div>;
+        })()}
       </div>
 
-      {/* Middle: Room(s) & Dates */}
-      <div className="p-3.5 py-2.5 space-y-2 text-xs">
-        {booking.stays.length <= 1 && firstStay ? (
-          <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 rounded-xl px-2.5 py-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <BedDouble className="w-4 h-4 text-blue-500 shrink-0" />
-              <div className="truncate">
-                <span className="font-bold text-slate-800 dark:text-slate-100">#{firstStay.room_number}</span>
-                <span className="text-slate-500 mx-1">•</span>
-                <span className="text-slate-600 dark:text-slate-300">{ar ? firstStay.room_type_name_ar : (firstStay.room_type_name_en || firstStay.room_type_name_ar)}</span>
-                <span className="text-slate-500 mx-1">•</span>
-                <span className="font-bold text-emerald-600">{fmtMoney(firstStay.nightly_rate, currency)}{ar ? ' / ليلة' : ' / night'}</span>
-              </div>
-            </div>
-            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 shrink-0">
-              <Users className="w-3 h-3" /> {totalGuests}
-            </span>
-          </div>
-        ) : (
-          <div className="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-2 space-y-1">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300 px-1">
-              <span className="flex items-center gap-1"><BedDouble className="w-3.5 h-3.5 text-blue-500" /> {booking.stays.length} {ar ? 'غرف' : 'Rooms'}</span>
-              <span className="flex items-center gap-1"><Users className="w-3 h-3" /> {totalGuests} {ar ? 'نزلاء' : 'Guests'}</span>
-            </div>
-            <div className="space-y-1 max-h-20 overflow-y-auto">
-              {booking.stays.map(st => {
-                const sm = STAY_STATUS_META[st.status] || STAY_STATUS_META.CONFIRMED;
-                return (
-                  <div key={st.id} className="flex items-center justify-between text-[11px] bg-white dark:bg-slate-900 rounded-lg px-2 py-1 border border-slate-100 dark:border-slate-800">
-                    <span className="font-bold">#{st.room_number} <span className="font-normal text-slate-500">({st.room_type_name_ar} • {fmtMoney(st.nightly_rate, currency)}{ar ? '/ليلة' : '/night'})</span></span>
-                    <span className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Dates & Nights */}
-        {minIn && maxOut && (
-          <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 px-0.5">
-            <span className="flex items-center gap-1.5">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <span className="font-medium text-slate-700 dark:text-slate-300">{minIn}</span>
-              <span>→</span>
-              <span className="font-medium text-slate-700 dark:text-slate-300">{maxOut}</span>
-            </span>
-            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-300">
-              {totalNights} {ar ? 'ليالٍ' : 'N'}
-            </span>
-          </div>
-        )}
-
-        {/* Financial Summary & Progress */}
-        <div className="pt-1.5 space-y-1.5">
-          <div className="grid grid-cols-3 gap-1.5 text-center bg-slate-50 dark:bg-slate-800/40 rounded-xl p-2 border border-slate-100 dark:border-slate-800">
-            <div>
-              <div className="text-[10px] text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div>
-              <div className="font-bold text-slate-800 dark:text-slate-100 text-[11px]">{fmtMoney(totalAmount, currency)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-slate-500">{ar ? 'المدفوع' : 'Paid'}</div>
-              <div className="font-bold text-emerald-600 dark:text-emerald-400 text-[11px]">{fmtMoney(paidAmount, currency)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-slate-500">{ar ? 'المتبقي' : 'Due'}</div>
-              <div className={`font-bold text-[11px] ${balanceDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                {fmtMoney(balanceDue, currency)}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="flex-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-              <div className={`h-full rounded-full transition-all ${payIndicator.bar}`} style={{ width: `${paidPct}%` }} />
-            </div>
-            <span className={`text-[10px] font-bold shrink-0 ${payIndicator.text}`}>{payIndicator.label}</span>
-          </div>
-
-          {booking.financials.pendingApprovalAmount > 0 && (
-            <div className="flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 font-medium">
-              <Clock className="w-3 h-3" />
-              {ar ? `بانتظار موافقة: ${fmtMoney(booking.financials.pendingApprovalAmount, currency)}` : `Pending approval: ${fmtMoney(booking.financials.pendingApprovalAmount, currency)}`}
-            </div>
-          )}
-
-          {/* Track 1 P0 — money exceptions, each its own line, only when
-              it exists. Pending never reduces Due; gateway money is in
-              flight (not paid yet); overpayment is shown, never netted
-              silently; rejected money is not hidden. */}
-          {booking.financials.approvedAwaitingGateway > 0 && (
-            <div className="flex items-center gap-1 text-[10px] text-sky-600 dark:text-sky-400 font-medium">
-              <Clock className="w-3 h-3" />
-              {ar ? `بانتظار التسوية من البوابة: ${fmtMoney(booking.financials.approvedAwaitingGateway, currency)}` : `Awaiting gateway settlement: ${fmtMoney(booking.financials.approvedAwaitingGateway, currency)}`}
-            </div>
-          )}
-
-          {(booking.financials.overpayment || 0) > 0 && (
-            <div className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
-              <CreditCard className="w-3 h-3" />
-              {ar ? `مدفوع زيادة: ${fmtMoney(booking.financials.overpayment || 0, currency)}` : `Overpaid: ${fmtMoney(booking.financials.overpayment || 0, currency)}`}
-            </div>
-          )}
-
-          {booking.financials.rejectedAmount > 0 && (
-            <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-              <XCircle className="w-3 h-3" />
-              {ar ? `مدفوعات مرفوضة: ${fmtMoney(booking.financials.rejectedAmount, currency)}` : `Rejected payments: ${fmtMoney(booking.financials.rejectedAmount, currency)}`}
-            </div>
-          )}
-
-          {booking.financials.legacyFxUnknown && (
-            <div className="flex items-start gap-1 rounded-md bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 px-1.5 py-1 text-[10px] text-amber-700 dark:text-amber-300 font-bold">
-              <span>⚠</span>
-              <span>
-                {ar
-                  ? `لا يوجد سعر صرف لتحويل دفعة قديمة (${(booking.financials.legacyFxCurrencies || []).join('، ') || 'عملة أجنبية'}) — لم تُحتسب في المدفوع، والمتبقي قد يكون أعلى من الحقيقي`
-                  : `No exchange rate for a legacy payment (${(booking.financials.legacyFxCurrencies || []).join(', ') || 'foreign currency'}) — not counted in Paid, so Due may be overstated`}
-              </span>
-            </div>
-          )}
-
-          {(booking.financials.depositExpected || 0) > 0 && (
-            <div
-              className={`flex items-center gap-1 text-[10px] font-bold ${
-                booking.financials.depositStatus === 'PAID'
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
-              }`}
-            >
-              <Clock className="w-3 h-3" />
-              {ar
-                ? `العربون: ${fmtMoney(booking.financials.depositPaid || 0, currency)} / ${fmtMoney(booking.financials.depositExpected || 0, currency)}${booking.financials.depositStatus === 'PAID' ? ' — مدفوع' : ` — متبقٍ ${fmtMoney(booking.financials.depositRemaining || 0, currency)}`}`
-                : `Deposit: ${fmtMoney(booking.financials.depositPaid || 0, currency)} / ${fmtMoney(booking.financials.depositExpected || 0, currency)}${booking.financials.depositStatus === 'PAID' ? ' — paid' : ` — remaining ${fmtMoney(booking.financials.depositRemaining || 0, currency)}`}`}
-            </div>
-          )}
-
-          {/* Half-day badge — one small badge only */}
-          {((booking.financials.halfDayTotal || 0) > 0 || booking.half_day_mode) && booking.half_day_mode !== 'NONE' && (
-            <div className="flex items-center gap-1">
-              <span className="px-1.5 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
-                {ar
-                  ? `نصف يوم ${booking.half_day_mode === 'BEFORE' ? 'قبل الوصول' : booking.half_day_mode === 'AFTER' ? 'بعد المغادرة' : booking.half_day_mode === 'BOTH' ? 'قبل الوصول وبعد المغادرة' : ''}${(booking.financials.halfDayTotal || 0) > 0 ? ` +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : ''}`
-                  : `Half-day ${booking.half_day_mode === 'BEFORE' ? 'before arrival' : booking.half_day_mode === 'AFTER' ? 'after departure' : booking.half_day_mode === 'BOTH' ? 'before + after' : ''}${(booking.financials.halfDayTotal || 0) > 0 ? ` +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : ''}`}
-              </span>
-            </div>
-          )}
-          {((booking.financials.halfDayTotal || 0) > 0) && (!booking.half_day_mode || booking.half_day_mode === 'NONE') && (
-            <div className="flex items-center gap-1">
-              <span className="px-1.5 py-0.5 rounded-md bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
-                {ar ? `نصف يوم +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}` : `Half-day +${fmtMoney(booking.financials.halfDayTotal || 0, currency)}`}
-              </span>
-            </div>
-          )}
-
-          {/* Services — one line max */}
-          {(() => {
-            const items = (booking.servicesSummary?.items || []).filter(i => i.count > 0);
-            const servicesTotal = booking.financials.servicesTotal ?? booking.servicesSummary?.total ?? 0;
-            if (items.length === 0 && servicesTotal <= 0) return null;
-            const label = items.length > 0
-              ? items.map(i => `${ar ? i.labelAr : i.labelEn} ${i.count}`).join(' • ')
-              : (ar ? 'خدمات' : 'Services');
+      {/* Rooms + dates */}
+      <div className="px-4 pb-2 space-y-1.5">
+        <div className="space-y-1">
+          {roomRows.map(st => {
+            const sm = STAY_STATUS_META[st.status] || STAY_STATUS_META.CONFIRMED;
             return (
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate" title={label}>
-                {label} • {fmtMoney(servicesTotal, currency)}
+              <div key={st.id} className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-1.5 min-w-0 text-slate-700 dark:text-slate-200">
+                  <BedDouble className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="font-bold">#{st.room_number}</span>
+                  <span className="text-slate-500 truncate">{ar ? st.room_type_name_ar : (st.room_type_name_en || st.room_type_name_ar)}</span>
+                  <span className="text-slate-400 shrink-0">• {fmtMoney(st.nightly_rate, cur)}{ar ? '/ليلة' : '/night'}</span>
+                </span>
+                <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span>
               </div>
             );
-          })()}
-
-          {/* Buffet orders — the booking card says it has buffet orders
-              for X (buffet total + its remaining), with a button that
-              opens that booking's buffet card. */}
-          {(booking.buffet && booking.buffet.total > 0) && (
-            <button
-              onClick={() => onOpenBuffet?.(booking)}
-              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-[11px] font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
-            >
-              <span className="flex items-center gap-1.5 min-w-0">
-                <UtensilsCrossed className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">
-                  {ar ? `طلبات بوفيه: ${fmtMoney(booking.buffet.total, currency)}` : `Buffet orders: ${fmtMoney(booking.buffet.total, currency)}`}
-                  {booking.buffet.remaining > 0 && (
-                    <span className="text-red-600 dark:text-red-400"> • {ar ? `متبقي ${fmtMoney(booking.buffet.remaining, currency)}` : `due ${fmtMoney(booking.buffet.remaining, currency)}`}</span>
-                  )}
-                </span>
-              </span>
-              <span className="shrink-0 underline">{ar ? 'كارت البوفيه' : 'Buffet card'}</span>
+          })}
+          {extraRooms > 0 && (
+            <button onClick={() => onOpenDetails(booking)} className="flex items-center gap-1 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer">
+              <ChevronLeft className="w-3 h-3" />
+              {ar ? `+${extraRooms} غرف أخرى` : `+${extraRooms} more rooms`}
             </button>
           )}
+          {displayStays.length === 0 && (
+            <div className="text-xs text-slate-400">{ar ? 'لا توجد غرف' : 'No rooms'}</div>
+          )}
+        </div>
+        {minIn && maxOut && (
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span className="flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+              <span className="font-medium text-slate-700 dark:text-slate-300">{minIn} → {maxOut}</span>
+            </span>
+            <span className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1"><Users className="w-3.5 h-3.5 text-slate-400" />{totalGuests}</span>
+              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-300">{totalNights} {ar ? 'ليالٍ' : 'N'}</span>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Money hero (D-7): Due is the one large number; Total/Paid small grey. */}
+      <div className="px-4 pb-2">
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 px-3 py-2.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-500">{ar ? 'المتبقي' : 'Balance Due'}</span>
+            <span className={`text-xl font-black leading-none ${balanceDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+              {fmtMoney(balanceDue, cur)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between mt-1.5 text-[11px] text-slate-500">
+            <span>{ar ? 'الإجمالي' : 'Total'} <span className="font-bold text-slate-700 dark:text-slate-200">{fmtMoney(totalAmount, cur)}</span></span>
+            <span>{ar ? 'المدفوع' : 'Paid'} <span className="font-bold text-slate-700 dark:text-slate-200">{fmtMoney(paidAmount, cur)}</span></span>
+            <span className={`font-bold ${payIndicator.text}`}>{payIndicator.label}</span>
+          </div>
+          <div className="h-1 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden mt-2">
+            <div className={`h-full rounded-full ${payIndicator.bar}`} style={{ width: `${paidPct}%` }} />
+          </div>
         </div>
       </div>
 
-      {/* Bottom Quick Actions */}
-      <div className="px-3 py-2 bg-slate-50/80 dark:bg-slate-800/50 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1">
-        <div className="flex items-center gap-1">
+      {/* Exceptions — each its own line, ONLY when it exists (P0 kept).
+          Pending never reduces Due; gateway money is in flight (not paid
+          yet); overpayment is shown, never netted silently; rejected money
+          is not hidden; a legacy payment with no FX rate warns honestly. */}
+      <div className="px-4 pb-2 space-y-1">
+        {booking.financials.pendingApprovalAmount > 0 && (
+          <div className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+            <Clock className="w-3 h-3 shrink-0" />
+            {ar ? `بانتظار موافقة: ${fmtMoney(booking.financials.pendingApprovalAmount, cur)} — لا تقلل المتبقي` : `Pending approval: ${fmtMoney(booking.financials.pendingApprovalAmount, cur)} — does not reduce due`}
+          </div>
+        )}
+        {booking.financials.approvedAwaitingGateway > 0 && (
+          <div className="flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
+            <Clock className="w-3 h-3 shrink-0" />
+            {ar ? `بانتظار التسوية من البوابة: ${fmtMoney(booking.financials.approvedAwaitingGateway, cur)}` : `Awaiting gateway settlement: ${fmtMoney(booking.financials.approvedAwaitingGateway, cur)}`}
+          </div>
+        )}
+        {(booking.financials.overpayment || 0) > 0 && (
+          <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+            <CreditCard className="w-3 h-3 shrink-0" />
+            {ar ? `مدفوع زيادة: ${fmtMoney(booking.financials.overpayment || 0, cur)}` : `Overpaid: ${fmtMoney(booking.financials.overpayment || 0, cur)}`}
+          </div>
+        )}
+        {booking.financials.rejectedAmount > 0 && (
+          <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+            <XCircle className="w-3 h-3 shrink-0" />
+            {ar ? `مدفوعات مرفوضة: ${fmtMoney(booking.financials.rejectedAmount, cur)}` : `Rejected payments: ${fmtMoney(booking.financials.rejectedAmount, cur)}`}
+          </div>
+        )}
+        {(booking.financials.depositExpected || 0) > 0 && booking.financials.depositStatus !== 'PAID' && (
+          <div className="flex items-center gap-1 text-[11px] font-bold text-amber-600 dark:text-amber-400">
+            <Clock className="w-3 h-3 shrink-0" />
+            {ar
+              ? `العربون: ${fmtMoney(booking.financials.depositPaid || 0, cur)} / ${fmtMoney(booking.financials.depositExpected || 0, cur)} — متبقٍ ${fmtMoney(booking.financials.depositRemaining || 0, cur)}`
+              : `Deposit: ${fmtMoney(booking.financials.depositPaid || 0, cur)} / ${fmtMoney(booking.financials.depositExpected || 0, cur)} — remaining ${fmtMoney(booking.financials.depositRemaining || 0, cur)}`}
+          </div>
+        )}
+        {booking.financials.legacyFxUnknown && (
+          <div className="flex items-start gap-1 rounded-md bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 px-1.5 py-1 text-[11px] text-amber-700 dark:text-amber-300 font-bold">
+            <span>⚠</span>
+            <span>
+              {ar
+                ? `لا يوجد سعر صرف لتحويل دفعة قديمة (${(booking.financials.legacyFxCurrencies || []).join('، ') || 'عملة أجنبية'}) — لم تُحتسب في المدفوع، والمتبقي قد يكون أعلى من الحقيقي`
+                : `No exchange rate for a legacy payment (${(booking.financials.legacyFxCurrencies || []).join(', ') || 'foreign currency'}) — not counted in Paid, so Due may be overstated`}
+            </span>
+          </div>
+        )}
+        {extras.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+            {extras}
+          </div>
+        )}
+      </div>
+
+      {/* Footer: ONE primary action + a quiet details button (D-6). */}
+      <div className="mt-auto px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
+        <button
+          onClick={runPrimary}
+          title={primaryAction.kind === 'checkout' && balanceDue > 0.01
+            ? (ar ? `يوجد رصيد مستحق ${fmtMoney(balanceDue, cur)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(balanceDue, cur)} — collect it first (or manager override with reason)`)
+            : undefined}
+          className={`flex-1 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${primaryAction.cls}`}
+        >
+          {primaryAction.icon} {primaryAction.label}
+          {primaryAction.kind === 'checkout' && balanceDue > 0.01 && (
+            <span className="opacity-90">• {ar ? `متبقٍ ${fmtMoney(balanceDue, cur)}` : `due ${fmtMoney(balanceDue, cur)}`}</span>
+          )}
+        </button>
+        {primaryAction.kind !== 'details' && (
           <button onClick={() => onOpenDetails(booking)} title={ar ? 'عرض التفاصيل' : 'Details'}
-            className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 transition-colors cursor-pointer">
+            className="h-9 w-9 shrink-0 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 hover:border-blue-300 dark:hover:border-blue-700 flex items-center justify-center transition-colors cursor-pointer">
             <Eye className="w-4 h-4" />
           </button>
-          {canPay && booking.status !== 'CANCELLED' && (
-            <button onClick={() => onOpenPayment(booking)} title={ar ? 'تسجيل دفعة' : 'Payment'}
-              className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-emerald-600 transition-colors cursor-pointer">
-              <CreditCard className="w-4 h-4" />
-            </button>
-          )}
-          {canEdit && primaryEditableStay && !['CHECKED_OUT', 'CANCELLED'].includes(booking.status) && (
-            <button onClick={() => onStayAction(booking, primaryEditableStay, 'edit')} title={ar ? 'تعديل / تمديد' : 'Edit / Extend'}
-              className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-amber-600 transition-colors cursor-pointer">
-              <Edit3 className="w-4 h-4" />
-            </button>
-          )}
-          {canEdit && onOpenEdit && !['CHECKED_OUT', 'CANCELLED'].includes(booking.status) && (
-            <button onClick={() => onOpenEdit(booking)} title={ar ? 'تعديل الحجز' : 'Edit Booking'}
-              className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 transition-colors cursor-pointer">
-              <PenLine className="w-4 h-4" />
-            </button>
-          )}
-          <button onClick={() => onPrint(booking)} title={ar ? 'طباعة' : 'Print'}
-            className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-indigo-600 transition-colors cursor-pointer">
-            <Printer className="w-4 h-4" />
-          </button>
-          {canCancel && firstConfirmedStay && (
-            <button onClick={() => onStayAction(booking, firstConfirmedStay, 'cancel')} title={ar ? 'إلغاء' : 'Cancel'}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-white dark:hover:bg-slate-700 hover:text-rose-600 transition-colors cursor-pointer">
-              <XCircle className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1">
-          {canOperate && firstConfirmedStay && (
-            <button onClick={() => onStayAction(booking, firstConfirmedStay, 'checkin')}
-              className="btn-xs btn-green flex items-center gap-1">
-              <LogIn className="w-3.5 h-3.5" /> {ar ? 'وصول' : 'Check-in'}
-            </button>
-          )}
-          {canOperate && !firstConfirmedStay && firstCheckedInStay && (
-            <button
-              onClick={() => onStayAction(booking, firstCheckedInStay, 'checkout')}
-              title={balanceDue > 0.01
-                ? (ar ? `يوجد رصيد مستحق ${fmtMoney(balanceDue, currency)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(balanceDue, currency)} — collect it first (or manager override with reason)`)
-                : undefined}
-              className="btn-xs bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1">
-              <LogOut className="w-3.5 h-3.5" /> {ar ? 'مغادرة' : 'Check-out'}
-              {balanceDue > 0.01 && (
-                <span className="font-bold">• {ar ? `متبقٍ ${fmtMoney(balanceDue, currency)}` : `due ${fmtMoney(balanceDue, currency)}`}</span>
-              )}
-            </button>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );
