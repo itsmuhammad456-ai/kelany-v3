@@ -178,12 +178,12 @@ const labelCls = 'block font-bold mb-1 text-slate-600 dark:text-slate-300';
 function ModalShell({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-      <div className={`bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full ${wide ? 'max-w-2xl' : 'max-w-lg'} max-h-[90vh] flex flex-col shadow-2xl`}>
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+      <div className={`bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full ${wide ? 'max-w-2xl' : 'max-w-lg'} max-h-[94vh] flex flex-col shadow-2xl`}>
+        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{title}</h3>
           <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
         </div>
-        <div className="p-5 overflow-y-auto space-y-3 text-xs flex-1">{children}</div>
+        <div className="p-4 overflow-y-auto space-y-2 text-xs flex-1">{children}</div>
       </div>
     </div>
   );
@@ -993,12 +993,18 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + portionOf(c, boxId)));
           return [...byCur.entries()];
         })();
-    // Zero foreign balances are noise on the card (e.g. "0.00 USD +
-    // 0.00 EUR"); show only non-zero currencies, falling back to the
-    // first entry when everything is zero so the card never reads empty.
+    // Zero foreign balances are noise (e.g. "0.00 USD + 0.00 EUR");
+    // show only non-zero currencies, falling back to the first entry
+    // when everything is zero so a total never reads empty.
     const nonZero = entries.filter(([, v]) => Math.abs(v) > 0.005);
     const show = nonZero.length > 0 ? nonZero : entries.slice(0, 1);
     return show.map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
+  };
+  // Same non-zero rule for a raw per-currency list (popup heroes).
+  const boxTotalsText = (list: Array<{ currency: string; total: number }>) => {
+    const nz = list.filter((t) => Math.abs(t.total) > 0.005);
+    const show = nz.length > 0 ? nz : list.slice(0, 1);
+    return show.map((t) => fmtMoney(t.total, t.currency)).join(' + ');
   };
   const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
   const containerOf = (id: number) => containers.find((c) => c.id === id);
@@ -1606,7 +1612,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       {boxDetail && (
         <ModalShell title={`${boxDetail.code} — ${ar ? boxDetail.name_ar : boxDetail.name_en}`} onClose={() => setBoxDetail(null)} wide>
           {/* Hero: box identity + big total */}
-          <div className="rounded-2xl text-white px-4 py-3.5 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
+          <div className="rounded-2xl text-white px-4 py-2 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
             <div className="flex items-start justify-between gap-3 flex-wrap">
               <div className="flex items-center gap-3">
                 <div className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0" style={{ background: '#c9a227' }}>
@@ -1625,14 +1631,14 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                   </div>
                 ) : (
                   <div className="text-2xl font-black leading-tight" style={{ color: '#c9a227' }}>
-                    {detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}
+                    {detailBoxTotals ? boxTotalsText(detailBoxTotals.totals_by_currency) : fmtMoney(boxDetail.current_balance, boxDetail.currency)}
                   </div>
                 )}
-                {!isMainBox && detailBoxTotals && detailBoxTotals.totals_by_currency.length > 1 && (
+                {!isMainBox && detailBoxTotals && detailBoxTotals.totals_by_currency.some((t) => t.currency !== cur && Math.abs(t.total) > 0.005) && (
                   <div className="text-[11px] font-bold text-white/70">{ar ? 'بالعملة الأساسية: ' : 'In base currency: '}{fmtMoney(detailBoxTotals.total_base, cur)}</div>
                 )}
                 {isMainBox && (totals?.by_currency?.length ?? 0) > 1 && (
-                  <div className="text-[11px] font-bold text-white/70">{totals!.by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ')}</div>
+                  <div className="text-[11px] font-bold text-white/70">{boxTotalsText(totals!.by_currency)}</div>
                 )}
               </div>
             </div>
@@ -1666,7 +1672,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               </button>
             </div>
           )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             {popupContainers.map((c) => {
               const theme = kindTheme(c.kind);
               // CB-MAIN shows the full total; any other box shows only
@@ -1679,10 +1685,10 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 <button
                   key={c.id}
                   onClick={() => { setContainerDetailBoxId(boxDetail.id); setBoxDetail(null); setContainerDetail(c); }}
-                  className="text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow"
+                  className="text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow"
                 >
                   <div className="flex items-center gap-2.5">
-                    <div className="w-11 h-11 rounded-full flex items-center justify-center shrink-0" style={{ background: theme.bg, color: theme.fg }}>
+                    <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0" style={{ background: theme.bg, color: theme.fg }}>
                       {kindBigIcon(c.kind)}
                     </div>
                     <div className="min-w-0">
@@ -1690,11 +1696,11 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                       <div className="text-[11px] text-slate-500 font-bold truncate">{KIND_AR[c.kind] || c.kind}{c.provider && (PROVIDER_AR[c.provider] || c.provider) !== (KIND_AR[c.kind] || c.kind) ? ` • ${PROVIDER_AR[c.provider] || c.provider}` : ''} • {c.code}</div>
                     </div>
                   </div>
-                  <div className="mt-2 text-xl font-black leading-tight">{fmtMoney(shown, c.currency)}</div>
+                  <div className="mt-2 text-lg font-black leading-tight">{fmtMoney(shown, c.currency)}</div>
                   {!isMainBox && c.is_shared === 1 && (
                     <div className="text-[11px] font-bold text-slate-500">{ar ? 'من إجمالي ' : 'of total '}{fmtMoney(c.balance, c.currency)}</div>
                   )}
-                  {c.currency !== cur && <div className="text-[11px] font-bold text-slate-500">≈ {fmtMoney(shownBase, cur)}</div>}
+                  {c.currency !== cur && Math.abs(shownBase) > 0.005 && <div className="text-[11px] font-bold text-slate-500">≈ {fmtMoney(shownBase, cur)}</div>}
                   <div className="mt-2 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div className="h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, share))}%`, background: theme.bar }} />
                   </div>
@@ -1757,14 +1763,20 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             </button>
           </div>
           {!detailFirstContainer && <p className="text-slate-500">{ar ? 'أضف حاوية أولًا لتفعيل أزرار الإيداع والسحب والتحويل وسحب الأرباح.' : 'Add a container first to enable deposit, withdraw, transfer and profit buttons.'}</p>}
-          <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'سجل الجرد والمطابقات لهذه الخزنة' : 'Reconciliations for this box'}</h4>
-          {recs.filter((r) => r.cash_box_id === boxDetail.id).slice(0, 10).map((r) => (
-            <div key={r.id} className="flex justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
-              <span>{r.reconcile_date} • {r.reconcile_type === 'BANK_STATEMENT' ? (ar ? 'مطابقة بنكية' : 'Bank statement') : (ar ? 'جرد نقدي' : 'Cash count')}</span>
-              <span className={`font-bold ${r.variance !== 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{ar ? 'الفرق' : 'Var'}: {fmtMoney(r.variance, cur)}</span>
+          <details>
+            <summary className="font-extrabold text-sm border-t pt-2 cursor-pointer">
+              {ar ? 'سجل الجرد والمطابقات لهذه الخزنة' : 'Reconciliations for this box'} ({recs.filter((r) => r.cash_box_id === boxDetail.id).length})
+            </summary>
+            <div className="space-y-1.5 mt-2">
+              {recs.filter((r) => r.cash_box_id === boxDetail.id).slice(0, 10).map((r) => (
+                <div key={r.id} className="flex justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
+                  <span>{r.reconcile_date} • {r.reconcile_type === 'BANK_STATEMENT' ? (ar ? 'مطابقة بنكية' : 'Bank statement') : (ar ? 'جرد نقدي' : 'Cash count')}</span>
+                  <span className={`font-bold ${r.variance !== 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{ar ? 'الفرق' : 'Var'}: {fmtMoney(r.variance, cur)}</span>
+                </div>
+              ))}
+              {recs.filter((r) => r.cash_box_id === boxDetail.id).length === 0 && <p className="text-slate-500">{ar ? 'لا توجد مطابقات مسجلة بعد' : 'No reconciliations recorded yet'}</p>}
             </div>
-          ))}
-          {recs.filter((r) => r.cash_box_id === boxDetail.id).length === 0 && <p className="text-slate-500">{ar ? 'لا توجد مطابقات مسجلة بعد' : 'No reconciliations recorded yet'}</p>}
+          </details>
         </ModalShell>
       )}
 
