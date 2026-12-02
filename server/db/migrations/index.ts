@@ -26,6 +26,7 @@ import { migration025 } from './025_currency_exchanges.ts';
 import { migration026 } from './026_expenses.ts';
 import { migration027 } from './027_notifications_v2.ts';
 import { migration028 } from './028_channels.ts';
+import { migration029 } from './029_housekeeping_system.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -55,5 +56,6 @@ export const ALL_MIGRATIONS = [
   migration025,
   migration026,
   migration027,
-  migration028
+  migration028,
+  migration029
 ];
