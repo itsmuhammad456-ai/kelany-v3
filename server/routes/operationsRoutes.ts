@@ -7,7 +7,7 @@ import { assertCashBoxBaseCurrency, getAccountIdByRole, getFinancialStatements, 
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, getStoredRate, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
-import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, resolveCashTarget, type ResolvedCashTarget } from '../services/cashContainerService.ts';
+import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 
@@ -945,8 +945,11 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         409
       );
     }
-    // The user picks a CONTAINER; the box is derived from it.
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    // Buffet flow: the money lands in the FB box's portion of the
+    // picked container (migration 023) — the box is derived from the
+    // source (buffet), never from the container's primary box.
+    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
@@ -971,7 +974,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       newBal = applyContainerDelta(db, pid, container, amt, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
         description: `تحصيل بوفيه آجل ${cc.name_ar}`,
-        journalEntryId: je.id, userId: req.user!.id,
+        journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
         referenceType: 'CREDIT_BUFFET', referenceId: String(customerId)
       });
     } else {
@@ -1273,17 +1276,19 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     const payStatus = orderType === 'ROOM_CHARGE' || staffOnAccount || isCredit ? 'CHARGED_TO_ROOM' : 'PAID_DIRECT';
     const dbOrderType = orderType === 'ROOM_CHARGE' ? 'ROOM_CHARGE' : isStaff ? 'BUFFET_EXTRA' : 'WALK_IN';
 
-    // Direct-pay orders must land in a real cash box. If the caller
-    // did not pick one, the front-desk box is the till default — the
-    // old code silently debited box id 1's GL account with no balance
-    // update at all (GL cash rose, no box moved; or a 500 if box 1
-    // did not exist). The box must be base-currency: order amounts
-    // are base currency, and crediting a foreign box 1:1 misstates it.
-    // The user picks a CONTAINER for direct-pay orders; the box is
-    // derived from it (front-desk container when the caller picked none).
+    // Direct-pay orders must land in a real cash box. The box is the
+    // BUFFET box (migration 023): a walk-in / pay-now staff order is
+    // buffet money, so it lands in the FB portion of the picked
+    // container — never the front-desk drawer the old defaultRole
+    // (CASH_FRONT_DESK) used to resolve. If the caller picked no
+    // container, the FB box's default container (the shared cash pot)
+    // is the till default. The box must be base-currency: order
+    // amounts are base currency, and crediting a foreign box 1:1
+    // misstates it.
     let effectiveCashTarget: ResolvedCashTarget | null = null;
     if (payStatus === 'PAID_DIRECT') {
-      effectiveCashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+      effectiveCashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
       if (!effectiveCashTarget) throw new Error('A cash box is required for direct payment');
       if (effectiveCashTarget.container) assertContainerCurrency(db, pid, effectiveCashTarget.container, getBaseCurrency(db, pid));
       else assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
@@ -1452,7 +1457,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
           description: `مبيعات POS ${orderNumber}`,
-          journalEntryId: je ? je.id : null, userId: req.user!.id,
+          journalEntryId: je ? je.id : null, boxId: effectiveCashBox!.id, userId: req.user!.id,
           referenceType: 'POS_ORDER', referenceId: String(orderId)
         });
       } else {
@@ -1532,8 +1537,11 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
     const unit = roundMoney(Number(unitCost || 0));
     if (qty <= 0 || unit <= 0) throw new Error('Quantity and unit cost must be positive');
     const total = roundMoney(qty * unit);
-    // The user picks a CONTAINER; the box is derived from it.
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    // Buffet flow: the cashier pays from the BUFFET box's portion of
+    // the picked container (migration 023) — the box is derived from
+    // the source (buffet), never from the container's primary box.
+    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
@@ -1571,7 +1579,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       newBal = applyContainerDelta(db, pid, container, -total, {
         txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
         description: `شراء خارجي بوفيه: ${description || itemName}`,
-        journalEntryId: je.id, userId: req.user!.id,
+        journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
         referenceType: 'FB_EXTERNAL_PURCHASE', referenceId: ref
       });
     } else {
@@ -1661,6 +1669,12 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     );
   }
   const base = getBaseCurrency(db, pid);
+  // Buffet flow (migration 023): the payment is recorded against the
+  // FB box — createPaymentRecord stores that box on the payment row,
+  // and approval settlement moves the FB portion of the container.
+  // The client-sent cashBoxId (if any) is ignored: the box comes from
+  // the source, never from the payment window.
+  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
   // FX is resolved BEFORE the idempotent transaction: the live fetch is
   // async and runIdempotent's callback is synchronous (same pattern as
   // POST /payments in financeRoutes).
@@ -1677,7 +1691,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       body: {
         bookingId: order.booking_id,
         containerId: (req.body as Record<string, unknown>)?.containerId,
-        cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
+        cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
         paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
         notes: `دفع طلب بوفيه ${order.order_number} — حجز ${order.booking_number}`,
         posOrderId: orderId
@@ -1773,6 +1787,10 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     );
   }
   const base = getBaseCurrency(db, pid);
+  // Buffet flow (migration 023): every allocation is recorded against
+  // the FB box (see the per-order pay endpoint) — the client-sent
+  // cashBoxId, if any, is ignored.
+  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
   // FX is resolved BEFORE the idempotent transaction (same pattern as
   // the per-order pay endpoint).
   const fx = await resolvePaymentFx(db, pid, req.user!, {
@@ -1794,7 +1812,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
         body: {
           bookingId,
           containerId: (req.body as Record<string, unknown>)?.containerId,
-          cashBoxId: (req.body as Record<string, unknown>)?.cashBoxId,
+          cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
           paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
           notes: `دفع بطاقة بوفيه ${booking.booking_number} — طلب ${o.order_number}`,
           posOrderId: o.id
@@ -1957,22 +1975,54 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     // gone (spent, settled), the void is refused instead of silently
     // creating a negative drawer while the journal is still reversed.
     if (order.payment_status === 'PAID_DIRECT') {
-      const cbTx = db
-        .prepare(
-          `SELECT cash_box_id FROM cash_box_transactions WHERE property_id = ? AND reference_type = 'POS_ORDER' AND reference_id = ? ORDER BY id DESC LIMIT 1`
-        )
-        .get(pid, String(orderId)) as { cash_box_id: number } | undefined;
-      if (cbTx) {
-        const cb = db.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(cbTx.cash_box_id) as { current_balance: number; name_ar: string };
-        const newBal = roundMoney(cb.current_balance - order.total_amount);
-        if (newBal < 0) {
-          throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن إلغاء الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من قيمة الطلب ${order.total_amount}`, 409);
+      // Migration 023: the sale moved a CONTAINER portion (the FB
+      // portion of the picked container), so the void must take the
+      // money back out of that same portion — moving the box balance
+      // alone would leave the box total and its portions diverged.
+      // cash_container_transactions has no reference columns; the
+      // sale's DEPOSIT row is found by the order's journal entry
+      // (the same JE the void reverses above), and that row carries
+      // the portion box it landed in.
+      const cTx = order.journal_entry_id
+        ? (db
+            .prepare(
+              `SELECT container_id, cash_box_id FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
+            )
+            .get(pid, order.journal_entry_id) as { container_id: number; cash_box_id: number } | undefined)
+        : undefined;
+      if (cTx) {
+        const voidContainer = db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined;
+        if (voidContainer) {
+          // applyContainerDelta refuses (INSUFFICIENT_CASH 409) when
+          // the portion holds less than the order — same guard as the
+          // old box-balance check, now against the right drawer.
+          applyContainerDelta(db, pid, voidContainer, -order.total_amount, {
+            txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
+            description: `إلغاء طلب ${order.order_number}: ${why}`,
+            boxId: cTx.cash_box_id, userId: req.user!.id,
+            referenceType: 'POS_VOID', referenceId: String(orderId)
+          });
         }
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cbTx.cash_box_id);
-        db.prepare(
-          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, created_by)
-           VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'POS_VOID', ?, ?, ?)`
-        ).run(pid, cbTx.cash_box_id, order.total_amount, -order.total_amount, newBal, String(orderId), `إلغاء طلب ${order.order_number}: ${why}`, req.user!.id);
+      } else {
+        // Orders sold before container portions existed: fall back to
+        // the legacy box-only reversal.
+        const cbTx = db
+          .prepare(
+            `SELECT cash_box_id FROM cash_box_transactions WHERE property_id = ? AND reference_type = 'POS_ORDER' AND reference_id = ? ORDER BY id DESC LIMIT 1`
+          )
+          .get(pid, String(orderId)) as { cash_box_id: number } | undefined;
+        if (cbTx) {
+          const cb = db.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(cbTx.cash_box_id) as { current_balance: number; name_ar: string };
+          const newBal = roundMoney(cb.current_balance - order.total_amount);
+          if (newBal < 0) {
+            throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن إلغاء الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من قيمة الطلب ${order.total_amount}`, 409);
+          }
+          db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cbTx.cash_box_id);
+          db.prepare(
+            `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, created_by)
+             VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'POS_VOID', ?, ?, ?)`
+          ).run(pid, cbTx.cash_box_id, order.total_amount, -order.total_amount, newBal, String(orderId), `إلغاء طلب ${order.order_number}: ${why}`, req.user!.id);
+        }
       }
     }
     db.prepare(
@@ -2091,8 +2141,10 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     const bal = staffBalance(db, pid, employeeId);
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
 
-    // The user picks a CONTAINER; the box is derived from it.
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId });
+    // Buffet flow: the collection lands in the FB box's portion of
+    // the picked container (migration 023).
+    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
@@ -2116,7 +2168,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       applyContainerDelta(db, pid, container, amt, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
         description: `تحصيل بوفيه موظف ${emp.full_name}`,
-        journalEntryId: je.id, userId: req.user!.id,
+        journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
         referenceType: 'STAFF_BUFFET', referenceId: String(employeeId)
       });
     } else {
@@ -2211,13 +2263,12 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
       }>;
     }
 
-    // The user picks a CONTAINER for cash settlement (default: the
-    // buffet wallet container); the box is derived from it.
+    // The user picks a CONTAINER for cash settlement; the box is the
+    // BUFFET box (migration 023) — the settlement collects buffet
+    // money, so it lands in the FB portion of the container.
     let cashTarget: ResolvedCashTarget | null = null;
     if (settleMode === 'CASH') {
-      const cbId = cashBoxId
-        ? Number(cashBoxId)
-        : (db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined)?.id;
+      const cbId = getBoxIdByDepartment(db, pid, 'FB') ?? (cashBoxId ? Number(cashBoxId) : null);
       cashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
       if (!cashTarget) throw new Error('Valid containerId required for cash settlement');
       if (cashTarget.container) assertContainerCurrency(db, pid, cashTarget.container, getBaseCurrency(db, pid));
@@ -2252,7 +2303,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
           applyContainerDelta(db, pid, cashContainer, amt, {
             txType: 'DEPOSIT', boxTxType: 'RECEIPT',
             description: `تسوية بوفيه موظف ${emp.full_name}`,
-            journalEntryId: je.id, userId: req.user!.id,
+            journalEntryId: je.id, boxId: cashBox!.id, userId: req.user!.id,
             referenceType: 'STAFF_SETTLEMENT', referenceId: String(emp.id)
           });
         } else {
@@ -2454,18 +2505,50 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
         { accountId: fromBox.account_id, debit: 0, credit: amt }
       ]
     });
-    const newFrom = roundMoney(fromBox.current_balance - amt);
-    const newTo = roundMoney(toBox.current_balance + amt);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newFrom, fromBox.id);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newTo, toBox.id);
-    db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'TRANSFER_OUT', ?, ?, ?, ?, ?, ?)`
-    ).run(pid, fromBox.id, amt, -amt, newFrom, `تسوية بوفيه إلى ${toBox.name_ar}`, je.id, req.user!.id);
-    db.prepare(
-      `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-       VALUES (?, ?, 'TRANSFER_IN', ?, ?, ?, ?, ?, ?)`
-    ).run(pid, toBox.id, amt, amt, newTo, `تسوية بوفيه من ${fromBox.name_ar}`, je.id, req.user!.id);
+    // Migration 023: a box-to-box transfer must allocate to
+    // (container, box) PORTIONS, or the box totals drift from the sum
+    // of their portions. The money leaves the FROM box's default
+    // container in the FROM box's portion and lands in the TO box's
+    // default container in the TO box's portion — the same two GL
+    // accounts the journal above moves between (fromBox.account_id is
+    // the from-container's account, toBox.account_id the
+    // to-container's), so JE and portions agree. When both boxes
+    // share one container (e.g. FD→FB on the shared cash pot) the
+    // money simply moves between that container's portions and its
+    // total is unchanged. applyContainerDelta maintains each box's
+    // current_balance and writes the TRANSFER_OUT / TRANSFER_IN box
+    // transactions, so no direct box update is done here.
+    const fromContainer = getDefaultContainerForBox(db, pid, fromBox.id);
+    const toContainer = getDefaultContainerForBox(db, pid, toBox.id);
+    if (!fromContainer || !toContainer) {
+      throw new ReservationError(
+        'CASH_CONTAINER_MISSING',
+        `لا يمكن إتمام التسوية: ${!fromContainer ? fromBox.name_ar : toBox.name_ar} بلا حاوية — أنشئ حاوية للخزينة أولاً`,
+        409
+      );
+    }
+    const fromPortion = getPortionBalance(db, pid, fromContainer.id, fromBox.id);
+    if (fromPortion < amt) {
+      throw new ReservationError(
+        'INSUFFICIENT_CASH',
+        `الرصيد في ${fromContainer.name_ar} بخزنة ${fromBox.name_ar} غير كافٍ للتسوية (${fromPortion} — والخزينة كلها ${fromBox.current_balance})`,
+        409
+      );
+    }
+    applyContainerDelta(db, pid, fromContainer, -amt, {
+      txType: 'TRANSFER_OUT', boxTxType: 'TRANSFER_OUT',
+      description: `تسوية بوفيه إلى ${toBox.name_ar}`,
+      journalEntryId: je.id, boxId: fromBox.id, counterContainerId: toContainer.id, userId: req.user!.id,
+      referenceType: 'FB_SETTLEMENT', referenceId: ''
+    });
+    applyContainerDelta(db, pid, toContainer, amt, {
+      txType: 'TRANSFER_IN', boxTxType: 'TRANSFER_IN',
+      description: `تسوية بوفيه من ${fromBox.name_ar}`,
+      journalEntryId: je.id, boxId: toBox.id, counterContainerId: fromContainer.id, userId: req.user!.id,
+      referenceType: 'FB_SETTLEMENT', referenceId: ''
+    });
+    const newFrom = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
+    const newTo = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
     const setNum = nextSequenceNumber(db, 'fb_settlements', 'settlement_number', 'FBSET', pid);
     db.prepare(
       `INSERT INTO fb_settlements (property_id, settlement_number, from_box_id, to_box_id, amount, journal_entry_id, notes, created_by)
@@ -2983,7 +3066,11 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     let laundryTarget: ResolvedCashTarget | null = null;
     if (billingMode === 'DIRECT_PAYMENT') {
       const { cashBoxId, containerId } = req.body || {};
-      laundryTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      // Laundry flow (migration 023): direct cash lands in the
+      // LAUNDRY box's portion of the picked container — never the
+      // front-desk drawer the old CASH_FRONT_DESK default resolved.
+      const laundryBoxId = getBoxIdByDepartment(db, pid, 'LAUNDRY');
+      laundryTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: laundryBoxId ?? cashBoxId });
       if (!laundryTarget) throw new Error('A cash box is required for direct-payment laundry');
       if (laundryTarget.container) assertContainerCurrency(db, pid, laundryTarget.container, getBaseCurrency(db, pid));
       else assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
@@ -3044,7 +3131,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         applyContainerDelta(db, pid, laundryContainer, totalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
           description: `تحصيل لاندري ${orderNumber}`,
-          journalEntryId: je.id, userId: req.user!.id,
+          journalEntryId: je.id, boxId: laundryBox.id, userId: req.user!.id,
           referenceType: 'LAUNDRY', referenceId: String(oid)
         });
       } else {
@@ -3192,7 +3279,11 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     // container must be base-currency.
     let tourTarget: ResolvedCashTarget | null = null;
     if (billingMode === 'DIRECT_PAYMENT') {
-      tourTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_FRONT_DESK' });
+      // Tours flow (migration 023): direct cash lands in the TOURS
+      // box's portion of the picked container — never the front-desk
+      // drawer the old CASH_FRONT_DESK default resolved.
+      const toursBoxId = getBoxIdByDepartment(db, pid, 'TOURS');
+      tourTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
       if (!tourTarget) throw new Error('A cash box is required for direct-payment tour booking');
       if (tourTarget.container) assertContainerCurrency(db, pid, tourTarget.container, getBaseCurrency(db, pid));
       else assertCashBoxBaseCurrency(db, pid, tourTarget.box);
@@ -3257,7 +3348,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         applyContainerDelta(db, pid, tourContainer, totalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
           description: `تحصيل رحلة ${num}`,
-          journalEntryId: je.id, userId: req.user!.id,
+          journalEntryId: je.id, boxId: tourBox.id, userId: req.user!.id,
           referenceType: 'TOUR', referenceId: String(tid)
         });
       } else {
@@ -3740,10 +3831,13 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
         ]
       });
       if (payContainer) {
+        // Payroll pays out of the RESOLVED box's portion (the acting
+        // box — CB-MAIN by default, or the caller-picked box), never
+        // the container's primary portion (migration 023).
         applyContainerDelta(db, pid, payContainer, -cashToPay, {
           txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
           description: `صرف راتب ${emp.full_name} (${periodMonth})`,
-          journalEntryId: paymentJe.id, userId: req.user!.id,
+          journalEntryId: paymentJe.id, boxId: payBox.id, userId: req.user!.id,
           referenceType: 'PAYROLL', referenceId: `${emp.id}-${periodMonth}`
         });
       } else {
