@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
-import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class InventoryError extends Error {
@@ -111,7 +111,7 @@ export function recordStockMovement(
         description: `${params.movementType}: ${item.name_ar} (${absQty})`,
         createdBy: params.user.id,
         lines: [
-          { accountId: wasteAcc, debit: totalCost, credit: 0 },
+          { accountId: wasteAcc, debit: totalCost, credit: 0, costCenterId: getCostCenterIdByCode(db, params.propertyId, 'CC-FB') },
           { accountId: invAcc, debit: 0, credit: totalCost }
         ]
       });
@@ -131,7 +131,7 @@ export function recordStockMovement(
         createdBy: params.user.id,
         lines: [
           { accountId: invAcc, debit: totalCost, credit: 0 },
-          { accountId: wasteAcc, debit: 0, credit: totalCost }
+          { accountId: wasteAcc, debit: 0, credit: totalCost, costCenterId: getCostCenterIdByCode(db, params.propertyId, 'CC-FB') }
         ]
       });
       journalEntryId = je.id;
@@ -145,7 +145,7 @@ export function recordStockMovement(
         description: `صرف مخزني: ${item.name_ar} (${absQty})`,
         createdBy: params.user.id,
         lines: [
-          { accountId: cogsAcc, debit: totalCost, credit: 0 },
+          { accountId: cogsAcc, debit: totalCost, credit: 0, costCenterId: getCostCenterIdByCode(db, params.propertyId, 'CC-ADMIN') },
           { accountId: invAcc, debit: 0, credit: totalCost }
         ]
       });
