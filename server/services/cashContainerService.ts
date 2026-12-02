@@ -10,12 +10,29 @@ import { getBaseCurrency } from './fxService.ts';
  *
  * - The user chooses a container (cash, InstaPay, wallet, Fawry, bank…).
  * - The cash box is derived from the container (primary_box_id) and is
- *   never chosen by the user. A shared container (one InstaPay for the
- *   hotel + laundry + buffet boxes) is ONE row with ONE balance, so
- *   there is no ambiguity about which box the money lands in.
+ *   never chosen by the user, unless a caller passes an explicit
+ *   cashBoxId: then the money lands in THAT box's portion of the
+ *   container (the link is auto-created with portion 0 when the
+ *   container was not linked there yet).
+ * - A shared container (one cash pot for the hotel + laundry +
+ *   buffet + tours boxes) is ONE row whose TOTAL is the sum of its
+ *   per-box portions (cash_box_containers.balance). Totals count it
+ *   exactly once, however many boxes link to it.
+ * - A box's own total is the sum of the portions of the containers
+ *   linked to it (same currency). cash_boxes.current_balance is
+ *   maintained as that box total by applyContainerDelta, so the
+ *   legacy box views (reconciliation, box list, box transfers) stay
+ *   consistent with the portion model.
  * - Old callers that still send cashBoxId keep working: the box's
  *   default (mirror) container is resolved for them.
  */
+
+export type ContainerPortion = {
+  box_id: number;
+  box_code: string;
+  box_name_ar: string;
+  balance: number;
+};
 
 export type ContainerRow = {
   id: number;
@@ -83,30 +100,120 @@ export function getDefaultContainerForBox(db: DatabaseSync, propertyId: number, 
   // / CB-TOURS all use the one shared cash container. Legacy
   // box-based callers must land in the shared pot, not move the box
   // balance alone (that would drift away from the container totals).
+  // Portion-first ordering (migration 023 fix): after share-all, EVERY
+  // container is linked to every box — including other boxes' mirrors
+  // with portion 0 here (e.g. CB-MAIN's mirror, id 1). Picking by
+  // lowest id would land the box's money in an empty foreign mirror
+  // and refuse every transfer. The box's default is the linked
+  // container that actually holds the most of this box's money.
   return (db
     .prepare(
-      `SELECT cc.* FROM cash_containers cc
+      `SELECT cc.*, COALESCE(cbc.balance, 0) AS portion_balance FROM cash_containers cc
        JOIN cash_box_containers cbc ON cbc.container_id = cc.id
        WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = 1
-       ORDER BY CASE WHEN cc.kind = 'CASH' THEN 0 ELSE 1 END, cc.id ASC LIMIT 1`
+       ORDER BY portion_balance DESC, CASE WHEN cc.kind = 'CASH' THEN 0 ELSE 1 END, cc.id ASC LIMIT 1`
     )
     .get(propertyId, boxId) as ContainerRow | undefined) ?? null;
 }
 
+/**
+ * Per-box portions of a container (migration 023): the money of this
+ * container that physically sits in each linked box. Only linked
+ * boxes appear; a box with no link has no portion (0 by definition).
+ */
+export function getContainerPortions(db: DatabaseSync, propertyId: number, containerId: number): ContainerPortion[] {
+  const rows = db
+    .prepare(
+      `SELECT cbc.cash_box_id AS box_id, cb.code AS box_code, cb.name_ar AS box_name_ar,
+              COALESCE(cbc.balance, 0) AS balance
+       FROM cash_box_containers cbc
+       JOIN cash_boxes cb ON cb.id = cbc.cash_box_id
+       WHERE cbc.property_id = ? AND cbc.container_id = ?
+       ORDER BY cb.id ASC`
+    )
+    .all(propertyId, containerId) as Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number }>;
+  return rows.map((r) => ({ box_id: r.box_id, box_code: r.box_code, box_name_ar: r.box_name_ar, balance: roundMoney(r.balance) }));
+}
+
+/**
+ * The cash box that owns a department's money (migration 023 portion
+ * model): every money movement allocates to a specific (container,
+ * box) portion, and the box is derived from the SOURCE of the money,
+ * never picked by the user at payment time:
+ *   FRONT_DESK (booking payments) -> CB-FD
+ *   FB         (buffet / POS)     -> CB-FB
+ *   LAUNDRY    (laundry)          -> CB-LAUNDRY
+ *   TOURS      (tours)            -> CB-TOURS
+ *   ADMIN      (treasury/payroll) -> CB-MAIN
+ * Lookup is by the box's department column first, with the canonical
+ * box code as fallback (a hotel that renamed a box keeps working).
+ * Returns null when no box serves the department.
+ */
+export function getBoxIdByDepartment(db: DatabaseSync, propertyId: number, department: string): number | null {
+  const dept = String(department || '').toUpperCase();
+  const byDept = db
+    .prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND UPPER(department) = ? ORDER BY id ASC LIMIT 1')
+    .get(propertyId, dept) as { id: number } | undefined;
+  if (byDept) return Number(byDept.id);
+  const codeByDept: Record<string, string> = {
+    FRONT_DESK: 'CB-FD',
+    FB: 'CB-FB',
+    LAUNDRY: 'CB-LAUNDRY',
+    TOURS: 'CB-TOURS',
+    ADMIN: 'CB-MAIN'
+  };
+  const code = codeByDept[dept];
+  if (!code) return null;
+  const byCode = db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(propertyId, code) as
+    | { id: number }
+    | undefined;
+  return byCode ? Number(byCode.id) : null;
+}
+
+/** The portion of a container's money sitting in one box (0 when unlinked). */
+export function getPortionBalance(db: DatabaseSync, propertyId: number, containerId: number, boxId: number): number {
+  const row = db
+    .prepare('SELECT COALESCE(balance, 0) AS balance FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
+    .get(propertyId, containerId, boxId) as { balance: number } | undefined;
+  return roundMoney(row?.balance ?? 0);
+}
+
+/**
+ * A container's TOTAL = the sum of its portions. A container with no
+ * links (created before migration 023 ran, or unlinked everywhere)
+ * falls back to its stored current_balance.
+ */
+export function getContainerTotal(db: DatabaseSync, propertyId: number, containerId: number): number {
+  const row = db
+    .prepare('SELECT COALESCE(SUM(balance), 0) AS total, COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?')
+    .get(propertyId, containerId) as { total: number; cnt: number };
+  if (row.cnt > 0) return roundMoney(row.total);
+  const c = db.prepare('SELECT current_balance FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as
+    | { current_balance: number }
+    | undefined;
+  return roundMoney(c?.current_balance ?? 0);
+}
+
+/**
+ * A container's live total. Migration 023 retired the old mirror
+ * rule (a mirror container reading its primary box's balance): the
+ * box balance is now the box's OWN total (sum of its containers'
+ * portions), which for a shared container is NOT the container
+ * total, so reading the box would understate the container. The
+ * portions are the single source of truth; the stored
+ * current_balance is a cache of their sum, kept by
+ * applyContainerDelta.
+ */
 export function containerLiveBalance(db: DatabaseSync, propertyId: number, c: ContainerRow): number {
-  if (c.is_mirror && c.primary_box_id) {
-    const box = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(c.primary_box_id, propertyId) as
-      | { current_balance: number }
-      | undefined;
-    if (box) return roundMoney(box.current_balance);
-  }
-  return roundMoney(c.current_balance);
+  return getContainerTotal(db, propertyId, c.id);
 }
 
 /**
  * Resolve the cash target for a payment from a container id (preferred)
- * or a legacy cash-box id. Returns null when neither was given — the
- * caller decides the error (some flows have a default box).
+ * or a legacy cash-box id. When BOTH are given, the explicit box wins:
+ * the returned box is the portion box the money lands in. Returns null
+ * when neither was given — the caller decides the error (some flows
+ * have a default box).
  */
 export function resolveCashTarget(
   db: DatabaseSync,
@@ -116,7 +223,17 @@ export function resolveCashTarget(
   const pid = propertyId;
   if (opts.containerId !== undefined && opts.containerId !== null && opts.containerId !== '') {
     const container = getContainerOrThrow(db, pid, Number(opts.containerId));
-    let boxId = container.primary_box_id;
+    // An explicit box wins over the primary box: the money lands in
+    // THAT box's portion of the container (migration 023). The link
+    // itself is auto-created by applyContainerDelta when missing, so
+    // no linkage check is needed here — only that the box exists.
+    let boxId: number | null = null;
+    if (opts.cashBoxId !== undefined && opts.cashBoxId !== null && opts.cashBoxId !== '') {
+      boxId = Number(opts.cashBoxId);
+      loadBoxOrThrow(db, pid, boxId);
+    } else {
+      boxId = container.primary_box_id;
+    }
     if (!boxId) {
       const link = db.prepare(
         'SELECT cash_box_id FROM cash_box_containers WHERE property_id = ? AND container_id = ? ORDER BY cash_box_id ASC LIMIT 1'
@@ -180,12 +297,51 @@ export function containerAmountForPayment(
 }
 
 /**
- * Move a container balance by `delta` (signed) and log everything:
- * - the container's stored balance (cache — mirrors read live),
- * - the primary box balance for mirror containers (plus a
- *   cash_box_transactions row, so legacy box totals stay in sync),
- * - a cash_container_transactions row (from where / to where).
- * Throws INSUFFICIENT_CASH when the move would take the balance below 0.
+ * Resolve the portion box id for a container movement: an explicit
+ * box wins, else the container's primary box, else its first linked
+ * box. Returns null when the container has no box at all.
+ */
+export function resolvePortionBoxId(
+  db: DatabaseSync,
+  propertyId: number,
+  c: ContainerRow,
+  explicitBoxId?: number | null
+): number | null {
+  if (explicitBoxId !== undefined && explicitBoxId !== null) return Number(explicitBoxId);
+  if (c.primary_box_id) return c.primary_box_id;
+  const link = db.prepare(
+    'SELECT cash_box_id FROM cash_box_containers WHERE property_id = ? AND container_id = ? ORDER BY cash_box_id ASC LIMIT 1'
+  ).get(propertyId, c.id) as { cash_box_id: number } | undefined;
+  return link?.cash_box_id ?? null;
+}
+
+/**
+ * Move a container balance by `delta` (signed) and log everything —
+ * per-box portions (migration 023):
+ * - The portion box is opts.boxId when given, else the container's
+ *   primary box, else its first linked box. The cash_box_containers
+ *   link is auto-created with balance 0 when the container was not
+ *   linked to that box yet.
+ * - The PORTION moves: the sufficiency check is against the portion
+ *   balance (money in another box's portion is not in this drawer),
+ *   and only that portion changes — other boxes' portions are
+ *   untouched. The container total is recomputed as the sum of its
+ *   portions, so it cannot drift from them; cash_containers.
+ *   current_balance is a cache of that sum.
+ * - The portion box's own balance (cash_boxes.current_balance) moves
+ *   by the same delta when the box and the container share a
+ *   currency, so the box total stays the sum of its containers'
+ *   portions. A foreign-currency portion never moves a
+ *   base-currency box balance 1:1 — that box update is skipped.
+ * - A cash_container_transactions row records the portion box and
+ *   the container running total (balance_after); a
+ *   cash_box_transactions row records the box's own new balance
+ *   when opts.boxTxType is set (previously this only happened for
+ *   mirror containers and used the container total as the box
+ *   balance — both are fixed here).
+ * Throws INSUFFICIENT_CASH when the move would take the portion
+ * below 0. The returned value is the container TOTAL after the
+ * move (unchanged return semantics).
  */
 export function applyContainerDelta(
   db: DatabaseSync,
@@ -207,29 +363,67 @@ export function applyContainerDelta(
     userId: number;
   }
 ): number {
-  const before = containerLiveBalance(db, propertyId, c);
-  const after = roundMoney(before + delta);
-  if (after < 0) {
-    throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${c.name_ar} غير كافٍ (${before} ${c.currency})`, 409);
+  // (a) Resolve the portion box: explicit box wins, else the
+  // container's primary box, else its first linked box.
+  const portionBoxId = resolvePortionBoxId(db, propertyId, c, opts.boxId ?? null);
+  if (!portionBoxId) {
+    throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${c.name_ar} غير مرتبطة بأي خزنة`, 404);
   }
+  const portionBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(portionBoxId, propertyId) as
+    | { id: number; name_ar: string; currency: string; current_balance: number }
+    | undefined;
+  if (!portionBox) {
+    throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  }
+
+  // (b) Auto-create the link with portion 0 when the container was
+  // not linked to this box yet.
+  db.prepare(
+    'INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0)'
+  ).run(propertyId, portionBoxId, c.id);
+
+  // (c) Move the portion — the sufficiency check is against the
+  // portion, not the container total.
+  const portionBefore = getPortionBalance(db, propertyId, c.id, portionBoxId);
+  const portionAfter = roundMoney(portionBefore + delta);
+  if (portionAfter < 0) {
+    throw new AccountingError(
+      'INSUFFICIENT_CASH',
+      `رصيد ${c.name_ar} في خزنة ${portionBox.name_ar} غير كافٍ (${portionBefore} ${c.currency})`,
+      409
+    );
+  }
+  db.prepare('UPDATE cash_box_containers SET balance = ? WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
+    .run(portionAfter, propertyId, c.id, portionBoxId);
+
+  // (d) The container total is the sum of its portions — recomputed,
+  // never incremented, so it cannot drift from them.
+  const after = getContainerTotal(db, propertyId, c.id);
   db.prepare('UPDATE cash_containers SET current_balance = ? WHERE id = ?').run(after, c.id);
-  if (c.is_mirror && c.primary_box_id) {
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(after, c.primary_box_id);
+
+  // (e) The portion box's own balance moves by the same delta when
+  // it shares the container's currency (a foreign-currency portion
+  // never moves a base-currency box balance 1:1).
+  let boxBalanceAfter: number | null = null;
+  if (String(portionBox.currency || '').toUpperCase() === String(c.currency || '').toUpperCase()) {
+    boxBalanceAfter = roundMoney(Number(portionBox.current_balance || 0) + delta);
+    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(boxBalanceAfter, portionBoxId);
     if (opts.boxTxType) {
       db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
-        propertyId, c.primary_box_id, opts.boxTxType, Math.abs(delta), delta, after,
+        propertyId, portionBoxId, opts.boxTxType, Math.abs(delta), delta, boxBalanceAfter,
         opts.referenceType ?? null, opts.referenceId ?? null, opts.description, opts.journalEntryId ?? null, opts.userId
       );
     }
   }
+
   db.prepare(
     `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, counter_container_id, tx_type, amount, signed_amount, balance_after, currency, fx_rate, fx_source, amount_converted, description, journal_entry_id, created_by)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    propertyId, c.id, opts.boxId ?? c.primary_box_id ?? null, opts.counterContainerId ?? null, opts.txType,
+    propertyId, c.id, portionBoxId, opts.counterContainerId ?? null, opts.txType,
     Math.abs(delta), delta, after, c.currency, opts.fxRate ?? null, opts.fxSource || '', opts.amountConverted ?? null,
     opts.description, opts.journalEntryId ?? null, opts.userId
   );
