@@ -1,0 +1,210 @@
+import { Router, type Response } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import multer from 'multer';
+import { getDb, withTransaction } from '../db/connection.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
+import { AccountingError } from '../services/accountingService.ts';
+import {
+  closeShift,
+  correctPaymentMethod,
+  dailyReconciliation,
+  getCurrentShift,
+  getEnvelope,
+  listShifts,
+  openShift,
+  receiveShift,
+  setLedgerMatched
+} from '../services/shiftService.ts';
+
+export const shiftRouter = Router();
+
+// ------------------------------------------------------------------ files
+// Payment-proof photos (migration 033): local disk for now,
+// data/uploads/payment-proofs/. The DB stores only the relative path —
+// the Supabase Storage move (bucket `payment-proofs`) is a later
+// migration. Same pattern as expense receipts.
+//
+// There is NO static route serving data/uploads/ (server/index.ts
+// serves only dist/), so these GETs are the auth-gated file-serving
+// endpoint — including for expense receipts, whose <img> could never
+// resolve against the API server before this change.
+const proofUploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', 'payment-proofs');
+fs.mkdirSync(proofUploadDir, { recursive: true });
+const proofUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, proofUploadDir),
+    filename: (_req, _file, cb) => {
+      cb(null, `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`);
+    }
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/')) cb(null, true);
+    else cb(new AccountingError('INVALID_FILE_TYPE', 'صورة إثبات التحويل يجب أن تكون صورة', 400));
+  }
+});
+
+shiftRouter.post(
+  '/payments/proofs',
+  requireAuth,
+  requirePermission('payments.record'),
+  proofUpload.single('file'),
+  (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الصورة مطلوب (حقل file)' });
+      return;
+    }
+    const rel = path.relative(path.resolve('.'), req.file.path).split(path.sep).join('/');
+    res.status(201).json({ path: rel });
+  }
+);
+
+function serveUploadFile(dirName: string, allowedExts: string[]) {
+  return (req: AuthedRequest, res: Response) => {
+    const name = String(req.params.name || '');
+    // Resolve the name strictly INSIDE the uploads dir: reject
+    // traversal, absolute paths and unexpected extensions.
+    if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+      return;
+    }
+    const ext = path.extname(name).toLowerCase();
+    if (!allowedExts.includes(ext)) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+      return;
+    }
+    const baseDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', dirName);
+    const full = path.resolve(baseDir, name);
+    if (!full.startsWith(baseDir + path.sep) || !fs.existsSync(full)) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+      return;
+    }
+    res.sendFile(full);
+  };
+}
+
+shiftRouter.get(
+  '/files/payment-proofs/:name',
+  requireAuth,
+  requirePermission('payments.view', 'shifts.view'),
+  serveUploadFile('payment-proofs', ['.jpg', '.jpeg', '.png', '.webp'])
+);
+
+shiftRouter.get(
+  '/files/expense-receipts/:name',
+  requireAuth,
+  requirePermission('expenses.view'),
+  serveUploadFile('expense-receipts', ['.jpg', '.jpeg', '.png', '.webp', '.pdf'])
+);
+
+// ------------------------------------------------------------------ shifts
+
+shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = (req.body || {}) as { shiftName?: string; openingCashCounted?: number };
+  const out = withTransaction(db, () =>
+    openShift(db, req.user!.propertyId, req.user!, {
+      shiftName: String(b.shiftName || ''),
+      openingCashCounted: Number(b.openingCashCounted || 0)
+    })
+  );
+  res.status(201).json({ shift: out });
+});
+
+shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = (req.body || {}) as { countedCash?: number; ledgerNotes?: string };
+  const out = withTransaction(db, () =>
+    closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+      countedCash: Number(b.countedCash),
+      ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
+    })
+  );
+  res.json(out);
+});
+
+shiftRouter.get('/shifts', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string>;
+  res.json(
+    listShifts(db, req.user!.propertyId, {
+      status: q.status,
+      date: q.date,
+      shiftName: q.shiftName,
+      page: q.page ? Number(q.page) : undefined,
+      pageSize: q.pageSize ? Number(q.pageSize) : undefined
+    })
+  );
+});
+
+shiftRouter.get('/shifts/current', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ shift: getCurrentShift(db, req.user!.propertyId) });
+});
+
+shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const date = String((req.query as Record<string, string>).date || new Date().toISOString().slice(0, 10));
+  res.json(dailyReconciliation(db, req.user!.propertyId, date));
+});
+
+shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(getEnvelope(db, req.user!.propertyId, Number(req.params.id)));
+});
+
+shiftRouter.post('/shifts/:id/receive', requireAuth, requirePermission('shifts.receive'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db: DatabaseSync) => {
+    const b = (req.body || {}) as { varianceReason?: string; ledgerNotes?: string };
+    const out = receiveShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+      varianceReason: b.varianceReason ? String(b.varianceReason) : undefined,
+      ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
+    });
+    return { body: out };
+  });
+});
+
+shiftRouter.post(
+  '/shifts/:id/operations/:opId/ledger',
+  requireAuth,
+  requirePermission('shifts.open', 'shifts.receive'),
+  (req: AuthedRequest, res) => {
+    const db = getDb();
+    const b = (req.body || {}) as { matched?: boolean };
+    const out = withTransaction(db, () =>
+      setLedgerMatched(db, req.user!.propertyId, req.user!, Number(req.params.opId), Boolean(b.matched))
+    );
+    res.json({ operation: out });
+  }
+);
+
+shiftRouter.post(
+  '/shifts/operations/:opId/correct-method',
+  requireAuth,
+  requirePermission('shifts.receive'),
+  (req: AuthedRequest, res) => {
+    const db = getDb();
+    const b = (req.body || {}) as {
+      containerId?: number;
+      gatewayReference?: string;
+      proofPhotoPath?: string;
+      reason?: string;
+    };
+    if (!b.containerId) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'containerId مطلوب للتصحيح' });
+      return;
+    }
+    const out = withTransaction(db, () =>
+      correctPaymentMethod(db, req.user!.propertyId, req.user!, Number(req.params.opId), {
+        containerId: Number(b.containerId),
+        gatewayReference: b.gatewayReference !== undefined ? String(b.gatewayReference) : undefined,
+        proofPhotoPath: b.proofPhotoPath !== undefined ? String(b.proofPhotoPath) : undefined,
+        reason: String(b.reason || '')
+      })
+    );
+    res.json(out);
+  }
+);
