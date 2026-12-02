@@ -648,6 +648,11 @@ test('S6 — bulk vs per-operation review + SoD skip + double-approval guard', a
       body: { decision: 'REJECTED', reason: 'المرجع غير مطابق لتحويلاتي' }
     });
     assert.equal(rej.status, 200, JSON.stringify(rej.json));
+    // The envelope shows the LIVE status: the per-op reject is visible
+    // before receive (frozen snapshot rows must not hide it).
+    const envLive = await envelope(ctx, ctx.mgr, shift.id);
+    assert.equal(envLive.operations.find((o) => o.payment_number === (p3.json as { paymentNumber: string }).paymentNumber)?.status, 'REJECTED');
+    assert.equal(envLive.operations.filter((o) => o.status === 'PENDING').length, 4);
     // Double decision on the same request → 409.
     const rej2 = await ctx.api(`/api/approvals/${op3!.approval_request_id}/decide`, {
       method: 'POST',
@@ -904,3 +909,18 @@ test('S1b — proof photo serving: gated GET, 401 without login, 404 on traversa
   }
 });
 
+
+test('S9b — receptionist can list cash containers (migration 035): the payment picker needs cash.view', async () => {
+  const { baseUrl, close } = await bootFresh();
+  try {
+    const ctx = await setupCtx(baseUrl);
+    const res = await ctx.api('/api/cash/containers', { token: ctx.rec });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    const containers = (res.json as { containers: Array<{ code: string }> }).containers;
+    assert.ok(Array.isArray(containers) && containers.length > 0, 'receptionist must see containers');
+    assert.ok(containers.some((c) => c.code === 'CNT-CB-FB'), 'shared cash container visible');
+    assert.ok(containers.some((c) => c.code === 'CNT-CB-INSTAPAY'), 'InstaPay container visible');
+  } finally {
+    await close();
+  }
+});
