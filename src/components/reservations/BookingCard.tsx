@@ -154,8 +154,10 @@ interface BookingCardProps {
  * never reduces Due) and subtracts everything else:
  *
  * - ONE primary action per card (the context's next step: Check-in, or
- *   Check-out, or Pay when there is a due, else Details). Everything
- *   else lives in the details drawer (pay / edit / amend / cancel /
+ *   Check-out, or Pay when there is a due, else Details) PLUS a pay
+ *   button next to it whenever anything is due — paying is a daily
+ *   receptionist action and must never hide inside the drawer.
+ *   Everything else lives in the details drawer (edit / amend / cancel /
  *   print are one click away there).
  * - Due is the single large number, with the booking currency code next
  *   to it (P1-15); Total / Paid are small grey text underneath, not a
@@ -235,7 +237,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const extraRooms = displayStays.length - roomRows.length;
 
   // D-6: one primary action — the context's next step. Everything else
-  // (pay / edit / amend / cancel / print) lives in the details drawer.
+  // (edit / amend / cancel / print) lives in the details drawer.
+  // EXCEPTION — pay: paying is a daily receptionist action, so the pay
+  // button is ALWAYS visible next to the primary action whenever
+  // anything is due (even when the primary is check-in / check-out),
+  // instead of hiding inside the drawer. When pay IS the primary
+  // action there is nothing extra to add.
   const primaryAction =
     canOperate && firstConfirmedStay
       ? { kind: 'checkin' as const, label: ar ? 'تسجيل وصول' : 'Check-in', cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <LogIn className="w-4 h-4" /> }
@@ -251,6 +258,14 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     else if (primaryAction.kind === 'pay') onOpenPayment(booking);
     else onOpenDetails(booking);
   };
+
+  // Pay button next to the primary action whenever anything is due
+  // (approved payments only — pending never reduces Due; balanceDue
+  // already reflects that). Hidden when nothing is due, when the user
+  // cannot record payments, when the booking is cancelled, or when
+  // pay is already the primary action.
+  const showPay =
+    canPay && balanceDue > 0.01 && booking.status !== 'CANCELLED' && primaryAction.kind !== 'pay';
 
   return (
     <div className="h-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md hover:border-blue-300 dark:hover:border-blue-700 transition-all flex flex-col overflow-hidden">
@@ -401,26 +416,41 @@ export const BookingCard: React.FC<BookingCardProps> = ({
         )}
       </div>
 
-      {/* Footer: ONE primary action + a quiet details button (D-6). */}
+      {/* Footer: primary action + pay (when due) — at most two buttons.
+          When pay is shown it takes the second slot (details stays one
+          click away via the guest name / card). When nothing is due the
+          quiet details icon is shown instead, as before. */}
       <div className="mt-auto px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
         <button
           onClick={runPrimary}
           title={primaryAction.kind === 'checkout' && balanceDue > 0.01
             ? (ar ? `يوجد رصيد مستحق ${fmtMoney(balanceDue, cur)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(balanceDue, cur)} — collect it first (or manager override with reason)`)
             : undefined}
-          className={`flex-1 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${primaryAction.cls}`}
+          className={`flex-1 min-w-0 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${primaryAction.cls}`}
         >
-          {primaryAction.icon} {primaryAction.label}
-          {primaryAction.kind === 'checkout' && balanceDue > 0.01 && (
-            <span className="opacity-90">• {ar ? `متبقٍ ${fmtMoney(balanceDue, cur)}` : `due ${fmtMoney(balanceDue, cur)}`}</span>
-          )}
+          <span className="shrink-0">{primaryAction.icon}</span>
+          <span className="truncate">
+            {primaryAction.label}
+            {primaryAction.kind === 'checkout' && balanceDue > 0.01 && !showPay && (
+              <> • {ar ? `متبقٍ ${fmtMoney(balanceDue, cur)}` : `due ${fmtMoney(balanceDue, cur)}`}</>
+            )}
+          </span>
         </button>
-        {primaryAction.kind !== 'details' && (
+        {showPay ? (
+          <button
+            onClick={() => onOpenPayment(booking)}
+            title={ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`}
+            className="flex-1 min-w-0 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 bg-[#c9a227] hover:bg-[#b8941f] text-[#0d2a45] transition-colors cursor-pointer"
+          >
+            <CreditCard className="w-4 h-4 shrink-0" />
+            <span className="truncate">{ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`}</span>
+          </button>
+        ) : primaryAction.kind !== 'details' ? (
           <button onClick={() => onOpenDetails(booking)} title={ar ? 'عرض التفاصيل' : 'Details'}
             className="h-9 w-9 shrink-0 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 hover:border-blue-300 dark:hover:border-blue-700 flex items-center justify-center transition-colors cursor-pointer">
             <Eye className="w-4 h-4" />
           </button>
-        )}
+        ) : null}
       </div>
     </div>
   );
