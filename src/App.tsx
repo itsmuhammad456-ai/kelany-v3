@@ -277,7 +277,7 @@ export default function App() {
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
       {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
+      {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
