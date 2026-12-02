@@ -172,6 +172,20 @@ export const WorkLists: React.FC<WorkListsProps> = ({
               >
                 <div className="min-w-0">
                   <div className="truncate font-bold">
+                    {kind === 'arrival' && st.room_hk_status && (
+                      <span
+                        className={`me-1 inline-block h-2.5 w-2.5 rounded-full align-middle ${
+                          st.room_hk_status === 'READY' || st.room_hk_status === 'CLEAN'
+                            ? 'bg-emerald-500'
+                            : st.room_hk_status === 'CLEANING'
+                              ? 'bg-amber-500'
+                              : st.room_hk_status === 'INSPECTED'
+                                ? 'bg-sky-500'
+                                : 'bg-rose-500'
+                        }`}
+                        title={st.room_hk_status === 'READY' || st.room_hk_status === 'CLEAN' ? (ar ? 'الغرفة جاهزة' : 'Room ready') : st.room_hk_status === 'CLEANING' ? (ar ? 'قيد التنظيف' : 'Cleaning') : st.room_hk_status === 'INSPECTED' ? (ar ? 'بانتظار الفحص' : 'Awaiting inspection') : (ar ? 'الغرفة متسخة — تعيق الوصول' : 'Room dirty — blocks arrival')}
+                      />
+                    )}
                     #{st.room_number} ({st.room_type_name_ar}) — {guestName(st)}
                   </div>
                   <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
