@@ -1,0 +1,408 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
+import { AccountingError, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import {
+  applyContainerDelta,
+  getBoxIdByDepartment,
+  getPortionBalance,
+  type ContainerRow
+} from './cashContainerService.ts';
+import { getBaseCurrency, getStoredRate } from './fxService.ts';
+
+/**
+ * Guest currency exchange (الصرافة) at the front desk.
+ *
+ * The guest hands the receptionist foreign cash and receives the
+ * base-currency equivalent from the front-desk drawer (CB-FD) at the
+ * STORED rate — or the reverse (guest gives base cash, receives
+ * foreign cash). The money never leaves the drawer: it is a
+ * container transfer inside CB-FD between the shared base cash
+ * container and the foreign cash container, at the FROZEN quoted
+ * amounts. The guest always gets exactly what was quoted — the
+ * destination amount is never recomputed from a rate at execution
+ * time, and there is NO auto-cover: the drawer is the drawer, so a
+ * shortfall is refused with the available amount named.
+ *
+ * The journal is posted in the base currency, following the
+ * container-transfer route's baseAmount logic exactly: when the
+ * source container is base currency the journal amount is the
+ * source amount; when the destination is base currency it is the
+ * destination amount; otherwise the source amount converted at
+ * the stored from→base rate.
+ */
+
+export type ExchangeDirection = 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN';
+
+export type CurrencyExchangeRow = {
+  id: number;
+  property_id: number;
+  exchange_number: string;
+  guest_name: string;
+  guest_id: number | null;
+  booking_id: number | null;
+  stay_id: number | null;
+  room_number: string | null;
+  direction: ExchangeDirection;
+  foreign_currency: string;
+  foreign_amount: number;
+  base_currency: string;
+  base_amount: number;
+  fx_rate: number;
+  fx_source: string;
+  fx_rate_at: string | null;
+  from_container_id: number;
+  to_container_id: number;
+  cash_box_id: number;
+  status: string;
+  approval_method: string | null;
+  approver_name: string | null;
+  approval_request_id: number | null;
+  voucher_number: string | null;
+  journal_entry_id: number | null;
+  notes: string | null;
+  requested_by: number;
+  approved_by: number | null;
+  approved_at: string | null;
+  executed_at: string | null;
+  rejection_reason: string | null;
+  created_at: string;
+};
+
+export function getExchangeOrThrow(db: DatabaseSync, propertyId: number, exchangeId: number): CurrencyExchangeRow {
+  const row = db
+    .prepare('SELECT * FROM currency_exchanges WHERE id = ? AND property_id = ?')
+    .get(exchangeId, propertyId) as CurrencyExchangeRow | undefined;
+  if (!row) throw new AccountingError('NOT_FOUND', 'عملية الصرافة غير موجودة', 404);
+  return row;
+}
+
+/**
+ * Serialize a currency_exchanges row to the camelCase shape the
+ * frontend ExchangeRecord type expects. The raw DB row is snake_case;
+ * returning it unwrapped would render every field undefined in the
+ * modal's success state and receipt (caught at integration, before
+ * any push). Extras come from joins the caller already made.
+ */
+export type SerializedExchange = {
+  id: number;
+  exchangeNumber: string;
+  voucherNumber: string | null;
+  status: string;
+  direction: ExchangeDirection;
+  foreignCurrency: string;
+  foreignAmount: number;
+  baseCurrency: string;
+  baseAmount: number;
+  fxRate: number;
+  fxSource: string;
+  fxRateAt: string | null;
+  guestName: string;
+  roomNumber: string | null;
+  approvalMethod: 'SYSTEM' | 'PHONE';
+  approverName: string | null;
+  approvalRequestNumber: string | null;
+  approvalRequestId: number | null;
+  journalEntryId: number | null;
+  journalNumber: string | null;
+  executedAt: string | null;
+  requesterName: string | null;
+  approverUserName: string | null;
+  guestId: number | null;
+  bookingId: number | null;
+  stayId: number | null;
+  boxNameAr: string | null;
+  notes: string | null;
+  createdAt: string;
+};
+
+export function serializeExchange(
+  row: CurrencyExchangeRow,
+  extras?: {
+    approvalRequestNumber?: string | null;
+    journalNumber?: string | null;
+    requesterName?: string | null;
+    approverUserName?: string | null;
+    boxNameAr?: string | null;
+  }
+): SerializedExchange {
+  return {
+    id: row.id,
+    exchangeNumber: row.exchange_number,
+    voucherNumber: row.voucher_number,
+    status: row.status,
+    direction: row.direction,
+    foreignCurrency: row.foreign_currency,
+    foreignAmount: row.foreign_amount,
+    baseCurrency: row.base_currency,
+    baseAmount: row.base_amount,
+    fxRate: row.fx_rate,
+    fxSource: row.fx_source,
+    fxRateAt: row.fx_rate_at,
+    guestName: row.guest_name,
+    roomNumber: row.room_number,
+    approvalMethod: row.approval_method === 'PHONE' ? 'PHONE' : 'SYSTEM',
+    approverName: row.approver_name,
+    approvalRequestNumber: extras?.approvalRequestNumber ?? null,
+    approvalRequestId: row.approval_request_id,
+    journalEntryId: row.journal_entry_id,
+    journalNumber: extras?.journalNumber ?? null,
+    executedAt: row.executed_at,
+    requesterName: extras?.requesterName ?? null,
+    approverUserName: extras?.approverUserName ?? null,
+    guestId: row.guest_id,
+    bookingId: row.booking_id,
+    stayId: row.stay_id,
+    boxNameAr: extras?.boxNameAr ?? null,
+    notes: row.notes,
+    createdAt: row.created_at
+  };
+}
+
+export function nextExchangeNumber(db: DatabaseSync, propertyId: number): string {
+  return nextSequenceNumber(db, 'currency_exchanges', 'exchange_number', 'EXC', propertyId);
+}
+
+/**
+ * Resolve the two containers an exchange moves between, plus the
+ * front-desk drawer. Base cash = the CASH-kind container in the base
+ * currency that is shared (CNT-CB-FB); foreign cash = the single
+ * CASH-kind container in the foreign currency.
+ */
+export function resolveExchangeContainers(
+  db: DatabaseSync,
+  propertyId: number,
+  foreignCurrency: string
+): { baseContainer: ContainerRow; foreignContainer: ContainerRow; fdBoxId: number; fdBoxNameAr: string } {
+  const base = getBaseCurrency(db, propertyId);
+  const foreign = String(foreignCurrency || '').toUpperCase();
+
+  const baseContainer = db
+    .prepare(
+      `SELECT * FROM cash_containers
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = 1 AND is_active = 1
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(propertyId, base) as ContainerRow | undefined;
+  if (!baseContainer) {
+    throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية مشتركة بالعملة الأساسية (${base})`, 404);
+  }
+
+  const foreignContainer = db
+    .prepare(
+      `SELECT * FROM cash_containers
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = 1
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(propertyId, foreign) as ContainerRow | undefined;
+  if (!foreignContainer) {
+    throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية بعملة ${foreign} — لا يمكن صرف هذه العملة`, 404);
+  }
+
+  const fdBoxId = getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
+  if (!fdBoxId) {
+    throw new AccountingError('CASH_BOX_NOT_FOUND', 'لا توجد خزنة استقبال (FRONT_DESK) لتنفيذ الصرافة منها', 404);
+  }
+  const fdBox = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, propertyId) as
+    | { name_ar: string }
+    | undefined;
+
+  return { baseContainer, foreignContainer, fdBoxId, fdBoxNameAr: fdBox?.name_ar || '' };
+}
+
+/** Which container is the source / destination for a direction. */
+export function exchangeSides(
+  direction: ExchangeDirection,
+  baseContainer: ContainerRow,
+  foreignContainer: ContainerRow
+): { from: ContainerRow; to: ContainerRow } {
+  return direction === 'FOREIGN_TO_BASE'
+    ? { from: baseContainer, to: foreignContainer }
+    : { from: foreignContainer, to: baseContainer };
+}
+
+/**
+ * Quote an exchange at the STORED foreign→base rate. Refuses (never
+ * 1:1) when no rate is known.
+ */
+export function computeExchangeQuote(
+  db: DatabaseSync,
+  propertyId: number,
+  direction: ExchangeDirection,
+  foreignCurrency: string,
+  foreignAmount: number
+): { fxRate: number; fxSource: string; fxRateAt: string; baseAmount: number; baseCurrency: string } {
+  const base = getBaseCurrency(db, propertyId);
+  const foreign = String(foreignCurrency || '').toUpperCase();
+  if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
+    throw new AccountingError('INVALID_DIRECTION', 'اتجاه الصرافة غير صحيح', 400);
+  }
+  const amt = roundMoney(Number(foreignAmount || 0));
+  if (!Number.isFinite(amt) || amt <= 0) {
+    throw new AccountingError('AMOUNT_INVALID', 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر', 400);
+  }
+  const stored = getStoredRate(db, propertyId, foreign, base);
+  if (!stored) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `لا يوجد سعر صرف معروف من ${foreign} إلى ${base} — حدّث أسعار الصرف قبل الصرافة`,
+      400
+    );
+  }
+  return {
+    fxRate: stored.rate,
+    fxSource: stored.source,
+    fxRateAt: stored.fetchedAt,
+    baseAmount: roundMoney(amt * stored.rate),
+    baseCurrency: base
+  };
+}
+
+/**
+ * The journal amount in base currency for a container movement,
+ * following the transfer route's baseAmount logic exactly.
+ */
+function exchangeBaseAmount(
+  db: DatabaseSync,
+  propertyId: number,
+  from: ContainerRow,
+  to: ContainerRow,
+  fromAmount: number,
+  toAmount: number
+): number {
+  const base = getBaseCurrency(db, propertyId);
+  if (String(from.currency).toUpperCase() === base.toUpperCase()) {
+    return fromAmount; // the source amount already is base currency
+  }
+  if (String(to.currency).toUpperCase() === base.toUpperCase()) {
+    return toAmount; // converted into base by the frozen quote
+  }
+  const fromBase = getStoredRate(db, propertyId, from.currency, base);
+  if (!fromBase) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `لا يوجد سعر صرف معروف من ${from.currency} إلى ${base} لترحيل القيد`,
+      400
+    );
+  }
+  return roundMoney(fromAmount * fromBase.rate);
+}
+
+/**
+ * Execute an APPROVED exchange: move the frozen amounts between the
+ * two containers inside the FD drawer, post ONE balanced journal,
+ * audit. The caller owns the exchange-row status update (approval
+ * flow vs phone path) — this only moves money + journal + audit.
+ * Throws INSUFFICIENT_CASH 409 (naming the box and the available
+ * amount) when the FD source portion cannot cover the frozen
+ * from-amount. No auto-cover: the drawer is the drawer.
+ */
+export function executeExchangeTransfer(
+  db: DatabaseSync,
+  propertyId: number,
+  exchange: CurrencyExchangeRow,
+  approver: AuthUser
+): { journalEntryId: number; journalNumber: string } {
+  const { baseContainer, foreignContainer, fdBoxId, fdBoxNameAr } = resolveExchangeContainers(
+    db,
+    propertyId,
+    exchange.foreign_currency
+  );
+  const { from, to } = exchangeSides(exchange.direction, baseContainer, foreignContainer);
+
+  // Frozen amounts — the guest gets exactly what was quoted.
+  const fromAmount =
+    exchange.direction === 'FOREIGN_TO_BASE' ? roundMoney(exchange.base_amount) : roundMoney(exchange.foreign_amount);
+  const toAmount =
+    exchange.direction === 'FOREIGN_TO_BASE' ? roundMoney(exchange.foreign_amount) : roundMoney(exchange.base_amount);
+
+  // Strict FD-portion sufficiency, no auto-cover.
+  const sourcePortion = getPortionBalance(db, propertyId, from.id, fdBoxId);
+  if (sourcePortion < fromAmount) {
+    throw new AccountingError(
+      'INSUFFICIENT_CASH',
+      `الحصة المتاحة من حاوية ${from.name_ar} في خزنة ${fdBoxNameAr} ${sourcePortion} ${from.currency} والمبلغ المطلوب ${fromAmount} ${from.currency}`,
+      409
+    );
+  }
+
+  const baseAmount = exchangeBaseAmount(db, propertyId, from, to, fromAmount, toAmount);
+
+  // from→to stored rate for the movement rows (falls back to the
+  // frozen quote, inverted when the quote runs the other way).
+  const storedFx = getStoredRate(db, propertyId, from.currency, to.currency);
+  const fxRate =
+    storedFx?.rate ??
+    (exchange.direction === 'FOREIGN_TO_BASE' ? 1 / exchange.fx_rate : exchange.fx_rate);
+  const fxSource = storedFx?.source ?? exchange.fx_source;
+
+  const je = postJournalEntry(db, {
+    propertyId,
+    entryDate: formatDateISO(),
+    sourceModule: 'CURRENCY_EXCHANGE',
+    sourceId: exchange.id,
+    referenceNumber: exchange.exchange_number,
+    description: `صرافة للضيف ${exchange.guest_name}: ${exchange.foreign_amount} ${exchange.foreign_currency} = ${exchange.base_amount} ${exchange.base_currency} بسعر ${exchange.fx_rate}`,
+    createdBy: exchange.requested_by,
+    approvedBy: approver.id,
+    lines: [
+      { accountId: to.account_id, debit: baseAmount, credit: 0, description: `صرافة وارد من ${from.name_ar}` },
+      { accountId: from.account_id, debit: 0, credit: baseAmount, description: `صرافة صادر إلى ${to.name_ar}` }
+    ]
+  });
+
+  const outDescription = `صرافة ${exchange.exchange_number} — ${fromAmount} ${from.currency} = ${toAmount} ${to.currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — الضيف ${exchange.guest_name}`;
+  applyContainerDelta(db, propertyId, from, -fromAmount, {
+    txType: 'TRANSFER_OUT',
+    boxTxType: 'TRANSFER_OUT',
+    description: outDescription,
+    journalEntryId: je.id,
+    counterContainerId: to.id,
+    boxId: fdBoxId,
+    fxRate,
+    fxSource,
+    amountConverted: toAmount,
+    referenceType: 'CURRENCY_EXCHANGE',
+    referenceId: String(exchange.id),
+    userId: approver.id
+  });
+  applyContainerDelta(db, propertyId, to, toAmount, {
+    txType: 'TRANSFER_IN',
+    boxTxType: 'TRANSFER_IN',
+    description: `صرافة ${exchange.exchange_number} — ${fromAmount} ${from.currency} = ${toAmount} ${to.currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — الضيف ${exchange.guest_name}`,
+    journalEntryId: je.id,
+    counterContainerId: from.id,
+    boxId: fdBoxId,
+    fxRate,
+    fxSource,
+    amountConverted: fromAmount,
+    referenceType: 'CURRENCY_EXCHANGE',
+    referenceId: String(exchange.id),
+    userId: approver.id
+  });
+
+  writeArabicAuditLog(db, {
+    propertyId,
+    userId: approver.id,
+    username: approver.username,
+    action: 'CURRENCY_EXCHANGE_EXECUTED',
+    entityType: 'CURRENCY_EXCHANGE',
+    entityId: exchange.id,
+    entityLabel: exchange.exchange_number,
+    messageAr: `تم تنفيذ صرف عملة للضيف ${exchange.guest_name}: ${exchange.foreign_amount} ${exchange.foreign_currency} = ${exchange.base_amount} ${exchange.base_currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — سند الصرف ${exchange.exchange_number} — قيد ${je.entryNumber}`,
+    after: {
+      exchangeId: exchange.id,
+      exchangeNumber: exchange.exchange_number,
+      direction: exchange.direction,
+      foreignAmount: exchange.foreign_amount,
+      foreignCurrency: exchange.foreign_currency,
+      baseAmount: exchange.base_amount,
+      baseCurrency: exchange.base_currency,
+      fxRate: exchange.fx_rate,
+      journalEntryId: je.id,
+      journalNumber: je.entryNumber
+    }
+  });
+
+  return { journalEntryId: je.id, journalNumber: je.entryNumber };
+}
