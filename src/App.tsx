@@ -19,6 +19,7 @@ import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
 import { AdminPage, HousekeepingPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
 import { SettingsPage } from './pages/SettingsPage';
+import { ChannelsPage } from './pages/ChannelsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 
@@ -36,7 +37,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin', 'notifications'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin', 'channels', 'notifications'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -290,6 +291,7 @@ export default function App() {
       {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
+      {activeRoute === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
     </Layout>
