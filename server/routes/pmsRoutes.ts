@@ -28,7 +28,18 @@ import {
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency } from '../services/fxService.ts';
+import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate } from '../services/fxService.ts';
+import { createApprovalRequest } from '../services/approvalService.ts';
+import {
+  computeExchangeQuote,
+  exchangeSides,
+  executeExchangeTransfer,
+  getExchangeOrThrow,
+  nextExchangeNumber,
+  resolveExchangeContainers,
+  serializeExchange
+} from '../services/currencyExchangeService.ts';
+import { getBoxIdByDepartment, getPortionBalance } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
@@ -2159,6 +2170,375 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     collectedFxUnconvertedCurrencies,
     pendingFxUnconvertedCurrencies,
     receivablesFxUnconvertedCurrencies
+  });
+});
+
+// ===== GUEST CURRENCY EXCHANGE (الصرافة) — front desk =====
+// The guest hands the receptionist foreign cash and receives the
+// base-currency equivalent from the FD drawer at the STORED rate
+// (or the reverse). Money never leaves the drawer: it is a container
+// transfer inside CB-FD at the FROZEN quoted amounts. SYSTEM =
+// through the Approvals Center; PHONE = manager approved by phone,
+// executed immediately, recorder attesting the manager by name.
+
+// GET /api/frontdesk/exchange/options — base currency, FD box, and
+// the foreign cash currencies that can be exchanged.
+pmsRouter.get('/frontdesk/exchange/options', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const fdBoxId = getBoxIdByDepartment(db, pid, 'FRONT_DESK');
+  const fdBox = fdBoxId
+    ? (db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
+        | { name_ar: string }
+        | undefined)
+    : undefined;
+  const rows = db
+    .prepare(
+      `SELECT id, currency, name_ar FROM cash_containers
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) != ? AND is_active = 1
+       ORDER BY currency ASC`
+    )
+    .all(pid, base) as Array<{ id: number; currency: string; name_ar: string }>;
+  res.json({
+    baseCurrency: base,
+    fdBoxId,
+    fdBoxName: fdBox?.name_ar || '',
+    foreignCurrencies: rows.map((r) => ({ code: r.currency, nameAr: r.name_ar, containerId: r.id }))
+  });
+});
+
+// GET /api/frontdesk/exchange/quote — read-only: validates a planned
+// exchange and shows its exact effect without changing any data.
+// Problems are reported in `issues` (same codes as the transfer
+// preview); `canExecute` is false while any error issue exists.
+pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const direction = String(req.query.direction || 'FOREIGN_TO_BASE').toUpperCase();
+  const foreignCurrency = String(req.query.foreignCurrency || '').toUpperCase();
+  const foreignAmountRaw = Number(req.query.foreignAmount);
+  const foreignAmount = Number.isFinite(foreignAmountRaw) ? roundMoney(foreignAmountRaw) : 0;
+  const base = getBaseCurrency(db, pid);
+  const issues: Array<{ code: string; message: string; maxAvailable?: number }> = [];
+
+  if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
+    issues.push({ code: 'DIRECTION_INVALID', message: 'اتجاه الصرافة غير صحيح' });
+  }
+  if (!foreignCurrency || foreignCurrency === base || !(ACTIVE_CURRENCIES as readonly string[]).includes(foreignCurrency)) {
+    issues.push({ code: 'CURRENCY_INVALID', message: `عملة الصرافة غير صحيحة — اختر عملة أجنبية من العملات النشطة وليست العملة الأساسية (${base})` });
+  }
+  if (!Number.isFinite(foreignAmountRaw) || foreignAmount <= 0) {
+    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر' });
+  }
+
+  // Containers resolve nullable here (a quote must report problems,
+  // not throw) — the POST path resolves them strictly instead.
+  const baseContainer = db
+    .prepare(
+      `SELECT * FROM cash_containers
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = 1 AND is_active = 1
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(pid, base) as { id: number; name_ar: string; currency: string } | undefined;
+  if (!baseContainer) {
+    throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية مشتركة بالعملة الأساسية (${base})`, 404);
+  }
+  const foreignContainer = foreignCurrency
+    ? (db
+        .prepare(
+          `SELECT * FROM cash_containers
+           WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = 1
+           ORDER BY id ASC LIMIT 1`
+        )
+        .get(pid, foreignCurrency) as { id: number; name_ar: string; currency: string } | undefined)
+    : undefined;
+  const fdBoxId = getBoxIdByDepartment(db, pid, 'FRONT_DESK');
+  if (!fdBoxId) {
+    throw new AccountingError('CASH_BOX_NOT_FOUND', 'لا توجد خزنة استقبال (FRONT_DESK) لتنفيذ الصرافة منها', 404);
+  }
+  const fdBox = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
+    | { name_ar: string }
+    | undefined;
+
+  const stored = foreignCurrency && foreignCurrency !== base ? getStoredRate(db, pid, foreignCurrency, base) : null;
+  if (foreignCurrency && foreignCurrency !== base && !stored) {
+    issues.push({
+      code: 'FX_RATE_UNKNOWN',
+      message: `لا يوجد سعر صرف معروف من ${foreignCurrency} إلى ${base} — حدّث أسعار الصرف قبل الصرافة`
+    });
+  }
+  if (foreignCurrency && foreignCurrency !== base && stored && !foreignContainer) {
+    issues.push({
+      code: 'CONTAINER_NOT_FOUND',
+      message: `لا توجد حاوية نقدية بعملة ${foreignCurrency} — لا يمكن صرف هذه العملة`
+    });
+  }
+
+  const fxRate = stored?.rate ?? null;
+  const baseAmount = fxRate !== null && foreignAmount > 0 ? roundMoney(foreignAmount * fxRate) : null;
+
+  const dir = direction as 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN';
+  const fromContainer = dir === 'FOREIGN_TO_BASE' ? baseContainer : foreignContainer ?? null;
+  const toContainer = dir === 'FOREIGN_TO_BASE' ? foreignContainer ?? null : baseContainer;
+  const fromAmount =
+    baseAmount !== null ? (dir === 'FOREIGN_TO_BASE' ? baseAmount : foreignAmount) : null;
+
+  let sourcePortion: number | null = null;
+  if (fromContainer) {
+    sourcePortion = getPortionBalance(db, pid, fromContainer.id, fdBoxId);
+    if (fromAmount !== null && sourcePortion < fromAmount) {
+      issues.push({
+        code: 'INSUFFICIENT_PORTION',
+        message: `الحصة المتاحة من حاوية ${fromContainer.name_ar} في خزنة ${fdBox?.name_ar || ''} ${sourcePortion} ${fromContainer.currency} والمبلغ المطلوب ${fromAmount} ${fromContainer.currency}`,
+        maxAvailable: sourcePortion
+      });
+    }
+  }
+
+  const canExecute = issues.length === 0;
+  const sourcePortionAfter =
+    sourcePortion !== null && canExecute && fromAmount !== null ? roundMoney(sourcePortion - fromAmount) : sourcePortion;
+
+  res.json({
+    direction,
+    foreignCurrency,
+    foreignAmount,
+    baseCurrency: base,
+    baseAmount,
+    fxRate,
+    fxSource: stored?.source ?? null,
+    fxRateAt: stored?.fetchedAt ?? null,
+    fromContainerId: fromContainer?.id ?? null,
+    fromContainerNameAr: fromContainer?.name_ar ?? null,
+    fromContainerCurrency: fromContainer?.currency ?? null,
+    toContainerId: toContainer?.id ?? null,
+    toContainerNameAr: toContainer?.name_ar ?? null,
+    toContainerCurrency: toContainer?.currency ?? null,
+    boxId: fdBoxId,
+    boxNameAr: fdBox?.name_ar || '',
+    sourcePortion,
+    sourcePortionAfter,
+    issues,
+    canExecute
+  });
+});
+
+// POST /api/frontdesk/exchange — record an exchange. SYSTEM creates
+// the exchange PENDING + an approval request (nothing moves until
+// the manager approves in the Approvals Center). PHONE executes
+// immediately (the recorder attests the manager's phone approval).
+pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db): { statusCode?: number; body: Record<string, unknown> } => {
+    const pid = req.user!.propertyId;
+    const b = (req.body || {}) as Record<string, unknown>;
+    const guestName = String(b.guestName || '').trim();
+    const direction = String(b.direction || '').toUpperCase();
+    const foreignCurrency = String(b.foreignCurrency || '').toUpperCase();
+    const foreignAmountRaw = Number(b.foreignAmount);
+    const foreignAmount = Number.isFinite(foreignAmountRaw) ? roundMoney(foreignAmountRaw) : 0;
+    const approvalMethod = String(b.approvalMethod || '').toUpperCase();
+    const approverName = String(b.approverName || '').trim();
+    const notes = String(b.notes || '').trim() || null;
+    const base = getBaseCurrency(db, pid);
+
+    if (!guestName) throw new AccountingError('VALIDATION', 'اسم الضيف مطلوب', 400);
+    if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
+      throw new AccountingError('INVALID_DIRECTION', 'اتجاه الصرافة غير صحيح', 400);
+    }
+    if (!foreignCurrency || foreignCurrency === base || !(ACTIVE_CURRENCIES as readonly string[]).includes(foreignCurrency)) {
+      throw new AccountingError('CURRENCY_INVALID', `عملة الصرافة غير صحيحة — اختر عملة أجنبية من العملات النشطة وليست العملة الأساسية (${base})`, 400);
+    }
+    if (!Number.isFinite(foreignAmountRaw) || foreignAmount <= 0) {
+      throw new AccountingError('AMOUNT_INVALID', 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر', 400);
+    }
+    if (!['SYSTEM', 'PHONE'].includes(approvalMethod)) {
+      throw new AccountingError('APPROVAL_METHOD_INVALID', 'طريقة الاعتماد غير صحيحة — SYSTEM أو PHONE', 400);
+    }
+    if (approvalMethod === 'PHONE' && !approverName) {
+      throw new AccountingError('VALIDATION', 'اسم المدير المعتمِد هاتفيًا مطلوب عند الاعتماد بالهاتف', 400);
+    }
+
+    const dir = direction as 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN';
+    // Quote first: an unknown rate refuses 400 here, before any
+    // container lookup (a currency with neither a rate nor a
+    // container is a rate problem first).
+    const quote = computeExchangeQuote(db, pid, dir, foreignCurrency, foreignAmount);
+    const { baseContainer, foreignContainer, fdBoxId } = resolveExchangeContainers(db, pid, foreignCurrency);
+
+    // Sufficiency dry-run against the FD portion (no auto-cover).
+    const { from, to } = exchangeSides(dir, baseContainer, foreignContainer);
+    const fromAmount = dir === 'FOREIGN_TO_BASE' ? quote.baseAmount : foreignAmount;
+    const sourcePortion = getPortionBalance(db, pid, from.id, fdBoxId);
+    if (sourcePortion < fromAmount) {
+      throw new AccountingError(
+        'INSUFFICIENT_CASH',
+        `الحصة المتاحة من حاوية ${from.name_ar} في خزنة الاستقبال ${sourcePortion} ${from.currency} والمبلغ المطلوب ${fromAmount} ${from.currency}`,
+        409
+      );
+    }
+
+    const exchangeNumber = nextExchangeNumber(db, pid);
+    const ins = db
+      .prepare(
+        `INSERT INTO currency_exchanges (
+          property_id, exchange_number, guest_name, guest_id, booking_id, stay_id, room_number,
+          direction, foreign_currency, foreign_amount, base_currency, base_amount,
+          fx_rate, fx_source, fx_rate_at,
+          from_container_id, to_container_id, cash_box_id,
+          status, approval_method, approver_name, notes, requested_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?)`
+      )
+      .run(
+        pid,
+        exchangeNumber,
+        guestName,
+        b.guestId ? Number(b.guestId) : null,
+        b.bookingId ? Number(b.bookingId) : null,
+        b.stayId ? Number(b.stayId) : null,
+        b.roomNumber ? String(b.roomNumber) : null,
+        dir,
+        foreignCurrency,
+        foreignAmount,
+        quote.baseCurrency,
+        quote.baseAmount,
+        quote.fxRate,
+        quote.fxSource,
+        quote.fxRateAt,
+        from.id,
+        to.id,
+        fdBoxId,
+        approvalMethod,
+        approvalMethod === 'PHONE' ? approverName : null,
+        notes,
+        req.user!.id
+      );
+    const exchangeId = Number(ins.lastInsertRowid);
+    let exchange = getExchangeOrThrow(db, pid, exchangeId);
+
+    if (approvalMethod === 'SYSTEM') {
+      const approval = createApprovalRequest(db, {
+        propertyId: pid,
+        operationType: 'CURRENCY_EXCHANGE',
+        entityType: 'CURRENCY_EXCHANGE',
+        entityId: exchangeId,
+        amount: quote.baseAmount,
+        currency: base,
+        reason: `صرافة: ${guestName} — ${foreignAmount} ${foreignCurrency} = ${quote.baseAmount} ${base} بسعر ${quote.fxRate}`,
+        payload: {
+          exchangeId,
+          direction: dir,
+          foreignCurrency,
+          foreignAmount,
+          baseAmount: quote.baseAmount,
+          fxRate: quote.fxRate
+        },
+        requestedBy: req.user!.id
+      });
+      db.prepare('UPDATE currency_exchanges SET approval_request_id = ? WHERE id = ?').run(approval.id, exchangeId);
+      exchange = getExchangeOrThrow(db, pid, exchangeId);
+      return {
+        statusCode: 201,
+        body: {
+          ok: true,
+          executed: false,
+          exchange: serializeExchange(exchange, { approvalRequestNumber: approval.requestNumber }),
+          approvalRequestId: approval.id,
+          requestNumber: approval.requestNumber,
+          voucherNumber: null as string | null,
+          journalEntryId: null as number | null,
+          journalNumber: null as string | null
+        }
+      };
+    }
+
+    // PHONE: manager approved by phone — execute immediately. The
+    // recorder (req.user) attests the approval; the manager's name
+    // and the time are recorded in the audit log below.
+    const exec = executeExchangeTransfer(db, pid, exchange, req.user!);
+    db.prepare(
+      `UPDATE currency_exchanges
+       SET status = 'APPROVED', approval_method = 'PHONE', approver_name = ?,
+           journal_entry_id = ?, approved_by = ?,
+           approved_at = datetime('now'), executed_at = datetime('now'), voucher_number = ?
+       WHERE id = ?`
+    ).run(approverName, exec.journalEntryId, req.user!.id, exchangeNumber, exchangeId);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CURRENCY_EXCHANGE_APPROVED',
+      entityType: 'CURRENCY_EXCHANGE',
+      entityId: exchangeId,
+      entityLabel: exchangeNumber,
+      messageAr: `تم تنفيذ صرف عملة بموافقة هاتفية من ${approverName} للضيف ${guestName}: ${foreignAmount} ${foreignCurrency} = ${quote.baseAmount} ${base} بسعر ${quote.fxRate} — سند الصرف ${exchangeNumber} — قيد ${exec.journalNumber}`,
+      after: {
+        exchangeId,
+        voucherNumber: exchangeNumber,
+        journalEntryId: exec.journalEntryId,
+        approvalMethod: 'PHONE',
+        approverName,
+        foreignAmount,
+        foreignCurrency,
+        baseAmount: quote.baseAmount,
+        baseCurrency: base,
+        fxRate: quote.fxRate
+      }
+    });
+    exchange = getExchangeOrThrow(db, pid, exchangeId);
+    return {
+      statusCode: 201,
+      body: {
+        ok: true,
+        executed: true,
+        exchange: serializeExchange(exchange, { journalNumber: exec.journalNumber }),
+        approvalRequestId: null as number | null,
+        requestNumber: null as string | null,
+        voucherNumber: exchangeNumber,
+        journalEntryId: exec.journalEntryId,
+        journalNumber: exec.journalNumber
+      }
+    };
+  });
+});
+
+// GET /api/frontdesk/exchange/:id — one exchange with requester /
+// approver names, for the receipt modal. Serialized camelCase (see
+// serializeExchange) — the raw snake_case row would render every
+// field undefined in the modal.
+pmsRouter.get('/frontdesk/exchange/:id', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT ce.*, u1.full_name AS requesterName, u2.full_name AS approverUserName,
+              ar.request_number AS approvalRequestNumber, je.entry_number AS journalNumber,
+              cb.name_ar AS boxNameAr
+       FROM currency_exchanges ce
+       LEFT JOIN users u1 ON u1.id = ce.requested_by
+       LEFT JOIN users u2 ON u2.id = ce.approved_by
+       LEFT JOIN approval_requests ar ON ar.id = ce.approval_request_id
+       LEFT JOIN journal_entries je ON je.id = ce.journal_entry_id
+       LEFT JOIN cash_boxes cb ON cb.id = ce.cash_box_id
+       WHERE ce.id = ? AND ce.property_id = ?`
+    )
+    .get(Number(req.params.id), req.user!.propertyId) as
+    | (Record<string, unknown> & {
+        requesterName: string | null;
+        approverUserName: string | null;
+        approvalRequestNumber: string | null;
+        journalNumber: string | null;
+        boxNameAr: string | null;
+      })
+    | undefined;
+  if (!row) throw new AccountingError('NOT_FOUND', 'عملية الصرافة غير موجودة', 404);
+  res.json({
+    exchange: serializeExchange(row as unknown as Parameters<typeof serializeExchange>[0], {
+      approvalRequestNumber: row.approvalRequestNumber,
+      journalNumber: row.journalNumber,
+      requesterName: row.requesterName,
+      approverUserName: row.approverUserName,
+      boxNameAr: row.boxNameAr
+    })
   });
 });
 
