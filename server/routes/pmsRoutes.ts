@@ -169,6 +169,11 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
     const rm = db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
     if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
     db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, roomId);
+    // Keep the cleanliness dimension in sync when the manual status is
+    // itself a cleanliness state; the check-in gate still reads hk_status.
+    if (status === 'DIRTY') db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(roomId);
+    if (status === 'CLEANING') db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(roomId);
+    if (status === 'AVAILABLE') db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(roomId);
     db.prepare(
       'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(pid, roomId, rm.status, status, reason || 'Manual update', req.user!.id);
@@ -1760,7 +1765,9 @@ pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission(
 
 pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => ({
-    body: checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!)
+    body: checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
+      forceClean: Boolean((req.body || {}).forceClean)
+    })
   }));
 });
 
@@ -1922,7 +1929,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const baseCurrency = getBaseCurrency(db, pid);
 
   const baseQuery = `
-    SELECT s.*, r.room_number, r.status AS room_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+    SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
            bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
     FROM stays s
     JOIN rooms r ON r.id = s.room_id
@@ -2161,6 +2168,64 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(pid) as { cnt: number }
   ).cnt;
 
+  // ---- Housekeeping summary (migration 029) ----
+  // Blocking arrivals = arrival today whose room is not ready (hk DIRTY /
+  // CLEANING / INSPECTED). One compact object for the dashboard strip;
+  // the full board lives at GET /api/housekeeping/board.
+  const hkStats = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS ready,
+         SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(pid) as Record<string, number>;
+  const hkBlocking = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
+              s.early_check_in_requested, s.early_check_in_time,
+              ht.id AS task_id, ht.status AS task_status, u.full_name AS assigned_name, ht.due_at
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN guests g ON g.id = b.primary_guest_id
+       LEFT JOIN housekeeping_tasks ht ON ht.room_id = s.room_id AND ht.work_date = ?
+         AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
+       LEFT JOIN users u ON u.id = ht.assigned_to
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
+         AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED')
+       ORDER BY r.room_number LIMIT 5`
+    )
+    .all(today, pid, today) as Array<Record<string, unknown>>;
+  const hkTasksToday = db
+    .prepare(
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready
+       FROM housekeeping_tasks WHERE property_id = ? AND work_date = ?`
+    )
+    .get(pid, today) as { total: number; ready: number };
+  const hkSlaDue = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM housekeeping_tasks
+       WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL
+         AND due_at <= ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
+    )
+    .get(pid, today, new Date().toISOString().slice(0, 16).replace('T', ' ')) as { c: number };
+  const housekeeping = {
+    dirty: hkStats.dirty || 0,
+    cleaning: hkStats.cleaning || 0,
+    ready: hkStats.ready || 0,
+    inspectedPending: hkStats.inspected || 0,
+    blockingArrivals: hkBlocking.length,
+    blockingList: hkBlocking,
+    earlyCheckinsWaiting: 0,
+    checkoutsPending: departures.length,
+    slaDueNow: hkSlaDue.c || 0,
+    todayProgressPct: hkTasksToday.total > 0 ? Math.round(((hkTasksToday.ready || 0) / hkTasksToday.total) * 100) : 100,
+    tasksToday: hkTasksToday.total || 0
+  };
+
   const totalRooms = roomStats.total || 1;
   const occupancyPct = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
 
@@ -2192,6 +2257,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     collectedByMethod,
     pendingApprovalsCount,
     baseCurrency,
+    housekeeping,
     // Extra fields (not in src/pages/frontdesk/types.ts BoardData):
     // currencies that could not be converted to base because no stored
     // FX rate exists — excluded from the totals, never added 1:1.
