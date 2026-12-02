@@ -5,15 +5,17 @@
 import { LogIn, LogOut, Users, Percent, BedDouble, Wallet, Banknote, Hourglass } from 'lucide-react';
 import { fmtMoney } from '../../i18n';
 import type { Lang } from '../../types';
-import type { BoardKpis } from './types';
+import type { BoardKpis, HousekeepingSummary } from './types';
 
 export interface KpiStripProps {
   kpis: BoardKpis;
   baseCurrency: string;
   lang: Lang;
+  // Housekeeping summary (migration 029) — second line of the rooms block.
+  hk?: HousekeepingSummary;
 }
 
-export default function KpiStrip({ kpis, baseCurrency, lang }: KpiStripProps) {
+export default function KpiStrip({ kpis, baseCurrency, lang, hk }: KpiStripProps) {
   const ar = lang === 'ar';
   const occ = Math.max(0, Math.min(100, kpis.occupancyPct || 0));
 
@@ -69,7 +71,7 @@ export default function KpiStrip({ kpis, baseCurrency, lang }: KpiStripProps) {
         </div>
       </div>
 
-      {/* 5 — حالة الغرف: جاهزة / متسخة / خارج الخدمة */}
+      {/* 5 — حالة الغرف: جاهزة / نظيفة / متسخة / قيد التنظيف / بانتظار الفحص / خارج الخدمة (ثنائية الأبعاد، migration 029) */}
       <div className={block}>
         <div className="flex items-center gap-1">
           <BedDouble className="w-3.5 h-3.5 shrink-0 text-slate-500" />
@@ -86,6 +88,16 @@ export default function KpiStrip({ kpis, baseCurrency, lang }: KpiStripProps) {
             {ar ? 'خ. الخدمة' : 'OOS'} {kpis.roomsOutOfService}
           </span>
         </div>
+        {hk && (
+          <div className="flex items-center gap-2 mt-0.5 text-[11px] font-bold leading-tight truncate">
+            <span className="text-amber-600">{ar ? 'تنظيف' : 'Cleaning'} {hk.cleaning}</span>
+            <span className="text-sky-600">{ar ? 'بانتظار الفحص' : 'Inspect'} {hk.inspectedPending}</span>
+            <span className={hk.blockingArrivals > 0 ? 'text-rose-600' : 'text-emerald-600'}>
+              {ar ? 'تعيق وصولاً' : 'Blocking'} {hk.blockingArrivals}
+            </span>
+            <span className="text-slate-500">{ar ? 'إنجاز' : 'Done'} {hk.todayProgressPct}%</span>
+          </div>
+        )}
       </div>
 
       {/* 6 — إيراد اليوم */}
