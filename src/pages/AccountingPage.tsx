@@ -125,6 +125,40 @@ function ModalShell({ title, onClose, children, wide }: { title: string; onClose
 const inputCls = 'w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800';
 const labelCls = 'block font-bold mb-1 text-slate-600 dark:text-slate-300';
 
+const AR_MONTH_NAMES = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+
+// --- Owner-first card: one plain-Arabic number, clickable to its detail. ---
+function OwnerCard({ testId, label, sub, value, hint, tone, onClick }: {
+  testId: string;
+  label: string;
+  sub: string;
+  value: string;
+  hint: string;
+  tone: 'in' | 'out' | 'profit' | 'cash' | 'due';
+  onClick: () => void;
+}) {
+  const toneCls = {
+    in: 'text-emerald-600',
+    out: 'text-rose-600',
+    profit: 'text-[#0d2a45] dark:text-[#c9a227]',
+    cash: 'text-[#0d2a45] dark:text-white',
+    due: 'text-amber-600'
+  }[tone];
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onClick}
+      className="text-start bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-1 cursor-pointer hover:border-[#c9a227] hover:shadow-md transition-shadow"
+    >
+      <div className="text-[11px] font-bold text-slate-500">{label}</div>
+      <div className={`text-[22px] leading-7 font-extrabold ${toneCls}`} dir="ltr" style={{ textAlign: 'right' }}>{value}</div>
+      <div className="text-[11px] text-slate-400">{sub}</div>
+      <div className="text-[11px] font-bold text-amber-600 pt-0.5">{hint} ←</div>
+    </button>
+  );
+}
+
 export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
   property,
@@ -132,7 +166,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
-  const [tab, setTab] = useState<'journals' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('journals');
+  const [tab, setTab] = useState<'owner' | 'journals' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('owner');
   const [me, setMe] = useState<UserSession | null>(null);
   const isAdmin = me?.roleCode === 'SYSTEM_ADMIN' || me?.roleCode === 'HOTEL_MANAGER';
 
@@ -274,8 +308,8 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   };
 
   useEffect(() => {
-    if (tab === 'reports') loadReports();
-  }, [tab]);
+    if (tab === 'reports' || tab === 'owner') loadReports();
+  }, [tab, refreshSignal]);
 
   const postableAccounts = useMemo(() => coa.filter((a) => a.is_postable), [coa]);
   const headerAccounts = useMemo(() => coa.filter((a) => !a.is_postable), [coa]);
@@ -516,6 +550,27 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     return a ? Math.abs(a.net_balance) : 0;
   }, [tb]);
 
+  // --- Owner view (plain Arabic, no accounting jargon) ---
+  // All figures come from existing endpoints only: monthly P&L
+  // (revenue / expense / net for the current month), cash-drift
+  // (cash position = all containers in base currency), AR aging
+  // (money owed to us), trial balance (balanced or not).
+  // There is no "today revenue" endpoint, so the owner view shows
+  // the current month — labelled as such.
+  const currentMonthRow = monthlyPnl?.months?.[monthlyPnl.months.length - 1] ?? null;
+  const currentMonthLabel = currentMonthRow
+    ? (() => {
+        const [y, m] = currentMonthRow.month.split('-');
+        return `${AR_MONTH_NAMES[Number(m) - 1] || ''} ${y}`;
+      })()
+    : '';
+  const cashPosition = cashDrift?.grandContainerTotalBase ?? null;
+  const arTotal = arAging?.totals.total ?? null;
+  const openReport = (sub: 'monthly' | 'departments' | 'ar' | 'drift') => {
+    setReportSub(sub);
+    setTab('reports');
+  };
+
   const submitSettle = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settleModal) return;
@@ -574,12 +629,16 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Calculator className="w-5 h-5 text-amber-500" />
-          <h2 className="text-lg font-extrabold">{ar ? 'النظام المحاسبي العام (GL)' : 'Double-Entry Accounting & General Ledger'}</h2>
+          <span className="w-9 h-9 rounded-xl bg-[#0d2a45] text-[#c9a227] flex items-center justify-center shrink-0"><Calculator className="w-5 h-5" /></span>
+          <div>
+            <h2 className="text-lg font-extrabold">{ar ? 'دفتر حسابات الفندق' : 'Hotel Ledger'}</h2>
+            <p className="text-[11px] text-slate-500">{ar ? 'أرقامك ببساطة: دخل كام، خرج كام، كسبنا كام — من غير مصطلحات محاسبية' : 'Your numbers, plainly: money in, money out, profit — no accounting jargon'}</p>
+          </div>
         </div>
         <div className="flex flex-wrap gap-1.5 text-xs">
           {(
             [
+              ['owner', ar ? 'نظرة المالك' : 'Owner View'],
               ['journals', ar ? 'القيود اليومية' : 'Journals'],
               ['tb', ar ? 'ميزان المراجعة' : 'Trial Balance'],
               ['ledger', ar ? 'دفتر الأستاذ' : 'Ledger'],
@@ -591,8 +650,9 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           ).map(([k, lbl]) => (
             <button
               key={k}
+              data-testid={k === 'owner' ? 'tab-owner' : undefined}
               onClick={() => setTab(k)}
-              className={`px-3 py-1.5 rounded-lg font-bold ${tab === k ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'border'}`}
+              className={`px-3 py-1.5 rounded-lg font-bold ${tab === k ? (k === 'owner' ? 'bg-[#c9a227] text-slate-950' : 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950') : 'border'}`}
             >
               {lbl}
             </button>
@@ -600,8 +660,83 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
         </div>
       </div>
 
+      <div data-testid="gl-explainer" className="rounded-xl border border-[#c9a227]/50 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs font-bold text-slate-700 dark:text-amber-100 leading-6">
+        {ar
+          ? 'النظام المحاسبي = الدفتر اللي بيسجّل كل حاجة حصلت بالفعل (بعد الموافقة). مركز الموافقات = البوابة اللي بتقرر فيها إيه يعدّي قبل ما يحصل.'
+          : 'The ledger is the book that records everything that already happened (after approval). The Approval Center is the gate that decides what passes before it happens.'}
+      </div>
+
       {msg && (
         <div className={`p-2.5 rounded-lg text-xs font-semibold ${msgKind === 'ok' ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200'}`}>{msg}</div>
+      )}
+
+      {tab === 'owner' && (
+        <div className="space-y-3" data-testid="owner-view">
+          <div className="text-sm font-extrabold text-[#0d2a45] dark:text-white">
+            {ar ? `أرقام شهر ${currentMonthLabel || '…'}` : `This month ${currentMonthLabel || '…'}`}
+            <span className="block text-[11px] font-bold text-slate-500 mt-0.5">{ar ? 'كل رقم تحت اضغط عليه يفتح لك التفصيل وراه' : 'Tap any number to open its detail'}</span>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2.5">
+            <OwnerCard
+              testId="owner-income"
+              label={ar ? 'دخل الشهر' : 'Money in this month'}
+              sub={ar ? `إيرادات ${currentMonthLabel}` : `Revenue — ${currentMonthLabel}`}
+              value={currentMonthRow ? fmtMoney(currentMonthRow.revenue, cur) : '…'}
+              hint={ar ? 'تفصيل الإيرادات' : 'Revenue detail'}
+              tone="in"
+              onClick={() => openReport('monthly')}
+            />
+            <OwnerCard
+              testId="owner-expense"
+              label={ar ? 'خرج الشهر' : 'Money out this month'}
+              sub={ar ? `مصروفات ${currentMonthLabel}` : `Expenses — ${currentMonthLabel}`}
+              value={currentMonthRow ? fmtMoney(currentMonthRow.expense, cur) : '…'}
+              hint={ar ? 'تفصيل المصروفات' : 'Expense detail'}
+              tone="out"
+              onClick={() => openReport('monthly')}
+            />
+            <OwnerCard
+              testId="owner-profit"
+              label={ar ? 'كسبنا كام؟' : 'Profit this month'}
+              sub={ar ? 'دخل الشهر − مصروف الشهر' : 'Money in − money out'}
+              value={currentMonthRow ? fmtMoney(currentMonthRow.netIncome, cur) : '…'}
+              hint={ar ? 'قائمة الدخل' : 'Income statement'}
+              tone="profit"
+              onClick={() => setTab('statements')}
+            />
+            <OwnerCard
+              testId="owner-cash"
+              label={ar ? 'فلوسنا المتاحة' : 'Cash on hand'}
+              sub={ar ? 'مجموع الخزائن والحسابات' : 'All cash boxes & accounts'}
+              value={cashPosition !== null ? fmtMoney(cashPosition, cur) : '…'}
+              hint={ar ? 'مطابقة النقدية' : 'Cash reconciliation'}
+              tone="cash"
+              onClick={() => openReport('drift')}
+            />
+            <OwnerCard
+              testId="owner-ar"
+              label={ar ? 'فلوس لينا عند الناس' : 'Money owed to us'}
+              sub={ar ? 'مستحقات عند النزلاء والعملاء' : 'Due from guests & customers'}
+              value={arTotal !== null ? fmtMoney(arTotal, cur) : '…'}
+              hint={ar ? 'مين عليه كام؟' : 'Who owes what?'}
+              tone="due"
+              onClick={() => openReport('ar')}
+            />
+          </div>
+          <button
+            type="button"
+            data-testid="owner-balance"
+            onClick={() => setTab('tb')}
+            className={`w-full rounded-xl border p-3.5 text-sm font-extrabold cursor-pointer hover:shadow-md transition-shadow ${tb && !tb.totals.is_balanced ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 text-rose-700 dark:text-rose-200' : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 text-emerald-700 dark:text-emerald-200'}`}
+          >
+            {!tb
+              ? '…'
+              : tb.totals.is_balanced
+                ? (ar ? 'الميزان متوازن ✓ — كل الأرقام مظبوطة (اضغط لعرض ميزان المراجعة)' : 'Balanced ✓ — every figure checks out (tap to open the trial balance)')
+                : (ar ? `فيه فرق ⚠ — المدين ${fmtMoney(tb.totals.total_debit, cur)} والدائن ${fmtMoney(tb.totals.total_credit, cur)}، الفرق ${fmtMoney(Math.abs(tb.totals.total_debit - tb.totals.total_credit), cur)} (اضغط لعرض ميزان المراجعة)` : `Difference ⚠ — debit ${fmtMoney(tb.totals.total_debit, cur)} vs credit ${fmtMoney(tb.totals.total_credit, cur)} (tap to open the trial balance)`)}
+          </button>
+          <p className="text-[11px] text-slate-500 text-center">{ar ? 'التفاصيل الكاملة موجودة في تبويبات المحاسب تحت — دي نظرة المالك بس.' : 'Full detail lives in the accountant tabs — this is the owner view only.'}</p>
+        </div>
       )}
 
       {tab === 'journals' && (
