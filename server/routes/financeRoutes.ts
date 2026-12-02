@@ -6,11 +6,19 @@ import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writ
 import {
   AccountingError,
   assertCashBoxBaseCurrency,
+  checkJournalIntegrity,
+  closeFiscalPeriod,
   getAccountIdByRole,
+  getArAging,
+  getCashDrift,
+  getClosePreview,
+  getDepartmentPnL,
   getFinancialStatements,
+  getMonthlyPnL,
   getTrialBalance,
   nextSequenceNumber,
   postJournalEntry,
+  reopenFiscalPeriod,
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
@@ -1182,20 +1190,27 @@ financeRouter.post('/accounting/periods/:id/close', requireAuth, requirePermissi
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
-  db.prepare("UPDATE fiscal_periods SET status = 'CLOSED', closed_by = ?, closed_at = datetime('now') WHERE id = ? AND property_id = ?").run(
-    req.user!.id,
-    id,
-    pid
-  );
-  writeAuditLog(db, {
-    propertyId: pid,
-    userId: req.user!.id,
-    username: req.user!.username,
-    action: 'FISCAL_PERIOD_CLOSED',
-    entityType: 'FISCAL_PERIOD',
-    entityId: id
-  });
-  res.json({ ok: true });
+  // P1-6: a real close — TB-balanced check, no DRAFT journals in the
+  // period, one closing journal (revenue/expense → retained earnings
+  // 3102), then the period locks. The old bare flag flip is gone.
+  const out = closeFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
+  res.json({ ok: true, ...out });
+});
+
+financeRouter.post('/accounting/periods/:id/reopen', requireAuth, requirePermission('accounting.close_period'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  // Re-opening is audit-logged and admin/manager-only; the closing
+  // journal stays — re-opening only allows new corrective entries.
+  const out = reopenFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
+  res.json({ ok: true, ...out });
+});
+
+financeRouter.get('/accounting/close-preview/:id', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = getClosePreview(db, req.user!.propertyId, Number(req.params.id));
+  res.json(out);
 });
 
 financeRouter.get('/accounting/journals', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
@@ -1206,7 +1221,12 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
   const accountId = Number(req.query.accountId || 0);
   const sourceModule = req.query.sourceModule ? String(req.query.sourceModule) : '';
   const status = req.query.status ? String(req.query.status) : '';
-  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
+  // P1-9: server-side pagination + free-text search (description /
+  // reference / entry number / source id). Numbered pages in the UI.
+  const q = req.query.q ? String(req.query.q).trim() : '';
+  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 500);
+  const page = Math.max(Number(req.query.page || 1), 1);
+  const offset = (page - 1) * limit;
 
   const where = ['je.property_id = ?'];
   const params: (string | number)[] = [pid];
@@ -1218,31 +1238,56 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
     where.push('EXISTS (SELECT 1 FROM journal_lines jl2 WHERE jl2.journal_entry_id = je.id AND jl2.account_id = ?)');
     params.push(accountId);
   }
+  if (q) {
+    where.push('(je.description LIKE ? OR je.reference_number LIKE ? OR je.entry_number LIKE ? OR je.source_id LIKE ?)');
+    const like = `%${q}%`;
+    params.push(like, like, like, like);
+  }
+
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM journal_entries je WHERE ${where.join(' AND ')}`)
+    .get(...params) as { cnt: number };
+  const total = Number(totalRow?.cnt || 0);
 
   const entries = db
     .prepare(
-      `SELECT je.*, u.full_name AS created_by_name
+      `SELECT je.*, u.full_name AS created_by_name, u2.full_name AS approved_by_name,
+              ar.request_number AS approval_request_number, ar.status AS approval_status
        FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by
-       WHERE ${where.join(' AND ')} ORDER BY je.id DESC LIMIT ?`
+       LEFT JOIN users u2 ON u2.id = je.approved_by
+       LEFT JOIN approval_requests ar ON ar.id = je.approval_request_id
+       WHERE ${where.join(' AND ')} ORDER BY je.id DESC LIMIT ? OFFSET ?`
     )
-    .all(...params, limit) as Array<{ id: number }>;
+    .all(...params, limit, offset) as Array<{ id: number }>;
 
   const enriched = entries.map((e) => ({
     ...e,
     lines: db
       .prepare(
-        `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.name_en AS account_name_en
+        `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.name_en AS account_name_en,
+                cc.code AS cost_center_code, cc.name_ar AS cost_center_name_ar
          FROM journal_lines jl JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         LEFT JOIN cost_centers cc ON cc.id = jl.cost_center_id
          WHERE jl.journal_entry_id = ?`
       )
       .all(e.id)
   }));
-  res.json({ journals: enriched });
+  res.json({ journals: enriched, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit });
 });
 
 financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const { entryDate, description, referenceNumber, lines } = req.body || {};
+    const cleanLines = (Array.isArray(lines) ? lines : []).map((l: Record<string, unknown>) => ({
+      accountId: Number(l.accountId),
+      costCenterId: l.costCenterId ? Number(l.costCenterId) : null,
+      debit: Number(l.debit || 0),
+      credit: Number(l.credit || 0),
+      description: String(l.description || description || '')
+    }));
+    // G4: a manual journal is created DRAFT — it posts NOTHING until
+    // a different user approves it in the Approvals Center. The
+    // creator can never approve their own journal (SoD, server-side).
     const out = postJournalEntry(db, {
       propertyId: req.user!.propertyId,
       entryDate,
@@ -1250,11 +1295,41 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
       referenceNumber,
       description,
       isManual: true,
+      status: 'DRAFT',
       createdBy: req.user!.id,
-      approvedBy: req.user!.id,
-      lines
+      lines: cleanLines
     });
-    return { statusCode: 201, body: out };
+    const totalAmount = out.totalDebit;
+    const approval = createApprovalRequest(db, {
+      propertyId: req.user!.propertyId,
+      operationType: 'MANUAL_JOURNAL',
+      entityType: 'MANUAL_JOURNAL',
+      entityId: out.id,
+      amount: totalAmount,
+      currency: getBaseCurrency(db, req.user!.propertyId),
+      reason: String(description || 'قيد يدوي'),
+      payload: {
+        journalEntryId: out.id,
+        entryNumber: out.entryNumber,
+        description: String(description || ''),
+        lines: cleanLines.map((l) => ({ accountId: l.accountId, debit: l.debit, credit: l.credit }))
+      },
+      requestedBy: req.user!.id
+    });
+    db.prepare('UPDATE journal_entries SET approval_request_id = ? WHERE id = ?').run(approval.id, out.id);
+    writeAuditLog(db, {
+      propertyId: req.user!.propertyId,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'MANUAL_JOURNAL_CREATED',
+      entityType: 'JOURNAL_ENTRY',
+      entityId: out.id,
+      after: { entryNumber: out.entryNumber, totalDebit: out.totalDebit, approvalRequestNumber: approval.requestNumber, status: 'DRAFT' }
+    });
+    return {
+      statusCode: 201,
+      body: { ...out, approvalRequestId: approval.id, approvalRequestNumber: approval.requestNumber }
+    };
   });
 });
 
@@ -1288,17 +1363,188 @@ financeRouter.get('/accounting/statements', requireAuth, requirePermission('acco
 
 financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
   const db = getDb();
-  const accountId = Number(req.query.accountId);
+  const pid = req.user!.propertyId;
+  const accountId = Number(req.query.accountId || 0);
+  const startDate = req.query.startDate ? String(req.query.startDate) : '';
+  const endDate = req.query.endDate ? String(req.query.endDate) : '';
+  const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 300);
+  const page = Math.max(Number(req.query.page || 1), 1);
+  const offset = (page - 1) * limit;
+
+  const where = ['je.property_id = ?', "je.status IN ('POSTED','REVERSED')"];
+  const params: (string | number)[] = [pid];
+  if (accountId) { where.push('jl.account_id = ?'); params.push(accountId); }
+  if (startDate) { where.push('je.entry_date >= ?'); params.push(startDate); }
+  if (endDate) { where.push('je.entry_date <= ?'); params.push(endDate); }
+
+  // Opening balance: net of everything before the range (drafts excluded).
+  let openingBalance = 0;
+  if (startDate && accountId) {
+    const row = db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE je.property_id = ? AND jl.account_id = ? AND je.status IN ('POSTED','REVERSED') AND je.entry_date < ?`
+      )
+      .get(pid, accountId, startDate) as { net: number };
+    openingBalance = roundMoney(row.net);
+  }
+  const totalRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id WHERE ${where.join(' AND ')}`
+    )
+    .get(...params) as { cnt: number };
+  const total = Number(totalRow?.cnt || 0);
+
   const rows = db
     .prepare(
-      `SELECT jl.*, je.entry_number, je.entry_date, je.description AS entry_description, je.source_module, je.status
+      `SELECT jl.*, je.entry_number, je.entry_date, je.description AS entry_description, je.source_module, je.status,
+              coa.code AS account_code, coa.name_ar AS account_name_ar
        FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
-       WHERE je.property_id = ? AND (? = 0 OR jl.account_id = ?)
-       ORDER BY je.entry_date ASC, je.id ASC LIMIT 300`
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY je.entry_date ASC, je.id ASC, jl.id ASC LIMIT ? OFFSET ?`
     )
-    .all(req.user!.propertyId, accountId || 0, accountId || 0);
-  res.json({ lines: rows });
+    .all(...params, limit, offset) as Array<{ debit: number; credit: number; entry_date: string; journal_entry_id: number; id: number }>;
+
+  // Running balance across ALL lines up to this page (not just the
+  // page): the balance at the page start is the opening balance plus
+  // every line sorting before the page's first line, by
+  // (entry_date, entry id, line id).
+  let running = openingBalance;
+  if (offset > 0 && rows.length > 0) {
+    const first = rows[0] as { entry_date: string; journal_entry_id: number; id: number };
+    const before = db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE ${where.join(' AND ')} AND (je.entry_date, je.id, jl.id) < (?, ?, ?)`
+      )
+      .get(...params, first.entry_date, first.journal_entry_id, first.id) as { net: number };
+    running = roundMoney(openingBalance + (before?.net || 0));
+  }
+  const lines = rows.map((r) => {
+    running = roundMoney(running + (Number(r.debit || 0) - Number(r.credit || 0)));
+    return { ...r, running_balance: running };
+  });
+  res.json({ lines, openingBalance, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit });
+});
+
+// P1-1: monthly P&L (month columns, last N months).
+financeRouter.get('/accounting/monthly-pnl', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const months = Math.min(Math.max(Number(req.query.months || 12), 1), 24);
+  res.json(getMonthlyPnL(db, req.user!.propertyId, months));
+});
+
+// P1-3: AR aging by party.
+financeRouter.get('/accounting/ar-aging', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(getArAging(db, req.user!.propertyId));
+});
+
+// P1-2: department P&L from cost centers on journal lines.
+financeRouter.get('/accounting/department-pnl', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = getDepartmentPnL(
+    db,
+    req.user!.propertyId,
+    req.query.startDate ? String(req.query.startDate) : undefined,
+    req.query.endDate ? String(req.query.endDate) : undefined,
+    req.query.costCenterId ? Number(req.query.costCenterId) : undefined
+  );
+  res.json(out);
+});
+
+// P1-4: GL-cash vs container drift report.
+financeRouter.get('/accounting/cash-drift', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(getCashDrift(db, req.user!.propertyId));
+});
+
+// P1-13: GL integrity — orphan journal headers (zero lines).
+financeRouter.get('/accounting/integrity', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(checkJournalIntegrity(db, req.user!.propertyId));
+});
+
+// P1-7 (a): settle channel commission payable (2110) — Dr 2110 / Cr
+// container. The payable is only ever credited at check-in; this is
+// the flow that pays it down, against the channel's monthly statement.
+financeRouter.post('/accounting/commission-payable/settle', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const b = (req.body || {}) as Record<string, unknown>;
+  const amount = roundMoney(Number(b.amount || 0));
+  const containerId = Number(b.containerId || 0);
+  const channelId = b.channelId ? Number(b.channelId) : null;
+  const reference = String(b.reference || '').trim();
+  const notes = String(b.notes || '').trim();
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new AccountingError('AMOUNT_INVALID', 'مبلغ التسوية يجب أن يكون أكبر من صفر', 400);
+  }
+  if (!containerId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحاوية التي ستُدفع منها العمولة', 400);
+  if (!reference) throw new AccountingError('VALIDATION_ERROR', 'المرجع (رقم كشف القناة / التحويل) مطلوب', 400);
+  const out = withTransaction(db, () => {
+    const payableId = getAccountIdByRole(db, pid, 'CHANNEL_COMMISSION_PAYABLE');
+    const payableRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS balance FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE jl.account_id = ? AND je.property_id = ? AND je.status IN ('POSTED','REVERSED')`
+      )
+      .get(payableId, pid) as { balance: number };
+    const payableBalance = roundMoney(payableRow.balance);
+    if (amount > payableBalance) {
+      throw new AccountingError(
+        'INSUFFICIENT_PAYABLE',
+        `مبلغ التسوية (${amount} ${base}) أكبر من رصيد العمولات المستحقة (${payableBalance} ${base})`,
+        409
+      );
+    }
+    const container = getContainerOrThrow(db, pid, containerId);
+    assertContainerCurrency(db, pid, container, base);
+    const channel = channelId
+      ? (db.prepare('SELECT name_ar FROM channels WHERE id = ? AND property_id = ?').get(channelId, pid) as { name_ar: string } | undefined)
+      : undefined;
+    if (channelId && !channel) throw new AccountingError('NOT_FOUND', 'القناة غير موجودة', 404);
+    const je = postJournalEntry(db, {
+      propertyId: pid,
+      entryDate: formatDateISO(),
+      sourceModule: 'CHANNELS',
+      sourceId: channelId ?? 'COMMISSION_SETTLE',
+      referenceNumber: reference,
+      description: `تسوية عمولات مستحقة${channel ? ` — ${channel.name_ar}` : ''}: ${amount} ${base}${notes ? ` — ${notes}` : ''}`,
+      createdBy: req.user!.id,
+      approvedBy: req.user!.id,
+      lines: [
+        { accountId: payableId, debit: amount, credit: 0, description: `تسوية عمولة ${reference}`, partyType: 'CHANNEL', partyId: channelId },
+        { accountId: container.account_id, debit: 0, credit: amount, description: `دفع عمولة من ${container.name_ar}`, partyType: 'CHANNEL', partyId: channelId }
+      ]
+    });
+    applyContainerDelta(db, pid, container, -amount, {
+      txType: 'WITHDRAWAL',
+      boxTxType: 'PAYMENT',
+      description: `تسوية عمولات مستحقة ${reference} — ${amount} ${base}`,
+      journalEntryId: je.id,
+      referenceType: 'COMMISSION_SETTLEMENT',
+      referenceId: reference,
+      userId: req.user!.id
+    });
+    writeAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'COMMISSION_PAYABLE_SETTLED',
+      entityType: 'JOURNAL_ENTRY',
+      entityId: je.id,
+      after: { journalNumber: je.entryNumber, amount, channelId, reference, remainingPayable: roundMoney(payableBalance - amount) }
+    });
+    return { journalEntryId: je.id, journalNumber: je.entryNumber, amount, remainingPayable: roundMoney(payableBalance - amount) };
+  });
+  res.status(201).json(out);
 });
 
 // ===== CASH & BANKS — HIERARCHY =====
@@ -1847,10 +2093,10 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
 financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const { cashBoxId, reconcileType, actualBalance, statementRef, notes } = req.body || {};
+  const { cashBoxId, reconcileType, actualBalance, statementRef, notes, containerId } = req.body || {};
   const out = withTransaction(db, () => {
     const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
-      | { id: number; current_balance: number }
+      | { id: number; current_balance: number; currency: string; name_ar: string; account_id: number }
       | undefined;
     if (!cb) throw new AccountingError('NOT_FOUND', 'Cash box not found', 404);
     const actual = roundMoney(Number(actualBalance));
@@ -1861,7 +2107,118 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(pid, cb.id, formatDateISO(), reconcileType || 'CASH_COUNT', cb.current_balance, actual, variance, statementRef || '', notes || '', req.user!.id);
-    return { id: Number(r.lastInsertRowid), systemBalance: cb.current_balance, actualBalance: actual, variance };
+    const recId = Number(r.lastInsertRowid);
+
+    // G3: a counted variance is REAL money — it must reach the GL.
+    // Shortage → Dr waste/loss (5401) / Cr the container; overage →
+    // Dr the container / Cr count-overage gain (4911). The container's
+    // portion in this box moves by the same variance (same transaction),
+    // so the portion, the box balance and the GL all agree afterwards.
+    // Zero variance posts nothing — the row alone is the record.
+    let journalEntryId: number | null = null;
+    let journalNumber: string | null = null;
+    let containerNameAr: string | null = null;
+    let containerIdOut: number | null = null;
+    if (variance !== 0) {
+      // Which container holds this box's counted cash? An explicit
+      // container wins; otherwise the box's largest same-currency
+      // CASH portion (BANK kind for a bank-statement match).
+      let container: ContainerRow | null = null;
+      if (containerId) {
+        container = getContainerOrThrow(db, pid, Number(containerId));
+        if (String(container.currency).toUpperCase() !== String(cb.currency).toUpperCase()) {
+          throw new AccountingError('CURRENCY_MISMATCH', `الحاوية ${container.name_ar} بعملة ${container.currency} ولا تطابق عملة الخزنة ${cb.currency}`, 409);
+        }
+      } else {
+        const preferKind = reconcileType === 'BANK_STATEMENT' ? 'BANK' : 'CASH';
+        container = (db
+          .prepare(
+            `SELECT cc.* FROM cash_containers cc
+             JOIN cash_box_containers cbc ON cbc.container_id = cc.id
+             WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = 1 AND UPPER(cc.currency) = ?
+             ORDER BY CASE WHEN cc.kind = ? THEN 0 ELSE 1 END, COALESCE(cbc.balance, 0) DESC, cc.id ASC LIMIT 1`
+          )
+          .get(pid, cb.id, String(cb.currency).toUpperCase(), preferKind) as ContainerRow | undefined) ?? null;
+      }
+      if (!container) {
+        // No container in this box's currency (legacy box): fall back
+        // to the box's own GL account + direct balance update, the
+        // pre-container pattern, so the variance still reaches the GL.
+        const varAcc = getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
+        const je = postJournalEntry(db, {
+          propertyId: pid,
+          entryDate: formatDateISO(),
+          sourceModule: 'CASH_RECONCILE',
+          sourceId: recId,
+          referenceNumber: statementRef || '',
+          description: `مطابقة خزنة ${cb.name_ar}: فرق ${variance} ${cb.currency}${notes ? ` — ${notes}` : ''}`,
+          createdBy: req.user!.id,
+          approvedBy: req.user!.id,
+          lines:
+            variance < 0
+              ? [
+                  { accountId: varAcc, debit: Math.abs(variance), credit: 0, description: `عجز جرد خزنة ${cb.name_ar}` },
+                  { accountId: cb.account_id, debit: 0, credit: Math.abs(variance), description: `عجز جرد خزنة ${cb.name_ar}` }
+                ]
+              : [
+                  { accountId: cb.account_id, debit: variance, credit: 0, description: `زيادة جرد خزنة ${cb.name_ar}` },
+                  { accountId: varAcc, debit: 0, credit: variance, description: `زيادة جرد خزنة ${cb.name_ar}` }
+                ]
+        });
+        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(actual, cb.id);
+        journalEntryId = je.id;
+        journalNumber = je.entryNumber;
+      } else {
+        containerNameAr = container.name_ar;
+        containerIdOut = container.id;
+        const varAcc = getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
+        const je = postJournalEntry(db, {
+          propertyId: pid,
+          entryDate: formatDateISO(),
+          sourceModule: 'CASH_RECONCILE',
+          sourceId: recId,
+          referenceNumber: statementRef || '',
+          description: `مطابقة خزنة ${cb.name_ar} — حاوية ${container.name_ar}: فرق ${variance} ${cb.currency}${notes ? ` — ${notes}` : ''}`,
+          createdBy: req.user!.id,
+          approvedBy: req.user!.id,
+          lines:
+            variance < 0
+              ? [
+                  { accountId: varAcc, debit: Math.abs(variance), credit: 0, description: `عجز جرد — ${container.name_ar}` },
+                  { accountId: container.account_id, debit: 0, credit: Math.abs(variance), description: `عجز جرد — ${container.name_ar}` }
+                ]
+              : [
+                  { accountId: container.account_id, debit: variance, credit: 0, description: `زيادة جرد — ${container.name_ar}` },
+                  { accountId: varAcc, debit: 0, credit: variance, description: `زيادة جرد — ${container.name_ar}` }
+                ]
+        });
+        applyContainerDelta(db, pid, container, variance, {
+          txType: 'ADJUSTMENT',
+          boxTxType: 'ADJUSTMENT',
+          description: `مطابقة خزنة ${cb.name_ar} — فرق ${variance} ${cb.currency} (فعلي ${actual} مقابل نظام ${cb.current_balance})`,
+          journalEntryId: je.id,
+          boxId: cb.id,
+          referenceType: 'CASH_RECONCILIATION',
+          referenceId: String(recId),
+          userId: req.user!.id
+        });
+        journalEntryId = je.id;
+        journalNumber = je.entryNumber;
+      }
+      db.prepare('UPDATE cash_reconciliations SET journal_entry_id = ? WHERE id = ?').run(journalEntryId, recId);
+    }
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CASH_RECONCILED',
+      entityType: 'CASH_RECONCILIATION',
+      entityId: recId,
+      entityLabel: cb.name_ar,
+      messageAr: `تمت مطابقة خزنة ${cb.name_ar}: النظام ${cb.current_balance} — الفعلي ${actual} — الفرق ${variance}${journalNumber ? ` — قيد ${journalNumber}` : ' — مطابق، بلا قيد'}`,
+      after: { systemBalance: cb.current_balance, actualBalance: actual, variance, journalEntryId, journalNumber, containerNameAr }
+    });
+    return { id: recId, systemBalance: cb.current_balance, actualBalance: actual, variance, journalEntryId, journalNumber, containerId: containerIdOut, containerNameAr };
   });
   res.status(201).json(out);
 });
