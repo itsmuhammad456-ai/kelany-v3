@@ -4,6 +4,8 @@ import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog }
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
+import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
+import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -244,6 +246,22 @@ export function decideApprovalRequest(
         reason: rejectReason,
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
+    } else if (reqRow.entity_type === 'EXPENSE') {
+      const exp = db
+        .prepare('SELECT voucher_number FROM expenses WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { voucher_number: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'EXPENSE_REJECTED',
+        entityType: 'EXPENSE',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: exp?.voucher_number || '',
+        messageAr: `تم رفض سند الصرف ${exp?.voucher_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — السبب: ${rejectReason}`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
+      });
     }
 
     writeAuditLog(db, {
@@ -376,6 +394,10 @@ export function decideApprovalRequest(
       });
     }
   }
+  // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
+  // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
+  // both amounts, rate and journal number. A second write here would
+  // duplicate it in the audit log (caught at integration).
 
   createNotification(db, {
     propertyId: params.propertyId,
@@ -411,6 +433,20 @@ function handleRejectionSideEffects(
     db.prepare(
       `UPDATE invoices SET status = 'ISSUED' WHERE id = ? AND status = 'VOID_PENDING'`
     ).run(Number(reqRow.entity_id));
+  } else if (reqRow.entity_type === 'CURRENCY_EXCHANGE') {
+    db.prepare(
+      `UPDATE currency_exchanges
+       SET status = 'REJECTED', rejection_reason = ?
+       WHERE id = ? AND status = 'PENDING_APPROVAL'`
+    ).run(reason, Number(reqRow.entity_id));
+  } else if (reqRow.entity_type === 'EXPENSE') {
+    // Rejection moves NO money and posts NO journal — the expense
+    // simply stays recorded as REJECTED with the reason.
+    db.prepare(
+      `UPDATE expenses
+       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, updated_at = datetime('now')
+       WHERE id = ? AND status = 'PENDING_APPROVAL'`
+    ).run(reason, user.id, Number(reqRow.entity_id));
   }
 }
 
@@ -438,6 +474,18 @@ function executeApprovedOperation(
 ) {
   const propertyId = reqRow.property_id;
   const today = formatDateISO();
+
+  // Expenses use the SAME EXPENSE_PAYMENT operation as the generic
+  // container withdraw, but their entity is an EXPENSE row, not a
+  // PAYMENT row — the payment branch below would look for a payment
+  // that does not exist. Posting (JE + portion move) lives in
+  // expenseService so the direct-post path and this approval path
+  // execute exactly the same code.
+  if (reqRow.operation_type === 'EXPENSE_PAYMENT' && reqRow.entity_type === 'EXPENSE') {
+    const expense = getExpenseOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = executeExpensePosting(db, propertyId, expense, approver);
+    return { expenseId: expense.id, voucherNumber: expense.voucher_number, journalEntryId: exec.journalEntryId };
+  }
 
   if (reqRow.operation_type === 'PAYMENT_RECEIPT' || reqRow.operation_type === 'REFUND' || reqRow.operation_type === 'EXPENSE_PAYMENT') {
     const paymentId = Number(reqRow.entity_id);
@@ -742,6 +790,46 @@ function executeApprovedOperation(
     ).run(propertyId, cashBoxId, reqRow.amount, signed, newBal, String(reqRow.id), reqRow.reason, je.id, reqRow.requested_by, approver.id);
 
     return { cashBoxId, newBalance: newBal, journalEntryId: je.id };
+  }
+
+  if (reqRow.operation_type === 'CURRENCY_EXCHANGE') {
+    const exchangeId = Number(payload.exchangeId || reqRow.entity_id);
+    const exchange = getExchangeOrThrow(db, propertyId, exchangeId);
+    if (exchange.status !== 'PENDING_APPROVAL') {
+      throw new ApprovalError('INVALID_EXCHANGE_STATE', 'عملية الصرافة ليست في حالة انتظار الاعتماد', 409);
+    }
+
+    const exec = executeExchangeTransfer(db, propertyId, exchange, approver);
+
+    db.prepare(
+      `UPDATE currency_exchanges
+       SET status = 'APPROVED', voucher_number = ?, journal_entry_id = ?,
+           approved_by = ?, approved_at = datetime('now'), executed_at = datetime('now')
+       WHERE id = ? AND status = 'PENDING_APPROVAL'`
+    ).run(exchange.exchange_number, exec.journalEntryId, approver.id, exchange.id);
+
+    writeArabicAuditLog(db, {
+      propertyId,
+      userId: approver.id,
+      username: approver.username,
+      action: 'CURRENCY_EXCHANGE_APPROVED',
+      entityType: 'CURRENCY_EXCHANGE',
+      entityId: exchange.id,
+      entityLabel: exchange.exchange_number,
+      messageAr: `تم اعتماد صرف عملة للضيف ${exchange.guest_name}: ${exchange.foreign_amount} ${exchange.foreign_currency} = ${exchange.base_amount} ${exchange.base_currency} بسعر ${exchange.fx_rate} — سند الصرف ${exchange.exchange_number} — قيد ${exec.journalNumber}`,
+      after: {
+        exchangeId: exchange.id,
+        voucherNumber: exchange.exchange_number,
+        journalEntryId: exec.journalEntryId,
+        foreignAmount: exchange.foreign_amount,
+        foreignCurrency: exchange.foreign_currency,
+        baseAmount: exchange.base_amount,
+        baseCurrency: exchange.base_currency,
+        fxRate: exchange.fx_rate
+      }
+    });
+
+    return { exchangeId: exchange.id, voucherNumber: exchange.exchange_number, journalEntryId: exec.journalEntryId };
   }
 
   return { approved: true };
