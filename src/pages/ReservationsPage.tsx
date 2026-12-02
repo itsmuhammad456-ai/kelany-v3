@@ -85,6 +85,10 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [editOut, setEditOut] = useState('');
   const [stayReason, setStayReason] = useState('');
   const [cancelFee, setCancelFee] = useState('');
+  // Channel cancellation: a CHANNEL_COLLECTED stay cannot be cancelled
+  // without the manager choosing the commission treatment.
+  const [commissionTreatment, setCommissionTreatment] = useState<'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL'>('WAIVED');
+  const [commissionAmount, setCommissionAmount] = useState('');
   const [stayBusy, setStayBusy] = useState(false);
   const [stayErr, setStayErr] = useState('');
 
@@ -208,11 +212,16 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       } else if (action === 'checkout') {
         await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' });
       } else if (action === 'cancel') {
+        const isChannelCollected = Boolean((stayModal.booking as any).channel_id) && (stayModal.booking as any).collection_mode === 'CHANNEL_COLLECTED';
         await apiFetch(`/api/reservations/stays/${stay.id}/cancel`, {
           method: 'POST',
           body: JSON.stringify({
             reason: stayReason || 'Cancelled by user',
-            cancellationFee: cancelFee === '' ? undefined : Number(cancelFee)
+            cancellationFee: cancelFee === '' ? undefined : Number(cancelFee),
+            ...(isChannelCollected ? {
+              commissionTreatment,
+              commissionAmount: commissionTreatment === 'CHARGED_PARTIAL' && commissionAmount !== '' ? Number(commissionAmount) : undefined
+            } : {})
           })
         });
       } else if (action === 'edit') {
@@ -560,6 +569,29 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                     ? 'إذا كان الوصول اليوم أو غداً، الرسوم التلقائية = سعر ليلة واحدة، وتظهر في الفاتورة والرصيد.'
                     : 'Auto fee is one night if check-in is today or tomorrow, and it posts to the folio and balance.'}
                 </p>
+              </div>
+            )}
+
+            {/* Channel cancellation: commission treatment is mandatory —
+                the server refuses a CHANNEL_COLLECTED cancel without it. */}
+            {stayModal.action === 'cancel' && Boolean((stayModal.booking as any).channel_id) && (stayModal.booking as any).collection_mode === 'CHANNEL_COLLECTED' && (
+              <div className="rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+                <div className="font-bold text-amber-800 dark:text-amber-200">{ar ? 'حجز قناة — عمولة القناة عند الإلغاء (إلزامي)' : 'Channel booking — commission on cancellation (required)'}</div>
+                <div>
+                  <label className="label">{ar ? 'معاملة العمولة' : 'Commission treatment'}</label>
+                  <select value={commissionTreatment} onChange={e => setCommissionTreatment(e.target.value as typeof commissionTreatment)} className="input">
+                    <option value="WAIVED">{ar ? 'مُعفاة — لا عمولة على هذا الإلغاء' : 'Waived — no commission on this cancellation'}</option>
+                    <option value="CHARGED">{ar ? 'تُدفع كاملة — حسب نسبة القناة' : 'Charged in full — per channel rate'}</option>
+                    <option value="CHARGED_PARTIAL">{ar ? 'تُدفع جزئياً — حدد المبلغ' : 'Charged partially — enter the amount'}</option>
+                  </select>
+                </div>
+                {commissionTreatment === 'CHARGED_PARTIAL' && (
+                  <div>
+                    <label className="label">{ar ? 'مبلغ العمولة' : 'Commission amount'}</label>
+                    <input type="number" min={0} step="0.01" value={commissionAmount} onChange={e => setCommissionAmount(e.target.value)} className="input" />
+                  </div>
+                )}
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">{ar ? 'اختيار المدير فقط — لا يُفترض شيء تلقائياً.' : 'Manager’s choice only — nothing is assumed automatically.'}</p>
               </div>
             )}
 
