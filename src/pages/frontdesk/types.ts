@@ -10,6 +10,9 @@ export interface FrontDeskStay {
   booking_number: string;
   room_number: string;
   room_status: string;
+  // Two-dimensional room state (migration 029): cleanliness is separate
+  // from occupancy — CLEAN / DIRTY / CLEANING / INSPECTED / READY.
+  room_hk_status?: string;
   room_type_name_ar: string;
   full_name: string;
   full_name_ar: string;
@@ -59,6 +62,32 @@ export interface CheckedOutBalance {
   currency: string;
 }
 
+export interface HousekeepingSummary {
+  dirty: number;
+  cleaning: number;
+  ready: number;
+  inspectedPending: number;
+  blockingArrivals: number;
+  blockingList: Array<{
+    stay_id: number;
+    room_id: number;
+    room_number: string;
+    hk_status: string;
+    guest_name: string;
+    early_check_in_requested: number;
+    early_check_in_time: string | null;
+    task_id: number | null;
+    task_status: string | null;
+    assigned_name: string | null;
+    due_at: string | null;
+  }>;
+  earlyCheckinsWaiting: number;
+  checkoutsPending: number;
+  slaDueNow: number;
+  todayProgressPct: number;
+  tasksToday: number;
+}
+
 export interface BoardData {
   today: string;
   arrivals: FrontDeskStay[];
@@ -71,6 +100,8 @@ export interface BoardData {
   collectedByMethod: CollectedByMethod[];
   pendingApprovalsCount: number;
   baseCurrency: string;
+  // Housekeeping summary (migration 029) — blocking arrivals + counts.
+  housekeeping?: HousekeepingSummary;
   // Currencies that could not be converted to base (no stored FX rate)
   // — excluded from the totals, never added 1:1. Optional: older
   // responses / cached payloads may not carry them.
