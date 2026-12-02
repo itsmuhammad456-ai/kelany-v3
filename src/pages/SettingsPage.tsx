@@ -33,6 +33,23 @@ const PAYMENT_METHODS = [
 ];
 const FX_SOURCES = ['open.er-api.com', 'frankfurter'];
 
+/**
+ * Collection reminder frequency (migration 034) — how many times the
+ * reminder window appears. Management-owned, never hard-coded.
+ */
+const COLLECTION_FREQUENCIES = [
+  { value: 'day1', ar: 'مرة في اليوم', en: 'Once per day' },
+  { value: 'day2', ar: 'مرتين في اليوم', en: 'Twice per day' },
+  { value: 'day3', ar: '٣ مرات في اليوم', en: '3 times per day' },
+  { value: 'shift1', ar: 'مرة كل وردية', en: 'Once per shift' },
+  { value: 'shift2', ar: 'مرتين كل وردية', en: 'Twice per shift' }
+];
+const collectionFrequencyLabel = (raw: string | undefined, ar: boolean): string => {
+  const opt = COLLECTION_FREQUENCIES.find((o) => o.value === raw);
+  if (!opt) return ar ? 'مرتين في اليوم' : 'Twice per day';
+  return ar ? opt.ar : opt.en;
+};
+
 const TABS = [
   { id: 'hotel', ar: 'الفندق', en: 'Hotel', icon: Building2 },
   { id: 'finance', ar: 'المالية والضرائب', en: 'Finance & Tax', icon: Calculator },
@@ -80,7 +97,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
-      booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren },
+      booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
       payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock }
     }[section] || {};
@@ -118,6 +135,9 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         default_adults: Number(form.default_adults ?? 2), default_children: Number(form.default_children ?? 0)
       });
       settings.half_day_percent = String(Number(form.half_day_percent ?? 50));
+      // Collection reminder window frequency (migration 034): how many
+      // times the window appears, per day or per shift.
+      settings.collection_reminder_frequency = String(form.collection_reminder_frequency || 'day2');
     } else if (modal === 'fx') {
       settings.active_currencies = String(form.active_currencies || '');
       settings.fx_stale_hours = String(Number(form.fx_stale_hours ?? 24));
@@ -268,6 +288,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'دخول نصف اليوم' : 'Half-day check-in', data.bookingPolicy.halfDayCheckinTime)}
           {row(ar ? 'خروج نصف اليوم' : 'Half-day check-out', data.bookingPolicy.halfDayCheckoutTime)}
           {row(ar ? 'عدد النزلاء الافتراضي' : 'Default guests', `${data.bookingPolicy.defaultAdults} ${ar ? 'بالغ' : 'adult(s)'} / ${data.bookingPolicy.defaultChildren} ${ar ? 'طفل' : 'child(ren)'}`)}
+          {row(ar ? 'نافذة تذكير التحصيل' : 'Collection reminder window', collectionFrequencyLabel(s.collection_reminder_frequency, ar))}
+          <p className="text-[11px] text-slate-500">{ar ? 'كم مرة تظهر نافذة التذكير للاستقبال — في اليوم أو في الوردية. بعد استنفاد العدد لا تظهر مجدداً حتى الفترة التالية، ويبقى الشريط والقائمة متاحين.' : 'How often the reminder window appears for reception — per day or per shift. Once the count is reached it stays away until the next period; the badge and list remain available.'}</p>
         </div>
       )}
 
@@ -385,6 +407,12 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? 'بالغون افتراضيًا' : 'Default adults', <input type="number" min={0} max={20} className={inputCls} value={Number(form.default_adults ?? 2)} onChange={(e) => set('default_adults', Number(e.target.value))} />)}
                   {field(ar ? 'أطفال افتراضيًا' : 'Default children', <input type="number" min={0} max={20} className={inputCls} value={Number(form.default_children ?? 0)} onChange={(e) => set('default_children', Number(e.target.value))} />)}
                 </div>
+                {field(ar ? 'نافذة تذكير التحصيل — كم مرة تظهر؟' : 'Collection reminder window — how often?', (
+                  <select className={inputCls} value={String(form.collection_reminder_frequency ?? 'day2')} onChange={(e) => set('collection_reminder_frequency', e.target.value)}>
+                    {COLLECTION_FREQUENCIES.map((o) => <option key={o.value} value={o.value}>{ar ? o.ar : o.en}</option>)}
+                  </select>
+                ))}
+                <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'نافذة منسقة تظهر للاستقبال بغرف عليها تحصيل — يغلقها الموظف بنفسه ولا تعطله عن عمله. بعد استنفاد العدد لا تظهر مجدداً حتى اليوم/الوردية التالية.' : 'A neat window shown to reception for rooms with collection due — the receptionist closes it himself and it never blocks his work. Once the count is reached it stays away until the next day/shift.'}</p>
               </>)}
               {modal === 'fx' && (<>
                 {field(ar ? 'العملات المفعلة (مفصولة بفاصلة)' : 'Active currencies (comma separated)', <input className={inputCls} value={String(form.active_currencies ?? '')} onChange={(e) => set('active_currencies', e.target.value)} placeholder="EGP, USD, EUR, SAR" />)}
