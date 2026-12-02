@@ -185,10 +185,10 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   }, [bookings, quickKpiFilter, sortBy, todayStr]);
 
   // No scrolling: numbered pages. Cards view shows 4 booking cards
-  // (one row), table view 8 rows; groups 4 per page. Smaller on mobile.
+  // (one row), table view 8 rows. Groups paginate inside GroupsView
+  // (6 per page, 3-col grid — never an orphan card). Smaller on mobile.
   const cardsPerPage = useViewportPerPage(4, 4, 2);
   const tablePerPage = useViewportPerPage(8, 8, 6);
-  const groupsPerPage = useViewportPerPage(4, 4, 2);
   const bookingsPerPage = viewMode === 'cards' ? cardsPerPage : tablePerPage;
   const bookingsPager = usePagination(
     visibleBookings.length,
@@ -196,8 +196,6 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     [tab, quickKpiFilter, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode].join('|')
   );
   const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
-  const groupsPager = usePagination(groups.length, groupsPerPage, groups.length);
-  const pageGroups = paginate(groups, groupsPager.page, 4);
 
   const openStayAction = (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => {
     setStayModal({ booking, stay, action });
@@ -326,14 +324,17 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         <GroupsView
           lang={lang}
           currency={cur}
-          groups={pageGroups}
+          property={property}
           corporateAccounts={meta.corporateAccounts}
+          roomTypes={meta.roomTypes}
+          ratePlans={meta.ratePlans}
+          bookingSources={meta.bookingSources}
+          containers={containers}
           user={user}
           onRefresh={() => { loadGroups(); loadBookings(); }}
           onOpenBooking={(bid) => setDetailsBookingId(bid)}
           onCreateBookingForGroup={(gid) => { setWizardGroupId(gid); setWizardOpen(true); }}
         />
-        <Pagination page={groupsPager.page} totalPages={groupsPager.totalPages} onPage={groupsPager.setPage} total={groups.length} perPage={groupsPerPage} lang={lang} />
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
