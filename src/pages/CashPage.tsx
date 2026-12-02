@@ -114,6 +114,42 @@ type Reconciliation = {
 
 type CoaAccount = { id: number; code: string; name_ar: string; account_type: string; is_postable: number; is_active: number };
 
+// ===== Confirmed vs pending / FX rates / historical snapshot =====
+// Pending = payments PENDING_APPROVAL (base-currency amounts); confirmed
+// = current container balances (approved/settled only, shared counted
+// once) — pending is NEVER added into confirmed.
+type PendingSummary = {
+  baseCurrency: string;
+  total_pending: number;
+  pending_count: number;
+  boxes_with_pending: number;
+  by_box: Array<{ box_id: number | null; box_code: string; box_name_ar: string; pending: number; count: number }>;
+};
+
+type FxRateRow = {
+  from: string;
+  to: string;
+  rate: number | null;
+  source: string;
+  fetchedAt: string | null;
+  stale: boolean;
+  staleHours: number | null;
+  unknown: boolean;
+  isManual?: boolean;
+};
+
+type SnapshotData = {
+  at: string;
+  baseCurrency: string;
+  grand_total_base: number;
+  by_currency: Array<{ currency: string; total: number }>;
+  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; fx_note: string }>;
+  by_box: Array<{ box_id: number; box_code: string; box_name_ar: string; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>;
+  fx_unconverted_container_ids: number[];
+  fx_rate_asof: string;
+  current_grand_total_base: number;
+};
+
 const DEPARTMENTS = ['FRONT_DESK', 'FB', 'LAUNDRY', 'ROOMS', 'TOURS', 'ADMIN'] as const;
 const DEPT_AR: Record<string, string> = {
   FRONT_DESK: 'الاستقبال', FB: 'البوفيه والمطعم', LAUNDRY: 'اللاندري', ROOMS: 'الغرف', TOURS: 'الرحلات', ADMIN: 'الإدارة'
@@ -180,6 +216,15 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
   const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string } | null>(null);
   const [boxForm, setBoxForm] = useState<{ code: string; nameAr: string; nameEn: string; kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT'; parentBoxId: string; department: string; provider: string; currency: string; openingBalance: string } | null>(null);
+  // Confirmed vs pending / FX strip / historical snapshot
+  const [pendingSummary, setPendingSummary] = useState<PendingSummary | null>(null);
+  const [fxRates, setFxRates] = useState<FxRateRow[]>([]);
+  const [fxBase, setFxBase] = useState('');
+  const [fxRefreshing, setFxRefreshing] = useState(false);
+  const [fxEdit, setFxEdit] = useState<{ from: string; rate: string; lastKnown: number | null } | null>(null);
+  const [snapshotAt, setSnapshotAt] = useState('');
+  const [snapshot, setSnapshot] = useState<SnapshotData | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
   // Full movements log lives in its own popup (numbered pages + filters);
   // the page itself shows only the latest 5.
   const [showAllTx, setShowAllTx] = useState(false);
@@ -192,15 +237,24 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   };
 
   const load = async () => {
-    const [boxRes, contRes] = await Promise.all([
+    const [boxRes, contRes, pendRes] = await Promise.all([
       apiFetch<{ boxes: CashBox[]; reconciliations: Reconciliation[] }>('/api/cash/boxes'),
-      apiFetch<{ containers: CashContainer[]; transactions: ContainerTx[]; totals: ContainerTotals }>('/api/cash/containers')
+      apiFetch<{ containers: CashContainer[]; transactions: ContainerTx[]; totals: ContainerTotals }>('/api/cash/containers'),
+      apiFetch<PendingSummary>('/api/finance/cash/pending-summary').catch(() => null)
     ]);
     setBoxes(boxRes.boxes);
     setRecs(boxRes.reconciliations);
     setContainers(contRes.containers);
     setCtxs(contRes.transactions);
     setTotals(contRes.totals);
+    if (pendRes) setPendingSummary(pendRes);
+    try {
+      // Stored rates only (?stored=1) — opening the page must never
+      // trigger a live FX fetch; refresh is an explicit button.
+      const fx = await apiFetch<{ baseCurrency: string; rates: FxRateRow[] }>('/api/fx/rates/all?stored=1');
+      setFxRates(fx.rates);
+      setFxBase(fx.baseCurrency);
+    } catch { /* FX strip stays empty; cash data above still loaded */ }
     try {
       const coa = await apiFetch<{ accounts: CoaAccount[] }>('/api/accounting/coa');
       setAccounts((coa.accounts || []).filter((a) => a.is_postable === 1 && a.is_active === 1));
@@ -494,6 +548,65 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
     }
   };
 
+  // ===== FX strip: refresh (live) + manual edit (permission-gated on the server) =====
+  const reloadFxRates = async () => {
+    const fx = await apiFetch<{ baseCurrency: string; rates: FxRateRow[] }>('/api/fx/rates/all?stored=1');
+    setFxRates(fx.rates);
+    setFxBase(fx.baseCurrency);
+  };
+
+  const doRefreshFx = async () => {
+    setFxRefreshing(true);
+    try {
+      const out = await apiFetch<{ results: unknown[]; offline: boolean }>('/api/fx/refresh', { method: 'POST' });
+      await reloadFxRates();
+      flash(out.offline
+        ? (ar ? 'تعذر الوصول لمصدر الأسعار المباشر — تُعرض آخر الأسعار المخزّنة' : 'Live FX source unreachable — showing last stored rates')
+        : (ar ? 'تم تحديث أسعار الصرف من المصدر المباشر' : 'FX rates refreshed from the live source'), out.offline ? 'err' : 'ok');
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    } finally {
+      setFxRefreshing(false);
+    }
+  };
+
+  const doSaveFxRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fxEdit) return;
+    const rate = Number(fxEdit.rate);
+    if (!Number.isFinite(rate) || rate <= 0) {
+      flash(ar ? 'سعر الصرف يجب أن يكون رقمًا موجبًا' : 'The rate must be a positive number', 'err');
+      return;
+    }
+    try {
+      await apiFetch('/api/fx/rates', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({ from: fxEdit.from, to: fxBase || cur, rate })
+      });
+      flash(ar ? `تم تعديل سعر ${fxEdit.from} يدويًا إلى ${rate} (يُحفظ كمعدل يدوي ولا يغيّر أي دفعة قديمة)` : `Manual rate for ${fxEdit.from} set to ${rate}`);
+      setFxEdit(null);
+      await reloadFxRates();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  // ===== Historical snapshot (read-only) =====
+  const doLoadSnapshot = async () => {
+    if (!snapshotAt) return;
+    setSnapshotLoading(true);
+    try {
+      const atIso = new Date(snapshotAt).toISOString();
+      const data = await apiFetch<SnapshotData>(`/api/finance/cash/snapshot?at=${encodeURIComponent(atIso)}`);
+      setSnapshot(data);
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    } finally {
+      setSnapshotLoading(false);
+    }
+  };
+
   const exportCtxCsv = (list: ContainerTx[] = ctxs) => {
     downloadCsv('container-transactions.csv', ['Date', 'Container', 'Type', 'Description', 'From/To', 'Amount', 'Balance After'],
       list.map((t) => [t.created_at, t.container_name_ar, t.tx_type, t.description, t.counter_name_ar || '', t.signed_amount, t.balance_after]));
@@ -550,6 +663,34 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         <div className={`p-2.5 rounded-lg text-xs font-semibold ${msgKind === 'ok' ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200'}`}>{msg}</div>
       )}
 
+      {/* ===== بطاقة المؤكد / المعلق — فوق شريط الإجماليات =====
+          المؤكد = رصيد الحاويات الحالي (معتمد/مسوّى فقط، المشترك مرة
+          واحدة). المعلق = دفعات بانتظار اعتماد المدير — غير داخل أبدًا
+          في المؤكد، ولا في إجمالي الخزائن. */}
+      <div className="shrink-0 rounded-2xl border-2 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2 shadow-sm" style={{ borderColor: '#c9a227' }}>
+        <div>
+          <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{ar ? '✓ مؤكَّد — فلوس فعلية معتمدة/مسوّاة (المعلق غير داخل فيه)' : '✓ Confirmed — approved / settled money (pending NOT included)'}</div>
+          <div className="text-2xl font-black leading-tight text-emerald-700 dark:text-emerald-400">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
+        </div>
+        <div className="border-s-2 border-dashed border-amber-300 ps-5">
+          <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400">{ar ? '⏳ معلَّق — دفعات بانتظار اعتماد المدير' : '⏳ Pending — payments awaiting manager approval'}</div>
+          <div className="text-2xl font-black leading-tight text-amber-600">{pendingSummary ? fmtMoney(pendingSummary.total_pending, pendingSummary.baseCurrency || cur) : '…'}</div>
+          <div className="text-[11px] font-bold text-slate-500">
+            {pendingSummary
+              ? (ar ? `${pendingSummary.pending_count} دفعة معلقة • في ${pendingSummary.boxes_with_pending} ${pendingSummary.boxes_with_pending === 1 ? 'خزنة' : 'خزن'}` : `${pendingSummary.pending_count} pending payments • in ${pendingSummary.boxes_with_pending} boxes`)
+              : (ar ? 'جارٍ التحميل…' : 'Loading…')}
+          </div>
+        </div>
+        {pendingSummary && pendingSummary.by_box.filter((b) => b.pending > 0).map((b) => (
+          <span key={b.box_id ?? 'none'} className="text-[11px] font-bold bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 rounded-lg px-2 py-1">
+            {b.box_name_ar}: {fmtMoney(b.pending, pendingSummary.baseCurrency || cur)} ({b.count} {ar ? 'دفعة' : 'payments'})
+          </span>
+        ))}
+        {pendingSummary && pendingSummary.total_pending === 0 && (
+          <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{ar ? 'لا توجد دفعات معلقة الآن ✓' : 'No pending payments right now ✓'}</span>
+        )}
+      </div>
+
       {/* ===== شريط الإجماليات الملوّن (دمج ب) — نفس إجماليات السيرفر، المشترك مرة واحدة ===== */}
       <div className="shrink-0 rounded-2xl text-white px-4 py-3 flex flex-wrap items-center gap-4 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
         <div>
@@ -578,6 +719,88 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/50 text-center"><b style={{ color: '#c9a227' }}>{sharedContainers.length}</b> {ar ? 'مشترك' : 'shared'}</span>
         </div>
       </div>
+      {/* ===== شريط أسعار الصرف — مخزّنة فقط، والتعديل اليدوي بنفس قواعد الدفعات ===== */}
+      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-extrabold text-sm">{ar ? 'أسعار الصرف' : 'Exchange Rates'}</span>
+          <span className="text-[11px] font-bold text-slate-500">{ar ? `مقابل العملة الأساسية (${fxBase || cur}) — الأسعار المخزّنة فقط` : `vs base currency (${fxBase || cur}) — stored rates only`}</span>
+          <button onClick={doRefreshFx} disabled={fxRefreshing} className="ms-auto px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40">
+            {fxRefreshing ? (ar ? 'جارٍ التحديث…' : 'Refreshing…') : (ar ? '↻ تحديث الأسعار' : '↻ Refresh rates')}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2 mt-2">
+          {fxRates.map((r) => (
+            <div key={r.from} className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="font-extrabold text-[13px]">1 {r.from} = {r.rate !== null ? Number(r.rate).toFixed(4) : '—'} {r.to}</span>
+              {r.unknown ? (
+                <span className="font-bold text-rose-600">{ar ? 'لا يوجد سعر مخزّن' : 'No stored rate'}</span>
+              ) : (
+                <>
+                  <span className="text-slate-500 font-bold">{r.source}{r.isManual ? (ar ? ' • يدوي' : ' • manual') : ''}</span>
+                  {r.fetchedAt && <span className="text-slate-500">{r.staleHours !== null ? (ar ? `منذ ${r.staleHours} ساعة` : `${r.staleHours}h ago`) : r.fetchedAt}</span>}
+                  {r.stale && <span className="font-extrabold text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300 rounded-full px-2 py-0.5">{ar ? '⚠ قديم — أكثر من 24 ساعة' : '⚠ Stale — over 24h'}</span>}
+                </>
+              )}
+              <button onClick={() => setFxEdit({ from: r.from, rate: r.rate !== null ? String(r.rate) : '', lastKnown: r.rate })} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border font-bold flex items-center gap-1">
+                <Pencil className="w-3 h-3" /> {ar ? 'تعديل' : 'Edit'}
+              </button>
+            </div>
+          ))}
+          {fxRates.length === 0 && <span className="text-slate-500">{ar ? 'لا توجد عملات أجنبية مفعّلة، أو تعذر تحميل الأسعار المخزّنة.' : 'No foreign currencies enabled, or stored rates could not be loaded.'}</span>}
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5">{ar ? 'التعديل اليدوي يتطلب صلاحية «تعديل سعر الصرف»، ويُقبل فقط ضمن نطاق معقول من آخر سعر معروف (0.2× إلى 5×)، ويُحفظ كمعدل يدوي — ولا يغيّر أي دفعة قديمة.' : 'Manual edits need the FX-override permission, are accepted only within 0.2×–5× of the last known rate, and never change old payments.'}</p>
+      </div>
+
+      {/* ===== اللقطة التاريخية — أرصدة لحظة سابقة من سجل الحركات (قراءة فقط) ===== */}
+      <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-extrabold text-sm">{ar ? 'لقطة تاريخية' : 'Historical Snapshot'}</span>
+          <span className="text-[11px] font-bold text-slate-500">{ar ? 'أرصدة لحظة سابقة من سجل الحركات — قراءة فقط، وليست الأرصدة الحالية' : 'Balances at a past moment, from the movement history — read-only, not current balances'}</span>
+          <input
+            type="datetime-local"
+            value={snapshotAt}
+            onChange={(e) => setSnapshotAt(e.target.value)}
+            className={inputCls}
+            style={{ width: 'auto' }}
+            aria-label={ar ? 'تاريخ ووقت اللقطة' : 'Snapshot date and time'}
+          />
+          <button onClick={doLoadSnapshot} disabled={!snapshotAt || snapshotLoading} className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">
+            {snapshotLoading ? (ar ? 'جارٍ التحميل…' : 'Loading…') : (ar ? 'عرض اللقطة' : 'Show snapshot')}
+          </button>
+          {snapshot && (
+            <button onClick={() => { setSnapshot(null); setSnapshotAt(''); }} className="px-2.5 py-1.5 rounded border font-bold">{ar ? 'مسح' : 'Clear'}</button>
+          )}
+        </div>
+        {snapshot && (
+          <div className="mt-2 rounded-lg border border-[#c9a227]/60 bg-amber-50/50 dark:bg-amber-950/30 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="font-extrabold text-[13px]" style={{ color: '#8a6d1b' }}>
+                {ar ? `لقطة ${new Date(snapshot.at).toLocaleString()} — الإجمالي وقتها: ` : `Snapshot ${new Date(snapshot.at).toLocaleString()} — total then: `}
+                {fmtMoney(snapshot.grand_total_base, snapshot.baseCurrency)}
+              </span>
+              <span className={`font-bold ${snapshot.grand_total_base - snapshot.current_grand_total_base === 0 ? 'text-slate-500' : snapshot.grand_total_base < snapshot.current_grand_total_base ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {ar ? `مقابل الآن ${fmtMoney(snapshot.current_grand_total_base, snapshot.baseCurrency)} (الفرق ${fmtMoney(snapshot.grand_total_base - snapshot.current_grand_total_base, snapshot.baseCurrency)})` : `vs now ${fmtMoney(snapshot.current_grand_total_base, snapshot.baseCurrency)} (diff ${fmtMoney(snapshot.grand_total_base - snapshot.current_grand_total_base, snapshot.baseCurrency)})`}
+              </span>
+              {snapshot.fx_rate_asof === 'latest' && <span className="font-bold text-amber-700">{ar ? 'تنبيه: لم يكن هناك سعر صرف مخزّن في تلك اللحظة — استُخدم أحدث سعر متاح للتحويل.' : 'Note: no stored FX rate existed at that moment — the latest available rate was used for conversion.'}</span>}
+              {snapshot.fx_unconverted_container_ids.length > 0 && <span className="font-bold text-rose-600">{ar ? `${snapshot.fx_unconverted_container_ids.length} حاوية بلا سعر صرف — غير محسوبة في إجمالي اللقطة بالعملة الأساسية.` : `${snapshot.fx_unconverted_container_ids.length} containers have no FX rate — excluded from the snapshot base total.`}</span>}
+            </div>
+            <div className="flex flex-wrap gap-2 mt-1.5">
+              {snapshot.by_currency.map((c) => (
+                <span key={c.currency} className="font-bold bg-white dark:bg-slate-900 border rounded-lg px-2 py-0.5">{ar ? `إجمالي ${c.currency}: ` : `Total ${c.currency}: `}{fmtMoney(c.total, c.currency)}</span>
+              ))}
+            </div>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-0.5 mt-1.5">
+              {snapshot.by_container.map((c) => (
+                <span key={c.container_id} className="flex justify-between gap-2">
+                  <span className="font-bold truncate">{c.name_ar}{c.is_shared === 1 ? ' ★' : ''}</span>
+                  <span className="font-mono font-bold whitespace-nowrap">{fmtMoney(c.balance, c.currency)}{c.currency !== snapshot.baseCurrency && c.fx_note !== 'no-rate' ? ` = ${fmtMoney(c.balance_base, snapshot.baseCurrency)}` : ''}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* With more than one currency the per-currency totals stay visible
           as small chips — currencies are never mixed. */}
       {(totals?.by_currency?.length ?? 0) > 1 && (
@@ -1175,6 +1398,30 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setBoxForm(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'إنشاء الخزنة' : 'Create Box'}</button>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* --- FX manual edit popup (same rules as payment FX override) --- */}
+      {fxEdit && (
+        <ModalShell title={ar ? `تعديل سعر صرف ${fxEdit.from} مقابل ${fxBase || cur}` : `Edit ${fxEdit.from} → ${fxBase || cur} rate`} onClose={() => setFxEdit(null)}>
+          <form onSubmit={doSaveFxRate} className="space-y-3">
+            <div>
+              <label className={labelCls}>{ar ? `السعر الجديد — 1 ${fxEdit.from} = ؟ ${fxBase || cur}` : `New rate — 1 ${fxEdit.from} = ? ${fxBase || cur}`}</label>
+              <input type="number" step="0.000001" min="0" value={fxEdit.rate} onChange={(e) => setFxEdit({ ...fxEdit, rate: e.target.value })} className={inputCls} required autoFocus placeholder={fxEdit.lastKnown !== null ? String(fxEdit.lastKnown) : ''} />
+            </div>
+            {fxEdit.lastKnown !== null ? (
+              <p className="text-[11px] text-slate-500">
+                {ar ? `آخر سعر معروف: ${fxEdit.lastKnown} — النطاق المقبول من ${(fxEdit.lastKnown * 0.2).toFixed(4)} إلى ${(fxEdit.lastKnown * 5).toFixed(4)}. خارج النطاق يُرفض.` : `Last known rate: ${fxEdit.lastKnown} — accepted range ${(fxEdit.lastKnown * 0.2).toFixed(4)} to ${(fxEdit.lastKnown * 5).toFixed(4)}. Outside it is refused.`}
+              </p>
+            ) : (
+              <p className="text-[11px] text-slate-500">{ar ? 'لا يوجد سعر مرجعي مخزّن — سيحاول السيرفر جلب سعر مباشر كمرجع، وإن تعذّر سيرفض التعديل حتى تُحدَّث الأسعار.' : 'No stored reference rate — the server will try a live rate as reference, and refuse the edit if that fails until rates are refreshed.'}</p>
+            )}
+            <p className="text-[11px] text-slate-500">{ar ? 'يُحفظ كمعدل يدوي (MANUAL) ويُستخدم في التحويلات والدفعات الجديدة فقط — الدفعات القديمة تحتفظ بالسعر المجمّد وقتها.' : 'Saved as a manual (MANUAL) rate, used only for new conversions and payments — old payments keep the rate frozen at their time.'}</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setFxEdit(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'حفظ السعر اليدوي' : 'Save manual rate'}</button>
             </div>
           </form>
         </ModalShell>
