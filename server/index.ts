@@ -10,6 +10,7 @@ import { authRouter } from './routes/authRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
+import { expenseRouter } from './routes/expenseRoutes.ts';
 import { opsRouter } from './routes/operationsRoutes.ts';
 import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
@@ -33,6 +34,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   app.use('/api', authRouter);
   app.use('/api', pmsRouter);
   app.use('/api', financeRouter);
+  app.use('/api', expenseRouter);
   app.use('/api', containerAdminRouter);
   app.use('/api', opsRouter);
 
