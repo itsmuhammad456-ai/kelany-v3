@@ -26,6 +26,8 @@ type JournalLine = {
   debit: number;
   credit: number;
   description: string;
+  cost_center_code?: string | null;
+  cost_center_name_ar?: string | null;
 };
 
 type Journal = {
@@ -43,6 +45,10 @@ type Journal = {
   total_debit: number;
   total_credit: number;
   created_by_name: string;
+  created_at?: string;
+  approved_by_name?: string | null;
+  approval_request_number?: string | null;
+  approval_status?: string | null;
   lines: JournalLine[];
 };
 
@@ -54,12 +60,28 @@ type TbAccount = {
   account_type: string;
   total_debit: number;
   total_credit: number;
+  period_debit: number;
+  period_credit: number;
+  opening_debit: number;
+  opening_credit: number;
+  opening_balance: number;
+  period_net_balance: number;
   net_balance: number;
   debit_balance: number;
   credit_balance: number;
 };
 
-type Tb = { accounts: TbAccount[]; totals: { total_debit: number; total_credit: number; is_balanced: boolean } };
+type Tb = { accounts: TbAccount[]; totals: { total_debit: number; total_credit: number; is_balanced: boolean; period_debit: number; period_credit: number; period_is_balanced: boolean } };
+
+type CostCenter = { id: number; code: string; name_ar: string; name_en: string };
+type LedgerLine = { id: number; journal_entry_id: number; entry_number: string; entry_date: string; entry_description: string; source_module: string; status: string; account_code: string; account_name_ar: string; debit: number; credit: number; running_balance: number };
+type LedgerData = { lines: LedgerLine[]; openingBalance: number; total: number; page: number; pages: number; limit: number };
+type MonthlyPnl = { months: Array<{ month: string; revenue: number; expense: number; netIncome: number }>; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }> };
+type ArAging = { rows: Array<{ accountId: number; accountCode: string; accountNameAr: string; partyType: string; partyId: number | null; partyName: string; current: number; d31: number; d61: number; d91: number; total: number; checkedOutWithBalance: boolean }>; totals: { current: number; d31: number; d61: number; d91: number; total: number } };
+type DeptPnl = { centers: Array<{ id: number | null; code: string; name_ar: string; revenue: number; expense: number; netIncome: number; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; net: number }> }>; totals: { revenue: number; expense: number; netIncome: number } };
+type CashDrift = { rows: Array<{ containerId: number; containerCode: string; containerNameAr: string; currency: string; containerTotalNative: number; containerTotalBase: number; glBalance: number; glCombined: number; difference: number; status: 'OK' | 'DRIFT' | 'FX_REVALUATION'; note: string; fxUnconverted: boolean }>; grandGlTotal: number; grandContainerTotalBase: number; grandDifference: number; isBalanced: boolean; fxUnconvertedCurrencies: string[] };
+type ClosePreview = { period: Period; trialBalanceBalanced: boolean; trialBalanceTotalDebit: number; trialBalanceTotalCredit: number; draftJournalsInPeriod: number; pendingApprovals: number; netIncome: number; closingLines: Array<{ accountId: number; code: string; name_ar: string; debit: number; credit: number }>; retainedEarningsAccount: { id: number; code: string; name_ar: string } | null };
+type CashContainer = { id: number; code: string; name_ar: string; currency: string; balance: number; is_active: number };
 
 type Statements = {
   incomeStatement: { revenues: TbAccount[]; expenses: TbAccount[]; totalRevenue: number; totalExpense: number; netIncome: number };
@@ -110,16 +132,36 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
-  const [tab, setTab] = useState<'journals' | 'tb' | 'statements' | 'coa' | 'invoices'>('journals');
+  const [tab, setTab] = useState<'journals' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('journals');
   const [me, setMe] = useState<UserSession | null>(null);
   const isAdmin = me?.roleCode === 'SYSTEM_ADMIN' || me?.roleCode === 'HOTEL_MANAGER';
 
   const [coa, setCoa] = useState<CoaAccount[]>([]);
+  const [costCenters, setCostCenters] = useState<CostCenter[]>([]);
   const [periods, setPeriods] = useState<Period[]>([]);
   const [journals, setJournals] = useState<Journal[]>([]);
+  const [jTotal, setJTotal] = useState(0);
+  const [jPage, setJPage] = useState(1);
+  const [jPages, setJPages] = useState(1);
   const [tb, setTb] = useState<Tb | null>(null);
   const [statements, setStatements] = useState<Statements | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  // Ledger tab
+  const [ledgerAccountId, setLedgerAccountId] = useState('');
+  const [ledgerFrom, setLedgerFrom] = useState('');
+  const [ledgerTo, setLedgerTo] = useState('');
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledger, setLedger] = useState<LedgerData | null>(null);
+  // Reports tab
+  const [reportSub, setReportSub] = useState<'monthly' | 'departments' | 'ar' | 'drift'>('monthly');
+  const [monthlyPnl, setMonthlyPnl] = useState<MonthlyPnl | null>(null);
+  const [arAging, setArAging] = useState<ArAging | null>(null);
+  const [deptPnl, setDeptPnl] = useState<DeptPnl | null>(null);
+  const [cashDrift, setCashDrift] = useState<CashDrift | null>(null);
+  // Close preview + commission settle modals
+  const [closePreview, setClosePreview] = useState<ClosePreview | null>(null);
+  const [settleModal, setSettleModal] = useState<{ amount: string; containerId: string; reference: string; notes: string } | null>(null);
+  const [containers, setContainers] = useState<CashContainer[]>([]);
   const [msg, setMsg] = useState('');
   const [msgKind, setMsgKind] = useState<'ok' | 'err'>('ok');
 
@@ -129,6 +171,9 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const [fAccount, setFAccount] = useState('');
   const [fSource, setFSource] = useState('');
   const [fStatus, setFStatus] = useState('');
+  const [fQ, setFQ] = useState('');
+  // TB: hide zero-balance rows (default on — the COA tab is the model)
+  const [hideZero, setHideZero] = useState(true);
 
   // TB / statements date range
   const [tbFrom, setTbFrom] = useState('');
@@ -148,7 +193,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     entryDate: string;
     description: string;
     referenceNumber: string;
-    lines: Array<{ accountId: string; debit: string; credit: string; description: string }>;
+    lines: Array<{ accountId: string; debit: string; credit: string; description: string; costCenterId: string }>;
   }>(null);
 
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
@@ -157,14 +202,17 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   };
 
   const loadBase = async () => {
-    const [cRes, tRes, sRes, iRes, meRes] = await Promise.all([
-      apiFetch<{ accounts: CoaAccount[]; periods: Period[] }>('/api/accounting/coa'),
+    const [cRes, tRes, sRes, iRes, meRes, contRes] = await Promise.all([
+      apiFetch<{ accounts: CoaAccount[]; periods: Period[]; costCenters?: CostCenter[] }>('/api/accounting/coa'),
       apiFetch<Tb>(`/api/accounting/trial-balance${tbFrom || tbTo ? `?startDate=${tbFrom}&endDate=${tbTo}` : ''}`),
       apiFetch<Statements>(`/api/accounting/statements${stFrom || stTo ? `?startDate=${stFrom}&endDate=${stTo}` : ''}`),
       apiFetch<{ invoices: Invoice[] }>('/api/invoices'),
-      apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession }))
+      apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession })),
+      apiFetch<{ containers: CashContainer[] }>('/api/cash/containers').catch(() => ({ containers: [] as CashContainer[] }))
     ]);
     setCoa(cRes.accounts);
+    setCostCenters(cRes.costCenters || []);
+    setContainers(contRes.containers);
     setPeriods(cRes.periods);
     setTb(tRes);
     setStatements(sRes);
@@ -179,8 +227,13 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     if (fAccount) q.set('accountId', fAccount);
     if (fSource) q.set('sourceModule', fSource);
     if (fStatus) q.set('status', fStatus);
-    const res = await apiFetch<{ journals: Journal[] }>(`/api/accounting/journals?${q.toString()}`);
+    if (fQ.trim()) q.set('q', fQ.trim());
+    q.set('page', String(jPage));
+    q.set('limit', '25');
+    const res = await apiFetch<{ journals: Journal[]; total: number; page: number; pages: number }>(`/api/accounting/journals?${q.toString()}`);
     setJournals(res.journals);
+    setJTotal(res.total);
+    setJPages(res.pages);
   };
 
   useEffect(() => {
@@ -189,7 +242,40 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 
   useEffect(() => {
     loadJournals();
-  }, [refreshSignal, fFrom, fTo, fAccount, fSource, fStatus]);
+  }, [refreshSignal, fFrom, fTo, fAccount, fSource, fStatus, fQ, jPage]);
+
+  const loadLedger = async () => {
+    if (!ledgerAccountId) return;
+    const q = new URLSearchParams();
+    q.set('accountId', ledgerAccountId);
+    if (ledgerFrom) q.set('startDate', ledgerFrom);
+    if (ledgerTo) q.set('endDate', ledgerTo);
+    q.set('page', String(ledgerPage));
+    q.set('limit', '50');
+    const res = await apiFetch<LedgerData>(`/api/accounting/ledger?${q.toString()}`);
+    setLedger(res);
+  };
+
+  useEffect(() => {
+    loadLedger();
+  }, [ledgerAccountId, ledgerFrom, ledgerTo, ledgerPage]);
+
+  const loadReports = async () => {
+    const [m, a, d, c] = await Promise.all([
+      apiFetch<MonthlyPnl>('/api/accounting/monthly-pnl?months=6'),
+      apiFetch<ArAging>('/api/accounting/ar-aging'),
+      apiFetch<DeptPnl>('/api/accounting/department-pnl'),
+      apiFetch<CashDrift>('/api/accounting/cash-drift')
+    ]);
+    setMonthlyPnl(m);
+    setArAging(a);
+    setDeptPnl(d);
+    setCashDrift(c);
+  };
+
+  useEffect(() => {
+    if (tab === 'reports') loadReports();
+  }, [tab]);
 
   const postableAccounts = useMemo(() => coa.filter((a) => a.is_postable), [coa]);
   const headerAccounts = useMemo(() => coa.filter((a) => !a.is_postable), [coa]);
@@ -204,6 +290,29 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     journals.forEach((j) => s.add(j.source_module));
     return [...s].sort();
   }, [journals]);
+
+  // TB: visible rows (hide-zero) grouped by account type with subtotals.
+  const tbVisible = useMemo(() => {
+    const all = tb?.accounts || [];
+    if (!hideZero) return all;
+    return all.filter((a) => !(a.net_balance === 0 && a.total_debit === 0 && a.total_credit === 0));
+  }, [tb, hideZero]);
+  const tbGrouped = useMemo(() => {
+    return ACCOUNT_TYPES.map((type) => {
+      const rows = tbVisible.filter((a) => a.account_type === type);
+      const dr = rows.reduce((sum, a) => sum + a.debit_balance, 0);
+      const cr = rows.reduce((sum, a) => sum + a.credit_balance, 0);
+      return { type, rows, dr, cr };
+    }).filter((g) => g.rows.length > 0);
+  }, [tbVisible]);
+  const tbRanged = Boolean(tbFrom || tbTo);
+  const openLedgerFor = (a: TbAccount) => {
+    setLedgerAccountId(String(a.id));
+    setLedgerPage(1);
+    setLedgerFrom(tbFrom);
+    setLedgerTo(tbTo);
+    setTab('ledger');
+  };
 
   // --- COA tree: group by type; inside each type, headers (non-postable)
   // own their children (explicit parent_id, else same-type account whose
@@ -289,9 +398,35 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     }
   };
 
-  const closePeriod = async (id: number) => {
-    await apiFetch(`/api/accounting/periods/${id}/close`, { method: 'POST', body: '{}' });
-    loadBase();
+  const openClosePreview = async (id: number) => {
+    try {
+      const res = await apiFetch<ClosePreview>(`/api/accounting/close-preview/${id}`);
+      setClosePreview(res);
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const confirmClosePeriod = async () => {
+    if (!closePreview) return;
+    try {
+      const out = await apiFetch<{ ok: boolean; journalNumber?: string | null; netIncome: number }>(`/api/accounting/periods/${closePreview.period.id}/close`, { method: 'POST', body: '{}' });
+      flash(ar ? `تم إقفال الفترة ${closePreview.period.period_name} — صافي الدخل ${fmtMoney(out.netIncome, cur)} رُحِّل إلى الأرباح المحتجزة${out.journalNumber ? ` (قيد ${out.journalNumber})` : ''}` : `Period ${closePreview.period.period_name} closed — net income ${fmtMoney(out.netIncome, cur)} moved to retained earnings${out.journalNumber ? ` (${out.journalNumber})` : ''}`);
+      setClosePreview(null);
+      loadBase();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const reopenPeriod = async (id: number) => {
+    try {
+      await apiFetch(`/api/accounting/periods/${id}/reopen`, { method: 'POST', body: '{}' });
+      flash(ar ? 'تمت إعادة فتح الفترة — قيد الإقفال يبقى كما هو في السجلات' : 'Period reopened — the closing journal stays in the books');
+      loadBase();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
   };
 
   // --- Manual journal (balanced by construction) ---
@@ -331,7 +466,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     e.preventDefault();
     if (!jeNew || jeValidation) return;
     try {
-      await apiFetch('/api/accounting/journals', {
+      const res = await apiFetch<{ entryNumber: string; approvalRequestNumber: string }>('/api/accounting/journals', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -340,13 +475,14 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           referenceNumber: jeNew.referenceNumber,
           lines: jeNew.lines.map((l) => ({
             accountId: Number(l.accountId),
+            costCenterId: l.costCenterId ? Number(l.costCenterId) : null,
             debit: Number(l.debit || 0),
             credit: Number(l.credit || 0),
             description: l.description || jeNew.description
           }))
         })
       });
-      flash(ar ? 'تم ترحيل القيد المتوازن بنجاح' : 'Balanced journal posted');
+      flash(ar ? `تم إنشاء القيد ${res.entryNumber} كمسودة وأُرسل للاعتماد (طلب ${res.approvalRequestNumber}) — لن يُرحَّل إلا بعد اعتماد مدير آخر` : `Draft journal ${res.entryNumber} created and sent for approval (${res.approvalRequestNumber}) — it posts only after another manager approves`);
       setJeNew(null);
       loadJournals();
       loadBase();
@@ -375,6 +511,54 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     }
   };
 
+  const commissionPayable = useMemo(() => {
+    const a = tb?.accounts.find((x) => x.code === '2110');
+    return a ? Math.abs(a.net_balance) : 0;
+  }, [tb]);
+
+  const submitSettle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settleModal) return;
+    try {
+      const out = await apiFetch<{ journalNumber: string; remainingPayable: number }>('/api/accounting/commission-payable/settle', {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: Number(settleModal.amount),
+          containerId: Number(settleModal.containerId),
+          reference: settleModal.reference,
+          notes: settleModal.notes
+        })
+      });
+      flash(ar ? `تمت تسوية العمولات بقيد ${out.journalNumber} — المتبقي المستحق ${fmtMoney(out.remainingPayable, cur)}` : `Commission settled (${out.journalNumber}) — remaining payable ${fmtMoney(out.remainingPayable, cur)}`);
+      setSettleModal(null);
+      loadBase();
+    } catch (err) {
+      flash((err as Error).message, 'err');
+    }
+  };
+
+  const exportStatementsCsv = () => {
+    if (!statements) return;
+    const rows: (string | number)[][] = [['Section', 'Code', 'Account', 'Amount']];
+    statements.incomeStatement.revenues.forEach((a) => rows.push(['Revenue', a.code, ar ? a.name_ar : a.name_en, a.total_credit - a.total_debit]));
+    rows.push(['Revenue total', '', '', statements.incomeStatement.totalRevenue]);
+    statements.incomeStatement.expenses.forEach((a) => rows.push(['Expense', a.code, ar ? a.name_ar : a.name_en, a.total_debit - a.total_credit]));
+    rows.push(['Expense total', '', '', statements.incomeStatement.totalExpense]);
+    rows.push(['Net income', '', '', statements.incomeStatement.netIncome]);
+    statements.balanceSheet.assets.forEach((a) => rows.push(['Asset', a.code, ar ? a.name_ar : a.name_en, a.total_debit - a.total_credit]));
+    rows.push(['Total assets', '', '', statements.balanceSheet.totalAssets]);
+    statements.balanceSheet.liabilities.forEach((a) => rows.push(['Liability', a.code, ar ? a.name_ar : a.name_en, a.total_credit - a.total_debit]));
+    statements.balanceSheet.equity.forEach((a) => rows.push(['Equity', a.code, ar ? a.name_ar : a.name_en, a.total_credit - a.total_debit]));
+    rows.push(['Liab + Equity', '', '', statements.balanceSheet.totalLiabilitiesAndEquity]);
+    downloadCsv('statements.csv', rows[0] as string[], rows.slice(1));
+  };
+
+  const exportLedgerCsv = () => {
+    if (!ledger) return;
+    downloadCsv('ledger.csv', ['Date', 'Entry', 'Description', 'Debit', 'Credit', 'Running Balance'],
+      ledger.lines.map((l) => [l.entry_date, l.entry_number, l.entry_description, l.debit, l.credit, l.running_balance]));
+  };
+
   const exportTbCsv = () => {
     if (!tb) return;
     downloadCsv('trial-balance.csv', ['Code', 'Account', 'Type', 'Total Debit', 'Total Credit', 'Dr Balance', 'Cr Balance'],
@@ -398,6 +582,8 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             [
               ['journals', ar ? 'القيود اليومية' : 'Journals'],
               ['tb', ar ? 'ميزان المراجعة' : 'Trial Balance'],
+              ['ledger', ar ? 'دفتر الأستاذ' : 'Ledger'],
+              ['reports', ar ? 'التقارير' : 'Reports'],
               ['statements', ar ? 'القوائم المالية' : 'Statements'],
               ['coa', ar ? 'دليل الحسابات والفترات' : 'COA & Periods'],
               ['invoices', ar ? 'الفواتير' : 'Invoices']
@@ -452,12 +638,16 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 <option value="DRAFT">DRAFT</option>
               </select>
             </div>
-            <button onClick={() => { setFFrom(''); setFTo(''); setFAccount(''); setFSource(''); setFStatus(''); }} className="px-3 py-1.5 rounded border font-bold">{ar ? 'مسح الفلاتر' : 'Clear'}</button>
+            <div className="min-w-40 flex-1">
+              <label className={labelCls}>{ar ? 'بحث' : 'Search'}</label>
+              <input value={fQ} onChange={(e) => { setFQ(e.target.value); setJPage(1); }} className={inputCls} placeholder={ar ? 'رقم قيد / وصف / مرجع...' : 'Entry # / description / reference...'} />
+            </div>
+            <button onClick={() => { setFFrom(''); setFTo(''); setFAccount(''); setFSource(''); setFStatus(''); setFQ(''); setJPage(1); }} className="px-3 py-1.5 rounded border font-bold">{ar ? 'مسح الفلاتر' : 'Clear'}</button>
             <div className="flex gap-2 ms-auto">
               <button onClick={exportJournalsCsv} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
               <button onClick={() => window.print()} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}</button>
               <button
-                onClick={() => setJeNew({ entryDate: new Date().toISOString().slice(0, 10), description: '', referenceNumber: '', lines: [{ accountId: '', debit: '', credit: '', description: '' }, { accountId: '', debit: '', credit: '', description: '' }] })}
+                onClick={() => setJeNew({ entryDate: new Date().toISOString().slice(0, 10), description: '', referenceNumber: '', lines: [{ accountId: '', debit: '', credit: '', description: '', costCenterId: '' }, { accountId: '', debit: '', credit: '', description: '', costCenterId: '' }] })}
                 className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" /> {ar ? 'قيد يدوي جديد' : 'New Manual Journal'}
@@ -466,7 +656,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           </div>
 
           <div className="text-xs text-slate-500 font-semibold">
-            {ar ? `عدد القيود المعروضة: ${journals.length}` : `Showing ${journals.length} entries`}
+            {ar ? `عدد القيود: ${jTotal} — صفحة ${jPage} من ${jPages}` : `${jTotal} entries — page ${jPage} of ${jPages}`}
           </div>
 
           <div className="space-y-2">
@@ -479,31 +669,38 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                   <div>
                     <span className="font-mono font-bold">{je.entry_number}</span> • {je.entry_date} • <span className="text-amber-600 font-bold">{je.source_module}</span>
                     {je.is_manual ? <span className="ms-2 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold">{ar ? 'يدوي' : 'Manual'}</span> : null}
+                    {je.status === 'DRAFT' && je.approval_request_number && (
+                      <span className="ms-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">{ar ? 'بانتظار الاعتماد' : 'Awaiting approval'} {je.approval_request_number}</span>
+                    )}
                     <div className="text-slate-600 dark:text-slate-300 mt-0.5">{je.description}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">{ar ? 'أنشئ بواسطة' : 'Created by'} {je.created_by_name || '—'}{je.approved_by_name ? ` • ${ar ? 'اعتمد بواسطة' : 'Approved by'} ${je.approved_by_name}` : ''}</div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="font-bold">{fmtMoney(je.total_debit, cur)}</span>
-                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${je.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${je.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : je.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>
                       {je.status}
                     </span>
                     <Eye className="w-4 h-4 text-slate-400" />
                   </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 bg-slate-50 dark:bg-slate-800/50 p-2 rounded">
-                  {je.lines.map((l) => (
-                    <div key={l.id} className="flex justify-between text-[11px]">
-                      <span>{l.account_code} — {l.account_name_ar}</span>
-                      <span className="font-mono">{l.debit > 0 ? `Dr ${fmtMoney(l.debit, '')}` : `Cr ${fmtMoney(l.credit, '')}`}</span>
-                    </div>
-                  ))}
-                </div>
               </div>
             ))}
           </div>
+          {jPages > 1 && (
+            <div className="flex items-center justify-center gap-1 text-xs pt-1">
+              <button disabled={jPage <= 1} onClick={() => setJPage(jPage - 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">‹</button>
+              {Array.from({ length: jPages }, (_, i) => i + 1)
+                .filter((p) => p === 1 || p === jPages || Math.abs(p - jPage) <= 2)
+                .map((p) => (
+                  <button key={p} onClick={() => setJPage(p)} className={`px-2.5 py-1.5 rounded font-bold ${p === jPage ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'border'}`}>{p}</button>
+                ))}
+              <button disabled={jPage >= jPages} onClick={() => setJPage(jPage + 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">›</button>
+            </div>
+          )}
         </div>
       )}
 
-      {tab === 'tb' && tb && (
+            {tab === 'tb' && tb && (
         <div className="space-y-3">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-end gap-2 text-xs">
             <div>
@@ -515,6 +712,10 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <input type="date" value={tbTo} onChange={(e) => setTbTo(e.target.value)} className={inputCls} />
             </div>
             <button onClick={loadBase} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"><Search className="w-3.5 h-3.5" /> {ar ? 'عرض' : 'Show'}</button>
+            <label className="flex items-center gap-1.5 font-bold px-2">
+              <input type="checkbox" checked={hideZero} onChange={(e) => setHideZero(e.target.checked)} />
+              {ar ? 'إخفاء الأرصدة الصفرية' : 'Hide zero balances'}
+            </label>
             <div className="flex gap-2 ms-auto">
               <button onClick={exportTbCsv} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
               <button onClick={() => window.print()} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}</button>
@@ -522,7 +723,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           </div>
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
             <div className="p-3 border-b flex justify-between text-xs font-bold">
-              <span>{ar ? 'ميزان المراجعة' : 'Trial Balance'}</span>
+              <span>{ar ? 'ميزان المراجعة — تراكمي (الأرصدة الافتتاحية + الحركة)' : 'Trial Balance — cumulative (opening + movements)'}</span>
               <span className={tb.totals.is_balanced ? 'text-emerald-600' : 'text-rose-600'}>
                 {tb.totals.is_balanced ? (ar ? 'متوازن ✓' : 'Balanced ✓') : (ar ? 'غير متوازن!' : 'Unbalanced!')}
               </span>
@@ -532,27 +733,48 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 <tr>
                   <th className="p-2.5 text-start">{ar ? 'الكود' : 'Code'}</th>
                   <th className="p-2.5 text-start">{ar ? 'الحساب' : 'Account'}</th>
+                  {tbRanged && <th className="p-2.5 text-end">{ar ? 'رصيد افتتاحي' : 'Opening'}</th>}
+                  {tbRanged && <th className="p-2.5 text-end">{ar ? 'حركة مدين' : 'Period Dr'}</th>}
+                  {tbRanged && <th className="p-2.5 text-end">{ar ? 'حركة دائن' : 'Period Cr'}</th>}
                   <th className="p-2.5 text-end">{ar ? 'إجمالي مدين' : 'Total Debit'}</th>
                   <th className="p-2.5 text-end">{ar ? 'إجمالي دائن' : 'Total Credit'}</th>
                   <th className="p-2.5 text-end">{ar ? 'رصيد مدين' : 'Dr Bal'}</th>
                   <th className="p-2.5 text-end">{ar ? 'رصيد دائن' : 'Cr Bal'}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {tb.accounts.map((a) => (
-                  <tr key={a.id}>
-                    <td className="p-2.5 font-mono">{a.code}</td>
-                    <td className="p-2.5 font-semibold">{a.name_ar}</td>
-                    <td className="p-2.5 text-end font-mono">{fmtMoney(a.total_debit, '')}</td>
-                    <td className="p-2.5 text-end font-mono">{fmtMoney(a.total_credit, '')}</td>
-                    <td className="p-2.5 text-end font-mono">{fmtMoney(a.debit_balance, '')}</td>
-                    <td className="p-2.5 text-end font-mono">{fmtMoney(a.credit_balance, '')}</td>
+              {tbGrouped.map((g) => (
+                <tbody key={g.type} className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tr className="bg-slate-50 dark:bg-slate-800/50">
+                    <td colSpan={tbRanged ? 9 : 6} className="p-2 font-extrabold">{ar ? TYPE_AR[g.type] : TYPE_EN[g.type]}</td>
                   </tr>
-                ))}
-              </tbody>
+                  {g.rows.map((a) => (
+                    <tr key={a.id} onClick={() => openLedgerFor(a)} className="cursor-pointer hover:bg-amber-50 dark:hover:bg-slate-800/60" title={ar ? 'اضغط لعرض دفتر الأستاذ' : 'Click to open the ledger'}>
+                      <td className="p-2.5 font-mono">{a.code}</td>
+                      <td className="p-2.5 font-semibold">{a.name_ar}</td>
+                      {tbRanged && <td className="p-2.5 text-end font-mono">{a.opening_balance !== 0 ? fmtMoney(a.opening_balance, '') : '—'}</td>}
+                      {tbRanged && <td className="p-2.5 text-end font-mono">{fmtMoney(a.period_debit, '')}</td>}
+                      {tbRanged && <td className="p-2.5 text-end font-mono">{fmtMoney(a.period_credit, '')}</td>}
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(a.total_debit, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(a.total_credit, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(a.debit_balance, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(a.credit_balance, '')}</td>
+                    </tr>
+                  ))}
+                  <tr className="bg-slate-50 dark:bg-slate-800/40 font-bold">
+                    <td colSpan={2} className="p-2">{ar ? `إجمالي ${TYPE_AR[g.type]}` : `${TYPE_EN[g.type]} total`}</td>
+                    {tbRanged && <td colSpan={3} className="p-2" />}
+                    <td colSpan={2} className="p-2" />
+                    <td className="p-2 text-end font-mono">{fmtMoney(g.dr, '')}</td>
+                    <td className="p-2 text-end font-mono">{fmtMoney(g.cr, '')}</td>
+                  </tr>
+                </tbody>
+              ))}
               <tfoot className="bg-slate-100 dark:bg-slate-800 font-extrabold">
                 <tr>
                   <td colSpan={2} className="p-2.5">{ar ? 'الإجمالي' : 'Totals'}</td>
+                  {tbRanged && <td className="p-2.5 text-end font-mono">{fmtMoney((tb.totals.total_debit - tb.totals.period_debit) - (tb.totals.total_credit - tb.totals.period_credit), '')}</td>}
+                  {tbRanged && <td className="p-2.5 text-end font-mono">{fmtMoney(tb.totals.period_debit, cur)}</td>}
+                  {tbRanged && <td className="p-2.5 text-end font-mono">{fmtMoney(tb.totals.period_credit, cur)}</td>}
                   <td className="p-2.5 text-end font-mono">{fmtMoney(tb.totals.total_debit, cur)}</td>
                   <td className="p-2.5 text-end font-mono">{fmtMoney(tb.totals.total_credit, cur)}</td>
                   <td colSpan={2} className="p-2.5 text-center">
@@ -562,10 +784,263 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               </tfoot>
             </table>
           </div>
+          <p className="text-[11px] text-slate-500">{ar ? 'الأرصدة تراكمية حتى تاريخ النهاية — اختر نطاقًا لعرض الافتتاحي وحركة الفترة. اضغط على أي حساب لفتح دفتر أستاذه.' : 'Balances are cumulative to the end date — pick a range to show opening and period movements. Click any account to open its ledger.'}</p>
         </div>
       )}
 
-      {tab === 'statements' && statements && (
+      {tab === 'ledger' && (
+        <div className="space-y-3">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-end gap-2 text-xs">
+            <div className="min-w-56 flex-1">
+              <label className={labelCls}>{ar ? 'الحساب' : 'Account'}</label>
+              <select value={ledgerAccountId} onChange={(e) => { setLedgerAccountId(e.target.value); setLedgerPage(1); }} className={inputCls}>
+                <option value="">{ar ? '— اختر حسابًا —' : '— Choose an account —'}</option>
+                {postableAccounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name_ar}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'من تاريخ' : 'From'}</label>
+              <input type="date" value={ledgerFrom} onChange={(e) => { setLedgerFrom(e.target.value); setLedgerPage(1); }} className={inputCls} />
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'إلى تاريخ' : 'To'}</label>
+              <input type="date" value={ledgerTo} onChange={(e) => { setLedgerTo(e.target.value); setLedgerPage(1); }} className={inputCls} />
+            </div>
+            <button onClick={loadLedger} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"><Search className="w-3.5 h-3.5" /> {ar ? 'عرض' : 'Show'}</button>
+            <button onClick={exportLedgerCsv} disabled={!ledger} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1 ms-auto disabled:opacity-40"><Download className="w-3.5 h-3.5" /> CSV</button>
+          </div>
+          {!ledgerAccountId && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl border p-6 text-center text-xs text-slate-500">{ar ? 'اختر حسابًا من الأعلى — أو اضغط على أي حساب في ميزان المراجعة لفتح دفتره هنا.' : 'Choose an account above — or click any account in the trial balance to open its ledger here.'}</div>
+          )}
+          {ledger && ledgerAccountId && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+              <div className="p-3 border-b flex flex-wrap justify-between gap-2 text-xs font-bold">
+                <span>{ar ? 'دفتر الأستاذ' : 'General Ledger'} — {postableAccounts.find((a) => String(a.id) === ledgerAccountId)?.code} {postableAccounts.find((a) => String(a.id) === ledgerAccountId)?.name_ar}</span>
+                <span>{ar ? 'الرصيد الافتتاحي' : 'Opening balance'}: <span className="font-mono">{fmtMoney(ledger.openingBalance, cur)}</span></span>
+              </div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70">
+                  <tr>
+                    <th className="p-2.5 text-start">{ar ? 'التاريخ' : 'Date'}</th>
+                    <th className="p-2.5 text-start">{ar ? 'القيد' : 'Entry'}</th>
+                    <th className="p-2.5 text-start">{ar ? 'البيان' : 'Description'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'مدين' : 'Debit'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'دائن' : 'Credit'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'الرصيد الجاري' : 'Running balance'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {ledger.lines.map((l) => (
+                    <tr key={l.id}>
+                      <td className="p-2.5">{l.entry_date}</td>
+                      <td className="p-2.5 font-mono font-bold">{l.entry_number}</td>
+                      <td className="p-2.5">{l.entry_description}</td>
+                      <td className="p-2.5 text-end font-mono">{l.debit > 0 ? fmtMoney(l.debit, '') : '—'}</td>
+                      <td className="p-2.5 text-end font-mono">{l.credit > 0 ? fmtMoney(l.credit, '') : '—'}</td>
+                      <td className="p-2.5 text-end font-mono font-bold">{fmtMoney(l.running_balance, '')}</td>
+                    </tr>
+                  ))}
+                  {ledger.lines.length === 0 && (
+                    <tr><td colSpan={6} className="p-6 text-center text-slate-500">{ar ? 'لا توجد حركات في النطاق المحدد' : 'No movements in the selected range'}</td></tr>
+                  )}
+                </tbody>
+              </table>
+              {ledger.pages > 1 && (
+                <div className="flex items-center justify-center gap-1 text-xs p-3">
+                  <button disabled={ledgerPage <= 1} onClick={() => setLedgerPage(ledgerPage - 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">‹</button>
+                  {Array.from({ length: ledger.pages }, (_, i) => i + 1).filter((p) => p === 1 || p === ledger.pages || Math.abs(p - ledgerPage) <= 2).map((p) => (
+                    <button key={p} onClick={() => setLedgerPage(p)} className={`px-2.5 py-1.5 rounded font-bold ${p === ledgerPage ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'border'}`}>{p}</button>
+                  ))}
+                  <button disabled={ledgerPage >= ledger.pages} onClick={() => setLedgerPage(ledgerPage + 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">›</button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'reports' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1.5 text-xs">
+            {([['monthly', ar ? 'قائمة الدخل الشهرية' : 'Monthly P&L'], ['departments', ar ? 'أرباح الأقسام' : 'Department P&L'], ['ar', ar ? 'أعمار الذمم (AR)' : 'AR Aging'], ['drift', ar ? 'مطابقة النقدية (GL مقابل الحاويات)' : 'Cash Drift']] as const).map(([k, lbl]) => (
+              <button key={k} onClick={() => setReportSub(k)} className={`px-3 py-1.5 rounded-lg font-bold ${reportSub === k ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'border'}`}>{lbl}</button>
+            ))}
+            <button onClick={loadReports} className="px-3 py-1.5 rounded border font-bold ms-auto">{ar ? 'تحديث' : 'Refresh'}</button>
+          </div>
+
+          {reportSub === 'monthly' && monthlyPnl && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70">
+                  <tr>
+                    <th className="p-2.5 text-start">{ar ? 'الشهر' : 'Month'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'الإيرادات' : 'Revenue'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'المصروفات' : 'Expenses'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'صافي الدخل' : 'Net income'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {monthlyPnl.months.map((m) => (
+                    <tr key={m.month}>
+                      <td className="p-2.5 font-mono font-bold">{m.month}</td>
+                      <td className="p-2.5 text-end font-mono text-emerald-600">{fmtMoney(m.revenue, '')}</td>
+                      <td className="p-2.5 text-end font-mono text-rose-600">{fmtMoney(m.expense, '')}</td>
+                      <td className={`p-2.5 text-end font-mono font-bold ${m.netIncome >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{fmtMoney(m.netIncome, cur)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {monthlyPnl.accounts.length > 0 && (
+                <div className="border-t p-3">
+                  <h4 className="font-bold text-xs mb-2">{ar ? 'تفصيل الحسابات حسب الشهر' : 'Accounts by month'}</h4>
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/70">
+                      <tr>
+                        <th className="p-2 text-start">{ar ? 'الحساب' : 'Account'}</th>
+                        {monthlyPnl.months.map((m) => <th key={m.month} className="p-2 text-end font-mono">{m.month}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {monthlyPnl.accounts.map((a) => (
+                        <tr key={a.id}>
+                          <td className="p-2 font-semibold">{a.code} — {a.name_ar}</td>
+                          {monthlyPnl.months.map((m) => <td key={m.month} className="p-2 text-end font-mono">{fmtMoney(a.monthly[m.month] || 0, '')}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {reportSub === 'departments' && deptPnl && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {deptPnl.centers.map((c) => (
+                <div key={c.code} className="bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2 text-xs">
+                  <div className="flex justify-between items-center">
+                    <h4 className="font-extrabold text-sm">{c.code} — {c.name_ar}</h4>
+                    <span className={`font-extrabold ${c.netIncome >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{fmtMoney(c.netIncome, cur)}</span>
+                  </div>
+                  <div className="flex justify-between"><span>{ar ? 'الإيرادات' : 'Revenue'}</span><strong className="text-emerald-600">{fmtMoney(c.revenue, cur)}</strong></div>
+                  <div className="flex justify-between"><span>{ar ? 'المصروفات' : 'Expenses'}</span><strong className="text-rose-600">{fmtMoney(c.expense, cur)}</strong></div>
+                  {c.accounts.map((a) => (
+                    <div key={a.id} className="flex justify-between border-t border-slate-100 dark:border-slate-800 pt-1">
+                      <span>{a.code} — {a.name_ar}</span><span className="font-mono">{fmtMoney(a.net, '')}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+              <div className="bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 rounded-xl p-4 space-y-2 text-xs">
+                <h4 className="font-extrabold text-sm">{ar ? 'الإجمالي' : 'Totals'}</h4>
+                <div className="flex justify-between"><span>{ar ? 'الإيرادات' : 'Revenue'}</span><strong>{fmtMoney(deptPnl.totals.revenue, cur)}</strong></div>
+                <div className="flex justify-between"><span>{ar ? 'المصروفات' : 'Expenses'}</span><strong>{fmtMoney(deptPnl.totals.expense, cur)}</strong></div>
+                <div className="flex justify-between border-t border-white/20 pt-2 text-sm"><span>{ar ? 'صافي الدخل' : 'Net income'}</span><strong>{fmtMoney(deptPnl.totals.netIncome, cur)}</strong></div>
+              </div>
+            </div>
+          )}
+
+          {reportSub === 'ar' && arAging && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70">
+                  <tr>
+                    <th className="p-2.5 text-start">{ar ? 'الطرف' : 'Party'}</th>
+                    <th className="p-2.5 text-start">{ar ? 'الحساب' : 'Account'}</th>
+                    <th className="p-2.5 text-end">{ar ? 'جاري' : 'Current'}</th>
+                    <th className="p-2.5 text-end">31–60</th>
+                    <th className="p-2.5 text-end">61–90</th>
+                    <th className="p-2.5 text-end">90+</th>
+                    <th className="p-2.5 text-end">{ar ? 'الإجمالي' : 'Total'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {arAging.rows.map((r, i) => (
+                    <tr key={`${r.accountId}-${r.partyType}-${r.partyId ?? 'x'}-${i}`}>
+                      <td className="p-2.5 font-semibold">{r.partyName}{r.checkedOutWithBalance && <span className="ms-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">{ar ? 'غادر وله رصيد!' : 'Checked out with balance!'}</span>}</td>
+                      <td className="p-2.5 font-mono">{r.accountCode}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(r.current, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(r.d31, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(r.d61, '')}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(r.d91, '')}</td>
+                      <td className="p-2.5 text-end font-mono font-bold">{fmtMoney(r.total, cur)}</td>
+                    </tr>
+                  ))}
+                  {arAging.rows.length === 0 && (
+                    <tr><td colSpan={7} className="p-6 text-center text-slate-500">{ar ? 'لا توجد ذمم مدينة مفتوحة' : 'No open receivables'}</td></tr>
+                  )}
+                </tbody>
+                <tfoot className="bg-slate-100 dark:bg-slate-800 font-extrabold">
+                  <tr>
+                    <td colSpan={2} className="p-2.5">{ar ? 'الإجمالي' : 'Totals'}</td>
+                    <td className="p-2.5 text-end font-mono">{fmtMoney(arAging.totals.current, '')}</td>
+                    <td className="p-2.5 text-end font-mono">{fmtMoney(arAging.totals.d31, '')}</td>
+                    <td className="p-2.5 text-end font-mono">{fmtMoney(arAging.totals.d61, '')}</td>
+                    <td className="p-2.5 text-end font-mono">{fmtMoney(arAging.totals.d91, '')}</td>
+                    <td className="p-2.5 text-end font-mono">{fmtMoney(arAging.totals.total, cur)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+
+          {reportSub === 'drift' && cashDrift && (
+            <div className="space-y-3">
+              <div className={`p-3 rounded-xl text-xs font-extrabold ${cashDrift.isBalanced ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950' : 'bg-rose-50 text-rose-700 dark:bg-rose-950'}`}>
+                {cashDrift.isBalanced
+                  ? (ar ? '✓ الأستاذ العام يطابق الحاويات تمامًا — لا يوجد انحراف' : '✓ GL matches the containers exactly — no drift')
+                  : (ar ? `⚠ انحراف إجمالي ${fmtMoney(cashDrift.grandDifference, cur)} — راجع الحاويات المميزة أدناه` : `⚠ Total drift ${fmtMoney(cashDrift.grandDifference, cur)} — see flagged containers below`)}
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70">
+                    <tr>
+                      <th className="p-2.5 text-start">{ar ? 'الحاوية' : 'Container'}</th>
+                      <th className="p-2.5 text-start">{ar ? 'العملة' : 'Currency'}</th>
+                      <th className="p-2.5 text-end">{ar ? 'رصيد GL' : 'GL balance'}</th>
+                      <th className="p-2.5 text-end">{ar ? 'رصيد الحاوية (بالأساسية)' : 'Container (base)'}</th>
+                      <th className="p-2.5 text-end">{ar ? 'الفرق' : 'Difference'}</th>
+                      <th className="p-2.5 text-start">{ar ? 'الحالة' : 'Status'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {cashDrift.rows.map((r) => (
+                      <tr key={r.containerId}>
+                        <td className="p-2.5 font-semibold">{r.containerCode} — {r.containerNameAr}{r.note && <div className="text-[10px] text-slate-500 font-normal">{r.note}</div>}</td>
+                        <td className="p-2.5 font-mono">{r.currency}</td>
+                        <td className="p-2.5 text-end font-mono">{fmtMoney(r.glCombined, '')}</td>
+                        <td className="p-2.5 text-end font-mono">{fmtMoney(r.containerTotalBase, '')}</td>
+                        <td className={`p-2.5 text-end font-mono font-bold ${r.difference !== 0 ? 'text-rose-600' : ''}`}>{fmtMoney(r.difference, '')}</td>
+                        <td className="p-2.5">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${r.status === 'OK' ? 'bg-emerald-100 text-emerald-700' : r.status === 'FX_REVALUATION' ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-700'}`}>
+                            {r.status === 'OK' ? (ar ? 'مطابق' : 'OK') : r.status === 'FX_REVALUATION' ? (ar ? 'فرق سعر صرف' : 'FX revaluation') : (ar ? 'انحراف!' : 'DRIFT')}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 dark:bg-slate-800 font-extrabold">
+                    <tr>
+                      <td colSpan={2} className="p-2.5">{ar ? 'الإجمالي' : 'Totals'}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(cashDrift.grandGlTotal, cur)}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(cashDrift.grandContainerTotalBase, cur)}</td>
+                      <td className="p-2.5 text-end font-mono">{fmtMoney(cashDrift.grandDifference, cur)}</td>
+                      <td />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+              {cashDrift.fxUnconvertedCurrencies.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+                  {ar ? `تنبيه: لا يوجد سعر صرف مخزّن لـ ${cashDrift.fxUnconvertedCurrencies.join('، ')} — هذه الحاويات غير مشمولة في الإجمالي بالعملة الأساسية.` : `Warning: no stored FX rate for ${cashDrift.fxUnconvertedCurrencies.join(', ')} — those containers are excluded from the base-currency total.`}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+{tab === 'statements' && statements && (
         <div className="space-y-3">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-end gap-2 text-xs">
             <div>
@@ -577,9 +1052,10 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <input type="date" value={stTo} onChange={(e) => setStTo(e.target.value)} className={inputCls} />
             </div>
             <button onClick={loadBase} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"><Search className="w-3.5 h-3.5" /> {ar ? 'عرض' : 'Show'}</button>
+            <button onClick={exportStatementsCsv} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
             <button onClick={() => window.print()} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1 ms-auto"><Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}</button>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
             <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2">
               <h3 className="font-extrabold text-sm border-b pb-2 flex items-center gap-1.5"><FileText className="w-4 h-4 text-amber-500" /> {ar ? 'قائمة الدخل (الأرباح والخسائر)' : 'Income Statement'}</h3>
               <div className="font-bold text-slate-500">{ar ? 'الإيرادات' : 'Revenues'}</div>
@@ -745,17 +1221,28 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                   <div className="text-[11px] text-slate-500">{p.start_date} → {p.end_date}</div>
                 </div>
                 {p.status === 'OPEN' ? (
-                  <button onClick={() => closePeriod(p.id)} className="px-2.5 py-1 rounded bg-rose-600 text-white font-bold flex items-center gap-1">
-                    <Lock className="w-3 h-3" /> {ar ? 'إقفال' : 'Close'}
+                  <button onClick={() => openClosePreview(p.id)} className="px-2.5 py-1 rounded bg-rose-600 text-white font-bold flex items-center gap-1">
+                    <Lock className="w-3 h-3" /> {ar ? 'معاينة الإقفال' : 'Close preview'}
                   </button>
                 ) : (
-                  <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold">CLOSED</span>
+                  <span className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold">CLOSED</span>
+                    <button onClick={() => reopenPeriod(p.id)} className="px-2.5 py-1 rounded border font-bold">{ar ? 'إعادة فتح' : 'Reopen'}</button>
+                  </span>
                 )}
               </div>
             ))}
             <p className="text-[11px] text-slate-500 pt-1">
               {ar ? 'الحسابات المميزة بشارة صفراء هي حسابات نظام يستخدمها محرك الترحيل ولا يمكن حذفها أو إيقافها.' : 'Accounts with a yellow badge are system accounts used by the posting engine and cannot be deleted or deactivated.'}
             </p>
+            <div className="border-t pt-3 space-y-2">
+              <h4 className="font-bold text-sm">{ar ? 'عمولات القنوات المستحقة (2110)' : 'Channel commission payable (2110)'}</h4>
+              <div className="flex justify-between"><span>{ar ? 'المستحق حاليًا' : 'Currently payable'}</span><strong>{fmtMoney(commissionPayable, cur)}</strong></div>
+              <button disabled={commissionPayable <= 0} onClick={() => setSettleModal({ amount: '', containerId: '', reference: '', notes: '' })} className="w-full px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">
+                {ar ? 'تسوية عمولات' : 'Settle commissions'}
+              </button>
+              <p className="text-[11px] text-slate-500">{ar ? 'تُدفع العمولات المستحقة من حاوية بالعملة الأساسية مقابل مرجع كشف القناة.' : 'Pay the outstanding commission from a base-currency container against the channel statement reference.'}</p>
+            </div>
           </div>
         </div>
       )}
@@ -869,6 +1356,9 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             <div><span className="text-slate-500">{ar ? 'المصدر: ' : 'Source: '}</span><strong>{jeDetail.source_module}</strong></div>
             <div><span className="text-slate-500">{ar ? 'المرجع: ' : 'Reference: '}</span><strong>{jeDetail.reference_number || '—'}</strong></div>
             <div><span className="text-slate-500">{ar ? 'أنشئ بواسطة: ' : 'Created by: '}</span><strong>{jeDetail.created_by_name || '—'}</strong></div>
+            {jeDetail.created_at && <div><span className="text-slate-500">{ar ? 'أُنشئ: ' : 'Created: '}</span><strong>{jeDetail.created_at}</strong></div>}
+            {jeDetail.approved_by_name && <div><span className="text-slate-500">{ar ? 'اعتمد بواسطة: ' : 'Approved by: '}</span><strong>{jeDetail.approved_by_name}</strong></div>}
+            {jeDetail.approval_request_number && <div><span className="text-slate-500">{ar ? 'طلب الاعتماد: ' : 'Approval request: '}</span><strong>{jeDetail.approval_request_number}{jeDetail.approval_status ? ` (${jeDetail.approval_status})` : ''}</strong></div>}
             <div className="col-span-2"><span className="text-slate-500">{ar ? 'البيان: ' : 'Description: '}</span><strong>{jeDetail.description}</strong></div>
             <div>
               <span className="text-slate-500">{ar ? 'الحالة: ' : 'Status: '}</span>
@@ -888,7 +1378,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {jeDetail.lines.map((l) => (
                 <tr key={l.id}>
-                  <td className="p-2 font-semibold">{l.account_code} — {l.account_name_ar}</td>
+                  <td className="p-2 font-semibold">{l.account_code} — {l.account_name_ar}{l.cost_center_name_ar && <div className="text-[10px] text-amber-600 font-bold">{l.cost_center_code} — {l.cost_center_name_ar}</div>}</td>
                   <td className="p-2 text-slate-500">{l.description}</td>
                   <td className="p-2 text-end font-mono">{l.debit > 0 ? fmtMoney(l.debit, '') : '—'}</td>
                   <td className="p-2 text-end font-mono">{l.credit > 0 ? fmtMoney(l.credit, '') : '—'}</td>
@@ -936,27 +1426,35 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 
             <div className="space-y-2">
               {jeNew.lines.map((l, i) => (
-                <div key={i} className="grid grid-cols-12 gap-2 items-center bg-slate-50 dark:bg-slate-800/50 p-2 rounded-lg">
-                  <select value={l.accountId} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, accountId: e.target.value } : x)) })} className="col-span-5 px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
-                    <option value="">{ar ? '— اختر الحساب —' : '— Choose account —'}</option>
-                    {postableAccounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name_ar}</option>)}
-                  </select>
-                  <input type="number" step="0.01" min="0" value={l.debit} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, debit: e.target.value, credit: Number(e.target.value) > 0 ? '' : x.credit } : x)) })} placeholder={ar ? 'مدين' : 'Debit'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
-                  <input type="number" step="0.01" min="0" value={l.credit} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, credit: e.target.value, debit: Number(e.target.value) > 0 ? '' : x.debit } : x)) })} placeholder={ar ? 'دائن' : 'Credit'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
-                  <input value={l.description} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, description: e.target.value } : x)) })} placeholder={ar ? 'بيان السطر' : 'Line note'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
-                  <button
-                    type="button"
-                    disabled={jeNew.lines.length <= 2}
-                    onClick={() => setJeNew({ ...jeNew, lines: jeNew.lines.filter((_, xi) => xi !== i) })}
-                    className="col-span-1 p-1.5 rounded hover:bg-rose-50 text-rose-600 disabled:opacity-30"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                <div key={i} className="space-y-1 bg-slate-50 dark:bg-slate-800/50 p-2 rounded-lg">
+                  <div className="grid grid-cols-12 gap-2 items-center">
+                    <select value={l.accountId} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, accountId: e.target.value } : x)) })} className="col-span-5 px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+                      <option value="">{ar ? '— اختر الحساب —' : '— Choose account —'}</option>
+                      {postableAccounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name_ar}</option>)}
+                    </select>
+                    <input type="number" step="0.01" min="0" value={l.debit} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, debit: e.target.value, credit: Number(e.target.value) > 0 ? '' : x.credit } : x)) })} placeholder={ar ? 'مدين' : 'Debit'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
+                    <input type="number" step="0.01" min="0" value={l.credit} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, credit: e.target.value, debit: Number(e.target.value) > 0 ? '' : x.debit } : x)) })} placeholder={ar ? 'دائن' : 'Credit'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
+                    <input value={l.description} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, description: e.target.value } : x)) })} placeholder={ar ? 'بيان السطر' : 'Line note'} className="col-span-2 px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
+                    <button
+                      type="button"
+                      disabled={jeNew.lines.length <= 2}
+                      onClick={() => setJeNew({ ...jeNew, lines: jeNew.lines.filter((_, xi) => xi !== i) })}
+                      className="col-span-1 p-1.5 rounded hover:bg-rose-50 text-rose-600 disabled:opacity-30"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-12 gap-2">
+                    <select value={l.costCenterId} onChange={(e) => setJeNew({ ...jeNew, lines: jeNew.lines.map((x, xi) => (xi === i ? { ...x, costCenterId: e.target.value } : x)) })} className="col-span-5 px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+                      <option value="">{ar ? '— مركز التكلفة (اختياري) —' : '— Cost center (optional) —'}</option>
+                      {costCenters.map((c) => <option key={c.id} value={c.id}>{c.code} — {c.name_ar}</option>)}
+                    </select>
+                  </div>
                 </div>
               ))}
               <button
                 type="button"
-                onClick={() => setJeNew({ ...jeNew, lines: [...jeNew.lines, { accountId: '', debit: '', credit: '', description: '' }] })}
+                onClick={() => setJeNew({ ...jeNew, lines: [...jeNew.lines, { accountId: '', debit: '', credit: '', description: '', costCenterId: '' }] })}
                 className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" /> {ar ? 'إضافة سطر' : 'Add line'}
@@ -969,11 +1467,107 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <span>{ar ? 'إجمالي دائن' : 'Total credit'}: {fmtMoney(jeTotals.credit, cur)}</span>
             </div>
 
+            <p className="text-[11px] text-slate-500">{ar ? 'القيد يُنشأ كمسودة ويُرسل للاعتماد — لا يُرحَّل إلا بعد أن يعتمده مدير آخر (فصل المهام).' : 'The journal is created as a draft and sent for approval — it posts only after another manager approves it (separation of duties).'}</p>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setJeNew(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button disabled={!!jeValidation} className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">
-                {ar ? 'ترحيل القيد' : 'Post Journal'}
+                {ar ? 'إرسال للاعتماد' : 'Send for Approval'}
               </button>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* --- Close preview popup --- */}
+      {closePreview && (
+        <ModalShell title={`${ar ? 'معاينة إقفال الفترة' : 'Period close preview'} — ${closePreview.period.period_name}`} onClose={() => setClosePreview(null)} wide>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <div><span className="text-slate-500">{ar ? 'الفترة: ' : 'Period: '}</span><strong>{closePreview.period.start_date} → {closePreview.period.end_date}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'صافي دخل الفترة: ' : 'Period net income: '}</span><strong className={closePreview.netIncome >= 0 ? 'text-emerald-600' : 'text-rose-600'}>{fmtMoney(closePreview.netIncome, cur)}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'ميزان المراجعة: ' : 'Trial balance: '}</span><strong className={closePreview.trialBalanceBalanced ? 'text-emerald-600' : 'text-rose-600'}>{closePreview.trialBalanceBalanced ? (ar ? 'متوازن ✓' : 'Balanced ✓') : (ar ? 'غير متوازن!' : 'Unbalanced!')}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'قيود مسودة في الفترة: ' : 'Draft journals in period: '}</span><strong>{closePreview.draftJournalsInPeriod}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'طلبات اعتماد معلقة: ' : 'Pending approvals: '}</span><strong>{closePreview.pendingApprovals}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'الأرباح المحتجزة: ' : 'Retained earnings: '}</span><strong>{closePreview.retainedEarningsAccount ? `${closePreview.retainedEarningsAccount.code} — ${closePreview.retainedEarningsAccount.name_ar}` : '—'}</strong></div>
+          </div>
+          {closePreview.closingLines.length > 0 && (
+            <div>
+              <h4 className="font-bold text-xs mb-1">{ar ? 'قيد الإقفال (الإيرادات والمصروفات ← الأرباح المحتجزة)' : 'Closing journal (revenue & expenses → retained earnings)'}</h4>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70">
+                  <tr>
+                    <th className="p-2 text-start">{ar ? 'الحساب' : 'Account'}</th>
+                    <th className="p-2 text-end">{ar ? 'مدين' : 'Debit'}</th>
+                    <th className="p-2 text-end">{ar ? 'دائن' : 'Credit'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {closePreview.closingLines.map((l) => (
+                    <tr key={l.accountId}>
+                      <td className="p-2 font-semibold">{l.code} — {l.name_ar}</td>
+                      <td className="p-2 text-end font-mono">{l.debit > 0 ? fmtMoney(l.debit, '') : '—'}</td>
+                      <td className="p-2 text-end font-mono">{l.credit > 0 ? fmtMoney(l.credit, '') : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {closePreview.closingLines.length === 0 && (
+            <p className="text-xs text-slate-500">{ar ? 'لا توجد حركة إيرادات/مصروفات في هذه الفترة — الإقفال يقفل الفترة فقط دون قيد.' : 'No revenue/expense movement in this period — closing only locks the period, no journal.'}</p>
+          )}
+          {closePreview.draftJournalsInPeriod > 0 && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+              {ar ? `لا يمكن الإقفال — توجد ${closePreview.draftJournalsInPeriod} قيود مسودة في هذه الفترة. اعتمدها أو ارفضها من مركز الاعتماد أولاً.` : `Cannot close — ${closePreview.draftJournalsInPeriod} draft journals exist in this period. Approve or reject them in the Approvals Center first.`}
+            </div>
+          )}
+          {!closePreview.trialBalanceBalanced && (
+            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-xs font-semibold">
+              {ar ? 'لا يمكن الإقفال — ميزان المراجعة غير متوازن.' : 'Cannot close — the trial balance is unbalanced.'}
+            </div>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={() => setClosePreview(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            <button
+              disabled={closePreview.draftJournalsInPeriod > 0 || !closePreview.trialBalanceBalanced}
+              onClick={confirmClosePeriod}
+              className="px-4 py-2 rounded bg-rose-600 text-white font-bold disabled:opacity-40"
+            >
+              {ar ? 'تأكيد الإقفال' : 'Confirm Close'}
+            </button>
+          </div>
+        </ModalShell>
+      )}
+
+      {/* --- Commission settle popup --- */}
+      {settleModal && (
+        <ModalShell title={ar ? 'تسوية عمولات مستحقة (2110)' : 'Settle commission payable (2110)'} onClose={() => setSettleModal(null)}>
+          <form onSubmit={submitSettle} className="space-y-3">
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 flex justify-between font-extrabold">
+              <span>{ar ? 'المستحق حاليًا' : 'Currently payable'}</span>
+              <span>{fmtMoney(commissionPayable, cur)}</span>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'مبلغ التسوية *' : 'Settlement amount *'}</label>
+              <input type="number" step="0.01" min="0.01" max={commissionPayable} value={settleModal.amount} onChange={(e) => setSettleModal({ ...settleModal, amount: e.target.value })} className={inputCls} required />
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'الحاوية (بالعملة الأساسية) *' : 'Container (base currency) *'}</label>
+              <select value={settleModal.containerId} onChange={(e) => setSettleModal({ ...settleModal, containerId: e.target.value })} className={inputCls} required>
+                <option value="">{ar ? '— اختر الحاوية —' : '— Choose container —'}</option>
+                {containers.filter((c) => c.currency === cur && c.is_active === 1).map((c) => <option key={c.id} value={c.id}>{c.name_ar} ({c.currency}) — {fmtMoney(c.balance, '')}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'المرجع (رقم كشف القناة / التحويل) *' : 'Reference (channel statement / transfer #) *'}</label>
+              <input value={settleModal.reference} onChange={(e) => setSettleModal({ ...settleModal, reference: e.target.value })} className={inputCls} required />
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
+              <input value={settleModal.notes} onChange={(e) => setSettleModal({ ...settleModal, notes: e.target.value })} className={inputCls} />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setSettleModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold">{ar ? 'تسوية' : 'Settle'}</button>
             </div>
           </form>
         </ModalShell>
