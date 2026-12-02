@@ -10,6 +10,28 @@ import { recordStockMovement } from '../services/inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
+import {
+  applyTaskTransition,
+  arrivalInfoForRoom,
+  attendanceStatusFor,
+  awardPointsForReady,
+  buildDayBoard,
+  checklistProgress,
+  deriveDueAt,
+  derivePriority,
+  getChecklistTemplate,
+  getHkSettings,
+  getHkSettingsRaw,
+  isBlockingArrival,
+  leaderboard as hkLeaderboard,
+  listHousekeepers,
+  normalizeChecklist,
+  suggestAssignment,
+  suggestCoverage,
+  validateTransition,
+  HK_TASK_TYPES,
+  type HkTaskRow
+} from '../services/housekeepingService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 
 export const opsRouter = Router();
@@ -3672,59 +3694,604 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
     ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, addedPartsCost, status || '', tid);
 
     if (status === 'COMPLETED' && tk.room_id && tk.stop_sale_room) {
-      db.prepare("UPDATE rooms SET status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
+      db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
+      // Resume housekeeping tasks the maintenance block had put ON_HOLD.
+      db.prepare(
+        `UPDATE housekeeping_tasks SET status = 'PENDING' WHERE room_id = ? AND status = 'ON_HOLD'`
+      ).run(tk.room_id);
     }
   });
   broadcastEvent(pid, 'MAINTENANCE_CHANGED', { ticketId: tid, status });
   res.json({ ok: true });
 });
 
+// ===== HOUSEKEEPING SYSTEM (migration 029) =====
+// Task machine: PENDING -> IN_PROGRESS -> SUBMITTED -> INSPECTED -> READY,
+// with NEEDS_RECLEAN re-clean loop (max 2, then supervisor decides),
+// CANCELLED / ON_HOLD side states. Inspection is a separate permission
+// and NEVER self-approved (see housekeepingService.validateTransition).
+// Points are awarded only at READY after a passed inspection, from
+// hotel_settings hk_* keys, into the append-only ledger.
+
+function hkTaskRow(db: ReturnType<typeof getDb>, pid: number, taskId: number) {
+  return db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ? AND property_id = ?').get(taskId, pid) as HkTaskRow | undefined;
+}
+
+function hkTaskView(db: ReturnType<typeof getDb>, pid: number, t: Record<string, unknown>) {
+  const items = normalizeChecklist(String(t.checklist_json || '[]'));
+  const prog = checklistProgress(items);
+  const workDate = String(t.work_date || formatDateISO());
+  return {
+    ...t,
+    checklist: items,
+    checklist_done: prog.done,
+    checklist_total: prog.total,
+    checklist_required_done: prog.requiredDone,
+    checklist_required_total: prog.requiredTotal,
+    checklist_complete: prog.allRequiredDone,
+    blocking: isBlockingArrival(db, pid, Number(t.room_id), workDate)
+  };
+}
+
+function hkCanSeeAll(req: AuthedRequest): boolean {
+  const perms = req.user!.permissions || [];
+  // Frontline cleaners (operate without assign) see only their own tasks.
+  if (perms.includes('housekeeping.operate') && !perms.includes('housekeeping.assign')) return false;
+  return true;
+}
+
 opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
+  const mine = String(req.query.mine || '') === '1' || !hkCanSeeAll(req);
+  const workDate = String(req.query.workDate || '');
+  const status = String(req.query.status || '');
+  const priority = String(req.query.priority || '');
+  const floorId = String(req.query.floorId || '');
+  const type = String(req.query.type || '');
+  const search = String(req.query.search || '').trim();
+  const conds: string[] = ['ht.property_id = ?'];
+  const vals: Array<string | number | null> = [pid];
+  if (mine) {
+    conds.push('ht.assigned_to = ?');
+    vals.push(req.user!.id);
+  }
+  if (workDate) {
+    conds.push('ht.work_date = ?');
+    vals.push(workDate);
+  }
+  if (status) {
+    conds.push('ht.status = ?');
+    vals.push(status);
+  }
+  if (priority) {
+    conds.push('ht.priority = ?');
+    vals.push(priority);
+  }
+  if (floorId) {
+    conds.push('r.floor_id = ?');
+    vals.push(Number(floorId));
+  }
+  if (type) {
+    conds.push('ht.task_type = ?');
+    vals.push(type);
+  }
+  if (search) {
+    conds.push('(r.room_number LIKE ? OR u1.full_name LIKE ?)');
+    vals.push(`%${search}%`, `%${search}%`);
+  }
   const tasks = db
     .prepare(
-      `SELECT ht.*, r.room_number, r.status AS room_status, u1.full_name AS assigned_name, u2.full_name AS approved_name
+      `SELECT ht.*, r.room_number, r.status AS room_status, r.hk_status, r.floor_id, r.building_id,
+              u1.full_name AS assigned_name, u2.full_name AS approved_name,
+              (SELECT g.full_name_ar FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN guests g ON g.id = b.primary_guest_id
+                WHERE s.room_id = ht.room_id AND s.check_in_date = date('now') AND s.status = 'CONFIRMED' LIMIT 1) AS arrival_guest,
+              (SELECT s.early_check_in_requested FROM stays s WHERE s.room_id = ht.room_id AND s.check_in_date = date('now') AND s.status = 'CONFIRMED' LIMIT 1) AS early_requested
        FROM housekeeping_tasks ht
        JOIN rooms r ON r.id = ht.room_id
        LEFT JOIN users u1 ON u1.id = ht.assigned_to
        LEFT JOIN users u2 ON u2.id = ht.approved_by
-       WHERE ht.property_id = ? ORDER BY CASE WHEN ht.status != 'READY' THEN 0 ELSE 1 END, ht.id DESC LIMIT 100`
+       WHERE ${conds.join(' AND ')}
+       ORDER BY CASE ht.priority WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END,
+                ht.due_at ASC NULLS LAST, ht.id DESC LIMIT 200`
     )
-    .all(req.user!.propertyId);
-  res.json({ tasks });
+    .all(...vals) as Array<Record<string, unknown>>;
+  res.json({ tasks: tasks.map((t) => hkTaskView(db, pid, t)) });
+});
+
+opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.assign', 'housekeeping.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { roomId, taskType, assignedTo, workDate, dueAt, notes, stayId } = req.body || {};
+  const type = HK_TASK_TYPES.includes(taskType) ? taskType : 'CHECKOUT_CLEAN';
+  const date = String(workDate || formatDateISO());
+  const out = withTransaction(db, () => {
+    // One open task per room: a new trigger while one is open upgrades
+    // priority + attaches a note instead of duplicating.
+    const open = db
+      .prepare(
+        `SELECT * FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
+         AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') ORDER BY id DESC LIMIT 1`
+      )
+      .get(pid, Number(roomId)) as HkTaskRow | undefined;
+    if (open) {
+      const newPrio = derivePriority(db, pid, Number(roomId), type, date) === 'HIGH' || open.priority === 'HIGH' ? 'HIGH' : open.priority;
+      db.prepare('UPDATE housekeeping_tasks SET priority = ?, notes = ? WHERE id = ?').run(
+        newPrio,
+        `${open.notes || ''}\n[${type}] ${notes || 'مهمة إضافية لنفس الغرفة'}`.trim(),
+        open.id
+      );
+      return { task: hkTaskView(db, pid, hkTaskRow(db, pid, open.id) as unknown as Record<string, unknown>), deduped: true };
+    }
+    const room = db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ?').get(Number(roomId), pid) as { id: number } | undefined;
+    if (!room) throw new Error('Room not found');
+    const items = getChecklistTemplate(db, pid, type);
+    const priority = derivePriority(db, pid, Number(roomId), type, date);
+    const due = dueAt ? String(dueAt) : deriveDueAt(db, pid, Number(roomId), type, date);
+    const ins = db.prepare(
+      `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, assigned_to, status, checklist_json, notes, work_date, priority, due_at)
+       VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
+    );
+    const id = Number(
+      ins.run(pid, Number(roomId), stayId ? Number(stayId) : null, type, assignedTo ? Number(assignedTo) : null, JSON.stringify(items), notes || '', date, priority, due).lastInsertRowid
+    );
+    db.prepare(
+      `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note) VALUES (?, ?, NULL, 'PENDING', ?, ?)`
+    ).run(pid, id, req.user!.id, `Created ${type}`);
+    return { task: hkTaskView(db, pid, hkTaskRow(db, pid, id) as unknown as Record<string, unknown>), deduped: false };
+  });
+  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId: (out.task as unknown as { id: number }).id });
+  res.status(201).json(out);
+});
+
+opsRouter.post('/housekeeping/tasks/day-board', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const workDate = String(req.body?.workDate || formatDateISO());
+  const out = withTransaction(db, () => buildDayBoard(db, pid, workDate));
+  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { dayBoard: workDate, created: out.created });
+  res.json({ ...out, workDate });
+});
+
+opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { taskIds, userId, auto, workDate, coverageOf, assignments } = req.body || {};
+  const ids: number[] = Array.isArray(taskIds) ? taskIds.map(Number) : [];
+  if (ids.length === 0 && !Array.isArray(assignments)) return res.status(400).json({ error: 'NO_TASKS', message: 'taskIds required' });
+  const date = String(workDate || formatDateISO());
+  const out = withTransaction(db, () => {
+    let list: Array<{ taskId: number; userId: number }> = [];
+    if (Array.isArray(assignments)) {
+      // Explicit per-task mapping (coverage confirm): each cover keeps
+      // coverage_of = the task itself, marking it as a covered room so
+      // the cover bonus applies at READY.
+      list = (assignments as Array<{ taskId: number; userId: number }>)
+        .filter((a) => a && a.taskId && a.userId)
+        .map((a) => ({ taskId: Number(a.taskId), userId: Number(a.userId) }));
+    } else if (auto) {
+      const { suggestions, unassigned } = suggestAssignment(db, pid, ids, date);
+      list = suggestions.map((s) => ({ taskId: s.taskId, userId: s.userId }));
+      if (unassigned.length > 0) {
+        return { applied: [] as Array<{ taskId: number; userId: number }>, unassigned, auto: true };
+      }
+    } else {
+      if (!userId) throw new Error('userId required for manual assign');
+      list = ids.map((taskId) => ({ taskId, userId: Number(userId) }));
+    }
+    const applied: Array<{ taskId: number; userId: number }> = [];
+    for (const a of list) {
+      const task = hkTaskRow(db, pid, a.taskId);
+      if (!task || task.status === 'READY' || task.status === 'CANCELLED') continue;
+      const prev = task.assigned_to;
+      const isCover = Boolean(coverageOf) || Array.isArray(assignments); // explicit mapping = coverage confirm
+      db.prepare('UPDATE housekeeping_tasks SET assigned_to = ?, coverage_of = CASE WHEN ? THEN id ELSE coverage_of END WHERE id = ?').run(
+        a.userId,
+        isCover ? 1 : 0,
+        a.taskId
+      );
+      db.prepare(
+        `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(pid, a.taskId, task.status, task.status, req.user!.id, `REASSIGNED${coverageOf ? '_COVERAGE' : ''}: ${prev ?? 'unassigned'} -> ${a.userId}`);
+      applied.push(a);
+    }
+    return { applied, unassigned: [], auto: Boolean(auto) };
+  });
+  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { assigned: out.applied.length });
+  res.json(out);
+});
+
+opsRouter.post('/housekeeping/tasks/coverage-suggest', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { absentUserId, workDate } = req.body || {};
+  if (!absentUserId) return res.status(400).json({ error: 'ABSENT_USER_REQUIRED', message: 'absentUserId required' });
+  const out = suggestCoverage(db, pid, Number(absentUserId), String(workDate || formatDateISO()));
+  res.json(out);
+});
+
+// Explicit inspect verb: score + pass/fail. The inspector is never the
+// assignee (enforced in the service); score < pass threshold fails.
+opsRouter.post('/housekeeping/tasks/:id/inspect', requireAuth, requirePermission('housekeeping.inspect'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const taskId = Number(req.params.id);
+  const { score, note, pass } = req.body || {};
+  const settings = getHkSettings(db, pid);
+  const numScore = score === undefined || score === null ? null : Number(score);
+  const to = pass === undefined ? (numScore !== null && numScore >= settings.inspectionPassScore ? 'INSPECTED' : 'NEEDS_RECLEAN') : pass ? 'INSPECTED' : 'NEEDS_RECLEAN';
+  const out = withTransaction(db, () => {
+    const task = hkTaskRow(db, pid, taskId);
+    if (!task) throw new Error('Task not found');
+    if (task.status === 'NEEDS_RECLEAN' && to === 'NEEDS_RECLEAN') throw new Error('ALREADY_NEEDS_RECLEAN');
+    // Third fail escalates: max 2 re-cleans, then the supervisor decides
+    // (task stays NEEDS_RECLEAN with a flag note; no silent 3rd loop).
+    if (to === 'NEEDS_RECLEAN' && task.reclean_count >= 2) {
+      db.prepare(
+        `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note, score)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(pid, taskId, task.status, 'NEEDS_RECLEAN', req.user!.id, `ESCALATED: 3rd fail — supervisor decision required. ${note || ''}`, numScore);
+      return { task: hkTaskView(db, pid, task as unknown as Record<string, unknown>), escalated: true, to };
+    }
+    const updated = applyTaskTransition(db, pid, task, to, req.user!, { score: numScore, note: note || '' });
+    return { task: hkTaskView(db, pid, updated as unknown as Record<string, unknown>), escalated: false, to };
+  });
+  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId, status: to });
+  res.json(out);
 });
 
 opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const taskId = Number(req.params.id);
-  const { status, checklistJson, lostFoundNotes, notes } = req.body || {};
-  withTransaction(db, () => {
-    const task = db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ? AND property_id = ?').get(taskId, pid) as
-      | { id: number; room_id: number }
-      | undefined;
+  const { status, checklistJson, lostFoundNotes, notes, assignedTo, score, note } = req.body || {};
+  const out = withTransaction(db, () => {
+    let task = hkTaskRow(db, pid, taskId);
     if (!task) throw new Error('Task not found');
 
-    db.prepare(
-      `UPDATE housekeeping_tasks SET
-         status = COALESCE(?, status),
-         checklist_json = COALESCE(?, checklist_json),
-         lost_found_notes = COALESCE(?, lost_found_notes),
-         notes = COALESCE(?, notes),
-         started_at = CASE WHEN ? = 'IN_PROGRESS' AND started_at IS NULL THEN datetime('now') ELSE started_at END,
-         completed_at = CASE WHEN ? IN ('INSPECTED','READY') THEN datetime('now') ELSE completed_at END,
-         approved_by = CASE WHEN ? = 'READY' THEN ? ELSE approved_by END,
-         approved_at = CASE WHEN ? = 'READY' THEN datetime('now') ELSE approved_at END
-       WHERE id = ?`
-    ).run(status ?? null, checklistJson ?? null, lostFoundNotes ?? null, notes ?? null, status || '', status || '', status || '', req.user!.id, status || '', taskId);
-
-    if (status === 'IN_PROGRESS') {
-      db.prepare("UPDATE rooms SET status = 'CLEANING' WHERE id = ? AND status = 'DIRTY'").run(task.room_id);
-    } else if (status === 'READY') {
-      db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status IN ('DIRTY','CLEANING')").run(task.room_id);
+    // Reassignment (manager/supervisor only) — logs history.
+    if (assignedTo !== undefined && assignedTo !== null) {
+      const perms = req.user!.permissions || [];
+      if (!perms.includes('housekeeping.assign') && !perms.includes('housekeeping.operate')) {
+        throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'ASSIGN_PERMISSION_REQUIRED', 403);
+      }
+      if (!perms.includes('housekeeping.assign')) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'ASSIGN_PERMISSION_REQUIRED', 403);
+      const prev = task.assigned_to;
+      db.prepare('UPDATE housekeeping_tasks SET assigned_to = ? WHERE id = ?').run(Number(assignedTo), taskId);
+      db.prepare(
+        `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(pid, taskId, task.status, task.status, req.user!.id, `REASSIGNED: ${prev ?? 'unassigned'} -> ${assignedTo}`);
+      task = hkTaskRow(db, pid, taskId)!;
     }
+
+    // Checklist ticking: stamp done_at/done_by for newly ticked items so
+    // points splits by checklist share are computed, not guessed.
+    if (checklistJson !== undefined && checklistJson !== null) {
+      const incoming = normalizeChecklist(typeof checklistJson === 'string' ? checklistJson : JSON.stringify(checklistJson));
+      const prev = normalizeChecklist(task.checklist_json);
+      const prevById = new Map(prev.map((i) => [i.id, i]));
+      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      const stamped = incoming.map((it) => {
+        const old = prevById.get(it.id);
+        if (it.done && !(old && old.done)) return { ...it, done_at: now, done_by: req.user!.id };
+        if (!it.done) return { ...it, done_at: null, done_by: null };
+        return { ...it, done_at: old?.done_at || now, done_by: old?.done_by ?? req.user!.id };
+      });
+      db.prepare('UPDATE housekeeping_tasks SET checklist_json = ? WHERE id = ?').run(JSON.stringify(stamped), taskId);
+      task = hkTaskRow(db, pid, taskId)!;
+    }
+
+    if (lostFoundNotes !== undefined && lostFoundNotes !== null) {
+      db.prepare('UPDATE housekeeping_tasks SET lost_found_notes = ? WHERE id = ?').run(String(lostFoundNotes), taskId);
+    }
+    if (notes !== undefined && notes !== null) {
+      db.prepare('UPDATE housekeeping_tasks SET notes = ? WHERE id = ?').run(String(notes), taskId);
+    }
+
+    if (status) {
+      task = hkTaskRow(db, pid, taskId)!;
+      // The old free dropdown is gone: every move goes through the state
+      // machine (validateTransition), with inspector separation.
+      const updated = applyTaskTransition(db, pid, task, String(status), req.user!, {
+        score: score === undefined ? null : Number(score),
+        note: note || ''
+      });
+      broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId, status });
+      return { task: hkTaskView(db, pid, updated as unknown as Record<string, unknown>) };
+    }
+    task = hkTaskRow(db, pid, taskId)!;
+    return { task: hkTaskView(db, pid, task as unknown as Record<string, unknown>) };
   });
-  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId, status });
+  res.json(out);
+});
+
+opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = formatDateISO();
+  const workDate = String(req.query.workDate || today);
+
+  const roomStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN hk_status = 'CLEAN' THEN 1 ELSE 0 END) AS clean,
+         SUM(CASE WHEN hk_status = 'READY' THEN 1 ELSE 0 END) AS ready,
+         SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected,
+         SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS oos,
+         SUM(CASE WHEN status = 'AVAILABLE' AND hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS vacant_clean,
+         SUM(CASE WHEN status IN ('AVAILABLE','DIRTY') AND hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS vacant_dirty
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(pid) as Record<string, number>;
+
+  const taskStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready,
+         SUM(CASE WHEN status = 'SUBMITTED' THEN 1 ELSE 0 END) AS submitted,
+         SUM(CASE WHEN status = 'NEEDS_RECLEAN' THEN 1 ELSE 0 END) AS reclean,
+         SUM(CASE WHEN status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') THEN 1 ELSE 0 END) AS open
+       FROM housekeeping_tasks WHERE property_id = ? AND work_date = ?`
+    )
+    .get(pid, workDate) as Record<string, number>;
+
+  // Blocking arrivals: arrival today AND room not ready.
+  const blocking = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
+              s.early_check_in_requested, s.early_check_in_time, g.vip_level,
+              ht.id AS task_id, ht.status AS task_status, ht.assigned_to, u.full_name AS assigned_name, ht.due_at
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN guests g ON g.id = b.primary_guest_id
+       LEFT JOIN housekeeping_tasks ht ON ht.room_id = s.room_id AND ht.work_date = ?
+         AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
+       LEFT JOIN users u ON u.id = ht.assigned_to
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
+         AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED')
+       ORDER BY g.vip_level DESC, s.early_check_in_time ASC NULLS LAST, r.room_number`
+    )
+    .all(workDate, pid, workDate) as Array<Record<string, unknown>>;
+
+  const earlyWaiting = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM stays s WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
+       AND s.early_check_in_requested = 1
+       AND EXISTS (SELECT 1 FROM rooms r WHERE r.id = s.room_id AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED'))`
+    )
+    .get(pid, workDate) as { c: number };
+
+  const checkoutsPending = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_IN'`
+    )
+    .get(pid, workDate) as { c: number };
+
+  const vipArrivals = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN guests g ON g.id = b.primary_guest_id
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' AND COALESCE(g.vip_level, 0) > 0`
+    )
+    .get(pid, workDate) as { c: number };
+
+  const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const slaDue = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM housekeeping_tasks
+       WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL AND due_at <= ?
+         AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
+    )
+    .get(pid, workDate, nowStamp) as { c: number };
+
+  const avgRow = db
+    .prepare(
+      `SELECT AVG((julianday(completed_at) - julianday(started_at)) * 24 * 60) AS avg_min
+       FROM housekeeping_tasks
+       WHERE property_id = ? AND work_date = ? AND status = 'READY' AND started_at IS NOT NULL AND completed_at IS NOT NULL`
+    )
+    .get(pid, workDate) as { avg_min: number | null };
+
+  const todayTotal = Number(taskStats.total || 0);
+  const todayReady = Number(taskStats.ready || 0);
+  const progressPct = todayTotal > 0 ? Math.round((todayReady / todayTotal) * 100) : 100;
+
+  // Floor heat map: per floor, rooms by hk_status.
+  const floors = db
+    .prepare(
+      `SELECT f.id AS floor_id, f.name_ar AS floor_name, r.id AS room_id, r.room_number, r.hk_status, r.status
+       FROM floors f JOIN rooms r ON r.floor_id = f.id
+       WHERE f.property_id = ? AND r.property_id = ? AND r.is_active = 1
+       ORDER BY f.floor_number, r.room_number`
+    )
+    .all(pid, pid) as Array<{ floor_id: number; floor_name: string; room_id: number; room_number: string; hk_status: string; status: string }>;
+  const heatMap: Array<{ floor_id: number; floor_name: string; rooms: Array<{ room_id: number; room_number: string; hk_status: string; status: string }> }> = [];
+  for (const fl of floors) {
+    let f = heatMap.find((x) => x.floor_id === fl.floor_id);
+    if (!f) {
+      f = { floor_id: fl.floor_id, floor_name: fl.floor_name, rooms: [] };
+      heatMap.push(f);
+    }
+    f.rooms.push({ room_id: fl.room_id, room_number: fl.room_number, hk_status: fl.hk_status, status: fl.status });
+  }
+
+  res.json({
+    workDate,
+    kpis: {
+      totalRooms: roomStats.total || 0,
+      clean: roomStats.clean || 0,
+      ready: roomStats.ready || 0,
+      dirty: roomStats.dirty || 0,
+      cleaning: roomStats.cleaning || 0,
+      inspectedPending: Number(taskStats.submitted || 0),
+      outOfService: roomStats.oos || 0,
+      vacantClean: roomStats.vacant_clean || 0,
+      vacantDirty: roomStats.vacant_dirty || 0,
+      vipArrivals: vipArrivals.c || 0,
+      blockingArrivals: blocking.length,
+      earlyCheckinsWaiting: earlyWaiting.c || 0,
+      checkoutsPending: checkoutsPending.c || 0,
+      slaDueNow: slaDue.c || 0,
+      tasksToday: todayTotal,
+      tasksReadyToday: todayReady,
+      todayProgressPct: progressPct,
+      avgCleaningMinutes: avgRow.avg_min !== null ? Math.round(avgRow.avg_min) : null
+    },
+    blocking,
+    heatMap
+  });
+});
+
+opsRouter.get('/housekeeping/team', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const workDate = String(req.query.workDate || formatDateISO());
+  const keepers = listHousekeepers(db, pid);
+  const team = keepers.map((k) => {
+    const attendance = attendanceStatusFor(db, pid, k.employee_id, k.user_id, workDate);
+    const load = k.user_id
+      ? (db.prepare(
+          `SELECT COUNT(*) AS open, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS done
+           FROM housekeeping_tasks WHERE property_id = ? AND assigned_to = ? AND work_date = ?`
+        ).get(pid, k.user_id, workDate) as { open: number; done: number })
+      : { open: 0, done: 0 };
+    const pts = k.employee_id
+      ? (db.prepare(
+          `SELECT COALESCE(SUM(points), 0) AS p FROM housekeeping_points_ledger WHERE property_id = ? AND employee_id = ? AND period_day = ?`
+        ).get(pid, k.employee_id, workDate) as { p: number }).p
+      : 0;
+    const avg = k.user_id
+      ? (db.prepare(
+          `SELECT AVG(inspection_score) AS a FROM housekeeping_tasks WHERE property_id = ? AND assigned_to = ? AND status = 'READY' AND inspection_score IS NOT NULL AND date(completed_at) = ?`
+        ).get(pid, k.user_id, workDate) as { a: number | null }).a
+      : null;
+    return {
+      employee_id: k.employee_id,
+      user_id: k.user_id,
+      full_name: k.full_name,
+      shift_name: k.shift_name,
+      attendance,
+      open_tasks: Number(load.open || 0),
+      done_tasks: Number(load.done || 0),
+      points_today: Number(pts || 0),
+      avg_score: avg !== null ? Math.round(avg * 10) / 10 : null
+    };
+  });
+  res.json({ workDate, team });
+});
+
+opsRouter.get('/housekeeping/leaderboard', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const period = (String(req.query.period || 'day') === 'week' ? 'week' : String(req.query.period || 'day') === 'month' ? 'month' : 'day') as 'day' | 'week' | 'month';
+  const refDate = String(req.query.date || formatDateISO());
+  const board = hkLeaderboard(db, pid, period, refDate);
+  const settings = getHkSettings(db, pid);
+  // Housekeepers without view_team see only their own row.
+  const perms = req.user!.permissions || [];
+  const canSeeAll = perms.includes('housekeeping.view_team') || perms.includes('housekeeping.assign');
+  const rows = canSeeAll ? board : board.filter((r) => r.user_id === req.user!.id);
+  res.json({ period, refDate, pointsEnabled: settings.pointsEnabled, leaderboard: rows });
+});
+
+opsRouter.get('/housekeeping/points-settings', requireAuth, requirePermission('housekeeping.points_manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ settings: getHkSettingsRaw(db, req.user!.propertyId) });
+});
+
+opsRouter.get('/housekeeping/templates', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const templates = db
+    .prepare(
+      `SELECT * FROM housekeeping_checklist_templates WHERE property_id = ? AND is_active = 1 ORDER BY task_type, sort_order`
+    )
+    .all(req.user!.propertyId);
+  res.json({ templates });
+});
+
+opsRouter.post('/housekeeping/templates', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const { taskType, itemLabelAr, itemLabelEn, isRequired } = req.body || {};
+  if (!taskType || !itemLabelAr) return res.status(400).json({ error: 'INVALID_TEMPLATE', message: 'taskType and itemLabelAr required' });
+  const maxOrd = db
+    .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM housekeeping_checklist_templates WHERE property_id = ? AND task_type = ?')
+    .get(req.user!.propertyId, taskType) as { m: number };
+  const ins = db
+    .prepare(
+      `INSERT INTO housekeeping_checklist_templates (property_id, task_type, item_label_ar, item_label_en, is_required, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(req.user!.propertyId, taskType, itemLabelAr, itemLabelEn || '', isRequired ? 1 : 0, (maxOrd.m || 0) + 1);
+  res.status(201).json({ id: Number(ins.lastInsertRowid) });
+});
+
+// ===== LOST & FOUND =====
+opsRouter.get('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const status = String(req.query.status || '');
+  const rows = db
+    .prepare(
+      `SELECT lf.*, r.room_number, u.full_name AS found_by_name
+       FROM lost_found_items lf
+       LEFT JOIN rooms r ON r.id = lf.room_id
+       LEFT JOIN users u ON u.id = lf.found_by
+       WHERE lf.property_id = ? ${status ? 'AND lf.status = ?' : ''}
+       ORDER BY lf.id DESC LIMIT 200`
+    )
+    .all(pid, ...(status ? [status] : []));
+  res.json({ items: rows });
+});
+
+opsRouter.post('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const { roomId, stayId, taskId, itemName, description, notes } = req.body || {};
+  if (!itemName) return res.status(400).json({ error: 'ITEM_NAME_REQUIRED', message: 'itemName required' });
+  const ins = db
+    .prepare(
+      `INSERT INTO lost_found_items (property_id, room_id, stay_id, task_id, item_name, description, found_by, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      pid,
+      roomId ? Number(roomId) : null,
+      stayId ? Number(stayId) : null,
+      taskId ? Number(taskId) : null,
+      String(itemName),
+      description || '',
+      req.user!.id,
+      notes || ''
+    );
+  broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { lostFoundId: Number(ins.lastInsertRowid) });
+  res.status(201).json({ id: Number(ins.lastInsertRowid) });
+});
+
+opsRouter.patch('/housekeeping/lost-found/:id', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const id = Number(req.params.id);
+  const { status, claimedByName, handedTo, notes } = req.body || {};
+  const item = db.prepare('SELECT * FROM lost_found_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
+  if (!item) return res.status(404).json({ error: 'NOT_FOUND', message: 'Lost & found item not found' });
+  if (status && !['HELD', 'CLAIMED', 'DISPOSED', 'HANDED_TO_GUEST'].includes(status)) {
+    return res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid lost & found status' });
+  }
+  db.prepare(
+    `UPDATE lost_found_items SET
+       status = COALESCE(?, status),
+       claimed_by_name = COALESCE(?, claimed_by_name),
+       claimed_at = CASE WHEN ? IN ('CLAIMED','HANDED_TO_GUEST') THEN datetime('now') ELSE claimed_at END,
+       handed_to = COALESCE(?, handed_to),
+       notes = COALESCE(?, notes)
+     WHERE id = ?`
+  ).run(status ?? null, claimedByName ?? null, status || '', handedTo ?? null, notes ?? null, id);
   res.json({ ok: true });
 });
 
