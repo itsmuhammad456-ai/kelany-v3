@@ -467,3 +467,137 @@ test('P2-7/8: manager response carries tomorrow\'s demand forecast; quick-picks 
   const list = picks.json.picks as Array<{ id: number; qtyToday: number }>;
   assert.ok(list.some((p) => p.id === 1 && p.qtyToday >= 1), 'grilled chicken (ordered today) must appear in quick-picks');
 });
+
+test('P2-2: >10% discount submits as a manager-approval draft (no order/stock/JE until approved); approval creates it', async () => {
+  const recToken = await loginAs('reception');
+  const fbToken = await loginAs('buffet');
+  const mgrToken = await loginAs('manager');
+  const db = getDb();
+  const { bookingId, stayId } = await checkedInBooking(recToken, 4);
+  const ordersBefore = (db.prepare("SELECT COUNT(*) AS n FROM pos_orders WHERE booking_id = ?").get(bookingId) as { n: number }).n;
+  const chickenBefore = (db.prepare("SELECT COALESCE(SUM(sb.quantity), 0) AS q FROM stock_balances sb JOIN inventory_items ii ON ii.id = sb.item_id WHERE ii.sku = 'FOOD-CHICK'").get() as { q: number }).q;
+  // 2 x grilled chicken = 580; discount 100 is >10% (58) and the
+  // cashier has no fb.manage -> 202 draft, NOT a 403, NOT an order.
+  const draft = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-disc-draft' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 2 }], discountAmount: 100, discountReason: 'ضيف دائم — خصم مناسبة' }
+  });
+  assert.equal(draft.status, 202, JSON.stringify(draft.json));
+  assert.equal(draft.json.pendingApproval, true);
+  assert.ok(String(draft.json.requestNumber || '').startsWith('APR'), 'draft must carry an approval request number');
+  const ordersAfterDraft = (db.prepare("SELECT COUNT(*) AS n FROM pos_orders WHERE booking_id = ?").get(bookingId) as { n: number }).n;
+  assert.equal(ordersAfterDraft, ordersBefore, 'a draft must not create an order');
+  const chickenAfterDraft = (db.prepare("SELECT COALESCE(SUM(sb.quantity), 0) AS q FROM stock_balances sb JOIN inventory_items ii ON ii.id = sb.item_id WHERE ii.sku = 'FOOD-CHICK'").get() as { q: number }).q;
+  assert.equal(chickenAfterDraft, chickenBefore, 'a draft must not deduct stock');
+  // No reason -> 400 even for a draft.
+  const noReason = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-disc-noreason' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }], discountAmount: 50 }
+  });
+  assert.equal(noReason.status, 400);
+  // The manager approves the draft in the Approvals Center: the
+  // order is created now, total 480, stock deducted, JE posted.
+  const reqRow = db.prepare("SELECT id FROM approval_requests WHERE operation_type = 'FB_ORDER_DISCOUNT' ORDER BY id DESC LIMIT 1").get() as { id: number };
+  const approve = await api(`/api/approvals/${reqRow.id}/decide`, {
+    method: 'POST', token: mgrToken, body: { decision: 'APPROVED', reason: 'موافق — ضيف دائم' }
+  });
+  assert.equal(approve.status, 200, JSON.stringify(approve.json));
+  const created = db.prepare("SELECT id, total_amount, discount_amount, journal_entry_id FROM pos_orders WHERE booking_id = ? ORDER BY id DESC LIMIT 1").get(bookingId) as { id: number; total_amount: number; discount_amount: number; journal_entry_id: number | null };
+  assert.equal(created.total_amount, 480);
+  assert.equal(created.discount_amount, 100);
+  assert.ok(created.journal_entry_id, 'approved draft must post a journal entry');
+  const chickenAfter = (db.prepare("SELECT COALESCE(SUM(sb.quantity), 0) AS q FROM stock_balances sb JOIN inventory_items ii ON ii.id = sb.item_id WHERE ii.sku = 'FOOD-CHICK'").get() as { q: number }).q;
+  assert.equal(Number((chickenBefore - chickenAfter).toFixed(2)), 0.5, 'approval must deduct 0.5kg chicken for 2 grills');
+  // A manager posting the same discount directly still works (201).
+  const direct = await api('/api/fb/orders', {
+    method: 'POST', token: mgrToken, headers: { 'Idempotency-Key': 't2-disc-direct' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }], discountAmount: 100, discountReason: 'مدير مباشرة' }
+  });
+  assert.equal(direct.status, 201, JSON.stringify(direct.json));
+  assert.equal(Number(direct.json.totalAmount), 190);
+});
+
+test('P2-10: partial refund is capped at collected, needs a reason, and reduces the order paid only after manager approval', async () => {
+  const recToken = await loginAs('reception');
+  const fbToken = await loginAs('buffet');
+  const mgrToken = await loginAs('manager');
+  const db = getDb();
+  const cashContainer = containerId('CASH');
+  const { bookingId, stayId } = await checkedInBooking(recToken, 5);
+  const o = await api('/api/fb/orders', {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-o1' },
+    body: { orderType: 'ROOM_CHARGE', bookingId, stayId, items: [{ menuItemId: 1, quantity: 1 }] }
+  });
+  assert.equal(o.status, 201, JSON.stringify(o.json));
+  const orderId = Number(o.json.orderId);
+  const pay = await api(`/api/fb/orders/${orderId}/pay`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-pay' },
+    body: { amount: 290, containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(pay.status, 201, JSON.stringify(pay.json));
+  const payRow = db.prepare('SELECT approval_request_id FROM payments WHERE pos_order_id = ? AND direction = ?').get(orderId, 'INBOUND') as { approval_request_id: number };
+  const approvePay = await api(`/api/approvals/${payRow.approval_request_id}/decide`, {
+    method: 'POST', token: mgrToken, body: { decision: 'APPROVED', reason: 'test' }
+  });
+  assert.equal(approvePay.status, 200, JSON.stringify(approvePay.json));
+  const paidOf = (id: number) => {
+    const cards = api(`/api/fb/cards`, { token: fbToken });
+    return cards.then((c) => {
+      const all = (c.json as { cards: Array<{ bookingId: number; openOrders: Array<{ id: number; paid_amount: number }>; archivedOrders: Array<{ id: number; paid_amount: number }> }> }).cards;
+      const card = all.find((x) => x.bookingId === bookingId);
+      const ord = card?.openOrders.find((x) => x.id === id) || card?.archivedOrders.find((x) => x.id === id);
+      return Number(ord?.paid_amount ?? -1);
+    });
+  };
+  assert.equal(await paidOf(orderId), 290);
+  // No reason -> 400; over the collected amount -> 409.
+  const noReason = await api(`/api/fb/orders/${orderId}/refund`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-nr' },
+    body: { amount: 50, containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(noReason.status, 400);
+  const over = await api(`/api/fb/orders/${orderId}/refund`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-over' },
+    body: { amount: 291, reason: 'too much', containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(over.status, 409);
+  assert.equal(over.json.error, 'REFUND_EXCEEDS_COLLECTED');
+  // Refund 100: recorded pending approval; paid stays 290 until approval.
+  const ref = await api(`/api/fb/orders/${orderId}/refund`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-100' },
+    body: { amount: 100, reason: 'طبق خاطئ', containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(ref.status, 201, JSON.stringify(ref.json));
+  assert.equal(ref.json.pendingApproval, true);
+  assert.equal(Number(ref.json.refundableAfter), 190);
+  assert.equal(await paidOf(orderId), 290, 'a pending refund must not reduce paid yet');
+  // A second refund while the first is pending is capped at 190.
+  const second = await api(`/api/fb/orders/${orderId}/refund`, {
+    method: 'POST', token: fbToken, headers: { 'Idempotency-Key': 't2-ref-2nd' },
+    body: { amount: 200, reason: 'second', containerId: cashContainer, paymentMethod: 'CASH' }
+  });
+  assert.equal(second.status, 409);
+  // Approve the refund: the seed REFUND rule needs TWO levels
+  // (front-desk manager, then accounting manager) — money out is
+  // deliberately harder than money in. After level 2, paid drops to
+  // 190, the folio due rises again, and the trial balance stays
+  // balanced (the JE is Dr AR / Cr cash).
+  const refRow = db.prepare("SELECT approval_request_id FROM payments WHERE pos_order_id = ? AND direction = 'REFUND'").get(orderId) as { approval_request_id: number };
+  const approveRef1 = await api(`/api/approvals/${refRow.approval_request_id}/decide`, {
+    method: 'POST', token: mgrToken, body: { decision: 'APPROVED', reason: 'موافق' }
+  });
+  assert.equal(approveRef1.status, 200, JSON.stringify(approveRef1.json));
+  assert.equal(approveRef1.json.executed, false, 'a REFUND needs a second approval level');
+  const accToken = await loginAs('acc_manager');
+  const approveRef = await api(`/api/approvals/${refRow.approval_request_id}/decide`, {
+    method: 'POST', token: accToken, body: { decision: 'APPROVED', reason: 'موافق — محاسبة' }
+  });
+  assert.equal(approveRef.status, 200, JSON.stringify(approveRef.json));
+  assert.equal(approveRef.json.executed, true);
+  assert.equal(await paidOf(orderId), 190);
+  const je = db.prepare("SELECT id FROM journal_entries WHERE source_module = 'PAYMENTS' AND source_id = (SELECT id FROM payments WHERE pos_order_id = ? AND direction = 'REFUND')").get(orderId) as { id: number } | undefined;
+  assert.ok(je, 'approved refund must post a journal entry');
+  const jeSum = db.prepare('SELECT COALESCE(SUM(debit), 0) AS d, COALESCE(SUM(credit), 0) AS c FROM journal_lines WHERE journal_entry_id = ?').get(je.id) as { d: number; c: number };
+  assert.equal(Number(jeSum.d.toFixed(2)), Number(jeSum.c.toFixed(2)), 'refund journal must balance');
+  assert.equal(Number(jeSum.d.toFixed(2)), 100);
+});
