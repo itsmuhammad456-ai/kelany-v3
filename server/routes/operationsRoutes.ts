@@ -5,7 +5,7 @@ import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry } from '../services/accountingService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
-import { getBaseCurrency, getStoredRate, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
+import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -33,59 +33,12 @@ import {
   type HkTaskRow
 } from '../services/housekeepingService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
+import { createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation } from '../services/fbOrderService.ts';
+import { createApprovalRequest } from '../services/approvalService.ts';
 
 export const opsRouter = Router();
 
 // ===== EXPANDED BUFFET HELPERS (migration 012) =====
-// Every buffet operation is written to fb_operations_log (date, type,
-// amount, Arabic description, the employee who did it) — the operations
-// log Muhammad's first system showed. The audit log is per-entity; this
-// log is the buffet's own day book.
-function logFbOperation(
-  db: ReturnType<typeof getDb>,
-  params: {
-    propertyId: number;
-    type: 'ORDER' | 'STAFF_PAYMENT' | 'STAFF_SETTLEMENT' | 'BUFFET_SETTLEMENT' | 'STOCK' | 'WASTE' | 'EXPENSE' | 'CREDIT_PAYMENT';
-    reference: string;
-    amount: number;
-    descriptionAr: string;
-    userId?: number | null;
-  }
-): void {
-  db.prepare(
-    `INSERT INTO fb_operations_log (property_id, operation_type, reference_number, amount, description_ar, employee_id)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(params.propertyId, params.type, params.reference, roundMoney(params.amount), params.descriptionAr, params.userId ?? null);
-}
-
-// Folio charges are summed by getBookingFinancialSummary() in the
-// BOOKING currency, but service prices (buffet / laundry / tours) are
-// priced in the BASE currency. Copying the base amount 1:1 into a
-// foreign-currency folio was the screenshot bug again (a 240 EGP buffet
-// order on a USD booking showed as 240 USD, over by ~235 USD). Convert
-// once, at the latest stored base→booking rate; refuse when no rate is
-// known instead of silently mis-adding. The journal entry stays in
-// base currency (the GL is base-denominated) — only the folio row is
-// converted, because the folio is read in the booking currency.
-function folioAmountInBookingCurrency(
-  db: ReturnType<typeof getDb>,
-  pid: number,
-  bookingCurrency: string,
-  baseAmount: number
-): number {
-  const base = getBaseCurrency(db, pid);
-  if (!bookingCurrency || bookingCurrency.toUpperCase() === base.toUpperCase()) return roundMoney(baseAmount);
-  const stored = getStoredRate(db, pid, base, bookingCurrency);
-  if (!stored) {
-    throw new ReservationError(
-      'FX_RATE_UNKNOWN',
-      `لا يوجد سعر صرف معروف من ${base} إلى ${bookingCurrency} — لا يمكن ترحيل المبلغ على فاتورة الحجز`,
-      400
-    );
-  }
-  return roundMoney(baseAmount * stored.rate);
-}
-
 // Open buffet due on guest folios, capped per booking at the folio's
 // own unpaid balance. A folio payment settles the WHOLE folio (room +
 // buffet), not one department, so the buffet cannot be owed more than
@@ -108,9 +61,9 @@ function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: nu
   const rows = db
     .prepare(
       `SELECT booking_id, COALESCE(SUM(total_amount - COALESCE(
-         (SELECT SUM(amount) FROM payments p
+         (SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p
           WHERE p.pos_order_id = po.id AND p.property_id = ?
-            AND p.status = 'APPROVED' AND p.direction = 'INBOUND'
+            AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND')
             AND p.gateway_status != 'PENDING_GATEWAY'), 0)), 0) AS t
        FROM pos_orders po
        WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'
@@ -154,64 +107,6 @@ function recipeCostForItem(db: ReturnType<typeof getDb>, menuItemId: number): nu
 // is served first), then the kitchen store, then any other FB store.
 // The whole order runs inside one transaction, so a failure anywhere
 // rolls the whole deduction back — a sale can never half-deduct.
-function deductFbStock(
-  db: ReturnType<typeof getDb>,
-  params: { propertyId: number; itemId: number; quantity: number; menuItemName: string; preferredWarehouseId?: number | null; sourceId?: string; user: Parameters<typeof recordStockMovement>[1]['user'] }
-): number {
-  const qty = roundMoney(params.quantity);
-  if (qty <= 0) return 0;
-  const warehouses = db
-    .prepare(
-      `SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB'
-       ORDER BY CASE WHEN code = 'WH-FRIDGE' THEN 0 WHEN code = 'WH-FB' THEN 1 ELSE 2 END, id`
-    )
-    .all(params.propertyId) as Array<{ id: number }>;
-  const ordered = [...warehouses];
-  if (params.preferredWarehouseId && !ordered.some((w) => w.id === params.preferredWarehouseId)) {
-    ordered.unshift({ id: params.preferredWarehouseId });
-  }
-  let total = 0;
-  for (const w of ordered) {
-    const bal = db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
-      | { quantity: number }
-      | undefined;
-    total = roundMoney(total + (bal?.quantity || 0));
-  }
-  if (total < qty) {
-    const item = db.prepare('SELECT name_ar FROM inventory_items WHERE id = ?').get(params.itemId) as { name_ar: string } | undefined;
-    throw new ReservationError(
-      'NEGATIVE_STOCK_BLOCKED',
-      `الرصيد غير كافٍ من ${item?.name_ar || ''} في كل مواقع البوفيه (المتاح: ${total}، المطلوب: ${qty})`,
-      409
-    );
-  }
-  let remaining = qty;
-  let totalCost = 0;
-  for (const w of ordered) {
-    if (remaining <= 0) break;
-    const bal = db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
-      | { quantity: number }
-      | undefined;
-    const take = Math.min(remaining, bal?.quantity || 0);
-    if (take <= 0) continue;
-    const mov = recordStockMovement(db, {
-      propertyId: params.propertyId,
-      warehouseId: w.id,
-      itemId: params.itemId,
-      movementType: 'POS_DEDUCTION',
-      quantity: take,
-      sourceModule: 'FB_POS',
-      sourceId: params.sourceId || '',
-      notes: `POS: ${params.menuItemName}`,
-      user: params.user,
-      postAccounting: false
-    });
-    totalCost = roundMoney(totalCost + mov.totalCost);
-    remaining = roundMoney(remaining - take);
-  }
-  return totalCost;
-}
-
 // Total stock of one inventory item across ALL buffet locations
 // (fridge + kitchen store + any other FB store) — the number the
 // cashier sees, and the number a sale is checked against.
@@ -224,28 +119,6 @@ function fbStockTotal(db: ReturnType<typeof getDb>, propertyId: number, itemId: 
     )
     .get(propertyId, itemId) as { t: number };
   return Number(row?.t || 0);
-}
-
-// Credit-customer balance (migration 013), same rule as staffBalance:
-// computed from posted orders minus recorded payments — never stored,
-// so it can never drift from the ledger. remaining = total ordered
-// (not voided) − total paid. A card is OPEN until remaining hits 0.
-function creditBalance(db: ReturnType<typeof getDb>, propertyId: number, customerId: number): { total: number; paid: number; remaining: number } {
-  const tot = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
-       WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
-    )
-    .get(propertyId, customerId) as { t: number };
-  const paid = db
-    .prepare(
-      `SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments
-       WHERE property_id = ? AND customer_id = ?`
-    )
-    .get(propertyId, customerId) as { p: number };
-  const total = roundMoney(Number(tot.t || 0));
-  const paidAmt = roundMoney(Number(paid.p || 0));
-  return { total, paid: paidAmt, remaining: roundMoney(total - paidAmt) };
 }
 
 // Credit due across ALL open cards (migration 013) — the "credit" line
@@ -641,8 +514,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     const orders = db
       .prepare(
         `SELECT po.*,
-           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+           COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
            COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
              AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
          FROM pos_orders po WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
@@ -1142,462 +1015,51 @@ opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission(
 });
 
 opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+  runIdempotent(req, res, (db): { statusCode: number; body: Record<string, unknown> } => {
     const pid = req.user!.propertyId;
-    const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = req.body || {};
-    if (!Array.isArray(items) || items.length === 0) {
-      throw new Error('Order items are required');
-    }
-    // CREDIT orders (migration 013): a walk-in customer with his own
-    // card (sitting in reception) — the employee records the order on
-    // the card now, the customer pays when he leaves. The card must be
-    // OPEN; a closed card takes no more orders.
-    const isCredit = orderType === 'CREDIT';
-    let creditCustomer: { id: number; name_ar: string; phone: string; credit_limit: number } | undefined;
-    if (isCredit) {
-      creditCustomer = db.prepare("SELECT id, name_ar, phone, credit_limit FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
-        | { id: number; name_ar: string; phone: string; credit_limit: number }
-        | undefined;
-      if (!creditCustomer) {
-        throw new ReservationError(
-          'CREDIT_CARD_NOT_OPEN',
-          'لا يمكن تسجيل طلب على كارت عميل آجل: الكارت غير موجود أو مغلق — افتح كارتاً جديداً للعميل أولاً',
-          409
-        );
-      }
-    }
-    // STAFF orders (migration 012): a staff member orders from the
-    // buffet. payMode PAY_NOW = paid at the till like a walk-in;
-    // ON_ACCOUNT = charged to the staff account, collected later or
-    // deducted at month end. Stored as order_type 'BUFFET_EXTRA'
-    // (the previously unused CHECK value) with buyer_type 'STAFF'.
-    const isStaff = orderType === 'STAFF';
-    const staffOnAccount = isStaff && (payMode || 'ON_ACCOUNT') === 'ON_ACCOUNT';
-    let staffEmployee: { id: number; full_name: string } | undefined;
-    if (isStaff) {
-      staffEmployee = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(Number(staffEmployeeId), pid) as
-        | { id: number; full_name: string }
-        | undefined;
-      if (!staffEmployee) throw new Error('Valid staffEmployeeId required for STAFF orders');
-      if (!staffOnAccount && !cashBoxId && !containerId) throw new Error('A container is required for pay-now staff orders');
-    }
-
-    // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
-    // it in Settings (pos_tax_enabled) AND the cashier ticked the VAT box
-    // on this order. applyTax absent = old behaviour (tax when enabled).
-    const prop = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
-    const taxWanted = applyTax === undefined ? true : Boolean(applyTax);
-    const defaultWh = db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
-
-    let subtotal = 0;
-    let totalCost = 0;
-    // stockedCost = cost of RECIPE/STOCK lines only. NON_STOCK cost
-    // (e.g. a lunch meal bought from an outside restaurant) is already
-    // expensed when the restaurant is paid (POST /fb/external-purchase),
-    // so the order journal must NOT post COGS for it again — that would
-    // double-count the cost. totalCost still carries the FULL cost for
-    // profit reporting (sale − cost per line).
-    let stockedCost = 0;
-    let lossWarning = false;
-    const resolvedLines: Array<{ menuItemId: number; nameAr: string; qty: number; unitPrice: number; unitCost: number; lineTotal: number; whId: number }> = [];
-
-    // Allocate the order number BEFORE the lines loop so the stock
-    // deductions can carry it as their source — the void flow then
-    // restores each item to the exact warehouse it was drawn from
-    // (fridge vs store), instead of dumping everything into the
-    // item's default warehouse.
-    const orderNumber = nextSequenceNumber(db, 'pos_orders', 'order_number', 'POS', pid);
-
-    for (const line of items) {
-      const mi = db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
-        | {
-            id: number;
-            name_ar: string;
-            sale_price: number;
-            cost_price: number;
-            warehouse_id: number | null;
-            item_type: string;
-            inventory_item_id: number | null;
-            stock_qty_per_sale: number;
+    const body = (req.body || {}) as Record<string, unknown>;
+    // P2-2 — discount >10% approval draft: a bare 403 stranded the
+    // cashier mid-rush (the manager had to log in and re-enter the
+    // whole order). Instead the order is submitted as a draft pending
+    // manager approval (Approvals Center, FB_ORDER_DISCOUNT): nothing
+    // is deducted, posted or charged until the manager approves, and
+    // the executor then creates the order with the same createFbOrder
+    // (same pricing, stock, journal, folio, cash move). The subtotal
+    // is priced here from the menu so the 10% test is exact.
+    const disc = roundMoney(Number(body.discountAmount || 0));
+    if (disc > 0 && !req.user!.permissions.includes('fb.manage')) {
+      const items = body.items as Array<{ menuItemId: number; quantity: number }> | undefined;
+      if (Array.isArray(items) && items.length > 0) {
+        let subtotal = 0;
+        for (const line of items) {
+          const mi = db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+            | { sale_price: number }
+            | undefined;
+          if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+          subtotal = roundMoney(subtotal + Number(mi.sale_price || 0) * Number(line.quantity || 1));
+        }
+        if (disc > roundMoney(subtotal * 0.1)) {
+          const reason = String(body.discountReason || '').trim();
+          if (!reason) {
+            throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
           }
-        | undefined;
-      if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
-      const qty = Number(line.quantity || 1);
-      const lineTotal = roundMoney(mi.sale_price * qty);
-      subtotal = roundMoney(subtotal + lineTotal);
-
-      // Stock deduction, by item type (migration 012), across ALL
-      // buffet locations (fridge first, then the kitchen store):
-      // - RECIPE: deduct every recipe ingredient.
-      // - STOCK: deduct the linked raw material (qty per sale × qty).
-      // - NON_STOCK: deduct nothing; cost comes from cost_price.
-      // deductFbStock blocks overselling (NEGATIVE_STOCK_BLOCKED 409)
-      // — a sale can never drive stock negative.
-      const ingredients = db.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{
-        inventory_item_id: number;
-        quantity: number;
-      }>;
-      const whId = mi.warehouse_id || defaultWh?.id || 1;
-      let lineRecipeCost = 0;
-      if (mi.item_type === 'STOCK' && mi.inventory_item_id) {
-        lineRecipeCost = deductFbStock(db, {
-          propertyId: pid,
-          itemId: mi.inventory_item_id,
-          quantity: roundMoney(Number(mi.stock_qty_per_sale || 1) * qty),
-          menuItemName: `${mi.name_ar} x${qty}`,
-          preferredWarehouseId: mi.warehouse_id,
-          sourceId: orderNumber,
-          user: req.user!
-        });
-      } else if (mi.item_type !== 'NON_STOCK') {
-        for (const ing of ingredients) {
-          lineRecipeCost = roundMoney(
-            lineRecipeCost +
-              deductFbStock(db, {
-                propertyId: pid,
-                itemId: ing.inventory_item_id,
-                quantity: roundMoney(ing.quantity * qty),
-                menuItemName: `${mi.name_ar} x${qty}`,
-                preferredWarehouseId: mi.warehouse_id,
-                sourceId: orderNumber,
-                user: req.user!
-              })
-          );
+          const approval = createApprovalRequest(db, {
+            propertyId: pid,
+            operationType: 'FB_ORDER_DISCOUNT',
+            entityType: 'FB_ORDER',
+            entityId: 'DRAFT',
+            bookingId: body.bookingId ? Number(body.bookingId) : null,
+            amount: disc,
+            currency: getBaseCurrency(db, pid),
+            reason,
+            payload: { draft: body, requestedBy: req.user!.id, requestedByUsername: req.user!.username },
+            requestedBy: req.user!.id
+          });
+          return { statusCode: 202, body: { pendingApproval: true, requestNumber: approval.requestNumber, approvalId: approval.id, discountAmount: disc, subtotal } };
         }
       }
-      const computedCost = lineRecipeCost > 0 ? lineRecipeCost : roundMoney(mi.cost_price * qty);
-      totalCost = roundMoney(totalCost + computedCost);
-      if (mi.item_type !== 'NON_STOCK') stockedCost = roundMoney(stockedCost + computedCost);
-      // Loss-making sale: the cashier is warned in the UI and the
-      // response flags it — selling below cost needs a manager's eyes.
-      if (mi.sale_price < roundMoney(computedCost / qty)) lossWarning = true;
-      resolvedLines.push({
-        menuItemId: mi.id,
-        nameAr: mi.name_ar,
-        qty,
-        unitPrice: mi.sale_price,
-        unitCost: roundMoney(computedCost / qty),
-        lineTotal,
-        whId
-      });
     }
-
-    const disc = roundMoney(Number(discountAmount || 0));
-    if (disc < 0) throw new Error('Discount cannot be negative');
-    if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
-    // Manager control on discounts: every discount needs a reason, and
-    // a discount above 10% of the subtotal needs a manager (fb.manage
-    // permission — the restaurant manager or the hotel manager). The
-    // cashier (BUFFET_STAFF) cannot grant big discounts alone.
-    const discountReason = String(req.body?.discountReason || '').trim();
-    if (disc > 0 && !discountReason) {
-      throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
-    }
-    if (disc > roundMoney(subtotal * 0.1) && !req.user!.permissions.includes('fb.manage')) {
-      throw new ReservationError(
-        'DISCOUNT_NEEDS_MANAGER',
-        'خصم أكبر من 10% يحتاج مديراً — اطلب من مدير المطعم أو مدير الفندق اعتماده',
-        403
-      );
-    }
-    const netSub = Math.max(0, roundMoney(subtotal - disc));
-    const taxAmount = prop.pos_tax_enabled && taxWanted ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
-    const totalAmount = roundMoney(netSub + taxAmount);
-
-    // P2-5 (Track 2): optional per-customer credit limit (0 =
-    // unlimited). A new order that would push the card over its limit
-    // is refused — the manager raises the limit instead of the debt
-    // growing without bound.
-    if (isCredit && creditCustomer && Number(creditCustomer.credit_limit || 0) > 0) {
-      const balBefore = creditBalance(db, pid, creditCustomer.id);
-      if (roundMoney(balBefore.remaining + totalAmount) > Number(creditCustomer.credit_limit)) {
-        throw new ReservationError(
-          'CREDIT_LIMIT_EXCEEDED',
-          `حد الائتمان للعميل ${creditCustomer.name_ar} هو ${creditCustomer.credit_limit} — المتبقي عليه ${balBefore.remaining} وهذا الطلب ${totalAmount} يتجاوز الحد — اطلب من المدير رفع الحد أولاً`,
-          409
-        );
-      }
-    }
-
-    let guestId: number | null = null;
-    let fbBookingNumber = '';
-    let fbBookingCurrency = '';
-    if (orderType === 'ROOM_CHARGE') {
-      const bk = db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
-        | { primary_guest_id: number; booking_number: string; currency: string }
-        | undefined;
-      if (!bk) throw new Error('Valid bookingId required for ROOM_CHARGE');
-      guestId = bk.primary_guest_id;
-      fbBookingNumber = bk.booking_number;
-      fbBookingCurrency = bk.currency;
-      // Guest eligibility (strict, server-side): a buffet order may only
-      // be charged to a guest who is CHECKED_IN right now. A guest who is
-      // only CONFIRMED (booked, not yet arrived) or already CHECKED_OUT
-      // must never appear in the picker — and even a forged request is
-      // rejected here, not only hidden in the UI.
-      const inHouse = db.prepare("SELECT 1 AS ok FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' LIMIT 1").get(Number(bookingId)) as
-        | { ok: number }
-        | undefined;
-      if (!inHouse) {
-        throw new ReservationError(
-          'GUEST_NOT_CHECKED_IN',
-          'لا يمكن عمل طلب بوفيه لهذا النزيل: لم يتم تسجيل دخوله بعد أو أنه غادر الفندق — الطلبات متاحة فقط للنزلاء المسجل دخولهم حالياً',
-          409
-        );
-      }
-    }
-
-    // payment_status vocabulary is fixed by the pos_orders CHECK, so a
-    // staff on-account order uses 'CHARGED_TO_ROOM' (charged to an
-    // account — the staff account, not a room folio); the real
-    // distinction lives in buyer_type / staff_pay_status. A credit
-    // order uses the same convention: 'CHARGED_TO_ROOM' with
-    // credit_pay_status 'ON_ACCOUNT' until the card is fully paid.
-    const payStatus = orderType === 'ROOM_CHARGE' || staffOnAccount || isCredit ? 'CHARGED_TO_ROOM' : 'PAID_DIRECT';
-    const dbOrderType = orderType === 'ROOM_CHARGE' ? 'ROOM_CHARGE' : isStaff ? 'BUFFET_EXTRA' : 'WALK_IN';
-
-    // Direct-pay orders must land in a real cash box. The box is the
-    // BUFFET box (migration 023): a walk-in / pay-now staff order is
-    // buffet money, so it lands in the FB portion of the picked
-    // container — never the front-desk drawer the old defaultRole
-    // (CASH_FRONT_DESK) used to resolve. If the caller picked no
-    // container, the FB box's default container (the shared cash pot)
-    // is the till default. The box must be base-currency: order
-    // amounts are base currency, and crediting a foreign box 1:1
-    // misstates it.
-    let effectiveCashTarget: ResolvedCashTarget | null = null;
-    if (payStatus === 'PAID_DIRECT') {
-      const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
-      effectiveCashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-      if (!effectiveCashTarget) throw new Error('A cash box is required for direct payment');
-      if (effectiveCashTarget.container) assertContainerCurrency(db, pid, effectiveCashTarget.container, getBaseCurrency(db, pid));
-      else assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
-    }
-    const effectiveCashBox = effectiveCashTarget?.box;
-    const effectiveContainer = effectiveCashTarget?.container ?? null;
-
-    // Accounting Journal: Debit Guest AR / Staff AR / Credit AR / Cash
-    // Box -> Credit F&B Rev + VAT; plus COGS -> Inventory.
-    const debitAccountId = isCredit
-      ? getAccountIdByRole(db, pid, 'CREDIT_AR')
-      : isStaff && staffOnAccount
-        ? getAccountIdByRole(db, pid, 'STAFF_AR')
-        : orderType === 'ROOM_CHARGE'
-          ? getAccountIdByRole(db, pid, 'GUEST_AR')
-          : effectiveCashTarget!.cashAccountId;
-
-    // A fully-discounted (free/comped) order has total 0: posting a
-    // zero debit line is rejected by postJournalEntry, so the revenue
-    // lines are added only when they are positive, and when the order
-    // is entirely free (no stocked cost either) there is simply no
-    // journal entry — the stock deduction below still happens.
-    const jeLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
-    if (totalAmount > 0) {
-      jeLines.push({
-        accountId: debitAccountId,
-        debit: totalAmount,
-        credit: 0,
-        description: orderNumber,
-        partyType: isCredit ? 'CREDIT_CUSTOMER' : isStaff ? 'EMPLOYEE' : guestId ? 'GUEST' : '',
-        partyId: isCredit ? creditCustomer!.id : isStaff ? staffEmployee!.id : guestId
-      });
-    }
-    if (netSub > 0) {
-      jeLines.push({ accountId: getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}` });
-    }
-    if (taxAmount > 0) {
-      jeLines.push({ accountId: getAccountIdByRole(db, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
-    }
-    // COGS is posted ONLY for stocked cost (recipe ingredients / stock
-    // items actually taken out of inventory). NON_STOCK cost was already
-    // expensed at external purchase time — posting it here too would
-    // double-count it.
-    if (stockedCost > 0) {
-      jeLines.push({ accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${orderNumber}`, partyType: '', partyId: null });
-      jeLines.push({ accountId: getAccountIdByRole(db, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${orderNumber}`, partyType: '', partyId: null });
-    }
-
-    const je =
-      jeLines.length > 0
-        ? postJournalEntry(db, {
-            propertyId: pid,
-            entryDate: formatDateISO(),
-            sourceModule: 'FB_POS',
-            referenceNumber: orderNumber,
-            description: `طلب مطعم/بوفيه ${orderNumber}`,
-            createdBy: req.user!.id,
-            lines: jeLines
-          })
-        : null;
-
-    // Staff on-account orders stay OPEN (not archived) until the staff
-    // balance is collected/settled; pay-now staff and walk-in orders are
-    // paid at the till, so their card is archived from birth.
-    const archivedNow = orderType === 'WALK_IN' || (isStaff && !staffOnAccount) ? 1 : 0;
-    const ordRes = db
-      .prepare(
-        `INSERT INTO pos_orders (
-          property_id, order_number, order_type, booking_id, stay_id, guest_id, customer_name,
-          subtotal, discount_amount, discount_reason, tax_amount, total_amount, total_cost, payment_status, cash_box_id, journal_entry_id, created_by,
-          buyer_type, staff_employee_id, staff_pay_status, credit_customer_id, credit_pay_status,
-          is_archived, archived_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`
-      )
-      .run(
-        pid,
-        orderNumber,
-        dbOrderType,
-        bookingId ? Number(bookingId) : null,
-        stayId ? Number(stayId) : null,
-        guestId,
-        isCredit ? creditCustomer!.name_ar : isStaff ? staffEmployee!.full_name : customerName || '',
-        subtotal,
-        disc,
-        discountReason,
-        taxAmount,
-        totalAmount,
-        totalCost,
-        payStatus,
-        effectiveCashBox ? effectiveCashBox.id : null,
-        je ? je.id : null,
-        req.user!.id,
-        isStaff ? 'STAFF' : orderType === 'WALK_IN' || isCredit ? 'WALK_IN' : 'GUEST',
-        isStaff ? staffEmployee!.id : null,
-        isStaff ? (staffOnAccount ? 'ON_ACCOUNT' : 'SETTLED') : 'SETTLED',
-        isCredit ? creditCustomer!.id : null,
-        isCredit ? 'ON_ACCOUNT' : 'SETTLED',
-        archivedNow,
-        archivedNow
-      );
-
-    const orderId = Number(ordRes.lastInsertRowid);
-    for (const rl of resolvedLines) {
-      db.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
-        orderId,
-        rl.menuItemId,
-        rl.qty,
-        rl.unitPrice,
-        rl.unitCost,
-        rl.lineTotal
-      );
-    }
-
-    if (orderType === 'ROOM_CHARGE' && bookingId) {
-      // Folio amounts are in the BOOKING currency (converted from the
-      // base-currency order total) — see folioAmountInBookingCurrency.
-      const folioUnit = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, netSub);
-      const folioTax = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, taxAmount);
-      const folioTotal = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, totalAmount);
-      db.prepare(
-        `INSERT INTO folio_charges (
-          property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
-          description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
-        ) VALUES (?, ?, ?, ?, 'BUFFET', 'FB_POS', ?, ?, 1, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        pid,
-        Number(bookingId),
-        stayId ? Number(stayId) : null,
-        guestId,
-        String(orderId),
-        `مطعم وبوفيه (${orderNumber})`,
-        folioUnit,
-        folioTax,
-        folioTotal,
-        formatDateISO(),
-        je ? je.id : null,
-        req.user!.id
-      );
-      // Arabic audit on the booking, so the buffet charge shows in the
-      // booking's audit view.
-      writeArabicAuditLog(db, {
-        propertyId: pid,
-        userId: req.user!.id,
-        username: req.user!.username,
-        action: 'FOLIO_CHARGE_ADDED',
-        entityType: 'BOOKING',
-        entityId: Number(bookingId),
-        entityLabel: fbBookingNumber,
-        messageAr: `تمت إضافة طلب بوفيه/مطعم ${orderNumber} بقيمة ${folioTotal} ${fbBookingCurrency} إلى فاتورة الحجز ${fbBookingNumber}`,
-        after: { orderNumber, totalAmount: folioTotal, chargeType: 'BUFFET' }
-      });
-    } else if (payStatus === 'PAID_DIRECT' && totalAmount > 0) {
-      // Cash only moves for direct-pay orders (walk-in at the till,
-      // staff pay-now). On-account orders — staff OR credit customers —
-      // post to a receivable instead; crediting the cash box here would
-      // invent cash that was never received. (This also fixes the same
-      // latent case for staff on-account orders, which used to reach
-      // this branch whenever a cash box was selected.)
-      // A fully-discounted (free) order moves no cash: inserting a
-      // zero-amount receipt violates the cash_box_transactions
-      // CHECK (amount > 0), so the whole movement is skipped.
-      // The box is always resolved now (front-desk box when the caller
-      // picked none), so the balance and the GL move together.
-      if (effectiveContainer) {
-        applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
-          txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-          description: `مبيعات POS ${orderNumber}`,
-          journalEntryId: je ? je.id : null, boxId: effectiveCashBox!.id, userId: req.user!.id,
-          referenceType: 'POS_ORDER', referenceId: String(orderId)
-        });
-      } else {
-        const newBal = roundMoney(effectiveCashBox!.current_balance + totalAmount);
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
-        db.prepare(
-          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-           VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'POS_ORDER', ?, ?, ?, ?)`
-        ).run(pid, effectiveCashBox!.id, totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, req.user!.id);
-      }
-    }
-
-    // Operations log (the buffet day book) + Arabic audit for staff and
-    // credit orders.
-    const buyerLabel = isCredit
-      ? `عميل آجل: ${creditCustomer!.name_ar} (كارت ${creditCustomer!.id})`
-      : isStaff
-        ? `موظف: ${staffEmployee!.full_name} (${staffOnAccount ? 'على الحساب' : 'دفع فوري'})`
-        : orderType === 'ROOM_CHARGE'
-          ? `نزيل: ${fbBookingNumber}`
-          : 'عميل عام';
-    logFbOperation(db, {
-      propertyId: pid,
-      type: 'ORDER',
-      reference: orderNumber,
-      amount: totalAmount,
-      descriptionAr: `طلب بوفيه ${orderNumber} — ${buyerLabel} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — الإجمالي ${totalAmount}`,
-      userId: req.user!.id
-    });
-    if (isCredit) {
-      writeArabicAuditLog(db, {
-        propertyId: pid,
-        userId: req.user!.id,
-        username: req.user!.username,
-        action: 'CREDIT_BUFFET_ORDER',
-        entityType: 'CREDIT_CUSTOMER',
-        entityId: creditCustomer!.id,
-        entityLabel: creditCustomer!.name_ar,
-        messageAr: `تم تسجيل طلب بوفيه ${orderNumber} بقيمة ${totalAmount} على كارت العميل الآجل ${creditCustomer!.name_ar} (على الحساب — يدفع عند المغادرة)`,
-        after: { orderNumber, totalAmount, onAccount: true }
-      });
-    }
-    if (isStaff) {
-      writeArabicAuditLog(db, {
-        propertyId: pid,
-        userId: req.user!.id,
-        username: req.user!.username,
-        action: 'STAFF_BUFFET_ORDER',
-        entityType: 'EMPLOYEE',
-        entityId: staffEmployee!.id,
-        entityLabel: staffEmployee!.full_name,
-        messageAr: staffOnAccount
-          ? `تم تسجيل طلب بوفيه ${orderNumber} بقيمة ${totalAmount} على حساب الموظف ${staffEmployee!.full_name} (على الحساب)`
-          : `تم تسجيل طلب بوفيه ${orderNumber} بقيمة ${totalAmount} للموظف ${staffEmployee!.full_name} (دفع فوري)`,
-        after: { orderNumber, totalAmount, onAccount: staffOnAccount }
-      });
-    }
-
-    broadcastEvent(pid, 'FB_ORDER_CREATED', { orderId, orderNumber, totalAmount });
-    return { statusCode: 201, body: { orderId, orderNumber, totalAmount, totalCost, journalEntryId: je ? je.id : null, lossWarning } };
+    return createFbOrder(db, pid, req.user!, body);
   });
 });
 
@@ -1940,7 +1402,7 @@ opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req:
      JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
   ).all(orderId);
   const folioPayments = db.prepare(
-    `SELECT payment_number, amount, status, payment_method, receipt_number, created_at FROM payments
+    `SELECT payment_number, amount, status, direction, payment_method, receipt_number, created_at FROM payments
      WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
   ).all(orderId, pid);
   const creditPayments = db.prepare(
@@ -2084,8 +1546,8 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
   if (!(amt > 0)) throw new Error('Amount must be positive');
   const paidRow = db.prepare(
-    `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
-     WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'`
+    `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
+     WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
   ).get(orderId, pid) as { t: number };
   const pendingRow = db.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
@@ -2164,6 +1626,127 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   return out;
 });
 
+// ===== PARTIAL REFUND OF A BUFFET ORDER (P2-10) =====
+// Returns part of what was collected for one order — a wrong dish, a
+// guest complaint, a double charge. The refund is a REFUND payment
+// linked to the order (same manager-approval flow as every payment):
+// on approval the executor posts Dr GUEST_AR / Cr cash and takes the
+// cash out of the FB box, and the folio's net collected drops so the
+// guest owes the refunded amount again. The cap is what was actually
+// collected for this order (approved inbound, or the order total for
+// a PAID_DIRECT walk-in whose cash moved without a payment row)
+// minus refunds already approved or still pending — a second refund
+// can never return the same money twice. Staff on-account and credit
+// orders are refused here: their money lives in the staff/credit
+// account tables, not in folio payments. Offline / mobile POS is NOT
+// built — it needs a sync queue and is a separate project.
+opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const orderId = Number(req.params.id);
+  const order = db.prepare(
+    `SELECT po.*, bk.booking_number, bk.currency AS booking_currency FROM pos_orders po
+     LEFT JOIN bookings bk ON bk.id = po.booking_id
+     WHERE po.id = ? AND po.property_id = ?`
+  ).get(orderId, pid) as
+    | { id: number; order_number: string; order_type: string; total_amount: number; payment_status: string; is_archived: number; booking_id: number | null; booking_number: string | null; booking_currency: string | null }
+    | undefined;
+  if (!order) {
+    return res.status(404).json({ error: { code: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' } });
+  }
+  if (order.order_type !== 'ROOM_CHARGE' && order.order_type !== 'WALK_IN') {
+    throw new ReservationError('REFUND_NOT_SUPPORTED', 'الاسترداد الجزئي متاح لطلبات النزلاء والعملاء العامين فقط — طلبات الموظفين والعملاء الآجلين تُسوَّى من حساباتهم', 409);
+  }
+  if (order.payment_status === 'VOIDED') {
+    throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الاسترداد عليه', 409);
+  }
+  // NOTE: no is_archived guard on purpose — a fully-paid card
+  // auto-archives, and a legitimate refund (wrong dish, complaint)
+  // often comes AFTER the card closed. The refund posts against the
+  // folio, so the refunded amount becomes due on the booking again
+  // and is collected through the folio payment flow.
+  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  if (!(amt > 0)) throw new Error('Amount must be positive');
+  const reason = String((req.body as Record<string, unknown>)?.reason || '').trim();
+  if (!reason) {
+    throw new ReservationError('REFUND_REASON_REQUIRED', 'الاسترداد يحتاج سبباً — اكتب سبب الاسترداد قبل الحفظ', 400);
+  }
+  const sums = db.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS approved_in,
+       COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS approved_ref,
+       COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS pending_ref
+     FROM payments WHERE pos_order_id = ? AND property_id = ?`
+  ).get(orderId, pid) as { approved_in: number; approved_ref: number; pending_ref: number };
+  // PAID_DIRECT walk-in orders moved cash without a payment row, so
+  // their collected amount is the order total itself.
+  const collected = order.payment_status === 'PAID_DIRECT' ? Number(order.total_amount || 0) : Number(sums.approved_in || 0);
+  const refundable = roundMoney(collected - Number(sums.approved_ref || 0) - Number(sums.pending_ref || 0));
+  if (amt > refundable) {
+    throw new ReservationError(
+      'REFUND_EXCEEDS_COLLECTED',
+      `المبلغ ${amt} أكبر من المبلغ القابل للاسترداد على الطلب ${order.order_number} (${refundable}) — لا يمكن استرداد أكثر مما تم تحصيله`,
+      409
+    );
+  }
+  const base = getBaseCurrency(db, pid);
+  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+  const fx = await resolvePaymentFx(db, pid, req.user!, {
+    currency: base,
+    originalAmount: amt,
+    amount: amt,
+    bookingId: order.booking_id || undefined
+  });
+  const out = runIdempotent(req, res, (txDb) => {
+    const pay = createPaymentRecord(txDb, {
+      propertyId: pid,
+      user: req.user!,
+      body: {
+        bookingId: order.booking_id || undefined,
+        containerId: (req.body as Record<string, unknown>)?.containerId,
+        cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
+        paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
+        direction: 'REFUND',
+        notes: `استرداد جزئي لطلب البوفيه ${order.order_number}${order.booking_number ? ` — حجز ${order.booking_number}` : ''} — السبب: ${reason}`,
+        posOrderId: orderId
+      },
+      fx
+    });
+    writeArabicAuditLog(txDb, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'FB_ORDER_REFUND',
+      entityType: 'BOOKING',
+      entityId: order.booking_id || orderId,
+      entityLabel: order.booking_number || order.order_number,
+      messageAr: `تم تسجيل استرداد جزئي ${amt} ${base} لطلب البوفيه ${order.order_number} — السبب: ${reason} — بانتظار اعتماد المدير، القابل للاسترداد بعد هذا الطلب ${roundMoney(refundable - amt)}`,
+      after: { orderId, orderNumber: order.order_number, amount: amt, reason, refundableAfter: roundMoney(refundable - amt), pendingApproval: true }
+    });
+    logFbOperation(txDb, {
+      propertyId: pid,
+      type: 'ORDER',
+      reference: order.order_number,
+      amount: -amt,
+      descriptionAr: `استرداد جزئي لطلب بوفيه ${order.order_number} بقيمة ${amt} ${base} — ${reason} — بانتظار اعتماد المدير`,
+      userId: req.user!.id
+    });
+    broadcastEvent(pid, 'FB_ORDER_REFUNDED', { orderId, bookingId: order.booking_id, amount: amt, refundableAfter: roundMoney(refundable - amt) });
+    return {
+      statusCode: 201,
+      body: {
+        ...pay,
+        orderId,
+        orderNumber: order.order_number,
+        amount: amt,
+        refundableAfter: roundMoney(refundable - amt),
+        pendingApproval: true
+      }
+    };
+  });
+  return out;
+});
+
 // ===== PAY A WHOLE BUFFET CARD (Sof-style "pay the card") =====
 // Pays the card's BUFFET remaining (base currency, buffet only — never
 // the room) by paying its open ROOM_CHARGE orders FIFO, oldest first.
@@ -2190,8 +1773,8 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
   }
   const openOrders = db.prepare(
     `SELECT po.*,
-       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-         AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+       COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
+         AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
        COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
          AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
      FROM pos_orders po
@@ -3490,8 +3073,8 @@ opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.
        ) st ON st.booking_id = bk.id
        JOIN (
          SELECT po2.*,
-           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po2.id AND p.property_id = ?
-             AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+           COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po2.id AND p.property_id = ?
+             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
            COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po2.id AND p.property_id = ?
              AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
          FROM pos_orders po2
