@@ -33,6 +33,10 @@ export const PERMISSIONS_SEED = [
   { code: 'reservations.cancel', module: 'reservations', name_ar: 'إلغاء الحجز', name_en: 'Cancel Reservation' },
   { code: 'reservations.discount', module: 'reservations', name_ar: 'تطبيق خصومات', name_en: 'Apply Discounts' },
   { code: 'frontdesk.operate', module: 'frontdesk', name_ar: 'عمليات الاستقبال والوصول والمغادرة', name_en: 'Front Desk Check-in/Out' },
+  // Front-desk shifts (digital envelopes, migration 033)
+  { code: 'shifts.view', module: 'shifts', name_ar: 'عرض الورديات والظروف الرقمية', name_en: 'View Shifts & Envelopes' },
+  { code: 'shifts.open', module: 'shifts', name_ar: 'فتح وإغلاق الوردية', name_en: 'Open & Close Shifts' },
+  { code: 'shifts.receive', module: 'shifts', name_ar: 'استلام الوردية والدرج', name_en: 'Receive Shifts & Drawer' },
   // Guests & OCR
   { code: 'guests.view', module: 'guests', name_ar: 'عرض ملفات النزلاء', name_en: 'View Guests' },
   { code: 'guests.manage', module: 'guests', name_ar: 'إضافة وتعديل النزلاء', name_en: 'Manage Guests' },
@@ -103,31 +107,31 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.view', 'payments.record', 'approvals.view', 'approvals.decide',
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
     'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record'
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive'
   ],
   RECEPTIONIST: [
     'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
     'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
-    'expenses.view', 'expenses.record'
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open'
   ],
   ACCOUNTING_MANAGER: [
     'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'hr.view', 'reports.view', 'reports.export', 'admin.audit',
-    'expenses.view', 'expenses.record', 'expenses.manage'
+    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view'
   ],
   ACCOUNTANT: [
     'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
     'invoices.view', 'invoices.manage', 'accounting.view', 'accounting.post_manual',
-    'cash.view', 'inventory.view', 'reports.view', 'reports.export'
+    'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view'
   ],
   TREASURER: [
     'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
     'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record'
+    'expenses.view', 'expenses.record', 'shifts.view'
   ],
   STOREKEEPER: [
     'dashboard.view', 'inventory.view', 'inventory.operate', 'fb.view', 'maintenance.view', 'reports.view'
@@ -318,7 +322,9 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1511', name_ar: 'مجمع إهلاك الأصول الثابتة', name_en: 'Accumulated Depreciation', type: 'ASSET', postable: 1, role: 'ACCUM_DEPRECIATION' },
       { code: '2303', name_ar: 'مصروفات مستحقة', name_en: 'Accrued Expenses', type: 'LIABILITY', postable: 1, role: 'ACCRUED_EXPENSES' },
       { code: '1999', name_ar: 'حساب وسيط — معلقات', name_en: 'Suspense Account', type: 'ASSET', postable: 1, role: 'SUSPENSE' },
-      { code: '5911', name_ar: 'مصروف الإهلاك', name_en: 'Depreciation Expense', type: 'EXPENSE', postable: 1, role: 'EXP_DEPRECIATION' }
+      { code: '5911', name_ar: 'مصروف الإهلاك', name_en: 'Depreciation Expense', type: 'EXPENSE', postable: 1, role: 'EXP_DEPRECIATION' },
+      // Shifts (migration 033 backfills the same row on existing DBs).
+      { code: '5912', name_ar: 'عجز جرد الخزينة', name_en: 'Cash Count Shortage', type: 'EXPENSE', postable: 1, role: 'CASH_COUNT_SHORTAGE' }
     ];
 
     const coaIds: Record<string, number> = {};
