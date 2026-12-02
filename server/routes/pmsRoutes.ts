@@ -8,6 +8,9 @@ import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writ
 import {
   calculateStayPricing,
   calculateWholeSuitePricing,
+  bulkGroupCheckIn,
+  bulkGroupCheckOut,
+  cancelGroup,
   cancelStay,
   checkInStay,
   markStayNoShow,
@@ -18,6 +21,7 @@ import {
   getBookingBuffetSummary,
   getBookingFinancialSummary,
   getBookingServicesSummary,
+  getGroupFinancialSummary,
   getPolicyCancellationFee,
   getSuiteAvailability,
   getSuiteChildren,
@@ -26,10 +30,11 @@ import {
   ReservationError,
   splitSuiteRate,
   syncBookingStatus,
+  syncGroupStatus,
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate } from '../services/fxService.ts';
+import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import {
   computeExchangeQuote,
@@ -40,12 +45,13 @@ import {
   resolveExchangeContainers,
   serializeExchange
 } from '../services/currencyExchangeService.ts';
-import { getBoxIdByDepartment, getPortionBalance } from '../services/cashContainerService.ts';
+import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
+import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 
 const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
@@ -1199,6 +1205,19 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
 pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
+  const q = String(req.query.q || '').trim();
+  const statusFilter = String(req.query.status || '').trim();
+  const where: string[] = ['bg.property_id = ?'];
+  const params: Array<string | number> = [pid];
+  if (q) {
+    where.push('(bg.group_name LIKE ? OR bg.group_code LIKE ? OR ca.name LIKE ?)');
+    const like = `%${q}%`;
+    params.push(like, like, like);
+  }
+  if (statusFilter) {
+    where.push('bg.status = ?');
+    params.push(statusFilter);
+  }
   const groups = db
     .prepare(
       `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name,
@@ -1210,9 +1229,9 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
        FROM booking_groups bg
        LEFT JOIN corporate_accounts ca ON ca.id = bg.corporate_account_id
        LEFT JOIN guests g ON g.id = bg.leader_guest_id
-       WHERE bg.property_id = ? ORDER BY bg.id DESC`
+       WHERE ${where.join(' AND ')} ORDER BY bg.id DESC`
     )
-    .all(pid) as Array<Record<string, unknown> & { id: number }>;
+    .all(...params) as Array<Record<string, unknown> & { id: number }>;
   // Group totals are expressed in the BASE currency. The old query
   // summed stay totals (each in its booking's currency) 1:1 with
   // payments.amount (base currency) — a USD group of 6,048 due with a
@@ -1222,21 +1241,34 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
   // stored rate before adding — never add across currencies.
   const base = getBaseCurrency(db, pid);
   const enriched = groups.map((g) => {
+    // Keep the stored lifecycle status truthful: it used to never be
+    // written at all, so a group stayed ACTIVE forever. Sync from the
+    // bookings on read (only writes when the derived status changed).
+    const derived = syncGroupStatus(db, g.id);
     const bookings = db
       .prepare('SELECT id, currency FROM bookings WHERE property_id = ? AND booking_group_id = ?')
       .all(pid, g.id) as Array<{ id: number; currency: string }>;
     // Group totals in the BASE currency. A booking in a currency with
     // NO stored rate is EXCLUDED from both totals (never added 1:1)
     // and its currency is flagged, so the group never shows a wrong
-    // converted total.
+    // converted total. Pending-approval money and overpayment are
+    // reported as their own figures: pending NEVER reduces the due,
+    // and overpayment is shown, never netted silently (P1-11).
     const fins = bookings.map((b) => ({ fin: getBookingFinancialSummary(db, b.id), currency: String(b.currency || base) }));
     const totalConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.totalAmount, currency: x.currency })));
     const paidConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.netCollected, currency: x.currency })));
+    const dueConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.balanceDue, currency: x.currency })));
+    const pendingConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.pendingApprovalAmount, currency: x.currency })));
+    const overConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.overpayment, currency: x.currency })));
     const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies])].sort();
     return {
       ...g,
+      status: derived,
       total_amount: totalConv.total,
       paid_amount: paidConv.total,
+      due_amount: dueConv.total,
+      pending_amount: pendingConv.total,
+      overpayment_amount: overConv.total,
       totals_currency: base,
       fx_unconverted: fxUnconvertedCurrencies.length > 0 ? 1 : 0,
       fx_unconverted_currencies: fxUnconvertedCurrencies
@@ -1285,7 +1317,34 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
     const financials = getBookingFinancialSummary(db, b.id);
     return { ...b, stays, financials };
   });
-  res.json({ group, bookings: enriched });
+  // The group folio: one balance for the whole group (sum of the
+  // bookings' summaries, FX-safe, pending shown separately) + the
+  // master payment history (each group payment with its per-booking
+  // allocations). The stored status is synced from the bookings.
+  const summary = getGroupFinancialSummary(db, pid, groupId);
+  syncGroupStatus(db, groupId);
+  const groupPayments = db
+    .prepare(
+      `SELECT gp.*, u.full_name AS recorded_by_name, cc.name_ar AS container_name_ar
+       FROM group_payments gp
+       LEFT JOIN users u ON u.id = gp.recorded_by
+       LEFT JOIN cash_containers cc ON cc.id = gp.container_id
+       WHERE gp.property_id = ? AND gp.group_id = ? ORDER BY gp.id DESC`
+    )
+    .all(pid, groupId) as Array<Record<string, unknown> & { id: number }>;
+  const paymentsWithAllocations = groupPayments.map((gp) => ({
+    ...gp,
+    allocations: db
+      .prepare(
+        `SELECT a.*, bk.booking_number, p.payment_number
+         FROM group_payment_allocations a
+         JOIN bookings bk ON bk.id = a.booking_id
+         JOIN payments p ON p.id = a.payment_id
+         WHERE a.group_payment_id = ? ORDER BY a.id ASC`
+      )
+      .all(gp.id)
+  }));
+  res.json({ group: { ...group, status: summary.derivedStatus }, bookings: enriched, summary, groupPayments: paymentsWithAllocations });
 });
 
 pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
@@ -1304,6 +1363,342 @@ pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservati
     )
     .run(pid, code, groupName, corporateAccountId ?? null, leaderGuestId ?? null, contactPhone || '', contactEmail || '', notes || '', req.user!.id);
   res.status(201).json({ id: Number(r.lastInsertRowid), groupCode: code });
+});
+
+// ===== GROUP OPERATIONS (Track 1 P1) =====
+// Edit the master record (rename, corporate, leader, contact, notes).
+// The status lifecycle is derived from the bookings (syncGroupStatus),
+// never typed in by hand.
+pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const groupId = Number(req.params.id);
+  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid);
+  if (!group) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Group not found' });
+    return;
+  }
+  const b = req.body || {};
+  const sets: string[] = [];
+  const params: Array<string | number | null> = [];
+  // A key present in the body is set (null clears); an absent key is untouched.
+  const put = (col: string, value: string | number | null | undefined) => {
+    if (value !== undefined) {
+      sets.push(`${col} = ?`);
+      params.push(value);
+    }
+  };
+  put('group_name', typeof b.groupName === 'string' && b.groupName.trim() ? b.groupName.trim() : undefined);
+  put('corporate_account_id', b.corporateAccountId === undefined ? undefined : b.corporateAccountId === null ? null : Number(b.corporateAccountId));
+  put('leader_guest_id', b.leaderGuestId === undefined ? undefined : b.leaderGuestId === null ? null : Number(b.leaderGuestId));
+  put('contact_phone', b.contactPhone);
+  put('contact_email', b.contactEmail);
+  put('notes', b.notes);
+  if (sets.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Nothing to update' });
+    return;
+  }
+  sets.push("updated_at = datetime('now')");
+  db.prepare(`UPDATE booking_groups SET ${sets.join(', ')} WHERE id = ?`).run(...params, groupId);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'GROUP_UPDATED',
+    entityType: 'GROUP',
+    entityId: groupId,
+    entityLabel: `GRP-${groupId}`,
+    messageAr: 'تم تعديل بيانات المجموعة',
+    after: b
+  });
+  res.json({ ok: true, id: groupId });
+});
+
+// Bulk check-in / check-out for a whole group — one action for all its
+// rooms. Per-stay guards (deposit block, dirty-room gate, balance block
+// on check-out) still apply per stay; the response lists what moved and
+// what failed, with the reason, per room.
+pmsRouter.post('/reservations/groups/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = bulkGroupCheckIn(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  res.json({ ok: true, ...out });
+});
+
+pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = bulkGroupCheckOut(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  res.json({ ok: true, ...out });
+});
+
+// Cancel a whole group (every CONFIRMED stay, policy fee each). A guest
+// who is already checked in is skipped, never cancelled by a group action.
+pmsRouter.post('/reservations/groups/:id/cancel', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = cancelGroup(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason || 'Group cancelled');
+  res.json({ ok: true, ...out });
+});
+
+// Group payment (settle the master): ONE payment from the group leader
+// that the server splits across the group's bookings, oldest arrival
+// first, each split recorded as a normal per-booking payment (same
+// approval flow, same container rule, same frozen FX). The amount is in
+// the BASE currency (the group folio is base-denominated); each booking's
+// share is converted to its own currency at the STORED rate — never 1:1.
+// A booking with no stored rate is skipped and reported, never guessed.
+// Overpaying the group due is refused, naming the due.
+pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const groupId = Number(req.params.id);
+  const b = req.body || {};
+  const summary = getGroupFinancialSummary(db, pid, groupId);
+  const base = summary.baseCurrency;
+  const amountBase = roundMoney(Number(b.amountBase ?? b.amount ?? 0));
+  if (!(amountBase > 0)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amountBase must be greater than zero' });
+    return;
+  }
+  if (amountBase > summary.totalsBase.due + 0.01) {
+    res.status(409).json({
+      error: 'GROUP_PAYMENT_EXCEEDS_DUE',
+      message: `Group payment ${amountBase} ${base} exceeds the group balance due ${summary.totalsBase.due} ${base} — pay at most the due`,
+      due: summary.totalsBase.due,
+      currency: base
+    });
+    return;
+  }
+  const containerId = b.containerId ? Number(b.containerId) : null;
+  if (!containerId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'containerId is required — pick the container, never the cashbox' });
+    return;
+  }
+  const target = resolveCashTarget(db, pid, { containerId });
+  if (!target) {
+    res.status(404).json({ error: 'CASH_BOX_NOT_FOUND', message: 'Container not found' });
+    return;
+  }
+  const staleRateConfirmed = Boolean(b.staleRateConfirmed);
+  // Allocation plan (stored rates only): oldest arrival first.
+  let remaining = amountBase;
+  const plan: Array<{ line: (typeof summary.bookings)[number]; allocBase: number; allocBooking: number }> = [];
+  const skipped: Array<{ bookingNumber: string; currency: string; reason: string }> = [];
+  for (const line of summary.bookings) {
+    if (remaining <= 0.005) break;
+    if (line.balanceDue <= 0.005) continue;
+    const dueConv = sumInBaseCurrency(db, pid, [{ amount: line.balanceDue, currency: line.currency }]);
+    if (dueConv.unconvertedCurrencies.length > 0) {
+      skipped.push({ bookingNumber: line.bookingNumber, currency: line.currency, reason: 'NO_FX_RATE' });
+      continue;
+    }
+    const allocBase = Math.min(remaining, roundMoney(dueConv.total));
+    if (allocBase <= 0.005) continue;
+    const rate = storedRateOrNull(db, pid, base, line.currency);
+    if (rate === null) {
+      skipped.push({ bookingNumber: line.bookingNumber, currency: line.currency, reason: 'NO_FX_RATE' });
+      continue;
+    }
+    let allocBooking = roundMoney(allocBase * rate);
+    if (allocBooking > line.balanceDue) allocBooking = roundMoney(line.balanceDue);
+    if (allocBooking <= 0.005) continue;
+    plan.push({ line, allocBase, allocBooking });
+    remaining = roundMoney(remaining - allocBase);
+  }
+  if (plan.length === 0) {
+    res.status(409).json({
+      error: 'GROUP_PAYMENT_NOT_ALLOCATED',
+      message: 'Nothing could be allocated — every booking with a due is in a currency with no stored exchange rate',
+      skipped
+    });
+    return;
+  }
+  // Resolve FX for every split BEFORE the transaction (live fetch is async).
+  const resolved: Array<{ planItem: (typeof plan)[number]; fx: Awaited<ReturnType<typeof resolvePaymentFx>> }> = [];
+  for (const planItem of plan) {
+    const fx = await resolvePaymentFx(db, pid, req.user!, {
+      currency: planItem.line.currency,
+      originalAmount: planItem.allocBooking,
+      bookingId: planItem.line.bookingId,
+      staleRateConfirmed
+    });
+    resolved.push({ planItem, fx });
+  }
+  runIdempotent(req, res, (txDb) => {
+    const paymentNumber = nextSequenceNumber(txDb, 'group_payments', 'payment_number', 'GRP-PAY', pid);
+    const allocations: Array<{ bookingNumber: string; paymentNumber: string; amountBase: number; amountBookingCurrency: number; bookingCurrency: string }> = [];
+    let totalBase = 0;
+    const createdPayments: Array<{ paymentId: number; bookingId: number; amountBase: number; amountBookingCurrency: number; bookingCurrency: string }> = [];
+    for (const { planItem, fx } of resolved) {
+      const guestRow = txDb.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(planItem.line.bookingId) as { primary_guest_id: number } | undefined;
+      const created = createPaymentRecord(txDb, {
+        propertyId: pid,
+        user: req.user!,
+        body: {
+          bookingId: planItem.line.bookingId,
+          stayId: planItem.line.rooms[0]?.stayId ?? null,
+          guestId: guestRow?.primary_guest_id ?? null,
+          containerId,
+          paymentMethod: b.paymentMethod || 'CASH',
+          gatewayReference: b.gatewayReference || '',
+          notes: `دفعة جماعية للمجموعة ${summary.groupCode}${b.notes ? ` — ${String(b.notes)}` : ''}`
+        },
+        fx
+      });
+      createdPayments.push({
+        paymentId: created.paymentId,
+        bookingId: planItem.line.bookingId,
+        amountBase: created.accountingAmount,
+        amountBookingCurrency: created.bookingAmount,
+        bookingCurrency: created.bookingCurrency
+      });
+      totalBase = roundMoney(totalBase + created.accountingAmount);
+      allocations.push({
+        bookingNumber: planItem.line.bookingNumber,
+        paymentNumber: created.paymentNumber,
+        amountBase: created.accountingAmount,
+        amountBookingCurrency: created.bookingAmount,
+        bookingCurrency: created.bookingCurrency
+      });
+    }
+    const gpId = Number(
+      txDb
+        .prepare(
+          `INSERT INTO group_payments (property_id, group_id, payment_number, total_base, currency, container_id, payment_method, gateway_reference, notes, recorded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(pid, groupId, paymentNumber, totalBase, base, containerId, b.paymentMethod || 'CASH', b.gatewayReference || '', b.notes || '', req.user!.id).lastInsertRowid
+    );
+    for (const cp of createdPayments) {
+      txDb
+        .prepare(
+          `INSERT INTO group_payment_allocations (group_payment_id, payment_id, booking_id, amount_base, amount_booking_currency, booking_currency)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(gpId, cp.paymentId, cp.bookingId, cp.amountBase, cp.amountBookingCurrency, cp.bookingCurrency);
+    }
+    writeArabicAuditLog(txDb, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'GROUP_PAYMENT_RECORDED',
+      entityType: 'GROUP',
+      entityId: groupId,
+      entityLabel: summary.groupCode,
+      messageAr: `تم تسجيل دفعة جماعية ${paymentNumber} بقيمة ${totalBase} ${base} للمجموعة ${summary.groupCode} — موزعة على ${allocations.length} حجوزات — بانتظار الاعتماد`,
+      after: { paymentNumber, totalBase, currency: base, allocations }
+    });
+    const after = getGroupFinancialSummary(txDb, pid, groupId);
+    return {
+      statusCode: 201,
+      body: {
+        ok: true,
+        groupPaymentId: gpId,
+        paymentNumber,
+        totalBase,
+        currency: base,
+        allocations,
+        skipped,
+        dueAfter: after.totalsBase.due,
+        pendingAfter: after.totalsBase.pending
+      }
+    };
+  });
+});
+
+// Quick Group Booking: create the group (or use an existing one) AND its
+// rooms in one flow — "6 rooms, 3 nights, one rate". One booking with one
+// stay per room, all under the new/existing group, leader as the primary
+// guest. Rooms are picked from live availability (first N free rooms of
+// the type); if fewer are free the request is refused naming the count.
+pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermission('reservations.create'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  const roomsCount = Number(b.roomsCount || 0);
+  if (!b.leaderGuestId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'leaderGuestId is required' });
+    return;
+  }
+  if (!b.roomTypeId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'roomTypeId is required' });
+    return;
+  }
+  if (!(roomsCount >= 1 && roomsCount <= 20)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'roomsCount must be between 1 and 20' });
+    return;
+  }
+  const checkInDate = String(b.checkInDate || '');
+  const checkOutDate = String(b.checkOutDate || '');
+  if (!checkInDate || !checkOutDate) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'checkInDate and checkOutDate are required' });
+    return;
+  }
+  const guest = db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(Number(b.leaderGuestId), pid);
+  if (!guest) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Leader guest not found' });
+    return;
+  }
+  const available = getAvailableRooms(db, pid, checkInDate, checkOutDate, Number(b.roomTypeId));
+  if (available.length < roomsCount) {
+    res.status(409).json({
+      error: 'ROOMS_NOT_AVAILABLE',
+      message: `Only ${available.length} rooms of this type are free for ${checkInDate} → ${checkOutDate} — requested ${roomsCount}`,
+      available: available.length,
+      requested: roomsCount
+    });
+    return;
+  }
+  const fxRate = await resolveBookingFxRate(db, pid, b.currency, Boolean(b.staleRateConfirmed));
+  runIdempotent(req, res, (txDb) => {
+    let groupId = b.groupId ? Number(b.groupId) : null;
+    let groupCode = '';
+    if (groupId) {
+      const g = txDb.prepare('SELECT group_code FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid) as { group_code: string } | undefined;
+      if (!g) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+      groupCode = g.group_code;
+    } else {
+      const groupName = String(b.groupName || '').trim();
+      if (!groupName) throw new ReservationError('GROUP_NAME_REQUIRED', 'groupName is required when creating a new group', 400);
+      groupCode = nextSequenceNumber(txDb, 'booking_groups', 'group_code', 'GRP', pid);
+      groupId = Number(
+        txDb
+          .prepare(
+            `INSERT INTO booking_groups (property_id, group_code, group_name, corporate_account_id, leader_guest_id, contact_phone, contact_email, notes, created_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(pid, groupCode, groupName, b.corporateAccountId ? Number(b.corporateAccountId) : null, Number(b.leaderGuestId), b.contactPhone || '', b.contactEmail || '', b.notes || '', req.user!.id).lastInsertRowid
+      );
+    }
+    const rooms = available.slice(0, roomsCount) as Array<{ id: number; room_number: string }>;
+    const nightlyRate = b.nightlyRate !== undefined && b.nightlyRate !== null && b.nightlyRate !== '' ? Number(b.nightlyRate) : undefined;
+    const out = createBooking(txDb, {
+      propertyId: pid,
+      primaryGuestId: Number(b.leaderGuestId),
+      bookingGroupId: groupId,
+      bookingSourceId: b.bookingSourceId ? Number(b.bookingSourceId) : null,
+      corporateAccountId: b.corporateAccountId ? Number(b.corporateAccountId) : null,
+      ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
+      currency: b.currency || getBaseCurrency(txDb, pid),
+      discountType: 'NONE',
+      discountValue: 0,
+      taxExempt: true,
+      notes: b.notes || '',
+      fxRate,
+      stays: rooms.map((r) => ({
+        roomId: r.id,
+        checkInDate,
+        checkOutDate,
+        ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
+        adults: Number(b.adults || 2),
+        children: Number(b.children || 0),
+        nightlyRateOverride: nightlyRate
+      })),
+      user: req.user!
+    });
+    return {
+      statusCode: 201,
+      body: { ok: true, groupId, groupCode, bookingId: out.bookingId, bookingNumber: out.bookingNumber, rooms: rooms.map((r) => r.room_number) }
+    };
+  });
 });
 
 pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
@@ -2334,6 +2729,22 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     pendingFxUnconvertedCurrencies,
     receivablesFxUnconvertedCurrencies
   });
+});
+
+// GET /api/frontdesk/recent-activities — the reception activity feed:
+// the latest audit rows (who did what, when), for the Today board.
+// Read-only; the audit log is the single source of truth.
+pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const limit = Math.min(30, Math.max(1, Number(req.query.limit || 15)));
+  const rows = db
+    .prepare(
+      `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, created_at
+       FROM audit_logs WHERE property_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`
+    )
+    .all(pid, limit);
+  res.json({ activities: rows });
 });
 
 // ===== GUEST CURRENCY EXCHANGE (الصرافة) — front desk =====
