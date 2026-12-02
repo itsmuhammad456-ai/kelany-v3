@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, BedDouble, X } from 'lucide-react';
-import type { HotelProperty, Lang, RouteKey } from '../types';
+import { AlertTriangle, BedDouble, BellRing, X } from 'lucide-react';
+import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import type { BoardData, FrontDeskStay } from './frontdesk/types';
 import KpiStrip from './frontdesk/KpiStrip';
@@ -8,6 +8,10 @@ import MoneyStrip from './frontdesk/MoneyStrip';
 import { WorkLists, type SectionKind } from './frontdesk/WorkLists';
 import { ExceptionsPanel } from './frontdesk/ExceptionsPanel';
 import { ExchangeModal } from './frontdesk/ExchangeModal';
+import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
+import { CollectionListModal } from '../components/reservations/CollectionListModal';
+import { CollectionsMonitor } from '../components/reservations/CollectionsMonitor';
+import type { CollectionsToday } from '../lib/collections';
 
 // Professional Reception Dashboard — no-scroll layout (content budget
 // ~641px at 1366x768, same as CashPage):
@@ -18,13 +22,19 @@ import { ExchangeModal } from './frontdesk/ExchangeModal';
 // The five work-list sections can never all show at once in this
 // budget, so they live in tabs (same pattern as the app's open-pages
 // tabs bar). Below lg the page may scroll (standard mobile behaviour).
-export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; onNavigate?: (route: RouteKey) => void }> = ({ lang, property, refreshSignal, onNavigate }) => {
+export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: HotelProperty | null; refreshSignal: number; onNavigate?: (route: RouteKey) => void }> = ({ lang, user, property, refreshSignal, onNavigate }) => {
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
   const [msg, setMsg] = useState('');
   const [search, setSearch] = useState('');
-  const [activeTab, setActiveTab] = useState<SectionKind>('arrival');
+  const [activeTab, setActiveTab] = useState<SectionKind | 'collections'>('arrival');
   const [exchangeOpen, setExchangeOpen] = useState(false);
+  // Daily collections (migration 034): quiet badge count for the header
+  // + the reminder window / openable list. Manager-only follow-ups are
+  // gated by role (HOTEL_MANAGER / SYSTEM_ADMIN / FRONT_DESK_MANAGER).
+  const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
+  const [collections, setCollections] = useState<CollectionsToday | null>(null);
+  const [listOpen, setListOpen] = useState(false);
   // FD shift (drawer → treasury): compact status line — the envelope
   // replaced the old handover panel after its first verified live
   // receive (plan §7). The shift_handovers table + endpoints stay as
@@ -34,6 +44,13 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
   const load = async () => {
     const b = await apiFetch<BoardData>('/api/frontdesk/board');
     setBoard(b);
+    // Daily collections (best-effort: the user may not have frontdesk.operate).
+    try {
+      const c = await apiFetch<CollectionsToday>('/api/collections/today');
+      setCollections(c);
+    } catch {
+      setCollections(null);
+    }
     // FD shift status (best-effort: the user may not have shifts.view).
     try {
       const cur = await apiFetch<{ shift: { id: number; shift_number: string; shift_name: string; status: string } | null }>('/api/shifts/current');
@@ -96,12 +113,13 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
     ])
   ];
 
-  const tabs: Array<{ key: SectionKind; label: string; count: number }> = [
+  const tabs: Array<{ key: SectionKind | 'collections'; label: string; count: number }> = [
     { key: 'arrival', label: ar ? 'الوصول' : 'Arrivals', count: filterStays(board.arrivals).length },
     { key: 'departure', label: ar ? 'المغادرة' : 'Departures', count: filterStays(board.departures).length },
     { key: 'inhouse', label: ar ? 'المقيمون' : 'In-House', count: filterStays(board.inHouse).length },
     { key: 'overdue', label: ar ? 'متأخرة' : 'Overdue', count: filterStays(board.overdue).length },
-    { key: 'tomorrow', label: ar ? 'وصول الغد' : "Tomorrow's Arrivals", count: filterStays(board.tomorrowArrivals).length }
+    { key: 'tomorrow', label: ar ? 'وصول الغد' : "Tomorrow's Arrivals", count: filterStays(board.tomorrowArrivals).length },
+    { key: 'collections', label: ar ? 'التحصيل اليومي' : 'Collections', count: collections?.rows.length ?? 0 }
   ];
 
   return (
@@ -110,6 +128,25 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-extrabold">{ar ? `لوحة الاستقبال (${board.today})` : `Front Desk Operations (${board.today})`}</h2>
         <div className="flex items-center gap-2">
+          {/* Daily collections — quiet badge, opens the list on demand. */}
+          {collections && collections.rows.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setListOpen(true)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer ${
+                collections.overdueRows.length > 0
+                  ? 'bg-rose-600 text-white'
+                  : 'text-slate-950'
+              }`}
+              style={collections.overdueRows.length > 0 ? undefined : { background: '#c9a227' }}
+            >
+              <BellRing className="h-3.5 w-3.5" />
+              {ar ? `التحصيل اليومي | ${collections.rows.length}` : `Collections | ${collections.rows.length}`}
+              {collections.overdueRows.length > 0 && (
+                <span className="rounded-full bg-white/25 px-1.5 py-0.5 text-[10px]">{ar ? `${collections.overdueRows.length} متأخرة` : `${collections.overdueRows.length} overdue`}</span>
+              )}
+            </button>
+          )}
           <input
             type="text"
             value={search}
@@ -209,19 +246,23 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
             })}
           </div>
           <div className="min-h-0 flex-1">
-            <WorkLists
-              key={activeTab}
-              arrivals={board.arrivals}
-              departures={board.departures}
-              inHouse={board.inHouse}
-              overdue={board.overdue}
-              tomorrowArrivals={board.tomorrowArrivals}
-              search={search}
-              lang={lang}
-              onAction={act}
-              onlySection={activeTab}
-              perPage={5}
-            />
+            {activeTab === 'collections' ? (
+              <CollectionsMonitor lang={lang} baseCurrency={board.baseCurrency} refreshSignal={refreshSignal} isManager={isManager} />
+            ) : (
+              <WorkLists
+                key={activeTab}
+                arrivals={board.arrivals}
+                departures={board.departures}
+                inHouse={board.inHouse}
+                overdue={board.overdue}
+                tomorrowArrivals={board.tomorrowArrivals}
+                search={search}
+                lang={lang}
+                onAction={act}
+                onlySection={activeTab}
+                perPage={5}
+              />
+            )}
           </div>
         </div>
 
@@ -285,6 +326,11 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
           onDone={load}
         />
       )}
+
+      {/* Daily collection reminders (migration 034): the window is a
+          non-modal floating panel — never blocks the page behind it. */}
+      <CollectionReminderWindow lang={lang} baseCurrency={board.baseCurrency} refreshSignal={refreshSignal} onOpenList={() => setListOpen(true)} />
+      <CollectionListModal open={listOpen} lang={lang} baseCurrency={board.baseCurrency} onClose={() => setListOpen(false)} onPaid={load} isManager={isManager} />
     </div>
   );
 };
