@@ -28,6 +28,7 @@ import { migration027 } from './027_notifications_v2.ts';
 import { migration028 } from './028_channels.ts';
 import { migration029 } from './029_housekeeping_system.ts';
 import { migration030 } from './030_group_operations.ts';
+import { migration031 } from './031_buffet_track2.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -59,5 +60,6 @@ export const ALL_MIGRATIONS = [
   migration027,
   migration028,
   migration029,
-  migration030
+  migration030,
+  migration031
 ];
