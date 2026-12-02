@@ -307,7 +307,18 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '5290', name_ar: 'فروقات تسوية القنوات', name_en: 'Channel Settlement Differences', type: 'EXPENSE', postable: 1, role: 'EXP_CHANNEL_VARIANCE' },
       { code: '5301', name_ar: 'الرواتب والأجور', name_en: 'Payroll Expense', type: 'EXPENSE', postable: 1, role: 'EXP_PAYROLL' },
       { code: '5401', name_ar: 'الهالك والتالف وفروق الجرد', name_en: 'Waste & Inventory Variance', type: 'EXPENSE', postable: 1, role: 'EXP_WASTE' },
-      { code: '5901', name_ar: 'خصومات مسموح بها', name_en: 'Allowed Discounts', type: 'EXPENSE', postable: 1, role: 'EXP_DISCOUNT' }
+      { code: '5901', name_ar: 'خصومات مسموح بها', name_en: 'Allowed Discounts', type: 'EXPENSE', postable: 1, role: 'EXP_DISCOUNT' },
+      // GL Track 3 (migration 032 backfills the same rows on existing DBs).
+      { code: '4910', name_ar: 'أرباح فروقات صرف العملات', name_en: 'FX Gains', type: 'REVENUE', postable: 1, role: 'FX_GAIN' },
+      { code: '5910', name_ar: 'خسائر فروقات صرف العملات', name_en: 'FX Losses', type: 'EXPENSE', postable: 1, role: 'FX_LOSS' },
+      { code: '3102', name_ar: 'أرباح محتجزة', name_en: 'Retained Earnings', type: 'EQUITY', postable: 1, role: 'RETAINED_EARNINGS' },
+      { code: '4911', name_ar: 'زيادة جرد الخزينة', name_en: 'Cash Count Overage', type: 'REVENUE', postable: 1, role: 'CASH_COUNT_GAIN' },
+      { code: '1302', name_ar: 'مصروفات مدفوعة مقدمًا', name_en: 'Prepaid Expenses', type: 'ASSET', postable: 1, role: 'PREPAID_EXPENSES' },
+      { code: '1510', name_ar: 'أصول ثابتة — معدات وأثاث', name_en: 'Fixed Assets — Equipment & Furniture', type: 'ASSET', postable: 1, role: 'FIXED_ASSETS' },
+      { code: '1511', name_ar: 'مجمع إهلاك الأصول الثابتة', name_en: 'Accumulated Depreciation', type: 'ASSET', postable: 1, role: 'ACCUM_DEPRECIATION' },
+      { code: '2303', name_ar: 'مصروفات مستحقة', name_en: 'Accrued Expenses', type: 'LIABILITY', postable: 1, role: 'ACCRUED_EXPENSES' },
+      { code: '1999', name_ar: 'حساب وسيط — معلقات', name_en: 'Suspense Account', type: 'ASSET', postable: 1, role: 'SUSPENSE' },
+      { code: '5911', name_ar: 'مصروف الإهلاك', name_en: 'Depreciation Expense', type: 'EXPENSE', postable: 1, role: 'EXP_DEPRECIATION' }
     ];
 
     const coaIds: Record<string, number> = {};
