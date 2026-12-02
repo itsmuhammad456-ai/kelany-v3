@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
-import type { Lang } from '../../types';
+import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ScanText } from 'lucide-react';
+import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
+import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
 
 interface RoomOption {
   id: number;
@@ -97,6 +98,8 @@ interface BookingWizardModalProps {
   initialCheckInDate?: string;
   initialCheckOutDate?: string;
   initialRoomId?: number | null;
+  /** Passed through to OcrScanModal for permission gating (ocr.scan / ocr.approve). */
+  user?: UserSession;
   onClose: () => void;
   onCreated: (bookingId: number) => void;
 }
@@ -104,13 +107,25 @@ interface BookingWizardModalProps {
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 
 export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
-  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, onClose, onCreated
+  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, user, onClose, onCreated
 }) => {
   const ar = lang === 'ar';
+  // Track 4 OCR: the wizard may not be passed a session (callers are out
+  // of scope for this track) — resolve it via /api/auth/me when needed.
+  const [meUser, setMeUser] = useState<UserSession | null>(null);
+  useEffect(() => {
+    if (!open || user) return;
+    apiFetch<{ user: UserSession }>('/api/auth/me').then((d) => setMeUser(d.user)).catch(() => {});
+  }, [open, user]);
+  const effectiveUser = user || meUser;
+  const canScanId = !!effectiveUser?.permissions.includes('ocr.scan');
   const todayStr = new Date().toISOString().slice(0, 10);
   const tomorrowStr = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
 
   const [step, setStep] = useState(1);
+  // Track 4 OCR (WP-6): scan an ID/passport from the guest step; the
+  // confirmed guest is selected as primary automatically (see handleOcrLinked).
+  const [ocrOpen, setOcrOpen] = useState(false);
   const [checkIn, setCheckIn] = useState(todayStr);
   const [checkOut, setCheckOut] = useState(tomorrowStr);
   const [availRooms, setAvailRooms] = useState<RoomOption[]>([]);
@@ -294,6 +309,18 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     apiFetch<{ guests: GuestOption[] }>(`/api/guests${q ? `?q=${encodeURIComponent(q)}` : '?limit=40'}`)
       .then(d => setGuests(d.guests || []))
       .catch(() => {});
+  };
+
+  /** Track 4 OCR (WP-6): an approved scan lands the guest back in the wizard as primary. */
+  const handleOcrLinked = (g: OcrConfirmedGuest) => {
+    if (!g.guestId) return;
+    const opt: GuestOption = {
+      id: g.guestId, guest_code: '', full_name: g.fullName, full_name_ar: g.fullNameAr,
+      phone: g.phone, id_number: g.idNumber
+    };
+    setGuests((prev) => (prev.some((x) => x.id === g.guestId) ? prev : [opt, ...prev]));
+    setPrimaryGuestId(g.guestId);
+    searchGuests('');
   };
 
   const fetchAvailability = async (ci: string = checkIn, co: string = checkOut, preselectRoomId?: number) => {
@@ -767,7 +794,18 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               half-day, tax opt-in) with the pinned total above. */}
           {step === 2 && (
             <div className="space-y-4 text-xs">
-              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'النزيل الرئيسي' : 'Primary Guest'}</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'النزيل الرئيسي' : 'Primary Guest'}</div>
+                {canScanId && effectiveUser && (
+                  <button
+                    type="button"
+                    onClick={() => setOcrOpen(true)}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ScanText className="w-4 h-4" /> {ar ? 'مسح بطاقة / جواز (OCR)' : 'Scan ID (OCR)'}
+                  </button>
+                )}
+              </div>
               <div>
                 <label className="label">{ar ? 'النزيل الرئيسي للحجز *' : 'Primary Guest *'}</label>
                 <div className="relative mb-2">
@@ -1131,6 +1169,17 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Track 4 OCR (WP-6): popup modal above the wizard (z-70 > wizard z-50). */}
+      {ocrOpen && effectiveUser && (
+        <OcrScanModal
+          open={ocrOpen}
+          lang={lang}
+          user={effectiveUser}
+          onClose={() => setOcrOpen(false)}
+          onLinked={handleOcrLinked}
+        />
+      )}
     </div>
   );
 };
