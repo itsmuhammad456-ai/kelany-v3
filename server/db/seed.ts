@@ -55,6 +55,10 @@ export const PERMISSIONS_SEED = [
   { code: 'accounting.close_period', module: 'accounting', name_ar: 'إقفال الفترات المحاسبية', name_en: 'Close Fiscal Periods' },
   { code: 'cash.view', module: 'cash', name_ar: 'عرض الخزائن والبنوك', name_en: 'View Cash Boxes & Banks' },
   { code: 'cash.operate', module: 'cash', name_ar: 'سندات القبض والصرف والتحويل والجرد', name_en: 'Operate Cash & Reconcile' },
+  // Expenses
+  { code: 'expenses.view', module: 'expenses', name_ar: 'عرض المصروفات', name_en: 'View Expenses' },
+  { code: 'expenses.record', module: 'expenses', name_ar: 'تسجيل مصروف', name_en: 'Record Expense' },
+  { code: 'expenses.manage', module: 'expenses', name_ar: 'إدارة فئات وقوالب المصروفات', name_en: 'Manage Expense Categories & Templates' },
   // F&B, Laundry, Tours
   { code: 'fb.view', module: 'fb', name_ar: 'عرض البوفيه والمطعم', name_en: 'View F&B' },
   { code: 'fb.operate', module: 'fb', name_ar: 'تشغيل البوفيه ونقطة البيع', name_en: 'Operate F&B POS' },
@@ -94,19 +98,22 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'guests.view', 'guests.manage', 'guests.merge', 'ocr.scan', 'ocr.approve', 'ocr.view_pii',
     'payments.view', 'payments.record', 'approvals.view', 'approvals.decide',
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
-    'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export'
+    'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export',
+    'expenses.view', 'expenses.record'
   ],
   RECEPTIONIST: [
     'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
     'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
-    'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view'
+    'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
+    'expenses.view', 'expenses.record'
   ],
   ACCOUNTING_MANAGER: [
     'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
-    'inventory.view', 'hr.view', 'reports.view', 'reports.export', 'admin.audit'
+    'inventory.view', 'hr.view', 'reports.view', 'reports.export', 'admin.audit',
+    'expenses.view', 'expenses.record', 'expenses.manage'
   ],
   ACCOUNTANT: [
     'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
@@ -115,14 +122,16 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   ],
   TREASURER: [
     'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
-    'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export'
+    'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export',
+    'expenses.view', 'expenses.record'
   ],
   STOREKEEPER: [
     'dashboard.view', 'inventory.view', 'inventory.operate', 'fb.view', 'maintenance.view', 'reports.view'
   ],
   RESTAURANT_MANAGER: [
     'dashboard.view', 'fb.view', 'fb.operate', 'fb.manage', 'inventory.view', 'inventory.operate',
-    'approvals.view', 'approvals.decide', 'reports.view', 'reports.export'
+    'approvals.view', 'approvals.decide', 'reports.view', 'reports.export',
+    'expenses.view', 'expenses.record'
   ],
   BUFFET_STAFF: [
     'dashboard.view', 'fb.view', 'fb.operate', 'reservations.view', 'guests.view'
@@ -283,6 +292,9 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '5101', name_ar: 'تكلفة مبيعات البوفيه والمطعم', name_en: 'F&B Cost of Goods Sold', type: 'EXPENSE', postable: 1, role: 'COGS_FB' },
       { code: '5102', name_ar: 'تكاليف اللاندري والرحلات', name_en: 'Laundry & Tours Cost', type: 'EXPENSE', postable: 1, role: 'COGS_SERVICES' },
       { code: '5201', name_ar: 'مصروفات الصيانة والتشغيل', name_en: 'Maintenance & Operations Expense', type: 'EXPENSE', postable: 1, role: 'EXP_MAINTENANCE' },
+      { code: '5202', name_ar: 'مصروفات الكهرباء والمياه', name_en: 'Utilities Expense', type: 'EXPENSE', postable: 1, role: 'EXP_UTILITIES' },
+      { code: '5203', name_ar: 'مصروفات الإيجار', name_en: 'Rent Expense', type: 'EXPENSE', postable: 1, role: 'EXP_RENT' },
+      { code: '5204', name_ar: 'مصروفات الإنترنت والاشتراكات', name_en: 'Internet & Subscriptions Expense', type: 'EXPENSE', postable: 1, role: 'EXP_INTERNET' },
       { code: '5301', name_ar: 'الرواتب والأجور', name_en: 'Payroll Expense', type: 'EXPENSE', postable: 1, role: 'EXP_PAYROLL' },
       { code: '5401', name_ar: 'الهالك والتالف وفروق الجرد', name_en: 'Waste & Inventory Variance', type: 'EXPENSE', postable: 1, role: 'EXP_WASTE' },
       { code: '5901', name_ar: 'خصومات مسموح بها', name_en: 'Allowed Discounts', type: 'EXPENSE', postable: 1, role: 'EXP_DISCOUNT' }
@@ -295,6 +307,29 @@ export function seedDatabase(db: DatabaseSync): void {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(propertyId, acc.code, acc.name_ar, acc.name_en, acc.type, acc.postable, acc.role);
       coaIds[acc.code] = Number(res.lastInsertRowid);
+    }
+
+    // Expense categories (migration 026 seeds the same rows on an
+    // existing DB; the migration runs before the seed on a fresh DB,
+    // when no GL accounts exist yet, so the seed does it here).
+    const expenseCategoriesSeed: Array<[string, string, string]> = [
+      ['BUFFET', 'مشتريات خضار/لحوم', '5101'],
+      ['BUFFET', 'غداء من الخارج', '5101'],
+      ['BUFFET', 'غاز وأنابيب', '5101'],
+      ['BUFFET', 'مستلزمات بوفيه', '5101'],
+      ['OPERATIONS', 'صيانة', '5201'],
+      ['OPERATIONS', 'كهرباء ومياه', '5202'],
+      ['OPERATIONS', 'نظافة', '5201'],
+      ['OPERATIONS', 'أدوات ومستلزمات', '5201'],
+      ['FIXED', 'إيجار', '5203'],
+      ['FIXED', 'مرتبات', '5301'],
+      ['FIXED', 'إنترنت', '5204'],
+      ['FIXED', 'اشتراكات', '5204']
+    ];
+    for (const [section, nameAr, glCode] of expenseCategoriesSeed) {
+      db.prepare(
+        'INSERT INTO expense_categories (property_id, section, name_ar, gl_account_id) VALUES (?, ?, ?, ?)'
+      ).run(propertyId, section, nameAr, coaIds[glCode]);
     }
 
     // Cost Centers
@@ -447,7 +482,8 @@ export function seedDatabase(db: DatabaseSync): void {
     // Approval Rules
     const rules = [
       { op: 'PAYMENT_RECEIPT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
-      { op: 'EXPENSE_PAYMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
+      { op: 'EXPENSE_PAYMENT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'CURRENCY_EXCHANGE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'REFUND', min: 0, max: null, levels: 2, r1: 'FRONT_DESK_MANAGER', r2: 'ACCOUNTING_MANAGER', sod: 1 },
       { op: 'EXCEPTIONAL_DISCOUNT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'INVOICE_VOID', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
