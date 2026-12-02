@@ -56,6 +56,14 @@ import { containerLabel, containersForCurrency, type ContainerOption } from '../
 
 export type SofPayMethod = 'CASH' | 'CARD' | 'WALLET' | 'CREDIT';
 
+/** One tender line of a split payment (part cash + part card, ...). */
+export interface SofPayTender {
+  method: SofPayMethod;
+  containerId: number | null;
+  /** Amount actually collected on this line (capped at the remaining due). */
+  amount: number;
+}
+
 export interface SofPayResult {
   method: SofPayMethod;
   containerId: number | null;
@@ -64,6 +72,10 @@ export interface SofPayResult {
   /** Cash handed back to the customer — in-memory only, never stored. */
   change: number;
   print: boolean;
+  /** Split tender: every line collected, in order. When present the
+      caller posts one payment per line (same due, same approval flow);
+      `amount` above is their sum. Absent = the old single payment. */
+  tenders?: SofPayTender[];
 }
 
 interface SofPaymentModalProps {
@@ -97,14 +109,43 @@ const QUICK_AMOUNTS = [5, 10, 20, 50, 100, 200, 500];
 export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
   title, subtitle, totalDue, currency, containers, defaultContainerId, summary, ar, note, onClose, onConfirm
 }) => {
-  const [method, setMethod] = useState<SofPayMethod>('CASH');
-  const [tendered, setTendered] = useState('');
-  const [containerId, setContainerId] = useState('');
+  // ===== Split tender (P1-1, Track 2) =====
+  // A guest paying part cash + part card used to need two separate
+  // payments started from scratch. The window now holds up to 4
+  // tender lines (method + container + amount each), collected in
+  // order against the due; the keypad / quick amounts edit the ACTIVE
+  // line. Only the LAST line may overpay — and only when it is cash,
+  // in which case the excess is change (in-memory only, never
+  // stored); a card/wallet line is capped at the remaining due, so a
+  // card is never charged more than the bill. CREDIT (defer) stays a
+  // single whole-deferral, never mixed with collected lines.
+  type TenderLine = { method: SofPayMethod; containerId: string; tendered: string };
+  const [tenders, setTenders] = useState<TenderLine[]>([{ method: 'CASH', containerId: '', tendered: '' }]);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const active = tenders[Math.min(activeIdx, tenders.length - 1)];
+  const method = active.method;
+  const tendered = active.tendered;
+  const containerId = active.containerId;
 
   const due = Math.max(0, Number(totalDue.toFixed(2)));
+  // Collected per line, in order: each line takes at most what is
+  // still due after the earlier lines.
+  const lineCollected: number[] = [];
+  {
+    let left = due;
+    for (const t of tenders) {
+      const c = Math.min(Math.max(0, Number(t.tendered || 0)), left);
+      lineCollected.push(Number(c.toFixed(2)));
+      left = Number((left - c).toFixed(2));
+    }
+  }
+  const totalTendered = Number(tenders.reduce((s, t) => s + Math.max(0, Number(t.tendered || 0)), 0).toFixed(2));
+  const collected = Number(lineCollected.reduce((s, c) => s + c, 0).toFixed(2));
   const tenderedNum = Math.max(0, Number(tendered || 0));
-  const collected = Math.min(tenderedNum, due);
-  const change = Math.max(0, Number((tenderedNum - due).toFixed(2)));
+  // Change exists only on an overpaying last CASH line.
+  const change = tenders.length > 0 && tenders[tenders.length - 1].method === 'CASH'
+    ? Math.max(0, Number((totalTendered - due).toFixed(2)))
+    : 0;
   const remainingAfter = Math.max(0, Number((due - collected).toFixed(2)));
 
   const methodContainers = useMemo(() => {
@@ -113,24 +154,29 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
     return containersForCurrency(containers, currency).filter((c) => kinds.includes(c.kind));
   }, [method, containers, currency]);
 
+  const updateLine = (idx: number, patch: Partial<TenderLine>) =>
+    setTenders((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
+
   // الحاوية الافتراضية: حاوية الصفحة إن كانت من نوع طريقة الدفع المختارة
   // (مثلاً خزينة البوفيه للنقدي)، وإلا الحاوية الوحيدة من النوع ده إن وُجدت.
   // لو فيه أكتر من حاوية، الكاشير يختار بنفسه.
   useEffect(() => {
     if (method === 'CREDIT') return;
     const def = defaultContainerId != null ? methodContainers.find((c) => c.id === defaultContainerId) : undefined;
-    if (def) { setContainerId(String(def.id)); return; }
-    if (methodContainers.length === 1) setContainerId(String(methodContainers[0].id));
-    else setContainerId('');
+    if (def) { updateLine(activeIdx, { containerId: String(def.id) }); return; }
+    if (methodContainers.length === 1) updateLine(activeIdx, { containerId: String(methodContainers[0].id) });
+    else updateLine(activeIdx, { containerId: '' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [method, methodContainers, defaultContainerId]);
 
   const pickMethod = (m: SofPayMethod) => {
-    setMethod(m);
-    setContainerId('');
+    updateLine(activeIdx, { method: m, containerId: '' });
   };
 
+  const setTendered = (v: string) => updateLine(activeIdx, { tendered: v });
+
   const pressKey = (k: string) => {
-    setTendered((prev) => {
+    setTendered(((prev: string) => {
       if (k === 'back') return prev.slice(0, -1);
       if (k === '.') return prev.includes('.') ? prev : (prev === '' ? '0.' : prev + '.');
       if (/^\d$/.test(k)) {
@@ -140,11 +186,27 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
         return next;
       }
       return prev;
-    });
+    })(tendered));
+  };
+
+  const addLine = () => {
+    if (tenders.length >= 4 || method === 'CREDIT') return;
+    setTenders([...tenders, { method: 'CARD', containerId: '', tendered: '' }]);
+    setActiveIdx(tenders.length);
+  };
+
+  const removeLine = (idx: number) => {
+    if (tenders.length <= 1) return;
+    setTenders(tenders.filter((_, i) => i !== idx));
+    setActiveIdx(Math.max(0, Math.min(activeIdx, tenders.length - 2)));
   };
 
   const canConfirm =
-    method === 'CREDIT' ? true : collected > 0 && containerId !== '' && methodContainers.length > 0;
+    method === 'CREDIT'
+      ? tenders.length === 1
+      : collected > 0 &&
+        tenders.every((t, i) => lineCollected[i] > 0 && t.containerId !== '' && (t.method === 'CREDIT' ? false : true)) &&
+        tenders.every((t) => t.method !== 'CREDIT');
 
   const confirm = (print: boolean) => {
     if (method === 'CREDIT') {
@@ -152,7 +214,17 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
       return;
     }
     if (!canConfirm) return;
-    onConfirm({ method, containerId: Number(containerId), amount: collected, change, print });
+    const split: SofPayTender[] = tenders
+      .map((t, i) => ({ method: t.method, containerId: t.containerId ? Number(t.containerId) : null, amount: lineCollected[i] }))
+      .filter((t) => t.amount > 0 && t.containerId !== null);
+    onConfirm({
+      method: split[0]?.method ?? 'CASH',
+      containerId: split[0]?.containerId ?? null,
+      amount: collected,
+      change,
+      print,
+      tenders: split.length > 1 ? split : undefined
+    });
   };
 
   const methodBtn = (m: SofPayMethod, icon: React.ReactNode, labelAr: string, labelEn: string, activeCls: string) => (
@@ -284,7 +356,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                     </button>
                   ))}
                   <button
-                    onClick={() => setTendered(String(due))}
+                    onClick={() => setTendered(String(Math.max(0, Number((due - lineCollected.slice(0, activeIdx).reduce((s, c) => s + c, 0)).toFixed(2)))))}
                     className="px-4 py-1.5 md:px-5 md:py-2.5 rounded-xl bg-emerald-600 text-white font-black text-sm md:text-base"
                   >
                     {ar ? 'المبلغ كاملاً' : 'Full amount'}
@@ -303,6 +375,25 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
 
             {/* ===== Actions column: methods, container, keypad, confirm ===== */}
             <div className="space-y-2 md:space-y-2 mt-2 md:mt-0">
+              {/* Split tender lines (P1-1): tap a line to edit it with the
+                  keypad / quick amounts; each line shows what it collects. */}
+              {tenders.length > 1 && (
+                <div className="space-y-1">
+                  {tenders.map((t, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setActiveIdx(i)}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border-2 font-bold text-xs md:text-sm ${i === activeIdx ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-900/20' : 'border-slate-200 dark:border-slate-700'}`}
+                    >
+                      <span>{ar ? `طريقة ${i + 1}` : `Method ${i + 1}`}: {t.method === 'CASH' ? (ar ? 'نقدي' : 'Cash') : t.method === 'CARD' ? (ar ? 'بطاقة' : 'Card') : (ar ? 'محفظة' : 'Wallet')}</span>
+                      <span className="flex items-center gap-2">
+                        <span>{fmtMoney(lineCollected[i], currency)}</span>
+                        <span onClick={(e) => { e.stopPropagation(); removeLine(i); }} className="text-red-600 font-black px-1" aria-label="remove">×</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
               {/* Payment methods -> Kelany containers */}
               <div>
                 <div className="font-extrabold mb-1 md:mb-1.5">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
@@ -310,7 +401,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   {methodBtn('CASH', <Banknote className="w-5 h-5 md:w-6 md:h-6" />, 'نقدي', 'Cash', 'border-emerald-600 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300')}
                   {methodBtn('CARD', <CreditCard className="w-5 h-5 md:w-6 md:h-6" />, 'بطاقة', 'Card', 'border-blue-600 bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300')}
                   {methodBtn('WALLET', <Wallet className="w-5 h-5 md:w-6 md:h-6" />, 'محفظة', 'Wallet', 'border-violet-600 bg-violet-50 dark:bg-violet-900/30 text-violet-700 dark:text-violet-300')}
-                  {methodBtn('CREDIT', <Clock className="w-5 h-5 md:w-6 md:h-6" />, 'آجل (ذمم)', 'Credit', 'border-amber-600 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300')}
+                  {tenders.length === 1 && methodBtn('CREDIT', <Clock className="w-5 h-5 md:w-6 md:h-6" />, 'آجل (ذمم)', 'Credit', 'border-amber-600 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300')}
                 </div>
               </div>
 
@@ -329,7 +420,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   </span>
                   <select
                     value={containerId}
-                    onChange={(e) => setContainerId(e.target.value)}
+                    onChange={(e) => updateLine(activeIdx, { containerId: e.target.value })}
                     className="w-full px-2.5 py-2 md:py-2.5 rounded-xl border bg-white dark:bg-slate-800 font-bold"
                   >
                     <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
@@ -352,6 +443,21 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   {ar
                     ? 'الدفع بالبطاقة بانتظار تسوية البوابة في كيلاني — يُحتسب مدفوعاً بعد التسوية، مثل كل دفعات البطاقات في النظام.'
                     : 'Card payments await gateway settlement in Kelany — counted as paid after settlement, like every card payment in the system.'}
+                </div>
+              )}
+
+              {method !== 'CREDIT' && tenders.length < 4 && (
+                <button
+                  onClick={addLine}
+                  className="w-full py-2 rounded-xl border-2 border-dashed font-extrabold text-xs md:text-sm text-emerald-700 dark:text-emerald-300"
+                >
+                  {ar ? `＋ إضافة طريقة دفع أخرى (تقسيم المبلغ — نقدي + بطاقة…)` : '+ Add another payment method (split tender — cash + card…)'}
+                </button>
+              )}
+              {tenders.length > 1 && (
+                <div className="text-center font-extrabold text-xs md:text-sm">
+                  {ar ? `المجموع المحصَّل: ${fmtMoney(collected, currency)} من ${fmtMoney(due, currency)}` : `Total collected: ${fmtMoney(collected, currency)} of ${fmtMoney(due, currency)}`}
+                  {remainingAfter > 0 && <span className="text-red-600"> • {ar ? `متبقٍ ${fmtMoney(remainingAfter, currency)}` : `remaining ${fmtMoney(remainingAfter, currency)}`}</span>}
                 </div>
               )}
 
