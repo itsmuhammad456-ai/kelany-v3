@@ -874,15 +874,16 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
 opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
-    const { name, phone, notes } = req.body || {};
+    const { name, phone, notes, creditLimit } = req.body || {};
     const nameAr = String(name || '').trim();
     if (!nameAr) throw new Error('اسم العميل مطلوب لفتح الكارت');
+    const limit = Math.max(0, roundMoney(Number(creditLimit || 0)));
     const r = db
       .prepare(
-        `INSERT INTO fb_credit_customers (property_id, name_ar, phone, notes, opened_by)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO fb_credit_customers (property_id, name_ar, phone, notes, opened_by, credit_limit)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(pid, nameAr, String(phone || '').trim(), String(notes || '').trim(), req.user!.id);
+      .run(pid, nameAr, String(phone || '').trim(), String(notes || '').trim(), req.user!.id, limit);
     const id = Number(r.lastInsertRowid);
     logFbOperation(db, {
       propertyId: pid,
@@ -903,7 +904,7 @@ opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operat
       messageAr: `تم فتح كارت عميل آجل للعميل ${nameAr} — الطلبات تتسجل على الكارت ويدفع عند المغادرة`,
       after: { customerId: id, name: nameAr }
     });
-    return { statusCode: 201, body: { id, nameAr, status: 'OPEN' } };
+    return { statusCode: 201, body: { id, nameAr, status: 'OPEN', creditLimit: limit } };
   });
   return out;
 });
@@ -914,7 +915,7 @@ opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'),
   const pid = req.user!.propertyId;
   const rows = db
     .prepare(`SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`)
-    .all(pid) as Array<{ id: number; name_ar: string; phone: string; status: string; opened_at: string; closed_at: string | null; notes: string }>;
+    .all(pid) as Array<{ id: number; name_ar: string; phone: string; status: string; opened_at: string; closed_at: string | null; notes: string; credit_limit: number }>;
   const cards = rows.map((cc) => {
     const bal = creditBalance(db, pid, cc.id);
     const orders = db
@@ -932,7 +933,7 @@ opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'),
     const payments = db
       .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
       .all(pid, cc.id);
-    return { id: cc.id, nameAr: cc.name_ar, phone: cc.phone, status: cc.status, openedAt: cc.opened_at, closedAt: cc.closed_at, notes: cc.notes, ...bal, orders: withLines, payments };
+    return { id: cc.id, nameAr: cc.name_ar, phone: cc.phone, status: cc.status, openedAt: cc.opened_at, closedAt: cc.closed_at, notes: cc.notes, creditLimit: Number(cc.credit_limit || 0), ...bal, orders: withLines, payments };
   });
   res.json({ creditCards: cards });
 });
@@ -945,7 +946,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
-    const { amount, cashBoxId, containerId, notes, paymentMethod } = req.body || {};
+    const { amount, cashBoxId, containerId, notes, paymentMethod, orderId } = req.body || {};
     // Payment method as chosen in the Sof-style pay window (Kelany rule:
     // CASH = cash container, CARD = bank container, WALLET = wallet /
     // InstaPay container). Stored on the payment row; the journal posts
@@ -967,6 +968,36 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         `المبلغ ${amt} أكبر من المتبقي على الكارت ${bal.remaining} — لا يمكن تحصيل أكثر من المتبقي`,
         409
       );
+    }
+    // P1-3 (Track 2): pay ONE order on the card, not the whole card.
+    // The payment is linked to that order (pos_order_id); it may not
+    // exceed the order's own linked remaining, and settling the order
+    // archives only that order — the card stays open for the rest.
+    const payOrderId = orderId ? Number(orderId) : null;
+    let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; is_archived: number } | undefined;
+    if (payOrderId) {
+      payOrder = db.prepare(
+        `SELECT id, order_number, total_amount, payment_status, is_archived FROM pos_orders
+         WHERE id = ? AND property_id = ? AND credit_customer_id = ?`
+      ).get(payOrderId, pid, customerId) as typeof payOrder;
+      if (!payOrder) throw new Error('Order not found on this credit card');
+      if (payOrder.payment_status === 'VOIDED') {
+        throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الدفع عليه', 409);
+      }
+      if (payOrder.is_archived) {
+        throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (مُسدد) ولا يمكن الدفع عليه', 409);
+      }
+      const linkedPaid = db.prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`
+      ).get(payOrderId, pid) as { t: number };
+      const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
+      if (amt > orderRemaining) {
+        throw new ReservationError(
+          'PAYMENT_EXCEEDS_REMAINING',
+          `المبلغ ${amt} أكبر من المتبقي على الطلب ${payOrder.order_number} (${orderRemaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+          409
+        );
+      }
     }
     // Buffet flow: the money lands in the FB box's portion of the
     // picked container (migration 023) — the box is derived from the
@@ -1009,13 +1040,24 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
     }
     db.prepare(
-      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
 
     const after = creditBalance(db, pid, customerId);
     let closed = false;
-    if (after.remaining <= 0) {
+    let orderSettled = false;
+    if (payOrderId && payOrder) {
+      const linkedPaidAfter = db.prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`
+      ).get(payOrderId, pid) as { t: number };
+      if (roundMoney(Number(linkedPaidAfter.t || 0)) >= roundMoney(Number(payOrder.total_amount || 0))) {
+        db.prepare(
+          `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`
+        ).run(payOrderId);
+        orderSettled = true;
+      }
+    } else if (after.remaining <= 0) {
       db.prepare(
         `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = datetime('now'), closed_by = ? WHERE id = ?`
       ).run(req.user!.id, customerId);
@@ -1049,7 +1091,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       after: { amount: amt, remaining: after.remaining, closed }
     });
     broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, remaining: after.remaining, closed });
-    return { body: { ok: true, remaining: after.remaining, closed, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed, orderSettled, journalEntryId: je.id } };
   });
   return out;
 });
@@ -1111,10 +1153,10 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     // the card now, the customer pays when he leaves. The card must be
     // OPEN; a closed card takes no more orders.
     const isCredit = orderType === 'CREDIT';
-    let creditCustomer: { id: number; name_ar: string; phone: string } | undefined;
+    let creditCustomer: { id: number; name_ar: string; phone: string; credit_limit: number } | undefined;
     if (isCredit) {
-      creditCustomer = db.prepare("SELECT id, name_ar, phone FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
-        | { id: number; name_ar: string; phone: string }
+      creditCustomer = db.prepare("SELECT id, name_ar, phone, credit_limit FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
+        | { id: number; name_ar: string; phone: string; credit_limit: number }
         | undefined;
       if (!creditCustomer) {
         throw new ReservationError(
@@ -1261,6 +1303,21 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     const netSub = Math.max(0, roundMoney(subtotal - disc));
     const taxAmount = prop.pos_tax_enabled && taxWanted ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
     const totalAmount = roundMoney(netSub + taxAmount);
+
+    // P2-5 (Track 2): optional per-customer credit limit (0 =
+    // unlimited). A new order that would push the card over its limit
+    // is refused — the manager raises the limit instead of the debt
+    // growing without bound.
+    if (isCredit && creditCustomer && Number(creditCustomer.credit_limit || 0) > 0) {
+      const balBefore = creditBalance(db, pid, creditCustomer.id);
+      if (roundMoney(balBefore.remaining + totalAmount) > Number(creditCustomer.credit_limit)) {
+        throw new ReservationError(
+          'CREDIT_LIMIT_EXCEEDED',
+          `حد الائتمان للعميل ${creditCustomer.name_ar} هو ${creditCustomer.credit_limit} — المتبقي عليه ${balBefore.remaining} وهذا الطلب ${totalAmount} يتجاوز الحد — اطلب من المدير رفع الحد أولاً`,
+          409
+        );
+      }
+    }
 
     let guestId: number | null = null;
     let fbBookingNumber = '';
@@ -1542,6 +1599,357 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
     broadcastEvent(pid, 'FB_ORDER_CREATED', { orderId, orderNumber, totalAmount });
     return { statusCode: 201, body: { orderId, orderNumber, totalAmount, totalCost, journalEntryId: je ? je.id : null, lossWarning } };
   });
+});
+
+// ===== EDIT A POSTED BUFFET ORDER (P1-2, Track 2) =====
+// A wrong line no longer means manager-only whole-order void +
+// recreate. PATCH replaces the order's lines (add / remove / change
+// quantity) BEFORE any payment exists on it:
+// - Guards: VOIDED or archived orders cannot be edited; any linked
+//   payment (approved/pending per-order payment, staff or credit
+//   per-order collection) blocks the edit — refund/settle first.
+// - Money going UP (new total > old total) needs a manager
+//   (fb.manage), like a big discount does; fixing a mistake down
+//   (remove a line, lower a quantity) is a cashier action.
+// - Stock: the old deductions are restored to their exact warehouses
+//   first, then the new lines are deducted with the same
+//   deductFbStock guard (negative stock still blocked 409).
+// - Money: the old journal is reversed, a new one posted for the new
+//   totals (same COGS rules as creation — NON_STOCK never double
+//   counts), the folio charge is replaced (converted to booking
+//   currency, never 1:1), and a direct-pay order's cash moves by the
+//   DELTA only (more collected / change returned), refusing when the
+//   drawer no longer holds a negative delta.
+opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const orderId = Number(req.params.id);
+  const order = db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
+    | {
+        id: number; order_number: string; order_type: string; booking_id: number | null; stay_id: number | null; guest_id: number | null;
+        customer_name: string; subtotal: number; discount_amount: number; discount_reason: string; tax_amount: number;
+        total_amount: number; total_cost: number; payment_status: string; cash_box_id: number | null;
+        journal_entry_id: number | null; buyer_type: string; staff_employee_id: number | null; staff_pay_status: string;
+        credit_customer_id: number | null; credit_pay_status: string; is_archived: number; kot_status: string;
+      }
+    | undefined;
+  if (!order) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' });
+    return;
+  }
+  if (order.payment_status === 'VOIDED') {
+    throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن تعديله', 409);
+  }
+  if (order.is_archived) {
+    throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن تعديله', 409);
+  }
+  const { items, discountAmount, discountReason, applyTax } = (req.body || {}) as {
+    items?: Array<{ menuItemId: number; quantity: number }>;
+    discountAmount?: number; discountReason?: string; applyTax?: boolean;
+  };
+  if (!Array.isArray(items) || items.length === 0) throw new Error('Order items are required');
+  const isManager = req.user!.permissions.includes('fb.manage') || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
+  // Linked payments block the edit (same rule as the void guard).
+  const linkedPay = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE pos_order_id = ? AND property_id = ? AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')`
+  ).get(orderId, pid) as { t: number };
+  const linkedStaff = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
+  const linkedCredit = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
+  if (roundMoney(Number(linkedPay.t || 0) + Number(linkedStaff.t || 0) + Number(linkedCredit.t || 0)) > 0) {
+    throw new ReservationError(
+      'ORDER_HAS_PAYMENTS',
+      `لا يمكن تعديل الطلب ${order.order_number} — عليه دفعات مسجلة — ردّ المبلغ أو ألغِ الطلب وأنشئ طلباً جديداً`,
+      409
+    );
+  }
+  // Price the new lines (no stock touched yet) for the manager check.
+  let previewSubtotal = 0;
+  for (const line of items) {
+    const mi = db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+      | { sale_price: number }
+      | undefined;
+    if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+    previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * Number(line.quantity || 1));
+  }
+  const previewDisc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
+  const prop0 = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+  const previewTaxWanted = applyTax !== undefined ? Boolean(applyTax) : Number(order.tax_amount || 0) > 0;
+  const previewNet = Math.max(0, roundMoney(previewSubtotal - previewDisc));
+  const previewTax = prop0.pos_tax_enabled && previewTaxWanted ? roundMoney((previewNet * prop0.tax_rate) / 100) : 0;
+  const previewTotal = roundMoney(previewNet + previewTax);
+  if (previewTotal > roundMoney(Number(order.total_amount || 0)) + 0.005 && !isManager) {
+    throw new ReservationError(
+      'ORDER_EDIT_NEEDS_MANAGER',
+      `تعديل الطلب يرفع الإجمالي من ${order.total_amount} إلى ${previewTotal} — زيادة المبلغ تحتاج مديراً`,
+      403
+    );
+  }
+
+  const out = runIdempotent(req, res, (txDb) => {
+    const ord = txDb.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as typeof order;
+    if (!ord || ord.payment_status === 'VOIDED') throw new Error('Order not found or voided');
+    const defaultWh = txDb.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
+    // 1. Restore the old deductions to their exact warehouses.
+    const traced = txDb
+      .prepare(
+        `SELECT warehouse_id, item_id, COALESCE(SUM(quantity), 0) AS qty FROM stock_movements
+         WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ? AND movement_type = 'POS_DEDUCTION'
+         GROUP BY warehouse_id, item_id`
+      )
+      .all(pid, ord.order_number) as Array<{ warehouse_id: number; item_id: number; qty: number }>;
+    for (const t of traced) {
+      recordStockMovement(txDb, {
+        propertyId: pid, warehouseId: t.warehouse_id, itemId: t.item_id, movementType: 'RECEIPT',
+        quantity: roundMoney(Number(t.qty || 0)), sourceModule: 'FB_EDIT', sourceId: ord.order_number,
+        notes: `تعديل طلب ${ord.order_number}: إرجاع مخزون قبل إعادة الخصم`, user: req.user!, postAccounting: false
+      });
+    }
+    // 2. Reverse the old journal entry (balanced reversal).
+    if (ord.journal_entry_id) {
+      reverseJournalEntry(txDb, pid, ord.journal_entry_id, req.user!.id, req.user!.username, `تعديل طلب بوفيه ${ord.order_number}`);
+    }
+    // 3. Remove the old folio charge (re-inserted below for ROOM_CHARGE).
+    if (ord.order_type === 'ROOM_CHARGE' && ord.booking_id) {
+      txDb.prepare(`DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ?`).run(pid, String(orderId));
+    }
+    // 4. Re-price + re-deduct the new lines (same rules as creation).
+    let subtotal = 0;
+    let totalCost = 0;
+    let stockedCost = 0;
+    let lossWarning = false;
+    const resolvedLines: Array<{ menuItemId: number; nameAr: string; qty: number; unitPrice: number; unitCost: number; lineTotal: number; whId: number }> = [];
+    for (const line of items) {
+      const mi = txDb.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+        | { id: number; name_ar: string; sale_price: number; cost_price: number; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
+        | undefined;
+      if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+      const qty = Number(line.quantity || 1);
+      if (qty <= 0) throw new Error('Quantity must be positive');
+      const lineTotal = roundMoney(mi.sale_price * qty);
+      subtotal = roundMoney(subtotal + lineTotal);
+      const ingredients = txDb.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{ inventory_item_id: number; quantity: number }>;
+      const whId = mi.warehouse_id || defaultWh?.id || 1;
+      let lineRecipeCost = 0;
+      if (mi.item_type === 'STOCK' && mi.inventory_item_id) {
+        lineRecipeCost = deductFbStock(txDb, {
+          propertyId: pid, itemId: mi.inventory_item_id,
+          quantity: roundMoney(Number(mi.stock_qty_per_sale || 1) * qty),
+          menuItemName: `${mi.name_ar} x${qty}`, preferredWarehouseId: mi.warehouse_id, sourceId: ord.order_number, user: req.user!
+        });
+      } else if (mi.item_type !== 'NON_STOCK') {
+        for (const ing of ingredients) {
+          lineRecipeCost = roundMoney(lineRecipeCost + deductFbStock(txDb, {
+            propertyId: pid, itemId: ing.inventory_item_id, quantity: roundMoney(ing.quantity * qty),
+            menuItemName: `${mi.name_ar} x${qty}`, preferredWarehouseId: mi.warehouse_id, sourceId: ord.order_number, user: req.user!
+          }));
+        }
+      }
+      const computedCost = lineRecipeCost > 0 ? lineRecipeCost : roundMoney(mi.cost_price * qty);
+      totalCost = roundMoney(totalCost + computedCost);
+      if (mi.item_type !== 'NON_STOCK') stockedCost = roundMoney(stockedCost + computedCost);
+      if (mi.sale_price < roundMoney(computedCost / qty)) lossWarning = true;
+      resolvedLines.push({ menuItemId: mi.id, nameAr: mi.name_ar, qty, unitPrice: mi.sale_price, unitCost: roundMoney(computedCost / qty), lineTotal, whId });
+    }
+    const disc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : roundMoney(Number(ord.discount_amount || 0));
+    if (disc < 0) throw new Error('Discount cannot be negative');
+    if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
+    const discReason = String(discountReason !== undefined ? discountReason : ord.discount_reason || '').trim();
+    if (disc > 0 && !discReason) {
+      throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
+    }
+    if (disc > roundMoney(subtotal * 0.1) && !req.user!.permissions.includes('fb.manage')) {
+      throw new ReservationError('DISCOUNT_NEEDS_MANAGER', 'خصم أكبر من 10% يحتاج مديراً — اطلب من مدير المطعم أو مدير الفندق اعتماده', 403);
+    }
+    const netSub = Math.max(0, roundMoney(subtotal - disc));
+    const prop = txDb.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+    const taxWanted = applyTax !== undefined ? Boolean(applyTax) : Number(ord.tax_amount || 0) > 0;
+    const taxAmount = prop.pos_tax_enabled && taxWanted ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
+    const totalAmount = roundMoney(netSub + taxAmount);
+    const oldTotal = roundMoney(Number(ord.total_amount || 0));
+    // 5. New journal (same debit/credit pattern as creation).
+    const isCredit = !!ord.credit_customer_id;
+    const isStaff = ord.buyer_type === 'STAFF';
+    const staffOnAccount = isStaff && ord.payment_status === 'CHARGED_TO_ROOM';
+    let debitAccountId: number;
+    let editContainer: ContainerRow | null = null;
+    let editBoxId: number | null = ord.cash_box_id;
+    if (isCredit) debitAccountId = getAccountIdByRole(txDb, pid, 'CREDIT_AR');
+    else if (staffOnAccount) debitAccountId = getAccountIdByRole(txDb, pid, 'STAFF_AR');
+    else if (ord.order_type === 'ROOM_CHARGE') debitAccountId = getAccountIdByRole(txDb, pid, 'GUEST_AR');
+    else {
+      // PAID_DIRECT: the cash account of the container the sale landed in.
+      const cTx = ord.journal_entry_id
+        ? (txDb.prepare(
+            `SELECT container_id, cash_box_id FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
+          ).get(pid, ord.journal_entry_id) as { container_id: number; cash_box_id: number } | undefined)
+        : undefined;
+      if (cTx) {
+        editContainer = txDb.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined ?? null;
+        editBoxId = cTx.cash_box_id;
+        debitAccountId = editContainer ? editContainer.account_id : getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
+      } else {
+        const cb = ord.cash_box_id
+          ? (txDb.prepare('SELECT account_id FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { account_id: number } | undefined)
+          : undefined;
+        debitAccountId = cb ? cb.account_id : getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
+      }
+    }
+    const jeLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
+    if (totalAmount > 0) {
+      jeLines.push({
+        accountId: debitAccountId, debit: totalAmount, credit: 0, description: ord.order_number,
+        partyType: isCredit ? 'CREDIT_CUSTOMER' : isStaff ? 'EMPLOYEE' : ord.guest_id ? 'GUEST' : '',
+        partyId: isCredit ? ord.credit_customer_id : isStaff ? ord.staff_employee_id : ord.guest_id
+      });
+    }
+    if (netSub > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${ord.order_number}` });
+    if (taxAmount > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
+    if (stockedCost > 0) {
+      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${ord.order_number}`, partyType: '', partyId: null });
+      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${ord.order_number}`, partyType: '', partyId: null });
+    }
+    const je = jeLines.length > 0
+      ? postJournalEntry(txDb, {
+          propertyId: pid, entryDate: formatDateISO(), sourceModule: 'FB_POS', referenceNumber: ord.order_number,
+          description: `تعديل طلب مطعم/بوفيه ${ord.order_number}`, createdBy: req.user!.id, lines: jeLines
+        })
+      : null;
+    // 6. Direct-pay cash moves by the DELTA only (never re-collects
+    // the whole order). A negative delta returns cash to the drawer
+    // only if the drawer holds it — applyContainerDelta refuses 409.
+    if (ord.payment_status === 'PAID_DIRECT' && totalAmount !== oldTotal) {
+      const delta = roundMoney(totalAmount - oldTotal);
+      if (editContainer) {
+        applyContainerDelta(txDb, pid, editContainer, delta, {
+          txType: delta > 0 ? 'DEPOSIT' : 'WITHDRAWAL', boxTxType: delta > 0 ? 'RECEIPT' : 'PAYMENT',
+          description: `تعديل طلب ${ord.order_number}: فرق ${delta}`,
+          journalEntryId: je ? je.id : null, boxId: editBoxId ?? ord.cash_box_id ?? 1, userId: req.user!.id,
+          referenceType: 'POS_ORDER_EDIT', referenceId: String(orderId)
+        });
+      } else if (ord.cash_box_id) {
+        const cb = txDb.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { current_balance: number; name_ar: string };
+        const newBal = roundMoney(cb.current_balance + delta);
+        if (newBal < 0) {
+          throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن تعديل الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من فرق التعديل ${-delta}`, 409);
+        }
+        txDb.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, ord.cash_box_id);
+        txDb.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, 'POS_ORDER_EDIT', ?, ?, ?, ?)`
+        ).run(pid, ord.cash_box_id, delta > 0 ? 'RECEIPT' : 'PAYMENT', Math.abs(delta), delta, newBal, String(orderId), `تعديل طلب ${ord.order_number}: فرق ${delta}`, je ? je.id : null, req.user!.id);
+      }
+    }
+    // 7. Replace lines + totals; kitchen ticket goes back to NEW.
+    txDb.prepare('DELETE FROM pos_order_lines WHERE pos_order_id = ?').run(orderId);
+    for (const rl of resolvedLines) {
+      txDb.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
+        orderId, rl.menuItemId, rl.qty, rl.unitPrice, rl.unitCost, rl.lineTotal
+      );
+    }
+    txDb.prepare(
+      `UPDATE pos_orders SET subtotal = ?, discount_amount = ?, discount_reason = ?, tax_amount = ?, total_amount = ?, total_cost = ?, journal_entry_id = ?, kot_status = 'NEW' WHERE id = ?`
+    ).run(subtotal, disc, discReason, taxAmount, totalAmount, totalCost, je ? je.id : null, orderId);
+    // 8. Folio charge replaced (booking currency, converted — never 1:1).
+    if (ord.order_type === 'ROOM_CHARGE' && ord.booking_id) {
+      const bk = txDb.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(ord.booking_id, pid) as { currency: string } | undefined;
+      const folioUnit = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), netSub);
+      const folioTax = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), taxAmount);
+      const folioTotal = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), totalAmount);
+      txDb.prepare(
+        `INSERT INTO folio_charges (
+          property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+          description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+        ) VALUES (?, ?, ?, ?, 'BUFFET', 'FB_POS', ?, ?, 1, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        pid, ord.booking_id, ord.stay_id, ord.guest_id, String(orderId),
+        `مطعم وبوفيه (${ord.order_number})`, folioUnit, folioTax, folioTotal, formatDateISO(), je ? je.id : null, req.user!.id
+      );
+    }
+    logFbOperation(txDb, {
+      propertyId: pid, type: 'ORDER', reference: ord.order_number, amount: totalAmount,
+      descriptionAr: `تعديل طلب بوفيه ${ord.order_number}: الإجمالي من ${oldTotal} إلى ${totalAmount} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — بواسطة ${req.user!.fullName}`,
+      userId: req.user!.id
+    });
+    writeArabicAuditLog(txDb, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username, action: 'FB_ORDER_EDITED',
+      entityType: 'BOOKING', entityId: ord.booking_id ?? orderId, entityLabel: ord.order_number,
+      messageAr: `تم تعديل طلب البوفيه ${ord.order_number}: الإجمالي من ${oldTotal} إلى ${totalAmount}`,
+      after: { orderId, orderNumber: ord.order_number, oldTotal, newTotal: totalAmount }
+    });
+    broadcastEvent(pid, 'FB_ORDER_EDITED', { orderId, orderNumber: ord.order_number, totalAmount });
+    return { body: { ok: true, orderId, orderNumber: ord.order_number, oldTotal, totalAmount, subtotal, discountAmount: disc, taxAmount, totalCost, lossWarning } };
+  });
+  return out;
+});
+
+// ===== KITCHEN ORDER TICKET (KOT) STATUS (P1-2, Track 2) =====
+// The kitchen works the ticket: NEW → PREPARING → READY → SERVED.
+// The ticket itself is printed from the cashier (PrintModal) with
+// items + room/guest + time + order number; this endpoint only moves
+// its state so the cashier sees what the kitchen already served.
+opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const orderId = Number(req.params.id);
+  const { status } = req.body || {};
+  if (!['NEW', 'PREPARING', 'READY', 'SERVED'].includes(String(status))) {
+    res.status(400).json({ error: 'INVALID_KOT_STATUS', message: 'حالة تذكرة المطبخ غير صحيحة' });
+    return;
+  }
+  const order = db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
+    | { id: number; order_number: string; payment_status: string }
+    | undefined;
+  if (!order) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' });
+    return;
+  }
+  if (order.payment_status === 'VOIDED') {
+    res.status(409).json({ error: 'ORDER_VOIDED', message: 'هذا الطلب ملغى' });
+    return;
+  }
+  db.prepare(`UPDATE pos_orders SET kot_status = ? WHERE id = ?`).run(String(status), orderId);
+  logFbOperation(db, {
+    propertyId: pid, type: 'ORDER', reference: order.order_number, amount: 0,
+    descriptionAr: `تذكرة مطبخ ${order.order_number}: الحالة ${status} — بواسطة ${req.user!.fullName}`,
+    userId: req.user!.id
+  });
+  broadcastEvent(pid, 'FB_KOT_UPDATED', { orderId, kotStatus: String(status) });
+  res.json({ ok: true, orderId, kotStatus: String(status) });
+});
+
+// ===== ONE ORDER WITH LINES + PAYMENTS (reprint / edit prefill) =====
+opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const orderId = Number(req.params.id);
+  const order = db.prepare(
+    `SELECT po.*, bk.booking_number, g.full_name_ar AS guest_name_ar, e.full_name AS staff_name, cc.name_ar AS credit_name
+     FROM pos_orders po
+     LEFT JOIN bookings bk ON bk.id = po.booking_id
+     LEFT JOIN guests g ON g.id = po.guest_id
+     LEFT JOIN employees e ON e.id = po.staff_employee_id
+     LEFT JOIN fb_credit_customers cc ON cc.id = po.credit_customer_id
+     WHERE po.id = ? AND po.property_id = ?`
+  ).get(orderId, pid) as Record<string, unknown> | undefined;
+  if (!order) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' });
+    return;
+  }
+  const lines = db.prepare(
+    `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+     JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+  ).all(orderId);
+  const folioPayments = db.prepare(
+    `SELECT payment_number, amount, status, payment_method, receipt_number, created_at FROM payments
+     WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
+  ).all(orderId, pid);
+  const creditPayments = db.prepare(
+    `SELECT id, amount, payment_method, created_at FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
+  ).all(orderId, pid);
+  const staffPayments = db.prepare(
+    `SELECT id, amount, payment_method, created_at FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
+  ).all(orderId, pid);
+  res.json({ order: { ...order, lines }, folioPayments, creditPayments, staffPayments });
 });
 
 // ===== EXTERNAL PURCHASES (lunch from outside restaurants) =====
@@ -2207,7 +2615,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
   const out = runIdempotent(req, res, (db) => {
     const pid = req.user!.propertyId;
     const employeeId = Number(req.params.employeeId);
-    const { amount, cashBoxId, containerId, notes, paymentMethod } = req.body || {};
+    const { amount, cashBoxId, containerId, notes, paymentMethod, orderId } = req.body || {};
     // Payment method as chosen in the Sof-style pay window (Kelany rule:
     // CASH = cash container, CARD = bank container, WALLET = wallet /
     // InstaPay container). Stored on the payment row; the journal posts
@@ -2221,6 +2629,33 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     if (amt <= 0) throw new Error('Amount must be positive');
     const bal = staffBalance(db, pid, employeeId);
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
+    // P1-3 (Track 2): pay ONE staff order, linked via pos_order_id.
+    const payOrderId = orderId ? Number(orderId) : null;
+    let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; is_archived: number } | undefined;
+    if (payOrderId) {
+      payOrder = db.prepare(
+        `SELECT id, order_number, total_amount, payment_status, staff_pay_status, is_archived FROM pos_orders
+         WHERE id = ? AND property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ?`
+      ).get(payOrderId, pid, employeeId) as typeof payOrder;
+      if (!payOrder) throw new Error('Order not found on this staff account');
+      if (payOrder.payment_status === 'VOIDED') {
+        throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الدفع عليه', 409);
+      }
+      if (payOrder.staff_pay_status !== 'ON_ACCOUNT' || payOrder.is_archived) {
+        throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (مُسدد) ولا يمكن الدفع عليه', 409);
+      }
+      const linkedPaid = db.prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`
+      ).get(payOrderId, pid) as { t: number };
+      const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
+      if (amt > orderRemaining) {
+        throw new ReservationError(
+          'PAYMENT_EXCEEDS_REMAINING',
+          `المبلغ ${amt} أكبر من المتبقي على الطلب ${payOrder.order_number} (${orderRemaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+          409
+        );
+      }
+    }
 
     // Buffet flow: the collection lands in the FB box's portion of
     // the picked container (migration 023).
@@ -2261,16 +2696,29 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
     }
     db.prepare(
-      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id);
+      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
 
     const after = staffBalance(db, pid, employeeId);
     // Auto-archive: when the payment clears the whole remaining
     // balance, the employee's open on-account orders flip to SETTLED
     // AND move to the archive — no manual archive step. A distinct
     // Arabic audit entry records the auto-close.
-    const staffClosed = after.remaining <= 0;
+    // Per-order pay (P1-3): settling one order archives only it.
+    let orderSettled = false;
+    if (payOrderId && payOrder) {
+      const linkedPaidAfter = db.prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`
+      ).get(payOrderId, pid) as { t: number };
+      if (roundMoney(Number(linkedPaidAfter.t || 0)) >= roundMoney(Number(payOrder.total_amount || 0))) {
+        db.prepare(
+          `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`
+        ).run(payOrderId);
+        orderSettled = true;
+      }
+    }
+    const staffClosed = !payOrderId && after.remaining <= 0;
     if (staffClosed) {
       db.prepare(
         `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
@@ -2311,7 +2759,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         : `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — المتبقي ${after.remaining}`,
       after: { amount: amt, remaining: after.remaining, closed: staffClosed }
     });
-    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, orderSettled, journalEntryId: je.id } };
   });
   return out;
 });
@@ -2669,13 +3117,28 @@ opsRouter.get('/fb/log', requireAuth, requirePermission('fb.view'), (req: Authed
 opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
+  // P1-6 (Track 2): date range, not today-only. ?date= for one day,
+  // ?from=&to= for a range (capped at 31 days); default is today.
   const today = formatDateISO();
+  const q = req.query as Record<string, unknown>;
+  let from = String(q.from || q.date || today);
+  let to = String(q.to || from);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) from = today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(to)) to = from;
+  if (to < from) to = from;
+  const rangeDays = Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1;
+  if (rangeDays > 31) {
+    to = new Date(new Date(`${from}T00:00:00Z`).getTime() + 30 * 86400000).toISOString().slice(0, 10);
+  }
+  const periodDays = Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1;
+  const prevTo = new Date(new Date(`${from}T00:00:00Z`).getTime() - 86400000).toISOString().slice(0, 10);
+  const prevFrom = new Date(new Date(`${from}T00:00:00Z`).getTime() - periodDays * 86400000).toISOString().slice(0, 10);
 
   const todayOrders = db
     .prepare(
-      `SELECT * FROM pos_orders WHERE property_id = ? AND date(created_at) = ? AND payment_status != 'VOIDED'`
+      `SELECT * FROM pos_orders WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? AND payment_status != 'VOIDED'`
     )
-    .all(pid, today) as Array<{
+    .all(pid, from, to) as Array<{
     id: number;
     buyer_type: string;
     order_type: string;
@@ -2686,6 +3149,41 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     total_amount: number;
     total_cost: number;
   }>;
+  const prevOrders = db
+    .prepare(
+      `SELECT COALESCE(SUM(total_amount - tax_amount), 0) AS sales, COALESCE(SUM(total_amount - tax_amount - total_cost), 0) AS profit, COUNT(*) AS n
+       FROM pos_orders WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? AND payment_status != 'VOIDED'`
+    )
+    .get(pid, prevFrom, prevTo) as { sales: number; profit: number; n: number };
+  // Per-method cash flow for the period (P1-6): recorded buffet
+  // collections by method — folio per-order payments + credit
+  // collections + staff collections. APPROVED and PENDING both count
+  // as "recorded in the period" (the amounts are the cashier's
+  // collections; approval status lives on the payment itself).
+  const methodFlow: Record<string, number> = { cash: 0, card: 0, wallet: 0, payroll: 0, other: 0 };
+  const addFlow = (rows: Array<{ m: string; t: number }>) => {
+    for (const r of rows) {
+      const m = String(r.m || '').toUpperCase();
+      if (m === 'CASH') methodFlow.cash = roundMoney(methodFlow.cash + Number(r.t || 0));
+      else if (m === 'CARD' || m === 'BANK_TRANSFER') methodFlow.card = roundMoney(methodFlow.card + Number(r.t || 0));
+      else if (m === 'WALLET') methodFlow.wallet = roundMoney(methodFlow.wallet + Number(r.t || 0));
+      else if (m === 'PAYROLL') methodFlow.payroll = roundMoney(methodFlow.payroll + Number(r.t || 0));
+      else methodFlow.other = roundMoney(methodFlow.other + Number(r.t || 0));
+    }
+  };
+  addFlow(db.prepare(
+    `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM payments
+     WHERE property_id = ? AND pos_order_id IS NOT NULL AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')
+       AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
+  ).all(pid, from, to) as Array<{ m: string; t: number }>);
+  addFlow(db.prepare(
+    `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments
+     WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
+  ).all(pid, from, to) as Array<{ m: string; t: number }>);
+  addFlow(db.prepare(
+    `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments
+     WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
+  ).all(pid, from, to) as Array<{ m: string; t: number }>);
   // Sales and profit are both NET of VAT: total_amount includes tax,
   // and the tax collected is a liability, not revenue. (Profit was
   // already computed net of tax; sales was not, so sales − cost did
@@ -2787,9 +3285,9 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   const wasteToday = db
     .prepare(
       `SELECT COALESCE(SUM(ABS(total_cost)), 0) AS t, COUNT(*) AS n FROM stock_movements
-       WHERE property_id = ? AND movement_type = 'WASTE' AND date(created_at) = ?`
+       WHERE property_id = ? AND movement_type = 'WASTE' AND date(created_at) BETWEEN ? AND ?`
     )
-    .get(pid, today) as { t: number; n: number };
+    .get(pid, from, to) as { t: number; n: number };
 
   const currentShift = db
     .prepare(`SELECT * FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1`)
@@ -2799,12 +3297,29 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     .get(pid) as { n: number };
 
   res.json({
-    date: today,
+    date: from,
+    from,
+    to,
     sales,
     cost,
     profit,
     discounts,
     ordersCount: todayOrders.length,
+    comparison: {
+      from: prevFrom,
+      to: prevTo,
+      sales: roundMoney(Number(prevOrders.sales || 0)),
+      profit: roundMoney(Number(prevOrders.profit || 0)),
+      ordersCount: Number(prevOrders.n || 0)
+    },
+    methodFlow: {
+      cash: methodFlow.cash,
+      card: methodFlow.card,
+      wallet: methodFlow.wallet,
+      payroll: methodFlow.payroll,
+      other: methodFlow.other,
+      total: roundMoney(methodFlow.cash + methodFlow.card + methodFlow.wallet + methodFlow.payroll + methodFlow.other)
+    },
     dueSplit: { guests: guestDue.due, staff: staffDue, credit: creditDue, buffetDue: roundMoney(guestDue.due + staffDue + creditDue), fxUnconvertedCurrencies: guestDue.fxUnconvertedCurrencies },
     lowStock,
     purchaseList,
@@ -2815,6 +3330,64 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     currentShift: currentShift || null,
     pendingCounts: pendingCounts.n
   });
+});
+
+// ===== MANAGER EXCEPTION REPORT (P1-7, Track 2) =====
+// The data was already logged — voids, discounts, shift differences
+// by person — but the manager had to page through the raw log to spot
+// abuse. This groups it: voids by employee (count + amount + reasons),
+// discounts by employee (count + amount, flagging >10%), shift
+// differences by cashier. ?from=&to=, default today.
+opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = formatDateISO();
+  const q = req.query as Record<string, unknown>;
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(String(q.from || '')) ? String(q.from) : today;
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(String(q.to || '')) ? String(q.to) : from;
+  const voidsByUser = db
+    .prepare(
+      `SELECT COALESCE(u.full_name, '—') AS user_name, COUNT(*) AS count, COALESCE(SUM(po.total_amount), 0) AS amount
+       FROM pos_orders po LEFT JOIN users u ON u.id = po.voided_by
+       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND date(po.archived_at) BETWEEN ? AND ?
+       GROUP BY po.voided_by ORDER BY amount DESC`
+    )
+    .all(pid, from, to) as Array<{ user_name: string; count: number; amount: number }>;
+  const voidsList = db
+    .prepare(
+      `SELECT po.order_number, po.total_amount, po.void_reason, po.archived_at, COALESCE(u.full_name, '—') AS user_name
+       FROM pos_orders po LEFT JOIN users u ON u.id = po.voided_by
+       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND date(po.archived_at) BETWEEN ? AND ?
+       ORDER BY po.archived_at DESC LIMIT 20`
+    )
+    .all(pid, from, to);
+  const discountRows = db
+    .prepare(
+      `SELECT po.created_by, COALESCE(u.full_name, '—') AS user_name, po.discount_amount, po.subtotal
+       FROM pos_orders po LEFT JOIN users u ON u.id = po.created_by
+       WHERE po.property_id = ? AND po.discount_amount > 0 AND po.payment_status != 'VOIDED' AND date(po.created_at) BETWEEN ? AND ?`
+    )
+    .all(pid, from, to) as Array<{ created_by: number; user_name: string; discount_amount: number; subtotal: number }>;
+  const discountsByUser = [...new Map(discountRows.map((r) => [r.created_by, r.user_name])).entries()].map(([uid, name]) => {
+    const rows = discountRows.filter((r) => r.created_by === uid);
+    return {
+      user_name: name,
+      count: rows.length,
+      amount: roundMoney(rows.reduce((s, r) => s + Number(r.discount_amount || 0), 0)),
+      bigCount: rows.filter((r) => Number(r.discount_amount || 0) > roundMoney(Number(r.subtotal || 0) * 0.1)).length
+    };
+  }).sort((a, b) => b.amount - a.amount);
+  const shiftsByUser = db
+    .prepare(
+      `SELECT COALESCE(u.full_name, '—') AS user_name, COUNT(*) AS count,
+              COALESCE(SUM(CASE WHEN s.difference < 0 THEN -s.difference ELSE 0 END), 0) AS shortage,
+              COALESCE(SUM(CASE WHEN s.difference > 0 THEN s.difference ELSE 0 END), 0) AS overage
+       FROM fb_shifts s LEFT JOIN users u ON u.id = s.closed_by
+       WHERE s.property_id = ? AND s.status = 'CLOSED' AND date(s.closed_at) BETWEEN ? AND ?
+       GROUP BY s.closed_by ORDER BY shortage DESC`
+    )
+    .all(pid, from, to) as Array<{ user_name: string; count: number; shortage: number; overage: number }>;
+  res.json({ from, to, voidsByUser, voidsList, discountsByUser, shiftsByUser });
 });
 
 // ===== QUICK STOCK COUNT =====
