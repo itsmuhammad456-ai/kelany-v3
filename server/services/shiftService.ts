@@ -571,7 +571,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
               p.original_amount AS original_amount, p.currency AS pay_currency, p.exchange_rate AS exchange_rate,
               b.booking_number AS booking_number, g.full_name_ar AS guest_name,
               rm.room_number AS room_number,
-              e.payee AS payee, e.voucher_number AS expense_voucher
+              e.payee AS payee, e.voucher_number AS expense_voucher, e.status AS expense_status
        FROM fd_shift_operations so
        LEFT JOIN users u ON u.id = so.recorded_by
        LEFT JOIN cash_containers cc ON cc.id = so.container_id
@@ -587,9 +587,20 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
     .all(propertyId, shift.id) as Array<Record<string, unknown>>;
 
   // Live status: an operation approved/rejected individually after
-  // close (via ApprovalsPage) shows its live state, not the frozen
-  // one — the frozen row keeps the close-time picture in `status`
-  // until receive updates it.
+  // close (via ApprovalsPage or the envelope's per-op review) shows
+  // its live state, not the frozen one — the frozen row keeps the
+  // close-time picture in `status` until receive updates it.
+  // SKIPPED/FAILED are receive-time outcomes: only the snapshot row
+  // can say those, so they win over the live entity status.
+  const liveStatus = (r: Record<string, unknown>): ShiftOperationRow['status'] => {
+    const frozen = r.status as ShiftOperationRow['status'];
+    if (frozen === 'SKIPPED' || frozen === 'FAILED') return frozen;
+    const ps = String(r.payment_status || r.expense_status || '').toUpperCase();
+    if (ps === 'APPROVED') return 'APPROVED';
+    if (ps === 'REJECTED') return 'REJECTED';
+    if (ps === 'PENDING_APPROVAL') return 'PENDING';
+    return frozen;
+  };
   const operations: ShiftOperationRow[] = rows.map((r) => {
     const container = r.container_id
       ? (db.prepare('SELECT primary_box_id FROM cash_containers WHERE id = ?').get(Number(r.container_id)) as { primary_box_id: number | null } | undefined)
@@ -613,7 +624,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
       currency: String(r.currency || base),
       recorded_by: r.recorded_by ? Number(r.recorded_by) : null,
       recorded_at: String(r.recorded_at || ''),
-      status: r.status as ShiftOperationRow['status'],
+      status: liveStatus(r),
       decision_note: String(r.decision_note || ''),
       ledger_matched: Number(r.ledger_matched || 0),
       matched_by: r.matched_by ? Number(r.matched_by) : null,
