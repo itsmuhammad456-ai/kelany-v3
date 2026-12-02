@@ -7,6 +7,7 @@ import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } f
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
 import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
+import { cancelStay } from './reservationService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -408,6 +409,31 @@ export function decideApprovalRequest(
         after: { discountAmount: exec.discountAmount ?? reqRow.amount }
       });
     }
+  } else if (reqRow.operation_type === 'BOOKING_CANCEL_FEE') {
+    // Track 1 P0: the waiver approval itself is audit-logged on the
+    // booking (cancelStay already logs the cancellation; this row is
+    // the manager's waiver decision with the amounts).
+    const exec = executionResult as { bookingId?: number; policyFee?: number; requestedFee?: number; waivedAmount?: number };
+    const bkId = exec.bookingId || reqRow.booking_id;
+    const bk = bkId
+      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+          | { booking_number: string }
+          | undefined)
+      : undefined;
+    if (bkId && bk) {
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'CANCELLATION_FEE_WAIVER_APPROVED',
+        entityType: 'BOOKING',
+        entityId: bkId,
+        entityLabel: bk.booking_number,
+        messageAr: `تم اعتماد إعفاء من رسوم الإلغاء على الحجز ${bk.booking_number}: الرسوم حسب السياسة ${exec.policyFee ?? ''} ${reqRow.currency}، المعتمدة ${exec.requestedFee ?? ''} ${reqRow.currency} (إعفاء ${exec.waivedAmount ?? reqRow.amount} ${reqRow.currency}) — السبب: ${reqRow.reason}`,
+        reason: params.reason || '',
+        after: { policyFee: exec.policyFee, requestedFee: exec.requestedFee, waivedAmount: exec.waivedAmount ?? reqRow.amount }
+      });
+    }
   }
   // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
   // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
@@ -760,6 +786,31 @@ function executeApprovedOperation(
     );
 
     return { bookingId, discountAmount, journalEntryId: je.id };
+  }
+
+  if (reqRow.operation_type === 'BOOKING_CANCEL_FEE') {
+    // Track 1 P0: a waived/reduced cancellation fee executes ONLY here,
+    // after the manager approved it. The receptionist's cancel request
+    // never cancelled the stay — it created this request instead.
+    const stayId = Number(payload.stayId || reqRow.entity_id);
+    const result = cancelStay(
+      db,
+      propertyId,
+      stayId,
+      approver,
+      String(payload.reason || reqRow.reason || 'Cancelled'),
+      payload.requestedFee !== undefined && payload.requestedFee !== null ? Number(payload.requestedFee) : undefined,
+      payload.commissionTreatment as 'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL' | undefined,
+      payload.commissionAmount !== undefined && payload.commissionAmount !== null ? Number(payload.commissionAmount) : undefined
+    );
+    return {
+      stayId,
+      bookingId: Number(payload.bookingId || reqRow.booking_id),
+      policyFee: Number(payload.policyFee || 0),
+      requestedFee: Number(payload.requestedFee || 0),
+      waivedAmount: roundMoney(Number(payload.policyFee || 0) - Number(payload.requestedFee || 0)),
+      cancellationFee: result.cancellationFee
+    };
   }
 
   if (reqRow.operation_type === 'INVOICE_VOID') {
