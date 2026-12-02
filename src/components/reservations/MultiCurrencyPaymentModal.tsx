@@ -4,6 +4,8 @@ import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { containerLabel, containersForCurrency, type ContainerOption } from '../../lib/containers';
 import { fmtMoney } from '../../i18n';
+import { MethodButtons, needsProof, METHOD_OPTIONS, type MethodChoice } from '../payments/MethodButtons';
+import { ProofCapture } from '../payments/ProofCapture';
 
 interface PaymentPart {
   key: number;
@@ -17,6 +19,8 @@ interface PaymentPart {
   paymentDate: string;
   reference: string;
   notes: string;
+  /** D6: stored proof-photo path — mandatory for electronic methods. */
+  proofPhotoPath: string;
   /** True only when the user typed a rate by hand (needs payments.fx_override). */
   manualRate: boolean;
 }
@@ -72,6 +76,10 @@ const FALLBACK_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 const ALL_PAYMENT_METHODS = [
   { code: 'CASH', ar: 'نقدي', en: 'Cash' },
   { code: 'CARD', ar: 'بطاقة ائتمان', en: 'Card' },
+  // WALLET is the method for every e-wallet app — InstaPay, Vodafone
+  // Cash and Fawry are told apart by the CONTAINER KIND, not the
+  // method (there is no INSTAPAY payment_method).
+  { code: 'WALLET', ar: 'محفظة إلكترونية', en: 'E-Wallet' },
   { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', en: 'Bank Transfer' },
   { code: 'CHEQUE', ar: 'شيك', en: 'Cheque' },
   { code: 'CORPORATE_AR', ar: 'آجل شركات', en: 'Corporate AR' }
@@ -89,6 +97,13 @@ interface MultiCurrencyPaymentModalProps {
   /** Cash containers to pay into (the user picks a container, never a
    *  cash box — the box is derived from the container on the server). */
   containers: ContainerOption[];
+  /**
+   * Optional exact amount to prefill (booking currency) — e.g. today's
+   * collection due from the reminder window. When set, the financials
+   * fetch does NOT overwrite it with the full balance due: the
+   * receptionist pays exactly this day's amount in one tap.
+   */
+  defaultAmount?: number;
   /** User has the payments.fx_override permission — only then is manual rate edit allowed. */
   canOverrideFx?: boolean;
   onClose: () => void;
@@ -96,7 +111,7 @@ interface MultiCurrencyPaymentModalProps {
 }
 
 export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps> = ({
-  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, canOverrideFx = false, onClose, onSuccess
+  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, defaultAmount, canOverrideFx = false, onClose, onSuccess
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
@@ -156,6 +171,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     paymentDate: todayStr,
     reference: '',
     notes: '',
+    proofPhotoPath: '',
     manualRate: false
   }), [firstContainerFor, todayStr, baseCurrency]);
 
@@ -219,7 +235,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     setFinancials(null);
     setServices(null);
     setFxInfo({});
-    setParts([makePart(1, balanceDue > 0 ? String(balanceDue) : '', baseCurrency)]);
+    setParts([makePart(1, defaultAmount !== undefined ? String(defaultAmount) : (balanceDue > 0 ? String(balanceDue) : ''), baseCurrency)]);
     setBaseToBooking({ rate: null, stale: false, unknown: false, loading: false });
     setFinLoading(true);
     apiFetch<{ financials: BookingFinancialsFull; services: ServicesSummary }>(`/api/reservations/bookings/${bookingId}/financials`)
@@ -242,8 +258,14 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
         // default part currency must be the booking currency — never the
         // base currency with the booking amount pasted into it (that was
         // the screenshot bug: 6048 USD due prefilled as "6048 EGP").
+        // When defaultAmount is set (e.g. today's collection due), keep
+        // it: the receptionist pays exactly that day's amount, and the
+        // full balance due stays visible only as context.
         setParts(prev => prev.map((p, i) => {
           if (i !== 0) return p;
+          if (defaultAmount !== undefined) {
+            return { ...p, currency: finCur, exchangeRate: finCur === baseCurrency ? '1' : p.exchangeRate };
+          }
           const untouched = p.originalAmount === '' || p.originalAmount === String(balanceDue);
           if (!untouched) return p;
           return {
@@ -269,7 +291,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
         if (list.length > 0) setCurrencies([...new Set(list)]);
       })
       .catch(() => { /* keep fallback currency list */ });
-  }, [open, bookingId, balanceDue, baseCurrency, makePart, fetchRate]);
+  }, [open, bookingId, balanceDue, defaultAmount, baseCurrency, makePart, fetchRate]);
 
   if (!open) return null;
 
@@ -308,6 +330,38 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     }
     setParts(prev => prev.map(p => (p.key === key ? { ...p, [field]: value } : p)));
   };
+
+  /** The MethodButtons value for a part: method + the kind of its
+   *  chosen container (what tells InstaPay apart from Vodafone Cash). */
+  const partChoice = useCallback((p: PaymentPart): MethodChoice => {
+    const c = containers.find((x) => x.id === p.containerId);
+    return { method: p.paymentMethod as MethodChoice['method'], containerKind: c?.kind ?? null };
+  }, [containers]);
+
+  /** Pick an app button for a part: set the method and pre-select the
+   *  first container of that app's kind in the part's currency. */
+  const pickMethodForPart = useCallback((key: number, choice: MethodChoice) => {
+    setParts((prev) => prev.map((p) => {
+      if (p.key !== key) return p;
+      const sameCurrency = containersForCurrency(containers, p.currency);
+      const kindMatch = choice.containerKind ? sameCurrency.find((c) => c.kind === choice.containerKind) : undefined;
+      const next: PaymentPart = { ...p, paymentMethod: choice.method };
+      if (kindMatch) next.containerId = kindMatch.id;
+      else if (!sameCurrency.some((c) => c.id === p.containerId)) next.containerId = firstContainerFor(p.currency);
+      return next;
+    }));
+  }, [containers, firstContainerFor]);
+
+  /** D6 needs for a part (reference / proof photo). */
+  const partNeedsProof = useCallback((p: PaymentPart) => {
+    const c = containers.find((x) => x.id === p.containerId);
+    return needsProof(p.paymentMethod, c?.kind ?? null);
+  }, [containers]);
+
+  /** App buttons the hotel's enabled-methods policy allows. */
+  const methodOptionsForPart = METHOD_OPTIONS
+    .filter((o) => enabledMethods.includes(o.method))
+    .map((o) => o.key);
 
   /** Accounting rate for a part (payment currency -> base). Never 1 for
    *  different currencies: unknown means "no number yet", not 1. */
@@ -369,6 +423,12 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     for (const p of parts) {
       if (!p.containerId) { setError(ar ? `لا توجد حاوية بعملة ${p.currency} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً` : `No container in ${p.currency} — create one from the Cash page first`); return; }
       if (partAccountingAmount(p) <= 0) { setError(ar ? 'أدخل مبلغاً صحيحاً لكل جزء' : 'Enter valid amount for each part'); return; }
+      // D6: electronic methods are refused by the server without a
+      // transaction reference + proof photo — block here with the same
+      // Arabic message instead of letting the submit fail.
+      const need = partNeedsProof(p);
+      if (need.reference && !p.reference.trim()) { setError(ar ? 'رقم المرجع إجباري للمدفوعات الإلكترونية (إنستا باي / محفظة / فوري / تحويل بنكي / شيك) — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for electronic payments — the server refuses the payment without it'); return; }
+      if (need.photo && !p.proofPhotoPath.trim()) { setError(ar ? 'صورة إثبات التحويل إجبارية — الصق لقطة واتساب (Ctrl+V) في خانة الصورة' : 'Transfer proof photo is mandatory — paste the WhatsApp screenshot (Ctrl+V)'); return; }
       if (p.currency !== baseCurrency && !p.manualRate) {
         const info = fxInfo[p.key];
         if (info?.unknown || info?.rateToBase === null || info?.rateToBase === undefined) {
@@ -414,7 +474,8 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
               ...(fdBoxId !== undefined ? { cashBoxId: fdBoxId } : {}),
               paymentDate: p.paymentDate,
               reference: p.reference,
-              notes: p.notes
+              notes: p.notes,
+              ...(p.proofPhotoPath ? { proofPhotoPath: p.proofPhotoPath } : {})
             };
           })
         })
@@ -596,15 +657,16 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'طريقة الدفع' : 'Method'}</label>
-                    <select value={p.paymentMethod} onChange={e => updatePart(p.key, 'paymentMethod', e.target.value)} className="input py-1.5 text-xs">
-                      {ALL_PAYMENT_METHODS.filter((m) => enabledMethods.includes(m.code)).map((m) => (
-                        <option key={m.code} value={m.code}>{ar ? m.ar : m.en}</option>
-                      ))}
-                    </select>
-                  </div>
+                {/* D6 — big app-coloured method buttons (the cashier
+                    taps what he sees on the guest's screen); InstaPay
+                    / Vodafone Cash / Fawry are separate taps, all
+                    method WALLET, told apart by container kind. */}
+                <div>
+                  <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'طريقة الدفع' : 'Method'}</label>
+                  <MethodButtons value={partChoice(p)} onPick={(c) => pickMethodForPart(p.key, c)} ar={ar} options={methodOptionsForPart} />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
                     <select value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
@@ -620,14 +682,30 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     )}
                   </div>
                   <div>
-                    <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'مرجع العملية' : 'Reference'}</label>
-                    <input type="text" value={p.reference} onChange={e => updatePart(p.key, 'reference', e.target.value)} className="input py-1.5 text-xs" placeholder={ar ? 'رقم الإيصال / POS' : 'Ref #'} />
+                    <label className="text-[11px] font-medium text-slate-500 block mb-1">
+                      {ar ? 'مرجع العملية' : 'Reference'}{partNeedsProof(p).reference ? ' *' : ''}
+                    </label>
+                    <input type="text" value={p.reference} onChange={e => updatePart(p.key, 'reference', e.target.value)} className="input py-1.5 text-xs" placeholder={ar ? 'رقم العملية / الإيصال' : 'Transaction / receipt number'} />
+                    {partNeedsProof(p).reference && !p.reference.trim() && (
+                      <div className="text-[10px] text-rose-600 mt-0.5 font-semibold">{ar ? 'المرجع إجباري لهذه الطريقة — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for this method'}</div>
+                    )}
                   </div>
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'ملاحظات' : 'Notes'}</label>
                     <input type="text" value={p.notes} onChange={e => updatePart(p.key, 'notes', e.target.value)} className="input py-1.5 text-xs" placeholder={ar ? 'ملاحظة...' : 'Note...'} />
                   </div>
                 </div>
+
+                {/* D6 — proof photo for electronic methods; cash needs
+                    neither (the count is the proof). */}
+                {p.paymentMethod === 'CASH' && (
+                  <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    {ar ? 'النقدي لا يحتاج صورة — العدّ هو الإثبات.' : 'Cash needs no photo — the count is the proof.'}
+                  </div>
+                )}
+                {partNeedsProof(p).photo && (
+                  <ProofCapture ar={ar} value={p.proofPhotoPath} onChange={(path) => updatePart(p.key, 'proofPhotoPath', path)} />
+                )}
               </div>
             );
           })}
