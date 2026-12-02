@@ -1,0 +1,918 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  X, ScanText, Upload, Camera, CheckCircle2, AlertTriangle, CircleDashed,
+  ShieldAlert, RotateCcw, Loader2, Trash2, User, Users
+} from 'lucide-react';
+import type { Lang, UserSession } from '../types';
+import { apiFetch } from '../lib/api';
+
+/**
+ * OcrScanModal — Track 4 (OCR) WP-6 + WP-7.
+ *
+ * Popup modal (never a side drawer). Flow:
+ *   1. capture / upload + document-type picker (the template) + language hint
+ *   2. client-side downscale (max ~2000px, JPEG ~0.85) then POST to
+ *      /api/ocr/scan — the server picks the language set and runs Tesseract;
+ *      this client NEVER loads Tesseract.
+ *   3. REVIEW / CONFIRM (WP-7): every extracted field shows a state —
+ *      verified (green), check (amber), missing (grey) — with per-field
+ *      provenance (MRZ / visual zone / ID-number derivation / manual).
+ *      Nothing is written to a guest record until the receptionist confirms
+ *      or corrects EACH field and approves. full_name (Latin) and
+ *      full_name_ar (Arabic) are separate fields, never the same string.
+ *
+ * Forward-compat: the server (WP-2/WP-3/WP-6) may return per-field
+ * `source`, `checkDigitOk`, `repaired` and a top-level `repairs[]` list.
+ * This modal honours them when present and derives states heuristically
+ * when absent — it never assumes the server already validates MRZ/ID.
+ */
+
+export type OcrTemplateId = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT' | 'MARRIAGE_CERT' | 'GENERIC_ID';
+
+export interface OcrTemplate {
+  id: OcrTemplateId;
+  labelAr: string;
+  labelEn: string;
+  /** Value sent as `documentType` — the server's document enum. */
+  documentType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER';
+  side: 'front' | 'back' | 'single';
+  /** Language hint sent to the server; the server picks the language set. */
+  languageHint: string;
+  noteAr?: string;
+  noteEn?: string;
+}
+
+export const OCR_TEMPLATES: OcrTemplate[] = [
+  {
+    id: 'EGY_ID_FRONT', labelAr: 'بطاقة قومية — الوجه', labelEn: 'Egyptian ID — front',
+    documentType: 'NATIONAL_ID', side: 'front', languageHint: 'ara+eng'
+  },
+  {
+    id: 'EGY_ID_BACK', labelAr: 'بطاقة قومية — الظهر', labelEn: 'Egyptian ID — back',
+    documentType: 'NATIONAL_ID', side: 'back', languageHint: 'ara+eng',
+    noteAr: 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — تُقرأ الحقول المطبوعة فقط.',
+    noteEn: 'The back barcode (PDF417) is not read in this version — printed fields only.'
+  },
+  {
+    id: 'PASSPORT', labelAr: 'جواز سفر', labelEn: 'Passport',
+    documentType: 'PASSPORT', side: 'single', languageHint: 'eng+ara'
+  },
+  {
+    id: 'MARRIAGE_CERT', labelAr: 'قسيمة زواج مصرية', labelEn: 'Egyptian marriage certificate',
+    documentType: 'OTHER', side: 'single', languageHint: 'ara+eng',
+    noteAr: 'مستند لشخصين (الزوج والزوجة) — النسخة المميكنة المطبوعة فقط، وليست الأصل المكتوب بخط اليد.',
+    noteEn: 'Two-person document (husband + wife) — printed mechanical copy only, not the handwritten original.'
+  },
+  {
+    id: 'GENERIC_ID', labelAr: 'مستند هوية آخر', labelEn: 'Other ID document',
+    documentType: 'OTHER', side: 'single', languageHint: 'auto',
+    noteAr: 'مستند غير معروف — كل الحقول تحتاج تحققاً يدوياً.',
+    noteEn: 'Unknown document — every field needs manual verification.'
+  }
+];
+
+export const LANGUAGE_HINTS: Array<{ id: string; labelAr: string; labelEn: string }> = [
+  { id: 'auto', labelAr: 'تلقائي (حسب نوع المستند)', labelEn: 'Auto (by document type)' },
+  { id: 'ara+eng', labelAr: 'عربي + إنجليزي', labelEn: 'Arabic + English' },
+  { id: 'eng', labelAr: 'إنجليزي فقط', labelEn: 'English only' },
+  { id: 'chi_sim+eng', labelAr: 'صيني مبسّط + إنجليزي', labelEn: 'Simplified Chinese + English' },
+  { id: 'chi_tra+eng', labelAr: 'صيني تقليدي + إنجليزي', labelEn: 'Traditional Chinese + English' }
+];
+
+/** Confirmed values handed back to the caller after approval. */
+export interface OcrConfirmedGuest {
+  guestId?: number;
+  /** Latin name — goes to guests.full_name. */
+  fullName: string;
+  /** Arabic name — goes to guests.full_name_ar. Never the same string as fullName. */
+  fullNameAr: string;
+  /** National ID number or passport number (see documentType). */
+  idNumber: string;
+  nationality: string;
+  dateOfBirth: string;
+  issueDate: string;
+  expiryDate: string;
+  gender: string;
+  address: string;
+  phone: string;
+  documentType: string;
+  documentId: number;
+  /** Marriage certificate only: second person. */
+  spouseFullName?: string;
+  spouseIdNumber?: string;
+}
+
+export interface OcrExistingDoc {
+  documentId: number;
+  extraction: ScanResponse['extraction'];
+  duplicateGuest?: ScanResponse['duplicateGuest'];
+}
+
+export interface OcrScanModalProps {
+  open: boolean;
+  lang: Lang;
+  /** When omitted the modal resolves the session itself via /api/auth/me. */
+  user?: UserSession;
+  bookingId?: number | null;
+  /** Link the scan to an existing guest (review links instead of creating). */
+  guestId?: number | null;
+  /** Re-open an already-scanned PENDING_REVIEW document for review. */
+  existingDoc?: OcrExistingDoc | null;
+  onClose: () => void;
+  /** Fired only after the review is APPROVED — never with raw OCR output. */
+  onLinked: (g: OcrConfirmedGuest) => void;
+}
+
+export interface OcrField {
+  value: string;
+  confidence: number;
+  lowConfidence: boolean;
+  /** WP-2/WP-3 server provenance when available. */
+  source?: 'mrz' | 'visual' | 'id-derivation' | 'manual' | string;
+  checkDigitOk?: boolean | null;
+  repaired?: boolean;
+}
+
+export interface ScanResponse {
+  documentId: number;
+  status: string;
+  requiresHumanReview: boolean;
+  extraction: {
+    documentType: string;
+    rawText: string;
+    overallConfidence: number;
+    fields: Record<string, OcrField>;
+    /** WP-2 repairs, when the server reports them. */
+    repairs?: Array<{ field: string; position?: number; from?: string; to?: string; note?: string }>;
+  };
+  duplicateGuest: { id: number; guest_code: string; full_name_ar: string; full_name?: string; id_number: string } | null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Egyptian national ID — deterministic derivation from the 14 digits */
+/* C YYMMDD GG SSSS X — century 2=19xx / 3=20xx, digits 8-9 governorate, */
+/* digit 13 odd=male / even=female. No checksum is attempted: the      */
+/* official algorithm is unpublished (see audit §3.4).                */
+/* ------------------------------------------------------------------ */
+
+const EGYPT_GOVERNORATES = new Set([
+  '01', '02', '03', '04', '11', '12', '13', '14', '15', '16', '17', '18', '19',
+  '21', '22', '23', '24', '25', '26', '27', '28', '29', '31', '32', '33', '34', '35', '88'
+]);
+
+export function deriveEgyptianId(idNumber: string): { dob: string; gender: 'male' | 'female'; governorate: string } | null {
+  const d = (idNumber || '').trim();
+  if (!/^[23]\d{13}$/.test(d)) return null;
+  const century = d[0] === '2' ? 1900 : 2000;
+  const yy = Number(d.slice(1, 3));
+  const mm = Number(d.slice(3, 5));
+  const dd = Number(d.slice(5, 7));
+  const gov = d.slice(7, 9);
+  if (!EGYPT_GOVERNORATES.has(gov)) return null;
+  const date = new Date(century + yy, mm - 1, dd);
+  if (date.getFullYear() !== century + yy || date.getMonth() !== mm - 1 || date.getDate() !== dd) return null;
+  return {
+    dob: `${century + yy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`,
+    gender: Number(d[12]) % 2 === 1 ? 'male' : 'female',
+    governorate: gov
+  };
+}
+
+function hasArabic(s: string): boolean {
+  return /[\u0600-\u06FF]/.test(s || '');
+}
+
+function isBareCountryCode(s: string): boolean {
+  return /^[A-Z]{3}$/.test((s || '').trim());
+}
+
+/* ------------------------------------------------------------------ */
+/* Client-side downscale before upload: max dimension ~2000px, JPEG    */
+/* ~0.85 via canvas — keeps weak devices and slow networks usable.    */
+/* ------------------------------------------------------------------ */
+
+export async function downscaleForOcr(file: File): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
+  const MAX = 2000;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    if (scale >= 1) {
+      // Already small enough — still re-encode as JPEG so the server
+      // always receives a predictable image format.
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) { bmp.close(); return { blob: file, width: w, height: h, downscaled: false }; }
+      ctx.drawImage(bmp, 0, 0, w, h);
+      bmp.close();
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+      return { blob: blob || file, width: w, height: h, downscaled: false };
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { bmp.close(); return { blob: file, width: bmp.width, height: bmp.height, downscaled: false }; }
+    ctx.drawImage(bmp, 0, 0, w, h);
+    bmp.close();
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+    return { blob: blob || file, width: w, height: h, downscaled: true };
+  } catch {
+    return { blob: file, width: 0, height: 0, downscaled: false };
+  }
+}
+
+type FieldState = 'verified' | 'check' | 'missing';
+
+interface ReviewFieldDef {
+  key: string;
+  labelAr: string;
+  labelEn: string;
+  /** Required: approve is disabled while empty. */
+  required?: boolean;
+  /** Optional: may stay empty and still approve. */
+  optional?: boolean;
+  inputType?: string;
+}
+
+const REVIEW_FIELDS: ReviewFieldDef[] = [
+  { key: 'fullNameAr', labelAr: 'الاسم الكامل (عربي)', labelEn: 'Full name (Arabic)' },
+  { key: 'fullName', labelAr: 'الاسم الكامل (لاتيني)', labelEn: 'Full name (Latin)' },
+  { key: 'idNumber', labelAr: 'رقم الهوية / الجواز', labelEn: 'ID / Passport number', required: true },
+  { key: 'nationality', labelAr: 'الجنسية', labelEn: 'Nationality' },
+  { key: 'dateOfBirth', labelAr: 'تاريخ الميلاد', labelEn: 'Date of birth', inputType: 'date' },
+  { key: 'issueDate', labelAr: 'تاريخ الإصدار', labelEn: 'Issue date', inputType: 'date', optional: true },
+  { key: 'expiryDate', labelAr: 'تاريخ الانتهاء', labelEn: 'Expiry date', inputType: 'date', optional: true },
+  { key: 'gender', labelAr: 'النوع', labelEn: 'Gender', optional: true },
+  { key: 'address', labelAr: 'العنوان', labelEn: 'Address', optional: true },
+  { key: 'phone', labelAr: 'الهاتف', labelEn: 'Phone', optional: true }
+];
+
+const STATE_META: Record<FieldState, { labelAr: string; labelEn: string; badge: string; ring: string }> = {
+  verified: {
+    labelAr: 'مؤكد', labelEn: 'Verified',
+    badge: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300',
+    ring: 'border-emerald-400 bg-emerald-50/50 dark:bg-emerald-950/20'
+  },
+  check: {
+    labelAr: 'راجِع', labelEn: 'Check',
+    badge: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+    ring: 'border-amber-400 bg-amber-50/60 dark:bg-amber-950/30'
+  },
+  missing: {
+    labelAr: 'ناقص', labelEn: 'Missing',
+    badge: 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300',
+    ring: 'border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800/50'
+  }
+};
+
+const SOURCE_LABEL: Record<string, { ar: string; en: string }> = {
+  mrz: { ar: 'المصدر: شريط MRZ', en: 'Source: MRZ strip' },
+  visual: { ar: 'المصدر: المنطقة المرئية', en: 'Source: visual zone' },
+  'id-derivation': { ar: 'المصدر: مشتق من الرقم القومي', en: 'Source: derived from national ID' },
+  manual: { ar: 'المصدر: إدخال يدوي', en: 'Source: manual entry' },
+  server: { ar: 'المصدر: قراءة الخادم', en: 'Source: server OCR' }
+};
+
+export const OcrScanModal: React.FC<OcrScanModalProps> = ({
+  open, lang, user, bookingId, guestId, existingDoc, onClose, onLinked
+}) => {
+  const ar = lang === 'ar';
+  // Callers that already hold the session pass it; otherwise resolve it here
+  // (precedent: AccountingPage / HousekeepingPage fetch /api/auth/me).
+  const [meUser, setMeUser] = useState<UserSession | null>(null);
+  useEffect(() => {
+    if (!open || user) return;
+    apiFetch<{ user: UserSession }>('/api/auth/me').then((d) => setMeUser(d.user)).catch(() => {});
+  }, [open, user]);
+  const effectiveUser = user || meUser;
+  const canApprove = !!effectiveUser?.permissions.includes('ocr.approve');
+  const canScan = effectiveUser ? effectiveUser.permissions.includes('ocr.scan') : true; // server enforces; resolved by the time a scan runs
+
+  const [step, setStep] = useState<'pick' | 'scanning' | 'review' | 'done'>('pick');
+  const [templateId, setTemplateId] = useState<OcrTemplateId>('EGY_ID_FRONT');
+  const [languageHint, setLanguageHint] = useState<string>('auto');
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [scanStage, setScanStage] = useState('');
+  const [elapsed, setElapsed] = useState(0);
+  const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [linkChoice, setLinkChoice] = useState<'link' | 'new'>('link');
+  const [rejectReason, setRejectReason] = useState('');
+  const [showReject, setShowReject] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [approvedGuestId, setApprovedGuestId] = useState<number | undefined>(undefined);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const elapsedTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const template = OCR_TEMPLATES.find((t) => t.id === templateId) || OCR_TEMPLATES[0];
+
+  /* Reset on open; re-opening an existing pending document goes straight to review. */
+  useEffect(() => {
+    if (!open) return;
+    setMsg('');
+    setShowReject(false);
+    setRejectReason('');
+    setTouched({});
+    setApprovedGuestId(undefined);
+    if (existingDoc) {
+      setScanResult({ documentId: existingDoc.documentId, status: 'PENDING_REVIEW', requiresHumanReview: true, extraction: existingDoc.extraction, duplicateGuest: existingDoc.duplicateGuest || null });
+      setForm(buildFormFromExtraction(existingDoc.extraction));
+      setLinkChoice(existingDoc.duplicateGuest ? 'link' : 'new');
+      setStep('review');
+      setPreviewUrl('');
+      setFile(null);
+    } else {
+      setStep('pick');
+      setScanResult(null);
+      setForm({});
+      setFile(null);
+      setPreviewUrl('');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  /* Revoke preview object URLs — the old page leaked them. */
+  useEffect(() => {
+    return () => { if (previewUrl) URL.revokeObjectURL(previewUrl); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (step === 'scanning') {
+      const started = Date.now();
+      elapsedTimer.current = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 500);
+      return () => { if (elapsedTimer.current) clearInterval(elapsedTimer.current); };
+    }
+    return undefined;
+  }, [step]);
+
+  if (!open) return null;
+
+  const setField = (key: string, value: string) => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+    setTouched((prev) => ({ ...prev, [key]: true }));
+  };
+
+  function buildFormFromExtraction(extraction: ScanResponse['extraction']): Record<string, string> {
+    const f = extraction.fields || {};
+    const rawName = f.fullName?.value || '';
+    // Arabic/Latin split: never put the same string in both fields.
+    const nameAr = hasArabic(rawName) ? rawName : (f.fullNameAr?.value || '');
+    const nameLat = hasArabic(rawName) ? (f.fullNameLat?.value || '') : rawName;
+    const idNum = f.idNumber?.value || '';
+    const derived = deriveEgyptianId(idNum);
+    return {
+      fullNameAr: nameAr,
+      fullName: nameLat,
+      idNumber: idNum,
+      nationality: f.nationality?.value || '',
+      dateOfBirth: f.dateOfBirth?.value || derived?.dob || '',
+      issueDate: f.issueDate?.value || '',
+      expiryDate: f.expiryDate?.value || '',
+      gender: f.gender?.value || derived?.gender || '',
+      address: f.address?.value || '',
+      phone: f.phone?.value || '',
+      spouseFullName: f.spouseFullName?.value || '',
+      spouseIdNumber: f.spouseIdNumber?.value || ''
+    };
+  }
+
+  const onFileSelect = (f: File | null) => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setFile(f);
+    setPreviewUrl(f ? URL.createObjectURL(f) : '');
+    setMsg('');
+  };
+
+  const handleScan = async () => {
+    if (!file) return;
+    setMsg('');
+    setScanning(true);
+    try {
+      setScanStage(ar ? 'جارٍ تحضير الصورة (تصغير قبل الرفع)…' : 'Preparing image (downsizing before upload)…');
+      const { blob } = await downscaleForOcr(file);
+      const fd = new FormData();
+      fd.append('image', blob, 'scan.jpg');
+      fd.append('documentType', template.documentType);
+      fd.append('templateId', template.id);
+      fd.append('documentSide', template.side);
+      fd.append('languageHint', languageHint === 'auto' ? template.languageHint : languageHint);
+      if (bookingId) fd.append('bookingId', String(bookingId));
+      if (guestId) fd.append('guestId', String(guestId));
+      setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
+      await new Promise((r) => setTimeout(r, 150));
+      setScanStage(ar ? 'جارٍ قراءة النص على الخادم…' : 'Reading text on the server…');
+      const res = await apiFetch<ScanResponse>('/api/ocr/scan', { method: 'POST', body: fd });
+      setScanResult(res);
+      setForm(buildFormFromExtraction(res.extraction));
+      setLinkChoice(res.duplicateGuest ? 'link' : 'new');
+      setStep('review');
+    } catch (err) {
+      setMsg((err as Error).message || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const setScanning = (v: boolean) => {
+    if (v) { setStep('scanning'); setElapsed(0); }
+  };
+
+  /* ---- WP-7 field states ---- */
+  const fieldState = (key: string): FieldState => {
+    const value = (form[key] || '').trim();
+    if (!value) return 'missing';
+    const extractionField = scanResult?.extraction.fields?.[key]
+      || (key === 'fullNameAr' ? scanResult?.extraction.fields?.fullName : undefined)
+      || (key === 'fullName' ? scanResult?.extraction.fields?.fullName : undefined);
+    // Server-verified: MRZ check digit passed, or an explicit repair-free server flag.
+    if (extractionField?.checkDigitOk === true) return 'verified';
+    if (extractionField?.source === 'mrz' && !extractionField.lowConfidence) return 'verified';
+    // Manual entry by the receptionist counts as confirmed by a human.
+    if (touched[key] && !extractionField?.value) return 'verified';
+    if (touched[key] && extractionField && extractionField.value !== value) return 'verified';
+    if (key === 'idNumber') {
+      const derived = deriveEgyptianId(value);
+      if (derived) return 'verified';
+      if (/^[A-Z]{1,2}\d{6,9}$/.test(value) && (extractionField?.confidence || 0) >= 75) return 'verified';
+      return 'check';
+    }
+    if (key === 'dateOfBirth') {
+      const derived = deriveEgyptianId(form.idNumber || '');
+      if (derived && derived.dob === value) return 'verified';
+      if (derived && derived.dob !== value) return 'check';
+      if ((extractionField?.confidence || 0) >= 85) return 'verified';
+      return 'check';
+    }
+    if (key === 'nationality' && isBareCountryCode(value)) return 'check';
+    if ((extractionField?.confidence || 0) >= 85 && !extractionField?.lowConfidence) return 'verified';
+    if ((extractionField?.confidence || 0) >= 75 && !extractionField?.lowConfidence) return 'check';
+    return 'check';
+  };
+
+  const fieldSource = (key: string): string => {
+    const extractionField = scanResult?.extraction.fields?.[key]
+      || (key === 'fullNameAr' || key === 'fullName' ? scanResult?.extraction.fields?.fullName : undefined);
+    if (touched[key]) return 'manual';
+    if (extractionField?.source) return extractionField.source;
+    if (key === 'dateOfBirth' || key === 'gender') {
+      const derived = deriveEgyptianId(form.idNumber || '');
+      if (derived) return 'id-derivation';
+    }
+    if (key === 'fullName' && scanResult?.extraction.documentType === 'PASSPORT') return 'mrz';
+    if (key === 'idNumber' && scanResult?.extraction.documentType === 'PASSPORT') return 'mrz';
+    return 'visual';
+  };
+
+  const fieldNote = (key: string): string => {
+    const state = fieldState(key);
+    const extractionField = scanResult?.extraction.fields?.[key];
+    if (extractionField?.repaired) return ar ? 'تم إصلاح حرف أثناء القراءة — يرجى التأكيد' : 'A character was repaired during reading — please confirm';
+    if (key === 'dateOfBirth') {
+      const derived = deriveEgyptianId(form.idNumber || '');
+      if (derived && derived.dob !== (form.dateOfBirth || '').trim()) {
+        return ar ? `التاريخ المشتق من الرقم القومي هو ${derived.dob} — يختلف عن المطبوع` : `Date derived from the national ID is ${derived.dob} — differs from the printed one`;
+      }
+    }
+    if (key === 'nationality' && isBareCountryCode(form.nationality || '')) {
+      return ar ? 'رمز دولة من MRZ — تأكد من الاسم الكامل للجنسية' : 'Country code from MRZ — confirm the full nationality name';
+    }
+    if (state === 'missing') return ar ? 'لم يُعثر عليه في المستند — اكتبه يدوياً' : 'Not found on the document — type it manually';
+    if (state === 'check') return ar ? 'ثقة منخفضة أو يحتاج تأكيداً' : 'Low confidence or needs confirmation';
+    return '';
+  };
+
+  const nameMissing = !(form.fullName || '').trim() && !(form.fullNameAr || '').trim();
+  const idMissing = !(form.idNumber || '').trim();
+  const missingRequired: string[] = [];
+  if (nameMissing) missingRequired.push(ar ? 'الاسم الكامل' : 'Full name');
+  if (idMissing) missingRequired.push(ar ? 'رقم الهوية / الجواز' : 'ID / Passport number');
+  const canSubmitReview = missingRequired.length === 0;
+
+  const handleReview = async (decision: 'APPROVE' | 'REJECT') => {
+    if (!scanResult) return;
+    setMsg('');
+    setBusy(true);
+    try {
+      const correctedFields = {
+        fullName: (form.fullName || '').trim(),
+        fullNameAr: (form.fullNameAr || '').trim(),
+        idNumber: (form.idNumber || '').trim(),
+        nationality: (form.nationality || '').trim(),
+        dateOfBirth: (form.dateOfBirth || '').trim(),
+        issueDate: (form.issueDate || '').trim(),
+        expiryDate: (form.expiryDate || '').trim(),
+        gender: (form.gender || '').trim(),
+        address: (form.address || '').trim(),
+        phone: (form.phone || '').trim(),
+        documentType: scanResult.extraction.fields?.documentType?.value || template.documentType,
+        spouseFullName: (form.spouseFullName || '').trim(),
+        spouseIdNumber: (form.spouseIdNumber || '').trim()
+      };
+      const res = await apiFetch<{ status: string; guestId?: number }>(
+        `/api/ocr/documents/${scanResult.documentId}/review`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            correctedFields,
+            linkGuestId: decision === 'APPROVE' && linkChoice === 'link'
+              ? (scanResult.duplicateGuest?.id || guestId || null)
+              : null,
+            bookingId: bookingId || null,
+            notes: decision === 'REJECT' ? (rejectReason || 'Rejected by reviewer') : ''
+          })
+        }
+      );
+      if (decision === 'REJECT') {
+        setStep('done');
+        return;
+      }
+      const linked: OcrConfirmedGuest = {
+        guestId: res.guestId,
+        fullName: correctedFields.fullName,
+        fullNameAr: correctedFields.fullNameAr,
+        idNumber: correctedFields.idNumber,
+        nationality: correctedFields.nationality,
+        dateOfBirth: correctedFields.dateOfBirth,
+        issueDate: correctedFields.issueDate,
+        expiryDate: correctedFields.expiryDate,
+        gender: correctedFields.gender,
+        address: correctedFields.address,
+        phone: correctedFields.phone,
+        documentType: correctedFields.documentType,
+        documentId: scanResult.documentId,
+        spouseFullName: correctedFields.spouseFullName || undefined,
+        spouseIdNumber: correctedFields.spouseIdNumber || undefined
+      };
+      setApprovedGuestId(res.guestId);
+      setStep('done');
+      onLinked(linked);
+    } catch (err) {
+      setMsg((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const repairs = scanResult?.extraction.repairs || [];
+  const overall = scanResult?.extraction.overallConfidence ?? 0;
+  const isMarriage = templateId === 'MARRIAGE_CERT';
+
+  return (
+    <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-[70] flex items-center justify-center p-4">
+      <div className="bg-white dark:bg-slate-900 w-full max-w-2xl max-h-[92vh] flex flex-col shadow-2xl rounded-2xl border border-slate-200 dark:border-slate-700">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <ScanText className="w-5 h-5 text-amber-500 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="font-extrabold text-base truncate">
+                {step === 'review'
+                  ? (ar ? 'مراجعة بيانات المستند وتأكيدها' : 'Review & confirm document data')
+                  : (ar ? 'مسح بطاقة / جواز سفر (OCR)' : 'Scan ID / Passport (OCR)')}
+              </h3>
+              <div className="text-[11px] text-slate-500">
+                {step === 'review'
+                  ? (ar ? 'لا تُعتمد أي بيانات تلقائياً — راجع كل حقل قبل الحفظ' : 'Nothing is saved automatically — review every field before saving')
+                  : template.labelAr}
+              </div>
+            </div>
+          </div>
+          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0" aria-label={ar ? 'إغلاق' : 'Close'}>
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4 text-xs overflow-y-auto">
+          {msg && <div className="p-3 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 font-semibold">{msg}</div>}
+
+          {/* ============ STEP 1: pick document + capture ============ */}
+          {step === 'pick' && (
+            <>
+              {!canScan && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                  {ar ? 'لا تملك صلاحية مسح المستندات (ocr.scan).' : 'You do not have permission to scan documents (ocr.scan).'}
+                </div>
+              )}
+              <div>
+                <label className="font-bold block mb-1.5">{ar ? 'نوع المستند' : 'Document type'}</label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {OCR_TEMPLATES.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setTemplateId(t.id)}
+                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${templateId === t.id ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 ring-1 ring-amber-500/40' : 'border-slate-200 dark:border-slate-700 hover:border-amber-300'}`}
+                    >
+                      <div className="font-bold">{ar ? t.labelAr : t.labelEn}</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{t.documentType}{t.side !== 'single' ? ` • ${t.side === 'front' ? (ar ? 'وجه' : 'front') : (ar ? 'ظهر' : 'back')}` : ''}</div>
+                    </button>
+                  ))}
+                </div>
+                {template.noteAr && (
+                  <div className="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                    {ar ? template.noteAr : template.noteEn}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="font-bold block mb-1.5">{ar ? 'لغة القراءة (تلميح للخادم)' : 'Reading language (hint to the server)'}</label>
+                <select value={languageHint} onChange={(e) => setLanguageHint(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800">
+                  {LANGUAGE_HINTS.map((h) => (
+                    <option key={h.id} value={h.id}>{ar ? h.labelAr : h.labelEn}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3 py-2 rounded-lg border border-dashed border-slate-400 flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer font-bold"
+                >
+                  <Upload className="w-4 h-4 text-amber-500" />
+                  {file ? file.name : (ar ? 'اختر صورة المستند' : 'Choose document image')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer font-bold"
+                >
+                  <Camera className="w-4 h-4 text-blue-500" />
+                  {ar ? 'التقاط بالكاميرا (موبايل)' : 'Mobile camera'}
+                </button>
+                <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => onFileSelect(e.target.files?.[0] || null)} />
+                <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => onFileSelect(e.target.files?.[0] || null)} />
+              </div>
+
+              {previewUrl && (
+                <div>
+                  <img src={previewUrl} alt="Document preview" className="w-full max-h-64 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
+                  <div className="text-[11px] text-slate-500 mt-1 font-semibold">
+                    {ar ? 'سيتم تصغير الصورة إلى حد أقصى 2000 بكسل (JPEG ‏0.85) قبل الرفع لتسريع القراءة.' : 'The image is downsized to max 2000px (JPEG 0.85) before upload for faster reading.'}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  onClick={handleScan}
+                  disabled={!file || !canScan}
+                  className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {ar ? 'استخراج البيانات بالـ OCR' : 'Extract via OCR'}
+                </button>
+                <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
+                  {ar ? 'إلغاء' : 'Cancel'}
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* ============ STEP 2: scanning progress ============ */}
+          {step === 'scanning' && (
+            <div className="py-8 flex flex-col items-center gap-3 text-center">
+              <Loader2 className="w-8 h-8 text-amber-500 animate-spin" />
+              <div className="font-bold text-sm">{scanStage}</div>
+              <div className="w-full max-w-sm h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                <div className="h-full bg-amber-500 rounded-full animate-pulse" style={{ width: '70%' }} />
+              </div>
+              <div className="text-slate-500 font-semibold">
+                {ar ? `مرّ ${elapsed} ثانية — تتم القراءة على الخادم، لا تغلق النافذة` : `${elapsed}s elapsed — reading runs on the server, keep this window open`}
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {ar ? 'نوع المستند: ' : 'Document type: '}{ar ? template.labelAr : template.labelEn}
+              </div>
+            </div>
+          )}
+
+          {/* ============ STEP 3: WP-7 review / confirm ============ */}
+          {step === 'review' && scanResult && (
+            <>
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-300 flex items-center gap-2 font-semibold">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  {ar
+                    ? 'سياسة الأمان: بيانات OCR لا تُعتمد تلقائياً. راجع كل حقل — الأخضر مؤكد، الكهرماني يحتاج تأكيداً، الرمادي ناقص ويجب كتابته.'
+                    : 'Security policy: OCR data is never auto-approved. Review every field — green is verified, amber needs checking, grey is missing and must be typed.'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">
+                  {ar ? 'متوسط الثقة: ' : 'Confidence: '}{overall}%
+                </span>
+                <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">
+                  {ar ? 'المستند #' : 'Document #'}{scanResult.documentId}
+                </span>
+                <span className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
+                  {ar ? 'بانتظار المراجعة' : 'Pending review'}
+                </span>
+              </div>
+
+              {repairs.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 text-amber-900 dark:text-amber-200 space-y-1">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    {ar ? 'تم إصلاح أحرف أثناء القراءة — راجعها قبل الاعتماد:' : 'Characters were repaired during reading — check them before approving:'}
+                  </div>
+                  {repairs.map((r, i) => (
+                    <div key={i} className="font-mono text-[11px]">
+                      {r.field}: {ar ? 'من' : 'from'} “{r.from}” {ar ? 'إلى' : 'to'} “{r.to}”{r.note ? ` — ${r.note}` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {scanResult.duplicateGuest && (
+                <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 text-blue-900 dark:text-blue-200 space-y-2">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    {ar
+                      ? `يوجد ملف نزيل مطابق برقم الهوية (${scanResult.duplicateGuest.guest_code} — ${scanResult.duplicateGuest.full_name_ar || scanResult.duplicateGuest.full_name})`
+                      : `A matching guest profile exists (${scanResult.duplicateGuest.guest_code} — ${scanResult.duplicateGuest.full_name_ar || scanResult.duplicateGuest.full_name})`}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <label className="flex items-center gap-1.5 cursor-pointer font-semibold">
+                      <input type="radio" checked={linkChoice === 'link'} onChange={() => setLinkChoice('link')} />
+                      {ar ? 'ربط البيانات بهذا الملف (منع التكرار)' : 'Link to this profile (avoid duplication)'}
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer font-semibold">
+                      <input type="radio" checked={linkChoice === 'new'} onChange={() => setLinkChoice('new')} />
+                      {ar ? 'إنشاء ملف نزيل جديد' : 'Create a new guest profile'}
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {previewUrl && (
+                <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {REVIEW_FIELDS.map((def) => {
+                  const state = fieldState(def.key);
+                  const meta = STATE_META[state];
+                  const src = SOURCE_LABEL[fieldSource(def.key)] || SOURCE_LABEL.server;
+                  const note = fieldNote(def.key);
+                  return (
+                    <div key={def.key} className={def.key === 'address' ? 'sm:col-span-2' : ''}>
+                      <div className="flex justify-between items-center mb-1 gap-2">
+                        <label className="font-bold">
+                          {ar ? def.labelAr : def.labelEn}
+                          {def.required && <span className="text-rose-600"> *</span>}
+                        </label>
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${meta.badge}`}>
+                          {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
+                          {ar ? meta.labelAr : meta.labelEn}
+                        </span>
+                      </div>
+                      {def.key === 'gender' ? (
+                        <select
+                          value={form.gender || ''}
+                          onChange={(e) => setField('gender', e.target.value)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
+                        >
+                          <option value="">{ar ? '— غير محدد —' : '— unspecified —'}</option>
+                          <option value="male">{ar ? 'ذكر' : 'Male'}</option>
+                          <option value="female">{ar ? 'أنثى' : 'Female'}</option>
+                        </select>
+                      ) : (
+                        <input
+                          type={def.inputType || 'text'}
+                          value={form[def.key] || ''}
+                          onChange={(e) => setField(def.key, e.target.value)}
+                          dir={def.key === 'fullNameAr' ? 'rtl' : undefined}
+                          placeholder={state === 'missing' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
+                        />
+                      )}
+                      <div className="text-[10px] text-slate-500 mt-0.5 font-semibold">
+                        {ar ? src.ar : src.en}
+                        {note ? ` • ${note}` : ''}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {isMarriage && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-3">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-amber-500" />
+                    {ar ? 'الشخص الثاني — الزوجة (قسيمة الزواج مستند لشخصين)' : 'Second person — wife (a marriage certificate covers two people)'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'اسم الزوجة' : 'Wife full name'}</label>
+                      <input
+                        type="text"
+                        value={form.spouseFullName || ''}
+                        onChange={(e) => setField('spouseFullName', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'}</label>
+                      <input
+                        type="text"
+                        value={form.spouseIdNumber || ''}
+                        onChange={(e) => setField('spouseIdNumber', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {!canSubmitReview && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                  {ar ? `لا يمكن الاعتماد قبل إكمال الحقول المطلوبة: ${missingRequired.join('، ')}` : `Cannot approve until required fields are complete: ${missingRequired.join(', ')}`}
+                </div>
+              )}
+
+              {canApprove ? (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    onClick={() => handleReview('APPROVE')}
+                    disabled={!canSubmitReview || busy}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" /> {ar ? 'اعتماد وربط بملف النزيل' : 'Approve & link guest'}
+                  </button>
+                  <button
+                    onClick={() => setShowReject((v) => !v)}
+                    className="px-4 py-2 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
+                  >
+                    {ar ? 'رفض القراءة' : 'Reject scan'}
+                  </button>
+                  <button
+                    onClick={() => { setStep('pick'); setScanResult(null); }}
+                    className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" /> {ar ? 'إعادة المسح' : 'Re-scan'}
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-600 dark:text-slate-300">
+                  {ar
+                    ? 'تم حفظ المستند بانتظار مراجعة واعتماد المشرف المختص (صلاحية ocr.approve). أغلق النافذة وسيظهر المستند في قائمة مستندات OCR للمراجعة.'
+                    : 'The document is saved pending supervisor review (ocr.approve permission). Close this window — it will appear in the OCR documents list for review.'}
+                </div>
+              )}
+
+              {showReject && canApprove && (
+                <div className="rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/30 p-3 space-y-2">
+                  <label className="font-bold block">{ar ? 'سبب الرفض' : 'Rejection reason'}</label>
+                  <input
+                    type="text"
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    placeholder={ar ? 'مثال: الصورة غير واضحة / بيانات خاطئة…' : 'e.g. blurry photo / wrong data…'}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs bg-white dark:bg-slate-800"
+                  />
+                  <button
+                    onClick={() => handleReview('REJECT')}
+                    disabled={busy}
+                    className="px-4 py-2 rounded-lg bg-rose-700 text-white font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" /> {ar ? 'تأكيد الرفض' : 'Confirm rejection'}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ============ STEP 4: done ============ */}
+          {step === 'done' && (
+            <div className="py-8 flex flex-col items-center gap-3 text-center">
+              <CheckCircle2 className="w-10 h-10 text-emerald-500" />
+              <div className="font-extrabold text-sm">
+                {approvedGuestId
+                  ? (ar ? `تم اعتماد المستند وربطه بملف النزيل #${approvedGuestId}` : `Document approved and linked to guest #${approvedGuestId}`)
+                  : (ar ? 'تم رفض قراءة المستند' : 'Document scan rejected')}
+              </div>
+              <div className="text-slate-500 font-semibold flex items-center gap-1.5">
+                <User className="w-4 h-4" />
+                {approvedGuestId
+                  ? (ar ? 'تمت تعبئة بيانات النزيل من القيم المؤكدة فقط — وليس من نص OCR الخام.' : 'Guest data was filled from confirmed values only — never from raw OCR text.')
+                  : (ar ? 'يمكن حذف المستند المرفوض من قائمة مستندات OCR.' : 'The rejected document can be deleted from the OCR documents list.')}
+              </div>
+              <button onClick={onClose} className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
+                {ar ? 'إغلاق' : 'Close'}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
