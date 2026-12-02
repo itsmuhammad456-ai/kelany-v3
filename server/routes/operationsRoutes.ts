@@ -9,6 +9,7 @@ import { getBaseCurrency, getStoredRate, storedRateOrNull, sumInBaseCurrency } f
 import { recordStockMovement } from '../services/inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 
 export const opsRouter = Router();
@@ -2977,6 +2978,27 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
       descriptionAr: `إغلاق وردية بوفيه — المتوقع ${expected} (افتتاحية ${shift.opening_cash} + مبيعات نقدية ${roundMoney(Number(direct.t || 0) + Number(staffCash.t || 0))} + تحصيل آجل ${roundMoney(Number(creditCash.t || 0))} − مشتريات خارجية ${roundMoney(Number(externalOut.t || 0))} − تسويات ${roundMoney(Number(settlementsOut.t || 0))}) — المعدود ${counted} — الفرق ${difference >= 0 ? `زيادة ${difference}` : `عجز ${-difference}`}`,
       userId: req.user!.id
     });
+    // Cash shortage on shift close (error): counted cash ≠ expected
+    // cash. Amounts are in the hotel base currency — the shift drawer
+    // is base-currency cash.
+    if (difference !== 0) {
+      const baseCurrency = getBaseCurrency(db, pid);
+      emitNotification(db, {
+        propertyId: pid,
+        type: 'CASH_SHORTAGE',
+        severity: 'error',
+        audience: { roleCodes: ['HOTEL_MANAGER', 'TREASURER', 'ACCOUNTING_MANAGER'] },
+        titleAr: difference < 0 ? `عجز نقدية وردية بوفيه — ${roundMoney(-difference)} ${baseCurrency}` : `زيادة نقدية وردية بوفيه — ${roundMoney(difference)} ${baseCurrency}`,
+        titleEn: difference < 0 ? `Buffet shift cash shortage — ${roundMoney(-difference)} ${baseCurrency}` : `Buffet shift cash overage — ${roundMoney(difference)} ${baseCurrency}`,
+        bodyAr: `وردية البوفيه ${shift.id}: المتوقع ${expected} ${baseCurrency} — المعدود ${counted} ${baseCurrency} — الفرق ${difference} ${baseCurrency} — أغلقها ${req.user!.fullName}`,
+        bodyEn: `Buffet shift ${shift.id}: expected ${expected} ${baseCurrency} — counted ${counted} ${baseCurrency} — difference ${difference} ${baseCurrency} — closed by ${req.user!.fullName}`,
+        linkRoute: '/cash',
+        entityType: 'FB_SHIFT',
+        entityId: shift.id,
+        data: { shiftId: shift.id, expectedCash: expected, countedCash: counted, difference, currency: baseCurrency },
+        dedupKey: `CASH_SHORTAGE:FB_SHIFT:${shift.id}`
+      });
+    }
     return { ok: true, shiftId: shift.id, openingCash: shift.opening_cash, cashSales: roundMoney(Number(direct.t || 0) + Number(staffCash.t || 0)), creditCash: roundMoney(Number(creditCash.t || 0)), externalPurchases: roundMoney(Number(externalOut.t || 0)), settlementsOut: roundMoney(Number(settlementsOut.t || 0)), expectedCash: expected, countedCash: counted, difference };
   });
   res.json(out);
