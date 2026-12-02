@@ -10,7 +10,7 @@ import { downloadCsv } from '../lib/csv';
 // A cash box is a GROUP of containers. Each container has its own
 // kind (cash / InstaPay / wallet / Fawry / bank / other), currency
 // and balance. A shared container (e.g. one InstaPay wallet used by
-// the hotel, laundry and buffet boxes) is ONE row with ONE balance —
+// the front-desk, buffet and tours boxes) is ONE row with ONE balance —
 // it shows under every linked box but is counted EXACTLY ONCE in
 // totals. Currencies are never mixed: totals are shown per currency
 // (EGP total, USD total, EUR total separately) plus a base-converted
@@ -906,8 +906,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 // Card total = the box's own total from its containers'
                 // portions (same logic as the box popup's detailBoxTotals:
                 // per-currency totals, plus the base total when
-                // multi-currency). CB-MAIN's card shows its own 100,000 —
-                // its popup hero is the one that shows the grand total.
+                // multi-currency). CB-MAIN's card shows its own 480,000
+                // (fresh 024 seed) — its popup hero is the one that shows
+                // the grand total (503,000).
                 const bt = totals?.by_box.find((x) => x.box_id === b.id);
                 const typeLabel = b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box');
                 return (
