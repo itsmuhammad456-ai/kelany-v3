@@ -1586,6 +1586,8 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         containerId: (req.body as Record<string, unknown>)?.containerId,
         cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
         paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
+        gatewayReference: String((req.body as Record<string, unknown>)?.gatewayReference || ''),
+        proofPhotoPath: String((req.body as Record<string, unknown>)?.proofPhotoPath || ''),
         notes: `دفع طلب بوفيه ${order.order_number} — حجز ${order.booking_number}`,
         posOrderId: orderId
       },
@@ -1707,6 +1709,8 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
         cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
         paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
         direction: 'REFUND',
+        gatewayReference: String((req.body as Record<string, unknown>)?.gatewayReference || ''),
+        proofPhotoPath: String((req.body as Record<string, unknown>)?.proofPhotoPath || ''),
         notes: `استرداد جزئي لطلب البوفيه ${order.order_number}${order.booking_number ? ` — حجز ${order.booking_number}` : ''} — السبب: ${reason}`,
         posOrderId: orderId
       },
@@ -1870,6 +1874,8 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
           containerId: (req.body as Record<string, unknown>)?.containerId,
           cashBoxId: fbBoxId ?? (req.body as Record<string, unknown>)?.cashBoxId,
           paymentMethod: String((req.body as Record<string, unknown>)?.paymentMethod || 'CASH'),
+          gatewayReference: String((req.body as Record<string, unknown>)?.gatewayReference || ''),
+          proofPhotoPath: String((req.body as Record<string, unknown>)?.proofPhotoPath || ''),
           notes: `دفع بطاقة بوفيه ${booking.booking_number} — طلب ${o.order_number}`,
           posOrderId: o.id
         },
