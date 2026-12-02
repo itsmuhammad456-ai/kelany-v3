@@ -2217,6 +2217,43 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       409
     );
   }
+  // P2-1 — FIFO override: the cashier may name which orders a payment
+  // covers (guest disputes one order, pays the others). When
+  // `allocations` is given it must list open orders of this card, each
+  // amount within that order's remaining, and sum exactly to `amount`.
+  // Omitted → the old FIFO behaviour (oldest first).
+  const rawAlloc = (req.body as Record<string, unknown>)?.allocations;
+  let chosenAlloc: Array<{ id: number; order_number: string; remaining: number; amount: number }> | null = null;
+  if (rawAlloc !== undefined && rawAlloc !== null) {
+    if (!Array.isArray(rawAlloc) || rawAlloc.length === 0) {
+      throw new ReservationError('INVALID_ALLOCATIONS', 'التوزيع المحدد غير صالح', 400);
+    }
+    const byId = new Map(withRemaining.map((o) => [o.id, o]));
+    const seen = new Set<number>();
+    let sum = 0;
+    chosenAlloc = (rawAlloc as Array<Record<string, unknown>>).map((a) => {
+      const oid = Number(a.orderId);
+      const amount = roundMoney(Number(a.amount || 0));
+      const o = byId.get(oid);
+      if (!o || seen.has(oid) || !(amount > 0) || amount > o.remaining) {
+        throw new ReservationError(
+          'INVALID_ALLOCATIONS',
+          `التوزيع غير صالح للطلب ${o ? o.order_number : oid} — المبلغ يجب أن يكون أكبر من صفر وألا يتجاوز المتبقي عليه (${o ? o.remaining : 0})`,
+          409
+        );
+      }
+      seen.add(oid);
+      sum = roundMoney(sum + amount);
+      return { id: o.id, order_number: o.order_number, remaining: o.remaining, amount };
+    });
+    if (sum !== amt) {
+      throw new ReservationError(
+        'ALLOCATIONS_MISMATCH',
+        `مجموع التوزيع المحدد (${sum}) لا يساوي مبلغ الدفع (${amt})`,
+        409
+      );
+    }
+  }
   const base = getBaseCurrency(db, pid);
   // Buffet flow (migration 023): every allocation is recorded against
   // the FB box (see the per-order pay endpoint) — the client-sent
@@ -2233,7 +2270,12 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
   const out = runIdempotent(req, res, (txDb) => {
     let left = amt;
     const allocations: Array<{ orderId: number; orderNumber: string; amount: number }> = [];
-    for (const o of withRemaining) {
+    // P2-1: a chosen allocation is honoured in the cashier's order;
+    // otherwise the classic FIFO walk over the open orders.
+    const walk = chosenAlloc
+      ? chosenAlloc.map((a) => ({ ...a, remaining: a.amount }))
+      : withRemaining;
+    for (const o of walk) {
       if (left <= 0) break;
       const alloc = roundMoney(Math.min(o.remaining, left));
       if (alloc <= 0) continue;
@@ -3238,12 +3280,72 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     pack_unit: string;
     quantity: number;
   }>;
+  // P2-7 — demand forecast for tomorrow: a quiet Tuesday and a
+  // full-house Friday must NOT produce the same purchase list.
+  // Covers = guests staying tomorrow night (adults + children on
+  // stays covering tomorrow) — one breakfast box per cover. The
+  // forecast scales the top-selling recipe item's components (the
+  // breakfast box in practice); an item whose stock won't cover
+  // tomorrow's boxes joins the purchase list even if it is above
+  // reorder level, and the target rises to cover the forecast.
+  const tomorrowDate = new Date(new Date(`${today}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
+  const stayRows = db
+    .prepare(
+      `SELECT COALESCE(SUM(adults + children), 0) AS covers, COUNT(*) AS rooms,
+              COALESCE(SUM(CASE WHEN check_in_date = ? THEN 1 ELSE 0 END), 0) AS arrivals
+       FROM stays WHERE property_id = ? AND status IN ('CONFIRMED','CHECKED_IN')
+         AND check_in_date <= ? AND check_out_date > ?`
+    )
+    .get(tomorrowDate, pid, tomorrowDate, tomorrowDate) as { covers: number; rooms: number; arrivals: number };
+  const covers = Number(stayRows.covers || 0);
+  const topRecipe = db
+    .prepare(
+      `SELECT mi.id, mi.name_ar FROM menu_items mi
+       JOIN pos_order_lines pol ON pol.menu_item_id = mi.id
+       JOIN pos_orders po ON po.id = pol.pos_order_id
+       WHERE mi.property_id = ? AND mi.item_type = 'RECIPE' AND po.property_id = ?
+         AND date(po.created_at) >= date('now', '-30 days')
+       GROUP BY mi.id ORDER BY SUM(pol.quantity) DESC LIMIT 1`
+    )
+    .get(pid, pid) as { id: number; name_ar: string } | undefined;
+  const forecastByItem = new Map<number, number>();
+  if (topRecipe && covers > 0) {
+    const comps = db
+      .prepare(`SELECT ri.inventory_item_id, ri.quantity FROM recipe_ingredients ri WHERE ri.menu_item_id = ?`)
+      .all(topRecipe.id) as Array<{ inventory_item_id: number; quantity: number }>;
+    for (const c of comps) {
+      forecastByItem.set(c.inventory_item_id, roundMoney(covers * Number(c.quantity || 0)));
+    }
+  }
+  const forecast = {
+    date: tomorrowDate,
+    covers,
+    rooms: Number(stayRows.rooms || 0),
+    arrivals: Number(stayRows.arrivals || 0),
+    boxName: topRecipe ? topRecipe.name_ar : ''
+  };
   // Ready purchase list: ONE line per low item (an item low in two
   // locations still appears once) — how much to buy to reach 2× the
-  // reorder level, in packs where the item is bought so.
-  const purchaseList = [...new Map(lowStock.map((r) => [r.item_id, r])).values()].map((r) => {
+  // reorder level, in packs where the item is bought so — PLUS any
+  // item whose stock won't cover tomorrow's forecast boxes.
+  const purchaseRows = new Map(lowStock.map((r) => [r.item_id, r]));
+  for (const [itemId, fq] of forecastByItem) {
+    if (purchaseRows.has(itemId)) continue;
+    const totalQty = fbStockTotal(db, pid, itemId);
+    if (fq <= totalQty) continue;
+    const info = db
+      .prepare(`SELECT id AS item_id, sku, name_ar, uom, reorder_level, avg_cost, pack_size, pack_unit FROM inventory_items WHERE id = ? AND property_id = ?`)
+      .get(itemId, pid) as
+      | { item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string }
+      | undefined;
+    if (info) {
+      purchaseRows.set(itemId, { ...info, warehouse_id: 0, warehouse_name_ar: '', warehouse_code: '', quantity: totalQty });
+    }
+  }
+  const purchaseList = [...purchaseRows.values()].map((r) => {
     const totalQty = fbStockTotal(db, pid, r.item_id);
-    const target = r.reorder_level * 2;
+    const forecastQty = forecastByItem.get(r.item_id) || 0;
+    const target = Math.max(r.reorder_level * 2, forecastQty > 0 ? Math.ceil(forecastQty) : 0);
     const toBuy = Math.max(0, roundMoney(target - totalQty));
     const packs = r.pack_size > 1 ? Math.ceil(toBuy / r.pack_size) : 0;
     return {
@@ -3252,6 +3354,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
       target_qty: target,
       to_buy: toBuy,
       packs_to_buy: packs,
+      forecast_qty: forecastQty,
       // Estimated cost is for whole packs actually bought, not the exact
       // to-buy quantity: buying 2 packs of 24 costs 48 × avg_cost.
       est_cost: roundMoney((packs > 0 ? packs * r.pack_size : toBuy) * Number(r.avg_cost || 0))
@@ -3323,6 +3426,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     dueSplit: { guests: guestDue.due, staff: staffDue, credit: creditDue, buffetDue: roundMoney(guestDue.due + staffDue + creditDue), fxUnconvertedCurrencies: guestDue.fxUnconvertedCurrencies },
     lowStock,
     purchaseList,
+    forecast,
     bestSellers,
     leastSellers,
     profitPerItem,
@@ -3332,7 +3436,93 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   });
 });
 
+// P2-8 — QUICK PICKS: the 6 most-ordered items today, for the
+// favourites row at the top of the order grid (visual-first POS).
+// Photos are NOT stored yet — there is no Supabase Storage bucket
+// (the planned DB), so no photo column was added; the quick row is
+// the part that works today without a storage decision.
+opsRouter.get('/fb/quick-picks', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const rows = db
+    .prepare(
+      `SELECT pol.menu_item_id AS id, COALESCE(SUM(pol.quantity), 0) AS qty_today
+       FROM pos_order_lines pol JOIN pos_orders po ON po.id = pol.pos_order_id
+       WHERE po.property_id = ? AND po.payment_status != 'VOIDED' AND date(po.created_at) = date('now')
+       GROUP BY pol.menu_item_id ORDER BY qty_today DESC LIMIT 6`
+    )
+    .all(pid) as Array<{ id: number; qty_today: number }>;
+  return res.json({ picks: rows.map((r) => ({ id: Number(r.id), qtyToday: Number(r.qty_today || 0) })) });
+});
+
 // ===== MANAGER EXCEPTION REPORT (P1-7, Track 2) =====
+// P2-4 — CHECKED-OUT GUESTS WITH BUFFET BALANCE: the fraud backstop
+// for a pocketed payment — a guest who left still showing a buffet
+// balance is the signal (a missing receipt serial leaves the balance
+// due). ?from=&to= filters by scheduled check-out date, default the
+// last 30 days. Only open ROOM_CHARGE orders count; approved payments
+// reduce the balance, pending ones do not (they are shown separately).
+opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const q = req.query as Record<string, unknown>;
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(String(q.to || '')) ? String(q.to) : formatDateISO();
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(String(q.from || ''))
+    ? String(q.from)
+    : new Date(new Date(`${to}T00:00:00Z`).getTime() - 29 * 86400000).toISOString().slice(0, 10);
+  const rows = db
+    .prepare(
+      `SELECT bk.id AS booking_id, bk.booking_number,
+         COALESCE(st.actual_out, st.co_date) AS checked_out_on,
+         g.full_name_ar AS guest_name_ar, COALESCE(g.phone, '') AS phone,
+         (SELECT GROUP_CONCAT(r.room_number, '، ') FROM stays s JOIN rooms r ON r.id = s.room_id WHERE s.booking_id = bk.id AND s.property_id = ?) AS rooms,
+         COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN 1 ELSE 0 END), 0) AS open_orders,
+         COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.total_amount ELSE 0 END), 0) AS total,
+         COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.paid_amount ELSE 0 END), 0) AS paid,
+         COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.pending_amount ELSE 0 END), 0) AS pending,
+         COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.total_amount - po.paid_amount - po.pending_amount ELSE 0 END), 0) AS remaining,
+         MIN(date(po.created_at)) AS oldest_order
+       FROM bookings bk
+       JOIN guests g ON g.id = bk.primary_guest_id
+       JOIN (
+         SELECT booking_id, MAX(check_out_date) AS co_date, MAX(date(actual_check_out_at)) AS actual_out
+         FROM stays WHERE property_id = ? GROUP BY booking_id
+       ) st ON st.booking_id = bk.id
+       JOIN (
+         SELECT po2.*,
+           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po2.id AND p.property_id = ?
+             AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po2.id AND p.property_id = ?
+             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
+         FROM pos_orders po2
+         WHERE po2.property_id = ? AND po2.order_type = 'ROOM_CHARGE'
+           AND po2.payment_status != 'VOIDED' AND po2.is_archived = 0
+       ) po ON po.booking_id = bk.id
+       WHERE bk.property_id = ? AND bk.status = 'CHECKED_OUT' AND st.co_date BETWEEN ? AND ?
+       GROUP BY bk.id
+       HAVING remaining > 0
+       ORDER BY remaining DESC`
+    )
+    .all(pid, pid, pid, pid, pid, pid, from, to) as Array<{
+      booking_id: number; booking_number: string; checked_out_on: string;
+      guest_name_ar: string; phone: string; rooms: string | null; open_orders: number;
+      total: number; paid: number; pending: number; remaining: number; oldest_order: string;
+    }>;
+  const base = getBaseCurrency(db, pid);
+  return res.json({
+    from, to, currency: base,
+    guests: rows.map((r) => ({
+      bookingId: r.booking_id, bookingNumber: r.booking_number, guestNameAr: r.guest_name_ar, phone: r.phone,
+      rooms: r.rooms || '', checkedOutOn: r.checked_out_on, openOrders: Number(r.open_orders),
+      total: roundMoney(Number(r.total || 0)), paid: roundMoney(Number(r.paid || 0)),
+      pending: roundMoney(Number(r.pending || 0)), remaining: roundMoney(Number(r.remaining || 0)),
+      oldestOrder: r.oldest_order
+    })),
+    totalRemaining: roundMoney(rows.reduce((s, r) => s + Number(r.remaining || 0), 0)),
+    guestCount: rows.length
+  });
+});
+
 // The data was already logged — voids, discounts, shift differences
 // by person — but the manager had to page through the raw log to spot
 // abuse. This groups it: voids by employee (count + amount + reasons),
