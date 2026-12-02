@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { emitNotification, type NotificationType } from './notificationService.ts';
-import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postDraftJournalEntry, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
@@ -276,6 +276,24 @@ export function decideApprovalRequest(
         reason: rejectReason,
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
+    } else if (reqRow.entity_type === 'MANUAL_JOURNAL') {
+      // G4: a rejected draft stays DRAFT — it never posted, so there
+      // is nothing to reverse; the rejection itself is the audit trail.
+      const je = db
+        .prepare('SELECT entry_number FROM journal_entries WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { entry_number: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'MANUAL_JOURNAL_REJECTED',
+        entityType: 'JOURNAL_ENTRY',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: je?.entry_number || '',
+        messageAr: `تم رفض القيد اليدوي ${je?.entry_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — بقي مسودة ولم يُرحَّل — السبب: ${rejectReason}`,
+        reason: rejectReason,
+        after: { status: 'DRAFT', amount: reqRow.amount }
+      });
     }
 
     writeAuditLog(db, {
@@ -451,6 +469,20 @@ export function decideApprovalRequest(
         after: { policyFee: exec.policyFee, requestedFee: exec.requestedFee, waivedAmount: exec.waivedAmount ?? reqRow.amount }
       });
     }
+  } else if (reqRow.operation_type === 'MANUAL_JOURNAL') {
+    const exec = executionResult as { journalEntryId?: number; entryNumber?: string };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'MANUAL_JOURNAL_APPROVED',
+      entityType: 'JOURNAL_ENTRY',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: exec.entryNumber || '',
+      messageAr: `تم اعتماد القيد اليدوي ${exec.entryNumber || ''} بقيمة ${reqRow.amount} ${reqRow.currency} وتم ترحيله`,
+      reason: params.reason || '',
+      after: { status: 'POSTED', amount: reqRow.amount, journalEntryId: exec.journalEntryId }
+    });
   }
   // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
   // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
@@ -534,6 +566,17 @@ function executeApprovedOperation(
 ) {
   const propertyId = reqRow.property_id;
   const today = formatDateISO();
+
+  // G4: a manual journal was created DRAFT and waits here. Final
+  // approval is the posting moment — the draft's lines are re-checked
+  // (period still open, still balanced) and flipped to POSTED with
+  // the approver recorded. The approver is never the creator: SoD
+  // was already enforced in decideApprovalRequest above.
+  if (reqRow.operation_type === 'MANUAL_JOURNAL') {
+    const journalId = Number(reqRow.entity_id);
+    const posted = postDraftJournalEntry(db, propertyId, journalId, approver.id, approver.username);
+    return { journalEntryId: posted.id, entryNumber: posted.entryNumber, totalDebit: posted.totalDebit };
+  }
 
   // Expenses use the SAME EXPENSE_PAYMENT operation as the generic
   // container withdraw, but their entity is an EXPENSE row, not a
@@ -798,7 +841,7 @@ function executeApprovedOperation(
       createdBy: reqRow.requested_by,
       approvedBy: approver.id,
       lines: [
-        { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason },
+        { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
         { accountId: guestArId, debit: 0, credit: discountAmount, description: `Booking #${bookingId}`, partyType: 'GUEST', partyId: reqRow.guest_id }
       ]
     });
