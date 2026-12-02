@@ -81,7 +81,9 @@ type StockItem = {
   pack_size: number; pack_unit: string; locations: StockLocation[]; low_stock?: boolean;
 };
 type ManagerData = {
-  date: string; sales: number; cost: number; profit: number; discounts: number; ordersCount: number;
+  date: string; from?: string; to?: string; sales: number; cost: number; profit: number; discounts: number; ordersCount: number;
+  comparison?: { from: string; to: string; sales: number; profit: number; ordersCount: number };
+  methodFlow?: { cash: number; card: number; wallet: number; payroll: number; other: number; total: number };
   dueSplit: { guests: number; staff: number; credit: number; buffetDue: number; fxUnconvertedCurrencies?: string[] };
   lowStock: Array<{ warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string; quantity: number }>;
   purchaseList: Array<{ item_id: number; name_ar: string; uom: string; total_qty: number; target_qty: number; to_buy: number; packs_to_buy: number; pack_unit: string; est_cost: number }>;
@@ -96,6 +98,18 @@ type StockCountRow = {
   id: number; item_id: number; warehouse_id: number; system_qty: number; counted_qty: number; difference: number;
   status: string; item_name_ar: string; uom: string; warehouse_name_ar: string; counted_by_name?: string; created_at: string;
 };
+type FbExceptionData = {
+  from: string; to: string;
+  voidsByUser: Array<{ user_name: string; count: number; amount: number }>;
+  voidsList: Array<{ order_number: string; total_amount: number; void_reason: string; archived_at: string; user_name: string }>;
+  discountsByUser: Array<{ user_name: string; count: number; amount: number; bigCount: number }>;
+  shiftsByUser: Array<{ user_name: string; count: number; shortage: number; overage: number }>;
+};
+type FbShiftRow = {
+  id: number; opened_at: string; closed_at: string | null; opening_cash: number; counted_cash: number | null;
+  expected_cash: number | null; difference: number | null; status: string; opened_by_name?: string; closed_by_name?: string;
+  methodBreakdown?: { cash?: { in: number; out: number; net: number }; card?: { in: number }; wallet?: { in: number } } | null;
+};
 type StaffOrder = { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; created_at: string; items_summary?: string };
 // ===== Credit-customer cards (migration 013) =====
 // A walk-in sitting in reception with his own card: orders accumulate
@@ -104,6 +118,7 @@ type StaffOrder = { id: number; order_number: string; total_amount: number; paym
 type CreditPayment = { id: number; amount: number; payment_method: string; created_at: string };
 type CreditCard = {
   id: number; nameAr: string; phone: string; status: 'OPEN' | 'CLOSED'; openedAt: string; closedAt: string | null; notes: string;
+  creditLimit: number;
   total: number; paid: number; remaining: number; orders: PosOrder[]; payments: CreditPayment[];
 };
 type StaffAccount = {
@@ -191,7 +206,8 @@ const StaffAccountCard: React.FC<{
   onOrder: (acc: StaffAccount) => void;
   onCollect: (acc: StaffAccount) => void;
   onSettle: (employeeId: number) => void;
-}> = ({ acc: a, ar, cur, onOrder, onCollect, onSettle }) => (
+  onPayOrder?: (acc: StaffAccount, order: StaffOrder) => void;
+}> = ({ acc: a, ar, cur, onOrder, onCollect, onSettle, onPayOrder }) => (
   <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
     <div className="flex items-start justify-between gap-2">
       <div className="font-extrabold text-sm flex items-center gap-1.5"><User className="w-4 h-4 text-violet-500" />{a.full_name}</div>
@@ -203,9 +219,14 @@ const StaffAccountCard: React.FC<{
       <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20"><div className="text-slate-500">{ar ? 'المتبقي' : 'Remaining'}</div><div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(a.remaining, cur)}</div></div>
     </div>
     {a.orders.slice(0, 5).map((o) => (
-      <div key={o.id} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800">
+      <div key={o.id} className="flex justify-between items-center gap-2 p-1.5 rounded bg-slate-50 dark:bg-slate-800">
         <span>{o.order_number} • {o.created_at} • {o.items_summary || ''}</span>
-        <b>{fmtMoney(o.total_amount, cur)}</b>
+        <span className="flex items-center gap-2">
+          <b>{fmtMoney(o.total_amount, cur)}</b>
+          {o.staff_pay_status === 'ON_ACCOUNT' && onPayOrder && (
+            <button onClick={() => onPayOrder(a, o)} className="px-2 py-0.5 rounded border text-emerald-600 font-bold">{ar ? 'ادفع' : 'Pay'}</button>
+          )}
+        </span>
       </div>
     ))}
     <div className="flex gap-2">
@@ -254,6 +275,10 @@ export const FbPage: React.FC<{
   // manager orders on staff cards. Each has its own icon, its own
   // picker and its own cards — never mixed in one screen.
   const [tab, setTab] = useState<'cards' | 'order-guest' | 'order-staff' | 'archive' | 'menu' | 'stock' | 'staff' | 'treasury' | 'log' | 'manager'>('cards');
+  const [mgmtOpen, setMgmtOpen] = useState(false);
+  // One card's order list expanded at a time (audit §4) — collapsed
+  // cards show only the count, so the grid stays calm.
+  const [expandedCard, setExpandedCard] = useState<number | null>(null);
   // Expanded Buffet management data (migration 012): loaded lazily when
   // a management tab opens, so the cashier stays fast.
   const [manageItems, setManageItems] = useState<ManageMenuItem[]>([]);
@@ -266,13 +291,13 @@ export const FbPage: React.FC<{
   const [menuModal, setMenuModal] = useState<null | { item?: ManageMenuItem }>(null);
   const [recipeModal, setRecipeModal] = useState<null | { item: ManageMenuItem }>(null);
   const [stockModal, setStockModal] = useState<null | { item: StockItem }>(null);
-  const [staffPayModal, setStaffPayModal] = useState<null | { acc: StaffAccount }>(null);
+  const [staffPayModal, setStaffPayModal] = useState<null | { acc: StaffAccount; order?: StaffOrder }>(null);
   const [cardDetails, setCardDetails] = useState<null | PosCard>(null);
   // Credit-customer cards (migration 013).
   const [creditCards, setCreditCards] = useState<CreditCard[]>([]);
   const [creditModal, setCreditModal] = useState(false);
-  const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '' });
-  const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard }>(null);
+  const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '', creditLimit: '' });
+  const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard; order?: PosOrder }>(null);
   // Per-order pay (migration 017): pay ONE guest order now, defer the rest.
   const [orderPayModal, setOrderPayModal] = useState<null | { card: PosCard; order: PosOrder }>(null);
   // Card pay: pay the card's BUFFET remaining (Sof-style window) — the
@@ -283,6 +308,60 @@ export const FbPage: React.FC<{
     title: string; lines: Array<{ label: string; value: string }>; total: number; paid: number; change: number; remainingAfter: number;
   }>(null);
   const [creditDetails, setCreditDetails] = useState<null | CreditCard>(null);
+  // Kitchen ticket (KOT, P1-2): printed on submit for charge/on-account
+  // orders; direct-pay orders show the receipt instead (one modal at a
+  // time — the KOT can be reprinted from the card / archive anytime).
+  const [kotModal, setKotModal] = useState<null | { orderId: number; orderNumber: string; label: string; lines: Array<{ name: string; qty: number; total: number }> }>(null);
+  const openKot = async (orderId: number) => {
+    try {
+      const d = await apiFetch<{ order: PosOrder & { lines: PosLine[]; guest_name_ar?: string; credit_name?: string; staff_name?: string; booking_number?: string } }>(`/api/fb/orders/${orderId}`);
+      setKotModal({
+        orderId,
+        orderNumber: d.order.order_number,
+        label: String(d.order.guest_name_ar || d.order.credit_name || d.order.staff_name || d.order.booking_number || ''),
+        lines: d.order.lines.map((l) => ({ name: ar ? l.name_ar : l.name_en, qty: Number(l.quantity), total: Number(l.line_total) }))
+      });
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+  const startKotPrep = async () => {
+    if (!kotModal) return;
+    try {
+      await apiFetch(`/api/fb/orders/${kotModal.orderId}/kot`, { method: 'PATCH', body: JSON.stringify({ status: 'PREPARING' }) });
+      setMsg(ar ? `تذكرة المطبخ ${kotModal.orderNumber}: بدأ التحضير` : `Kitchen ticket ${kotModal.orderNumber}: preparing`);
+      setKotModal(null);
+      await load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+  // Edit a posted order (P1-2): change quantities / remove lines
+  // before any payment exists on it. The server re-prices, re-deducts
+  // stock and replaces the journal + folio charge.
+  const [editOrderModal, setEditOrderModal] = useState<null | { order: PosOrder }>(null);
+  const [editLines, setEditLines] = useState<Record<number, number>>({});
+  const openEditOrder = (order: PosOrder) => {
+    setEditLines(Object.fromEntries(order.lines.map((l) => [l.menu_item_id, Number(l.quantity)])));
+    setEditOrderModal({ order });
+  };
+  const saveEditOrder = async () => {
+    if (!editOrderModal) return;
+    const items = Object.entries(editLines)
+      .filter(([, q]) => q > 0)
+      .map(([menuItemId, quantity]) => ({ menuItemId: Number(menuItemId), quantity }));
+    if (items.length === 0) { setMsg(ar ? 'لا يمكن أن يكون الطلب فارغاً — ألغِ الطلب بدلاً من ذلك' : 'An order cannot be empty — void it instead'); return; }
+    try {
+      const r = await apiFetch<{ totalAmount: number; oldTotal: number }>(`/api/fb/orders/${editOrderModal.order.id}`, {
+        method: 'PATCH', idempotent: true, body: JSON.stringify({ items })
+      });
+      setMsg(ar ? `تم تعديل الطلب ${editOrderModal.order.order_number}: الإجمالي من ${fmtMoney(r.oldTotal, cur)} إلى ${fmtMoney(r.totalAmount, cur)}` : `Order ${editOrderModal.order.order_number} edited: total from ${fmtMoney(r.oldTotal, cur)} to ${fmtMoney(r.totalAmount, cur)}`);
+      setEditOrderModal(null);
+      await load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
   const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [staffPayMode, setStaffPayMode] = useState<'PAY_NOW' | 'ON_ACCOUNT'>('ON_ACCOUNT');
   // Management popup form state.
@@ -294,6 +373,12 @@ export const FbPage: React.FC<{
   const [fbSettleForm, setFbSettleForm] = useState({ amount: '', notes: '' });
   // Manager daily view + stock counts + shifts + external purchases.
   const [managerData, setManagerData] = useState<ManagerData | null>(null);
+  // Manager date range + exception report + shift history (P1-6/7/8).
+  const [mgrFrom, setMgrFrom] = useState('');
+  const [mgrTo, setMgrTo] = useState('');
+  const [exceptions, setExceptions] = useState<FbExceptionData | null>(null);
+  const [shiftHistory, setShiftHistory] = useState<FbShiftRow[]>([]);
+  const [zReport, setZReport] = useState<null | FbShiftRow>(null);
   const [stockCounts, setStockCounts] = useState<StockCountRow[]>([]);
   const [transferModal, setTransferModal] = useState<null | { item: StockItem }>(null);
   const [countModal, setCountModal] = useState<null | { item: StockItem; warehouseId: number }>(null);
@@ -431,9 +516,9 @@ export const FbPage: React.FC<{
     try {
       const r = await apiFetch<{ id: number; nameAr: string }>('/api/fb/credit-customers', {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ name: creditForm.name.trim(), phone: creditForm.phone.trim(), notes: creditForm.notes.trim() })
+        body: JSON.stringify({ name: creditForm.name.trim(), phone: creditForm.phone.trim(), notes: creditForm.notes.trim(), creditLimit: Number(creditForm.creditLimit || 0) })
       });
-      setCreditForm({ name: '', phone: '', notes: '' });
+      setCreditForm({ name: '', phone: '', notes: '', creditLimit: '' });
       setCreditModal(false);
       setMsg(ar ? `تم فتح كارت عميل آجل للعميل ${r.nameAr} — سجّل طلباته على الكارت، ويدفع عند المغادرة` : `Credit card opened for ${r.nameAr} — record orders on the card, he pays when leaving`);
       await loadCredit();
@@ -452,6 +537,43 @@ export const FbPage: React.FC<{
     m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : (ar ? 'آجل' : 'Credit');
   const showReceipt = (title: string, lines: Array<{ label: string; value: string }>, total: number, paid: number, change: number, remainingAfter: number) =>
     setReceipt({ title, lines, total, paid, change, remainingAfter });
+  // Split tender (P1-1): one Sof window can collect several lines;
+  // the caller posts one payment per line, in order, each with its
+  // own idempotency key. A single-method result is one line.
+  const splitTenders = (r: SofPayResult) =>
+    r.tenders && r.tenders.length > 0
+      ? r.tenders
+      : [{ method: r.method, containerId: r.containerId, amount: r.amount }];
+  const splitMethodsLabel = (r: SofPayResult) => splitTenders(r).map((t) => `${methodLabel(t.method)} ${fmtMoney(t.amount, cur)}`).join(' + ');
+  // Reprint a receipt from stored rows (P1-4): the receipt exists
+  // only in the moment after payment otherwise. Change is never
+  // stored, so a reprint shows the stored paid/remaining only.
+  const reprintOrder = async (orderId: number) => {
+    try {
+      const d = await apiFetch<{
+        order: PosOrder & { lines: PosLine[]; order_number: string; total_amount: number; payment_status: string; guest_name_ar?: string; credit_name?: string; staff_name?: string; booking_number?: string };
+        folioPayments: Array<{ amount: number; status: string }>;
+        creditPayments: Array<{ amount: number }>;
+        staffPayments: Array<{ amount: number }>;
+      }>(`/api/fb/orders/${orderId}`);
+      const paid =
+        d.folioPayments.filter((p) => p.status === 'APPROVED').reduce((s, p) => s + Number(p.amount || 0), 0) +
+        d.creditPayments.reduce((s, p) => s + Number(p.amount || 0), 0) +
+        d.staffPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const total = Number(d.order.total_amount || 0);
+      const paidShown = paid > 0 ? paid : d.order.payment_status === 'PAID_DIRECT' ? total : 0;
+      showReceipt(
+        ar ? `إيصال بوفيه — ${d.order.order_number} (إعادة طباعة)` : `Buffet receipt — ${d.order.order_number} (reprint)`,
+        [
+          ...(d.order.guest_name_ar || d.order.credit_name || d.order.staff_name ? [{ label: ar ? 'العميل' : 'Customer', value: String(d.order.guest_name_ar || d.order.credit_name || d.order.staff_name) }] : []),
+          ...d.order.lines.map((l) => ({ label: `${ar ? l.name_ar : l.name_en} × ${l.quantity}`, value: fmtMoney(l.line_total, cur) }))
+        ],
+        total, paidShown, 0, Math.max(0, Number((total - paidShown).toFixed(2)))
+      );
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
   const submitCreditPay = async (r: SofPayResult) => {
     if (!creditPayModal) return;
     if (r.method === 'CREDIT') {
@@ -461,21 +583,25 @@ export const FbPage: React.FC<{
     }
     const amt = r.amount;
     try {
-      const res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
-        method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method, notes: '' })
-      });
+      let res: { remaining: number; closed: boolean } | undefined;
+      for (const t of splitTenders(r)) {
+        res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
+          method: 'POST', idempotent: true,
+          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, notes: '', orderId: creditPayModal.order?.id })
+        });
+      }
+      if (!res) throw new Error('No payment recorded');
       beep('success');
       setMsg(
         res.closed
           ? `${ar ? 'تم سداد كارت العميل بالكامل وإغلاقه ونقله إلى الأرشيف' : 'Card fully paid, closed and moved to archive'}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`
-          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`
+          : `${ar ? 'تم تحصيل' : 'Collected'} ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) — ${ar ? 'المتبقي' : 'Remaining'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
           ar ? `إيصال تحصيل بوفيه — ${creditPayModal.card.nameAr}` : `Buffet receipt — ${creditPayModal.card.nameAr}`,
           [
-            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) },
+            { label: ar ? 'طريقة الدفع' : 'Method', value: splitMethodsLabel(r) },
             { label: ar ? 'المتبقي على الكارت' : 'Card remaining', value: fmtMoney(res.remaining, cur) }
           ],
           creditPayModal.card.total, amt, r.change, res.remaining
@@ -525,15 +651,19 @@ export const FbPage: React.FC<{
     }
     const amt = r.amount;
     try {
-      const res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
-        `/api/fb/orders/${orderPayModal.order.id}/pay`,
-        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
-      );
+      let res: { amount: number; remainingAfter: number; pendingApproval: boolean } | undefined;
+      for (const t of splitTenders(r)) {
+        res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
+          `/api/fb/orders/${orderPayModal.order.id}/pay`,
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method }) }
+        );
+      }
+      if (!res) throw new Error('No payment recorded');
       beep('success');
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
-          : `Recorded ${fmtMoney(amt, cur)} for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
+          : `Recorded ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
@@ -541,7 +671,7 @@ export const FbPage: React.FC<{
           [
             { label: ar ? 'النزيل' : 'Guest', value: `${orderPayModal.card.guestNameAr} • ${orderPayModal.card.rooms.join('، ')}` },
             { label: ar ? 'الطلب' : 'Order', value: orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ') },
-            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) }
+            { label: ar ? 'طريقة الدفع' : 'Method', value: splitMethodsLabel(r) }
           ],
           orderPayModal.order.total_amount, amt, r.change, res.remainingAfter
         );
@@ -564,23 +694,30 @@ export const FbPage: React.FC<{
     }
     const amt = r.amount;
     try {
-      const res = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
-        `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
-        { method: 'POST', idempotent: true, body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method }) }
-      );
+      let res: { amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean } | undefined;
+      const allAllocations: Array<{ orderNumber: string; amount: number }> = [];
+      for (const t of splitTenders(r)) {
+        const one = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
+          `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method }) }
+        );
+        allAllocations.push(...one.allocations);
+        res = one;
+      }
+      if (!res) throw new Error('No payment recorded');
       beep('success');
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} على بطاقة بوفيه ${cardPayModal.card.bookingNumber} — بانتظار اعتماد المدير، متبقي البوفيه ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
-          : `Recorded ${fmtMoney(amt, cur)} on buffet card ${cardPayModal.card.bookingNumber} — pending manager approval, buffet remaining ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) على بطاقة بوفيه ${cardPayModal.card.bookingNumber} — بانتظار اعتماد المدير، متبقي البوفيه ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
+          : `Recorded ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) on buffet card ${cardPayModal.card.bookingNumber} — pending manager approval, buffet remaining ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
           ar ? `إيصال دفع بطاقة بوفيه — ${cardPayModal.card.bookingNumber}` : `Buffet card receipt — ${cardPayModal.card.bookingNumber}`,
           [
             { label: ar ? 'النزيل' : 'Guest', value: `${cardPayModal.card.guestNameAr} • ${cardPayModal.card.rooms.join('، ')}` },
-            { label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) },
-            ...res.allocations.map((a) => ({ label: a.orderNumber, value: fmtMoney(a.amount, cur) }))
+            { label: ar ? 'طريقة الدفع' : 'Method', value: splitMethodsLabel(r) },
+            ...allAllocations.map((a) => ({ label: a.orderNumber, value: fmtMoney(a.amount, cur) }))
           ],
           buffetRemaining(cardPayModal.card), amt, r.change, res.remainingAfter
         );
@@ -615,9 +752,19 @@ export const FbPage: React.FC<{
     const r = await apiFetch<{ log: FbLogRow[] }>('/api/fb/log');
     setLogRows(r.log);
   };
-  const loadManager = async () => {
-    const r = await apiFetch<ManagerData>('/api/fb/manager');
+  const loadManager = async (from?: string, to?: string) => {
+    const qs = from && to ? `?from=${from}&to=${to}` : '';
+    const r = await apiFetch<ManagerData>(`/api/fb/manager${qs}`);
     setManagerData(r);
+  };
+  const loadExceptions = async (from?: string, to?: string) => {
+    const qs = from && to ? `?from=${from}&to=${to}` : '';
+    const r = await apiFetch<FbExceptionData>(`/api/fb/exceptions${qs}`);
+    setExceptions(r);
+  };
+  const loadShifts = async () => {
+    const r = await apiFetch<{ shifts: FbShiftRow[] }>('/api/fb/shifts');
+    setShiftHistory(r.shifts);
   };
   const loadCounts = async () => {
     const r = await apiFetch<{ counts: StockCountRow[] }>('/api/fb/stock-counts');
@@ -629,7 +776,7 @@ export const FbPage: React.FC<{
     if (tab === 'staff' || tab === 'cards') loadStaff().catch(() => undefined);
     if (tab === 'treasury') loadTreasury().catch((e) => setMsg((e as Error).message));
     if (tab === 'log') loadLog().catch((e) => setMsg((e as Error).message));
-    if (tab === 'manager') loadManager().catch((e) => setMsg((e as Error).message));
+    if (tab === 'manager') { loadManager(mgrFrom || undefined, mgrTo || undefined).catch((e) => setMsg((e as Error).message)); loadExceptions(mgrFrom || undefined, mgrTo || undefined).catch(() => undefined); loadShifts().catch(() => undefined); }
     if (tab === 'stock') loadCounts().catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
@@ -816,8 +963,17 @@ export const FbPage: React.FC<{
     const items = cartEntries.map(([id, quantity]) => ({ menuItemId: Number(id), quantity }));
     if (items.length === 0) return;
     setMsg('');
+    // Receipt / KOT lines are captured BEFORE the cart is cleared.
+    const draftReceiptLines = cartEntries.map(([id, q]) => {
+      const it = menu.find((m) => m.id === Number(id));
+      return { label: `${it ? (ar ? it.name_ar : it.name_en) : ''} × ${q}`, value: fmtMoney((it?.sale_price || 0) * q, cur) };
+    });
+    const draftKotLines = cartEntries.map(([id, q]) => {
+      const it = menu.find((m) => m.id === Number(id));
+      return { name: it ? (ar ? it.name_ar : it.name_en) : '', qty: q, total: (it?.sale_price || 0) * q };
+    });
     try {
-      const r = await apiFetch<{ orderNumber: string; totalAmount: number; lossWarning?: boolean }>('/api/fb/orders', {
+      const r = await apiFetch<{ orderId: number; orderNumber: string; totalAmount: number; lossWarning?: boolean }>('/api/fb/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -840,6 +996,24 @@ export const FbPage: React.FC<{
       setTaxChecked({ ...taxChecked, [activeKey]: false });
       if (r.lossWarning) beep('warn');
       else beep('success');
+      // P1-4: a direct-pay walk-in / staff pay-now order finally gets a
+      // numbered receipt (it used to show only a success message).
+      // P1-2: charge / on-account orders get a kitchen ticket (KOT)
+      // with items + room/guest + time + order number instead.
+      const isDirectPay = isWalkIn || (isStaff && staffPayMode === 'PAY_NOW');
+      if (isDirectPay) {
+        showReceipt(
+          ar ? `إيصال بوفيه — ${r.orderNumber}` : `Buffet receipt — ${r.orderNumber}`,
+          [
+            { label: ar ? 'العميل' : 'Customer', value: activeLabel },
+            ...draftReceiptLines,
+            { label: ar ? 'حاوية التحصيل' : 'Collection container', value: containerId ? (containers.find((c) => c.id === containerId) ? containerLabel(containers.find((c) => c.id === containerId)!, ar) : '—') : '—' }
+          ],
+          r.totalAmount, r.totalAmount, 0, 0
+        );
+      } else {
+        setKotModal({ orderId: r.orderId, orderNumber: r.orderNumber, label: activeLabel, lines: draftKotLines });
+      }
       setMsg(
         isCredit
           ? `${ar ? 'تم تسجيل الطلب على كارت العميل الآجل' : 'Order recorded on the credit card'} ${activeCredit?.nameAr || ''}: ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)} ${ar ? '(يدفع عند المغادرة)' : '(pays when leaving)'}`
@@ -1013,16 +1187,23 @@ export const FbPage: React.FC<{
     }
     const amt = r.amount;
     try {
-      const res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
-        method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, containerId: r.containerId, paymentMethod: r.method })
-      });
-      setMsg(`${ar ? 'تم التحصيل — المتبقي على الموظف:' : 'Collected — staff remaining:'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`);
+      let res: { remaining: number } | undefined;
+      for (const t of splitTenders(r)) {
+        res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
+          method: 'POST', idempotent: true,
+          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, orderId: staffPayModal.order?.id })
+        });
+      }
+      if (!res) throw new Error('No payment recorded');
+      setMsg(`${ar ? 'تم التحصيل' : 'Collected'} ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) — ${ar ? 'المتبقي على الموظف:' : 'staff remaining:'} ${fmtMoney(res.remaining, cur)}${r.change > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change to customer'} ${fmtMoney(r.change, cur)}` : ''}`);
       if (r.print) {
         showReceipt(
           ar ? `إيصال تحصيل بوفيه — ${staffPayModal.acc.full_name}` : `Buffet receipt — ${staffPayModal.acc.full_name}`,
-          [{ label: ar ? 'طريقة الدفع' : 'Method', value: methodLabel(r.method) }],
-          staffPayModal.acc.total, amt, r.change, res.remaining
+          [
+            { label: ar ? 'طريقة الدفع' : 'Method', value: splitMethodsLabel(r) },
+            ...(staffPayModal.order ? [{ label: ar ? 'الطلب' : 'Order', value: staffPayModal.order.order_number }] : [])
+          ],
+          staffPayModal.order ? staffPayModal.order.total_amount : staffPayModal.acc.total, amt, r.change, res.remaining
         );
       }
       setStaffPayModal(null);
@@ -1073,6 +1254,13 @@ export const FbPage: React.FC<{
     }
     if (transferForm.fromWarehouseId === transferForm.toWarehouseId) {
       setMsg(ar ? 'مخزن المصدر هو نفسه مخزن الوجهة' : 'Source and destination are the same');
+      return;
+    }
+    // The source location must actually hold the quantity — an item
+    // sitting in only one location can still move out of it.
+    const fromQty = transferModal.item.locations.find((l) => l.warehouse_id === Number(transferForm.fromWarehouseId))?.quantity ?? 0;
+    if (qty > Number(fromQty)) {
+      setMsg(ar ? `الكمية المتاحة في موقع المصدر هي ${fromQty} ${transferModal.item.uom} فقط` : `Only ${fromQty} ${transferModal.item.uom} is available at the source location`);
       return;
     }
     try {
@@ -1244,8 +1432,10 @@ export const FbPage: React.FC<{
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">{msg}</div>}
 
-      {/* Cards / Cashier / Archive tabs */}
-      <div className="flex gap-2 text-xs font-bold">
+      {/* Cards / Cashier / Archive tabs + one "إدارة ▾" overflow for the
+          six management tabs — the old two-row tab bar crowded the
+          whole page (audit §4). */}
+      <div className="flex gap-2 text-xs font-bold flex-wrap">
         <button
           onClick={() => setTab('cards')}
           className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'cards' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
@@ -1270,52 +1460,43 @@ export const FbPage: React.FC<{
         >
           <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({archivedCards.length + walkInOrders.length + creditCards.filter((c) => c.status === 'CLOSED').length})
         </button>
-      </div>
-
-      {/* Buffet management tabs (migration 012): menu & recipes, stock,
-          staff accounts, treasury, operations log. */}
-      <div className="flex flex-wrap gap-2 text-xs font-bold">
-        <span className="px-2 py-1.5 text-slate-500">{ar ? 'إدارة البوفيه:' : 'Buffet management:'}</span>
-        {([
-          ['manager', ar ? 'لوحة المدير (اليوم)' : 'Manager Dashboard'],
-          ['menu', ar ? 'الأصناف والوصفات' : 'Menu & Recipes'],
-          ['stock', ar ? 'المخزون' : 'Stock'],
-          ['staff', ar ? 'حسابات الموظفين' : 'Staff Accounts'],
-          ['treasury', ar ? 'الخزينة والتسوية' : 'Treasury & Settlement'],
-          ['log', ar ? 'سجل العمليات' : 'Operations Log']
-        ] as const).map(([t, label]) => (
+        <div className="relative">
           <button
-            key={t}
-            onClick={() => setTab(t)}
-            className={`px-3 py-1.5 rounded-full border ${tab === t ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-slate-900'}`}
+            onClick={() => setMgmtOpen(!mgmtOpen)}
+            className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${['manager', 'menu', 'stock', 'staff', 'treasury', 'log'].includes(tab) ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-slate-900'}`}
           >
-            {label}
+            {ar ? 'إدارة البوفيه' : 'Buffet management'} {mgmtOpen ? '▴' : '▾'}
           </button>
-        ))}
+          {mgmtOpen && (
+            <div className="absolute z-30 mt-1 w-56 rounded-xl border bg-white dark:bg-slate-900 shadow-lg p-1.5 space-y-0.5">
+              {([
+                ['manager', ar ? 'لوحة المدير (اليوم)' : 'Manager Dashboard'],
+                ['menu', ar ? 'الأصناف والوصفات' : 'Menu & Recipes'],
+                ['stock', ar ? 'المخزون' : 'Stock'],
+                ['staff', ar ? 'حسابات الموظفين' : 'Staff Accounts'],
+                ['treasury', ar ? 'الخزينة والتسوية' : 'Treasury & Settlement'],
+                ['log', ar ? 'سجل العمليات' : 'Operations Log']
+              ] as const).map(([t, label]) => (
+                <button
+                  key={t}
+                  onClick={() => { setTab(t); setMgmtOpen(false); }}
+                  className={`w-full text-start px-3 py-2 rounded-lg ${tab === t ? 'bg-violet-600 text-white' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {tab === 'cards' ? (
         /* ===== Cards tab: one card per room/guest, like Muhammad's live
            buffet page (kelany.vercel.app/buffet) ===== */
         <div className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto lg:overflow-hidden space-y-3">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
-            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
-              <div className="text-slate-500 font-bold">{ar ? 'سجل الطلبات (بطاقات)' : 'Cards'}</div>
-              <div className="text-lg font-extrabold">{cards.length}</div>
-            </div>
-            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
-              <div className="text-slate-500 font-bold">{ar ? 'غرف مفتوحة' : 'Open rooms'}</div>
-              <div className="text-lg font-extrabold">{openCards.length}</div>
-            </div>
-            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
-              <div className="text-slate-500 font-bold">{ar ? 'إجمالي الظاهر (بوفيه)' : 'Shown F&B total'}</div>
-              <div className="text-lg font-extrabold">{fmtMoney(cardsTotal, cur)}</div>
-            </div>
-            <div className="bg-white dark:bg-slate-900 rounded-xl border p-3">
-              <div className="text-slate-500 font-bold">{ar ? 'غير محصل (متبقي البوفيه)' : 'Uncollected (buffet due)'}</div>
-              <div className="text-lg font-extrabold text-red-600">{fmtMoney(cardsUncollected, cur)}</div>
-            </div>
-          </div>
+          {/* KPI tiles moved off this tab (audit §4) — the same totals
+              live on the Manager Dashboard; the header chip already
+              shows the open-cards count. */}
 
           <div className="flex gap-2 text-xs font-bold">
             <button
@@ -1408,8 +1589,11 @@ export const FbPage: React.FC<{
                   )}
                   {c.openOrders.length > 0 && (
                     <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-                      <div className="font-bold">{ar ? 'ملخص الأصناف:' : 'Items summary:'}</div>
-                      {c.openOrders.map((o) => {
+                      <button onClick={() => setExpandedCard(expandedCard === c.bookingId ? null : c.bookingId)} className="w-full flex justify-between font-bold">
+                        <span>{ar ? 'ملخص الأصناف:' : 'Items summary:'} ({c.openOrders.length})</span>
+                        <span>{expandedCard === c.bookingId ? '▴' : '▾'}</span>
+                      </button>
+                      {expandedCard === c.bookingId && c.openOrders.map((o) => {
                         const paid = Number(o.paid_amount || 0);
                         const pending = Number(o.pending_amount || 0);
                         const remaining = orderRemaining(o);
@@ -1432,6 +1616,22 @@ export const FbPage: React.FC<{
                                 className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                               >
                                 {ar ? 'ادفع' : 'Pay'}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => openKot(o.id)}
+                              className="shrink-0 px-2 py-1 rounded-lg border text-xs font-bold"
+                              title={ar ? 'تذكرة المطبخ' : 'Kitchen ticket'}
+                            >
+                              {ar ? 'مطبخ' : 'KOT'}
+                            </button>
+                            {paid === 0 && pending === 0 && (
+                              <button
+                                onClick={() => openEditOrder(o)}
+                                className="shrink-0 px-2 py-1 rounded-lg border text-xs font-bold"
+                                title={ar ? 'تعديل الطلب قبل الدفع' : 'Edit order before payment'}
+                              >
+                                {ar ? 'تعديل' : 'Edit'}
                               </button>
                             )}
                           </div>
@@ -1812,7 +2012,7 @@ export const FbPage: React.FC<{
                 >
                   <div className="font-extrabold flex items-center gap-1"><CreditCard className="w-3.5 h-3.5" /> {ar ? 'عميل آجل' : 'Credit'} • {c.nameAr}</div>
                   <div className="opacity-80">{c.phone || (ar ? 'بدون هاتف' : 'No phone')}</div>
-                  <div className="font-bold">{ar ? 'المتبقي:' : 'Due:'} {fmtMoney(c.remaining, cur)}</div>
+                  <div className="font-bold">{ar ? 'المتبقي:' : 'Due:'} {fmtMoney(c.remaining, cur)}{c.creditLimit > 0 ? ` / ${ar ? 'الحد' : 'limit'} ${fmtMoney(c.creditLimit, cur)}` : ''}</div>
                 </button>
               ))}
             </div>
@@ -1833,10 +2033,10 @@ export const FbPage: React.FC<{
             )}
           </div>
 
-          {/* ===== Left order panel: the room/guest card. Capped in height
-              on desktop so a long cart scrolls inside the panel instead of
-              pushing the page off-screen. ===== */}
-          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit lg:max-h-[calc(100dvh-330px)] lg:overflow-y-auto order-3">
+          {/* ===== Left order panel: the room/guest card. No inner scroll
+              (audit §4) — the posted-orders list moved back to the card
+              itself, so the panel is just the picker + cart + totals. ===== */}
+          <div className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-3 text-xs h-fit order-3">
             <div className="font-extrabold text-sm flex items-center gap-1.5">
               <ShoppingBag className="w-4 h-4 text-amber-500" />
               {isCredit
@@ -1958,6 +2158,18 @@ export const FbPage: React.FC<{
                   className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
                 />
               </label>
+            )}
+            {/* Walk-in defer one-tap (P2-9): the customer is sitting in
+                reception and will pay when he leaves — one tap turns
+                the typed name into a credit card and switches the
+                order onto it instead of forcing direct payment. */}
+            {isWalkIn && customerName.trim() && (
+              <button
+                onClick={() => { setCreditForm({ name: customerName.trim(), phone: '', notes: '', creditLimit: '' }); setCreditModal(true); }}
+                className="w-full py-2 rounded-lg bg-teal-600 text-white font-bold"
+              >
+                {ar ? 'فتح تبويب لهذا العميل (آجل — يدفع عند المغادرة)' : 'Open a tab for this customer (credit — pays when leaving)'}
+              </button>
             )}
 
             {/* Cash destination for direct-pay (walk-in) orders — defaults
@@ -2104,39 +2316,17 @@ export const FbPage: React.FC<{
                   : (ar ? 'ترحيل على الفوليو (F10) — السداد يُسجَّل من الحجوزات' : 'Post to folio (F10) — settlement is recorded from Reservations')}
             </div>
 
-            {/* Posted orders on this card + close */}
+            {/* Card orders live on the card itself (Cards tab) — the
+                panel no longer duplicates them (audit §4: the inner
+                scroll came from this list). */}
             {activeCard && activeCard.openOrders.length > 0 && (
               <div className="pt-2 border-t space-y-2">
-                <div className="font-bold">{ar ? 'طلبات البطاقة:' : 'Card orders:'}</div>
-                {activeCard.openOrders.map((o) => {
-                  const paid = Number(o.paid_amount || 0);
-                  const pending = Number(o.pending_amount || 0);
-                  const remaining = orderRemaining(o);
-                  return (
-                    <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
-                      <div className="flex justify-between font-bold">
-                        <span>{o.order_number}</span>
-                        <span className="flex items-center gap-2">
-                          <span>{fmtMoney(o.total_amount, cur)}</span>
-                          {remaining > 0 && (
-                            <button onClick={() => openOrderPay(activeCard, o)} className="px-2 py-0.5 rounded border text-emerald-600 font-bold">{ar ? 'ادفع' : 'Pay'}</button>
-                          )}
-                          <button onClick={() => { setVoidModal({ order: o }); setVoidReason(''); }} className="px-2 py-0.5 rounded border text-red-600 font-bold">{ar ? 'إلغاء' : 'Void'}</button>
-                        </span>
-                      </div>
-                      {orderLines(o)}
-                      {(paid > 0 || pending > 0) && (
-                        <div className="text-[11px] text-slate-500">
-                          {paid > 0 && <>{ar ? 'مدفوع' : 'Paid'} <b className="text-emerald-600">{fmtMoney(paid, cur)}</b> </>}
-                          {pending > 0 && <>• {ar ? 'بانتظار الاعتماد' : 'Pending approval'} <b className="text-amber-600">{fmtMoney(pending, cur)}</b> </>}
-                          {remaining > 0
-                            ? <>• {ar ? 'متبقٍ' : 'Remaining'} <b className="text-red-600">{fmtMoney(remaining, cur)}</b></>
-                            : <>• <b className="text-emerald-600">{ar ? 'مدفوع ✓' : 'Paid ✓'}</b></>}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                <button
+                  onClick={() => setTab('cards')}
+                  className="w-full py-2 rounded-lg border font-bold"
+                >
+                  {ar ? `طلبات هذه البطاقة (${activeCard.openOrders.length}) — الدفع والإلغاء والتعديل من تبويب الكروت` : `This card's orders (${activeCard.openOrders.length}) — pay / void / edit from the Cards tab`}
+                </button>
                 <button
                   onClick={() => setCardModal({ kind: 'close', card: activeCard })}
                   className="w-full py-2 rounded-lg bg-slate-800 text-white font-bold"
@@ -2231,7 +2421,7 @@ export const FbPage: React.FC<{
                     <td className="p-2 text-end">{fmtMoney(s.avg_cost, cur)}</td>
                     <td className="p-2 whitespace-nowrap">
                       <button onClick={() => { setStockModal({ item: s }); setStockForm({ warehouseId: String(s.locations[0]?.warehouse_id || warehouses[0]?.id || ''), movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' }); }} className="px-2 py-1 rounded border font-bold">{ar ? 'حركة' : 'Movement'}</button>{' '}
-                      <button onClick={() => { setTransferModal({ item: s }); setTransferForm({ fromWarehouseId: String(s.locations[0]?.warehouse_id || ''), toWarehouseId: String(s.locations[1]?.warehouse_id || ''), quantity: '' }); }} className="px-2 py-1 rounded border font-bold" disabled={s.locations.length < 2}>{ar ? 'نقل' : 'Transfer'}</button>
+                      <button onClick={() => { const fromLoc = s.locations.find((l) => Number(l.quantity) > 0) || s.locations[0]; const toWh = warehouses.find((w) => w.id !== fromLoc?.warehouse_id); setTransferModal({ item: s }); setTransferForm({ fromWarehouseId: String(fromLoc?.warehouse_id || ''), toWarehouseId: String(toWh?.id || ''), quantity: '' }); }} className="px-2 py-1 rounded border font-bold" disabled={!s.locations.some((l) => Number(l.quantity) > 0)}>{ar ? 'نقل' : 'Transfer'}</button>
                     </td>
                   </tr>
                 ))}
@@ -2292,6 +2482,7 @@ export const FbPage: React.FC<{
                 cur={cur}
                 onOrder={(acc) => openStaffOrder(acc.id)}
                 onCollect={(acc) => { setStaffPayModal({ acc }); }}
+                onPayOrder={(acc, order) => { setStaffPayModal({ acc, order }); }}
                 onSettle={(id) => settleStaff(id)}
               />
             ))}
@@ -2385,19 +2576,35 @@ export const FbPage: React.FC<{
       ) : tab === 'manager' ? (
         /* ===== Manager daily screen ===== */
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="font-extrabold text-sm">{ar ? 'لوحة مدير البوفيه — اليوم' : 'Buffet Manager Dashboard — Today'} {managerData ? `(${managerData.date})` : ''}</div>
-            <button onClick={() => loadManager()} className="px-3 py-1.5 rounded-lg border text-xs font-bold">{ar ? 'تحديث' : 'Refresh'}</button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="font-extrabold text-sm">{ar ? 'لوحة مدير البوفيه' : 'Buffet Manager Dashboard'} {managerData ? `(${managerData.from || managerData.date}${managerData.to && managerData.to !== managerData.from ? ` → ${managerData.to}` : ''})` : ''}</div>
+            <input type="date" value={mgrFrom} onChange={(e) => setMgrFrom(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" aria-label="from" />
+            <span className="text-xs text-slate-500">→</span>
+            <input type="date" value={mgrTo} onChange={(e) => setMgrTo(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" aria-label="to" />
+            <button onClick={() => { loadManager(mgrFrom || undefined, mgrTo || undefined); loadExceptions(mgrFrom || undefined, mgrTo || undefined); }} disabled={!mgrFrom || !mgrTo} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 text-xs font-bold disabled:opacity-40">{ar ? 'عرض الفترة' : 'Show period'}</button>
+            <button onClick={() => { setMgrFrom(''); setMgrTo(''); loadManager(); loadExceptions(); }} className="px-3 py-1.5 rounded-lg border text-xs font-bold">{ar ? 'اليوم' : 'Today'}</button>
+            <button onClick={() => loadManager(mgrFrom || undefined, mgrTo || undefined)} className="px-3 py-1.5 rounded-lg border text-xs font-bold">{ar ? 'تحديث' : 'Refresh'}</button>
           </div>
           {!managerData && <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">{ar ? 'جاري تحميل لوحة المدير…' : 'Loading manager dashboard…'}</div>}
           {managerData && (
             <>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
-                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'مبيعات اليوم' : 'Today sales'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.sales, cur)}</div><div className="text-slate-500">{managerData.ordersCount} {ar ? 'طلب' : 'orders'}</div></div>
-                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'ربح اليوم' : 'Today profit'}</div><div className={`text-lg font-extrabold ${managerData.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(managerData.profit, cur)}</div><div className="text-slate-500">{ar ? 'التكلفة' : 'Cost'} {fmtMoney(managerData.cost, cur)} • {ar ? 'خصومات' : 'Discounts'} {fmtMoney(managerData.discounts, cur)}</div></div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'مبيعات الفترة' : 'Period sales'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.sales, cur)}</div><div className="text-slate-500">{managerData.ordersCount} {ar ? 'طلب' : 'orders'}{managerData.comparison ? ` • ${ar ? 'الفترة السابقة' : 'Previous period'}: ${fmtMoney(managerData.comparison.sales, cur)} (${managerData.comparison.ordersCount} ${ar ? 'طلب' : 'orders'})` : ''}</div></div>
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'ربح الفترة' : 'Period profit'}</div><div className={`text-lg font-extrabold ${managerData.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(managerData.profit, cur)}</div><div className="text-slate-500">{ar ? 'التكلفة' : 'Cost'} {fmtMoney(managerData.cost, cur)} • {ar ? 'خصومات' : 'Discounts'} {fmtMoney(managerData.discounts, cur)}{managerData.comparison ? ` • ${ar ? 'ربح الفترة السابقة' : 'Previous profit'} ${fmtMoney(managerData.comparison.profit, cur)}` : ''}</div></div>
                 <div className="bg-amber-50 dark:bg-amber-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'متبقي البوفيه' : 'Buffet due'}</div><div className="text-lg font-extrabold">{fmtMoney(managerData.dueSplit.buffetDue, cur)}</div><div className="text-slate-500">{ar ? 'نزلاء' : 'Guests'} {fmtMoney(managerData.dueSplit.guests, cur)} • {ar ? 'موظفين' : 'Staff'} {fmtMoney(managerData.dueSplit.staff, cur)} • {ar ? 'آجل' : 'Credit'} {fmtMoney(managerData.dueSplit.credit, cur)}</div>{(managerData.dueSplit.fxUnconvertedCurrencies?.length || 0) > 0 && (<div className="text-amber-700 dark:text-amber-300 font-semibold">{ar ? `تنبيه: لا يوجد سعر صرف لـ ${managerData.dueSplit.fxUnconvertedCurrencies!.join('، ')} — سقف الفوليو لهذه العملات غير محسوب` : `Warning: no FX rate for ${managerData.dueSplit.fxUnconvertedCurrencies!.join(', ')} — folio cap not computed for those currencies`}</div>)}</div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'هالك اليوم' : 'Waste today'}</div><div className="text-lg font-extrabold text-red-600">{fmtMoney(managerData.wasteToday.amount, cur)}</div><div className="text-slate-500">{managerData.wasteToday.count} {ar ? 'حركة هالك' : 'waste movements'}</div></div>
               </div>
+              {/* Per-method cash flow (P1-6): where the period's money
+                  came in — cash / card / wallet / payroll — never lumped. */}
+              {managerData.methodFlow && (
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
+                  <div className="bg-emerald-50 dark:bg-emerald-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'نقدي داخل' : 'Cash in'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.cash, cur)}</div></div>
+                  <div className="bg-blue-50 dark:bg-blue-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'بطاقات داخل' : 'Card in'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.card, cur)}</div></div>
+                  <div className="bg-violet-50 dark:bg-violet-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'محافظ داخل' : 'Wallet in'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.wallet, cur)}</div></div>
+                  <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'خصم من الراتب' : 'Payroll deduction'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.payroll, cur)}</div></div>
+                  <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'إجمالي التحصيل' : 'Total collected'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.total, cur)}</div></div>
+                </div>
+              )}
               {/* Manager dashboard in two columns on desktop (shift + purchase
                   list on one side, sellers on the other) so the whole
                   dashboard fits on one screen without scrolling. */}
@@ -2450,6 +2657,62 @@ export const FbPage: React.FC<{
                 </div>
                 </div>
               </div>
+              {/* Exception report (P1-7): voids / discounts / shift
+                  differences by person — the morning fraud-control view. */}
+              {exceptions && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-extrabold text-sm">{ar ? 'تقرير الاستثناءات — إلغاءات / خصومات / فروقات ورديات حسب الموظف' : 'Exception report — voids / discounts / shift differences by employee'} {exceptions.from === exceptions.to ? `(${exceptions.from})` : `(${exceptions.from} → ${exceptions.to})`}</div>
+                  {(exceptions.voidsByUser.length === 0 && exceptions.discountsByUser.length === 0 && exceptions.shiftsByUser.length === 0) && (
+                    <div className="text-slate-500">{ar ? 'لا توجد استثناءات في هذه الفترة — لا إلغاءات ولا خصومات ولا فروقات ورديات.' : 'No exceptions in this period — no voids, discounts or shift differences.'}</div>
+                  )}
+                  {exceptions.voidsByUser.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-bold">{ar ? 'إلغاءات حسب الموظف' : 'Voids by employee'}</div>
+                      {exceptions.voidsByUser.map((v, i) => (
+                        <div key={i} className="flex justify-between p-1.5 rounded bg-red-50 dark:bg-red-900/10"><span>{v.user_name} — {v.count} {ar ? 'إلغاء' : 'void(s)'}</span><b className="text-red-600">{fmtMoney(v.amount, cur)}</b></div>
+                      ))}
+                      {exceptions.voidsList.slice(0, 5).map((v, i) => (
+                        <div key={`vl-${i}`} className="flex justify-between text-slate-500"><span>{v.order_number} • {v.user_name} • {v.void_reason || '—'}</span><span>{fmtMoney(v.total_amount, cur)}</span></div>
+                      ))}
+                    </div>
+                  )}
+                  {exceptions.discountsByUser.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-bold">{ar ? 'خصومات حسب الموظف' : 'Discounts by employee'}</div>
+                      {exceptions.discountsByUser.map((d, i) => (
+                        <div key={i} className="flex justify-between p-1.5 rounded bg-amber-50 dark:bg-amber-900/10"><span>{d.user_name} — {d.count} {ar ? 'خصم' : 'discount(s)'}{d.bigCount > 0 ? ` ⚠️ ${d.bigCount} ${ar ? 'فوق 10%' : 'over 10%'}` : ''}</span><b>{fmtMoney(d.amount, cur)}</b></div>
+                      ))}
+                    </div>
+                  )}
+                  {exceptions.shiftsByUser.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-bold">{ar ? 'فروقات الورديات حسب الكاشير' : 'Shift differences by cashier'}</div>
+                      {exceptions.shiftsByUser.map((s, i) => (
+                        <div key={i} className="flex justify-between p-1.5 rounded bg-slate-50 dark:bg-slate-800"><span>{s.user_name} — {s.count} {ar ? 'وردية' : 'shift(s)'}</span><span><b className="text-red-600">{ar ? 'عجز' : 'Shortage'} {fmtMoney(s.shortage, cur)}</b> • <b className="text-emerald-600">{ar ? 'زيادة' : 'Overage'} {fmtMoney(s.overage, cur)}</b></span></div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {/* Shift history + Z-report (P1-8). */}
+              {shiftHistory.length > 0 && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
+                  <div className="font-extrabold text-sm">{ar ? 'سجل الورديات (تقرير Z)' : 'Shift history (Z-report)'}</div>
+                  {shiftHistory.slice(0, 5).map((s) => (
+                    <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                      <span>{ar ? 'وردية' : 'Shift'} #{s.id} • {s.opened_at}{s.closed_at ? ` → ${s.closed_at}` : ` • ${ar ? 'مفتوحة' : 'open'}`} • {s.opened_by_name || ''}{s.closed_by_name ? ` / ${s.closed_by_name}` : ''}</span>
+                      <span className="flex items-center gap-2">
+                        <span>{ar ? 'متوقع نقداً' : 'Expected cash'} <b>{s.expected_cash !== null ? fmtMoney(s.expected_cash, cur) : '—'}</b></span>
+                        <span>{ar ? 'معدود' : 'Counted'} <b>{s.counted_cash !== null ? fmtMoney(s.counted_cash, cur) : '—'}</b></span>
+                        {s.difference !== null && s.difference !== 0 && <b className={s.difference < 0 ? 'text-red-600' : 'text-emerald-600'}>{s.difference < 0 ? `${ar ? 'عجز' : 'Shortage'} ${fmtMoney(-s.difference, cur)}` : `${ar ? 'زيادة' : 'Overage'} ${fmtMoney(s.difference, cur)}`}</b>}
+                        {s.status === 'CLOSED' && (
+                          <button onClick={() => setZReport(s)} className="px-2 py-1 rounded border font-bold">{ar ? 'تقرير Z' : 'Z-report'}</button>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="font-bold">{ar ? 'الربح لكل صنف' : 'Profit per item'}</div>
                 <div className="overflow-x-auto"><table className="w-full">
@@ -2523,7 +2786,11 @@ export const FbPage: React.FC<{
                 <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                   <div className="flex justify-between font-bold">
                     <span>{o.order_number} • {o.created_at}</span>
-                    <span>{fmtMoney(o.total_amount, cur)}</span>
+                    <span className="flex items-center gap-2">
+                      <span>{fmtMoney(o.total_amount, cur)}</span>
+                      <button onClick={() => reprintOrder(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'إعادة طباعة' : 'Reprint'}</button>
+                      <button onClick={() => openKot(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'مطبخ' : 'KOT'}</button>
+                    </span>
                   </div>
                   {orderLines(o)}
                 </div>
@@ -2545,7 +2812,11 @@ export const FbPage: React.FC<{
                 <div key={o.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
                   <div className="flex justify-between font-bold">
                     <span>{o.order_number} • {o.created_at}</span>
-                    <span>{fmtMoney(o.total_amount, cur)}</span>
+                    <span className="flex items-center gap-2">
+                      <span>{fmtMoney(o.total_amount, cur)}</span>
+                      <button onClick={() => reprintOrder(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'إعادة طباعة' : 'Reprint'}</button>
+                      <button onClick={() => openKot(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'مطبخ' : 'KOT'}</button>
+                    </span>
                   </div>
                   {orderLines(o)}
                 </div>
@@ -2790,8 +3061,8 @@ export const FbPage: React.FC<{
       {staffPayModal && (
         <SofPaymentModal
           title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
-          subtitle={`${staffPayModal.acc.full_name} • ${staffPayModal.acc.employee_code} — ${ar ? 'تحصيل بوفيه من موظف' : 'Buffet collection from staff'}`}
-          totalDue={staffPayModal.acc.remaining}
+          subtitle={`${staffPayModal.acc.full_name} • ${staffPayModal.acc.employee_code} — ${ar ? 'تحصيل بوفيه من موظف' : 'Buffet collection from staff'}${staffPayModal.order ? ` • ${staffPayModal.order.order_number}` : ''}`}
+          totalDue={staffPayModal.order ? staffPayModal.order.total_amount : staffPayModal.acc.remaining}
           currency={cur}
           containers={containers}
           defaultContainerId={containerId}
@@ -2993,6 +3264,19 @@ export const FbPage: React.FC<{
               className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
             />
           </label>
+          <label className="block">
+            <span className="font-bold block mb-1">{ar ? 'حد الائتمان (اختياري — 0 يعني بلا حد)' : 'Credit limit (optional — 0 means unlimited)'}</span>
+            <input
+              type="number"
+              min="0"
+              value={creditForm.creditLimit}
+              onChange={(e) => setCreditForm({ ...creditForm, creditLimit: e.target.value })}
+              placeholder="0"
+              dir="ltr"
+              className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+            />
+            <span className="text-slate-500">{ar ? 'عند تجاوز الحد يرفض النظام الطلب الجديد ويطلب من المدير رفع الحد أولاً.' : 'New orders beyond the limit are refused until a manager raises the limit.'}</span>
+          </label>
           <div className="flex gap-2">
             <button
               onClick={openCreditCard}
@@ -3009,8 +3293,8 @@ export const FbPage: React.FC<{
       {creditPayModal && (
         <SofPaymentModal
           title={ar ? 'إتمام الدفع وإصدار الفاتورة' : 'Complete Payment & Issue Invoice'}
-          subtitle={`${creditPayModal.card.nameAr} • ${creditPayModal.card.phone} — ${ar ? 'كارت عميل آجل' : 'Credit customer card'}`}
-          totalDue={creditPayModal.card.remaining}
+          subtitle={`${creditPayModal.card.nameAr} • ${creditPayModal.card.phone} — ${ar ? 'كارت عميل آجل' : 'Credit customer card'}${creditPayModal.order ? ` • ${creditPayModal.order.order_number}` : ''}`}
+          totalDue={creditPayModal.order ? orderRemaining(creditPayModal.order) : creditPayModal.card.remaining}
           currency={cur}
           containers={containers}
           defaultContainerId={containerId}
@@ -3077,7 +3361,13 @@ export const FbPage: React.FC<{
                 <div key={o.id} className="space-y-0.5">
                   <div className="flex justify-between font-bold">
                     <span>{o.order_number} • {o.created_at}</span>
-                    <span>{fmtMoney(o.total_amount, cur)}</span>
+                    <span className="flex items-center gap-2">
+                      <span>{fmtMoney(o.total_amount, cur)}</span>
+                      {!o.is_archived && creditDetails.status === 'OPEN' && (
+                        <button onClick={() => { setCreditDetails(null); setCreditPayModal({ card: creditDetails, order: o }); }} className="px-2 py-0.5 rounded border text-emerald-600 font-bold text-xs">{ar ? 'ادفع' : 'Pay'}</button>
+                      )}
+                      <button onClick={() => reprintOrder(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'إعادة طباعة' : 'Reprint'}</button>
+                    </span>
                   </div>
                   {o.lines.map((l) => (
                     <div key={l.menu_item_id} className="flex justify-between">
@@ -3102,6 +3392,75 @@ export const FbPage: React.FC<{
                 ))}
               </div>
             )}
+          </div>
+        </PopupModal>
+      )}
+
+      {/* Shift Z-report (P1-8) — printable per closed shift. */}
+      {zReport && (
+        <PrintModal open onClose={() => setZReport(null)} title={ar ? `تقرير Z — وردية #${zReport.id}` : `Z-report — Shift #${zReport.id}`} lang={lang} property={property}>
+          <div className="space-y-1.5">
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'فتحت' : 'Opened'}</span><b>{zReport.opened_at} • {zReport.opened_by_name || ''}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'أُغلقت' : 'Closed'}</span><b>{zReport.closed_at || '—'} • {zReport.closed_by_name || ''}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'نقدية الافتتاح' : 'Opening cash'}</span><b>{fmtMoney(zReport.opening_cash, cur)}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'المتوقع نقداً' : 'Expected cash'}</span><b>{zReport.expected_cash !== null ? fmtMoney(zReport.expected_cash, cur) : '—'}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'المعدود' : 'Counted'}</span><b>{zReport.counted_cash !== null ? fmtMoney(zReport.counted_cash, cur) : '—'}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'الفرق' : 'Difference'}</span><b className={Number(zReport.difference || 0) < 0 ? 'text-red-600' : 'text-emerald-700'}>{zReport.difference !== null ? fmtMoney(zReport.difference, cur) : '—'}</b></div>
+            {zReport.methodBreakdown && (
+              <>
+                <div className="flex justify-between border-t pt-1.5"><span className="text-slate-600">{ar ? 'نقدي داخل' : 'Cash in'}</span><b>{fmtMoney(zReport.methodBreakdown.cash?.in || 0, cur)}</b></div>
+                <div className="flex justify-between"><span className="text-slate-600">{ar ? 'بطاقات داخل' : 'Card in'}</span><b>{fmtMoney(zReport.methodBreakdown.card?.in || 0, cur)}</b></div>
+                <div className="flex justify-between"><span className="text-slate-600">{ar ? 'محافظ داخل' : 'Wallet in'}</span><b>{fmtMoney(zReport.methodBreakdown.wallet?.in || 0, cur)}</b></div>
+              </>
+            )}
+          </div>
+        </PrintModal>
+      )}
+
+      {/* Kitchen ticket (KOT, P1-2) — items + room/guest + time + order
+          number + status; print it for the kitchen, or start prep. */}
+      {kotModal && (
+        <PrintModal open onClose={() => setKotModal(null)} title={ar ? `تذكرة مطبخ — ${kotModal.orderNumber}` : `Kitchen ticket — ${kotModal.orderNumber}`} lang={lang} property={property}>
+          <div className="space-y-2">
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'الطلب' : 'Order'}</span><b>{kotModal.orderNumber}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'العميل / الغرفة' : 'Customer / Room'}</span><b>{kotModal.label}</b></div>
+            <div className="flex justify-between"><span className="text-slate-600">{ar ? 'الوقت' : 'Time'}</span><b>{new Date().toLocaleString()}</b></div>
+            <div className="border-t pt-2 space-y-1">
+              {kotModal.lines.map((l, i) => (
+                <div key={i} className="flex justify-between"><span>{l.name} × {l.qty}</span><b>{fmtMoney(l.total, cur)}</b></div>
+              ))}
+            </div>
+            <div className="flex justify-between border-t pt-2"><span className="text-slate-600">{ar ? 'الحالة' : 'Status'}</span><b>{ar ? 'جديد — بانتظار المطبخ' : 'New — awaiting kitchen'}</b></div>
+            <div className="flex gap-2 pt-2 no-print">
+              <button onClick={startKotPrep} className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-bold">{ar ? 'بدء التحضير' : 'Start preparing'}</button>
+              <button onClick={() => setKotModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إغلاق' : 'Close'}</button>
+            </div>
+          </div>
+        </PrintModal>
+      )}
+
+      {/* Edit a posted order (P1-2) — quantities only; the server
+          re-prices, re-deducts stock and replaces journal + folio. */}
+      {editOrderModal && (
+        <PopupModal title={`${ar ? 'تعديل الطلب' : 'Edit order'} — ${editOrderModal.order.order_number}`} onClose={() => setEditOrderModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">{ar ? 'غيّر الكميات أو احذف سطراً (الكمية صفر). التعديل متاح قبل أي دفع على الطلب؛ زيادة الإجمالي تحتاج مديراً.' : 'Change quantities or remove a line (quantity 0). Editing is available before any payment on the order; raising the total needs a manager.'}</p>
+            {editOrderModal.order.lines.map((l) => (
+              <div key={l.menu_item_id} className="flex items-center justify-between gap-2">
+                <span className="font-semibold">{ar ? l.name_ar : l.name_en}</span>
+                <span className="flex items-center gap-1.5">
+                  <button onClick={() => setEditLines({ ...editLines, [l.menu_item_id]: Math.max(0, (editLines[l.menu_item_id] || 0) - 1) })} className="w-6 h-6 rounded border">-</button>
+                  <span className="w-5 text-center font-bold">{editLines[l.menu_item_id] || 0}</span>
+                  <button onClick={() => setEditLines({ ...editLines, [l.menu_item_id]: (editLines[l.menu_item_id] || 0) + 1 })} className="w-6 h-6 rounded bg-amber-500 text-slate-950 font-bold">+</button>
+                  <span className="w-16 text-end font-bold">{fmtMoney(l.unit_price * (editLines[l.menu_item_id] || 0), cur)}</span>
+                </span>
+              </div>
+            ))}
+            <div className="flex justify-between border-t pt-2"><span className="font-extrabold">{ar ? 'الإجمالي الجديد (تقديري)' : 'New total (estimate)'}</span><b>{fmtMoney(editOrderModal.order.lines.reduce((s, l) => s + l.unit_price * (editLines[l.menu_item_id] || 0), 0), cur)}</b></div>
+            <div className="flex gap-2">
+              <button onClick={saveEditOrder} className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-bold">{ar ? 'حفظ التعديل' : 'Save changes'}</button>
+              <button onClick={() => setEditOrderModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
           </div>
         </PopupModal>
       )}
