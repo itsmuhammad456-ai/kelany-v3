@@ -2,7 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { getDb, withTransaction } from '../db/connection.ts';
 import { sha256 } from '../utils/crypto.ts';
-import { broadcastEvent } from '../ws.ts';
+import { emitNotification, type NotificationType } from '../services/notificationService.ts';
 
 export interface AuthUser {
   id: number;
@@ -188,6 +188,15 @@ export function writeArabicAuditLog(
   );
 }
 
+/**
+ * Back-compat alias for the original emit helper. New code calls
+ * emitNotification() in server/services/notificationService.ts
+ * directly (typed catalog codes, dedup keys, multi-role audiences).
+ * The old signature is preserved so existing call sites keep working;
+ * the row is now written + broadcast (full row, audience-scoped) by
+ * the service. Note: no dedup key here — legacy callers that still
+ * use this alias get one row per call, exactly as before.
+ */
 export function createNotification(
   db: DatabaseSync,
   params: {
@@ -205,28 +214,23 @@ export function createNotification(
     entityId?: string | number;
   }
 ): void {
-  db.prepare(
-    `INSERT INTO notifications (
-      property_id, user_id, target_role_code, category, severity, title_ar, title_en,
-      body_ar, body_en, link_route, entity_type, entity_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    params.propertyId,
-    params.userId ?? null,
-    params.targetRoleCode ?? null,
-    params.category,
-    params.severity || 'info',
-    params.titleAr,
-    params.titleEn,
-    params.bodyAr,
-    params.bodyEn,
-    params.linkRoute || '',
-    params.entityType || '',
-    params.entityId !== undefined ? String(params.entityId) : ''
-  );
-  broadcastEvent(params.propertyId, 'NOTIFICATION_CREATED', {
-    category: params.category,
-    targetRoleCode: params.targetRoleCode || null
+  const audience = params.userId
+    ? { userId: params.userId }
+    : params.targetRoleCode
+      ? { roleCode: params.targetRoleCode }
+      : { broadcast: true as const };
+  emitNotification(db, {
+    propertyId: params.propertyId,
+    type: params.category as NotificationType,
+    severity: params.severity,
+    audience,
+    titleAr: params.titleAr,
+    titleEn: params.titleEn,
+    bodyAr: params.bodyAr,
+    bodyEn: params.bodyEn,
+    linkRoute: params.linkRoute,
+    entityType: params.entityType,
+    entityId: params.entityId
   });
 }
 
