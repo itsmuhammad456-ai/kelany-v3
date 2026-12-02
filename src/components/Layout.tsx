@@ -31,7 +31,8 @@ import {
   BarChart3,
   Settings,
   Shield,
-  Clock3
+  Clock3,
+  Globe
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -87,6 +88,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   reports: BarChart3,
   settings: Settings,
   admin: Shield,
+  channels: Globe,
   notifications: Bell
 };
 
