@@ -138,8 +138,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // taxEnabled/serviceEnabled are the hotel-level master switches: when a
   // hotel never charges tax, the toggle is hidden entirely.
   const [taxRates, setTaxRates] = useState<{ tax: number; service: number; taxEnabled: boolean; serviceEnabled: boolean } | null>(null);
+  // Channel booking: when the booking source maps to a channel, the stay is
+  // priced at the channel rate and the collection mode decides who collects
+  // (CHANNEL_COLLECTED = the channel collects; PROPERTY_COLLECTED = pay at property).
+  const [channels, setChannels] = useState<{ id: number; code: string; name_ar: string; name_en: string; booking_source_id: number | null; default_collection_mode: string; commission_rate: number }[]>([]);
+  const [collectionMode, setCollectionMode] = useState<'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED'>('CHANNEL_COLLECTED');
+  const [externalCode, setExternalCode] = useState('');
   // Hotel default deposit % (Settings → booking) — suggested, not forced.
   const [depositPercent, setDepositPercent] = useState(0);
+  const selectedChannel = channels.find(c => c.booking_source_id && c.booking_source_id === bookingSourceId) ?? null;
+  useEffect(() => {
+    if (open) {
+      apiFetch<{ channels: any[] }>('/api/channels').then(d => setChannels(d.channels || [])).catch(() => {});
+    }
+  }, [open]);
+  useEffect(() => {
+    if (selectedChannel) setCollectionMode(selectedChannel.default_collection_mode === 'PROPERTY_COLLECTED' ? 'PROPERTY_COLLECTED' : 'CHANNEL_COLLECTED');
+  }, [selectedChannel?.id]);
   const [depositExpected, setDepositExpected] = useState(0);
   const [notes, setNotes] = useState('');
 
@@ -364,6 +379,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           primaryGuestId,
           bookingGroupId: groupId,
           bookingSourceId,
+          channelId: selectedChannel ? selectedChannel.id : null,
+          collectionMode: selectedChannel ? collectionMode : undefined,
+          externalReservationCode: selectedChannel && externalCode.trim() ? externalCode.trim() : undefined,
           corporateAccountId: corpId,
           ratePlanId,
           currency,
@@ -678,6 +696,32 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   </select>
                 </div>
               </div>
+
+              {/* Channel booking: shown only when the chosen source is a channel */}
+              {selectedChannel && (
+                <div className="mt-1 rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 text-white px-2 py-0.5 text-xs font-bold">🌐 {ar ? selectedChannel.name_ar : selectedChannel.name_en}</span>
+                    <span className="text-xs text-amber-800 dark:text-amber-200">{ar ? `عمولة القناة ${Math.round(selectedChannel.commission_rate * 100)}% — السعر يسعر بسعر القناة (وليس السعر المباشر)` : `Channel commission ${Math.round(selectedChannel.commission_rate * 100)}% — priced at the channel rate, not the direct rate`}</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1.5">
+                    <div>
+                      <label className="label">{ar ? 'من يحصّل؟' : 'Who collects?'}</label>
+                      <select value={collectionMode} onChange={e => setCollectionMode(e.target.value as typeof collectionMode)} className="input">
+                        <option value="CHANNEL_COLLECTED">{ar ? 'القناة تحصل (الحساب عند القناة)' : 'Channel collects (receivable from channel)'}</option>
+                        <option value="PROPERTY_COLLECTED">{ar ? 'الدفع في الفندق' : 'Pay at property'}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="label">{ar ? 'كود حجز القناة (اختياري)' : 'Channel reservation code (optional)'}</label>
+                      <input value={externalCode} onChange={e => setExternalCode(e.target.value)} className="input" placeholder="BKG-…" />
+                    </div>
+                  </div>
+                  {collectionMode === 'CHANNEL_COLLECTED' && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">{ar ? 'الضيف لا يدفع سعر الغرفة في الفندق — ولا يُعتبر المبلغ «مُحصَّلاً» إلا بعد استلام دفعة القناة فعلياً.' : 'The guest pays nothing at the hotel for the room rate — only “collected” once the channel payout is actually received.'}</p>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
                 <div>
