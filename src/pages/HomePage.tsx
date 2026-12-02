@@ -3,12 +3,15 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { useNotifications } from '../lib/notifications';
+import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
+import { CollectionListModal } from '../components/reservations/CollectionListModal';
+import type { CollectionsToday } from '../lib/collections';
 
 // New home screen — the top bar + big cards replace the sidebar entirely.
 // Every card carries a REAL quick number from live data (no demo numbers).
@@ -76,6 +79,15 @@ export const HomePage: React.FC<{
   const [offlineOpen, setOfflineOpen] = useState(false);
   // Live unread count for the Notifications card (shared store).
   const { unreadCount } = useNotifications();
+  // Daily collections (migration 034): quiet badge count for the card.
+  const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
+  const [collections, setCollections] = useState<CollectionsToday | null>(null);
+  const [listOpen, setListOpen] = useState(false);
+  const loadCollections = () => {
+    apiFetch<CollectionsToday>('/api/collections/today')
+      .then(setCollections)
+      .catch(() => setCollections(null));
+  };
 
   useEffect(() => {
     apiFetch<DashboardData>('/api/dashboard').then(setData).catch(() => undefined);
@@ -118,6 +130,8 @@ export const HomePage: React.FC<{
     apiFetch<{ openConflicts: number; receivable: { total: number } }>('/api/channels/summary')
       .then((r) => setChannelSummary(r))
       .catch(() => setChannelSummary(null));
+    // Daily collections count for the collections card.
+    loadCollections();
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -139,7 +153,8 @@ export const HomePage: React.FC<{
         { key: 'channels', route: 'channels', icon: Globe, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'reservations.view', titleAr: 'القنوات والربط', titleEn: 'Channels & Sync', value: channelSummary ? String(channelSummary.openConflicts) : '—', subAr: channelSummary ? `تعارضات مفتوحة • مستحق ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'بوكينج / إير بي إن بي', subEn: channelSummary ? `Open conflicts • receivable ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'Booking.com / Airbnb' },
         { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' },
-        { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' }
+        { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' },
+        { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows.length) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows.length > 0 ? ` • ${collections.overdueRows.length} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows.length > 0 ? ` • ${collections.overdueRows.length} overdue` : ''}` : 'Daily guest collections' }
       ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
     },
     {
@@ -248,7 +263,7 @@ export const HomePage: React.FC<{
                 return (
                   <button
                     key={c.key}
-                    onClick={() => (c.route === 'offline' ? setOfflineOpen(true) : onNavigate(c.route as RouteKey))}
+                    onClick={() => (c.key === 'collections' ? setListOpen(true) : c.route === 'offline' ? setOfflineOpen(true) : onNavigate(c.route as RouteKey))}
                     className="text-start h-full p-1.5 sm:p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition flex items-center gap-1.5 sm:gap-2.5 shadow-2xs"
                   >
                     <span className={`w-6 h-6 sm:w-11 sm:h-11 rounded-xl ${c.tone} flex items-center justify-center shrink-0`}>
@@ -294,6 +309,10 @@ export const HomePage: React.FC<{
           </div>
         </div>
       )}
+      {/* Daily collection reminders (migration 034): the window is a
+          non-modal floating panel — never blocks the page behind it. */}
+      <CollectionReminderWindow lang={lang} baseCurrency={cur} refreshSignal={refreshSignal} onOpenList={() => setListOpen(true)} />
+      <CollectionListModal open={listOpen} lang={lang} baseCurrency={cur} onClose={() => setListOpen(false)} onPaid={loadCollections} isManager={isManager} />
     </div>
   );
 };
