@@ -4,7 +4,7 @@ import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
-import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount, storedRateOrNull } from './fxService.ts';
+import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -1363,8 +1363,8 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
 
   // If checked in and room changed, swap physical room statuses
   if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
-    db.prepare("UPDATE rooms SET status = 'DIRTY' WHERE id = ?").run(stay.room_id);
-    db.prepare("UPDATE rooms SET status = 'OCCUPIED' WHERE id = ?").run(targetRoomId);
+    db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+    db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(targetRoomId);
   }
 
   // If room folio charge already posted, adjust difference cleanly.
@@ -1577,6 +1577,7 @@ type CheckInStayRow = {
   room_id: number;
   room_number: string;
   room_status: string;
+  room_hk_status: string;
   primary_guest_id: number;
   check_in_date: string;
   check_out_date: string;
@@ -1610,7 +1611,7 @@ type CheckInStayRow = {
  */
 function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayRow, user: AuthUser): void {
   db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'OCCUPIED' WHERE id = ?").run(stay.room_id);
+  db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(stay.room_id);
   db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'OCCUPIED', ?, ?)`
@@ -1821,10 +1822,10 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
   });
 }
 
-export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
+export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser, opts?: { forceClean?: boolean }) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
+      `SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -1839,6 +1840,41 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
   if (stay.room_status === 'MAINTENANCE' || stay.room_status === 'OUT_OF_SERVICE' || stay.room_status === 'OCCUPIED') {
     throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
   }
+
+  // Cleanliness gate (migration 029, HK-01 — the P0): a guest must never
+  // be checked into a DIRTY / CLEANING room. The gate reads hk_status,
+  // not rooms.status, so no manual status flip can smuggle a guest in.
+  // A manager (housekeeping.operate + reservations.edit) may force it
+  // from the error dialog; the override is audit-logged with a reason.
+  const requireClean = getSetting(db, propertyId, 'hk_require_clean_for_checkin', '1') === '1';
+  const assertClean = (roomNumber: string, hkStatus: string | undefined) => {
+    if (!requireClean) return;
+    if (hkStatus !== 'DIRTY' && hkStatus !== 'CLEANING') return;
+    if (opts?.forceClean) {
+      const perms = user.permissions || [];
+      if (!perms.includes('housekeeping.operate') || !perms.includes('reservations.edit')) {
+        throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'Only a manager (housekeeping.operate + reservations.edit) can force check-in into a dirty room', 403);
+      }
+      writeArabicAuditLog(db, {
+        propertyId,
+        userId: user.id,
+        username: user.username,
+        action: 'CHECKIN_DIRTY_OVERRIDE',
+        entityType: 'STAY',
+        entityId: stay.id,
+        entityLabel: stay.stay_number,
+        messageAr: `تم تسجيل دخول قسري في غرفة ${roomNumber} رغم أن حالتها ${hkStatus === 'DIRTY' ? 'متسخة' : 'قيد التنظيف'} — تجاوز مدير`,
+        after: { roomNumber, hkStatus }
+      });
+      return;
+    }
+    throw new ReservationError(
+      'ROOM_NOT_CLEAN',
+      `Room ${roomNumber} is ${hkStatus === 'DIRTY' ? 'dirty' : 'being cleaned'} — housekeeping must finish it first`,
+      409
+    );
+  };
+  assertClean(stay.room_number, stay.room_hk_status);
 
   // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
   // allow check-in with an unpaid deposit): a stay cannot check in while
@@ -1862,7 +1898,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     stay.suite_mode === 'WHOLE' && stay.suite_id
       ? (db
           .prepare(
-            `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
+            `SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
              FROM stays s
              JOIN rooms r ON r.id = s.room_id
              JOIN bookings b ON b.id = s.booking_id
@@ -1874,6 +1910,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     if (sib.room_status === 'MAINTENANCE' || sib.room_status === 'OUT_OF_SERVICE' || sib.room_status === 'OCCUPIED') {
       throw new ReservationError('ROOM_NOT_READY', `Room ${sib.room_number} is currently ${sib.room_status}`, 409);
     }
+    assertClean(sib.room_number, sib.room_hk_status);
   }
 
   const staysToCheckIn = [stay, ...suiteSiblings];
@@ -1913,17 +1950,49 @@ type CheckOutStayRow = {
  */
 function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutStayRow, user: AuthUser): void {
   db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+  db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
   db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'DIRTY', ?, ?)`
   ).run(propertyId, stay.room_id, stay.room_status, `Check-out ${stay.stay_number}`, user.id);
 
   // Automatically create Housekeeping cleaning task on checkout!
-  db.prepare(
-    `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes)
-     VALUES (?, ?, ?, 'CHECKOUT_CLEAN', 'PENDING', '[{"item":"تغيير الملاءات","done":false},{"item":"تعقيم الحمام","done":false},{"item":"فحص المفقودات","done":false}]', ?)`
-  ).run(propertyId, stay.room_id, stay.id, `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`);
+  // TURNOVER when a new guest arrives into this room today (highest
+  // priority, deadline = arrival time − SLA); otherwise CHECKOUT_CLEAN.
+  // One open task per room: if the day board already made one, skip.
+  const today = formatDateISO();
+  const openTask = db
+    .prepare(
+      `SELECT id FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
+       AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') LIMIT 1`
+    )
+    .get(propertyId, stay.room_id);
+  if (!openTask) {
+    const arrival = db
+      .prepare(
+        `SELECT s.id FROM stays s WHERE s.property_id = ? AND s.room_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1`
+      )
+      .get(propertyId, stay.room_id, today);
+    const isTurnover = Boolean(arrival);
+    const checkInTime = (db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined)?.check_in_time || '14:00';
+    const slaMin = Number(getSetting(db, propertyId, 'hk_sla_minutes_turnover', '120')) || 120;
+    const deadlineTime = getSetting(db, propertyId, 'hk_default_deadline_time', '14:00') || '14:00';
+    let dueAt = `${today} ${deadlineTime}`;
+    if (isTurnover) {
+      const [h, m] = checkInTime.split(':').map(Number);
+      const totalMin = h * 60 + m - slaMin;
+      dueAt = `${today} ${String(Math.max(0, Math.floor(totalMin / 60))).padStart(2, '0')}:${String(Math.max(0, totalMin % 60)).padStart(2, '0')}`;
+    }
+    const checklist = JSON.stringify([
+      { id: 'item-1', label_ar: 'تغيير الملاءات', label_en: 'Change bed linen', done: false, done_at: null, done_by: null, required: true },
+      { id: 'item-2', label_ar: 'تعقيم الحمام', label_en: 'Sanitise bathroom', done: false, done_at: null, done_by: null, required: true },
+      { id: 'item-3', label_ar: 'فحص المفقودات', label_en: 'Check for lost items', done: false, done_at: null, done_by: null, required: true }
+    ]);
+    db.prepare(
+      `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes, work_date, priority, due_at)
+       VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
+    ).run(propertyId, stay.room_id, stay.id, isTurnover ? 'TURNOVER' : 'CHECKOUT_CLEAN', checklist, `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`, today, isTurnover ? 'HIGH' : 'MEDIUM', dueAt);
+  }
 
   db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
@@ -2136,6 +2205,12 @@ export function cancelStay(
 
   db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
   db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+  // A cancelled arrival frees its room and cancels its open cleaning
+  // task (no points — a cancelled task awards nothing).
+  db.prepare(
+    `UPDATE housekeeping_tasks SET status = 'CANCELLED'
+     WHERE property_id = ? AND stay_id = ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
+  ).run(propertyId, stay.id);
   if (isChannelCollected && commissionTreatment) {
     const cancelCommission = commissionTreatment === 'CHARGED_PARTIAL'
       ? roundMoney(Number(commissionAmount))
