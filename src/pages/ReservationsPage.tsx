@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Plus, Search, LayoutGrid, Table2, CalendarDays, Layers, BookOpen,
-  Filter, ArrowUpDown, X, LogIn, LogOut, Edit3, XCircle, Eye, CreditCard, Printer
+  Filter, ArrowUpDown, X, LogIn, LogOut, Edit3, XCircle, Eye, CreditCard, Printer,
+  CalendarCheck
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { PrintModal } from '../components/PrintModal';
+import type { BoardData } from './frontdesk/types';
+import { TodayBoard } from '../components/reservations/TodayBoard';
 import {
   BookingCard, BOOKING_STATUS_META, getBookingTotal,
   type BookingRow, type StaySummary
@@ -40,12 +43,17 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const todayStr = new Date().toISOString().slice(0, 10);
   const canCreate = user.permissions.includes('reservations.create');
 
-  const [tab, setTab] = useState<'bookings' | 'groups'>('bookings');
+  const [tab, setTab] = useState<'bookings' | 'groups' | 'today'>('bookings');
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
 
   const [bookings, setBookings] = useState<BookingRow[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [containers, setContainers] = useState<ContainerOption[]>([]);
+  // Track 1 P1 D-1 — the board API is the single source of truth for
+  // the shift KPIs (arrivals/departures done-vs-total, in-house,
+  // occupancy). The reservations page reuses it; it never recomputes
+  // these numbers from its own list. Also feeds the Today tab.
+  const [board, setBoard] = useState<BoardData | null>(null);
   const [meta, setMeta] = useState<{
     roomTypes: Array<{ id: number; name_ar: string; name_en: string }>;
     ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
@@ -63,7 +71,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [filterPayMethod, setFilterPayMethod] = useState('');
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
-  const [quickKpiFilter, setQuickKpiFilter] = useState<'' | 'TODAY_CREATED' | 'ARRIVALS' | 'DEPARTURES' | 'TEMP' | 'CANCELLED'>('');
+  const [quickKpiFilter, setQuickKpiFilter] = useState<'' | 'ARRIVALS' | 'DEPARTURES'>('');
   const [sortBy, setSortBy] = useState<'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status'>('created_desc');
   const [showFilters, setShowFilters] = useState(false);
 
@@ -133,11 +141,19 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     if (cRes.status === 'fulfilled') setContainers(cRes.value);
   }, []);
 
+  const loadBoard = useCallback(async () => {
+    try {
+      const res = await apiFetch<BoardData>('/api/frontdesk/board');
+      setBoard(res);
+    } catch { /* board is a bonus strip; the list still works without it */ }
+  }, []);
+
   useEffect(() => {
     loadBookings();
     loadGroups();
     loadMeta();
-  }, [refreshSignal, loadBookings, loadGroups, loadMeta]);
+    loadBoard();
+  }, [refreshSignal, loadBookings, loadGroups, loadMeta, loadBoard]);
 
   useEffect(() => {
     if (focusBookingId) {
@@ -147,25 +163,35 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     }
   }, [focusBookingId, onClearFocusBooking]);
 
-  // KPI computations
-  const kpis = useMemo(() => {
-    const total = bookings.length;
-    const createdToday = bookings.filter(b => b.created_at.slice(0, 10) === todayStr).length;
-    const arrivalsToday = bookings.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED')).length;
-    const departuresToday = bookings.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN')).length;
-    const temp = bookings.filter(b => b.status === 'DRAFT' || b.status === 'CONFIRMED').length;
-    const cancelled = bookings.filter(b => b.status === 'CANCELLED' || b.status === 'NO_SHOW').length;
-    return { total, createdToday, arrivalsToday, departuresToday, temp, cancelled };
-  }, [bookings, todayStr]);
+  // D-1 — the KPI strip is 4 shift-driving numbers from the board API
+  // (arrivals/departures done-vs-total, in-house, occupancy). Total /
+  // booked-today / cancelled live on the Front Desk board, not here.
+  // Only arrivals/departures are clickable list filters.
+  const kpiCards: Array<{ key: '' | 'ARRIVALS' | 'DEPARTURES' | 'NONE'; label: string; value: string; color: string; clickable: boolean }> = [
+    { key: 'ARRIVALS', label: ar ? 'الوصول اليوم' : 'Arrivals Today', value: board ? `${board.kpis.arrivalsDone}/${board.kpis.arrivalsTotal}` : '—', color: 'text-emerald-600 border-emerald-200 dark:border-emerald-900/50', clickable: true },
+    { key: 'DEPARTURES', label: ar ? 'المغادرة اليوم' : 'Departures Today', value: board ? `${board.kpis.departuresDone}/${board.kpis.departuresTotal}` : '—', color: 'text-amber-600 border-amber-200 dark:border-amber-900/50', clickable: true },
+    { key: 'NONE', label: ar ? 'مقيمون الآن' : 'In-house', value: board ? String(board.kpis.inHouse) : '—', color: 'text-blue-600 border-blue-200 dark:border-blue-900/50', clickable: false },
+    { key: 'NONE', label: ar ? 'نسبة الإشغال' : 'Occupancy', value: board ? `${board.kpis.occupancyPct}%` : '—', color: 'text-indigo-600 border-indigo-200 dark:border-indigo-900/50', clickable: false },
+  ];
+
+  // D-2 — active advanced filters, shown as one quiet chip row (with a
+  // count on the Filters button) instead of a six-field grid.
+  const activeFilters: Array<{ key: string; label: string; clear: () => void }> = [
+    ...(filterStatus ? [{ key: 'status', label: ar ? (BOOKING_STATUS_META[filterStatus]?.ar || filterStatus) : (BOOKING_STATUS_META[filterStatus]?.en || filterStatus), clear: () => setFilterStatus('') }] : []),
+    ...(filterRoomType ? [{ key: 'roomType', label: ar ? (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_ar || '') : (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_en || ''), clear: () => setFilterRoomType('') }] : []),
+    ...(filterSource ? [{ key: 'source', label: ar ? (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_ar || '') : (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_en || ''), clear: () => setFilterSource('') }] : []),
+    ...(filterPayMethod ? [{ key: 'payMethod', label: filterPayMethod, clear: () => setFilterPayMethod('') }] : []),
+    ...(filterDateFrom || filterDateTo ? [{ key: 'dates', label: `${filterDateFrom || '…'} → ${filterDateTo || '…'}`, clear: () => { setFilterDateFrom(''); setFilterDateTo(''); } }] : []),
+  ];
+  const clearAllFilters = () => {
+    setFilterStatus(''); setFilterRoomType(''); setFilterSource(''); setFilterPayMethod(''); setFilterDateFrom(''); setFilterDateTo('');
+  };
 
   // Client-side quick KPI filter + Sort
   const visibleBookings = useMemo(() => {
     let list = [...bookings];
-    if (quickKpiFilter === 'TODAY_CREATED') list = list.filter(b => b.created_at.slice(0, 10) === todayStr);
-    else if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
+    if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
     else if (quickKpiFilter === 'DEPARTURES') list = list.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN'));
-    else if (quickKpiFilter === 'TEMP') list = list.filter(b => b.status === 'DRAFT' || b.status === 'CONFIRMED');
-    else if (quickKpiFilter === 'CANCELLED') list = list.filter(b => b.status === 'CANCELLED' || b.status === 'NO_SHOW');
 
     list.sort((a, b) => {
       if (sortBy === 'checkin_asc') {
@@ -273,15 +299,6 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     }
   };
 
-  const kpiCards: Array<{ key: typeof quickKpiFilter; label: string; value: number; color: string }> = [
-    { key: '', label: ar ? 'إجمالي الحجوزات' : 'Total', value: kpis.total, color: 'text-slate-900 dark:text-white border-slate-200 dark:border-slate-800' },
-    { key: 'TODAY_CREATED', label: ar ? 'حجوزات اليوم' : 'Booked Today', value: kpis.createdToday, color: 'text-blue-600 border-blue-200 dark:border-blue-900/50' },
-    { key: 'ARRIVALS', label: ar ? 'الوصول اليوم' : 'Arrivals Today', value: kpis.arrivalsToday, color: 'text-emerald-600 border-emerald-200 dark:border-emerald-900/50' },
-    { key: 'DEPARTURES', label: ar ? 'المغادرة اليوم' : 'Departures Today', value: kpis.departuresToday, color: 'text-amber-600 border-amber-200 dark:border-amber-900/50' },
-    { key: 'TEMP', label: ar ? 'مؤكد / مؤقت' : 'Confirmed / Draft', value: kpis.temp, color: 'text-indigo-600 border-indigo-200 dark:border-indigo-900/50' },
-    { key: 'CANCELLED', label: ar ? 'ملغاة / لم يحضر' : 'Cancelled', value: kpis.cancelled, color: 'text-rose-600 border-rose-200 dark:border-rose-900/50' },
-  ];
-
   return (
     <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
       {/* Page Header */}
@@ -297,6 +314,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
         <div className="flex items-center gap-2 flex-wrap">
           <div className="bg-slate-100 dark:bg-slate-800 p-1 rounded-xl flex items-center text-xs font-bold">
+            <button onClick={() => setTab('today')} className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer ${tab === 'today' ? 'bg-white dark:bg-slate-900 shadow-xs text-emerald-600' : 'text-slate-500'}`}>
+              <CalendarCheck className="w-3.5 h-3.5" /> {ar ? 'لوحة اليوم' : 'Today'}
+            </button>
             <button onClick={() => setTab('bookings')} className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer ${tab === 'bookings' ? 'bg-white dark:bg-slate-900 shadow-xs text-blue-600' : 'text-slate-500'}`}>
               <BookOpen className="w-3.5 h-3.5" /> {ar ? 'الحجوزات' : 'Bookings'}
             </button>
@@ -319,7 +339,21 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         </div>
       </div>
 
-      {tab === 'groups' ? (
+      {tab === 'today' ? (
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
+          <TodayBoard
+            lang={lang}
+            currency={cur}
+            board={board}
+            bookings={bookings}
+            refreshSignal={refreshSignal}
+            onNavigate={onNavigate}
+            onNewReservation={() => { setWizardGroupId(null); setWizardOpen(true); }}
+            onOpenBooking={(bid) => setDetailsBookingId(bid)}
+            onQueueFilter={(f) => { setQuickKpiFilter(f); setTab('bookings'); }}
+          />
+        </div>
+      ) : tab === 'groups' ? (
         <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
         <GroupsView
           lang={lang}
@@ -338,16 +372,16 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
-          {/* 6 KPI Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          {/* D-1 — 4 shift-driving KPIs from the board API */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {kpiCards.map(k => {
-              const active = quickKpiFilter === k.key;
+              const active = k.clickable && quickKpiFilter === k.key;
               return (
                 <button
                   key={k.label}
-                  onClick={() => setQuickKpiFilter(active && k.key !== '' ? '' : k.key)}
-                  className={`p-3 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all cursor-pointer ${k.color} ${
-                    active ? 'ring-2 ring-blue-500 shadow-sm' : 'hover:shadow-xs'
+                  onClick={() => { if (k.clickable) setQuickKpiFilter(active ? '' : (k.key as 'ARRIVALS' | 'DEPARTURES')); }}
+                  className={`p-3 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all ${k.clickable ? 'cursor-pointer' : 'cursor-default'} ${k.color} ${
+                    active ? 'ring-2 ring-blue-500 shadow-sm' : k.clickable ? 'hover:shadow-xs' : ''
                   }`}
                 >
                   <div className="text-[11px] text-slate-500 font-medium">{k.label}</div>
@@ -373,6 +407,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
               <button onClick={() => setShowFilters(s => !s)} className={`btn-secondary text-xs flex items-center gap-1.5 ${showFilters ? 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300' : ''}`}>
                 <Filter className="w-3.5 h-3.5" /> {ar ? 'فلاتر متقدمة' : 'Filters'}
+                {activeFilters.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-black leading-none">{activeFilters.length}</span>
+                )}
               </button>
 
               <div className="flex items-center gap-1.5 text-xs">
@@ -394,6 +431,18 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* D-2 — active filters as one quiet chip row (not a grid) */}
+            {!showFilters && activeFilters.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {activeFilters.map(f => (
+                  <button key={f.key} onClick={f.clear} title={ar ? 'إزالة هذا الفلتر' : 'Remove this filter'} className="flex items-center gap-1 px-2 py-1 rounded-full bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 text-[11px] font-bold cursor-pointer">
+                    {f.label} <X className="w-3 h-3" />
+                  </button>
+                ))}
+                <button onClick={clearAllFilters} className="text-[11px] font-bold text-slate-500 hover:text-rose-600 cursor-pointer">{ar ? 'مسح الكل' : 'Clear all'}</button>
+              </div>
+            )}
 
             {showFilters && (
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
