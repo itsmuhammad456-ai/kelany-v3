@@ -13,6 +13,7 @@ import { OcrPage } from './pages/OcrPage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
 import { AccountingPage } from './pages/AccountingPage';
 import { CashPage } from './pages/CashPage';
+import { ExpensesPage } from './pages/ExpensesPage';
 import { ContainersPage } from './pages/ContainersPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
@@ -33,7 +34,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -218,13 +219,14 @@ export default function App() {
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
       {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} refreshSignal={refreshSignal} />}
+      {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} />}
