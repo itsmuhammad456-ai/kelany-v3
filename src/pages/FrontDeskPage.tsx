@@ -2,12 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, BedDouble, X } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey } from '../types';
 import { apiFetch } from '../lib/api';
-import type { BoardData, FrontDeskStay, HandoverRow } from './frontdesk/types';
+import type { BoardData, FrontDeskStay } from './frontdesk/types';
 import KpiStrip from './frontdesk/KpiStrip';
 import MoneyStrip from './frontdesk/MoneyStrip';
 import { WorkLists, type SectionKind } from './frontdesk/WorkLists';
 import { ExceptionsPanel } from './frontdesk/ExceptionsPanel';
-import { HandoverPanel, type HandoverSubmitData } from './frontdesk/HandoverPanel';
 import { ExchangeModal } from './frontdesk/ExchangeModal';
 
 // Professional Reception Dashboard — no-scroll layout (content budget
@@ -15,31 +14,45 @@ import { ExchangeModal } from './frontdesk/ExchangeModal';
 //   Row 1  header ~32px   Row 2  KpiStrip ~66px   Row 3  MoneyStrip ~71px
 //   (+ one compact FX warning chip when a currency has no stored rate)
 //   Row 4  flex-1: tabbed work lists (ONE section, 5 rows/page, rows
-//   stretch to fill) | right column ~360px: Exceptions + Handover.
+//   stretch to fill) | right column ~360px: Exceptions + shift strip.
 // The five work-list sections can never all show at once in this
 // budget, so they live in tabs (same pattern as the app's open-pages
 // tabs bar). Below lg the page may scroll (standard mobile behaviour).
 export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; onNavigate?: (route: RouteKey) => void }> = ({ lang, property, refreshSignal, onNavigate }) => {
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
-  const [handovers, setHandovers] = useState<HandoverRow[]>([]);
-  const [boxes, setBoxes] = useState<Array<{ id: number; name_ar: string }>>([]);
-  const [cashBoxId, setCashBoxId] = useState<number>(2);
   const [msg, setMsg] = useState('');
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<SectionKind>('arrival');
   const [exchangeOpen, setExchangeOpen] = useState(false);
+  // FD shift (drawer → treasury): compact status line — the envelope
+  // replaced the old handover panel after its first verified live
+  // receive (plan §7). The shift_handovers table + endpoints stay as
+  // history; only the panel usage was removed here.
+  const [fdShift, setFdShift] = useState<{ number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
 
   const load = async () => {
-    const [b, h, cb] = await Promise.all([
-      apiFetch<BoardData>('/api/frontdesk/board'),
-      apiFetch<{ handovers: HandoverRow[] }>('/api/frontdesk/handovers'),
-      apiFetch<{ boxes: typeof boxes }>('/api/cash/boxes').catch(() => ({ boxes: [] }))
-    ]);
+    const b = await apiFetch<BoardData>('/api/frontdesk/board');
     setBoard(b);
-    setHandovers(h.handovers);
-    setBoxes(cb.boxes || []);
-    if (cb.boxes?.[0]) setCashBoxId(cb.boxes[0].id);
+    // FD shift status (best-effort: the user may not have shifts.view).
+    try {
+      const cur = await apiFetch<{ shift: { id: number; shift_number: string; shift_name: string; status: string } | null }>('/api/shifts/current');
+      const s = cur.shift;
+      if (!s) { setFdShift(null); return; }
+      try {
+        const env = await apiFetch<{ operations: Array<{ status: string; direction: string; amount: number }> }>(`/api/shifts/${s.id}`);
+        const pending = env.operations.filter((o) => o.status === 'PENDING');
+        setFdShift({
+          number: s.shift_number, name: s.shift_name, status: s.status,
+          pendingCount: pending.length,
+          pendingTotal: pending.reduce((sum, o) => sum + (o.direction === 'OUTBOUND' ? -Number(o.amount || 0) : Number(o.amount || 0)), 0)
+        });
+      } catch {
+        setFdShift({ number: s.shift_number, name: s.shift_name, status: s.status, pendingCount: 0, pendingTotal: 0 });
+      }
+    } catch {
+      setFdShift(null);
+    }
   };
 
   useEffect(() => {
@@ -51,19 +64,6 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
     try {
       await apiFetch(`/api/reservations/stays/${stayId}/${action}`, { method: 'POST', idempotent: true, body: '{}' });
       setMsg(`${action} OK`);
-      load();
-    } catch (e) {
-      setMsg((e as Error).message);
-    }
-  };
-
-  const submitHandover = async (data: HandoverSubmitData) => {
-    setMsg('');
-    try {
-      await apiFetch('/api/frontdesk/handovers', {
-        method: 'POST',
-        body: JSON.stringify({ shiftName: data.shiftName, cashBoxId: data.cashBoxId, countedCash: data.countedCash, notes: data.notes })
-      });
       load();
     } catch (e) {
       setMsg((e as Error).message);
@@ -225,7 +225,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
           </div>
         </div>
 
-        {/* RIGHT — exceptions + handover */}
+        {/* RIGHT — exceptions + shift */}
         <div className="flex w-full shrink-0 flex-col gap-2 lg:w-[360px]">
           <ExceptionsPanel
             checkedOut={board.checkedOutWithBalance}
@@ -235,13 +235,31 @@ export const FrontDeskPage: React.FC<{ lang: Lang; property: HotelProperty | nul
             baseCurrency={board.baseCurrency}
             lang={lang}
           />
-          <HandoverPanel
-            handovers={handovers}
-            boxes={boxes}
-            defaultCashBoxId={cashBoxId}
-            lang={lang}
-            onSubmit={submitHandover}
-          />
+          {/* FD shift strip — current drawer shift + one tap to the
+              envelope (الورديات). The old handover panel was removed
+              after the envelope's first verified live receive (§7). */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 flex items-center gap-2">
+            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${fdShift?.status === 'OPEN' ? 'bg-emerald-500 animate-pulse' : fdShift?.status === 'CLOSED' ? 'bg-amber-500' : 'bg-slate-300'}`} />
+            <div className="flex-1 min-w-0">
+              <div className="font-extrabold text-xs">
+                {ar ? 'وردية الاستقبال' : 'Front-desk shift'}
+                {fdShift ? ` — ${fdShift.name === 'MORNING' ? (ar ? 'صباحية' : 'Morning') : fdShift.name === 'EVENING' ? (ar ? 'مسائية' : 'Evening') : (ar ? 'ليلية' : 'Night')} ${fdShift.status === 'OPEN' ? (ar ? 'مفتوحة' : 'open') : fdShift.status === 'CLOSED' ? (ar ? 'مغلقة — بانتظار الاستلام' : 'closed — awaiting receive') : (ar ? 'مُستلَمة' : 'received')}` : (ar ? ' — لا توجد وردية' : ' — no shift')}
+              </div>
+              <div className="text-[11px] text-slate-500 font-semibold">
+                {fdShift?.status === 'OPEN'
+                  ? (ar ? `${fdShift.pendingCount} عملية معلّقة • ${fdShift.pendingTotal.toLocaleString()} ${board.baseCurrency}` : `${fdShift.pendingCount} pending ops • ${fdShift.pendingTotal.toLocaleString()} ${board.baseCurrency}`)
+                  : fdShift?.status === 'CLOSED'
+                    ? (ar ? 'افتح الظرف واستلم الوردية قبل فتح وردية جديدة' : 'Open the envelope and receive the shift before opening a new one')
+                    : (ar ? 'افتح وردية جديدة من صفحة الورديات' : 'Open a new shift from the Shifts page')}
+              </div>
+            </div>
+            <button
+              onClick={() => onNavigate?.('shifts')}
+              className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[#0d2a45] text-white font-bold text-[11px] cursor-pointer"
+            >
+              {ar ? 'الورديات' : 'Shifts'}
+            </button>
+          </div>
         </div>
       </div>
 
