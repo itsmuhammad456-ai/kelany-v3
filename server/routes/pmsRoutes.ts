@@ -35,6 +35,15 @@ import {
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
 import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
+import {
+  COLLECTION_FREQUENCY_OPTIONS,
+  collectionFrequencyLabel,
+  computeCollections,
+  getCollectionReminderFrequency,
+  getWindowState,
+  recordWindowShown,
+  todayInPropertyTimezone
+} from '../services/collectionService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import {
   computeExchangeQuote,
@@ -1927,6 +1936,10 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       depositExpected: b.depositExpected !== undefined && b.depositExpected !== null ? Number(b.depositExpected) : undefined,
       taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : undefined,
       notes: b.notes,
+      paymentSchedule: b.paymentSchedule,
+      reminderIntervalDays: b.reminderIntervalDays !== undefined && b.reminderIntervalDays !== null ? Number(b.reminderIntervalDays) : undefined,
+      payLater: b.payLater !== undefined ? Boolean(b.payLater) : undefined,
+      payLaterNote: b.payLaterNote !== undefined ? String(b.payLaterNote) : undefined,
       bookingSourceId: b.bookingSourceId !== undefined && b.bookingSourceId !== null ? Number(b.bookingSourceId) : undefined,
       corporateAccountId:
         b.corporateAccountId !== undefined && b.corporateAccountId !== null ? Number(b.corporateAccountId) : undefined,
@@ -1992,6 +2005,11 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       channelId: b.channelId ? Number(b.channelId) : null,
       collectionMode: b.collectionMode,
       externalReservationCode: b.externalReservationCode ? String(b.externalReservationCode) : '',
+      // Payment schedule + reminder rhythm + trusted pay-later (034).
+      paymentSchedule: b.paymentSchedule,
+      reminderIntervalDays: b.reminderIntervalDays !== undefined && b.reminderIntervalDays !== null ? Number(b.reminderIntervalDays) : undefined,
+      payLater: b.payLater !== undefined ? Boolean(b.payLater) : undefined,
+      payLaterNote: b.payLaterNote ? String(b.payLaterNote) : undefined,
       stays: (b.stays || []).map((s: Record<string, unknown>) => ({
         ...s,
         roomId: Number(s.roomId),
@@ -2746,6 +2764,74 @@ pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('fr
     )
     .all(pid, limit);
   res.json({ activities: rows });
+});
+
+// ===== DAILY COLLECTION REMINDERS (migration 034) =====
+// The window is an invitation, never an interruption: it appears only
+// while the management-set count for the current day/shift is not yet
+// reached (GET /today answers shouldShow), and the client records the
+// showing with POST /mark-shown. The badge + openable list stay
+// available in between. All amounts come from computeCollections —
+// approved payments only, FIFO allocation, capped by the real balance
+// due; pending-approval payments never reduce a due.
+// GET /api/collections/today — receptionist rows (remindable due-today
+// + all overdue, never trusted) + window state + frequency.
+// GET /api/collections/monitor — manager monitor: expected today /
+// collected today / remaining / overdue with aging + trusted follow-ups.
+// POST /api/collections/mark-shown — record one window showing for the
+// current period (also stamps last_reminder_at on the shown bookings).
+pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = todayInPropertyTimezone(db, pid);
+  const result = computeCollections(db, pid, today);
+  const window = getWindowState(db, pid, result.rows.filter((r) => r.dueToday > 0.005).length, today);
+  res.json({
+    date: result.date,
+    baseCurrency: result.baseCurrency,
+    rows: result.rows,
+    overdueRows: result.overdueRows,
+    dueTodayCount: result.monitor.dueTodayCount,
+    overdueCount: result.monitor.overdueCount,
+    expectedTodayBase: result.monitor.expectedToday,
+    overdueTotalBase: result.monitor.overdueTotal,
+    unconvertedCurrencies: result.monitor.unconvertedCurrencies,
+    window,
+    frequency: result.frequency,
+    frequencyOptions: COLLECTION_FREQUENCY_OPTIONS,
+    frequencyLabelAr: collectionFrequencyLabel(result.frequency.raw, 'ar'),
+    frequencyLabelEn: collectionFrequencyLabel(result.frequency.raw, 'en')
+  });
+});
+
+pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const result = computeCollections(db, pid);
+  const roleCode = req.user!.roleCode;
+  const canSeeMonitor = roleCode === 'HOTEL_MANAGER' || roleCode === 'SYSTEM_ADMIN' || roleCode === 'FRONT_DESK_MANAGER';
+  res.json({
+    date: result.date,
+    baseCurrency: result.baseCurrency,
+    canSeeMonitor,
+    rows: result.rows,
+    overdueRows: result.overdueRows,
+    followUpRows: result.followUpRows,
+    monitor: result.monitor,
+    frequency: result.frequency,
+    frequencyOptions: COLLECTION_FREQUENCY_OPTIONS,
+    frequencyLabelAr: collectionFrequencyLabel(result.frequency.raw, 'ar'),
+    frequencyLabelEn: collectionFrequencyLabel(result.frequency.raw, 'en')
+  });
+});
+
+pmsRouter.post('/collections/mark-shown', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = req.body || {};
+  const bookingIds = Array.isArray(b.bookingIds) ? b.bookingIds.map((n: unknown) => Number(n)).filter((n: number) => Number.isFinite(n)) : [];
+  const window = recordWindowShown(db, pid, bookingIds);
+  res.json({ ok: true, window, frequency: getCollectionReminderFrequency(db, pid) });
 });
 
 // ===== GUEST CURRENCY EXCHANGE (الصرافة) — front desk =====
