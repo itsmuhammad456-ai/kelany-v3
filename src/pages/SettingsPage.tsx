@@ -79,7 +79,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     if (!data) return;
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
-      finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled },
+      finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
       booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
       payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock }
@@ -131,6 +131,10 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       });
     } else {
       for (const [k, v] of Object.entries(form)) body[k] = v;
+    }
+    if (modal === 'finance') {
+      settings.expense_receipt_threshold = String(Number(form.expense_receipt_threshold ?? 0));
+      settings.expense_receptionist_cap = String(Number(form.expense_receptionist_cap ?? 0));
     }
     if (Object.keys(settings).length > 0) body.settings = settings;
     await save(body);
@@ -245,6 +249,10 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'رسم الخدمة' : 'Service charge', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.serviceEnabled)} {data.taxPolicy.serviceRate}%</span>)}
           {row(ar ? 'ضريبة المدينة' : 'City tax', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.cityTaxEnabled)} {data.taxPolicy.cityTaxRate}%</span>)}
           {row(ar ? 'ضريبة المطعم / نقاط البيع' : 'Restaurant / POS tax', boolBadge(data.taxPolicy.posTaxEnabled))}
+          <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'المصروفات' : 'Expenses'}</h3>
+          <p className="text-[11px] text-slate-500 mb-1">{ar ? 'المصروفات بالعملة الأساسية فقط، وتُعتمد كسند صرف في مركز الموافقات. الحدان اختياريان — 0 تعني بدون حد. والسبب المكتوب لعدم وجود إيصال مطلوب دائمًا عند عدم إرفاق إيصال.' : 'Expenses are in base currency only and are confirmed as payment vouchers in the Approvals Center. Both limits are optional — 0 means no limit. The written no-receipt reason is always required when no receipt is attached.'}</p>
+          {row(ar ? 'حد الإيصال الإجباري' : 'Receipt threshold', Number(s.expense_receipt_threshold ?? 0) > 0 ? `${Number(s.expense_receipt_threshold).toLocaleString('en-US')} ${data.fxPolicy.baseCurrency}` : (ar ? 'بدون حد' : 'No limit'))}
+          {row(ar ? 'حد مصروف الريسبشن الواحد' : 'Receptionist expense cap', Number(s.expense_receptionist_cap ?? 0) > 0 ? `${Number(s.expense_receptionist_cap).toLocaleString('en-US')} ${data.fxPolicy.baseCurrency}` : (ar ? 'بدون حد' : 'No limit'))}
         </div>
       )}
 
@@ -355,6 +363,10 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {checkField(ar ? 'تفعيل ضريبة المدينة' : 'Enable city tax', '', 'city_tax_enabled')}
                 {field(ar ? 'نسبة ضريبة المدينة %' : 'City tax %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.city_tax_rate ?? 0)} onChange={(e) => set('city_tax_rate', Number(e.target.value))} />)}
                 {checkField(ar ? 'تفعيل ضريبة المطعم / نقاط البيع' : 'Enable restaurant / POS tax', ar ? 'أوامر البوفيه والمطعم تُحسب ضريبتها فقط عند التفعيل.' : 'F&B orders are taxed only when enabled.', 'pos_tax_enabled')}
+                {field(ar ? `حد الإيصال الإجباري (${data.fxPolicy.baseCurrency})` : `Receipt threshold (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} className={inputCls} value={Number(form.expense_receipt_threshold ?? 0)} onChange={(e) => set('expense_receipt_threshold', Number(e.target.value))} />)}
+                <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'المصروف بهذا المبلغ أو أكثر يحتاج صورة إيصال إجبارية؛ أقل من ذلك يكفي سبب مكتوب لعدم وجود إيصال. 0 تعني بدون حد.' : 'An expense at or above this amount requires a receipt photo; below it a written no-receipt reason is enough. 0 means no limit.'}</p>
+                {field(ar ? `حد مصروف الريسبشن الواحد (${data.fxPolicy.baseCurrency})` : `Receptionist expense cap (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} className={inputCls} value={Number(form.expense_receptionist_cap ?? 0)} onChange={(e) => set('expense_receptionist_cap', Number(e.target.value))} />)}
+                <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'أقصى مبلغ لمصروف واحد يسجله موظف الاستقبال؛ ما زاد عنه يحتاج مديرًا، وكل مصروفات الريسبشن تبقى معلقة حتى اعتماد المدير. 0 تعني بدون حد.' : 'Maximum amount for a single expense recorded by a receptionist; above it needs a manager, and every receptionist expense stays pending until the manager approves it. 0 means no limit.'}</p>
               </>)}
               {modal === 'booking' && (<>
                 {field(ar ? 'نسبة العربون الافتراضية %' : 'Default deposit %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.deposit_percent ?? 0)} onChange={(e) => set('deposit_percent', Number(e.target.value))} />)}
