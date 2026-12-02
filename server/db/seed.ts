@@ -271,9 +271,12 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1202', name_ar: 'ذمم الشركات (City Ledger)', name_en: 'Corporate Receivable', type: 'ASSET', postable: 1, role: 'CORPORATE_AR' },
       { code: '1203', name_ar: 'ذمم الموظفين (بوفيه)', name_en: 'Staff Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'STAFF_AR' },
       { code: '1204', name_ar: 'ذمم عملاء البوفيه الآجلين', name_en: 'Credit Customer Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'CREDIT_AR' },
+      { code: '1205', name_ar: 'ذمم بوكينج دوت كوم', name_en: 'Booking.com Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_BOOKING_COM' },
+      { code: '1206', name_ar: 'ذمم إير بي إن بي', name_en: 'Airbnb Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_AIRBNB' },
       { code: '1301', name_ar: 'المخزون السلعي والغذائي', name_en: 'Inventory Asset', type: 'ASSET', postable: 1, role: 'INVENTORY' },
       { code: '2000', name_ar: 'الالتزامات', name_en: 'Liabilities', type: 'LIABILITY', postable: 0, role: '' },
       { code: '2101', name_ar: 'ذمم الموردين', name_en: 'Accounts Payable', type: 'LIABILITY', postable: 1, role: 'SUPPLIER_AP' },
+      { code: '2110', name_ar: 'عمولات قنوات مستحقة', name_en: 'Channel Commission Payable', type: 'LIABILITY', postable: 1, role: 'CHANNEL_COMMISSION_PAYABLE' },
       { code: '2302', name_ar: 'رواتب مستحقة للموظفين', name_en: 'Salaries Payable', type: 'LIABILITY', postable: 1, role: 'SALARY_PAYABLE' },
       { code: '2201', name_ar: 'ضريبة القيمة المضافة المستحقة', name_en: 'VAT Payable', type: 'LIABILITY', postable: 1, role: 'VAT_PAYABLE' },
       { code: '2202', name_ar: 'رسوم الخدمة المستحقة', name_en: 'Service Charge Payable', type: 'LIABILITY', postable: 1, role: 'SERVICE_PAYABLE' },
@@ -295,6 +298,8 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '5202', name_ar: 'مصروفات الكهرباء والمياه', name_en: 'Utilities Expense', type: 'EXPENSE', postable: 1, role: 'EXP_UTILITIES' },
       { code: '5203', name_ar: 'مصروفات الإيجار', name_en: 'Rent Expense', type: 'EXPENSE', postable: 1, role: 'EXP_RENT' },
       { code: '5204', name_ar: 'مصروفات الإنترنت والاشتراكات', name_en: 'Internet & Subscriptions Expense', type: 'EXPENSE', postable: 1, role: 'EXP_INTERNET' },
+      { code: '5205', name_ar: 'عمولات قنوات الحجز', name_en: 'Channel Commission Expense', type: 'EXPENSE', postable: 1, role: 'EXP_CHANNEL_COMMISSION' },
+      { code: '5290', name_ar: 'فروقات تسوية القنوات', name_en: 'Channel Settlement Differences', type: 'EXPENSE', postable: 1, role: 'EXP_CHANNEL_VARIANCE' },
       { code: '5301', name_ar: 'الرواتب والأجور', name_en: 'Payroll Expense', type: 'EXPENSE', postable: 1, role: 'EXP_PAYROLL' },
       { code: '5401', name_ar: 'الهالك والتالف وفروق الجرد', name_en: 'Waste & Inventory Variance', type: 'EXPENSE', postable: 1, role: 'EXP_WASTE' },
       { code: '5901', name_ar: 'خصومات مسموح بها', name_en: 'Allowed Discounts', type: 'EXPENSE', postable: 1, role: 'EXP_DISCOUNT' }
@@ -577,8 +582,22 @@ export function seedDatabase(db: DatabaseSync): void {
 
     // Booking Sources & Corporate Accounts & Rate Plans
     const srcDirect = Number(db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 0)').run(propertyId, 'DIRECT', 'حجز مباشر', 'Direct Walk-in / Phone').lastInsertRowid);
-    db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 15)').run(propertyId, 'BOOKING_COM', 'بوكينج دوت كوم', 'Booking.com');
+    const srcBookingCom = Number(db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 15)').run(propertyId, 'BOOKING_COM', 'بوكينج دوت كوم', 'Booking.com').lastInsertRowid);
+    const srcAirbnb = Number(db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 3)').run(propertyId, 'AIRBNB', 'إير بي إن بي', 'Airbnb').lastInsertRowid);
     db.prepare('INSERT INTO booking_sources (property_id, code, name_ar, name_en, commission_rate) VALUES (?, ?, ?, ?, 10)').run(propertyId, 'CORPORATE', 'تعاقد شركات', 'Corporate Contract');
+
+    // Channels (migration 028): Booking.com monthly settlement at the
+    // contract commission rate, Airbnb per-reservation at the host fee.
+    // Rates are settings — 15% / 3% are the worked-example starting
+    // values from the channel-sync design, editable in Settings.
+    db.prepare(
+      `INSERT INTO channels (property_id, code, name_ar, name_en, commission_rate, settlement_mode, default_collection_mode, booking_source_id)
+       VALUES (?, 'BOOKING_COM', 'بوكينج دوت كوم', 'Booking.com', 15, 'MONTHLY', 'CHANNEL_COLLECTED', ?)`
+    ).run(propertyId, srcBookingCom);
+    db.prepare(
+      `INSERT INTO channels (property_id, code, name_ar, name_en, commission_rate, settlement_mode, default_collection_mode, booking_source_id)
+       VALUES (?, 'AIRBNB', 'إير بي إن بي', 'Airbnb', 3, 'PER_RESERVATION', 'CHANNEL_COLLECTED', ?)`
+    ).run(propertyId, srcAirbnb);
 
     const corp1 = Number(db.prepare(`
       INSERT INTO corporate_accounts (property_id, code, name, contact_person, phone, email, credit_limit, discount_percent)
