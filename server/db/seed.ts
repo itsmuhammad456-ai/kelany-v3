@@ -322,16 +322,18 @@ export function seedDatabase(db: DatabaseSync): void {
     // Cash reality (migration 021): ONE shared cash container
     // (CNT-CB-FB, 'النقدية المشتركة') serves CB-FD + CB-FB +
     // CB-LAUNDRY + CB-TOURS — its 23,000 = 15,000 (FD) + 5,000 (FB) +
-    // 3,000 (LAUNDRY) and is counted once. CB-FD / CB-LAUNDRY /
-    // CB-TOURS hold no separate cash (open 0); the merged money lives
-    // in CB-FB, the container's primary box.
+    // 3,000 (LAUNDRY) and is counted once. Migration 023: each box
+    // now holds its OWN portion of the shared pot as its opening
+    // balance (FD 15,000 / FB 5,000 / LAUNDRY 3,000 / TOURS 0), so
+    // a box total is the sum of its containers' portions and the
+    // box grand total is still 503,000.
     const cashBoxes = [
       { code: 'CB-MAIN', name_ar: 'الخزينة الرئيسية', name_en: 'Main Treasury', type: 'CASH', acc: '1101', open: 100000, parent: null as string | null, dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
-      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 0, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
+      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 15000, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
       { code: 'CB-BANK', name_ar: 'الحساب البنكي الرئيسي', name_en: 'Main Bank Account', type: 'BANK', acc: '1110', open: 350000, parent: null, dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
       { code: 'CB-POS', name_ar: 'حساب تسوية البطاقات', name_en: 'Card Terminal Clearing', type: 'POS_SETTLEMENT', acc: '1120', open: 0, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
-      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 23000, parent: 'CB-MAIN', dept: 'FB', provider: '', shared: 1, links: [['FB', 1]] as Array<[string, number]> },
-      { code: 'CB-LAUNDRY', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'CASH', acc: '1104', open: 0, parent: 'CB-MAIN', dept: 'LAUNDRY', provider: '', shared: 0, links: [['LAUNDRY', 1]] as Array<[string, number]> },
+      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 5000, parent: 'CB-MAIN', dept: 'FB', provider: '', shared: 1, links: [['FB', 1]] as Array<[string, number]> },
+      { code: 'CB-LAUNDRY', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'CASH', acc: '1104', open: 3000, parent: 'CB-MAIN', dept: 'LAUNDRY', provider: '', shared: 0, links: [['LAUNDRY', 1]] as Array<[string, number]> },
       { code: 'CB-TOURS', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'CASH', acc: '1105', open: 0, parent: 'CB-MAIN', dept: 'TOURS', provider: '', shared: 0, links: [['TOURS', 1]] as Array<[string, number]> },
       { code: 'CB-INSTAPAY', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', type: 'BANK', acc: '1111', open: 20000, parent: null, dept: 'FRONT_DESK', provider: 'INSTAPAY', shared: 1, links: [['FRONT_DESK', 1], ['FB', 0]] as Array<[string, number]> },
       { code: 'CB-VODACASH', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', type: 'BANK', acc: '1112', open: 10000, parent: null, dept: 'FRONT_DESK', provider: 'VODAFONE_CASH', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> }
@@ -360,9 +362,11 @@ export function seedDatabase(db: DatabaseSync): void {
     // The shared InstaPay wallet becomes ONE shared container linked
     // to the boxes of the departments it serves (FRONT_DESK→CB-FD,
     // FB→CB-FB) — its 20,000 is counted once in totals, not once per
-    // department. A container's live balance mirrors its primary box,
-    // so every existing flow that moves a box balance moves the
-    // container too.
+    // department, and it sits in full in its primary box (the other
+    // links start at portion 0). Migration 023: a container's total
+    // is the sum of its per-box portions (cash_box_containers.
+    // balance); the opening money is recorded per box, so the
+    // portions are derivable from history alone.
     const deptBoxCode: Record<string, string> = { FRONT_DESK: 'CB-FD', FB: 'CB-FB', LAUNDRY: 'CB-LAUNDRY', ADMIN: 'CB-MAIN' };
     const SHARED_CASH_BOX_CODES = ['CB-FD', 'CB-FB', 'CB-LAUNDRY', 'CB-TOURS'];
     for (const cb of cashBoxes) {
@@ -371,6 +375,12 @@ export function seedDatabase(db: DatabaseSync): void {
       const boxId = cashBoxIds[cb.code];
       const kind = cb.provider === 'INSTAPAY' ? 'INSTAPAY' : cb.provider ? 'WALLET' : cb.type === 'BANK' ? 'BANK' : cb.type === 'POS_SETTLEMENT' ? 'OTHER' : 'CASH';
       const isSharedCash = cb.code === 'CB-FB';
+      // The shared cash container's total is the sum of its boxes'
+      // portions (15,000 FD + 5,000 FB + 3,000 LAUNDRY + 0 TOURS =
+      // 23,000); any other container's opening is its own box's.
+      const containerOpen = isSharedCash
+        ? SHARED_CASH_BOX_CODES.reduce((s, code) => s + (cashBoxes.find((b) => b.code === code)?.open || 0), 0)
+        : cb.open;
       const res = db.prepare(`
         INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
         VALUES (?, ?, ?, ?, ?, 'EGP', ?, ?, ?, ?, ?, '', ?, 1)
@@ -378,7 +388,7 @@ export function seedDatabase(db: DatabaseSync): void {
         propertyId, `CNT-${cb.code}`,
         isSharedCash ? 'النقدية المشتركة' : cb.name_ar,
         isSharedCash ? 'Shared Cash' : cb.name_en,
-        kind, coaIds[cb.acc], cb.open, cb.open, boxId, cb.provider, isSharedCash ? 1 : cb.shared
+        kind, coaIds[cb.acc], containerOpen, containerOpen, boxId, cb.provider, isSharedCash ? 1 : cb.shared
       );
       const containerId = Number(res.lastInsertRowid);
       const linkBoxIds = new Set<number>([boxId]);
@@ -390,22 +400,45 @@ export function seedDatabase(db: DatabaseSync): void {
           if (target) linkBoxIds.add(target);
         }
       }
+      // Migration 023: each link carries its portion balance. The
+      // shared cash pot is split across its boxes (FD 15,000 / FB
+      // 5,000 / LAUNDRY 3,000 / TOURS 0); any other container sits in
+      // full in its own box and at 0 in its other linked boxes.
+      const boxCodeById = new Map<number, string>(Object.entries(cashBoxIds).map(([code, id]) => [id, code]));
+      const boxOpenByCode = new Map<string, number>(cashBoxes.map((b) => [b.code, b.open]));
       for (const linkBoxId of linkBoxIds) {
-        db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id) VALUES (?, ?, ?)').run(propertyId, linkBoxId, containerId);
+        const portion = isSharedCash
+          ? (boxOpenByCode.get(boxCodeById.get(linkBoxId) || '') || 0)
+          : (linkBoxId === boxId ? cb.open : 0);
+        db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, ?)').run(propertyId, linkBoxId, containerId, portion);
       }
-      if (cb.open > 0) {
+      if (isSharedCash) {
+        // One OPENING movement per box, so the portions are
+        // derivable from history (no merge journal exists on a
+        // fresh seed).
+        let running = 0;
+        for (const code of SHARED_CASH_BOX_CODES) {
+          const boxOpen = boxOpenByCode.get(code) || 0;
+          if (boxOpen <= 0) continue;
+          running += boxOpen;
+          db.prepare(`
+            INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description)
+            VALUES (?, ?, ?, 'OPENING', ?, ?, ?, 'EGP', ?)
+          `).run(propertyId, containerId, cashBoxIds[code], boxOpen, boxOpen, running, `رصيد افتتاحي — الحاوية النقدية المشتركة (CNT-${cb.code}) — حصة ${code}`);
+        }
+      } else if (cb.open > 0) {
         db.prepare(`
           INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description)
           VALUES (?, ?, ?, 'OPENING', ?, ?, ?, 'EGP', ?)
-        `).run(propertyId, containerId, boxId, cb.open, cb.open, cb.open, isSharedCash ? `رصيد افتتاحي — الحاوية النقدية المشتركة (CNT-${cb.code}) — تخدم الاستقبال والبوفيه واللاندري والرحلات` : `رصيد افتتاحي — حاوية ${cb.name_ar} (CNT-${cb.code})`);
+        `).run(propertyId, containerId, boxId, cb.open, cb.open, cb.open, `رصيد افتتاحي — حاوية ${cb.name_ar} (CNT-${cb.code})`);
       }
     }
 
     // Opening Capital Journal Entry (balanced!) — 503,000:
     // الرئيسية 100,000 + البنك 350,000 + النقدية المشتركة 23,000
     // (15,000 استقبال + 5,000 بوفيه + 3,000 لاندري) + إنستاباي
-    // 20,000 + فودافون كاش 10,000. خزينة الاستقبال واللاندري
-    // والرحلات بلا رصيد افتتاحي منفصل — فلوسها في الحاوية المشتركة.
+    // 20,000 + فودافون كاش 10,000. حصص الحاوية المشتركة موزعة على
+    // خزائنها (استقبال 15,000 / بوفيه 5,000 / لاندري 3,000).
     const openTotal = 100000 + 350000 + 23000 + 20000 + 10000;
     const jeOpen = db.prepare(`
       INSERT INTO journal_entries (
