@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
+import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
+import { emitNotification, type NotificationType } from './notificationService.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
@@ -102,18 +103,29 @@ export function createApprovalRequest(
 
   const approvalId = Number(res.lastInsertRowid);
 
-  createNotification(db, {
+  // Distinct type per operation so the manager can tell an exchange
+  // from an expense from a payment at a glance (not one generic
+  // APPROVAL row). Dedup key = the request number: one pending row
+  // per request, refreshed while unread.
+  const pendingType: NotificationType =
+    params.operationType === 'CURRENCY_EXCHANGE'
+      ? 'EXCHANGE_AWAITING_APPROVAL'
+      : params.operationType === 'EXPENSE_PAYMENT'
+        ? 'EXPENSE_AWAITING_APPROVAL'
+        : 'APPROVAL_PENDING';
+  emitNotification(db, {
     propertyId: params.propertyId,
-    targetRoleCode: rule.approver_role_code,
-    category: 'APPROVAL',
-    severity: 'warning',
+    type: pendingType,
+    audience: { roleCode: rule.approver_role_code },
     titleAr: `طلب اعتماد جديد (${reqNum})`,
     titleEn: `New Approval Request (${reqNum})`,
-    bodyAr: `${params.operationType}: ${params.reason} — المبلغ: ${roundMoney(params.amount)}`,
-    bodyEn: `${params.operationType}: ${params.reason} — Amount: ${roundMoney(params.amount)}`,
+    bodyAr: `${params.operationType}: ${params.reason} — المبلغ: ${roundMoney(params.amount)} ${params.currency || 'EGP'}`,
+    bodyEn: `${params.operationType}: ${params.reason} — Amount: ${roundMoney(params.amount)} ${params.currency || 'EGP'}`,
     linkRoute: '/approvals',
     entityType: 'APPROVAL_REQUEST',
-    entityId: approvalId
+    entityId: approvalId,
+    data: { approvalId, requestNumber: reqNum, operationType: params.operationType, amount: roundMoney(params.amount), currency: params.currency || 'EGP' },
+    dedupKey: `APPROVAL:${reqNum}`
   });
 
   broadcastEvent(params.propertyId, 'APPROVAL_CREATED', { approvalId, requestNumber: reqNum });
@@ -275,18 +287,20 @@ export function decideApprovalRequest(
       after: { status: 'REJECTED', operationType: reqRow.operation_type }
     });
 
-    createNotification(db, {
+    emitNotification(db, {
       propertyId: params.propertyId,
-      userId: reqRow.requested_by,
-      category: 'APPROVAL',
+      type: 'APPROVAL_DECIDED',
       severity: 'error',
+      audience: { userId: reqRow.requested_by },
       titleAr: `تم رفض الطلب (${reqRow.request_number})`,
       titleEn: `Request Rejected (${reqRow.request_number})`,
       bodyAr: `السبب: ${rejectReason}`,
       bodyEn: `Reason: ${rejectReason}`,
       linkRoute: '/approvals',
       entityType: 'APPROVAL_REQUEST',
-      entityId: reqRow.id
+      entityId: reqRow.id,
+      data: { approvalId: reqRow.id, requestNumber: reqRow.request_number, decision: 'REJECTED' },
+      dedupKey: `APPROVAL_DECIDED:${reqRow.request_number}`
     });
 
     broadcastEvent(params.propertyId, 'APPROVAL_DECIDED', { approvalId: reqRow.id, status: 'REJECTED' });
@@ -304,18 +318,19 @@ export function decideApprovalRequest(
     db.prepare('UPDATE approval_requests SET current_level = ? WHERE id = ?').run(nextLevel, reqRow.id);
 
     const nextRole = rule.second_approver_role_code || 'ACCOUNTING_MANAGER';
-    createNotification(db, {
+    emitNotification(db, {
       propertyId: params.propertyId,
-      targetRoleCode: nextRole,
-      category: 'APPROVAL',
-      severity: 'warning',
+      type: 'APPROVAL_PENDING',
+      audience: { roleCode: nextRole },
       titleAr: `طلب اعتماد مرحلة ${nextLevel} (${reqRow.request_number})`,
       titleEn: `Level ${nextLevel} Approval Needed (${reqRow.request_number})`,
-      bodyAr: `بانتظار الاعتماد النهائي للمبلغ ${reqRow.amount}`,
-      bodyEn: `Awaiting final approval for ${reqRow.amount}`,
+      bodyAr: `بانتظار الاعتماد النهائي للمبلغ ${reqRow.amount} ${reqRow.currency}`,
+      bodyEn: `Awaiting final approval for ${reqRow.amount} ${reqRow.currency}`,
       linkRoute: '/approvals',
       entityType: 'APPROVAL_REQUEST',
-      entityId: reqRow.id
+      entityId: reqRow.id,
+      data: { approvalId: reqRow.id, requestNumber: reqRow.request_number, level: nextLevel, amount: reqRow.amount, currency: reqRow.currency },
+      dedupKey: `APPROVAL:${reqRow.request_number}:L${nextLevel}`
     });
 
     broadcastEvent(params.propertyId, 'APPROVAL_UPDATED', { approvalId: reqRow.id, currentLevel: nextLevel });
@@ -399,18 +414,20 @@ export function decideApprovalRequest(
   // both amounts, rate and journal number. A second write here would
   // duplicate it in the audit log (caught at integration).
 
-  createNotification(db, {
+  emitNotification(db, {
     propertyId: params.propertyId,
-    userId: reqRow.requested_by,
-    category: 'APPROVAL',
+    type: 'APPROVAL_DECIDED',
     severity: 'success',
+    audience: { userId: reqRow.requested_by },
     titleAr: `تم اعتماد الطلب (${reqRow.request_number})`,
     titleEn: `Request Approved (${reqRow.request_number})`,
-    bodyAr: `تم تنفيذ العملية بنجاح للمبلغ ${reqRow.amount}`,
-    bodyEn: `Operation executed for ${reqRow.amount}`,
+    bodyAr: `تم تنفيذ العملية بنجاح للمبلغ ${reqRow.amount} ${reqRow.currency}`,
+    bodyEn: `Operation executed for ${reqRow.amount} ${reqRow.currency}`,
     linkRoute: '/approvals',
     entityType: 'APPROVAL_REQUEST',
-    entityId: reqRow.id
+    entityId: reqRow.id,
+    data: { approvalId: reqRow.id, requestNumber: reqRow.request_number, decision: 'APPROVED', amount: reqRow.amount, currency: reqRow.currency },
+    dedupKey: `APPROVAL_DECIDED:${reqRow.request_number}`
   });
 
   broadcastEvent(params.propertyId, 'APPROVAL_DECIDED', { approvalId: reqRow.id, status: 'APPROVED' });
