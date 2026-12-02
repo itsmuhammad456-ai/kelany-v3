@@ -1539,6 +1539,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
           containerId,
           paymentMethod: b.paymentMethod || 'CASH',
           gatewayReference: b.gatewayReference || '',
+          proofPhotoPath: b.proofPhotoPath || '',
           notes: `دفعة جماعية للمجموعة ${summary.groupCode}${b.notes ? ` — ${String(b.notes)}` : ''}`
         },
         fx
