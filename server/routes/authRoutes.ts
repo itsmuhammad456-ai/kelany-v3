@@ -6,6 +6,8 @@ import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword 
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
+import { notificationVisibilityWhere } from '../services/notificationService.ts';
+import { runNotificationDigests } from '../services/notificationDigests.ts';
 import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
@@ -357,28 +359,105 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
 authRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
+  // ?unreadOnly=1&category=A,B&before=<id>&offset=N&limit=20 — cursor
+  // pagination by id DESC (ids are monotonic with creation order) or
+  // offset pagination for the center page's numbered pages. Response
+  // adds unreadCount (visible unread rows), total and hasMore.
+  const limit = Math.min(Math.max(Number(req.query.limit || 20) || 20, 1), 50);
+  const offset = Math.max(Number(req.query.offset || 0) || 0, 0);
+  const unreadOnly = req.query.unreadOnly === '1' || req.query.unreadOnly === 'true';
+  const before = Number(req.query.before || 0) || 0;
+  const categories = String(req.query.category || '')
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const severities = String(req.query.severity || '')
+    .split(',')
+    .map((c) => c.trim())
+    .filter((c) => ['info', 'warning', 'error', 'success'].includes(c));
+  const { where, params } = notificationVisibilityWhere(user);
+  const filters: string[] = [];
+  const filterParams: (string | number)[] = [];
+  if (unreadOnly) filters.push('read_at IS NULL');
+  if (before > 0) {
+    filters.push('id < ?');
+    filterParams.push(before);
+  }
+  if (categories.length > 0) {
+    filters.push(`category IN (${categories.map(() => '?').join(', ')})`);
+    filterParams.push(...categories);
+  }
+  if (severities.length > 0) {
+    filters.push(`severity IN (${severities.map(() => '?').join(', ')})`);
+    filterParams.push(...severities);
+  }
+  const extra = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT * FROM notifications
-       WHERE property_id = ? AND (user_id = ? OR target_role_code = ? OR (user_id IS NULL AND target_role_code IS NULL))
-       ORDER BY created_at DESC LIMIT 40`
+      `SELECT * FROM notifications WHERE ${where}${extra}
+       ORDER BY id DESC LIMIT ? OFFSET ?`
     )
-    .all(user.propertyId, user.id, user.roleCode);
-  res.json({ notifications: rows });
+    .all(...params, ...filterParams, limit, offset);
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where}${extra}`).get(...params, ...filterParams) as {
+      cnt: number;
+    }
+  ).cnt;
+  const hasMore = offset + rows.length < total;
+  const unreadCount = (
+    db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where} AND read_at IS NULL`).get(...params) as {
+      cnt: number;
+    }
+  ).cnt;
+  res.json({ notifications: rows, unreadCount, total, hasMore });
 });
 
 authRouter.post('/notifications/read', requireAuth, (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
   const { id } = req.body || {};
+  const { where, params } = notificationVisibilityWhere(user);
   if (id) {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND property_id = ?').run(Number(id), user.propertyId);
+    const upd = db
+      .prepare(`UPDATE notifications SET is_read = 1, read_at = datetime('now') WHERE id = ? AND ${where}`)
+      .run(Number(id), ...params);
+    if (upd.changes === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Notification not found or not visible to you' });
+      return;
+    }
+    const row = db.prepare('SELECT read_at FROM notifications WHERE id = ?').get(Number(id)) as { read_at: string };
+    res.json({ ok: true, readAt: row.read_at });
   } else {
-    db.prepare(
-      'UPDATE notifications SET is_read = 1 WHERE property_id = ? AND (user_id = ? OR target_role_code = ?)'
-    ).run(user.propertyId, user.id, user.roleCode);
+    db.prepare(`UPDATE notifications SET is_read = 1, read_at = datetime('now') WHERE ${where} AND read_at IS NULL`).run(
+      ...params
+    );
+    res.json({ ok: true });
+  }
+});
+
+// Re-open a row (a manager re-flags something that needs attention).
+authRouter.post('/notifications/:id/unread', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const user = req.user!;
+  const { where, params } = notificationVisibilityWhere(user);
+  const upd = db
+    .prepare(`UPDATE notifications SET is_read = 0, read_at = NULL WHERE id = ? AND ${where}`)
+    .run(Number(req.params.id), ...params);
+  if (upd.changes === 0) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Notification not found or not visible to you' });
+    return;
   }
   res.json({ ok: true });
+});
+
+// Idempotent on-open / login-time digest checks (no scheduler in the
+// server): arrivals/departures today, overdue checkout, deposit
+// unpaid, no-show, FX stale. Date-scoped dedup keys make repeat calls
+// no-ops — one row per day per type, refreshed while unread.
+authRouter.post('/notifications/digests', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const result = runNotificationDigests(db, req.user!.propertyId);
+  res.json({ ok: true, ...result });
 });
 
 authRouter.get('/settings', requireAuth, (req: AuthedRequest, res) => {
