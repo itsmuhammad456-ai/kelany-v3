@@ -560,6 +560,26 @@ function executeApprovedOperation(
       throw new ApprovalError('INVALID_PAYMENT_STATE', 'Payment is not in PENDING_APPROVAL state', 409);
     }
 
+    // P0-1 backstop (Track 2): a payment linked to a buffet order that
+    // was voided after recording must never be approved — the void
+    // cancels pending payments itself, but a race (void + approve in
+    // flight) must still refuse here instead of posting money against
+    // a voided order.
+    if ((payment as unknown as { pos_order_id?: number | null }).pos_order_id) {
+      const linkedOrder = db
+        .prepare(`SELECT payment_status, order_number FROM pos_orders WHERE id = ? AND property_id = ?`)
+        .get((payment as unknown as { pos_order_id: number }).pos_order_id, propertyId) as
+        | { payment_status: string; order_number: string }
+        | undefined;
+      if (linkedOrder?.payment_status === 'VOIDED') {
+        throw new ApprovalError(
+          'ORDER_VOIDED',
+          `لا يمكن اعتماد الدفعة — الطلب ${linkedOrder.order_number} ملغى`,
+          409
+        );
+      }
+    }
+
     const cashBox = db
       .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
       .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string; currency: string };
