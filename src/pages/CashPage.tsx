@@ -41,6 +41,11 @@ type CashBox = {
 
 type ContainerBoxLink = { box_id: number; box_code: string; box_name_ar: string; is_primary: number };
 
+// Per-box portion of a container (migration 023): the money of this
+// container that physically sits in one linked box. The container
+// total is the SUM of its portions — never the amount in any one box.
+type ContainerPortion = { box_id: number; box_code: string; box_name_ar: string; balance: number };
+
 type CashContainer = {
   id: number;
   code: string;
@@ -63,13 +68,14 @@ type CashContainer = {
   is_mirror: number;
   is_active: number;
   boxes: ContainerBoxLink[];
+  portions: ContainerPortion[];
 };
 
 type ContainerTotals = {
   grand_total_base: number;
   totals_currency: string;
   fx_unconverted_container_ids: number[];
-  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; is_mirror: number; boxes: ContainerBoxLink[] }>;
+  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; is_mirror: number; boxes: ContainerBoxLink[]; portions: ContainerPortion[] }>;
   by_kind: Array<{ kind: string; currency: string; total: number; container_ids: number[] }>;
   by_currency: Array<{ currency: string; total: number }>;
   by_box: Array<{ box_id: number; box_code: string; box_name_ar: string; containers: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; is_shared: number }>; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>;
@@ -143,7 +149,7 @@ type SnapshotData = {
   baseCurrency: string;
   grand_total_base: number;
   by_currency: Array<{ currency: string; total: number }>;
-  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; fx_note: string }>;
+  by_container: Array<{ container_id: number; code: string; name_ar: string; kind: string; currency: string; balance: number; balance_base: number; is_shared: number; fx_note: string; portions: Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number; balance_base: number }> }>;
   by_box: Array<{ box_id: number; box_code: string; box_name_ar: string; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>;
   fx_unconverted_container_ids: number[];
   fx_rate_asof: string;
@@ -225,10 +231,13 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   // Popups
   const [boxDetail, setBoxDetail] = useState<CashBox | null>(null);
   const [containerDetail, setContainerDetail] = useState<CashContainer | null>(null);
+  // The box the user came from when opening a container detail from a
+  // box popup — cash moves opened from there land in THIS box's portion.
+  const [containerDetailBoxId, setContainerDetailBoxId] = useState<number | null>(null);
   const [containerForm, setContainerForm] = useState<{ nameAr: string; nameEn: string; kind: string; provider: string; accountRef: string; currency: string; openingBalance: string; boxIds: number[] } | null>(null);
-  const [transferModal, setTransferModal] = useState<{ from: string; to: string; amount: string; fxRate: string; notes: string } | null>(null);
-  const [profitModal, setProfitModal] = useState<{ containerId: string; amount: string; recipient: string; reason: string } | null>(null);
-  const [moveModal, setMoveModal] = useState<{ containerId: string; kind: 'deposit' | 'withdraw'; amount: string; counterAccountId: string; notes: string } | null>(null);
+  const [transferModal, setTransferModal] = useState<{ from: string; to: string; amount: string; fxRate: string; notes: string; fromCashBoxId: number | null } | null>(null);
+  const [profitModal, setProfitModal] = useState<{ containerId: string; amount: string; recipient: string; reason: string; cashBoxId: number | null } | null>(null);
+  const [moveModal, setMoveModal] = useState<{ containerId: string; kind: 'deposit' | 'withdraw'; amount: string; counterAccountId: string; notes: string; cashBoxId: number | null } | null>(null);
   const [linkModal, setLinkModal] = useState<{ containerId: string; boxId: string } | null>(null);
   const [recModal, setRecModal] = useState<{ boxId: string; type: string; actual: string; ref: string; notes: string } | null>(null);
   const [boxForm, setBoxForm] = useState<{ code: string; nameAr: string; nameEn: string; kind: 'CASH' | 'BANK' | 'WALLET' | 'POS_SETTLEMENT'; parentBoxId: string; department: string; provider: string; currency: string; openingBalance: string } | null>(null);
@@ -294,15 +303,33 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const ctxPerPage = useViewportPerPage(10, 8, 6);
   const allTxPager = usePagination(filteredCtxs.length, ctxPerPage, `${txFilterContainer}|${txFilterType}|${ctxs.length}`);
   const pageCtxs = paginate(filteredCtxs, allTxPager.page, ctxPerPage);
-  // Dense box card lines, computed from the box's own containers
-  // (same numbers the server totals report, never double-counting a
-  // shared container — it belongs to the box but is counted once
-  // in the page totals above).
+  // Per-box portion of a container (migration 023): the money of this
+  // container that sits in ONE box. The FULL container balance is
+  // NEVER a box amount — a shared container's 23,000 is not 23,000
+  // in the buffet box, it is the buffet's 5,000 portion of it.
+  const portionOf = (c: CashContainer, boxId: number) => {
+    const p = (c.portions || []).find((x) => x.box_id === boxId);
+    if (p) return p.balance;
+    // No portions data (old response): a single-box container's portion
+    // is its whole balance; a shared one is unknown — never guess full.
+    if (!c.portions) return c.boxes.some((b) => b.box_id === boxId) && c.boxes.length <= 1 ? c.balance : 0;
+    return 0;
+  };
+  // Base-converted portion, at the container's own FX rate (never 1:1).
+  const portionBaseOf = (c: CashContainer, boxId: number) => {
+    const portion = portionOf(c, boxId);
+    if (c.balance === 0) return portion;
+    return Math.round(((c.balance_base || 0) / c.balance) * portion * 100) / 100;
+  };
+  // Dense box card lines, computed from the box's own containers'
+  // PORTIONS (same numbers the server totals report, never
+  // double-counting a shared container — its portion belongs to the
+  // box, the rest of its total belongs to other boxes).
   const boxTotalText = (boxId: number) => {
     const fromServer = totals?.by_box.find((x) => x.box_id === boxId);
     if (fromServer) return fromServer.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ');
     const byCur = new Map<string, number>();
-    boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + c.balance));
+    boxContainers(boxId).forEach((c) => byCur.set(c.currency, (byCur.get(c.currency) || 0) + portionOf(c, boxId)));
     return [...byCur.entries()].map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
   };
   const boxOf = (boxId: number) => boxes.find((b) => b.id === boxId);
@@ -310,11 +337,11 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
 
   // ===== Merge-B layout helpers (display only — same server totals) =====
   // Box total in base currency (server totals; a shared container
-  // belongs to the box but is counted ONCE in the grand total).
+  // contributes only its PORTION in this box, never its full total).
   const boxTotalBase = (boxId: number) => {
     const fromServer = totals?.by_box.find((x) => x.box_id === boxId);
     if (fromServer) return fromServer.total_base;
-    return boxContainers(boxId).reduce((s, c) => s + (c.balance_base || c.balance), 0);
+    return boxContainers(boxId).reduce((s, c) => s + portionBaseOf(c, boxId), 0);
   };
   // Bank list, biggest balance first.
   const sortedBoxes = useMemo(
@@ -339,7 +366,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const grandBase = totals?.grand_total_base ?? 0;
   const typePct = (v: number) => (grandBase > 0 ? (v / grandBase) * 100 : 0);
   // Shared containers only — built from real data (a container linked
-  // to more than one box). These feed the mini-map.
+  // to more than one box). Feeds the shared count chip in the totals
+  // strip above (the mini-map was removed: containers live only
+  // inside their boxes now).
   const sharedContainers = useMemo(() => activeContainers.filter((c) => c.boxes.length > 1), [activeContainers]);
   const boxIcon = (b: CashBox) => {
     if (b.kind === 'WALLET' || b.provider === 'INSTAPAY' || b.provider === 'VODAFONE_CASH' || b.provider === 'ORANGE_CASH') return <Smartphone className="w-5 h-5 text-violet-500" />;
@@ -403,6 +432,9 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           toContainerId: Number(transferModal.to),
           amount: amt,
           fxRate: transferModal.fxRate ? Number(transferModal.fxRate) : undefined,
+          // The money leaves the SOURCE container from the box the user
+          // acted in; the destination defaults to its primary box.
+          fromCashBoxId: transferModal.fromCashBoxId ?? undefined,
           notes: transferModal.notes
         })
       });
@@ -428,7 +460,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + profitModal.containerId + '/profit-withdrawal', {
         method: 'POST',
         idempotent: true,
-        body: JSON.stringify({ amount: amt, recipient: profitModal.recipient, reason: profitModal.reason })
+        body: JSON.stringify({ amount: amt, recipient: profitModal.recipient, reason: profitModal.reason, cashBoxId: profitModal.cashBoxId ?? undefined })
       });
       flash(ar ? `تم سحب أرباح ${fmtMoney(amt, c.currency)} للمالك ${profitModal.recipient} — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Profit withdrawal posted (journal ${out.journalEntryId})`);
       setProfitModal(null);
@@ -450,7 +482,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + moveModal.containerId + '/deposit', {
           method: 'POST',
           idempotent: true,
-          body: JSON.stringify({ amount: amt, notes: moveModal.notes })
+          body: JSON.stringify({ amount: amt, notes: moveModal.notes, cashBoxId: moveModal.cashBoxId ?? undefined })
         });
         flash(ar ? `تم الإيداع — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Deposit posted (journal ${out.journalEntryId})`);
       } else {
@@ -461,7 +493,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         const out = await apiFetch<{ balance: number; journalEntryId: number }>('/api/cash/containers/' + moveModal.containerId + '/withdraw', {
           method: 'POST',
           idempotent: true,
-          body: JSON.stringify({ amount: amt, counterAccountId: Number(moveModal.counterAccountId), notes: moveModal.notes })
+          body: JSON.stringify({ amount: amt, counterAccountId: Number(moveModal.counterAccountId), notes: moveModal.notes, cashBoxId: moveModal.cashBoxId ?? undefined })
         });
         flash(ar ? `تم السحب — الرصيد الآن ${fmtMoney(out.balance, c.currency)} (قيد ${out.journalEntryId})` : `Withdrawal posted (journal ${out.journalEntryId})`);
       }
@@ -636,9 +668,18 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
   const profitContainer = profitModal ? containerOf(Number(profitModal.containerId)) : undefined;
   const moveContainer = moveModal ? containerOf(Number(moveModal.containerId)) : undefined;
   const detailBoxTotals = boxDetail ? totals?.by_box.find((b) => b.box_id === boxDetail.id) : undefined;
+  // CB-MAIN is the GENERAL box: opening it shows EVERY active
+  // container at its FULL total, and its total is the grand total of
+  // all cashboxes. Any other box shows only its own containers at
+  // their PORTION in that box.
+  const isMainBox = boxDetail?.code === 'CB-MAIN';
+  const popupContainers = boxDetail ? (isMainBox ? activeContainers : boxContainers(boxDetail.id)) : [];
+  const popupDenomBase = boxDetail
+    ? (isMainBox ? grandBase : (detailBoxTotals ? detailBoxTotals.total_base : popupContainers.reduce((s, c) => s + portionBaseOf(c, boxDetail.id), 0)))
+    : 0;
   // First container of the open box — all box-popup actions prefill
   // with it (deposit/withdraw/profit/transfer-from).
-  const detailFirstContainer = boxDetail ? boxContainers(boxDetail.id)[0] : undefined;
+  const detailFirstContainer = popupContainers[0];
 
   return (
     <div className="h-full flex flex-col gap-2.5 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
@@ -655,13 +696,13 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             <Plus className="w-3.5 h-3.5" /> {ar ? 'حاوية جديدة' : 'New Container'}
           </button>
           <button
-            onClick={() => setTransferModal({ from: activeContainers[0] ? String(activeContainers[0].id) : '', to: activeContainers[1] ? String(activeContainers[1].id) : '', amount: '', fxRate: '', notes: '' })}
+            onClick={() => setTransferModal({ from: activeContainers[0] ? String(activeContainers[0].id) : '', to: activeContainers[1] ? String(activeContainers[1].id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: null })}
             className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"
           >
             <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
           </button>
           <button
-            onClick={() => setProfitModal({ containerId: activeContainers[0] ? String(activeContainers[0].id) : '', amount: '', recipient: '', reason: '' })}
+            onClick={() => setProfitModal({ containerId: activeContainers[0] ? String(activeContainers[0].id) : '', amount: '', recipient: '', reason: '', cashBoxId: null })}
             className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold flex items-center gap-1"
           >
             <TrendingDown className="w-3.5 h-3.5" /> {ar ? 'سحب أرباح' : 'Profit Withdrawal'}
@@ -807,10 +848,17 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             </div>
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-0.5 mt-1.5">
               {snapshot.by_container.map((c) => (
-                <span key={c.container_id} className="flex justify-between gap-2">
-                  <span className="font-bold truncate">{c.name_ar}{c.is_shared === 1 ? ' ★' : ''}</span>
-                  <span className="font-mono font-bold whitespace-nowrap">{fmtMoney(c.balance, c.currency)}{c.currency !== snapshot.baseCurrency && c.fx_note !== 'no-rate' ? ` = ${fmtMoney(c.balance_base, snapshot.baseCurrency)}` : ''}</span>
-                </span>
+                <div key={c.container_id}>
+                  <span className="flex justify-between gap-2">
+                    <span className="font-bold truncate">{c.name_ar}{c.is_shared === 1 ? ' ★' : ''}</span>
+                    <span className="font-mono font-bold whitespace-nowrap">{fmtMoney(c.balance, c.currency)}{c.currency !== snapshot.baseCurrency && c.fx_note !== 'no-rate' ? ` = ${fmtMoney(c.balance_base, snapshot.baseCurrency)}` : ''}</span>
+                  </span>
+                  {(c.portions || []).length > 0 && (
+                    <span className="block text-[11px] text-slate-500 ps-2 truncate">
+                      {(c.portions || []).map((p) => `${p.box_name_ar}: ${fmtMoney(p.balance, c.currency)}`).join(' • ')}
+                    </span>
+                  )}
+                </div>
               ))}
             </div>
           </div>
@@ -854,7 +902,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                       {boxHasShared(b.id) && <span className="ms-2 text-[10px] font-extrabold text-amber-700 bg-amber-100 dark:bg-amber-950 border border-amber-300 rounded-full px-2 py-0.5">{ar ? 'مشترك' : 'shared'}</span>}
                     </span>
                     <span className="block text-[11px] text-slate-500 truncate">
-                      {b.code} • {b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box')} • {b.currency} — {conts.length > 0 ? conts.map((c) => `${ar ? c.name_ar : c.name_en} ${fmtMoney(c.balance, '')}`).join(' + ') : (ar ? 'لا توجد حاويات' : 'No containers')}
+                      {b.code} • {b.box_type === 'BANK' ? (ar ? 'حساب بنكي' : 'Bank account') : b.box_type === 'POS_SETTLEMENT' ? (ar ? 'تسوية بطاقات' : 'Card settlement') : (ar ? 'خزينة نقدية' : 'Cash box')} • {b.currency} — {conts.length > 0 ? conts.map((c) => `${ar ? c.name_ar : c.name_en} ${fmtMoney(portionOf(c, b.id), '')}`).join(' + ') : (ar ? 'لا توجد حاويات' : 'No containers')}
                     </span>
                   </span>
                   <span className="text-start shrink-0">
@@ -869,53 +917,8 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           </div>
         </div>
 
-        {/* ----- العمود الجانبي: خريطة المشترك + آخر الحركات ----- */}
+        {/* ----- العمود الجانبي: آخر الحركات (الحاويات تظهر داخل الخزن فقط) ----- */}
         <div className="flex flex-col gap-2.5 min-h-0">
-          {/* خريطة مصغّرة — تُبنى من البيانات: أي حاوية مربوطة بأكثر من خزنة */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs shrink-0">
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <h3 className="font-extrabold text-sm">{ar ? 'خريطة المشترك' : 'Shared Containers Map'}</h3>
-              <span className="text-[11px] text-slate-400">{ar ? 'الحاوية المشتركة بس — في لمحة' : 'Shared containers only — at a glance'}</span>
-            </div>
-            {sharedContainers.length === 0 && <p className="text-slate-500 text-center py-3">{ar ? 'لا توجد حاويات مشتركة بعد — اربط حاوية بأكثر من خزنة لتظهر هنا.' : 'No shared containers yet — link a container to more than one box to see it here.'}</p>}
-            {sharedContainers.map((c) => {
-              const linked = c.boxes.map((bb) => boxOf(bb.box_id)).filter((x): x is CashBox => !!x);
-              const n = Math.max(linked.length, 1);
-              return (
-                <div key={c.id} className="mb-2 last:mb-0">
-                  <div className="relative" style={{ height: 150 }}>
-                    <svg className="absolute inset-0 w-full h-full" viewBox="0 0 600 150" preserveAspectRatio="none">
-                      <defs>
-                        <marker id={`arr-${c.id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                          <path d="M0,0 L10,5 L0,10 z" fill="#c9a227" />
-                        </marker>
-                      </defs>
-                      {linked.map((b, i) => {
-                        const x = 600 * (i + 0.5) / n;
-                        return <path key={b.id} d={`M ${x} 52 C ${x} 110, 250 84, 300 108`} stroke="#c9a227" strokeWidth="3" fill="none" markerEnd={`url(#arr-${c.id})`} />;
-                      })}
-                    </svg>
-                    {linked.map((b, i) => (
-                      <button key={b.id} onClick={() => setBoxDetail(b)} className="absolute top-2 -translate-x-1/2 rounded-lg px-2.5 py-1.5 text-center text-white shadow" style={{ left: `${((i + 0.5) / n) * 100}%`, background: '#0d2a45', width: n > 2 ? `${Math.floor(94 / n)}%` : 170, maxWidth: 170 }}>
-                        <span className="block font-extrabold text-[12px] truncate">{ar ? b.name_ar : b.name_en}</span>
-                        <span className="block font-mono font-extrabold text-[13px] truncate" style={{ color: '#c9a227' }}>{boxTotalText(b.id)}</span>
-                        <span className="block text-[10px] text-slate-300">{b.code} • {boxContainers(b.id).length} {ar ? 'حاوية' : 'containers'}</span>
-                      </button>
-                    ))}
-                    <button onClick={() => setContainerDetail(c)} className="absolute bottom-2 left-1/2 -translate-x-1/2 rounded-lg px-3 py-1.5 text-center shadow" style={{ background: '#fffbeb', border: '2px solid #c9a227', width: 200, maxWidth: '90%' }}>
-                      <span className="block font-extrabold text-[12px] text-slate-900">★ {ar ? c.name_ar : c.name_en} — {ar ? 'مشتركة' : 'shared'}</span>
-                      <span className="block font-mono font-extrabold text-[14px] text-amber-800">{fmtMoney(c.balance, c.currency)}</span>
-                      <span className="block text-[10px] font-bold text-amber-800">{ar ? 'نفس الرصيد في كل الخزن • يُحسب مرة واحدة' : 'Same balance in every box • counted once'}</span>
-                    </button>
-                  </div>
-                  <p className="text-center text-[11px] font-bold text-amber-800 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg px-2 py-1.5 mt-1">
-                    ★ {ar ? c.name_ar : c.name_en} {fmtMoney(c.balance, c.currency)} {ar ? `ظاهرة في ${linked.length} ${linked.length === 1 ? 'خزنة' : 'خزن'}، لكنها فلوس واحدة — محسوبة مرة واحدة في الإجمالي` : `shown in ${linked.length} boxes, but it is one amount — counted once in the total`}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-
           {/* آخر الحركات — صفوف بنكية، والباقي في نافذة "عرض الكل" */}
           <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs flex-1 min-h-0 flex flex-col">
             <div className="flex flex-wrap items-center gap-2 mb-1 shrink-0">
@@ -964,26 +967,43 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                 </div>
               </div>
               <div className="text-end">
-                <div className="text-[11px] font-bold text-white/70">{ar ? 'إجمالي الخزنة' : 'Box total'}</div>
-                <div className="text-2xl font-black leading-tight" style={{ color: '#c9a227' }}>
-                  {detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}
-                </div>
-                {detailBoxTotals && detailBoxTotals.totals_by_currency.length > 1 && (
+                <div className="text-[11px] font-bold text-white/70">{isMainBox ? (ar ? 'الإجمالي العام — كل الخزن' : 'Grand total — all boxes') : (ar ? 'إجمالي الخزنة' : 'Box total')}</div>
+                {isMainBox ? (
+                  <div className="text-2xl font-black leading-tight" style={{ color: '#c9a227' }}>
+                    {fmtMoney(grandBase, totals?.totals_currency || cur)}
+                  </div>
+                ) : (
+                  <div className="text-2xl font-black leading-tight" style={{ color: '#c9a227' }}>
+                    {detailBoxTotals ? detailBoxTotals.totals_by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ') : fmtMoney(boxDetail.current_balance, boxDetail.currency)}
+                  </div>
+                )}
+                {!isMainBox && detailBoxTotals && detailBoxTotals.totals_by_currency.length > 1 && (
                   <div className="text-[11px] font-bold text-white/70">{ar ? 'بالعملة الأساسية: ' : 'In base currency: '}{fmtMoney(detailBoxTotals.total_base, cur)}</div>
+                )}
+                {isMainBox && (totals?.by_currency?.length ?? 0) > 1 && (
+                  <div className="text-[11px] font-bold text-white/70">{totals!.by_currency.map((t) => fmtMoney(t.total, t.currency)).join(' + ')}</div>
                 )}
               </div>
             </div>
+            {isMainBox && (
+              <p className="mt-2.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold" style={{ background: 'rgba(201,162,39,0.15)', border: '1px solid rgba(201,162,39,0.6)', color: '#c9a227' }}>
+                {ar ? 'الخزينة الرئيسية — عرض عام: كل الحاويات بإجماليها الكامل، والإجمالي هو الإجمالي العام لكل الخزن.' : 'Main treasury — general view: every container at its full total; the total is the grand total of all boxes.'}
+              </p>
+            )}
             <div className="flex flex-wrap gap-1.5 mt-2.5 text-[11px] font-bold">
-              <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20">{boxContainers(boxDetail.id).length} {ar ? 'حاوية' : 'containers'}</span>
+              <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20">{popupContainers.length} {ar ? 'حاوية' : 'containers'}</span>
               <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20">{ar ? 'الحساب المحاسبي: ' : 'GL: '}{boxDetail.account_code}</span>
               {boxDetail.pending_amount > 0 && <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-200">{ar ? '⏳ معلق غير معتمد: ' : '⏳ Pending: '}{fmtMoney(boxDetail.pending_amount, cur)}</span>}
-              {boxContainers(boxDetail.id).some((c) => c.is_shared === 1) && <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/60" style={{ color: '#c9a227' }}>{ar ? 'فيها حاوية مشتركة' : 'Has a shared container'}</span>}
+              {popupContainers.some((c) => c.is_shared === 1) && <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/60" style={{ color: '#c9a227' }}>{ar ? 'فيها حاوية مشتركة' : 'Has a shared container'}</span>}
             </div>
           </div>
 
-          {/* Containers as icon cards — click any card for its details */}
-          <h4 className="font-extrabold text-sm">{ar ? 'حاويات الخزنة — اضغط أي حاوية لفتح تفاصيلها' : 'Box Containers — tap any container for its details'}</h4>
-          {boxContainers(boxDetail.id).length === 0 && (
+          {/* Containers as icon cards — click any card for its details.
+              A card shows the PORTION in this box (for CB-MAIN, the full
+              total — it is the general view); a shared container also
+              notes its full total underneath. */}
+          <h4 className="font-extrabold text-sm">{isMainBox ? (ar ? 'كل الحاويات بإجماليها الكامل — اضغط أي حاوية لفتح تفاصيلها' : 'All containers at their full totals — tap any container for its details') : (ar ? 'حاويات الخزنة — اضغط أي حاوية لفتح تفاصيلها' : 'Box Containers — tap any container for its details')}</h4>
+          {popupContainers.length === 0 && (
             <div className="rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 px-4 py-6 text-center">
               <Wallet className="w-8 h-8 mx-auto text-slate-400" />
               <p className="text-slate-500 font-bold mt-2">{ar ? 'لا توجد حاويات في هذه الخزنة بعد' : 'No containers in this box yet'}</p>
@@ -996,14 +1016,18 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             </div>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {boxContainers(boxDetail.id).map((c) => {
+            {popupContainers.map((c) => {
               const theme = kindTheme(c.kind);
-              const share = detailBoxTotals && detailBoxTotals.total_base > 0 ? Math.round((c.balance_base / detailBoxTotals.total_base) * 100) : 0;
+              // CB-MAIN shows the full total; any other box shows only
+              // its portion of the container.
+              const shown = isMainBox ? c.balance : portionOf(c, boxDetail.id);
+              const shownBase = isMainBox ? (c.balance_base || c.balance) : portionBaseOf(c, boxDetail.id);
+              const share = popupDenomBase > 0 ? Math.round((shownBase / popupDenomBase) * 100) : 0;
               const isPrimary = (c.boxes || []).some((b) => b.box_id === boxDetail.id && b.is_primary === 1);
               return (
                 <button
                   key={c.id}
-                  onClick={() => { setBoxDetail(null); setContainerDetail(c); }}
+                  onClick={() => { setContainerDetailBoxId(boxDetail.id); setBoxDetail(null); setContainerDetail(c); }}
                   className="text-start rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-md transition-shadow"
                 >
                   <div className="flex items-center gap-2.5">
@@ -1015,13 +1039,16 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
                       <div className="text-[11px] text-slate-500 font-bold truncate">{KIND_AR[c.kind] || c.kind}{c.provider && (PROVIDER_AR[c.provider] || c.provider) !== (KIND_AR[c.kind] || c.kind) ? ` • ${PROVIDER_AR[c.provider] || c.provider}` : ''} • {c.code}</div>
                     </div>
                   </div>
-                  <div className="mt-2 text-xl font-black leading-tight">{fmtMoney(c.balance, c.currency)}</div>
-                  {c.currency !== cur && <div className="text-[11px] font-bold text-slate-500">≈ {fmtMoney(c.balance_base, cur)}</div>}
+                  <div className="mt-2 text-xl font-black leading-tight">{fmtMoney(shown, c.currency)}</div>
+                  {!isMainBox && c.is_shared === 1 && (
+                    <div className="text-[11px] font-bold text-slate-500">{ar ? 'من إجمالي ' : 'of total '}{fmtMoney(c.balance, c.currency)}</div>
+                  )}
+                  {c.currency !== cur && <div className="text-[11px] font-bold text-slate-500">≈ {fmtMoney(shownBase, cur)}</div>}
                   <div className="mt-2 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div className="h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, share))}%`, background: theme.bar }} />
                   </div>
                   <div className="flex items-center justify-between gap-1 mt-1.5">
-                    <span className="text-[11px] font-bold text-slate-500">{share}% {ar ? 'من الخزنة' : 'of the box'}</span>
+                    <span className="text-[11px] font-bold text-slate-500">{share}% {isMainBox ? (ar ? 'من الإجمالي العام' : 'of the grand total') : (ar ? 'من الخزنة' : 'of the box')}</span>
                     <span className="flex gap-1">
                       {c.is_shared === 1 && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300">{ar ? 'مشترك' : 'shared'}</span>}
                       {isPrimary && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">{ar ? 'أساسية' : 'primary'}</span>}
@@ -1031,7 +1058,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
               );
             })}
           </div>
-          {boxContainers(boxDetail.id).length > 0 && (
+          {popupContainers.length > 0 && (
             <div className="flex gap-2 flex-wrap">
               <button
                 onClick={() => { setBoxDetail(null); setContainerForm({ nameAr: '', nameEn: '', kind: 'CASH', provider: '', accountRef: '', currency: boxDetail.currency, openingBalance: '0', boxIds: [boxDetail.id] }); }}
@@ -1051,28 +1078,28 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           <div className="flex gap-2 flex-wrap">
             <button
               disabled={!detailFirstContainer}
-              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '' }); }}
+              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '', cashBoxId: boxDetail.id }); }}
               className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold disabled:opacity-40"
             >
               {ar ? 'إيداع في حاوية' : 'Deposit'}
             </button>
             <button
               disabled={!detailFirstContainer}
-              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '' }); }}
+              onClick={() => { setBoxDetail(null); setMoveModal({ containerId: String(detailFirstContainer!.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '', cashBoxId: boxDetail.id }); }}
               className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-40"
             >
               {ar ? 'سحب من حاوية' : 'Withdraw'}
             </button>
             <button
               disabled={!detailFirstContainer}
-              onClick={() => { setBoxDetail(null); setTransferModal({ from: String(detailFirstContainer!.id), to: activeContainers.find((c) => c.id !== detailFirstContainer!.id) ? String(activeContainers.find((c) => c.id !== detailFirstContainer!.id)!.id) : '', amount: '', fxRate: '', notes: '' }); }}
+              onClick={() => { setBoxDetail(null); setTransferModal({ from: String(detailFirstContainer!.id), to: activeContainers.find((c) => c.id !== detailFirstContainer!.id) ? String(activeContainers.find((c) => c.id !== detailFirstContainer!.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: boxDetail.id }); }}
               className="px-3 py-1.5 rounded border font-bold flex items-center gap-1 disabled:opacity-40"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل بين حاويتين' : 'Transfer'}
             </button>
             <button
               disabled={!detailFirstContainer}
-              onClick={() => { setBoxDetail(null); setProfitModal({ containerId: String(detailFirstContainer!.id), amount: '', recipient: '', reason: '' }); }}
+              onClick={() => { setBoxDetail(null); setProfitModal({ containerId: String(detailFirstContainer!.id), amount: '', recipient: '', reason: '', cashBoxId: boxDetail.id }); }}
               className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold disabled:opacity-40"
             >
               {ar ? 'سحب أرباح' : 'Profit Withdrawal'}
@@ -1099,13 +1126,29 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
             <div><span className="text-slate-500">{ar ? 'الرصيد الحالي: ' : 'Current balance: '}</span><strong className="text-emerald-600">{fmtMoney(containerDetail.balance, containerDetail.currency)}</strong></div>
             <div><span className="text-slate-500">{ar ? 'الحساب المحاسبي: ' : 'GL account: '}</span><strong>{containerDetail.account_code} — {containerDetail.account_name_ar}</strong></div>
             <div className="col-span-2"><span className="text-slate-500">{ar ? 'مرتبطة بخزن: ' : 'Linked to boxes: '}</span><strong>{containerDetail.boxes.map((b) => `${b.box_name_ar}${b.is_primary ? ' ★' : ''}`).join('، ') || '—'}</strong></div>
-            {containerDetail.is_shared === 1 && <p className="col-span-2 text-violet-600 font-bold">{ar ? 'حاوية مشتركة — تظهر تحت كل خزنة مرتبطة بها، لكنها تُحسب مرة واحدة فقط في الإجمالي.' : 'Shared container — listed under every linked box but counted once in totals.'}</p>}
+            {containerDetail.is_shared === 1 && <p className="col-span-2 text-violet-600 font-bold">{ar ? 'حاوية مشتركة — تظهر تحت كل خزنة مرتبطة بها، ولكل خزنة حصتها الخاصة من الرصيد؛ الإجمالي هو مجموع الحصص، ويُحسب مرة واحدة فقط في الإجمالي العام.' : 'Shared container — listed under every linked box, each box holding its own portion; the total is the sum of the portions, counted once in the grand total.'}</p>}
+          </div>
+          {/* Total = sum of per-box portions (migration 023) */}
+          <div className="rounded-xl border-2 px-3 py-2.5" style={{ borderColor: '#c9a227', background: '#fffbeb' }}>
+            <div className="flex justify-between gap-2">
+              <span className="font-extrabold text-sm">{ar ? 'إجمالي الحاوية (مجموع الحصص)' : 'Container total (sum of portions)'}</span>
+              <span className="font-mono font-black text-base text-emerald-700">{fmtMoney(containerDetail.balance, containerDetail.currency)}</span>
+            </div>
+            {(containerDetail.portions || []).map((p) => (
+              <div key={p.box_id} className="flex justify-between gap-2 text-[12px] border-t border-amber-200/70 pt-1 mt-1">
+                <span className="font-bold text-slate-700">{p.box_name_ar} <span className="text-slate-400">({p.box_code})</span></span>
+                <span className="font-mono font-bold text-slate-900">{fmtMoney(p.balance, containerDetail.currency)}</span>
+              </div>
+            ))}
+            {(containerDetail.portions || []).length === 0 && (
+              <p className="text-slate-500 text-[11px] mt-1">{ar ? 'لا توجد حصص مسجلة لهذه الحاوية بعد.' : 'No portions recorded for this container yet.'}</p>
+            )}
           </div>
           <div className="flex gap-2 flex-wrap">
-            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '' }); }} className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold">{ar ? 'إيداع' : 'Deposit'}</button>
-            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '' }); }} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'سحب' : 'Withdraw'}</button>
-            <button onClick={() => { setContainerDetail(null); setProfitModal({ containerId: String(containerDetail.id), amount: '', recipient: '', reason: '' }); }} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{ar ? 'سحب أرباح' : 'Profit Withdrawal'}</button>
-            <button onClick={() => { setContainerDetail(null); setTransferModal({ from: String(containerDetail.id), to: activeContainers.find((c) => c.id !== containerDetail.id) ? String(activeContainers.find((c) => c.id !== containerDetail.id)!.id) : '', amount: '', fxRate: '', notes: '' }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل منها' : 'Transfer from'}</button>
+            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'deposit', amount: '', counterAccountId: '', notes: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-emerald-600 text-white font-bold">{ar ? 'إيداع' : 'Deposit'}</button>
+            <button onClick={() => { setContainerDetail(null); setMoveModal({ containerId: String(containerDetail.id), kind: 'withdraw', amount: '', counterAccountId: '', notes: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold">{ar ? 'سحب' : 'Withdraw'}</button>
+            <button onClick={() => { setContainerDetail(null); setProfitModal({ containerId: String(containerDetail.id), amount: '', recipient: '', reason: '', cashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{ar ? 'سحب أرباح' : 'Profit Withdrawal'}</button>
+            <button onClick={() => { setContainerDetail(null); setTransferModal({ from: String(containerDetail.id), to: activeContainers.find((c) => c.id !== containerDetail.id) ? String(activeContainers.find((c) => c.id !== containerDetail.id)!.id) : '', amount: '', fxRate: '', notes: '', fromCashBoxId: containerDetailBoxId ?? containerDetail.primary_box_id ?? null }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تحويل منها' : 'Transfer from'}</button>
             <button onClick={() => { setContainerDetail(null); setLinkModal({ containerId: String(containerDetail.id), boxId: boxes[0] ? String(boxes[0].id) : '' }); }} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Link2 className="w-3.5 h-3.5" /> {ar ? 'ربط بخزنة أخرى' : 'Link to another box'}</button>
           </div>
           <h4 className="font-extrabold text-sm border-t pt-3">{ar ? 'حركات الحاوية — جاية من فين ورايحة فين (20)' : 'Container Movements — from where / to where (20)'}</h4>
