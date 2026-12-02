@@ -1,0 +1,311 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { getBookingFinancialSummary } from './reservationService.ts';
+import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getStoredRate, rateAgeHours } from './fxService.ts';
+import { emitNotification } from './notificationService.ts';
+import { roundMoney } from '../utils/crypto.ts';
+
+/**
+ * Notification digests — idempotent on-open / login-time checks.
+ *
+ * DIGEST DECISION (no scheduler exists in the server and the user is
+ * away): time-based events (arrivals/departures today, overdue
+ * checkout, deposit unpaid, FX stale, no-show) are computed by this
+ * module when the client calls POST /api/notifications/digests — on
+ * login and when the Front Desk opens — instead of by a server cron.
+ * Every digest row carries a date-scoped dedup key, so repeated calls
+ * are no-ops: one row per day per type, refreshed in place while
+ * unread. No scheduler, no background job, no business writes.
+ */
+
+function todayInTimezone(timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+function timeInTimezone(timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('hour')}:${get('minute')}`;
+}
+
+function addDaysISO(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function expiresIn48h(): string {
+  return new Date(Date.now() + 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+export interface DigestResult {
+  created: string[];
+  checkedAt: string;
+}
+
+/**
+ * Run every digest check for one property. Idempotent: a second call
+ * on the same day refreshes (never duplicates) the same rows.
+ * Returns the type codes of rows created or refreshed this call.
+ */
+export function runNotificationDigests(db: DatabaseSync, propertyId: number): DigestResult {
+  const created: string[] = [];
+  const prop = db.prepare('SELECT timezone, check_out_time FROM properties WHERE id = ?').get(propertyId) as
+    | { timezone: string; check_out_time: string }
+    | undefined;
+  const timezone = prop?.timezone || 'Africa/Cairo';
+  const checkOutTime = prop?.check_out_time || '12:00';
+  const today = todayInTimezone(timezone);
+  const tomorrow = addDaysISO(today, 1);
+  const expiresAt = expiresIn48h();
+  const baseCurrency = getBaseCurrency(db, propertyId);
+
+  const note = (type: string, ids: number[]) => {
+    if (ids.length > 0) created.push(type);
+  };
+
+  // --- Arrivals today (one row: count + first room) ---
+  const arrivals = db
+    .prepare(
+      `SELECT s.id, s.room_id, r.room_number, b.booking_number
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND s.status = 'CONFIRMED' AND s.check_in_date = ?
+       ORDER BY r.room_number LIMIT 1`
+    )
+    .get(propertyId, today) as { room_number: string; booking_number: string } | undefined;
+  const arrivalsCount = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CONFIRMED' AND check_in_date = ?`
+      )
+      .get(propertyId, today) as { cnt: number }
+  ).cnt;
+  if (arrivalsCount > 0 && arrivals) {
+    note(
+      'ARRIVALS_TODAY',
+      emitNotification(db, {
+        propertyId,
+        type: 'ARRIVALS_TODAY',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `وصول اليوم — ${arrivalsCount} حجز`,
+        titleEn: `Arrivals today — ${arrivalsCount} booking(s)`,
+        bodyAr: `${arrivalsCount} وصول اليوم — أول غرفة ${arrivals.room_number} (${arrivals.booking_number})`,
+        bodyEn: `${arrivalsCount} arrival(s) today — first room ${arrivals.room_number} (${arrivals.booking_number})`,
+        linkRoute: '/frontdesk',
+        entityType: 'DIGEST',
+        entityId: today,
+        data: { date: today, count: arrivalsCount },
+        dedupKey: `ARRIVALS:${today}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- Departures today (count + how many still owe money) ---
+  const depRows = db
+    .prepare(
+      `SELECT DISTINCT s.booking_id, r.room_number, b.booking_number
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND s.status = 'CHECKED_IN' AND s.check_out_date = ?`
+    )
+    .all(propertyId, today) as Array<{ booking_id: number; room_number: string; booking_number: string }>;
+  if (depRows.length > 0) {
+    let withBalance = 0;
+    for (const row of depRows) {
+      const fin = getBookingFinancialSummary(db, row.booking_id);
+      if (fin.balanceDue > 0.01) withBalance++;
+    }
+    const first = depRows[0];
+    note(
+      'DEPARTURES_TODAY',
+      emitNotification(db, {
+        propertyId,
+        type: 'DEPARTURES_TODAY',
+        severity: withBalance > 0 ? 'warning' : 'info',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `مغادرة اليوم — ${depRows.length} حجز`,
+        titleEn: `Departures today — ${depRows.length} booking(s)`,
+        bodyAr:
+          withBalance > 0
+            ? `${depRows.length} مغادرة اليوم — ${withBalance} منها عليها رصيد مستحق — أول غرفة ${first.room_number}`
+            : `${depRows.length} مغادرة اليوم — أول غرفة ${first.room_number} (${first.booking_number})`,
+        bodyEn:
+          withBalance > 0
+            ? `${depRows.length} departure(s) today — ${withBalance} with balance due — first room ${first.room_number}`
+            : `${depRows.length} departure(s) today — first room ${first.room_number} (${first.booking_number})`,
+        linkRoute: '/frontdesk',
+        entityType: 'DIGEST',
+        entityId: today,
+        data: { date: today, count: depRows.length, withBalance },
+        dedupKey: `DEPARTURES:${today}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- Overdue checkout: still CHECKED_IN past checkout time ---
+  const nowTime = timeInTimezone(timezone);
+  const overdue = db
+    .prepare(
+      `SELECT s.id, s.check_out_date, r.room_number, b.booking_number
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND s.status = 'CHECKED_IN'
+         AND (s.check_out_date < ? OR (s.check_out_date = ? AND ? > ?))
+       ORDER BY s.check_out_date, r.room_number`
+    )
+    .all(propertyId, today, today, nowTime, checkOutTime) as Array<{
+    check_out_date: string;
+    room_number: string;
+    booking_number: string;
+  }>;
+  if (overdue.length > 0) {
+    const first = overdue[0];
+    note(
+      'OVERDUE_CHECKOUT',
+      emitNotification(db, {
+        propertyId,
+        type: 'OVERDUE_CHECKOUT',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `مغادرة متأخرة — ${overdue.length} غرفة`,
+        titleEn: `Overdue checkout — ${overdue.length} room(s)`,
+        bodyAr: `${overdue.length} غرفة تجاوزت وقت المغادرة (${checkOutTime}) — أول غرفة ${first.room_number} (${first.booking_number})`,
+        bodyEn: `${overdue.length} room(s) past checkout time (${checkOutTime}) — first room ${first.room_number} (${first.booking_number})`,
+        linkRoute: '/frontdesk',
+        entityType: 'DIGEST',
+        entityId: today,
+        data: { date: today, count: overdue.length },
+        dedupKey: `OVERDUE_CHECKOUT:${today}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- Deposit unpaid: check-in today/tomorrow, deposit not fully paid ---
+  // Check-in is blocked until the deposit is fully paid, so this is the
+  // "will block" warning. Amounts come from getBookingFinancialSummary
+  // — the same source the booking card and the check-in block use.
+  const depBookings = db
+    .prepare(
+      `SELECT DISTINCT b.id, b.booking_number, b.currency
+       FROM bookings b JOIN stays s ON s.booking_id = b.id
+       WHERE b.property_id = ? AND b.deposit_expected > 0
+         AND s.status IN ('CONFIRMED', 'CHECKED_IN')
+         AND s.check_in_date >= ? AND s.check_in_date <= ?`
+    )
+    .all(propertyId, today, tomorrow) as Array<{ id: number; booking_number: string; currency: string }>;
+  const unpaid: Array<{ booking_number: string; remaining: number; currency: string; bookingId: number }> = [];
+  for (const b of depBookings) {
+    const fin = getBookingFinancialSummary(db, b.id);
+    if (fin.depositExpected > 0 && fin.depositRemaining > 0.01) {
+      unpaid.push({ booking_number: b.booking_number, remaining: fin.depositRemaining, currency: fin.currency, bookingId: b.id });
+    }
+  }
+  if (unpaid.length > 0) {
+    const worst = unpaid.sort((a, b) => b.remaining - a.remaining)[0];
+    note(
+      'DEPOSIT_UNPAID',
+      emitNotification(db, {
+        propertyId,
+        type: 'DEPOSIT_UNPAID',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `عربون غير مكتمل — ${unpaid.length} حجز`,
+        titleEn: `Deposit unpaid — ${unpaid.length} booking(s)`,
+        bodyAr: `${unpaid.length} حجز وصوله اليوم/غداً وعربونه غير مكتمل — أكبر مبلغ متبقٍ ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — تسجيل الوصول سيتوقف حتى اكتمال العربون`,
+        bodyEn: `${unpaid.length} booking(s) arriving today/tomorrow with deposit unpaid — largest remaining ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — check-in will be blocked until the deposit is paid`,
+        linkRoute: '/reservations',
+        entityType: 'DIGEST',
+        entityId: today,
+        data: { date: today, count: unpaid.length, worstBookingId: worst.bookingId, worstRemaining: worst.remaining, currency: worst.currency },
+        dedupKey: `DEPOSIT_UNPAID:${today}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- No-show: CONFIRMED, check-in date passed, never checked in ---
+  const noShows = db
+    .prepare(
+      `SELECT s.id, r.room_number, b.booking_number
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND s.status = 'CONFIRMED' AND s.check_in_date < ?
+       ORDER BY s.check_in_date, r.room_number LIMIT 1`
+    )
+    .get(propertyId, today) as { room_number: string; booking_number: string } | undefined;
+  const noShowCount = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CONFIRMED' AND check_in_date < ?`
+      )
+      .get(propertyId, today) as { cnt: number }
+  ).cnt;
+  if (noShowCount > 0 && noShows) {
+    note(
+      'NO_SHOW',
+      emitNotification(db, {
+        propertyId,
+        type: 'NO_SHOW',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `عدم حضور — ${noShowCount} حجز`,
+        titleEn: `No-show — ${noShowCount} booking(s)`,
+        bodyAr: `${noShowCount} حجز لم يحضر في موعد وصوله — أول غرفة ${noShows.room_number} (${noShows.booking_number})`,
+        bodyEn: `${noShowCount} booking(s) never arrived on their check-in date — first room ${noShows.room_number} (${noShows.booking_number})`,
+        linkRoute: '/frontdesk',
+        entityType: 'DIGEST',
+        entityId: today,
+        data: { date: today, count: noShowCount },
+        dedupKey: `NO_SHOW:${today}`,
+        expiresAt
+      })
+    );
+  }
+
+  // --- FX stale / missing: reuse the fxService stale computation ---
+  // One row per currency per day. Sync only (getStoredRate +
+  // rateAgeHours + getFxStaleHours): the digest only judges the stored
+  // rate, never the network — no live fetch here.
+  const active = getActiveCurrencies(db, propertyId).filter((c) => c !== baseCurrency);
+  const staleThreshold = getFxStaleHours(db, propertyId);
+  for (const cur of active) {
+    const stored = getStoredRate(db, propertyId, cur, baseCurrency);
+    const missing = stored === null;
+    const staleHours = stored ? rateAgeHours(stored.fetchedAt) : null;
+    const stale = missing || (staleHours !== null && staleHours > staleThreshold);
+    if (!stale) continue;
+    note(
+      'FX_STALE',
+      emitNotification(db, {
+        propertyId,
+        type: 'FX_STALE',
+        severity: missing ? 'error' : 'warning',
+        audience: { roleCodes: ['HOTEL_MANAGER', 'ACCOUNTANT', 'RECEPTIONIST'] },
+        titleAr: missing ? `لا يوجد سعر صرف ${cur}` : `سعر صرف قديم ${cur}`,
+        titleEn: missing ? `No exchange rate for ${cur}` : `Stale exchange rate ${cur}`,
+        bodyAr: missing
+          ? `لا يوجد سعر صرف محفوظ ${cur}/${baseCurrency} — الدفع بهذه العملة سيرفض حتى تحديث السعر`
+          : `سعر صرف ${cur}/${baseCurrency} قديم منذ ${Math.round(staleHours || 0)} ساعة — الحد المسموح ${staleThreshold} ساعة`,
+        bodyEn: missing
+          ? `No stored rate ${cur}/${baseCurrency} — payments in this currency will be refused until the rate is updated`
+          : `Rate ${cur}/${baseCurrency} is stale (${Math.round(staleHours || 0)}h old)`,
+        linkRoute: '/cash',
+        entityType: 'CURRENCY',
+        entityId: cur,
+        data: { currency: cur, baseCurrency, staleHours: staleHours ?? null, missing },
+        dedupKey: `FX_STALE:${today}:${cur}`,
+        expiresAt
+      })
+    );
+  }
+
+  return { created, checkedAt: new Date().toISOString() };
+}
