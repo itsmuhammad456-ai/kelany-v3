@@ -53,6 +53,11 @@ interface EditDetail {
     tax_exempt: number;
     notes: string;
     half_day_mode?: string;
+    /** Payment schedule (migration 034). */
+    payment_schedule?: string;
+    reminder_interval_days?: number;
+    pay_later?: number;
+    pay_later_note?: string;
     booking_source_id?: number | null;
     corporate_account_id?: number | null;
     booking_group_id?: number | null;
@@ -148,6 +153,11 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [discountType, setDiscountType] = useState<'NONE' | 'PERCENT' | 'FIXED'>('NONE');
   const [discountValue, setDiscountValue] = useState('');
   const [depositExpected, setDepositExpected] = useState('');
+  // Payment schedule + reminder rhythm + trusted pay-later (034).
+  const [paymentSchedule, setPaymentSchedule] = useState<'FULL' | 'DEPOSIT_BALANCE' | 'PER_DAY'>('FULL');
+  const [reminderIntervalDays, setReminderIntervalDays] = useState(1);
+  const [payLater, setPayLater] = useState(false);
+  const [payLaterNote, setPayLaterNote] = useState('');
   // Tax / service charge are OPT-IN: off by default. Initial value comes
   // from the booking itself (a booking that had tax keeps it).
   const [applyTax, setApplyTax] = useState(false);
@@ -187,6 +197,10 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         setDiscountType((b.discount_type as typeof discountType) || 'NONE');
         setDiscountValue(b.discount_value ? String(b.discount_value) : '');
         setDepositExpected(b.deposit_expected ? String(b.deposit_expected) : '');
+        setPaymentSchedule(b.payment_schedule === 'PER_DAY' || b.payment_schedule === 'DEPOSIT_BALANCE' ? b.payment_schedule : 'FULL');
+        setReminderIntervalDays(Math.min(30, Math.max(1, Number(b.reminder_interval_days) || 1)));
+        setPayLater(Number(b.pay_later || 0) === 1);
+        setPayLaterNote(b.pay_later_note || '');
         setApplyTax(!Boolean(b.tax_exempt));
         setBookingSourceId(b.booking_source_id ?? null);
         setCorporateAccountId(b.corporate_account_id ?? null);
@@ -395,6 +409,10 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           depositExpected: dep,
           taxExempt: !applyTax,
           notes,
+          paymentSchedule,
+          reminderIntervalDays,
+          payLater,
+          payLaterNote: payLater ? payLaterNote.trim() : '',
           bookingSourceId,
           corporateAccountId,
           bookingGroupId,
@@ -555,6 +573,64 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   <label className="label">{ar ? 'الطلبات الخاصة والملاحظات' : 'Special Requests & Notes'}</label>
                   <textarea value={notes} onChange={e => setNotes(e.target.value)} className="input" rows={2} />
                 </div>
+              </div>
+
+              {/* Payment schedule + reminder rhythm + trusted pay-later (034). */}
+              <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs">
+                <div className="font-bold text-sm">{ar ? 'طريقة الدفع والتذكير' : 'Payment schedule & reminders'}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {([
+                    { v: 'FULL', ar: 'دفع كامل', en: 'Pay in full' },
+                    { v: 'DEPOSIT_BALANCE', ar: 'عربون + باقي', en: 'Deposit + balance' },
+                    { v: 'PER_DAY', ar: 'دفع يومي', en: 'Pay per day' }
+                  ] as const).map((o) => (
+                    <button
+                      key={o.v}
+                      type="button"
+                      onClick={() => setPaymentSchedule(o.v)}
+                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${paymentSchedule === o.v ? 'border-[#c9a227] bg-amber-50 dark:bg-amber-950/30 ring-1 ring-[#c9a227]/40' : 'border-slate-200 dark:border-slate-700'}`}
+                    >
+                      <div className="font-bold">{ar ? o.ar : o.en}</div>
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={reminderIntervalDays}
+                        onChange={e => setReminderIntervalDays(Math.min(30, Math.max(1, Number(e.target.value) || 1)))}
+                        className="input w-20"
+                      />
+                      <span className="text-slate-500">{ar ? 'يوم' : 'day(s)'}</span>
+                    </div>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input type="checkbox" checked={payLater} onChange={e => setPayLater(e.target.checked)} className="mt-0.5" />
+                    <span>
+                      <span className="font-semibold block">{ar ? 'دفع آجل / ضيف موثوق' : 'Pay later / trusted guest'}</span>
+                      <span className="text-[11px] text-slate-500 block">
+                        {ar ? 'التذكير يصبح متابعة مدير فقط — والمبلغ المستحق يبقى ظاهراً وحقيقياً.' : 'Reminder becomes a manager follow-up only — the balance due stays real and visible.'}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                {payLater && (
+                  <div>
+                    <label className="label">{ar ? 'من سيدفع؟ (مثال: شركة — التاريخ غير معروف)' : 'Who will pay? (e.g. a company — date unknown)'}</label>
+                    <input
+                      type="text"
+                      value={payLaterNote}
+                      onChange={e => setPayLaterNote(e.target.value)}
+                      className="input"
+                      placeholder={ar ? 'شركة… / جهة… — التاريخ غير معروف بعد' : 'Company… / payer… — date unknown yet'}
+                    />
+                  </div>
+                )}
               </div>
 
               {/* Stays editor */}
