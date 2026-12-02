@@ -81,6 +81,11 @@ export interface BookingRow {
     pendingApprovalAmount: number;
     rejectedAmount: number;
     balanceDue: number;
+    /** True when a legacy payment could not be converted (no stored FX
+        rate): its amount is NOT in Paid, so Due may be overstated.
+        `legacyFxCurrencies` names the unconverted currencies. */
+    legacyFxUnknown?: boolean;
+    legacyFxCurrencies?: string[];
     depositExpected?: number;
     depositPaid?: number;
     depositRemaining?: number;
@@ -324,6 +329,42 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             </div>
           )}
 
+          {/* Track 1 P0 — money exceptions, each its own line, only when
+              it exists. Pending never reduces Due; gateway money is in
+              flight (not paid yet); overpayment is shown, never netted
+              silently; rejected money is not hidden. */}
+          {booking.financials.approvedAwaitingGateway > 0 && (
+            <div className="flex items-center gap-1 text-[10px] text-sky-600 dark:text-sky-400 font-medium">
+              <Clock className="w-3 h-3" />
+              {ar ? `بانتظار التسوية من البوابة: ${fmtMoney(booking.financials.approvedAwaitingGateway, currency)}` : `Awaiting gateway settlement: ${fmtMoney(booking.financials.approvedAwaitingGateway, currency)}`}
+            </div>
+          )}
+
+          {(booking.financials.overpayment || 0) > 0 && (
+            <div className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+              <CreditCard className="w-3 h-3" />
+              {ar ? `مدفوع زيادة: ${fmtMoney(booking.financials.overpayment || 0, currency)}` : `Overpaid: ${fmtMoney(booking.financials.overpayment || 0, currency)}`}
+            </div>
+          )}
+
+          {booking.financials.rejectedAmount > 0 && (
+            <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400 font-medium">
+              <XCircle className="w-3 h-3" />
+              {ar ? `مدفوعات مرفوضة: ${fmtMoney(booking.financials.rejectedAmount, currency)}` : `Rejected payments: ${fmtMoney(booking.financials.rejectedAmount, currency)}`}
+            </div>
+          )}
+
+          {booking.financials.legacyFxUnknown && (
+            <div className="flex items-start gap-1 rounded-md bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 px-1.5 py-1 text-[10px] text-amber-700 dark:text-amber-300 font-bold">
+              <span>⚠</span>
+              <span>
+                {ar
+                  ? `لا يوجد سعر صرف لتحويل دفعة قديمة (${(booking.financials.legacyFxCurrencies || []).join('، ') || 'عملة أجنبية'}) — لم تُحتسب في المدفوع، والمتبقي قد يكون أعلى من الحقيقي`
+                  : `No exchange rate for a legacy payment (${(booking.financials.legacyFxCurrencies || []).join(', ') || 'foreign currency'}) — not counted in Paid, so Due may be overstated`}
+              </span>
+            </div>
+          )}
+
           {(booking.financials.depositExpected || 0) > 0 && (
             <div
               className={`flex items-center gap-1 text-[10px] font-bold ${
@@ -440,9 +481,16 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             </button>
           )}
           {canOperate && !firstConfirmedStay && firstCheckedInStay && (
-            <button onClick={() => onStayAction(booking, firstCheckedInStay, 'checkout')}
+            <button
+              onClick={() => onStayAction(booking, firstCheckedInStay, 'checkout')}
+              title={balanceDue > 0.01
+                ? (ar ? `يوجد رصيد مستحق ${fmtMoney(balanceDue, currency)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(balanceDue, currency)} — collect it first (or manager override with reason)`)
+                : undefined}
               className="btn-xs bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1">
               <LogOut className="w-3.5 h-3.5" /> {ar ? 'مغادرة' : 'Check-out'}
+              {balanceDue > 0.01 && (
+                <span className="font-bold">• {ar ? `متبقٍ ${fmtMoney(balanceDue, currency)}` : `due ${fmtMoney(balanceDue, currency)}`}</span>
+              )}
             </button>
           )}
         </div>
