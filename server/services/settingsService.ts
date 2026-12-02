@@ -133,22 +133,18 @@ export function getOnboardingCompleted(db: DatabaseSync, propertyId: number): bo
 
 /**
  * Expenses policy (migration: expenses page) — both in the hotel's base
- * currency, never FX-converted. Both limits are OPTIONAL and default to
- * OFF (no limit): a stored value of '' or 0 means "بدون حد". When a
- * receipt threshold IS set, a receipt photo becomes mandatory at or
- * above it; when a receptionist cap IS set, it is the largest single
- * expense a receptionist may record (above it needs a manager). The
- * written no-receipt reason is ALWAYS required when no receipt is
- * attached, limit or no limit.
+ * currency, never FX-converted. Receipt photo becomes mandatory at or
+ * above the threshold; the receptionist cap is the largest single expense
+ * a receptionist may record (above it needs a manager).
  */
-export function getExpenseReceiptThreshold(db: DatabaseSync, propertyId: number): number | null {
-  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', ''));
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
+export function getExpenseReceiptThreshold(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
+  return Number.isFinite(raw) && raw >= 0 ? raw : 1000;
 }
 
-export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number): number | null {
-  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', ''));
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
+export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
+  return Number.isFinite(raw) && raw >= 0 ? raw : 500;
 }
 
 /** Everything the Settings page needs, in one call. */
@@ -175,8 +171,29 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       payment_methods_enabled: settings.payment_methods_enabled ?? '',
       fx_auto_refresh_hours: settings.fx_auto_refresh_hours ?? '24',
       onboarding_completed: settings.onboarding_completed ?? '1',
-      expense_receipt_threshold: settings.expense_receipt_threshold ?? '',
-      expense_receptionist_cap: settings.expense_receptionist_cap ?? ''
+      expense_receipt_threshold: settings.expense_receipt_threshold ?? '1000',
+      expense_receptionist_cap: settings.expense_receptionist_cap ?? '500',
+      hk_points_enabled: settings.hk_points_enabled ?? '1',
+      hk_points_checkout_clean: settings.hk_points_checkout_clean ?? '10',
+      hk_points_stayover: settings.hk_points_stayover ?? '4',
+      hk_points_deep_clean: settings.hk_points_deep_clean ?? '20',
+      hk_points_turnover: settings.hk_points_turnover ?? '15',
+      hk_points_touch_up: settings.hk_points_touch_up ?? '3',
+      hk_points_blocking_bonus: settings.hk_points_blocking_bonus ?? '5',
+      hk_points_early_bonus: settings.hk_points_early_bonus ?? '2',
+      hk_points_early_minutes: settings.hk_points_early_minutes ?? '30',
+      hk_points_score_bonus: settings.hk_points_score_bonus ?? '3',
+      hk_points_score_threshold: settings.hk_points_score_threshold ?? '90',
+      hk_points_fail_penalty: settings.hk_points_fail_penalty ?? '5',
+      hk_points_late_penalty: settings.hk_points_late_penalty ?? '2',
+      hk_points_cover_bonus: settings.hk_points_cover_bonus ?? '3',
+      hk_inspection_required: settings.hk_inspection_required ?? '1',
+      hk_inspection_pass_score: settings.hk_inspection_pass_score ?? '70',
+      hk_max_rooms_per_housekeeper_per_shift: settings.hk_max_rooms_per_housekeeper_per_shift ?? '12',
+      hk_default_deadline_time: settings.hk_default_deadline_time ?? '14:00',
+      hk_sla_minutes_turnover: settings.hk_sla_minutes_turnover ?? '120',
+      hk_zones: settings.hk_zones ?? '[]',
+      hk_require_clean_for_checkin: settings.hk_require_clean_for_checkin ?? '1'
     },
     taxPolicy: getTaxPolicy(db, propertyId),
     bookingPolicy: getBookingPolicy(db, propertyId),
@@ -197,7 +214,13 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap'] as const;
+const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap',
+  // Housekeeping points & flow (migration 029) — all values live in
+  // hotel_settings, never hard-coded; the Points settings popup saves here.
+  'hk_points_enabled', 'hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up',
+  'hk_points_blocking_bonus', 'hk_points_early_bonus', 'hk_points_early_minutes', 'hk_points_score_bonus', 'hk_points_score_threshold',
+  'hk_points_fail_penalty', 'hk_points_late_penalty', 'hk_points_cover_bonus', 'hk_inspection_required', 'hk_inspection_pass_score',
+  'hk_max_rooms_per_housekeeper_per_shift', 'hk_default_deadline_time', 'hk_sla_minutes_turnover', 'hk_zones', 'hk_require_clean_for_checkin'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -272,6 +295,17 @@ export function updateEffectiveSettings(
   if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
   if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
   if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));
+  // Housekeeping points & flow (migration 029): points are settings, not
+  // code — clamp them so a typo cannot award 10,000 points a room.
+  for (const k of ['hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up', 'hk_points_blocking_bonus', 'hk_points_early_bonus', 'hk_points_score_bonus', 'hk_points_fail_penalty', 'hk_points_late_penalty', 'hk_points_cover_bonus']) {
+    if (kv[k] !== undefined) kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 1000, k));
+  }
+  if (kv.hk_points_early_minutes !== undefined) kv.hk_points_early_minutes = String(clamp(Math.round(Number(kv.hk_points_early_minutes)), 0, 1440, 'hk_points_early_minutes'));
+  if (kv.hk_points_score_threshold !== undefined) kv.hk_points_score_threshold = String(clamp(Math.round(Number(kv.hk_points_score_threshold)), 0, 100, 'hk_points_score_threshold'));
+  if (kv.hk_inspection_pass_score !== undefined) kv.hk_inspection_pass_score = String(clamp(Math.round(Number(kv.hk_inspection_pass_score)), 0, 100, 'hk_inspection_pass_score'));
+  if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(clamp(Math.round(Number(kv.hk_max_rooms_per_housekeeper_per_shift)), 1, 100, 'hk_max_rooms'));
+  if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(clamp(Math.round(Number(kv.hk_sla_minutes_turnover)), 0, 1440, 'hk_sla_minutes_turnover'));
+  if (kv.hk_default_deadline_time !== undefined) kv.hk_default_deadline_time = validateTime(kv.hk_default_deadline_time, 'hk_default_deadline_time');
   if (kv.active_currencies !== undefined) {
     const list = String(kv.active_currencies).split(',').map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c));
     kv.active_currencies = [...new Set(list)].join(',');
