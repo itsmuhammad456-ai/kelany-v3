@@ -3,6 +3,7 @@ import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/cry
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
+import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount, storedRateOrNull } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -147,6 +148,20 @@ export function checkRoomOverlap(
       409
     );
   }
+
+  // Channel blocks occupy free dates exactly like a CONFIRMED stay
+  // (design §5 rule 3 / §6.7): a new Kelany booking overlapping an ACTIVE
+  // channel block is refused with CHANNEL_BLOCKED. Kelany stays are never
+  // moved by a feed — the overlap the other way round is a conflict, not
+  // a refusal (see channelService.detectConflictsForBlock).
+  const channelBlock = findBlockingBlock(db, propertyId, roomId, candidateRange.effectiveIn, candidateRange.effectiveOut);
+  if (channelBlock) {
+    throw new ReservationError(
+      'CHANNEL_BLOCKED',
+      `Room ${room.room_number} is blocked by ${channelBlock.channelName} (${channelBlock.startDate} → ${channelBlock.endDate})`,
+      409
+    );
+  }
 }
 
 export function getAvailableRooms(
@@ -220,6 +235,16 @@ export function getAvailableRooms(
       blockedRoomIds.add(c.room_id);
     }
   }
+  // Channel blocks occupy their room for their night range, exactly like
+  // a CONFIRMED stay (design §6.7).
+  const channelBlocks = db
+    .prepare(
+      `SELECT room_id FROM channel_blocks
+       WHERE property_id = ? AND status IN ('ACTIVE','CONFLICT')
+         AND start_date < ? AND end_date > ?`
+    )
+    .all(propertyId, checkOutDate, checkInDate) as Array<{ room_id: number }>;
+  for (const b of channelBlocks) blockedRoomIds.add(b.room_id);
   return rooms.filter((r) => !blockedRoomIds.has(r.id));
 }
 
@@ -595,6 +620,12 @@ export interface StayInput {
   notes?: string;
   halfDayBefore?: boolean;
   halfDayAfter?: boolean;
+  /** Per-stay channel override (default: the booking's channel). Null = direct (extension nights). */
+  channelId?: number | null;
+  collectionMode?: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED';
+  extensionOfStayId?: number | null;
+  /** Index into the same request's stays array — resolves to the created stay id (extension nights). */
+  extensionOfStayIndex?: number | null;
 }
 
 export function createBooking(
@@ -618,6 +649,10 @@ export function createBooking(
     suiteMode?: SuiteMode;
     /** Base→booking FX rate resolved by the route (1 = booking in base currency). */
     fxRate?: number;
+    /** Channel identity (design §7.1/§7.7): null = direct booking, always PROPERTY_COLLECTED. */
+    channelId?: number | null;
+    collectionMode?: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED';
+    externalReservationCode?: string;
     stays: StayInput[];
     user: AuthUser;
   }
@@ -701,21 +736,31 @@ export function createBooking(
   const taxExempt = params.taxExempt ?? true;
 
   const bookingNumber = nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
+  // Channel identity: a booking with a channel defaults to the channel's
+  // default collection mode; a DIRECT booking is always PROPERTY_COLLECTED
+  // (the field is hidden for direct bookings — design §7.7).
+  const bookingChannel = params.channelId ? getChannelById(db, params.propertyId, params.channelId) : undefined;
+  if (params.channelId && !bookingChannel) {
+    throw new ReservationError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
+  }
+  const bookingCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = bookingChannel
+    ? params.collectionMode || bookingChannel.default_collection_mode
+    : 'PROPERTY_COLLECTED';
   const bkRes = db
     .prepare(
       `INSERT INTO bookings (
         property_id, booking_number, booking_group_id, primary_guest_id,
         booking_source_id, corporate_account_id, rate_plan_id, status,
         currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by,
-        suite_id, suite_mode
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        suite_id, suite_mode, channel_id, collection_mode, external_reservation_code
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
       bookingNumber,
       params.bookingGroupId ?? null,
       params.primaryGuestId,
-      params.bookingSourceId ?? null,
+      params.bookingSourceId ?? bookingChannel?.booking_source_id ?? null,
       params.corporateAccountId ?? null,
       params.ratePlanId ?? null,
       params.currency || 'EGP',
@@ -727,7 +772,10 @@ export function createBooking(
       params.halfDayMode || 'NONE',
       params.user.id,
       suite ? suite.id : null,
-      suiteMode
+      suiteMode,
+      bookingChannel ? bookingChannel.id : null,
+      bookingCollectionMode,
+      params.externalReservationCode || ''
     );
 
   const bookingId = Number(bkRes.lastInsertRowid);
@@ -766,6 +814,16 @@ export function createBooking(
       suitePricing && suiteMode === 'WHOLE'
         ? suitePricing.perRoom.find((p) => p.roomId === st.roomId)
         : undefined;
+    // Channel pricing (design §7.1): a channel stay prices at THAT
+    // channel's rate, never silently at the direct rate. The wizard passes
+    // the channel rate as nightlyRateOverride; if it did not, resolve it
+    // here from channel_room_rates.
+    let effectiveOverride = st.nightlyRateOverride;
+    const stayChannelId = st.channelId !== undefined ? st.channelId : bookingChannel?.id ?? null;
+    if (stayChannelId && effectiveOverride === undefined && !suitePerRoom) {
+      const chRate = getChannelNightlyRate(db, params.propertyId, stayChannelId, room.room_type_id, st.checkInDate);
+      if (chRate !== null && chRate > 0) effectiveOverride = chRate;
+    }
     const pricing = suitePerRoom
       ? {
           nights: suitePricing!.nights,
@@ -784,7 +842,7 @@ export function createBooking(
           st.ratePlanId ?? params.ratePlanId ?? null,
           st.checkInDate,
           st.checkOutDate,
-          st.nightlyRateOverride,
+          effectiveOverride,
           taxExempt,
           params.fxRate ?? 1
         );
@@ -796,14 +854,31 @@ export function createBooking(
     const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
 
     const stayNumber = `${bookingNumber.replace('BK', 'ST')}-${idx + 1}`;
+    // Per-stay channel money snapshot (design §7.2): gross = channel nights
+    // × channel nightly rate (ex-tax room rate); commission at the channel's
+    // settings rate, snapshotted so a later settings change never rewrites
+    // history. Extension stays are DIRECT (channel null, property-collected).
+    const stayCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = st.collectionMode
+      || (stayChannelId ? bookingCollectionMode : 'PROPERTY_COLLECTED');
+    const extensionOfStayId = st.extensionOfStayId
+      ? Number(st.extensionOfStayId)
+      : st.extensionOfStayIndex !== undefined && st.extensionOfStayIndex !== null
+        ? Number((createdStays[st.extensionOfStayIndex] as { id?: number } | undefined)?.id ?? 0) || null
+        : null;
+    const isChannelStay = Boolean(stayChannelId) && stayCollectionMode === 'CHANNEL_COLLECTED' && !extensionOfStayId;
+    const channelMoney = isChannelStay && bookingChannel
+      ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, bookingChannel.commission_rate)
+      : { gross: 0, commission: 0, net: 0 };
     const stayRes = db
       .prepare(
         `INSERT INTO stays (
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
           check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
           tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
-          half_day_amount, status, notes, suite_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?)`
+          half_day_amount, status, notes, suite_id,
+          collection_mode, extension_of_stay_id, channel_gross, channel_commission,
+          channel_commission_rate, channel_net_receivable
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         params.propertyId,
@@ -827,7 +902,13 @@ export function createBooking(
         hdAfter ? 1 : 0,
         stayHalfDayAmount,
         st.notes || '',
-        suite ? suite.id : null
+        suite ? suite.id : null,
+        stayCollectionMode,
+        extensionOfStayId,
+        channelMoney.gross,
+        channelMoney.commission,
+        isChannelStay && bookingChannel ? bookingChannel.commission_rate : 0,
+        channelMoney.net
       );
 
     const stayId = Number(stayRes.lastInsertRowid);
@@ -1510,6 +1591,15 @@ type CheckInStayRow = {
   status: string;
   suite_id: number | null;
   suite_mode: string;
+  // Channel money (migration 028): the booking's channel + this stay's
+  // collection mode decide which journal the check-in posts.
+  channel_id: number | null;
+  collection_mode: string;
+  extension_of_stay_id: number | null;
+  channel_gross: number;
+  channel_commission: number;
+  channel_commission_rate: number;
+  channel_net_receivable: number;
 };
 
 /**
@@ -1527,9 +1617,17 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
   ).run(propertyId, stay.room_id, stay.room_status, `Check-in ${stay.stay_number}`, user.id);
 
   // Post room charge + balanced journal entry if not posted yet
-  const alreadyPosted = db
-    .prepare("SELECT id FROM folio_charges WHERE stay_id = ? AND charge_type = 'ROOM' AND status = 'POSTED' LIMIT 1")
-    .get(stay.id);
+  // Channel money (design §7.5): the receivable for a CHANNEL_COLLECTED
+  // stay is from the CHANNEL (1205/1206), never the guest — so no folio
+  // ROOM charge is posted for it (the guest owes 0 for the room rate)
+  // and the "already posted" check looks at the journal, not the folio.
+  const isChannelStay = Boolean(stay.channel_id) && !stay.extension_of_stay_id;
+  const isChannelCollected = isChannelStay && stay.collection_mode === 'CHANNEL_COLLECTED';
+  const isChannelProperty = isChannelStay && stay.collection_mode === 'PROPERTY_COLLECTED';
+  const channelRow = isChannelStay ? getChannelById(db, propertyId, stay.channel_id!) : undefined;
+  const alreadyPosted = isChannelCollected
+    ? db.prepare("SELECT id FROM journal_entries WHERE source_module = 'FRONT_DESK' AND source_id = ? LIMIT 1").get(String(stay.id))
+    : db.prepare("SELECT id FROM folio_charges WHERE stay_id = ? AND charge_type = 'ROOM' AND status = 'POSTED' LIMIT 1").get(stay.id);
 
   // Half-day amount is posted with the room charge so the guest balance
   // does not drop when the stay leaves CONFIRMED: it is an EXTRA folio
@@ -1540,14 +1638,30 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
   if (!alreadyPosted) {
     const nights = diffDaysISO(stay.check_in_date, stay.check_out_date);
     const hdCount = (stay.half_day_before ? 1 : 0) + (stay.half_day_after ? 1 : 0);
+    // Channel money snapshot at consumption (design §7.2): gross is the
+    // ex-tax room rate; commission at the snapshotted settings rate.
+    let channelMoney: { gross: number; commission: number; net: number } | null = null;
+    if (isChannelStay && channelRow) {
+      const gross = stay.channel_gross > 0 ? stay.channel_gross : roundMoney(stay.subtotal_room + hdAmount);
+      const rate = stay.channel_commission_rate > 0 ? stay.channel_commission_rate : channelRow.commission_rate;
+      channelMoney = computeChannelMoney(gross, rate);
+      db.prepare(
+        `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
+      ).run(channelMoney.gross, channelMoney.commission, rate, channelMoney.net, stay.id);
+    }
+    const receivableRole = isChannelCollected && channelRow
+      ? channelRow.code === 'AIRBNB' ? 'CHANNEL_AR_AIRBNB' : 'CHANNEL_AR_BOOKING_COM'
+      : 'GUEST_AR';
     const lines = [
       {
-        accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'),
+        accountId: getAccountIdByRole(db, propertyId, receivableRole),
         debit: roundMoney(stay.total_room_amount + hdAmount),
         credit: 0,
-        description: `إقامة ${stay.stay_number} - غرفة ${stay.room_number}`,
-        partyType: 'GUEST',
-        partyId: stay.primary_guest_id
+        description: isChannelCollected
+          ? `إقامة ${stay.stay_number} - غرفة ${stay.room_number} (مستحق من ${channelRow?.name_ar || 'القناة'})`
+          : `إقامة ${stay.stay_number} - غرفة ${stay.room_number}`,
+        partyType: isChannelCollected ? 'CHANNEL' : 'GUEST',
+        partyId: isChannelCollected ? (channelRow?.id ?? null) : stay.primary_guest_id
       },
       {
         accountId: getAccountIdByRole(db, propertyId, 'REV_ROOM'),
@@ -1595,6 +1709,47 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
       lines
     });
 
+    // Commission JE (design §7.5) — recognised when the stay is consumed.
+    // CHANNEL_COLLECTED: Dr 5205 / Cr channel receivable (net = gross − commission).
+    // PROPERTY_COLLECTED: Dr 5205 / Cr 2110 commission payable (a liability —
+    // the guest is never charged the commission).
+    if (channelMoney && channelMoney.commission > 0 && channelRow) {
+      postJournalEntry(db, {
+        propertyId,
+        entryDate: formatDateISO(),
+        sourceModule: 'FRONT_DESK',
+        sourceId: stay.id,
+        referenceNumber: `${stay.stay_number}-COMM`,
+        description: `عمولة ${channelRow.name_ar} — إقامة غرفة ${stay.room_number} (${stay.booking_number})`,
+        createdBy: user.id,
+        lines: [
+          {
+            accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_COMMISSION'),
+            debit: channelMoney.commission,
+            credit: 0,
+            description: `عمولة ${channelRow.name_ar} ${channelMoney.commission} على ${channelMoney.gross}`
+          },
+          {
+            accountId: getAccountIdByRole(
+              db,
+              propertyId,
+              isChannelCollected
+                ? channelRow.code === 'AIRBNB' ? 'CHANNEL_AR_AIRBNB' : 'CHANNEL_AR_BOOKING_COM'
+                : 'CHANNEL_COMMISSION_PAYABLE'
+            ),
+            debit: 0,
+            credit: channelMoney.commission,
+            description: `عمولة ${channelRow.name_ar} مستحقة`
+          }
+        ]
+      });
+    }
+
+    // CHANNEL_COLLECTED: the guest owes 0 for the room rate — no folio
+    // ROOM charge (the receivable lives on the channel, §7.4 rule 1).
+    // Guest-payable extras (buffet/laundry/tours) still post to the folio
+    // through their own flows.
+    if (!isChannelCollected) {
     db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
@@ -1643,6 +1798,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
         user.id
       );
     }
+    }
   }
 
   db.prepare(
@@ -1668,7 +1824,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
 export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
+      `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -1706,7 +1862,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     stay.suite_mode === 'WHOLE' && stay.suite_id
       ? (db
           .prepare(
-            `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
+            `SELECT s.*, r.room_number, r.status AS room_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
              FROM stays s
              JOIN rooms r ON r.id = s.room_id
              JOIN bookings b ON b.id = s.booking_id
@@ -1876,11 +2032,14 @@ export function cancelStay(
   stayId: number,
   user: AuthUser,
   reason?: string,
-  cancellationFeeOverride?: number
+  cancellationFeeOverride?: number,
+  commissionTreatment?: 'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL',
+  commissionAmount?: number
 ) {
   const stay = db
     .prepare(
-      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
+      `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode,
+              b.channel_id, b.collection_mode AS booking_collection_mode
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings b ON b.id = s.booking_id
@@ -1902,6 +2061,10 @@ export function cancelStay(
         status: string;
         suite_id: number | null;
         suite_mode: string;
+        channel_id: number | null;
+        collection_mode: string;
+        extension_of_stay_id: number | null;
+        channel_commission_rate: number;
       }
     | undefined;
 
@@ -1911,6 +2074,25 @@ export function cancelStay(
   }
   if (stay.status === 'CANCELLED') {
     throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
+  }
+
+  // Channel cancellation commission (design §7.4 rule 4): the treatment is
+  // explicit and mandatory for a CHANNEL_COLLECTED stay — never assumed.
+  // (A stay can only be cancelled while CONFIRMED, i.e. before check-in,
+  // so no channel receivable JE exists yet to reverse; the choice is
+  // recorded on the stay and, for CHARGED, the commission on the fee.)
+  const isChannelCollected = Boolean(stay.channel_id) && stay.collection_mode === 'CHANNEL_COLLECTED' && !stay.extension_of_stay_id;
+  if (isChannelCollected) {
+    if (!commissionTreatment || !['WAIVED', 'CHARGED', 'CHARGED_PARTIAL'].includes(commissionTreatment)) {
+      throw new ReservationError(
+        'COMMISSION_TREATMENT_REQUIRED',
+        'Cancelling a channel-collected booking requires choosing the commission treatment: WAIVED (waived by the channel) or CHARGED (commission applies, e.g. no-show fee)',
+        409
+      );
+    }
+    if (commissionTreatment === 'CHARGED_PARTIAL' && !(Number(commissionAmount) > 0)) {
+      throw new ReservationError('COMMISSION_AMOUNT_REQUIRED', 'CHARGED_PARTIAL requires an explicit commission amount', 400);
+    }
   }
 
   // Whole-suite booking: cancelling one room cancels the whole suite
@@ -1954,6 +2136,16 @@ export function cancelStay(
 
   db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
   db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+  if (isChannelCollected && commissionTreatment) {
+    const cancelCommission = commissionTreatment === 'CHARGED_PARTIAL'
+      ? roundMoney(Number(commissionAmount))
+      : commissionTreatment === 'CHARGED'
+        ? roundMoney((cancellationFee * (stay.channel_commission_rate > 0 ? stay.channel_commission_rate : (getChannelById(db, propertyId, stay.channel_id!)?.commission_rate ?? 0))) / 100)
+        : 0;
+    db.prepare("UPDATE stays SET channel_cancel_treatment = ?, channel_cancel_amount = ? WHERE id = ?").run(
+      commissionTreatment, cancelCommission, stay.id
+    );
+  }
 
   // Post the cancellation fee as a folio charge + balanced journal entry,
   // so it shows in the guest balance instead of disappearing.
@@ -2328,11 +2520,14 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // Planned (not yet posted) room + half-day amounts of CONFIRMED stays.
   // This is the fix for the zero-due bug: before check-in no ROOM charge
   // is posted, so the due balance must count the planned stay totals.
+  // CHANNEL_COLLECTED stays are excluded: the guest owes 0 for the room
+  // rate on those (the channel is the payer, design §7.4 rule 1) — their
+  // money lives on the channel receivable, never in the guest due.
   const stayPlannedRow = db
     .prepare(
       `SELECT COALESCE(SUM(total_room_amount), 0) AS planned_rooms,
               COALESCE(SUM(half_day_amount), 0) AS planned_half_day
-       FROM stays WHERE booking_id = ? AND status = 'CONFIRMED'`
+       FROM stays WHERE booking_id = ? AND status = 'CONFIRMED' AND collection_mode != 'CHANNEL_COLLECTED'`
     )
     .get(bookingId) as { planned_rooms: number; planned_half_day: number };
 
@@ -2639,6 +2834,9 @@ export function updateBooking(
     stays?: BookingStayPatch[];
     /** Base→booking FX rate resolved by the route (1 = booking in base currency). */
     fxRate?: number;
+    /** Channel cancellation commission treatment, forwarded when an edit removes a channel stay. */
+    commissionTreatment?: 'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL';
+    commissionAmount?: number;
   }
 ) {
   const pid = params.propertyId;
@@ -3130,14 +3328,27 @@ export function updateBooking(
         const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
         const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
         const stayNumber = `${booking.booking_number.replace('BK', 'ST')}-${existingStays.length + 1}`;
+        // Extension nights (design §7.8): an added stay may be DIRECT
+        // (channelId null, PROPERTY_COLLECTED, extension_of_stay_id set)
+        // on a channel booking — its nights never enter the channel
+        // statement and carry no commission.
+        const newStayChannelId = entry.channelId !== undefined ? entry.channelId : (booking as { channel_id?: number | null }).channel_id ?? null;
+        const newStayMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = entry.collectionMode
+          || (newStayChannelId ? ((booking as { collection_mode?: string }).collection_mode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' || 'CHANNEL_COLLECTED') : 'PROPERTY_COLLECTED');
+        const newStayIsChannel = Boolean(newStayChannelId) && newStayMode === 'CHANNEL_COLLECTED' && !entry.extensionOfStayId;
+        const newStayChannel = newStayChannelId ? getChannelById(db, pid, newStayChannelId) : undefined;
+        const newStayMoney = newStayIsChannel && newStayChannel
+          ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, newStayChannel.commission_rate)
+          : { gross: 0, commission: 0, net: 0 };
         const stayRes = db
           .prepare(
             `INSERT INTO stays (
               property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
               check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
               tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
-              half_day_amount, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)`
+              half_day_amount, status, notes, collection_mode, extension_of_stay_id,
+              channel_gross, channel_commission, channel_commission_rate, channel_net_receivable
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -3160,7 +3371,13 @@ export function updateBooking(
             hdBefore ? 1 : 0,
             hdAfter ? 1 : 0,
             stayHalfDayAmount,
-            entry.notes || ''
+            entry.notes || '',
+            newStayMode,
+            entry.extensionOfStayId ? Number(entry.extensionOfStayId) : null,
+            newStayMoney.gross,
+            newStayMoney.commission,
+            newStayIsChannel && newStayChannel ? newStayChannel.commission_rate : 0,
+            newStayMoney.net
           );
         const newStayId = Number(stayRes.lastInsertRowid);
         const assignedGuests = entry.guestIds && entry.guestIds.length > 0 ? entry.guestIds : [booking.primary_guest_id];
@@ -3212,7 +3429,9 @@ export function updateBooking(
         }
         // cancelStay already writes the Arabic STAY_CANCELLED audit row
         // for this stay — a second row here would log the same action twice.
-        cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز');
+        // A channel-collected stay removed by edit needs the commission
+        // treatment too (passed by the caller; cancelStay refuses without it).
+        cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز', undefined, params.commissionTreatment, params.commissionAmount);
       }
     }
   }
