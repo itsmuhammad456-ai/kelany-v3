@@ -19,6 +19,8 @@ import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
 import { AdminPage, HousekeepingPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
 import { SettingsPage } from './pages/SettingsPage';
+import { NotificationsPage } from './pages/NotificationsPage';
+import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('kelany_lang') as Lang) || 'ar');
@@ -34,7 +36,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin', 'notifications'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -42,6 +44,9 @@ export default function App() {
   });
   const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [wsConnected, setWsConnected] = useState(false);
+  // 'connected' | 'reconnecting' (retrying with back-off) | 'failed'
+  // (AUTH_FAILED — the token is revoked/expired, retrying is pointless).
+  const [wsState, setWsState] = useState<'connected' | 'reconnecting' | 'failed'>('reconnecting');
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
@@ -110,7 +115,13 @@ export default function App() {
       .finally(() => setBooting(false));
   }, []);
 
-  // Real-time WebSocket sync across devices & browser tabs
+  // Real-time WebSocket sync across devices & browser tabs.
+  // Notification events go to the notifications store (the bell updates
+  // live with no navigation and no page refresh); every other event
+  // keeps today's refreshSignal behaviour.
+  // Reconnect uses exponential back-off (3.5s → 7s → 15s → 30s cap,
+  // ±20% jitter) and STOPS after AUTH_FAILED — retrying forever on a
+  // revoked token used to spin the socket pointlessly.
   useEffect(() => {
     if (!user) return;
     const token = getStoredToken();
@@ -119,28 +130,53 @@ export default function App() {
     // Security: token is never put in the URL. It is sent once as an AUTH
     // WebSocket message after the connection opens.
     const wsUrl = `${proto}//${window.location.host}/ws`;
+    const BACKOFF_MS = [3500, 7000, 15000, 30000];
     let ws: WebSocket | null = null;
     let alive = true;
+    let authFailed = false;
+    let attempt = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
-      if (!alive) return;
+      if (!alive || authFailed) return;
+      setWsState('reconnecting');
       ws = new WebSocket(wsUrl);
       ws.onopen = () => {
         ws?.send(JSON.stringify({ type: 'AUTH', token }));
       };
       ws.onclose = () => {
         setWsConnected(false);
-        if (alive) setTimeout(connect, 3500);
+        if (!alive || authFailed) return;
+        // Exponential back-off with jitter, capped at 30s.
+        const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+        attempt += 1;
+        const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+        setWsState('reconnecting');
+        reconnectTimer = setTimeout(connect, delay);
       };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'CONNECTED') {
             setWsConnected(true);
+            setWsState('connected');
+            attempt = 0;
+            // Missed-event resync: the server stays stateless, the
+            // client re-fetches the bell list on every (re)connect.
+            notificationsStore.resync();
             return;
           }
           if (msg.type === 'AUTH_FAILED') {
+            // The session is revoked/expired: stop retrying. The user
+            // must sign in again; the pill shows the session state.
+            authFailed = true;
             setWsConnected(false);
+            setWsState('failed');
+            ws?.close();
+            return;
+          }
+          if (msg.type === 'NOTIFICATION_CREATED' && msg.payload?.notification) {
+            notificationsStore.prepend(msg.payload.notification as NotificationItem);
             return;
           }
           if (msg.type && msg.type !== 'PONG') {
@@ -155,9 +191,26 @@ export default function App() {
     connect();
     return () => {
       alive = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
   }, [user]);
+
+  // Digest checks (no scheduler in the server): on login and whenever
+  // the Front Desk opens, run the idempotent on-open checks — arrivals
+  // / departures today, overdue checkout, deposit unpaid, no-show, FX
+  // stale. Date-scoped dedup keys make repeat calls no-ops.
+  useEffect(() => {
+    if (!user) return;
+    if (activeRoute !== 'dashboard' && activeRoute !== 'frontdesk') return;
+    let cancelled = false;
+    runNotificationDigests().then((created) => {
+      if (!cancelled && created.length > 0) notificationsStore.resync();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeRoute]);
 
   const handleLogin = (token: string, u: UserSession, p: HotelProperty) => {
     setStoredToken(token);
@@ -213,6 +266,7 @@ export default function App() {
       onLogout={handleLogout}
       online={online}
       wsConnected={wsConnected}
+      wsState={wsState}
       installPrompt={installPrompt}
       onInstallPwa={handleInstallPwa}
     >
@@ -237,6 +291,7 @@ export default function App() {
       {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
     </Layout>
   );
 }
