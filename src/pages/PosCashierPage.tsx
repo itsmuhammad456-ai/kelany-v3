@@ -349,10 +349,39 @@ export const FbPage: React.FC<{
       setMsg((err as Error).message);
     }
   };
-  // Edit a posted order (P1-2): change quantities / remove lines
-  // before any payment exists on it. The server re-prices, re-deducts
-  // stock and replaces the journal + folio charge.
-  const [editOrderModal, setEditOrderModal] = useState<null | { order: PosOrder }>(null);
+  // Partial refund (P2-10): return part of what was collected for an
+  // order. The server caps it at the collected amount minus refunds
+  // already approved/pending, and the refund itself is a REFUND
+  // payment pending manager approval — cash leaves the FB box only
+  // when the manager approves, and the folio due rises again.
+  const [refundModal, setRefundModal] = useState<null | { order: PosOrder; max: number }>(null);
+  const [refundForm, setRefundForm] = useState({ amount: '', reason: '', containerId: '' });
+  const openRefund = (order: PosOrder) => {
+    const max = order.payment_status === 'PAID_DIRECT'
+      ? Number(order.total_amount || 0)
+      : Math.max(0, Number(order.paid_amount || 0));
+    setRefundForm({ amount: String(max), reason: '', containerId: containerId ? String(containerId) : '' });
+    setRefundModal({ order, max });
+  };
+  const saveRefund = async () => {
+    if (!refundModal) return;
+    const amt = Number(refundForm.amount || 0);
+    if (!(amt > 0)) { setMsg(ar ? 'أدخل مبلغ الاسترداد' : 'Enter the refund amount'); return; }
+    if (!refundForm.reason.trim()) { setMsg(ar ? 'الاسترداد يحتاج سبباً' : 'A refund needs a reason'); return; }
+    const cont = containers.find((c) => c.id === Number(refundForm.containerId));
+    const method = !cont ? 'CASH' : cont.kind === 'BANK' ? 'CARD' : cont.kind === 'CASH' ? 'CASH' : 'WALLET';
+    try {
+      const r = await apiFetch<{ amount: number; refundableAfter: number }>(`/api/fb/orders/${refundModal.order.id}/refund`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: amt, reason: refundForm.reason.trim(), containerId: Number(refundForm.containerId) || undefined, paymentMethod: method })
+      });
+      setMsg(ar ? `تم تسجيل استرداد ${fmtMoney(r.amount, cur)} لطلب ${refundModal.order.order_number} — بانتظار اعتماد المدير، القابل للاسترداد بعده ${fmtMoney(r.refundableAfter, cur)}` : `Refund of ${fmtMoney(r.amount, cur)} recorded for order ${refundModal.order.order_number} — pending manager approval, refundable after it ${fmtMoney(r.refundableAfter, cur)}`);
+      setRefundModal(null);
+      await load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };  const [editOrderModal, setEditOrderModal] = useState<null | { order: PosOrder }>(null);
   const [editLines, setEditLines] = useState<Record<number, number>>({});
   const openEditOrder = (order: PosOrder) => {
     setEditLines(Object.fromEntries(order.lines.map((l) => [l.menu_item_id, Number(l.quantity)])));
@@ -575,12 +604,12 @@ export const FbPage: React.FC<{
     try {
       const d = await apiFetch<{
         order: PosOrder & { lines: PosLine[]; order_number: string; total_amount: number; payment_status: string; guest_name_ar?: string; credit_name?: string; staff_name?: string; booking_number?: string };
-        folioPayments: Array<{ amount: number; status: string }>;
+        folioPayments: Array<{ amount: number; status: string; direction?: string }>;
         creditPayments: Array<{ amount: number }>;
         staffPayments: Array<{ amount: number }>;
       }>(`/api/fb/orders/${orderId}`);
       const paid =
-        d.folioPayments.filter((p) => p.status === 'APPROVED').reduce((s, p) => s + Number(p.amount || 0), 0) +
+        d.folioPayments.filter((p) => p.status === 'APPROVED').reduce((s, p) => s + (p.direction === 'REFUND' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) +
         d.creditPayments.reduce((s, p) => s + Number(p.amount || 0), 0) +
         d.staffPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
       const total = Number(d.order.total_amount || 0);
@@ -1027,7 +1056,7 @@ export const FbPage: React.FC<{
       return { name: it ? (ar ? it.name_ar : it.name_en) : '', qty: q, total: (it?.sale_price || 0) * q };
     });
     try {
-      const r = await apiFetch<{ orderId: number; orderNumber: string; totalAmount: number; lossWarning?: boolean }>('/api/fb/orders', {
+      const r = await apiFetch<{ orderId?: number; orderNumber?: string; totalAmount?: number; lossWarning?: boolean; pendingApproval?: boolean; requestNumber?: string; discountAmount?: number }>('/api/fb/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -1044,6 +1073,20 @@ export const FbPage: React.FC<{
           applyTax: posTaxEnabled && !!taxChecked[activeKey]
         })
       });
+      // P2-2 — the order went to the manager as a discount draft
+      // (202): no order, no stock move, no charge yet. The cart is
+      // cleared and the cashier is told the request number — the
+      // order appears after the manager approves it.
+      if (r.pendingApproval) {
+        setCarts({ ...carts, [activeKey]: {} });
+        setDiscounts({ ...discounts, [activeKey]: '' });
+        setDiscountReasons({ ...discountReasons, [activeKey]: '' });
+        setTaxChecked({ ...taxChecked, [activeKey]: false });
+        beep('success');
+        setMsg(ar ? `تم إرسال الطلب للمدير للاعتماد — خصم ${fmtMoney(r.discountAmount || 0, cur)} أكبر من 10% (طلب ${r.requestNumber}) — سيظهر الطلب بعد الاعتماد من مركز الاعتمادات` : `Order sent to the manager for approval — discount ${fmtMoney(r.discountAmount || 0, cur)} is over 10% (request ${r.requestNumber}) — the order will appear after approval in the Approvals Center`);
+        await load();
+        return;
+      }
       setCarts({ ...carts, [activeKey]: {} });
       setDiscounts({ ...discounts, [activeKey]: '' });
       setDiscountReasons({ ...discountReasons, [activeKey]: '' });
@@ -1063,10 +1106,10 @@ export const FbPage: React.FC<{
             ...draftReceiptLines,
             { label: ar ? 'حاوية التحصيل' : 'Collection container', value: containerId ? (containers.find((c) => c.id === containerId) ? containerLabel(containers.find((c) => c.id === containerId)!, ar) : '—') : '—' }
           ],
-          r.totalAmount, r.totalAmount, 0, 0
+          r.totalAmount!, r.totalAmount!, 0, 0
         );
       } else {
-        setKotModal({ orderId: r.orderId, orderNumber: r.orderNumber, label: activeLabel, lines: draftKotLines });
+        setKotModal({ orderId: r.orderId!, orderNumber: r.orderNumber!, label: activeLabel, lines: draftKotLines });
       }
       setMsg(
         isCredit
@@ -1670,6 +1713,15 @@ export const FbPage: React.FC<{
                                 className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                               >
                                 {ar ? 'ادفع' : 'Pay'}
+                              </button>
+                            )}
+                            {paid > 0 && (
+                              <button
+                                onClick={() => openRefund(o)}
+                                className="shrink-0 px-2 py-1 rounded-lg border text-xs font-bold text-orange-600"
+                                title={ar ? 'استرداد جزئي مما تم تحصيله (بانتظار اعتماد المدير)' : 'Partial refund of what was collected (pending manager approval)'}
+                              >
+                                {ar ? 'استرداد' : 'Refund'}
                               </button>
                             )}
                             <button
@@ -2331,7 +2383,7 @@ export const FbPage: React.FC<{
               )}
               {draftDiscount > draftSubtotal * 0.1 && draftSubtotal > 0 && (
                 <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 font-bold">
-                  {ar ? '⚠️ الخصم أكبر من 10% — يحتاج اعتماد مدير (صلاحية إدارة المطعم).' : '⚠️ Discount over 10% — needs a manager (fb.manage permission).'}
+                  {ar ? '⚠️ الخصم أكبر من 10% — عند الترحيل يُرسَل الطلب للمدير للاعتماد (لا يُرحَّل مباشرة)، ويظهر بعد الاعتماد من مركز الاعتمادات.' : '⚠️ Discount over 10% — on posting, the order is sent to the manager for approval (it is not posted directly) and appears after approval in the Approvals Center.'}
                 </div>
               )}
               {draftProfit < 0 && (
@@ -2932,6 +2984,7 @@ export const FbPage: React.FC<{
                       <span>{fmtMoney(o.total_amount, cur)}</span>
                       <button onClick={() => reprintOrder(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'إعادة طباعة' : 'Reprint'}</button>
                       <button onClick={() => openKot(o.id)} className="px-2 py-0.5 rounded border font-bold text-xs">{ar ? 'مطبخ' : 'KOT'}</button>
+                      <button onClick={() => openRefund(o)} className="px-2 py-0.5 rounded border font-bold text-xs text-orange-600">{ar ? 'استرداد' : 'Refund'}</button>
                     </span>
                   </div>
                   {orderLines(o)}
@@ -3591,6 +3644,62 @@ export const FbPage: React.FC<{
             )}
           </div>
         </PrintModal>
+      )}
+
+      {/* Partial refund (P2-10) — amount + mandatory reason + the
+          container the cash comes out of. The refund is recorded
+          pending manager approval; cash moves only on approval. */}
+      {refundModal && (
+        <PopupModal title={`${ar ? 'استرداد جزئي' : 'Partial refund'} — ${refundModal.order.order_number}`} onClose={() => setRefundModal(null)}>
+          <div className="space-y-2">
+            <p className="text-slate-500">
+              {ar
+                ? `إجمالي الطلب ${fmtMoney(refundModal.order.total_amount, cur)} — القابل للاسترداد ${fmtMoney(refundModal.max, cur)}. الاسترداد يُسجَّل بانتظار اعتماد المدير، ويخرج النقد من خزينة البوفيه عند الاعتماد، ويرجع المبلغ المسترد ديناً على النزيل.`
+                : `Order total ${fmtMoney(refundModal.order.total_amount, cur)} — refundable ${fmtMoney(refundModal.max, cur)}. The refund is recorded pending manager approval; cash leaves the buffet box on approval, and the refunded amount becomes due from the guest again.`}
+            </p>
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'مبلغ الاسترداد' : 'Refund amount'}</span>
+              <input
+                type="number" min="0" max={refundModal.max} step="0.01"
+                value={refundForm.amount}
+                onChange={(e) => setRefundForm({ ...refundForm, amount: e.target.value })}
+                className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'سبب الاسترداد *' : 'Refund reason *'}</span>
+              <input
+                value={refundForm.reason}
+                onChange={(e) => setRefundForm({ ...refundForm, reason: e.target.value })}
+                placeholder={ar ? 'مثال: طبق خاطئ — شكوى النزيل' : 'e.g. wrong dish — guest complaint'}
+                className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'الحاوية التي يخرج منها النقد' : 'Container the cash comes out of'}</span>
+              <select
+                value={refundForm.containerId}
+                onChange={(e) => setRefundForm({ ...refundForm, containerId: e.target.value })}
+                className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+              >
+                <option value="">{ar ? 'اختار الحاوية' : 'Choose container'}</option>
+                {containersForCurrency(containers, cur).map((c) => (
+                  <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
+                ))}
+              </select>
+            </label>
+            <div className="flex gap-2">
+              <button
+                onClick={saveRefund}
+                disabled={!refundForm.amount || Number(refundForm.amount) <= 0 || Number(refundForm.amount) > refundModal.max || !refundForm.reason.trim() || !refundForm.containerId}
+                className="flex-1 py-2 rounded-lg bg-orange-600 text-white font-bold disabled:opacity-40"
+              >
+                {ar ? 'تسجيل الاسترداد (بانتظار اعتماد المدير)' : 'Record refund (pending manager approval)'}
+              </button>
+              <button onClick={() => setRefundModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </div>
+        </PopupModal>
       )}
 
       {/* Kitchen ticket (KOT, P1-2) — items + room/guest + time + order
