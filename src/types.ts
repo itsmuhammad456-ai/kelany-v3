@@ -74,4 +74,5 @@ export type RouteKey =
   | 'hr'
   | 'reports'
   | 'settings'
-  | 'admin';
+  | 'admin'
+  | 'notifications';
