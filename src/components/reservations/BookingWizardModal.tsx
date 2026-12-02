@@ -169,6 +169,19 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   }, [selectedChannel?.id]);
   const [depositExpected, setDepositExpected] = useState(0);
   const [notes, setNotes] = useState('');
+  // Payment schedule (migration 034): how the guest pays — in full,
+  // deposit + balance at checkout, or one night per day (due each
+  // morning, reminded by the collections window). First-class: shown
+  // on the booking card, editable later.
+  const [paymentSchedule, setPaymentSchedule] = useState<'FULL' | 'DEPOSIT_BALANCE' | 'PER_DAY'>('FULL');
+  // Per-booking reminder rhythm (days): 1 = every day. A 3-day booking
+  // reminded yesterday is not nagged again until the rhythm elapses.
+  const [reminderIntervalDays, setReminderIntervalDays] = useState(1);
+  // Trusted guest — pays later (e.g. a company will pay, date unknown).
+  // The reminder becomes a MANAGER follow-up, never a collection nag;
+  // the balance due stays real and visible everywhere.
+  const [payLater, setPayLater] = useState(false);
+  const [payLaterNote, setPayLaterNote] = useState('');
 
   const [previews, setPreviews] = useState<Record<number, PricingPreview>>({});
   // Whole-suite quote, priced ONCE on the suite total by the server
@@ -205,6 +218,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setApplyTax(false);
       setDepositExpected(0);
       setNotes('');
+      setPaymentSchedule('FULL');
+      setReminderIntervalDays(1);
+      setPayLater(false);
+      setPayLaterNote('');
       setExternalCode('');
       setCollectionMode('CHANNEL_COLLECTED');
       setPreviews({});
@@ -266,7 +283,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       .catch(() => setSuitePreview(null));
   }, [open, suiteMode, suiteId, stays, applyTax, halfDayMode, currency]);
 
-  if (!open) return null;
+  // (The early return lives just before the JSX below, NOT here: a hook
+  // (the initialRoomId effect) sits after this point, and returning early
+  // here would change the hook count between closed/open renders and
+  // crash React with "rendered more hooks than during the previous
+  // render" every time the wizard opens.)
 
   const searchGuests = (q: string) => {
     setGuestSearch(q);
@@ -463,6 +484,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           depositExpected,
           notes,
           halfDayMode,
+          paymentSchedule,
+          reminderIntervalDays,
+          payLater,
+          payLaterNote: payLater ? payLaterNote.trim() : '',
           suiteId,
           suiteMode,
           stays: stays.map(s => ({
@@ -493,6 +518,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const stepsList = ar
     ? ['التواريخ والغرف', 'النزيل والأسعار', 'المراجعة والتأكيد']
     : ['Dates & Rooms', 'Guest & Pricing', 'Review & Confirm'];
+
+  if (!open) return null;
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -917,6 +944,70 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className="input" placeholder={ar ? 'طلبات خاصة...' : 'Special requests...'} />
                 </div>
               </div>
+
+              {/* Payment schedule + reminder rhythm + trusted pay-later
+                  (migration 034). Per-day = one night's amount due each
+                  morning, reminded by the collections window. */}
+              <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3">
+                <div className="font-bold">{ar ? 'طريقة الدفع والتذكير' : 'Payment schedule & reminders'}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {([
+                    { v: 'FULL', ar: 'دفع كامل', en: 'Pay in full', hintAr: 'كل المبلغ دفعة واحدة', hintEn: 'Everything in one payment' },
+                    { v: 'DEPOSIT_BALANCE', ar: 'عربون + باقي', en: 'Deposit + balance', hintAr: 'عربون الآن والباقي عند المغادرة', hintEn: 'Deposit now, balance at checkout' },
+                    { v: 'PER_DAY', ar: 'دفع يومي', en: 'Pay per day', hintAr: 'قسط كل ليلة يُستحق كل صباح', hintEn: 'One night due each morning' }
+                  ] as const).map((o) => (
+                    <button
+                      key={o.v}
+                      type="button"
+                      onClick={() => setPaymentSchedule(o.v)}
+                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${paymentSchedule === o.v ? 'border-[#c9a227] bg-amber-50 dark:bg-amber-950/30 ring-1 ring-[#c9a227]/40' : 'border-slate-200 dark:border-slate-700'}`}
+                    >
+                      <div className="font-bold">{ar ? o.ar : o.en}</div>
+                      <div className="text-[11px] text-slate-500">{ar ? o.hintAr : o.hintEn}</div>
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={reminderIntervalDays}
+                        onChange={e => setReminderIntervalDays(Math.min(30, Math.max(1, Number(e.target.value) || 1)))}
+                        className="input w-20"
+                      />
+                      <span className="text-slate-500">{ar ? 'يوم' : 'day(s)'}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {ar ? 'مثال: كل ٣ أيام — لن يُذكَّر بهذا الحجز يومياً.' : 'E.g. every 3 days — this booking is not nagged daily.'}
+                    </p>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input type="checkbox" checked={payLater} onChange={e => setPayLater(e.target.checked)} className="mt-0.5" />
+                    <span>
+                      <span className="font-semibold block">{ar ? 'دفع آجل / ضيف موثوق' : 'Pay later / trusted guest'}</span>
+                      <span className="text-[11px] text-slate-500 block">
+                        {ar ? 'التذكير يصبح متابعة مدير فقط — والمبلغ المستحق يبقى ظاهراً وحقيقياً في كل مكان.' : 'Reminder becomes a manager follow-up only — the balance due stays real and visible everywhere.'}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                {payLater && (
+                  <div>
+                    <label className="label">{ar ? 'من سيدفع؟ (مثال: شركة — التاريخ غير معروف)' : 'Who will pay? (e.g. a company — date unknown)'}</label>
+                    <input
+                      type="text"
+                      value={payLaterNote}
+                      onChange={e => setPayLaterNote(e.target.value)}
+                      className="input"
+                      placeholder={ar ? 'شركة… / جهة… — التاريخ غير معروف بعد' : 'Company… / payer… — date unknown yet'}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -952,6 +1043,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, currency)}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'العربون المتوقع:' : 'Expected deposit:'}</span> <strong>{fmtMoney(depositExpected, currency)}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Remaining after deposit:'}</span> <strong>{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'طريقة الدفع:' : 'Payment schedule:'}</span> <strong>{paymentSchedule === 'PER_DAY' ? (ar ? 'دفع يومي (قسط كل ليلة)' : 'Pay per day (one night at a time)') : paymentSchedule === 'DEPOSIT_BALANCE' ? (ar ? 'عربون + باقي عند المغادرة' : 'Deposit + balance at checkout') : (ar ? 'دفع كامل' : 'Pay in full')}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'تذكير التحصيل:' : 'Collection reminder:'}</span> <strong>{ar ? `كل ${reminderIntervalDays} ${reminderIntervalDays === 1 ? 'يوم' : 'أيام'}` : `Every ${reminderIntervalDays} day(s)`}</strong></div>
+                  {payLater && (
+                    <div><span className="text-slate-500">{ar ? 'دفع آجل:' : 'Pay later:'}</span> <strong className="text-amber-600">{payLaterNote || (ar ? 'ضيف موثوق — الدافع غير محدد بعد' : 'Trusted guest — payer not specified yet')}</strong></div>
+                  )}
                 </div>
                 {depositExpected > 0 && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
