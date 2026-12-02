@@ -177,6 +177,27 @@ export const ApprovalsPage: React.FC<{
 
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // CB-MAIN id, resolved by code (never hardcoded): under the 024
+  // model the old bank box (id 3) no longer exists — the bank account
+  // is a container inside CB-MAIN, so card settlement targets CB-MAIN.
+  // Fetched lazily on first settlement and cached for the session.
+  const [mainBoxId, setMainBoxId] = useState<number | null>(null);
+
+  const resolveMainBoxId = async (): Promise<number | null> => {
+    if (mainBoxId !== null) return mainBoxId;
+    try {
+      const res = await apiFetch<{ boxes: Array<{ id: number; code: string }> }>('/api/cash/boxes');
+      const main = res.boxes.find((b) => b.code === 'CB-MAIN');
+      if (main) {
+        setMainBoxId(main.id);
+        return main.id;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
   const canDecide = user.permissions.includes('approvals.decide');
   const canSettleGateway = user.permissions.includes('payments.gateway_settle');
 
@@ -348,13 +369,22 @@ export const ApprovalsPage: React.FC<{
 
   const settleGateway = async (paymentId: number) => {
     setMsg(null);
+    // Resolve the main treasury by code — the old hardcoded id 3 was
+    // the abolished bank box; under the 024 model settlement goes to
+    // CB-MAIN (the bank account lives there as a container). Refuse
+    // rather than settle into a wrong box if CB-MAIN cannot be found.
+    const boxId = await resolveMainBoxId();
+    if (boxId === null) {
+      setMsg({ type: 'err', text: ar ? 'تعذّر تحديد الخزينة الرئيسية (CB-MAIN) — تحقق من إعداد الخزن وحاول مجددًا' : 'Could not resolve the main treasury box (CB-MAIN) — check cash box setup and try again' });
+      return;
+    }
     try {
       await apiFetch(`/api/payments/${paymentId}/gateway-settle`, {
         method: 'POST',
         idempotent: true,
-        body: JSON.stringify({ targetBankCashBoxId: 3, gatewayReference: `GW-${Date.now()}` })
+        body: JSON.stringify({ targetBankCashBoxId: boxId, gatewayReference: `GW-${Date.now()}` })
       });
-      setMsg({ type: 'ok', text: ar ? 'تم تأكيد التسوية البنكية للبطاقة وترحيلها للبنك' : 'Card gateway settled to bank account' });
+      setMsg({ type: 'ok', text: ar ? 'تم تأكيد التسوية البنكية للبطاقة وترحيلها إلى الخزينة الرئيسية' : 'Card gateway settled to the main treasury' });
       load();
     } catch (err) {
       setMsg({ type: 'err', text: (err as Error).message });
