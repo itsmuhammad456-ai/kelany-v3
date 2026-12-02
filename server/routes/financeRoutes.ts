@@ -295,6 +295,36 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     throw new AccountingError('PAYMENT_METHOD_DISABLED', `طريقة الدفع ${method} غير مفعلة في إعدادات الفندق`, 400);
   }
 
+  // Shifts (D6) — fraud controls, enforced here so EVERY entry point
+  // is covered (booking modal, split, group pay, buffet per-order /
+  // card / staff / credit pay): electronic payments need a
+  // transaction reference AND a proof photo (WhatsApp screenshot,
+  // pasted in the payment form); cash needs neither; a card is owned
+  // by the gateway flow. INBOUND only — a refund/outbound payment is
+  // the hotel's own money going out, its proof is the hotel's own
+  // transfer, not a guest screenshot. Refusals create no payment
+  // row, no approval request, nothing.
+  if (direction === 'INBOUND') {
+    const gatewayReference = String(b.gatewayReference || '').trim();
+    const proofPhotoPath = String(b.proofPhotoPath || '').trim();
+    if (['WALLET', 'BANK_TRANSFER', 'CHEQUE'].includes(method) && !gatewayReference) {
+      throw new AccountingError(
+        'REFERENCE_REQUIRED',
+        method === 'CHEQUE'
+          ? 'رقم الشيك مطلوب — أدخل رقم الشيك قبل تسجيل الدفعة'
+          : 'رقم مرجع التحويل مطلوب — أدخله من شاشة التحويل (إنستا باي / المحفظة / البنك) قبل تسجيل الدفعة',
+        400
+      );
+    }
+    if (['WALLET', 'BANK_TRANSFER'].includes(method) && !proofPhotoPath) {
+      throw new AccountingError(
+        'PROOF_PHOTO_REQUIRED',
+        'صورة إثبات التحويل مطلوبة — الصق لقطة الواتساب (Ctrl+V) في نموذج الدفع قبل التسجيل',
+        400
+      );
+    }
+  }
+
   const bookingId = b.bookingId ? Number(b.bookingId) : null;
   const bookingRow = bookingId
     ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
@@ -308,15 +338,16 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     direction === 'REFUND' ? 'REFUND' : direction === 'OUTBOUND' ? 'EXPENSE_PAYMENT' : 'PAYMENT_RECEIPT';
 
   const notes = String(b.notes || '');
+  const proofPhotoPath = String(b.proofPhotoPath || '').trim();
   const ins = db
     .prepare(
       `INSERT INTO payments (
         property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
         cash_box_id, container_id, payment_method, amount, currency, original_amount, exchange_rate,
         exchange_rate_source, exchange_rate_at, exchange_rate_stale, manual_rate_override,
-        amount_booking_currency, booking_currency,
+        amount_booking_currency, booking_currency, proof_photo_path,
         status, gateway_status, gateway_reference, notes, recorded_by, pos_order_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -340,6 +371,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       fx.manualRateOverride,
       fx.bookingAmount,
       fx.bookingCurrency,
+      proofPhotoPath || null,
       String(b.paymentMethod || 'CASH') === 'CARD' ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE',
       String(b.gatewayReference || ''),
       notes,
@@ -403,6 +435,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     exchangeRate: fx.exchangeRate,
     exchangeRateSource: fx.exchangeRateSource,
     exchangeRateStale: fx.exchangeRateStale,
+    proofPhotoPath: proofPhotoPath || null,
     dueAfter: financials ? financials.balanceDue : null,
     overpayment: financials ? financials.overpayment : null
   };
@@ -501,6 +534,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
           cashBoxId: part.cashBoxId,
           paymentMethod: part.paymentMethod,
           gatewayReference: part.reference || '',
+          proofPhotoPath: part.proofPhotoPath || '',
           notes: notes.filter(Boolean).join(' — ')
         },
         fx
