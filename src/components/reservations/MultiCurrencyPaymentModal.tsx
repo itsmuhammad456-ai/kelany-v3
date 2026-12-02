@@ -110,6 +110,22 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     [containers, baseCurrency]
   );
 
+  /** Migration 023: a booking payment belongs to the FRONT-DESK box
+   *  (CB-FD) — the shared cash pot's FD portion, not its primary
+   *  (buffet) portion. The server derives the box from the container
+   *  alone when no cashBoxId is sent, which lands shared-cash booking
+   *  payments in the buffet drawer, so the modal sends the FD box of
+   *  the chosen container explicitly. A container not linked to CB-FD
+   *  (e.g. the bank account) sends no cashBoxId and the server keeps
+   *  its primary box — bank money was never in the front-desk drawer. */
+  const fdBoxIdForContainer = useCallback(
+    (containerId: number): number | undefined => {
+      const c = containers.find((x) => x.id === containerId);
+      return c?.boxes?.find((b) => b.box_code === 'CB-FD')?.box_id;
+    },
+    [containers]
+  );
+
   const [parts, setParts] = useState<PaymentPart[]>([]);
   const [currencies, setCurrencies] = useState<string[]>(FALLBACK_CURRENCIES);
   // Payment methods enabled in Settings (hotel policy); default = all.
@@ -384,16 +400,23 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           stayId,
           guestId,
           staleRateConfirmed: anyFxProblem ? true : undefined,
-          parts: parts.map(p => ({
-            currency: p.currency,
-            originalAmount: parseFloat(p.originalAmount) || 0,
-            ...(p.currency !== baseCurrency && p.manualRate && canOverrideFx ? { exchangeRate: parseFloat(p.exchangeRate) || 1 } : {}),
-            paymentMethod: p.paymentMethod,
-            containerId: p.containerId,
-            paymentDate: p.paymentDate,
-            reference: p.reference,
-            notes: p.notes
-          }))
+          parts: parts.map(p => {
+            const fdBoxId = fdBoxIdForContainer(p.containerId);
+            return {
+              currency: p.currency,
+              originalAmount: parseFloat(p.originalAmount) || 0,
+              ...(p.currency !== baseCurrency && p.manualRate && canOverrideFx ? { exchangeRate: parseFloat(p.exchangeRate) || 1 } : {}),
+              paymentMethod: p.paymentMethod,
+              containerId: p.containerId,
+              // Booking → front-desk box (migration 023); omitted when
+              // the container is not linked to CB-FD (server falls back
+              // to the container's primary box).
+              ...(fdBoxId !== undefined ? { cashBoxId: fdBoxId } : {}),
+              paymentDate: p.paymentDate,
+              reference: p.reference,
+              notes: p.notes
+            };
+          })
         })
       });
       setResult({ dueAfter: res.dueAfter ?? 0, overpayment: res.overpayment ?? 0 });
