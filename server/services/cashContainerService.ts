@@ -87,17 +87,30 @@ function loadBoxOrThrow(db: DatabaseSync, propertyId: number, boxId: number): Ca
 
 /** The box's own (mirror) container — one per box from migration 015. */
 export function getDefaultContainerForBox(db: DatabaseSync, propertyId: number, boxId: number): ContainerRow | null {
+  // Currency-first ordering (migration 024 fix): under the 4-box model
+  // CB-MAIN owns 8 containers whose primary_box_id is CB-MAIN, and the
+  // CASH-kind ones are CNT-USD-CASH (USD) and CNT-EUR-CASH (EUR).
+  // Ordering CASH first used to pick USD cash as CB-MAIN's default, so
+  // legacy box-based callers with an EGP payment/transfer landed in a
+  // USD container. A container must never be the default when its
+  // currency differs from the box currency while a same-currency
+  // container exists for that box.
+  const box = db.prepare('SELECT currency FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
+    | { currency: string }
+    | undefined;
+  const boxCurrency = String(box?.currency || '').toUpperCase();
   const primary = (db
     .prepare(
       `SELECT * FROM cash_containers
        WHERE property_id = ? AND primary_box_id = ? AND is_active = 1
-       ORDER BY CASE WHEN kind = 'CASH' THEN 0 ELSE 1 END, id ASC LIMIT 1`
+       ORDER BY CASE WHEN UPPER(currency) = ? THEN 0 ELSE 1 END,
+                CASE WHEN kind = 'CASH' THEN 0 ELSE 1 END, id ASC LIMIT 1`
     )
-    .get(propertyId, boxId) as ContainerRow | undefined) ?? null;
+    .get(propertyId, boxId, boxCurrency) as ContainerRow | undefined) ?? null;
   if (primary) return primary;
   // Fallback (migration 021): a box with no own container may still be
-  // served by a SHARED container linked to it — e.g. CB-FD / CB-LAUNDRY
-  // / CB-TOURS all use the one shared cash container. Legacy
+  // served by a SHARED container linked to it — e.g. CB-FD / CB-TOURS
+  // all use the one shared cash container. Legacy
   // box-based callers must land in the shared pot, not move the box
   // balance alone (that would drift away from the container totals).
   // Portion-first ordering (migration 023 fix): after share-all, EVERY
@@ -142,7 +155,7 @@ export function getContainerPortions(db: DatabaseSync, propertyId: number, conta
  * never picked by the user at payment time:
  *   FRONT_DESK (booking payments) -> CB-FD
  *   FB         (buffet / POS)     -> CB-FB
- *   LAUNDRY    (laundry)          -> CB-LAUNDRY
+ *   LAUNDRY    (laundry)          -> CB-FD (accommodation box)
  *   TOURS      (tours)            -> CB-TOURS
  *   ADMIN      (treasury/payroll) -> CB-MAIN
  * Lookup is by the box's department column first, with the canonical
@@ -158,7 +171,7 @@ export function getBoxIdByDepartment(db: DatabaseSync, propertyId: number, depar
   const codeByDept: Record<string, string> = {
     FRONT_DESK: 'CB-FD',
     FB: 'CB-FB',
-    LAUNDRY: 'CB-LAUNDRY',
+    LAUNDRY: 'CB-FD',
     TOURS: 'CB-TOURS',
     ADMIN: 'CB-MAIN'
   };
