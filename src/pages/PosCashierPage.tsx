@@ -283,6 +283,7 @@ export const FbPage: React.FC<{
   // manager orders on staff cards. Each has its own icon, its own
   // picker and its own cards — never mixed in one screen.
   const [tab, setTab] = useState<'cards' | 'order-guest' | 'order-staff' | 'archive' | 'menu' | 'stock' | 'staff' | 'treasury' | 'log' | 'manager'>('cards');
+  const [showCostProfit, setShowCostProfit] = useState(false);
   const [mgmtOpen, setMgmtOpen] = useState(false);
   // One card's order list expanded at a time (audit §4) — collapsed
   // cards show only the count, so the grid stays calm.
@@ -1974,13 +1975,14 @@ export const FbPage: React.FC<{
               <span>{ar ? 'طلب نزيل — الطلب يُرحَّل على حساب الغرفة (الفوليو)، أو يُدفع مباشرة (عميل عام / عميل آجل).' : 'Guest order — charged to the room folio, or paid directly (walk-in / credit customer).'}</span>
             </div>
           )}
-          <div className="flex flex-col lg:flex-row gap-3 items-start">
-          {/* ===== Right sidebar (first in RTL): categories ===== */}
-          <aside className="w-full lg:w-48 shrink-0 bg-white dark:bg-slate-900 rounded-xl border p-2.5 space-y-1.5 text-xs order-1">
-            <div className="font-extrabold px-1">{ar ? 'التصنيفات' : 'Categories'}</div>
+          {/* Categories + meal as ONE top chip row (audit §4): the
+              sidebar squeezed the item grid into a narrow column and
+              was the last <aside> on the page. */}
+          <div className="w-full bg-white dark:bg-slate-900 rounded-xl border px-2.5 py-2 flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="font-extrabold px-1">{ar ? 'التصنيفات:' : 'Categories:'}</span>
             <button
               onClick={() => setCategoryFilter('ALL')}
-              className={`w-full text-start px-3 py-2 rounded-lg font-bold ${categoryFilter === 'ALL' ? 'bg-amber-500 text-slate-950' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+              className={`px-3 py-1.5 rounded-full border font-bold ${categoryFilter === 'ALL' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
             >
               {ar ? 'الكل' : 'All'} ({menu.length})
             </button>
@@ -1990,30 +1992,28 @@ export const FbPage: React.FC<{
                 <button
                   key={c.id}
                   onClick={() => setCategoryFilter(c.id)}
-                  className={`w-full text-start px-3 py-2 rounded-lg font-bold ${categoryFilter === c.id ? 'bg-amber-500 text-slate-950' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                  className={`px-3 py-1.5 rounded-full border font-bold ${categoryFilter === c.id ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
                 >
                   {ar ? c.name_ar : c.name_en} ({n})
                 </button>
               );
             })}
-            <div className="pt-2 border-t">
-              <div className="font-extrabold px-1 pb-1">{ar ? 'الوجبة' : 'Meal'}</div>
-              <div className="flex flex-wrap gap-1">
-                {MEAL_PERIODS.map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => setMealFilter(m)}
-                    className={`px-2 py-1 rounded-full border font-bold ${mealFilter === m ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
-                  >
-                    {MEAL_AR[m]}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="pt-2 border-t text-[11px] text-slate-500 leading-relaxed">
+            <span className="text-slate-300 dark:text-slate-600 px-1">|</span>
+            <span className="font-extrabold px-1">{ar ? 'الوجبة:' : 'Meal:'}</span>
+            {MEAL_PERIODS.map((m) => (
+              <button
+                key={m}
+                onClick={() => setMealFilter(m)}
+                className={`px-2 py-1 rounded-full border font-bold ${mealFilter === m ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+              >
+                {MEAL_AR[m]}
+              </button>
+            ))}
+            <span className="ms-auto text-[11px] text-slate-500 hidden md:inline">
               {ar ? 'اختصارات: Ctrl+K بحث • F10 دفع • F9 تعليق • F2 خصم' : 'Shortcuts: Ctrl+K search • F10 pay • F9 hold • F2 discount'}
-            </div>
-          </aside>
+            </span>
+          </div>
+          <div className="flex flex-col lg:flex-row gap-3 items-start">
 
           {/* ===== Center: item grid (paginated — 12/9/6 per device) ===== */}
           <div className="flex-1 min-w-0 order-2">
@@ -2391,8 +2391,19 @@ export const FbPage: React.FC<{
                   {ar ? '⚠️ تنبيه: الطلب ده بيتباع بخسارة — إجمالي البيع أقل من التكلفة. راجع الأسعار مع المدير قبل الترحيل.' : '⚠️ Warning: this order sells at a loss — sale total is below cost. Check prices with the manager before posting.'}
                 </div>
               )}
-              <div className="flex justify-between"><span>{ar ? 'تكلفة الفاتورة' : 'Cost'}</span><b>{fmtMoney(draftCost, cur)}</b></div>
-              <div className="flex justify-between"><span>{ar ? 'ربح الفاتورة' : 'Profit'}</span><b className={draftProfit >= 0 ? 'text-emerald-600' : 'text-red-600'}>{fmtMoney(draftProfit, cur)}</b></div>
+              {/* Cost / profit are hidden behind a toggle (audit §4) —
+                  the cashier needs subtotal / discount / total; the
+                  margin is a manager view. The loss warning above
+                  still shows whenever the order sells below cost. */}
+              <button onClick={() => setShowCostProfit(!showCostProfit)} className="text-start text-slate-500 font-bold">
+                {showCostProfit ? (ar ? '▴ إخفاء التكلفة والربح' : '▴ Hide cost & profit') : (ar ? '▾ عرض التكلفة والربح' : '▾ Show cost & profit')}
+              </button>
+              {showCostProfit && (
+                <>
+                  <div className="flex justify-between"><span>{ar ? 'تكلفة الفاتورة' : 'Cost'}</span><b>{fmtMoney(draftCost, cur)}</b></div>
+                  <div className="flex justify-between"><span>{ar ? 'ربح الفاتورة' : 'Profit'}</span><b className={draftProfit >= 0 ? 'text-emerald-600' : 'text-red-600'}>{fmtMoney(draftProfit, cur)}</b></div>
+                </>
+              )}
               {posTaxEnabled ? (
                 <label className="flex justify-between items-center gap-2 cursor-pointer">
                   <span>{ar ? `ضريبة القيمة المضافة (${taxRate}٪)` : `VAT (${taxRate}%)`}</span>
