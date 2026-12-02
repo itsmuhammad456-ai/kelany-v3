@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
-import { assertCashBoxBaseCurrency, getAccountIdByRole, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry } from '../services/accountingService.ts';
+import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
@@ -1256,7 +1256,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
         debitAccountId = cb ? cb.account_id : getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
       }
     }
-    const jeLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
+    const jeLines: JournalLineInput[] = [];
     if (totalAmount > 0) {
       jeLines.push({
         accountId: debitAccountId, debit: totalAmount, credit: 0, description: ord.order_number,
@@ -1264,10 +1264,10 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
         partyId: isCredit ? ord.credit_customer_id : isStaff ? ord.staff_employee_id : ord.guest_id
       });
     }
-    if (netSub > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${ord.order_number}` });
+    if (netSub > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${ord.order_number}`, costCenterId: getCostCenterIdByCode(txDb, pid, 'CC-FB') });
     if (taxAmount > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
     if (stockedCost > 0) {
-      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${ord.order_number}`, partyType: '', partyId: null });
+      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${ord.order_number}`, partyType: '', partyId: null, costCenterId: getCostCenterIdByCode(txDb, pid, 'CC-FB') });
       jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${ord.order_number}`, partyType: '', partyId: null });
     }
     const je = jeLines.length > 0
@@ -1463,7 +1463,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       description: `شراء خارجي بوفيه: ${description || itemName || ''} (${qty} × ${unit})${supplierName ? ` — ${supplierName}` : ''}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: total, credit: 0, description: `شراء خارجي: ${description || itemName}` },
+        { accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: total, credit: 0, description: `شراء خارجي: ${description || itemName}`, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') },
         { accountId: target.cashAccountId, debit: 0, credit: total, description: `دفع من ${cashName}` }
       ]
     });
@@ -3620,7 +3620,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
-        { accountId: getAccountIdByRole(db, pid, 'REV_LAUNDRY'), debit: 0, credit: totalAmount }
+        { accountId: getAccountIdByRole(db, pid, 'REV_LAUNDRY'), debit: 0, credit: totalAmount, costCenterId: getCostCenterIdByCode(db, pid, 'CC-LAUNDRY') }
       ]
     });
 
@@ -3833,7 +3833,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
-        { accountId: getAccountIdByRole(db, pid, 'REV_TOURS'), debit: 0, credit: totalAmount }
+        { accountId: getAccountIdByRole(db, pid, 'REV_TOURS'), debit: 0, credit: totalAmount, costCenterId: getCostCenterIdByCode(db, pid, 'CC-TOURS') }
       ]
     });
 
@@ -4862,7 +4862,7 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
       description: `استحقاق راتب ${emp.full_name} (${periodMonth})`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: getAccountIdByRole(db, pid, 'EXP_PAYROLL'), debit: net, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id },
+        { accountId: getAccountIdByRole(db, pid, 'EXP_PAYROLL'), debit: net, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id, costCenterId: getCostCenterIdByCode(db, pid, 'CC-ADMIN') },
         { accountId: salaryPayableId, debit: 0, credit: net, partyType: 'EMPLOYEE', partyId: emp.id }
       ]
     });
