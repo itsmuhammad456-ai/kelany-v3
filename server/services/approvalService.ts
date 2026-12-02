@@ -554,11 +554,17 @@ function executeApprovedOperation(
         // stay in sync.
         const containerAmount = containerAmountForPayment(db, propertyId, container, payment);
         const signed = payment.direction === 'INBOUND' ? containerAmount : -containerAmount;
+        // Migration 023: settle into the portion of the box the payment
+        // was RECORDED against (payments.cash_box_id — FD for bookings,
+        // FB for buffet). Without boxId the delta lands in the
+        // container's PRIMARY portion (CB-FB for the shared cash pot),
+        // so an FD booking payment settled into the buffet drawer.
         applyContainerDelta(db, propertyId, container, signed, {
           txType: payment.direction === 'INBOUND' ? 'DEPOSIT' : 'WITHDRAWAL',
           boxTxType: payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
           description: `${receiptNumber} - ${payment.payment_number}`,
           journalEntryId: je.id,
+          boxId: payment.cash_box_id,
           userId: approver.id,
           referenceType: 'PAYMENT',
           referenceId: String(payment.id)
