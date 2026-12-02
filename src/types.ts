@@ -67,6 +67,7 @@ export type RouteKey =
   | 'tours'
   | 'accounting'
   | 'cash'
+  | 'containers'
   | 'inventory'
   | 'housekeeping'
   | 'hr'
