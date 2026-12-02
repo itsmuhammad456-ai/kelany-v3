@@ -89,3 +89,92 @@ export interface HandoverRow {
   outgoing_name: string;
   notes: string;
 }
+
+/* ------------------------------------------------------------------ */
+/* Guest currency exchange (الصرافة) — frozen contract, see            */
+/* src/pages/frontdesk/ExchangeModal.tsx.                              */
+/*   GET  /api/frontdesk/exchange/options                              */
+/*   GET  /api/frontdesk/exchange/quote?direction=&foreignCurrency=    */
+/*        &foreignAmount=                                              */
+/*   POST /api/frontdesk/exchange                                      */
+/*   GET  /api/frontdesk/exchange/:id                                  */
+/* ------------------------------------------------------------------ */
+
+export type ExchangeDirection = 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN';
+export type ExchangeApprovalMethod = 'SYSTEM' | 'PHONE';
+
+export interface ExchangeForeignCurrency {
+  code: string;
+  nameAr: string;
+  containerId: number;
+}
+
+export interface ExchangeOptions {
+  baseCurrency: string;
+  fdBoxName: string;
+  foreignCurrencies: ExchangeForeignCurrency[];
+}
+
+export interface ExchangeQuoteIssue {
+  code: string;
+  message: string;
+  maxAvailable?: number;
+}
+
+export interface ExchangeQuote {
+  direction: ExchangeDirection;
+  foreignCurrency: string;
+  foreignAmount: number;
+  baseCurrency: string;
+  // Nullable when the rate is unknown — the backend returns nulls (never
+  // 1:1) and the modal must render '—' instead of 0.00 in that case.
+  baseAmount: number | null;
+  fxRate: number | null;
+  fxSource: string | null;
+  fxRateAt: string | null;
+  fromContainerId: number | null;
+  fromContainerNameAr: string | null;
+  fromContainerCurrency: string | null;
+  toContainerId: number | null;
+  toContainerNameAr: string | null;
+  toContainerCurrency: string | null;
+  boxId: number;
+  boxNameAr: string;
+  sourcePortion: number | null;
+  sourcePortionAfter: number | null;
+  issues: ExchangeQuoteIssue[];
+  canExecute: boolean;
+}
+
+export interface ExchangeRecord {
+  id: number;
+  exchangeNumber: string;
+  voucherNumber: string | null;
+  status: string;
+  direction: ExchangeDirection;
+  foreignCurrency: string;
+  foreignAmount: number;
+  baseCurrency: string;
+  baseAmount: number;
+  fxRate: number | null;
+  fxSource: string;
+  fxRateAt: string | null;
+  guestName: string;
+  roomNumber: string | null;
+  approvalMethod: ExchangeApprovalMethod;
+  approverName: string | null;
+  approvalRequestNumber: string | null;
+  approvalRequestId: number | null;
+  journalEntryId: number | null;
+  journalNumber?: string | null;
+  executedAt: string | null;
+  // Full row only (GET /api/frontdesk/exchange/:id)
+  requesterName?: string;
+  approverUserName?: string | null;
+  guestId?: number | null;
+  bookingId?: number | null;
+  stayId?: number | null;
+  boxNameAr?: string;
+  notes?: string | null;
+  createdAt?: string | null;
+}
