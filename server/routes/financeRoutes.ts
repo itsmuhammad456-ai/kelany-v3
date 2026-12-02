@@ -2770,6 +2770,376 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
   });
 });
 
+// ===== CONTAINER → CONTAINER TRANSFER — PREVIEW / COVER HELPERS =====
+
+type TransferPreviewIssue = { code: string; message: string; maxAvailable?: number };
+type TransferCoverLeg = { boxId: number; boxCode: string; boxName: string; amount: number };
+type TransferCover = { needed: number; legs: TransferCoverLeg[] };
+
+type CashBoxRowLite = { id: number; code: string; name_ar: string; currency: string; current_balance: number };
+
+function getCashBoxRowOrThrow(db: DatabaseSync, propertyId: number, boxId: number): CashBoxRowLite {
+  const box = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
+    | CashBoxRowLite
+    | undefined;
+  if (!box) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  return box;
+}
+
+/**
+ * Plan how a transfer amount is taken from the FROM container's
+ * portions (migration 023 model): the source box's portion first,
+ * then — only when autoCover is on — the same container's portions
+ * in other boxes, CB-MAIN first, then by box id. Every leg is at most
+ * the portion available in that box, so no leg ever overdraws.
+ */
+function planContainerCover(
+  db: DatabaseSync,
+  propertyId: number,
+  from: ContainerRow,
+  sourceBoxId: number,
+  amount: number
+): {
+  sourcePortion: number;
+  sourceTaken: number;
+  needed: number;
+  legs: TransferCoverLeg[];
+  totalAvailable: number;
+  fullyCovered: boolean;
+} {
+  const portions = getContainerPortions(db, propertyId, from.id);
+  const sourcePortion = roundMoney(portions.find((p) => p.box_id === sourceBoxId)?.balance ?? 0);
+  const totalAvailable = roundMoney(portions.reduce((s, p) => s + p.balance, 0));
+  const sourceTaken = Math.min(sourcePortion, amount);
+  const needed = roundMoney(amount - sourceTaken);
+  const legs: TransferCoverLeg[] = [];
+  if (needed > 0) {
+    let remaining = needed;
+    const others = portions
+      .filter((p) => p.box_id !== sourceBoxId && p.balance > 0)
+      .sort((a, b) => (a.box_code === 'CB-MAIN' ? 0 : 1) - (b.box_code === 'CB-MAIN' ? 0 : 1) || a.box_id - b.box_id);
+    for (const p of others) {
+      if (remaining <= 0) break;
+      const take = roundMoney(Math.min(p.balance, remaining));
+      legs.push({ boxId: p.box_id, boxCode: p.box_code, boxName: p.box_name_ar, amount: take });
+      remaining = roundMoney(remaining - take);
+    }
+  }
+  return {
+    sourcePortion,
+    sourceTaken,
+    needed,
+    legs,
+    totalAvailable,
+    fullyCovered: totalAvailable >= amount
+  };
+}
+
+/**
+ * Per-box totals in the hotel base currency, from the portion model:
+ * every box total is the sum of its containers' portions, each
+ * converted at the latest STORED rate (a portion in a currency with
+ * no stored rate is excluded, never added 1:1). The box totals
+ * partition the grand total — a shared container is counted once per
+ * box it actually sits in, never once per link.
+ */
+/**
+ * Value box totals from an explicit portions list, the way the Cash
+ * page does: every foreign portion at its latest STORED rate, never
+ * at a transfer rate, never 1:1 (a portion with no stored rate is
+ * excluded). The transfer preview reuses this with hypothetical
+ * post-transfer portions, so its totals match what the page will
+ * show after the transfer executes.
+ */
+function valueBoxTotalsFromPortions(
+  db: DatabaseSync,
+  propertyId: number,
+  portions: Array<{ box_id: number; balance: number; currency: string }>
+): Array<{ boxId: number; boxCode: string; total: number }> {
+  const base = getBaseCurrency(db, propertyId);
+  const boxes = db
+    .prepare('SELECT id, code FROM cash_boxes WHERE property_id = ? ORDER BY id ASC')
+    .all(propertyId) as Array<{ id: number; code: string }>;
+  return boxes.map((b) => {
+    let total = 0;
+    for (const p of portions) {
+      if (p.box_id !== b.id || p.balance === 0) continue;
+      const cur = String(p.currency || base).toUpperCase();
+      if (cur === base.toUpperCase()) total = roundMoney(total + p.balance);
+      else {
+        const stored = getStoredRate(db, propertyId, cur, base);
+        if (stored) total = roundMoney(total + roundMoney(p.balance * stored.rate));
+      }
+    }
+    return { boxId: b.id, boxCode: b.code, total: roundMoney(total) };
+  });
+}
+
+function computeBoxTotalsBase(
+  db: DatabaseSync,
+  propertyId: number
+): Array<{ boxId: number; boxCode: string; total: number }> {
+  const portions = db
+    .prepare(
+      `SELECT cbc.cash_box_id AS box_id, COALESCE(cbc.balance, 0) AS balance, cc.currency AS currency
+       FROM cash_box_containers cbc JOIN cash_containers cc ON cc.id = cbc.container_id
+       WHERE cbc.property_id = ?`
+    )
+    .all(propertyId) as Array<{ box_id: number; balance: number; currency: string }>;
+  return valueBoxTotalsFromPortions(db, propertyId, portions);
+}
+
+/**
+ * Non-throwing FX resolution for the transfer preview: the caller
+ * collects the issues instead of the request failing. Same rules as
+ * resolveContainerFxRate — stored rate only, never 1:1; a manual
+ * rate needs payments.fx_override and must sit within 0.2×–5× of
+ * the last known rate (when one exists).
+ */
+function resolvePreviewFx(
+  db: DatabaseSync,
+  propertyId: number,
+  fromCurrency: string,
+  toCurrency: string,
+  manualRate: number | null,
+  canOverrideFx: boolean
+): { rate: number | null; source: 'stored' | 'manual' | 'same-currency'; fetchedAt: string | null; issues: TransferPreviewIssue[] } {
+  const fromU = String(fromCurrency || '').toUpperCase();
+  const toU = String(toCurrency || '').toUpperCase();
+  if (fromU === toU) return { rate: 1, source: 'same-currency', fetchedAt: null, issues: [] };
+  const issues: TransferPreviewIssue[] = [];
+  const stored = getStoredRate(db, propertyId, fromU, toU);
+  if (manualRate !== null) {
+    if (!canOverrideFx) {
+      issues.push({ code: 'FX_OVERRIDE_FORBIDDEN', message: 'ليس لديك صلاحية تعديل سعر الصرف يدويًا' });
+    }
+    if (!Number.isFinite(manualRate) || manualRate <= 0) {
+      issues.push({ code: 'FX_RATE_INVALID', message: 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا' });
+      return { rate: null, source: 'manual', fetchedAt: null, issues };
+    }
+    if (stored && (manualRate < stored.rate * 0.2 || manualRate > stored.rate * 5)) {
+      issues.push({
+        code: 'FX_RATE_OUT_OF_RANGE',
+        message: `سعر الصرف اليدوي (${manualRate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${stored.rate}) — المسموح من ${roundMoney(stored.rate * 0.2)} إلى ${roundMoney(stored.rate * 5)}`
+      });
+    }
+    return { rate: manualRate, source: 'manual', fetchedAt: new Date().toISOString(), issues };
+  }
+  if (!stored) {
+    issues.push({
+      code: 'FX_RATE_UNKNOWN',
+      message: `لا يوجد سعر صرف معروف من ${fromU} إلى ${toU} — أدخل السعر يدويًا أو حدّث الأسعار أولًا`
+    });
+    return { rate: null, source: 'stored', fetchedAt: null, issues };
+  }
+  return { rate: stored.rate, source: 'stored', fetchedAt: stored.fetchedAt, issues };
+}
+
+/**
+ * The journal amount of a container transfer, in the base currency —
+ * the same rule as the execute endpoint, so the preview's box totals
+ * move exactly like the real transfer's journal: the source amount
+ * when it already is base currency, the converted amount when the
+ * destination is base currency, otherwise the source amount at the
+ * latest stored from→base rate (null when no such rate is known).
+ */
+function transferBaseAmount(
+  db: DatabaseSync,
+  propertyId: number,
+  fromCurrency: string,
+  toCurrency: string,
+  amount: number,
+  converted: number | null
+): number | null {
+  const base = getBaseCurrency(db, propertyId);
+  if (String(fromCurrency).toUpperCase() === base.toUpperCase()) return amount;
+  if (String(toCurrency).toUpperCase() === base.toUpperCase()) return converted;
+  const fromBase = getStoredRate(db, propertyId, fromCurrency, base);
+  return fromBase ? roundMoney(amount * fromBase.rate) : null;
+}
+
+// ===== CONTAINER TRANSFER PREVIEW (read-only — no writes of any kind) =====
+// POST /api/cash/containers/transfer/preview — validates a planned
+// transfer and shows its exact effect (portions, FX, box totals,
+// auto-cover legs) without changing any data. It never rejects with
+// 409: every problem is reported in `issues` and `canExecute` is
+// false while any error issue exists. Balances "after" reflect the
+// plan only when the transfer could execute; otherwise they equal
+// the balances "before".
+financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const body = (req.body || {}) as Record<string, unknown>;
+  const issues: TransferPreviewIssue[] = [];
+
+  const amtRaw = Number(body.amount);
+  const amt = Number.isFinite(amtRaw) ? roundMoney(amtRaw) : 0;
+  if (!Number.isFinite(amtRaw) || amt <= 0) {
+    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر' });
+  }
+
+  const from = getContainerOrThrow(db, pid, Number(body.fromContainerId));
+  const to = getContainerOrThrow(db, pid, Number(body.toContainerId));
+  const optBox = (v: unknown): number | null => {
+    const n = Number(v);
+    return v !== undefined && v !== null && v !== '' && Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const fromBoxId = optBox(body.fromCashBoxId ?? body.from_cash_box_id) ?? resolvePortionBoxId(db, pid, from, null);
+  const toBoxId = optBox(body.toCashBoxId ?? body.to_cash_box_id) ?? resolvePortionBoxId(db, pid, to, null);
+  if (!fromBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${from.name_ar} غير مرتبطة بأي خزنة`, 404);
+  if (!toBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${to.name_ar} غير مرتبطة بأي خزنة`, 404);
+  const fromBox = getCashBoxRowOrThrow(db, pid, fromBoxId);
+  const toBox = getCashBoxRowOrThrow(db, pid, toBoxId);
+  const fromPortion = getPortionBalance(db, pid, from.id, fromBoxId);
+  const toPortion = getPortionBalance(db, pid, to.id, toBoxId);
+
+  if (from.id === to.id && fromBoxId === toBoxId) {
+    issues.push({
+      code: 'SAME_CONTAINER',
+      message: `لا يمكن التحويل من حاوية ${from.name_ar} في ${fromBox.name_ar} إلى نفس الحاوية في نفس الخزنة`
+    });
+  }
+
+  const manualRate =
+    body.fxRate !== undefined && body.fxRate !== null && body.fxRate !== '' ? Number(body.fxRate) : null;
+  const canOverrideFx = req.user!.permissions.includes('payments.fx_override');
+  const fx = resolvePreviewFx(db, pid, from.currency, to.currency, manualRate, canOverrideFx);
+  issues.push(...fx.issues);
+  const converted = fx.rate !== null && amt > 0 ? roundMoney(amt * fx.rate) : null;
+
+  const autoCover = body.autoCover === true;
+  let cover: TransferCover | null = null;
+  let sourceTaken = 0;
+  if (amt > 0) {
+    if (fromPortion >= amt) {
+      sourceTaken = amt;
+    } else if (autoCover) {
+      const plan = planContainerCover(db, pid, from, fromBoxId, amt);
+      if (plan.fullyCovered) {
+        cover = { needed: plan.needed, legs: plan.legs };
+        sourceTaken = plan.sourceTaken;
+      } else {
+        issues.push({
+          code: 'INSUFFICIENT_PORTION',
+          message: `إجمالي الحصص المتاحة من حاوية ${from.name_ar} في كل الخزن ${plan.totalAvailable} ${from.currency} والمبلغ المطلوب ${amt} ${from.currency}`,
+          maxAvailable: plan.totalAvailable
+        });
+      }
+    } else {
+      issues.push({
+        code: 'INSUFFICIENT_PORTION',
+        message: `الحصة المتاحة في ${fromBox.name_ar} ${fromPortion} والمبلغ المطلوب ${amt}`,
+        maxAvailable: fromPortion
+      });
+    }
+  }
+
+  // The base-currency journal amount must be computable for the box
+  // totals to move; when it is not (cross-currency with no from→base
+  // rate) the transfer cannot execute either.
+  let baseAmount: number | null = null;
+  if (amt > 0 && converted !== null) {
+    baseAmount = transferBaseAmount(db, pid, from.currency, to.currency, amt, converted);
+    if (baseAmount === null) {
+      issues.push({
+        code: 'FX_RATE_UNKNOWN',
+        message: `لا يوجد سعر صرف معروف من ${from.currency} إلى ${getBaseCurrency(db, pid)} لحساب إجمالي الخزن`
+      });
+    }
+  }
+
+  const canExecute = issues.length === 0;
+  const willMove = canExecute && baseAmount !== null;
+
+  const fromBalanceAfter = roundMoney(fromPortion - (willMove ? sourceTaken : 0));
+  const toBalanceAfter = roundMoney(toPortion + (willMove && converted !== null ? converted : 0));
+
+  const boxTotalsBefore = computeBoxTotalsBase(db, pid);
+  let boxTotalsAfter: Array<{ boxCode: string; total: number }> = boxTotalsBefore.map((t) => ({
+    boxCode: t.boxCode,
+    total: t.total
+  }));
+  let grandTotalUnchanged = true;
+  // Non-blocking warnings: they explain the preview, they never stop
+  // the transfer (canExecute ignores them).
+  const warnings: TransferPreviewIssue[] = [];
+  if (willMove && baseAmount !== null && converted !== null) {
+    // Value the POST-transfer portions exactly the way the Cash page
+    // values them — foreign portions at the latest STORED rate. A
+    // manual transfer rate only decides how much destination currency
+    // arrives; it must not revalue the balances. (The old code valued
+    // the source legs at the transfer rate, so a manual rate of 60
+    // against a stored 50 claimed the grand total would not move
+    // while the page total actually moved by +1,000.)
+    const portionRows = db
+      .prepare(
+        `SELECT cbc.cash_box_id AS box_id, cbc.container_id AS container_id, COALESCE(cbc.balance, 0) AS balance, cc.currency AS currency
+         FROM cash_box_containers cbc JOIN cash_containers cc ON cc.id = cbc.container_id
+         WHERE cbc.property_id = ?`
+      )
+      .all(pid) as Array<{ box_id: number; container_id: number; balance: number; currency: string }>;
+    const applyDelta = (boxId: number, containerId: number, delta: number) => {
+      const row = portionRows.find((r) => r.box_id === boxId && r.container_id === containerId);
+      if (row) row.balance = roundMoney(row.balance + delta);
+    };
+    if (sourceTaken > 0) applyDelta(fromBoxId, from.id, -sourceTaken);
+    if (cover) for (const leg of cover.legs) applyDelta(leg.boxId, from.id, -leg.amount);
+    applyDelta(toBoxId, to.id, converted);
+    boxTotalsAfter = valueBoxTotalsFromPortions(db, pid, portionRows).map((t) => ({ boxCode: t.boxCode, total: t.total }));
+    const sumBefore = roundMoney(boxTotalsBefore.reduce((s, t) => s + t.total, 0));
+    const sumAfter = roundMoney(boxTotalsAfter.reduce((s, t) => s + t.total, 0));
+    grandTotalUnchanged = sumBefore === sumAfter;
+    if (fx.source === 'manual' && !grandTotalUnchanged) {
+      const storedPair = getStoredRate(db, pid, from.currency, to.currency);
+      if (storedPair && storedPair.rate !== fx.rate) {
+        const base = getBaseCurrency(db, pid);
+        const delta = roundMoney(sumAfter - sumBefore);
+        warnings.push({
+          code: 'MANUAL_RATE_TOTAL_SHIFT',
+          message: `السعر اليدوي (${fx.rate}) يختلف عن آخر سعر مخزّن (${storedPair.rate}) — إجمالي صفحة الخزائن سيتغير بمقدار ${delta > 0 ? '+' : ''}${delta} ${base} بعد التنفيذ`
+        });
+      }
+    }
+  }
+
+  res.json({
+    from: {
+      containerId: from.id,
+      containerCode: from.code,
+      nameAr: from.name_ar,
+      currency: from.currency,
+      boxId: fromBoxId,
+      boxCode: fromBox.code,
+      boxName: fromBox.name_ar,
+      balanceBefore: fromPortion,
+      balanceAfter: fromBalanceAfter
+    },
+    to: {
+      containerId: to.id,
+      containerCode: to.code,
+      nameAr: to.name_ar,
+      currency: to.currency,
+      boxId: toBoxId,
+      boxCode: toBox.code,
+      boxName: toBox.name_ar,
+      balanceBefore: toPortion,
+      balanceAfter: toBalanceAfter
+    },
+    amount: amt,
+    amountConverted: converted,
+    fxRate: fx.rate,
+    fxSource: fx.source,
+    fxRateAt: fx.fetchedAt,
+    boxTotalsBefore: boxTotalsBefore.map((t) => ({ boxCode: t.boxCode, total: t.total })),
+    boxTotalsAfter,
+    grandTotalUnchanged,
+    cover,
+    issues,
+    warnings,
+    canExecute
+  });
+});
+
 // ===== CONTAINER → CONTAINER TRANSFER =====
 financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
@@ -2778,6 +3148,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       fromContainerId?: number; toContainerId?: number; amount?: number; notes?: string; fxRate?: number;
     };
     // Optional explicit portion boxes (migration 023): the money
+
     // leaves the FROM container's portion in fromCashBoxId and lands
     // in the TO container's portion in toCashBoxId.
     const optBox = (v: unknown): number | null => {
@@ -2785,21 +3156,70 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       return v !== undefined && v !== null && v !== '' && Number.isFinite(n) && n > 0 ? n : null;
     };
     const rb = req.body as Record<string, unknown>;
-    const fromBoxId = optBox(rb.fromCashBoxId ?? rb.from_cash_box_id);
-    const toBoxId = optBox(rb.toCashBoxId ?? rb.to_cash_box_id);
+    const autoCover = rb.autoCover === true;
+    const fromBoxIdExplicit = optBox(rb.fromCashBoxId ?? rb.from_cash_box_id);
+    const toBoxIdExplicit = optBox(rb.toCashBoxId ?? rb.to_cash_box_id);
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0 || Number(fromContainerId) === Number(toContainerId)) {
+    if (amt <= 0) {
       throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
     }
     const from = getContainerOrThrow(db, pid, Number(fromContainerId));
     const to = getContainerOrThrow(db, pid, Number(toContainerId));
-    if (containerLiveBalance(db, pid, from) < amt) {
-      throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${from.name_ar} غير كافٍ للتحويل`, 409);
+    // The portion boxes resolve like any other container movement:
+    // explicit box wins, else the container's primary box, else its
+    // first linked box.
+    const fromBoxId = fromBoxIdExplicit ?? resolvePortionBoxId(db, pid, from, null);
+    const toBoxId = toBoxIdExplicit ?? resolvePortionBoxId(db, pid, to, null);
+    if (!fromBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${from.name_ar} غير مرتبطة بأي خزنة`, 404);
+    if (!toBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${to.name_ar} غير مرتبطة بأي خزنة`, 404);
+    // Same container is only a no-op when it is also the same box:
+    // moving the shared container between two boxes is a real
+    // transfer of its portion from one drawer to another.
+    if (from.id === to.id && fromBoxId === toBoxId) {
+      throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
+    }
+    const fromBox = getCashBoxRowOrThrow(db, pid, fromBoxId);
+    const toBox = getCashBoxRowOrThrow(db, pid, toBoxId);
+
+    // Sufficiency is against the source PORTION, not the container
+    // total — money sitting in another box's portion is not in this
+    // drawer. With autoCover the shortfall is taken from the same
+    // container's portions in other boxes (CB-MAIN first); without
+    // it the transfer is refused 409 and nothing changes.
+    const fromPortion = getPortionBalance(db, pid, from.id, fromBoxId);
+    let cover: TransferCover | null = null;
+    let sourceTaken = amt;
+    if (fromPortion < amt) {
+      if (!autoCover) {
+        throw new AccountingError(
+          'INSUFFICIENT_CASH',
+          `الحصة المتاحة في ${fromBox.name_ar} ${fromPortion} والمبلغ المطلوب ${amt}`,
+          409
+        );
+      }
+      const plan = planContainerCover(db, pid, from, fromBoxId, amt);
+      if (!plan.fullyCovered) {
+        throw new AccountingError(
+          'INSUFFICIENT_CASH',
+          `إجمالي الحصص المتاحة من حاوية ${from.name_ar} في كل الخزن ${plan.totalAvailable} ${from.currency} والمبلغ المطلوب ${amt} ${from.currency}`,
+          409
+        );
+      }
+      cover = { needed: plan.needed, legs: plan.legs };
+      sourceTaken = plan.sourceTaken;
     }
 
     let converted = amt;
     let fx: { rate: number; source: string } | null = null;
     if (from.currency !== to.currency) {
+      // A manual rate is a privileged override (same rule as payment
+      // FX): it needs payments.fx_override; the range check itself
+      // lives in resolveContainerFxRate (0.2×–5× of last known rate).
+      const manualRaw = (req.body as Record<string, unknown>).fxRate;
+      const manual = manualRaw !== undefined && manualRaw !== null && manualRaw !== '' ? Number(manualRaw) : null;
+      if (manual !== null && !req.user!.permissions.includes('payments.fx_override')) {
+        throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
+      }
       fx = resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
       converted = roundMoney(amt * fx.rate);
     }
@@ -2820,11 +3240,15 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       baseAmount = roundMoney(amt * fromBase.rate);
     }
 
+    // ONE balanced journal for the whole transfer, however many
+    // portions the source side draws from: total out of the FROM
+    // container (across all legs) equals total into the TO container
+    // after FX. Every leg shares this journal (same reference).
     const je = postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_CONTAINER_TRANSFER',
-      description: `تحويل بين حاويتين من ${from.name_ar} (${from.currency}) إلى ${to.name_ar} (${to.currency})${fx ? ` بسعر ${fx.rate} (${fx.source})` : ''}: ${notes || ''}`,
+      description: `تحويل بين حاويتين من ${from.name_ar} (${from.currency}) إلى ${to.name_ar} (${to.currency})${fx ? ` بسعر ${fx.rate} (${fx.source})` : ''}${cover ? ` — تغطية النقص ${cover.needed} ${from.currency} من خزن أخرى` : ''}: ${notes || ''}`,
       createdBy: req.user!.id,
       lines: [
         { accountId: to.account_id, debit: baseAmount, credit: 0, description: `تحويل وارد من ${from.name_ar}` },
@@ -2832,18 +3256,32 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       ]
     });
 
-    const fromAfter = applyContainerDelta(db, pid, from, -amt, {
-      txType: 'TRANSFER_OUT',
-      boxTxType: 'TRANSFER_OUT',
-      description: `تحويل إلى حاوية ${to.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
-      journalEntryId: je.id,
-      counterContainerId: to.id,
-      boxId: fromBoxId,
-      fxRate: fx?.rate ?? null,
-      fxSource: fx?.source || '',
-      amountConverted: fx ? converted : null,
-      userId: req.user!.id
-    });
+    // One TRANSFER_OUT movement row per source portion drawn from
+    // (the source box first, then each cover leg), all under the
+    // same journal — then a single TRANSFER_IN on the destination.
+    // The whole handler runs inside runIdempotent's transaction, so
+    // any failure rolls the journal and every movement back.
+    const outDescription = `تحويل إلى حاوية ${to.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`;
+    const sourceLegs = [
+      ...(sourceTaken > 0 ? [{ boxId: fromBoxId, amount: sourceTaken, coverLeg: false }] : []),
+      ...(cover ? cover.legs.map((l) => ({ boxId: l.boxId, amount: l.amount, coverLeg: true })) : [])
+    ];
+    let fromAfter = containerLiveBalance(db, pid, from);
+    for (const leg of sourceLegs) {
+      const legBox = getCashBoxRowOrThrow(db, pid, leg.boxId);
+      fromAfter = applyContainerDelta(db, pid, from, -leg.amount, {
+        txType: 'TRANSFER_OUT',
+        boxTxType: 'TRANSFER_OUT',
+        description: outDescription + (leg.coverLeg ? ` — تغطية من خزنة ${legBox.name_ar}` : ''),
+        journalEntryId: je.id,
+        counterContainerId: to.id,
+        boxId: leg.boxId,
+        fxRate: fx?.rate ?? null,
+        fxSource: fx?.source || '',
+        amountConverted: fx ? converted : null,
+        userId: req.user!.id
+      });
+    }
     const toAfter = applyContainerDelta(db, pid, to, converted, {
       txType: 'TRANSFER_IN',
       boxTxType: 'TRANSFER_IN',
@@ -2865,9 +3303,28 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       entityType: 'CASH_CONTAINER',
       entityId: from.id,
       entityLabel: from.code,
-      messageAr: `تم تحويل ${amt} ${from.currency} من حاوية ${from.name_ar} إلى حاوية ${to.name_ar}${fx ? ` = ${converted} ${to.currency} (سعر ${fx.rate})` : ''} — رصيد المصدر الآن ${fromAfter} ${from.currency} ورصيد المستلم ${toAfter} ${to.currency}`,
-      after: { fromContainerId: from.id, toContainerId: to.id, amount: amt, converted, fxRate: fx?.rate ?? null, fromBalanceAfter: fromAfter, toBalanceAfter: toAfter, journalEntryId: je.id }
+      messageAr: `تم تحويل ${amt} ${from.currency} من حاوية ${from.name_ar} إلى حاوية ${to.name_ar}${fx ? ` = ${converted} ${to.currency} (سعر ${fx.rate})` : ''}${cover ? ` — بتغطية ${cover.needed} ${from.currency} من ${cover.legs.map((l) => `${l.boxName} (${l.amount})`).join('، ')}` : ''} — رصيد المصدر الآن ${fromAfter} ${from.currency} ورصيد المستلم ${toAfter} ${to.currency}`,
+      after: { fromContainerId: from.id, toContainerId: to.id, amount: amt, converted, fxRate: fx?.rate ?? null, fromBalanceAfter: fromAfter, toBalanceAfter: toAfter, journalEntryId: je.id, cover }
     });
-    return { body: { ok: true, fromBalance: fromAfter, toBalance: toAfter, converted, fxRate: fx?.rate ?? null, journalEntryId: je.id, fromBoxId: resolvePortionBoxId(db, pid, from, fromBoxId), toBoxId: resolvePortionBoxId(db, pid, to, toBoxId) } };
+    const fromPortions = sourceLegs.map((leg) => {
+      const legBox = getCashBoxRowOrThrow(db, pid, leg.boxId);
+      return { boxId: leg.boxId, boxCode: legBox.code, balanceAfter: getPortionBalance(db, pid, from.id, leg.boxId) };
+    });
+    return {
+      body: {
+        ok: true,
+        fromBalance: fromAfter,
+        toBalance: toAfter,
+        converted,
+        fxRate: fx?.rate ?? null,
+        journalEntryId: je.id,
+        journalNumber: je.entryNumber,
+        fromBoxId,
+        toBoxId,
+        cover,
+        fromPortions,
+        toPortion: { boxId: toBoxId, boxCode: toBox.code, balanceAfter: getPortionBalance(db, pid, to.id, toBoxId) }
+      }
+    };
   });
 });
