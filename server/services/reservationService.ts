@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthUser, createNotification, writeArabicAuditLog } from '../middleware/auth.ts';
+import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
+import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, halfDayAmount, storedRateOrNull } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
@@ -941,19 +942,48 @@ export function createBooking(
     after: { bookingNumber, staysCount: createdStays.length }
   });
 
-  createNotification(db, {
+  // Audience widened: the receptionist who works the desk sees new
+  // bookings too, not only the front-desk manager.
+  emitNotification(db, {
     propertyId: params.propertyId,
-    targetRoleCode: 'FRONT_DESK_MANAGER',
-    category: 'RESERVATION',
-    severity: 'info',
+    type: 'NEW_BOOKING',
+    audience: { roleCodes: ['FRONT_DESK_MANAGER', 'RECEPTIONIST'] },
     titleAr: `حجز جديد ${bookingNumber}`,
     titleEn: `New Reservation ${bookingNumber}`,
     bodyAr: `تم إنشاء حجز بعدد ${createdStays.length} غرفة`,
     bodyEn: `Created reservation with ${createdStays.length} stay(s)`,
     linkRoute: '/reservations',
     entityType: 'BOOKING',
-    entityId: bookingId
+    entityId: bookingId,
+    data: { bookingId, bookingNumber, staysCount: createdStays.length },
+    dedupKey: `NEW_BOOKING:${bookingId}`
   });
+
+  // Deposit unpaid at creation: check-in is blocked until the deposit
+  // is fully paid, so a booking arriving today/tomorrow with an unpaid
+  // deposit warns the desk now, not at the door. At creation nothing
+  // is paid yet, so remaining == expected.
+  if (depositExpected > 0) {
+    const earliestCheckIn = params.stays.map((s) => s.checkInDate).sort()[0];
+    const todayStr = formatDateISO();
+    if (earliestCheckIn <= addDaysISO(todayStr, 1)) {
+      const currency = params.currency || 'EGP';
+      emitNotification(db, {
+        propertyId: params.propertyId,
+        type: 'DEPOSIT_UNPAID',
+        audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
+        titleAr: `عربون غير مدفوع — ${bookingNumber}`,
+        titleEn: `Deposit unpaid — ${bookingNumber}`,
+        bodyAr: `الحجز ${bookingNumber} وصوله ${earliestCheckIn} وعربونه ${roundMoney(depositExpected)} ${currency} غير مدفوع — تسجيل الوصول سيتوقف حتى الدفع`,
+        bodyEn: `Booking ${bookingNumber} arrives ${earliestCheckIn} with deposit ${roundMoney(depositExpected)} ${currency} unpaid — check-in will be blocked until paid`,
+        linkRoute: '/reservations',
+        entityType: 'BOOKING',
+        entityId: bookingId,
+        data: { bookingId, bookingNumber, depositExpected, depositRemaining: depositExpected, currency, checkInDate: earliestCheckIn },
+        dedupKey: `DEPOSIT_UNPAID:${bookingId}`
+      });
+    }
+  }
 
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId, bookingNumber });
   return { bookingId, bookingNumber, stays: createdStays };
@@ -1756,18 +1786,19 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
     after: { roomNumber: stay.room_number, status: 'CHECKED_OUT' }
   });
 
-  createNotification(db, {
+  emitNotification(db, {
     propertyId,
-    targetRoleCode: 'HOUSEKEEPING_STAFF',
-    category: 'HOUSEKEEPING',
-    severity: 'info',
+    type: 'ROOM_READY_CLEANING',
+    audience: { roleCode: 'HOUSEKEEPING_STAFF' },
     titleAr: `غرفة ${stay.room_number} بحاجة للتنظيف`,
     titleEn: `Room ${stay.room_number} Needs Checkout Cleaning`,
     bodyAr: `تم تسجيل مغادرة ${stay.stay_number}`,
     bodyEn: `Checkout completed for ${stay.stay_number}`,
     linkRoute: '/housekeeping',
     entityType: 'ROOM',
-    entityId: stay.room_id
+    entityId: stay.room_id,
+    data: { roomId: stay.room_id, roomNumber: stay.room_number, stayId: stay.id },
+    dedupKey: `ROOM_READY:${stay.id}`
   });
 }
 
@@ -1810,6 +1841,30 @@ export function checkOutStay(db: DatabaseSync, propertyId: number, stayId: numbe
 
   // Sync booking status once, after all stays moved.
   syncBookingStatus(db, stay.booking_id);
+
+  // Checked out with a balance due (error): the receipt-serial fraud
+  // check from the shifts design — the booking still shows due, so the
+  // manager/accountant must see it now, not at month-end. Amounts come
+  // from getBookingFinancialSummary, the same source as the folio.
+  const checkoutFin = getBookingFinancialSummary(db, stay.booking_id);
+  if (checkoutFin.balanceDue > 0.01) {
+    const currency = checkoutFin.currency;
+    emitNotification(db, {
+      propertyId,
+      type: 'CHECKED_OUT_WITH_BALANCE',
+      severity: 'error',
+      audience: { roleCodes: ['HOTEL_MANAGER', 'ACCOUNTANT', 'FRONT_DESK_MANAGER'] },
+      titleAr: `مغادرة برصيد مستحق — ${stay.booking_number}`,
+      titleEn: `Checked out with balance due — ${stay.booking_number}`,
+      bodyAr: `تم تسجيل خروج الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وما زال عليه رصيد مستحق ${roundMoney(checkoutFin.balanceDue)} ${currency} من إجمالي ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
+      bodyEn: `Booking ${stay.booking_number} (room ${stay.room_number}) checked out with balance due ${roundMoney(checkoutFin.balanceDue)} ${currency} of total ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
+      linkRoute: '/reservations',
+      entityType: 'BOOKING',
+      entityId: stay.booking_id,
+      data: { bookingId: stay.booking_id, bookingNumber: stay.booking_number, roomNumber: stay.room_number, balanceDue: checkoutFin.balanceDue, totalAmount: checkoutFin.totalAmount || 0, currency },
+      dedupKey: `CHECKED_OUT_BALANCE:${stay.booking_id}`
+    });
+  }
 
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT', stayIds: staysToCheckOut.map((s) => s.id) });
   return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id) };
