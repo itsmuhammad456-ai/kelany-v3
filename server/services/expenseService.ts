@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
-import { AccountingError, postJournalEntry } from './accountingService.ts';
+import { AccountingError, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import {
   applyContainerDelta,
   getContainerOrThrow,
@@ -76,16 +76,16 @@ export function canPostDirectly(user: AuthUser): boolean {
   return user.roleCode === 'HOTEL_MANAGER' || user.roleCode === 'SYSTEM_ADMIN';
 }
 
-/** Per-expense cap for non-manager recorders (base currency). null = OFF (no limit). */
-export function getReceptionistCap(db: DatabaseSync, propertyId: number): number | null {
-  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', ''));
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
+/** Per-expense cap for non-manager recorders (base currency). */
+export function getReceptionistCap(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
+  return Number.isFinite(raw) && raw > 0 ? raw : 500;
 }
 
-/** At/above this amount a receipt photo is a hard block. null = OFF (no limit). */
-export function getReceiptThreshold(db: DatabaseSync, propertyId: number): number | null {
-  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', ''));
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
+/** At/above this amount a receipt photo is a hard block. */
+export function getReceiptThreshold(db: DatabaseSync, propertyId: number): number {
+  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
+  return Number.isFinite(raw) && raw > 0 ? raw : 1000;
 }
 
 /**
@@ -203,7 +203,7 @@ export function executeExpensePosting(
     createdBy: expense.recorded_by,
     approvedBy: approver.id,
     lines: [
-      { accountId: category.gl_account_id, debit: amount, credit: 0, description: `${category.name_ar} — ${expense.payee || ''}` },
+      { accountId: category.gl_account_id, debit: amount, credit: 0, description: `${category.name_ar} — ${expense.payee || ''}`, costCenterId: getCostCenterIdByCode(db, propertyId, category.section === 'BUFFET' ? 'CC-FB' : 'CC-ADMIN') },
       { accountId: container.account_id, debit: 0, credit: amount, description: expense.voucher_number }
     ]
   });
