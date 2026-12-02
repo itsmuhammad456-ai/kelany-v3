@@ -111,6 +111,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [availRooms, setAvailRooms] = useState<RoomOption[]>([]);
   const [availSuites, setAvailSuites] = useState<SuiteOption[]>([]);
   const [availLoading, setAvailLoading] = useState(false);
+  // D-3 — the wizard is 3 steps, not 7: the dates the availability was
+  // last fetched for. If the user edits the dates afterwards, the room
+  // list is stale and Next is blocked until they re-check availability
+  // (re-fetch clears the selection, so nothing stale can be booked).
+  const [fetchedRange, setFetchedRange] = useState<{ in: string; out: string } | null>(null);
+  const datesStale = fetchedRange !== null && (fetchedRange.in !== checkIn || fetchedRange.out !== checkOut);
+  const nights = Math.max(0, Math.round((new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 86400000));
 
   // Composite suite choice: WHOLE books every child room at the suite
   // price (server-split); otherwise rooms are booked individually.
@@ -168,6 +175,36 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
   useEffect(() => {
     if (open) {
+      // D-3 — a fresh wizard every time it opens: the old wizard kept
+      // the previous booking's step, dates and rooms when reopened, so
+      // a second booking started on the old review step.
+      setStep(1);
+      setCheckIn(todayStr);
+      setCheckOut(tomorrowStr);
+      setAvailRooms([]);
+      setAvailSuites([]);
+      setFetchedRange(null);
+      setStays([]);
+      setSuiteChoice(null);
+      setSuiteId(null);
+      setSuiteMode('NONE');
+      setGuests([]);
+      setGuestSearch('');
+      setPrimaryGuestId(null);
+      setRatePlanId(null);
+      setHalfDayMode('NONE');
+      setBookingSourceId(null);
+      setCorpId(null);
+      setDiscountType('NONE');
+      setDiscountValue(0);
+      setApplyTax(false);
+      setDepositExpected(0);
+      setNotes('');
+      setExternalCode('');
+      setCollectionMode('CHANNEL_COLLECTED');
+      setPreviews({});
+      setSuitePreview(null);
+      setError('');
       setGroupId(initialGroupId ?? null);
       setCurrency(baseCurrency);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
@@ -244,11 +281,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[] }>(`/api/reservations/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
       setAvailRooms(res.rooms || []);
       setAvailSuites(res.suites || []);
+      setFetchedRange({ in: checkIn, out: checkOut });
       setStays([]);
       setSuiteChoice(null);
       setSuiteId(null);
       setSuiteMode('NONE');
-      setStep(2);
+      // D-3: step 1 IS dates + rooms — the room list appears on this
+      // same step, the wizard does not advance.
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {
@@ -414,9 +453,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
   };
 
+  // D-3 — 3 steps: Dates & Rooms, Guest & Pricing, Review & Confirm.
+  // (Was 7: Dates / Available / Rooms config / Guests / Pricing /
+  // Review / Confirm — the same fields, grouped, with the price
+  // summary pinned above the body on every step.)
   const stepsList = ar
-    ? ['التواريخ', 'الغرف المتاحة', 'توزيع الغرف', 'النزلاء', 'الأسعار والخصم', 'المراجعة', 'التأكيد']
-    : ['Dates', 'Available', 'Rooms', 'Guests', 'Pricing', 'Review', 'Confirm'];
+    ? ['التواريخ والغرف', 'النزيل والأسعار', 'المراجعة والتأكيد']
+    : ['Dates & Rooms', 'Guest & Pricing', 'Review & Confirm'];
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -430,7 +473,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
         </div>
 
-        {/* 7-Step Stepper */}
+        {/* 3-Step Stepper */}
         <div className="px-5 py-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
           {stepsList.map((label, idx) => {
             const num = idx + 1;
@@ -452,6 +495,39 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           })}
         </div>
 
+        {/* Pinned price summary — visible on every step once rooms are
+            picked, so the receptionist always sees the money while
+            choosing the guest, the discount and the deposit. */}
+        {stays.length > 0 && !datesStale && (
+          <div className="px-5 py-2 bg-blue-50/80 dark:bg-blue-900/20 border-b border-blue-100 dark:border-blue-900/40 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs">
+            <span className="font-bold text-slate-700 dark:text-slate-200">
+              {stays.length} {ar ? 'غرفة' : 'room(s)'} • {nights} {ar ? 'ليلة' : 'night(s)'}
+            </span>
+            <span>
+              <span className="text-slate-500">{ar ? 'الإجمالي:' : 'Total:'}</span>{' '}
+              <strong className="text-blue-700 dark:text-blue-300 text-sm">{fmtMoney(netTotal, currency)}</strong>
+            </span>
+            {discountAmt > 0 && (
+              <span className="text-emerald-600 font-semibold">
+                {ar ? 'خصم:' : 'Discount:'} −{fmtMoney(discountAmt, currency)}
+              </span>
+            )}
+            {halfDayTotal > 0 && (
+              <span className="text-violet-600 font-semibold">
+                {ar ? 'نصف يوم:' : 'Half-day:'} {fmtMoney(halfDayTotal, currency)}
+              </span>
+            )}
+            <span>
+              <span className="text-slate-500">{ar ? 'العربون:' : 'Deposit:'}</span>{' '}
+              <strong>{fmtMoney(depositExpected, currency)}</strong>
+            </span>
+            <span>
+              <span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Due after deposit:'}</span>{' '}
+              <strong className="text-rose-600">{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong>
+            </span>
+          </div>
+        )}
+
         {/* Body */}
         <div className="p-5 overflow-y-auto flex-1 space-y-4">
           {error && (
@@ -460,15 +536,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 1: Dates */}
+          {/* Step 1: Dates & Rooms — dates on top, the room list appears
+              on this same step after checking availability, and the
+              per-room configuration appears below once rooms are picked. */}
           {step === 1 && (
-            <div className="max-w-lg mx-auto py-6 space-y-4">
-              <div className="text-center space-y-1">
-                <CalendarDays className="w-10 h-10 text-blue-500 mx-auto" />
-                <h4 className="font-bold text-base">{ar ? 'حدد تواريخ الإقامة أولاً' : 'Select Stay Dates First'}</h4>
-                <p className="text-xs text-slate-500">{ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة' : 'Only actually available rooms will be shown for this range'}</p>
-              </div>
-              <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end">
                 <div>
                   <label className="label">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</label>
                   <input type="date" value={checkIn} onChange={e => setCheckIn(e.target.value)} className="input" />
@@ -477,15 +550,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <label className="label">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</label>
                   <input type="date" value={checkOut} onChange={e => setCheckOut(e.target.value)} className="input" />
                 </div>
+                <button onClick={fetchAvailability} disabled={availLoading} className="btn-primary flex items-center justify-center gap-2">
+                  {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
+                </button>
               </div>
-              <button onClick={fetchAvailability} disabled={availLoading} className="btn-primary w-full flex items-center justify-center gap-2">
-                {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
-              </button>
+              <p className="text-[11px] text-slate-500">
+                {ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة — اختر غرفة أو أكثر، ثم خصّص كل غرفة بالأسفل.' : 'Only actually available rooms will be shown for this range — pick one or more rooms, then configure each one below.'}
+              </p>
+              {datesStale && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+                  {ar ? 'غيّرت التواريخ بعد فحص التوافر — اضغط «عرض الغرف المتاحة» لتحديث القائمة قبل المتابعة.' : 'You changed the dates after checking availability — press “Show Available Rooms” to refresh the list before continuing.'}
+                </div>
+              )}
             </div>
           )}
 
-          {/* Step 2: Available Rooms */}
-          {step === 2 && (
+          {/* Step 1 (continued): Available Rooms */}
+          {step === 1 && availRooms.length > 0 && !datesStale && (
             <div className="space-y-3">
               {/* Composite suites: whole-suite vs individual rooms */}
               {availSuites.length > 0 && (
@@ -589,8 +670,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 3: Room Configuration */}
-          {step === 3 && (
+          {/* Step 1 (continued): Room Configuration — per-room dates &
+              occupancy, shown once rooms are picked. */}
+          {step === 1 && stays.length > 0 && !datesStale && (
             <div className="space-y-3">
               <div className="text-xs font-bold text-slate-700 dark:text-slate-300">{ar ? 'تخصيص التواريخ وعدد النزلاء لكل غرفة' : 'Configure dates & occupancy per room'}</div>
               {stays.map(s => (
@@ -620,9 +702,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 4: Guests */}
-          {step === 4 && (
+          {/* Step 2: Guest & Pricing — the primary guest first, then the
+              pricing choices (currency, rate plan, discount, deposit,
+              half-day, tax opt-in) with the pinned total above. */}
+          {step === 2 && (
             <div className="space-y-4 text-xs">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'النزيل الرئيسي' : 'Primary Guest'}</div>
               <div>
                 <label className="label">{ar ? 'النزيل الرئيسي للحجز *' : 'Primary Guest *'}</label>
                 <div className="relative mb-2">
@@ -664,9 +749,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 5: Pricing, Currency & Discounts */}
-          {step === 5 && (
+          {/* Step 2 (continued): Pricing, Currency & Discounts */}
+          {step === 2 && (
             <div className="space-y-4 text-xs">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100 pt-2 border-t border-slate-200 dark:border-slate-800">{ar ? 'الأسعار والخصم' : 'Pricing & Discount'}</div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label className="label">{ar ? 'العملة' : 'Currency'}</label>
@@ -801,8 +887,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 6 & 7: Review & Confirm */}
-          {(step === 6 || step === 7) && (
+          {/* Step 3: Review & Confirm */}
+          {step === 3 && (
             <div className="space-y-4 text-xs">
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
                 <div className="font-bold text-sm">{ar ? 'ملخص الحجز النهائي' : 'Final Reservation Summary'}</div>
@@ -883,20 +969,32 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 {ar ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />} {ar ? 'السابق' : 'Back'}
               </button>
             )}
-            {step > 1 && step < 7 && (
+            {step === 1 && (
               <button
                 onClick={() => {
-                  if (step === 2 && stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
-                  if (step === 4 && !primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+                  if (datesStale) { setError(ar ? 'التواريخ تغيّرت — أعد فحص التوافر أولاً' : 'Dates changed — re-check availability first'); return; }
+                  if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
                   setError('');
-                  setStep(s => s + 1);
+                  setStep(2);
                 }}
                 className="btn-primary text-xs flex items-center gap-1"
               >
                 {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
               </button>
             )}
-            {step === 7 && (
+            {step === 2 && (
+              <button
+                onClick={() => {
+                  if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+                  setError('');
+                  setStep(3);
+                }}
+                className="btn-primary text-xs flex items-center gap-1"
+              >
+                {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+            )}
+            {step === 3 && (
               <button onClick={handleConfirm} disabled={saving} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
               </button>
