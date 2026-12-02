@@ -60,7 +60,7 @@ export const CATEGORY_GROUPS: Record<string, { labelAr: string; labelEn: string;
   MONEY: {
     labelAr: 'المال',
     labelEn: 'Money',
-    categories: ['CHECKED_OUT_WITH_BALANCE', 'CASH_SHORTAGE', 'DEPOSIT_UNPAID', 'FX_STALE']
+    categories: ['CHECKED_OUT_WITH_BALANCE', 'CASH_SHORTAGE', 'DEPOSIT_UNPAID', 'FX_STALE', 'COLLECTION_DUE_TODAY', 'COLLECTION_OVERDUE']
   },
   ROOMS: {
     labelAr: 'الغرف والحجوزات',
