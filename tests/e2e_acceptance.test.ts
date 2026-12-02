@@ -380,11 +380,16 @@ test('3. Approval Workflow: Pending -> Unauthorized blocked -> Approved once -> 
   assert.equal(payRow.rejection_reason, 'Mismatch in cash drawer count');
 
   // 3f. Card payment approval vs Gateway Settlement distinction
-  const bankBefore = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-BANK'").get() as { current_balance: number }).current_balance;
+  // Migration 024 (4-box model): CB-BANK is gone — the EGP bank
+  // account is a container inside CB-MAIN (treasury), so the card
+  // settlement target box is CB-MAIN. Resolve its id by code: the
+  // old hardcoded id 3 was CB-BANK and no longer means anything.
+  const bankBoxId = (db.prepare("SELECT id FROM cash_boxes WHERE code = 'CB-MAIN'").get() as { id: number }).id;
+  const bankBefore = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-MAIN'").get() as { current_balance: number }).current_balance;
   const cardPay = await api('/api/payments', {
     method: 'POST',
     token: recToken,
-    body: { bookingId: 1, guestId: 1, cashBoxId: 3, paymentMethod: 'CARD', amount: 1500, notes: 'POS Card' }
+    body: { bookingId: 1, guestId: 1, cashBoxId: bankBoxId, paymentMethod: 'CARD', amount: 1500, notes: 'POS Card' }
   });
   const cardApp = await api(`/api/approvals/${cardPay.json.approvalRequestId}/decide`, {
     method: 'POST',
@@ -392,16 +397,16 @@ test('3. Approval Workflow: Pending -> Unauthorized blocked -> Approved once -> 
     body: { decision: 'APPROVED' }
   });
   assert.equal(cardApp.status, 200);
-  const bankAfterApp = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-BANK'").get() as { current_balance: number }).current_balance;
+  const bankAfterApp = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-MAIN'").get() as { current_balance: number }).current_balance;
   assert.equal(bankAfterApp, bankBefore, 'Manager approval alone must NOT credit bank account before gateway settlement');
 
   const gwSettle = await api(`/api/payments/${cardPay.json.paymentId}/gateway-settle`, {
     method: 'POST',
     token: accMgrToken,
-    body: { targetBankCashBoxId: 3, gatewayReference: 'VISA-998811' }
+    body: { targetBankCashBoxId: bankBoxId, gatewayReference: 'VISA-998811' }
   });
   assert.equal(gwSettle.status, 200);
-  const bankAfterSettle = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-BANK'").get() as { current_balance: number }).current_balance;
+  const bankAfterSettle = (db.prepare("SELECT current_balance FROM cash_boxes WHERE code = 'CB-MAIN'").get() as { current_balance: number }).current_balance;
   assert.equal(bankAfterSettle, bankBefore + 1500, 'Bank balance updates only after explicit gateway settlement');
 });
 
