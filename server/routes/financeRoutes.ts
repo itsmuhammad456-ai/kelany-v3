@@ -34,6 +34,9 @@ import {
   getExchangeRate,
   getFxStaleHours,
   getStoredRate,
+  getStoredRateDetail,
+  rateAgeHours,
+  storeManualRate,
   storedRateOrNull
 } from '../services/fxService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -521,9 +524,32 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
   const db = getDb();
   const pid = req.user!.propertyId;
   const base = getBaseCurrency(db, pid);
+  const staleHours = getFxStaleHours(db, pid);
   const rates = [];
+  // ?stored=1 — stored rates only, NO live fetch: the Cash page FX
+  // strip reads this on every load, and opening a page must never
+  // trigger a network call (or silently refresh a rate the user did
+  // not ask to refresh). Default (no flag) keeps the old behaviour:
+  // live fetch first, stored fallback.
+  const storedOnly = String(req.query.stored || '') === '1';
   for (const from of getActiveCurrencies(db, pid)) {
     if (from === base) continue;
+    if (storedOnly) {
+      const s = getStoredRateDetail(db, pid, from, base);
+      const age = s ? rateAgeHours(s.fetchedAt) : null;
+      rates.push({
+        from,
+        to: base,
+        rate: s?.rate ?? null,
+        source: s?.source ?? '',
+        fetchedAt: s?.fetchedAt ?? null,
+        stale: age === null ? true : age > staleHours,
+        staleHours: age,
+        unknown: !s,
+        isManual: s?.isManual ?? false
+      });
+      continue;
+    }
     const fx = await getExchangeRate(db, pid, from, base);
     rates.push({
       from,
@@ -533,7 +559,8 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
       fetchedAt: fx.fetchedAt,
       stale: fx.stale,
       staleHours: fx.staleHours ?? null,
-      unknown: Boolean(fx.unknown)
+      unknown: Boolean(fx.unknown),
+      isManual: false
     });
   }
   res.json({ baseCurrency: base, rates });
@@ -564,6 +591,58 @@ financeRouter.post('/fx/refresh', requireAuth, requirePermission('admin.settings
     }
   }
   res.json({ results, offline: !anyLive });
+});
+
+// Manual FX rate (Cash page FX strip). Same validation rules as the
+// payment manual override in resolvePaymentFx: permission-gated
+// (payments.fx_override), positive rate, and within 0.2×–5× of the
+// last known rate — a live rate when nothing is stored yet, and a
+// refusal when there is no reference rate at all. Stored with
+// is_manual=1 / source MANUAL via exchange_rates; nothing else
+// changes (old payments keep the rate frozen at their own time).
+financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_override'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const b = (req.body || {}) as { from?: unknown; to?: unknown; rate?: unknown };
+  const from = String(b.from || '').trim().toUpperCase();
+  const to = String(b.to || base).trim().toUpperCase();
+  if (!from) throw new AccountingError('VALIDATION_ERROR', 'حدد العملة الأجنبية');
+  if (from === to) throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف بين عملة ونفسها هو 1 دائمًا — لا حاجة لإدخاله');
+  const rate = Number(b.rate);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
+  }
+  let boundRate = getStoredRate(db, pid, from, to)?.rate ?? null;
+  if (boundRate === null) {
+    const live = await getExchangeRate(db, pid, from, to);
+    if (live.rate) boundRate = live.rate;
+  }
+  if (boundRate === null) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `لا يوجد سعر صرف مرجعي لـ ${from} — لا يمكن قبول سعر يدوي بدون مرجع، حدّث الأسعار أولاً`
+    );
+  }
+  if (rate < boundRate * 0.2 || rate > boundRate * 5) {
+    throw new AccountingError(
+      'FX_RATE_OUT_OF_RANGE',
+      `سعر الصرف اليدوي (${rate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${boundRate}) — المسموح من ${(boundRate * 0.2).toFixed(4)} إلى ${(boundRate * 5).toFixed(4)}`
+    );
+  }
+  const stored = storeManualRate(db, pid, from, to, rate, req.user!.id);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'FX_RATE_MANUAL_SET',
+    entityType: 'EXCHANGE_RATE',
+    entityId: `${from}->${to}`,
+    entityLabel: `${from} → ${to}`,
+    messageAr: `تم تعديل سعر صرف ${from} إلى ${to} يدويًا: ${rate} (آخر سعر معروف كان ${boundRate})`,
+    after: { from, to, rate, previousRate: boundRate, source: 'MANUAL' }
+  });
+  res.json({ from, to, rate: stored.rate, source: stored.source, fetchedAt: stored.fetchedAt, stale: false, isManual: true });
 });
 
 // Explicit Card Gateway / Bank Settlement Confirmation (distinct from Manager Approval!)
@@ -1958,6 +2037,203 @@ financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'
     )
     .all(pid);
   res.json({ containers, transactions, totals: computeContainerTotals(containers, getBaseCurrency(db, pid)) });
+});
+
+// ===== CASH SNAPSHOT (read-only, as-of a past moment) =====
+// GET /api/finance/cash/snapshot?at=ISO — per-container / per-box
+// balances AS OF that moment, computed from movement history, NEVER
+// current balances relabelled:
+//   - per container: balance_after of the last
+//     cash_container_transactions row at/before `at`; when there is no
+//     movement yet, the container's opening_balance (the opening
+//     position — a container created after `at` has no earlier
+//     movements, so it contributes its opening balance).
+//   - FX conversion uses the stored rate as of `at` (latest
+//     exchange_rates row at/before `at`); when no rate existed yet at
+//     that moment, the latest stored rate overall is used and flagged
+//     (fx_rate_asof: 'latest'); with no stored rate at all the
+//     container is listed in fx_unconverted_container_ids and excluded
+//     from the base total — never added 1:1.
+//   - the shared container is counted ONCE in the grand total; the
+//     per-box view lists it under every linked box (overlapping by
+//     design, like the live totals) and must NOT be summed to reach
+//     the grand total.
+// No data changes: no writes of any kind in this handler.
+financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const atRaw = String(req.query.at || '');
+  const atDate = new Date(atRaw);
+  if (!atRaw || Number.isNaN(atDate.getTime())) {
+    throw new AccountingError('VALIDATION_ERROR', 'حدد لحظة صحيحة للقطة (at بصيغة ISO مثل 2026-11-30T12:00:00Z)');
+  }
+  const atIso = atDate.toISOString();
+  const atSqlite = atIso.slice(0, 19).replace('T', ' ');
+
+  const rateAsOf = (
+    from: string,
+    to: string
+  ): { rate: number; source: string; fetchedAt: string; asof: 'at' | 'latest' } | null => {
+    const direct = (cutoff: string | null) => {
+      const row = db
+        .prepare(
+          `SELECT rate, source, fetched_at FROM exchange_rates
+           WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+             ${cutoff ? 'AND datetime(fetched_at) <= datetime(?)' : ''}
+           ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+        )
+        .get(pid, from, to, ...(cutoff ? [cutoff] : [])) as
+        | { rate: number; source: string; fetched_at: string }
+        | undefined;
+      if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at };
+      const rev = db
+        .prepare(
+          `SELECT rate, source, fetched_at FROM exchange_rates
+           WHERE property_id = ? AND currency_from = ? AND currency_to = ?
+             ${cutoff ? 'AND datetime(fetched_at) <= datetime(?)' : ''}
+           ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+        )
+        .get(pid, to, from, ...(cutoff ? [cutoff] : [])) as
+        | { rate: number; source: string; fetched_at: string }
+        | undefined;
+      if (rev && Number(rev.rate) > 0) {
+        return { rate: 1 / Number(rev.rate), source: `${rev.source} (inverted)`, fetchedAt: rev.fetched_at };
+      }
+      return null;
+    };
+    const atRate = direct(atSqlite);
+    if (atRate) return { ...atRate, asof: 'at' as const };
+    const latest = direct(null);
+    if (latest) return { ...latest, asof: 'latest' as const };
+    return null;
+  };
+
+  const containers = enrichContainers(db, pid).filter((c) => c.is_active === 1);
+  const byContainer = [];
+  const byCurrencyMap = new Map<string, number>();
+  const fxUnconverted: number[] = [];
+  let fxRateAsof: 'at' | 'latest' | 'none' = 'at';
+  let grandTotalBase = 0;
+  for (const c of containers) {
+    const last = db
+      .prepare(
+        `SELECT balance_after FROM cash_container_transactions
+         WHERE property_id = ? AND container_id = ? AND datetime(created_at) <= datetime(?)
+         ORDER BY datetime(created_at) DESC, id DESC LIMIT 1`
+      )
+      .get(pid, c.id, atSqlite) as { balance_after: number } | undefined;
+    const balance = roundMoney(last ? last.balance_after : c.opening_balance);
+    let balanceBase = balance;
+    let fxNote = '';
+    if (c.currency.toUpperCase() !== base.toUpperCase()) {
+      const r = rateAsOf(c.currency, base);
+      if (r) {
+        balanceBase = roundMoney(balance * r.rate);
+        fxNote = r.asof === 'latest' ? 'latest-rate' : '';
+        if (r.asof === 'latest') fxRateAsof = 'latest';
+      } else {
+        fxUnconverted.push(c.id);
+        balanceBase = 0;
+        fxNote = 'no-rate';
+      }
+    }
+    grandTotalBase = roundMoney(grandTotalBase + balanceBase);
+    byCurrencyMap.set(c.currency, roundMoney((byCurrencyMap.get(c.currency) || 0) + balance));
+    byContainer.push({
+      container_id: c.id,
+      code: c.code,
+      name_ar: c.name_ar,
+      kind: c.kind,
+      currency: c.currency,
+      balance,
+      balance_base: balanceBase,
+      is_shared: c.is_shared,
+      is_mirror: c.is_mirror,
+      fx_note: fxNote,
+      boxes: c.boxes
+    });
+  }
+  if (fxUnconverted.length === containers.filter((c) => c.currency.toUpperCase() !== base.toUpperCase()).length && fxUnconverted.length > 0) {
+    fxRateAsof = 'none';
+  }
+  // Per-box view (same overlapping semantics as the live totals: a
+  // shared container appears under every linked box).
+  const boxMap = new Map<number, { box_id: number; box_code: string; box_name_ar: string; totals_by_currency: Array<{ currency: string; total: number }>; total_base: number }>();
+  for (const c of byContainer) {
+    for (const b of c.boxes) {
+      const entry = boxMap.get(b.box_id) || {
+        box_id: b.box_id, box_code: b.box_code, box_name_ar: b.box_name_ar,
+        totals_by_currency: [] as Array<{ currency: string; total: number }>,
+        total_base: 0
+      };
+      const tc = entry.totals_by_currency.find((t) => t.currency === c.currency);
+      if (tc) tc.total = roundMoney(tc.total + c.balance);
+      else entry.totals_by_currency.push({ currency: c.currency, total: roundMoney(c.balance) });
+      entry.total_base = roundMoney(entry.total_base + c.balance_base);
+      boxMap.set(b.box_id, entry);
+    }
+  }
+  const currentTotals = computeContainerTotals(enrichContainers(db, pid), base);
+  res.json({
+    at: atIso,
+    baseCurrency: base,
+    grand_total_base: grandTotalBase,
+    totals_currency: base,
+    by_currency: [...byCurrencyMap.entries()].map(([currency, total]) => ({ currency, total })).sort((a, b) => a.currency.localeCompare(b.currency)),
+    by_container: byContainer,
+    by_box: [...boxMap.values()].sort((a, b) => a.box_id - b.box_id),
+    fx_unconverted_container_ids: fxUnconverted,
+    fx_rate_asof: fxRateAsof,
+    current_grand_total_base: currentTotals.grand_total_base
+  });
+});
+
+// ===== CASH PENDING SUMMARY (confirmed vs pending, read-only) =====
+// Pending = payments with status PENDING_APPROVAL. The box is the
+// payment's own cash_box_id — createPaymentRecord ALWAYS stores the
+// box derived from the chosen container alongside container_id, so
+// container-based payments are already covered by the per-box pending
+// query. The COALESCE below is a safety net for any legacy row whose
+// cash_box_id is missing: it falls back to the container's primary
+// box. amounts are the payments' base-currency accounting amounts.
+// fb_credit_payments / staff_buffet_payments have no pending status
+// (they are settled on payment), so they are not part of pending.
+financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const base = getBaseCurrency(db, pid);
+  const rows = db
+    .prepare(
+      `SELECT COALESCE(p.cash_box_id, cc.primary_box_id) AS box_id,
+              COUNT(*) AS cnt, COALESCE(SUM(p.amount), 0) AS total
+       FROM payments p
+       LEFT JOIN cash_containers cc ON cc.id = p.container_id
+       WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL'
+       GROUP BY box_id ORDER BY total DESC`
+    )
+    .all(pid) as Array<{ box_id: number | null; cnt: number; total: number }>;
+  const byBox = rows.map((r) => {
+    const box = r.box_id
+      ? (db.prepare('SELECT code, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(r.box_id, pid) as
+          | { code: string; name_ar: string }
+          | undefined)
+      : undefined;
+    return {
+      box_id: r.box_id,
+      box_code: box?.code ?? '',
+      box_name_ar: box?.name_ar ?? '—',
+      pending: roundMoney(r.total),
+      count: r.cnt
+    };
+  });
+  res.json({
+    baseCurrency: base,
+    total_pending: roundMoney(byBox.reduce((s, b) => s + b.pending, 0)),
+    pending_count: byBox.reduce((s, b) => s + b.count, 0),
+    boxes_with_pending: byBox.filter((b) => b.pending > 0).length,
+    by_box: byBox
+  });
 });
 
 financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
