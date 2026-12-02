@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { getAccountIdByRole, postJournalEntry } from './accountingService.ts';
+import { getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, assertContainerCurrency, getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
@@ -889,7 +889,7 @@ export function writeOffVariance(
       description: `شطب فرق تسوية ${channel.name_ar}: ${params.reason}`,
       createdBy: params.userId,
       lines: [
-        { accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_VARIANCE'), debit: amount, credit: 0, description: `شطب فرق تسوية: ${params.reason}` },
+        { accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_VARIANCE'), debit: amount, credit: 0, description: `شطب فرق تسوية: ${params.reason}`, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
         { accountId: getAccountIdByRole(db, propertyId, channelArRole(channel.code)), debit: 0, credit: amount, description: `شطب مستحق ${channel.name_ar}` }
       ]
     });
