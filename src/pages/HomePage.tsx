@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell
+  Wallet, Boxes, Receipt, Bell, Globe
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -70,6 +70,7 @@ export const HomePage: React.FC<{
   const [usersCount, setUsersCount] = useState<number | null>(null);
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
   const [containersCount, setContainersCount] = useState<{ total: number; shared: number } | null>(null);
+  const [channelSummary, setChannelSummary] = useState<{ openConflicts: number; receivable: { total: number } } | null>(null);
   const [offlineOpen, setOfflineOpen] = useState(false);
   // Live unread count for the Notifications card (shared store).
   const { unreadCount } = useNotifications();
@@ -93,6 +94,10 @@ export const HomePage: React.FC<{
     apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')
       .then((r) => setContainersCount({ total: r.containers?.length ?? 0, shared: (r.containers || []).filter((c) => c.is_shared === 1).length }))
       .catch(() => setContainersCount(null));
+    // Channels summary for the Channels card (open conflicts + unreceived channel money).
+    apiFetch<{ openConflicts: number; receivable: { total: number } }>('/api/channels/summary')
+      .then((r) => setChannelSummary(r))
+      .catch(() => setChannelSummary(null));
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -110,6 +115,7 @@ export const HomePage: React.FC<{
       cards: [
         { key: 'reservations', route: 'reservations', icon: BookOpen, tone: 'text-blue-600 bg-blue-50 dark:bg-blue-950/50', perm: 'reservations.view', titleAr: 'الحجوزات', titleEn: 'Reservations', value: String(d?.arrivalsToday ?? 0), subAr: 'واصل اليوم', subEn: 'Arrivals today' },
         { key: 'calendar', route: 'calendar', icon: CalendarDays, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'reservations.view', titleAr: 'التقويم', titleEn: 'Calendar', value: String(d?.arrivalsToday ?? 0), subAr: 'وصول اليوم', subEn: 'Arrivals today' },
+        { key: 'channels', route: 'channels', icon: Globe, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'reservations.view', titleAr: 'القنوات والربط', titleEn: 'Channels & Sync', value: channelSummary ? String(channelSummary.openConflicts) : '—', subAr: channelSummary ? `تعارضات مفتوحة • مستحق ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'بوكينج / إير بي إن بي', subEn: channelSummary ? `Open conflicts • receivable ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'Booking.com / Airbnb' },
         { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' },
         { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' }
