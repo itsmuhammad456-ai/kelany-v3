@@ -44,6 +44,7 @@ import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { emitNotification } from '../services/notificationService.ts';
 
 const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
@@ -2574,6 +2575,43 @@ pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(pid, req.user!.id, shiftName || 'MORNING', formatDateISO(), cashBoxId ? Number(cashBoxId) : null, expected, counted, variance, openIssues || '', notes || '');
+  const handoverId = Number(r.lastInsertRowid);
 
-  res.status(201).json({ id: Number(r.lastInsertRowid), expectedCash: expected, countedCash: counted, variance });
+  // Shift handover submitted: the manager must receive it (one row per
+  // handover). A non-zero variance is also a cash shortage (error).
+  // Amounts are in the hotel base currency — the cash box balance is.
+  const baseCurrency = getBaseCurrency(db, pid);
+  emitNotification(db, {
+    propertyId: pid,
+    type: 'SHIFT_HANDOVER_SUBMITTED',
+    audience: { roleCode: 'HOTEL_MANAGER' },
+    titleAr: `تسليم وردية — ${shiftName || 'MORNING'}`,
+    titleEn: `Shift handover submitted — ${shiftName || 'MORNING'}`,
+    bodyAr: `سلّم ${req.user!.fullName} الوردية ${shiftName || 'MORNING'} — المتوقع ${expected} ${baseCurrency} — المعدود ${counted} ${baseCurrency} — الفرق ${variance} ${baseCurrency}${openIssues ? ` — ملاحظات مفتوحة: ${openIssues}` : ''}`,
+    bodyEn: `${req.user!.fullName} submitted shift handover ${shiftName || 'MORNING'} — expected ${expected} ${baseCurrency} — counted ${counted} ${baseCurrency} — variance ${variance} ${baseCurrency}`,
+    linkRoute: '/frontdesk',
+    entityType: 'SHIFT_HANDOVER',
+    entityId: handoverId,
+    data: { handoverId, shiftName: shiftName || 'MORNING', expectedCash: expected, countedCash: counted, variance, currency: baseCurrency },
+    dedupKey: `SHIFT_HANDOVER:${handoverId}`
+  });
+  if (variance !== 0) {
+    emitNotification(db, {
+      propertyId: pid,
+      type: 'CASH_SHORTAGE',
+      severity: 'error',
+      audience: { roleCodes: ['HOTEL_MANAGER', 'TREASURER', 'ACCOUNTING_MANAGER'] },
+      titleAr: variance < 0 ? `عجز نقدية تسليم وردية — ${roundMoney(-variance)} ${baseCurrency}` : `زيادة نقدية تسليم وردية — ${roundMoney(variance)} ${baseCurrency}`,
+      titleEn: variance < 0 ? `Shift handover cash shortage — ${roundMoney(-variance)} ${baseCurrency}` : `Shift handover cash overage — ${roundMoney(variance)} ${baseCurrency}`,
+      bodyAr: `تسليم وردية ${shiftName || 'MORNING'} (${req.user!.fullName}): المتوقع ${expected} ${baseCurrency} — المعدود ${counted} ${baseCurrency} — الفرق ${variance} ${baseCurrency}`,
+      bodyEn: `Shift handover ${shiftName || 'MORNING'} (${req.user!.fullName}): expected ${expected} ${baseCurrency} — counted ${counted} ${baseCurrency} — variance ${variance} ${baseCurrency}`,
+      linkRoute: '/cash',
+      entityType: 'SHIFT_HANDOVER',
+      entityId: handoverId,
+      data: { handoverId, expectedCash: expected, countedCash: counted, difference: variance, currency: baseCurrency },
+      dedupKey: `CASH_SHORTAGE:HANDOVER:${handoverId}`
+    });
+  }
+
+  res.status(201).json({ id: handoverId, expectedCash: expected, countedCash: counted, variance });
 });
