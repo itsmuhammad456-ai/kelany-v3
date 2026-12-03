@@ -57,7 +57,9 @@ import {
 import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
-import { parseArabicOrEnglishIdText, runDocumentOcr } from '../services/ocrService.ts';
+import { runDocumentOcr, OcrEngineError } from '../services/ocrService.ts';
+import { PreprocessError } from '../services/ocrPreprocess.ts';
+import { detectImageFormat } from '../services/ocrUploadValidation.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
@@ -66,7 +68,17 @@ const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads'
 fs.mkdirSync(uploadDir, { recursive: true });
 const upload = multer({
   dest: path.join(uploadDir, 'ocr'),
-  limits: { fileSize: 10 * 1024 * 1024 }
+  limits: { fileSize: 10 * 1024 * 1024 },
+  // Images only. HEIC (iPhone default) is rejected with a clear message —
+  // this build cannot decode it server-side; the user retakes as JPEG/PNG.
+  fileFilter: (req, file, cb) => {
+    if (['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      (req as unknown as Record<string, unknown>).ocrRejectedFile = true;
+      cb(null, false);
+    }
+  }
 });
 
 export const pmsRouter = Router();
@@ -885,10 +897,35 @@ pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.
     )
     .all(req.user!.propertyId) as Array<Record<string, unknown>>;
 
-  const sanitized = docs.map((d) => ({
-    ...d,
-    image_url: canViewPii ? `/api/ocr/image/${d.id}` : null
-  }));
+  // PII allow-list: raw_text / extracted_json / corrected_json and the
+  // on-disk image_path are returned ONLY to ocr.view_pii holders. Lower
+  // roles (ocr.scan) see the status/confidence metadata they need to do
+  // their job and nothing that identifies the guest. image_path never
+  // leaves the server for any caller.
+  const sanitized = docs.map((d) => {
+    const base = {
+      id: d.id,
+      document_type: d.document_type,
+      overall_confidence: d.overall_confidence,
+      status: d.status,
+      requires_human_review: d.requires_human_review,
+      scanned_by: d.scanned_by,
+      scanned_by_name: d.scanned_by_name,
+      approved_by_name: d.approved_by_name,
+      created_at: d.created_at,
+      guest_id: d.guest_id,
+      booking_id: d.booking_id,
+      image_url: canViewPii ? `/api/ocr/image/${d.id}` : null
+    };
+    if (!canViewPii) return base;
+    return {
+      ...base,
+      raw_text: d.raw_text,
+      extracted_json: d.extracted_json,
+      confidence_json: d.confidence_json,
+      corrected_json: d.corrected_json
+    };
+  });
   res.json({ documents: sanitized, canViewPii });
 });
 
@@ -901,6 +938,15 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
     res.status(404).json({ error: 'NOT_FOUND', message: 'OCR image not found' });
     return;
   }
+  // Audit every PII image view (who looked at which document, when).
+  writeAuditLog(db, {
+    propertyId: req.user!.propertyId,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'OCR_IMAGE_VIEWED',
+    entityType: 'OCR_DOCUMENT',
+    entityId: Number(req.params.id)
+  });
   res.sendFile(path.resolve(doc.image_path));
 });
 
@@ -908,22 +954,73 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   const db = getDb();
   const pid = req.user!.propertyId;
   const file = req.file;
-  const simulatedRawText = typeof req.body?.rawTextOverride === 'string' ? req.body.rawTextOverride : '';
 
-  if (!file && !simulatedRawText) {
-    res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an ID/Passport image to scan' });
+  if (!file) {
+    if ((req as unknown as Record<string, unknown>).ocrRejectedFile) {
+      res.status(400).json({
+        error: 'UNSUPPORTED_FILE_TYPE',
+        message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      });
+    } else {
+      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an ID/Passport image to scan' });
+    }
     return;
   }
 
-  let extraction;
-  let storedPath = file ? file.path : path.join(uploadDir, 'ocr', `text-${Date.now()}.txt`);
-  if (!file && simulatedRawText) {
-    fs.mkdirSync(path.dirname(storedPath), { recursive: true });
-    fs.writeFileSync(storedPath, simulatedRawText, 'utf8');
-    extraction = parseArabicOrEnglishIdText(simulatedRawText, [82, 85, 88], 85);
-  } else {
-    extraction = await runDocumentOcr(storedPath);
+  // DoS guard (WP-1): magic bytes from the actual file content. The
+  // multer MIME filter trusts the client-supplied Content-Type, so a text
+  // file spoofed as image/png passes it — the baseline repro proved such
+  // a file makes Tesseract's pixReadStream throw inside its worker
+  // thread, uncaught, killing the whole Node process. Nothing that is
+  // not a JPEG/PNG/WebP ever reaches the OCR engine.
+  const uploadedBytes = fs.readFileSync(file.path);
+  if (!detectImageFormat(uploadedBytes)) {
+    try {
+      fs.unlinkSync(file.path);
+    } catch {
+      // best effort cleanup of the rejected upload
+    }
+    res.status(400).json({
+      error: 'UNSUPPORTED_FILE_TYPE',
+      message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    });
+    return;
   }
+
+  // No rawTextOverride test hook here (removed WP-1): the parser is unit
+  // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
+  // Engine failure is honest: 502, no DB row, uploaded file deleted.
+  let extraction;
+  try {
+    extraction = await runDocumentOcr(file.path, {
+      documentType: typeof req.body?.documentType === 'string' ? req.body.documentType : undefined,
+      languageHint: typeof req.body?.languageHint === 'string' ? req.body.languageHint : undefined,
+      mode: req.body?.mode === 'accurate' ? 'accurate' : 'fast',
+      side: req.body?.side === 'back' ? 'back' : req.body?.side === 'front' ? 'front' : undefined
+    });
+  } catch (err) {
+    try {
+      fs.unlinkSync(file.path);
+    } catch {
+      // best effort cleanup of the orphaned upload
+    }
+    if (err instanceof PreprocessError) {
+      res.status(400).json({ error: err.code, message: err.message });
+      return;
+    }
+    if (err instanceof OcrEngineError) {
+      const status = err.code === 'OCR_BUSY' ? 503 : 502;
+      res.status(status).json({ error: err.code, message: `OCR engine failed: ${err.message}. Please retry.` });
+      return;
+    }
+    // The entire OCR execution is wrapped: ANY unexpected error is an
+    // honest 502, never a re-throw (a re-thrown error here used to escape
+    // as an unhandled rejection) and never a process crash.
+    console.error('[ocr] unexpected scan failure:', err);
+    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'OCR engine failed. Please retry.' });
+    return;
+  }
+  const storedPath = file.path;
 
   // Duplicate check against existing guests
   const idNum = extraction.fields.idNumber.value;
@@ -973,7 +1070,7 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   res.status(201).json({
     documentId: docId,
     status: 'PENDING_REVIEW',
-    requiresHumanReview: true,
+    requiresHumanReview: extraction.requiresHumanReview,
     extraction,
     duplicateGuest
   });
@@ -1023,27 +1120,30 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         db.prepare(
           `UPDATE guests SET
              full_name = COALESCE(NULLIF(?, ''), full_name),
+             full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
              nationality = COALESCE(NULLIF(?, ''), nationality),
              date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
              id_issue_date = COALESCE(NULLIF(?, ''), id_issue_date),
              id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
+             gender = COALESCE(NULLIF(?, ''), gender),
+             address = COALESCE(NULLIF(?, ''), address),
              updated_at = datetime('now')
            WHERE id = ?`
-        ).run(fullName, fields.nationality || '', fields.dateOfBirth || '', fields.issueDate || '', fields.expiryDate || '', guestId);
+        ).run(fullName, fields.fullNameAr || '', fields.nationality || '', fields.dateOfBirth || '', fields.issueDate || '', fields.expiryDate || '', fields.gender || '', fields.address || '', guestId);
       } else {
         const gCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
         const gIns = db
           .prepare(
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
-              nationality, date_of_birth, id_issue_date, id_expiry_date, phone, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              nationality, date_of_birth, id_issue_date, id_expiry_date, phone, gender, address, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
             gCode,
             fullName,
-            fullName,
+            fields.fullNameAr || fullName,
             fields.documentType || doc.document_type,
             idNumber,
             fields.nationality || '',
@@ -1051,6 +1151,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             fields.issueDate || '',
             fields.expiryDate || '',
             fields.phone || '',
+            fields.gender || '',
+            fields.address || '',
             req.user!.id
           );
         guestId = Number(gIns.lastInsertRowid);
