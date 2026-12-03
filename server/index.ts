@@ -7,6 +7,7 @@ import { ALL_MIGRATIONS } from './db/migrations/index.ts';
 import { seedDatabase } from './db/seed.ts';
 import { setupWebSocket } from './ws.ts';
 import { authRouter } from './routes/authRoutes.ts';
+import { hrRouter } from './routes/hrRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
@@ -34,6 +35,11 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   });
 
   app.use('/api', authRouter);
+  // HR routes mount BEFORE opsRouter: both define POST /hr/employees
+  // and the HR version (user linking, allowances, salary history) is
+  // the live one; opsRouter keeps its legacy handler as a fallback
+  // that now delegates to the same service.
+  app.use('/api', hrRouter);
   app.use('/api', pmsRouter);
   app.use('/api', financeRouter);
   app.use('/api', expenseRouter);
