@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CreditCard, Plus, Trash2, X, Banknote, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
+import { guestDueOf } from '../../lib/guestDue';
 import { containerLabel, containersForCurrency, type ContainerOption } from '../../lib/containers';
 import { fmtMoney } from '../../i18n';
 import { MethodButtons, needsProof, METHOD_OPTIONS, type MethodChoice } from '../payments/MethodButtons';
@@ -53,6 +54,13 @@ export interface BookingFinancialsFull {
   rejectedAmount: number;
   netCollected: number;
   balanceDue: number;
+  /** Server contract — remaining on the GUEST (total − approved −
+      pending). Optional until the server sends it; the modal derives
+      the same number from balanceDue − pendingApprovalAmount meanwhile
+      (see src/lib/guestDue.ts). The modal NEVER offers more than this:
+      charging beyond it would collect a pending payment twice. */
+  guestDue?: number;
+  pendingCoveredDue?: number;
   overpayment: number;
   depositExpected: number;
   depositPaid: number;
@@ -271,7 +279,10 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           return {
             ...p,
             currency: finCur,
-            originalAmount: res.financials.balanceDue > 0 ? String(res.financials.balanceDue) : '',
+            // Prefill with the GUEST's remaining (guestDue) — never the
+            // official balanceDue: the difference is exactly the pending
+            // money already collected from this guest.
+            originalAmount: guestDueOf(res.financials) > 0 ? String(guestDueOf(res.financials)) : '',
             exchangeRate: finCur === baseCurrency ? '1' : ''
           };
         }));
@@ -295,7 +306,10 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
 
   if (!open) return null;
 
-  const effectiveDue = financials?.balanceDue ?? balanceDue;
+  // The cap for this payment: what the GUEST still owes (pending already
+  // counts as collected). Callers pass guestDue as the `balanceDue` prop,
+  // and the fetched financials carry the server's guestDue when present.
+  const effectiveDue = financials ? guestDueOf(financials) : balanceDue;
   const finCur = financials?.currency || financials?.baseCurrency || baseCurrency;
 
   const addPart = () => {
@@ -539,12 +553,18 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                 {finRow(ar ? 'المدفوع المعتمد' : 'Approved collected', financials.approvedCollected, { color: 'text-emerald-600' })}
                 {(financials.pendingApprovalAmount || 0) > 0 && (
                   <div className="flex items-center justify-between py-1">
-                    <span className="text-amber-600 dark:text-amber-400 font-semibold">{ar ? 'المعلق بانتظار الموافقة (ليس مدفوعاً بعد)' : 'Pending approval (not yet paid)'}</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">{ar ? 'معلّق — تم التحصيل، بانتظار التأكيد' : 'Pending — collected, awaiting confirmation'}</span>
                     <span className="font-bold text-amber-600 dark:text-amber-400">{fmtMoney(financials.pendingApprovalAmount, finCur)}</span>
                   </div>
                 )}
                 {(financials.approvedAwaitingGateway || 0) > 0 && finRow(ar ? 'معتمد بانتظار البوابة' : 'Approved awaiting gateway', financials.approvedAwaitingGateway, { color: 'text-amber-600' })}
-                {finRow(ar ? 'المستحق الحالي' : 'Current balance due', financials.balanceDue, { bold: true, color: financials.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600' })}
+                {finRow(ar ? 'المتبقي على النزيل' : 'Guest balance due', guestDueOf(financials), { bold: true, color: guestDueOf(financials) > 0 ? 'text-rose-600' : 'text-emerald-600' })}
+                {financials.balanceDue > guestDueOf(financials) + 0.01 && (
+                  <div className="flex items-center justify-between py-1 text-[11px]">
+                    <span className="text-slate-400">{ar ? 'المستحق الرسمي (معتمد فقط — للمحاسبة)' : 'Official due (approved only — accounting)'}</span>
+                    <span className="font-semibold text-slate-500">{fmtMoney(financials.balanceDue, finCur)}</span>
+                  </div>
+                )}
                 {financials.legacyFxUnknown && (
                   <div className="pt-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                     {ar ? 'تنبيه: توجد دفعة قديمة بعملة مختلفة بلا سعر صرف مخزّن — لم تُحتسب ضمن المدفوع أعلاه، حدّث الأسعار أولاً.' : 'Warning: an old payment in another currency has no stored FX rate — it is not counted in the paid figure above; update rates first.'}
