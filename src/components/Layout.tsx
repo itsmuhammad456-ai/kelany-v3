@@ -33,7 +33,9 @@ import {
   Settings,
   Shield,
   Clock3,
-  Globe
+  Globe,
+  KeyRound,
+  HandCoins
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -88,6 +90,12 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   inventory: Boxes,
   housekeeping: Sparkles,
   hr: UserCog,
+  hr_employees: Users,
+  hr_attendance: Clock3,
+  hr_advances: HandCoins,
+  hr_payroll: Calculator,
+  users: Users,
+  roles: KeyRound,
   reports: BarChart3,
   settings: Settings,
   admin: Shield,
