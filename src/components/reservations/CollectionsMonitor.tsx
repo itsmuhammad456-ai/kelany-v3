@@ -13,9 +13,11 @@ import { MultiCurrencyPaymentModal } from './MultiCurrencyPaymentModal';
  * dashboard: expected today / collected today / remaining / OVERDUE
  * (per room/guest, with AGING: 1 day late, 2 days late…), plus the
  * trusted / pay-later follow-up list. All amounts from the same
- * computation as the window — approved payments only, FIFO, capped by
- * the real balance due. Collected today = approved payments recorded
- * today on in-scope bookings.
+ * computation as the window — pending payments already count as
+ * collected on the guest (see src/lib/guestDue.ts), so rows carry the
+ * uncovered remainder only, and "remaining" excludes the pending-covered
+ * part. Collected today = approved payments recorded today on
+ * in-scope bookings (cash totals stay approved-only).
  */
 export const CollectionsMonitor: React.FC<{
   lang: Lang;
@@ -52,15 +54,24 @@ export const CollectionsMonitor: React.FC<{
   const m = data.monitor;
   const overdue = data.overdueRows;
   const dueToday = data.rows.filter((r) => r.dueToday > 0.005);
+  // Fully covered by pending payments (server contract `pendingRows`):
+  // visible to the manager, never a collection row, never in "remaining".
+  const pendingRows = data.pendingRows || [];
+  const pendingTotal = m.pendingAwaitingConfirmation ?? pendingRows.reduce((s, r) => s + (r.pendingAmount ?? r.totalDue), 0);
+  const pendingCount = m.pendingCount ?? pendingRows.length;
   const perPage = 5;
 
   const pageSlice = <T,>(list: T[], page: number) => list.slice(page * perPage, page * perPage + perPage);
 
-  const summary: Array<{ labelAr: string; labelEn: string; value: number; tone: string }> = [
+  const summary: Array<{ labelAr: string; labelEn: string; value: number; tone: string; sub?: string }> = [
     { labelAr: 'متوقع اليوم', labelEn: 'Expected today', value: m.expectedToday, tone: 'text-[#0d2a45] dark:text-amber-300' },
     { labelAr: 'تم تحصيله اليوم', labelEn: 'Collected today', value: m.collectedToday, tone: 'text-emerald-600' },
     { labelAr: 'المتبقي', labelEn: 'Remaining', value: m.remaining, tone: 'text-slate-900 dark:text-white' },
-    { labelAr: 'متأخر', labelEn: 'Overdue', value: m.overdueTotal, tone: 'text-rose-600' }
+    { labelAr: 'متأخر', labelEn: 'Overdue', value: m.overdueTotal, tone: 'text-rose-600' },
+    // Pending counts as collected on the guest, so "remaining" above
+    // already excludes it — this card is the manager's view of money
+    // collected but not yet confirmed (server contract).
+    { labelAr: 'بانتظار التأكيد', labelEn: 'Awaiting confirmation', value: pendingTotal, tone: 'text-amber-600', sub: `(${pendingCount})` }
   ];
 
   const pager = (count: number, page: number, setPage: (n: number) => void) => {
@@ -118,8 +129,13 @@ export const CollectionsMonitor: React.FC<{
           {fmtMoney(showAging ? row.overdue : row.dueToday, row.currency)}
         </div>
         <div className="text-[11px] text-slate-500">
-          {ar ? `المتبقي الكلي ${fmtMoney(row.balanceDue, row.currency)}` : `Total due ${fmtMoney(row.balanceDue, row.currency)}`}
+          {ar ? `المتبقي على النزيل ${fmtMoney(Math.max(0, row.balanceDue - (row.pendingAmount || 0)), row.currency)}` : `Guest due ${fmtMoney(Math.max(0, row.balanceDue - (row.pendingAmount || 0)), row.currency)}`}
         </div>
+        {(row.pendingAmount || 0) > 0.005 && (
+          <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+            {ar ? `معلّق — بانتظار التأكيد ${fmtMoney(row.pendingAmount || 0, row.currency)}` : `Pending — awaiting confirmation ${fmtMoney(row.pendingAmount || 0, row.currency)}`}
+          </div>
+        )}
       </div>
       <button
         type="button"
@@ -136,10 +152,10 @@ export const CollectionsMonitor: React.FC<{
     <div className="flex h-full flex-col gap-2 overflow-y-auto">
       {/* Summary strip — manager only (base currency, stored rates only). */}
       {isManager && (
-        <div className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-5">
           {summary.map((s) => (
             <div key={s.labelEn} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
-              <div className="text-[11px] text-slate-500 font-semibold">{ar ? s.labelAr : s.labelEn}</div>
+              <div className="text-[11px] text-slate-500 font-semibold">{ar ? s.labelAr : s.labelEn}{s.sub ? ` ${s.sub}` : ''}</div>
               <div className={`text-base font-extrabold ${s.tone}`}>{fmtMoney(s.value, baseCurrency)}</div>
             </div>
           ))}
@@ -187,6 +203,37 @@ export const CollectionsMonitor: React.FC<{
         )}
       </div>
 
+      {/* Awaiting confirmation — manager view of money already collected
+          from guests, waiting for confirmation. No pay button: charging
+          these guests again is exactly the bug this track fixes. */}
+      {isManager && pendingRows.length > 0 && (
+        <div className="shrink-0">
+          <div className="mb-1.5 text-xs font-extrabold text-amber-700 dark:text-amber-300">
+            {ar ? `بانتظار التأكيد (${pendingRows.length}) — ${fmtMoney(pendingTotal, baseCurrency)}` : `Awaiting confirmation (${pendingRows.length}) — ${fmtMoney(pendingTotal, baseCurrency)}`}
+          </div>
+          <div className="space-y-1.5">
+            {pendingRows.map((row) => (
+              <div
+                key={row.stayId}
+                className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/20 px-3 py-2 text-xs"
+              >
+                <span className="shrink-0 rounded-lg bg-amber-100 dark:bg-amber-900/40 px-2 py-1 text-sm font-extrabold text-amber-800 dark:text-amber-300">
+                  #{row.roomNumber}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-bold">{guestDisplayName(row, ar)}</div>
+                  <div className="text-[11px] text-slate-500">{row.bookingNumber}</div>
+                </div>
+                <div className="shrink-0 text-end">
+                  <div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(row.pendingAmount ?? row.totalDue, row.currency)}</div>
+                  <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">{ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Trusted / pay-later follow-up — manager only; balance stays real, never hidden. */}
       {isManager && data.followUpRows.length > 0 && (
         <div className="shrink-0">
@@ -208,7 +255,14 @@ export const CollectionsMonitor: React.FC<{
                     {f.bookingNumber} • {f.payLaterNote || (ar ? 'الدافع غير محدد بعد' : 'Payer not specified yet')}
                   </div>
                 </div>
-                <div className="shrink-0 font-extrabold text-slate-900 dark:text-white">{fmtMoney(f.balanceDue, f.currency)}</div>
+                <div className="shrink-0 text-end">
+                  <div className="font-extrabold text-slate-900 dark:text-white">{fmtMoney(Math.max(0, f.balanceDue - (f.pendingAmount || 0)), f.currency)}</div>
+                  {(f.pendingAmount || 0) > 0.005 && (
+                    <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                      {ar ? `معلّق — بانتظار التأكيد ${fmtMoney(f.pendingAmount || 0, f.currency)}` : `Pending — awaiting confirmation ${fmtMoney(f.pendingAmount || 0, f.currency)}`}
+                    </div>
+                  )}
+                </div>
               </div>
             ))}
           </div>
