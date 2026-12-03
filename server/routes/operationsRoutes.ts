@@ -85,7 +85,11 @@ function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: nu
       due = roundMoney(due + orderRemaining);
       continue;
     }
-    const folioDueBase = roundMoney(Math.max(0, fin.balanceDue) * rate);
+    // Cap per booking at the GUEST folio due (guestDue): a buffet order
+    // is only chargeable against what the guest still owes on his
+    // account — money already recorded as pending counts as paid there,
+    // so it must not inflate the chargeable buffet due.
+    const folioDueBase = roundMoney(Math.max(0, fin.guestDue) * rate);
     due = roundMoney(due + Math.min(orderRemaining, folioDueBase));
   }
   return { due, fxUnconvertedCurrencies: [...unconverted].sort() };
@@ -599,7 +603,12 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       // collections on the booking folio, folioDue = remaining on the folio.
       fbTotal: roundMoney(sum(open, 'total_amount') + sum(archived, 'total_amount')),
       paid: fin.netCollected,
-      folioDue: fin.balanceDue,
+      // Guest-facing card: the guest's remaining (pending counts as paid
+      // on his account). The official approved-only due travels alongside
+      // it so the card can show the pending amount separately.
+      folioDue: fin.guestDue,
+      folioDueOfficial: fin.balanceDue,
+      pendingApprovalAmount: fin.pendingApprovalAmount,
       folioServicesTotal: fin.servicesTotal
     };
   });
@@ -2594,7 +2603,10 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
   // to EGP dues is the screenshot bug at hotel level. A booking in a
   // currency with NO stored rate is EXCLUDED from hotelDue and listed
   // in fxUnconvertedCurrencies, so the UI warns instead of showing a
-  // wrong total.
+  // wrong total. hotelDue stays the OFFICIAL (approved-only) total:
+  // it is the hotel's unconfirmed receivable, and the pending total is
+  // already reported separately on this page (openRoomBuffetDue's
+  // pending is not part of it; see the buffet due split below).
   const baseCurrency = getBaseCurrency(db, pid);
   const bookingIds = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
   const { total: hotelDue, unconvertedCurrencies: hotelDueFxUnconverted } = sumInBaseCurrency(
