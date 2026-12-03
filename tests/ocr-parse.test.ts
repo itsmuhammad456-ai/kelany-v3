@@ -238,3 +238,64 @@ test('Follow-up: JPEG re-encode variant of the front — PHOTO is never taken as
   assert.equal(r.fields.idNumber.value, '', 'the ID line is genuinely unread here — it stays missing, never invented');
   assert.equal(r.fields.dateOfBirth.value, '1992-05-15');
 });
+
+test('Run of bare labels pairs positionally with the following values', () => {
+  // PSM 11 reads a two-column label/value block as all labels first,
+  // then all values. The expiry label must NOT take the issue label as
+  // its value, and the issue label must NOT take the expiry date.
+  // (Regression from variant 01b-latin-dates, 2026-12-04: issueDate was
+  // the expiry date 2027-01-14 and expiryDate was empty.)
+  const text = [
+    'بطاقة الرقم القومي',
+    'تاريخ الانتهاء',
+    'تاريخ الإصدار',
+    '2027-01-14',
+    '2020-01-15'
+  ].join('\n');
+  const r = parse(text);
+  assert.equal(r.fields.expiryDate.value, '2027-01-14', 'expiry label pairs with the first value');
+  assert.equal(r.fields.issueDate.value, '2020-01-15', 'issue label pairs with the second value');
+});
+
+test('Run of three bare labels pairs positionally (name / nationality / dob)', () => {
+  const text = [
+    'الاسم',
+    'الجنسية',
+    'تاريخ الميلاد',
+    'احمد محمد علي اختبار',
+    'مصري',
+    '1992-05-15'
+  ].join('\n');
+  const r = parse(text);
+  assert.equal(r.fields.fullName.value, 'احمد محمد علي اختبار');
+  assert.equal(r.fields.nationality.value, 'مصري');
+  assert.equal(r.fields.dateOfBirth.value, '1992-05-15');
+});
+
+test('Absurd-year dates from misread Eastern digits are rejected, fallback still works', () => {
+  // Tesseract misreads Eastern digits as Western fragments that can form
+  // a valid-but-absurd date (fixture 02: Eastern DOB ١٩٨٨-١١-٣٠ read as
+  // '01-11-5144' -> '5144-11-01', a false accept). The year guard in
+  // normalizeDate rejects it, so the field stays blank and the correct
+  // English DOB line on the same card still fills it.
+  const text = [
+    'بطاقة الرقم القومي',
+    'تاريخ الميلاد',
+    '01-11-5144',
+    'Date of Birth: 1988-11-30'
+  ].join('\n');
+  const r = parse(text);
+  assert.equal(r.fields.dateOfBirth.value, '1988-11-30', 'hallucinated year 5144 must not win over the real DOB');
+});
+
+test('Absurd-year issue/expiry dates stay blank', () => {
+  const text = [
+    'تاريخ الانتهاء',
+    'تاريخ الإصدار',
+    '3027-01-14',
+    '4020-01-15'
+  ].join('\n');
+  const r = parse(text);
+  assert.equal(r.fields.expiryDate.value, '', 'year 3027 must not be accepted as expiry');
+  assert.equal(r.fields.issueDate.value, '', 'year 4020 must not be accepted as issue');
+});

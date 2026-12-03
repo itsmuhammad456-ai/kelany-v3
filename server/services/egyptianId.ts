@@ -74,7 +74,7 @@ export function stripBidiMarks(text: string): string {
  * Anything ambiguous is left untouched for the human reviewer.
  */
 const GLUED_NAME_PARTS = new Set(
-  ['احمد', 'محمد', 'علي', 'حسن', 'حسين', 'محمود', 'مصطفي', 'ابراهيم', 'خالد', 'وليد', 'عمرو', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'هشام', 'اشرف', 'رضا', 'جمال', 'فاروق', 'عادل', 'نبيل', 'صلاح', 'فتحي', 'سيد', 'ساره', 'مني', 'هدي', 'ايمان', 'فاطمه', 'زينب', 'اميره', 'هبه', 'دينا', 'رامي', 'شريف', 'ماجد', 'حاتم', 'سليم', 'ناصر', 'جابر', 'سعيد', 'طه', 'رمضان', 'شعبان', 'محمود', 'عبده', 'حماده', 'ممدوح', 'عصام', 'ايمن', 'تامر', 'وائل', 'باسم', 'اختبار'].map((w) =>
+  ['احمد', 'محمد', 'علي', 'حسن', 'حسين', 'محمود', 'مصطفي', 'ابراهيم', 'خالد', 'وليد', 'عمرو', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'هشام', 'اشرف', 'رضا', 'جمال', 'فاروق', 'عادل', 'نبيل', 'صلاح', 'فتحي', 'سيد', 'ساره', 'مني', 'هدي', 'ايمان', 'فاطمه', 'زينب', 'اميره', 'هبه', 'دينا', 'رامي', 'شريف', 'ماجد', 'حاتم', 'سليم', 'ناصر', 'جابر', 'سعيد', 'طه', 'رمضان', 'شعبان', 'محمود', 'عبده', 'حماده', 'ممدوح', 'عصام', 'ايمن', 'تامر', 'وائل', 'باسم', 'عابدين', 'بدري', 'اختبار'].map((w) =>
     w.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
   )
 );
@@ -240,13 +240,22 @@ export interface EgyptianIdFrontFields {
 }
 
 const LABEL_LINES = /جمهوري|بطاقة|الرقم القومي|رقم قومي|شخصية|وزارة|الداخلية/i;
-const ADDRESS_KEYWORDS = /شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|عمارة|شقة|طريق|ميدان/i;
+const ADDRESS_KEYWORDS = /شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|عمارة|شقة|طريق|ميدان|مركز|بلد/i;
 const DATE_RE = /(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})/;
 
 function normalizeDate(raw: string): string {
   const p = raw.replace(/\//g, '-').split('-');
-  if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
-  return `${p[2]}-${p[1]}-${p[0]}`;
+  const iso = p[0].length === 4 ? `${p[0]}-${p[1]}-${p[2]}` : `${p[2]}-${p[1]}-${p[0]}`;
+  // Year plausibility guard: Tesseract misreads Eastern Arabic digits as
+  // Western fragments that can form a VALID but absurd date (fixture 02
+  // after the Latin-font regeneration: the Eastern DOB ١٩٨٨-١١-٣٠ read as
+  // '01-11-5144' -> '5144-11-01', a false accept). No real Egyptian
+  // document carries a date outside 1900-2100; an implausible year means
+  // the digits were hallucinated, so the date stays blank for the
+  // reviewer instead of wrong. (Proven 2026-12-04.)
+  const year = Number(iso.slice(0, 4));
+  if (!Number.isFinite(year) || year < 1900 || year > 2100) return '';
+  return iso;
 }
 
 function hasArabic(s: string): boolean {
@@ -355,7 +364,7 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
     if (DATE_RE.test(line)) continue;
     if (!hasArabic(line)) continue;
     if (arabicWordCount(line) < 2) continue;
-    if (/\d{4}/.test(line) && !/شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة/.test(line)) continue;
+    if (/\d{4}/.test(line) && !/شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|مركز|بلد/.test(line)) continue;
     addressLines.push(line.replace(/^(?:العنوان|address)\s*[:：\-]?\s*/i, '').trim());
     if (addressLines.length >= 2) break;
   }
@@ -365,10 +374,13 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
   }
 
   // Labelled dates only (issue / expiry). Never first/last date in text.
+  // normalizeDate returns '' for an implausible year — skip it so a
+  // later line can still fill the field.
   for (const line of lines) {
     const dm = line.match(DATE_RE);
     if (!dm) continue;
     const date = normalizeDate(dm[1]);
+    if (!date) continue;
     if (!result.issueDate && /(إصدار|اصدار|issue)/i.test(line)) {
       result.issueDate = date;
       sources.issueDate = line;
@@ -380,12 +392,14 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
   }
 
   // Cross-checks against the ID-derived values (mismatch = warning, not error).
+  // An empty normalized date (implausible year) is not a mismatch — it is
+  // an unread date, so it must not raise a spurious warning.
   if (id && id.dateOfBirth) {
     for (const line of lines) {
       const dm = line.match(DATE_RE);
       if (dm && /(ميلاد|birth|dob)/i.test(line)) {
         const printed = normalizeDate(dm[1]);
-        if (printed !== id.dateOfBirth) warnings.push(`Printed birth date ${printed} differs from ID-derived ${id.dateOfBirth}`);
+        if (printed && printed !== id.dateOfBirth) warnings.push(`Printed birth date ${printed} differs from ID-derived ${id.dateOfBirth}`);
         sources.dateOfBirth = line;
         break;
       }

@@ -130,8 +130,17 @@ function mkField(
 const DATE_RE = /\b(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b/;
 function normalizeDate(raw: string): string {
   const p = raw.replace(/\//g, '-').split('-');
-  if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
-  return `${p[2]}-${p[1]}-${p[0]}`;
+  const iso = p[0].length === 4 ? `${p[0]}-${p[1]}-${p[2]}` : `${p[2]}-${p[1]}-${p[0]}`;
+  // Year plausibility guard: Tesseract misreads Eastern Arabic digits as
+  // Western fragments that can form a VALID but absurd date (fixture 02:
+  // the Eastern DOB ١٩٨٨-١١-٣٠ read as '01-11-5144' -> '5144-11-01', a
+  // false accept). No real Egyptian document carries a date outside
+  // 1900-2100; an implausible year means the digits were hallucinated,
+  // so the date stays blank for the reviewer instead of wrong.
+  // (Proven 2026-12-04.)
+  const year = Number(iso.slice(0, 4));
+  if (!Number.isFinite(year) || year < 1900 || year > 2100) return '';
+  return iso;
 }
 
 function isRealIsoDate(iso: string): boolean {
@@ -314,7 +323,24 @@ export function parseArabicOrEnglishIdText(
     return 'id';
   };
   // The next line is a value only if it is not itself a bare label.
+  // Run-aware pairing: PSM 11 reads a two-column label/value block as
+  // all labels first, then all values ("تاريخ الانتهاء" / "تاريخ الإصدار"
+  // / "2027-01-14" / "2020-01-15"). When idx is part of a run of
+  // consecutive bare labels, pair positionally — label[i] takes
+  // value[i] — instead of taking the next line (which is the next
+  // label, or the FIRST value, which belongs to the first label of
+  // the run). Proven 2026-12-04 on variant 01b-latin-dates: issueDate
+  // was the expiry date (2027-01-14) and expiryDate was empty.
   const nextValue = (idx: number): string | null => {
+    let runStart = idx;
+    while (runStart - 1 >= 0 && BARE_LABEL_RE.test(lines[runStart - 1])) runStart--;
+    let runEnd = idx;
+    while (runEnd + 1 < lines.length && BARE_LABEL_RE.test(lines[runEnd + 1])) runEnd++;
+    if (runEnd > runStart) {
+      const val = lines[runEnd + 1 + (idx - runStart)];
+      if (!val || BARE_LABEL_RE.test(val)) return null;
+      return val;
+    }
     const v = lines[idx + 1];
     if (!v || BARE_LABEL_RE.test(v)) return null;
     return v;

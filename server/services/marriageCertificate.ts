@@ -53,8 +53,17 @@ const DATE_RE = /(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})/;
 
 function normalizeDate(raw: string): string {
   const p = raw.replace(/\//g, '-').split('-');
-  if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
-  return `${p[2]}-${p[1]}-${p[0]}`;
+  const iso = p[0].length === 4 ? `${p[0]}-${p[1]}-${p[2]}` : `${p[2]}-${p[1]}-${p[0]}`;
+  // Year plausibility guard: Tesseract misreads Eastern Arabic digits as
+  // Western fragments that can form a VALID but absurd date (fixture 02:
+  // the Eastern DOB ١٩٨٨-١١-٣٠ read as '01-11-5144' -> '5144-11-01', a
+  // false accept). No real Egyptian document carries a date outside
+  // 1900-2100; an implausible year means the digits were hallucinated,
+  // so the date stays blank for the reviewer instead of wrong.
+  // (Proven 2026-12-04.)
+  const year = Number(iso.slice(0, 4));
+  if (!Number.isFinite(year) || year < 1900 || year > 2100) return '';
+  return iso;
 }
 
 function isRealIsoDate(iso: string): boolean {
