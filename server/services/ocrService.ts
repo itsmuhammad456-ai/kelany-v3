@@ -13,7 +13,20 @@
 //   stores no row). Nothing like `OCR_ENGINE_FALLBACK:` is ever stored.
 import fs from 'node:fs';
 import { parseMrz, detectMrzLines, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
-import { extractEgyptianIdFields, normalizeArabicDigits, stripBidiMarks, type EgyptianIdParse } from './egyptianId.ts';
+import {
+  extractEgyptianIdFields,
+  normalizeArabicDigits,
+  stripBidiMarks,
+  repairArabicName,
+  alefTolerantLabel,
+  type EgyptianIdParse
+} from './egyptianId.ts';
+import { extractEgyptianIdBackFields, looksLikeIdBack, type EgyptianIdBackFields } from './egyptianIdBack.ts';
+import {
+  extractMarriageCertificateFields,
+  looksLikeMarriageCertificate,
+  type MarriageCertificateFields
+} from './marriageCertificate.ts';
 import { preprocessImage, cropMrzBand, PreprocessError } from './ocrPreprocess.ts';
 import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
 import { pickLanguageSet, type LanguageSetId } from './ocrLanguages.ts';
@@ -33,7 +46,7 @@ export interface OcrFieldExtraction {
   source?: string;
 }
 
-export type OcrTemplate = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT_MRZ' | 'PASSPORT_VISUAL' | 'GENERIC';
+export type OcrTemplate = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT_MRZ' | 'PASSPORT_VISUAL' | 'GENERIC' | 'MARRIAGE_CERT';
 
 export interface OcrExtractionResult {
   documentType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER';
@@ -54,9 +67,25 @@ export interface OcrExtractionResult {
     gender: OcrFieldExtraction;
     address: OcrFieldExtraction;
     governorate: OcrFieldExtraction;
+    /** ID-back only: factory number (unverified OCR reading). */
+    factoryNumber: OcrFieldExtraction;
+    /** Marriage certificate only: the wife (second person). */
+    spouseFullName: OcrFieldExtraction;
+    spouseIdNumber: OcrFieldExtraction;
+    spouseDateOfBirth: OcrFieldExtraction;
+    spouseNationality: OcrFieldExtraction;
+    /** Marriage certificate only. */
+    marriageDate: OcrFieldExtraction;
+    marriagePlace: OcrFieldExtraction;
+    certificateNumber: OcrFieldExtraction;
+    registrar: OcrFieldExtraction;
   };
   mrz: MrzParseResult | null;
   egyptianId: EgyptianIdParse | null;
+  /** Marriage certificate: husband/wife blocks + marriage details. */
+  marriage?: MarriageCertificateFields;
+  /** ID back: printed fields (PDF417 is out of scope). */
+  idBack?: EgyptianIdBackFields;
   repairs: MrzRepair[];
   warnings: string[];
   processingMs: number;
@@ -71,6 +100,8 @@ export interface ScanOptions {
   languageHint?: string;
   mode?: 'fast' | 'accurate';
   side?: 'front' | 'back';
+  /** Client template id (EGY_ID_FRONT / EGY_ID_BACK / MARRIAGE_CERT / PASSPORT / GENERIC_ID). */
+  templateId?: string;
 }
 
 const LOW_CONF_THRESHOLD = 75;
@@ -114,7 +145,7 @@ export function parseArabicOrEnglishIdText(
   rawText: string,
   wordConfidences: number[],
   avgConfidence: number,
-  opts: { side?: 'front' | 'back'; now?: Date } = {}
+  opts: { side?: 'front' | 'back'; now?: Date; templateId?: string } = {}
 ): OcrExtractionResult {
   // Normalise digits across the WHOLE text before line-splitting (the old
   // code only normalised inside two regexes, so the key-value loop still
@@ -144,10 +175,45 @@ export function parseArabicOrEnglishIdText(
   let governorate = '';
   let mrz: MrzParseResult | null = null;
   let egyptianId: EgyptianIdParse | null = null;
+  let marriage: MarriageCertificateFields | undefined;
+  let idBack: EgyptianIdBackFields | undefined;
   let template: OcrTemplate = 'GENERIC';
 
+  // 0. Marriage certificate and ID back are detected FIRST, before the
+  // Egyptian-ID anchor can hijack them: a marriage certificate contains
+  // two valid 14-digit IDs (the spouses'), and the front extractor would
+  // treat the husband's ID as a card front; an ID back has no ID anchor
+  // at all, but the MRZ detector could mistake the PDF417 label line
+  // for an MRZ candidate. Both templates skip the MRZ + front steps
+  // entirely and use their own parsers.
+  const isMarriage = opts.templateId === 'MARRIAGE_CERT' || looksLikeMarriageCertificate(clean);
+  const isIdBack = !isMarriage && (opts.side === 'back' || opts.templateId === 'EGY_ID_BACK' || looksLikeIdBack(clean));
+  if (isMarriage) {
+    marriage = extractMarriageCertificateFields(clean);
+    template = 'MARRIAGE_CERT';
+    warnings.push(...marriage.warnings);
+    fullName = marriage.husband.fullName;
+    fullNameAr = marriage.husband.fullName;
+    fullNameSource = marriage.sources['husband.fullName'] || '';
+    idNumber = marriage.husband.idNumber;
+    idVerified = Boolean(marriage.husband.id?.structureOk);
+    dob = marriage.husband.dateOfBirth;
+    dobVerified = Boolean(marriage.husband.id?.structureOk);
+    nationality = marriage.husband.nationality;
+    natVerified = Boolean(marriage.husband.id?.structureOk);
+    gender = marriage.husband.gender;
+  }
+  if (isIdBack) {
+    idBack = extractEgyptianIdBackFields(clean);
+    template = 'EGY_ID_BACK';
+    warnings.push(...idBack.warnings);
+    address = idBack.address;
+    if (idBack.issueDate && !issueDate) issueDate = idBack.issueDate;
+    if (idBack.expiryDate && !expiryDate) expiryDate = idBack.expiryDate;
+  }
+
   // 1. MRZ (authoritative when its check digits pass).
-  const mrzLines = detectMrzLines(clean);
+  const mrzLines = isMarriage || isIdBack ? [] : detectMrzLines(clean);
   if (mrzLines.length >= 2) {
     mrz = parseMrz(mrzLines, now);
   }
@@ -176,9 +242,10 @@ export function parseArabicOrEnglishIdText(
     template = 'PASSPORT_MRZ';
   }
 
-  // 2. Egyptian national ID (front/back template). Anchor = 14-digit number.
-  const egypt = extractEgyptianIdFields(clean);
-  if (egypt.id) {
+  // 2. Egyptian national ID (front template). Anchor = 14-digit number.
+  // Skipped for marriage/back — their own parsers above already ran.
+  const egypt = isMarriage || isIdBack ? null : extractEgyptianIdFields(clean);
+  if (egypt?.id) {
     egyptianId = egypt.id;
     template = opts.side === 'back' ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
     warnings.push(...egypt.warnings);
@@ -194,16 +261,26 @@ export function parseArabicOrEnglishIdText(
       nationality = 'Egyptian';
       natVerified = egypt.id.structureOk;
     }
+    if (egypt.gender) gender = egypt.gender;
+    governorate = egypt.id.governorateNameEn;
+  }
+  // The front extractor's name/address/dates are positional, not
+  // ID-derived: apply them whenever the front template was explicitly
+  // requested (or an ID was found), even when the ID line itself is
+  // unread — the JPEG re-encode loses thin digit lines, and the
+  // reviewer still confirms every field. Without this, a front scan
+  // with an unread ID fell through to the generic fallback, which took
+  // the PHOTO placeholder as the name.
+  if (egypt && (egypt.id || opts.templateId === 'EGY_ID_FRONT' || opts.side === 'front')) {
     if (egypt.fullNameAr) {
       fullNameAr = egypt.fullNameAr;
       fullNameSource = egypt.sources.fullNameAr || '';
       if (!fullName) fullName = egypt.fullNameAr;
     }
     if (egypt.address) address = egypt.address;
-    if (egypt.gender) gender = egypt.gender;
     if (egypt.issueDate && !issueDate) issueDate = egypt.issueDate;
     if (egypt.expiryDate && !expiryDate) expiryDate = egypt.expiryDate;
-    governorate = egypt.id.governorateNameEn;
+    template = opts.side === 'back' ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
   }
 
   // 3. Generic key-value extraction (labelled values only). No first-date /
@@ -218,15 +295,22 @@ export function parseArabicOrEnglishIdText(
   // bare ":" after "Nationality:" as the nationality, and matched "name"
   // inside "Surname / Given names" as the name — both are guarded now.
   const isPassportText = Boolean(mrz) || /passport|جواز\s*سفر/i.test(clean);
-  const BARE_LABEL_RE =
-    /^(?:name|full name|الاسم|nationality|الجنسية|date of birth|birth|dob|ميلاد|تاريخ الميلاد|date of issue|issue date|issue|إصدار|اصدار|تاريخ الإصدار|تاريخ الاصدار|date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|تاريخ الانتهاء|id no\.?|id number|passport no\.?|passport number|رقم الهوية|رقم الجواز|رقم)\s*[:：\-]?\s*$/i;
+  const BARE_LABEL_RE = new RegExp(
+    `^(?:name|full name|${alefTolerantLabel('الاسم')}|nationality|${alefTolerantLabel('الجنسية')}|date of birth|birth|dob|ميلاد|${alefTolerantLabel('تاريخ الميلاد')}|date of issue|issue date|issue|إصدار|اصدار|${alefTolerantLabel('تاريخ الإصدار')}|${alefTolerantLabel('تاريخ الاصدار')}|date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|${alefTolerantLabel('تاريخ الانتهاء')}|id no\\.?|id number|passport no\\.?|passport number|رقم الهوية|رقم الجواز|رقم)\\s*[:：\\-]?\\s*$`,
+    'i'
+  );
   const bareLabelKind = (line: string): 'name' | 'nationality' | 'dob' | 'issue' | 'expiry' | 'id' | null => {
     if (!BARE_LABEL_RE.test(line)) return null;
-    if (/^(?:name|full name|الاسم)/i.test(line)) return 'name';
-    if (/^(?:nationality|الجنسية)/i.test(line)) return 'nationality';
-    if (/^(?:date of birth|birth|dob|ميلاد|تاريخ الميلاد)/i.test(line)) return 'dob';
-    if (/^(?:date of issue|issue date|issue|إصدار|اصدار|تاريخ الإصدار|تاريخ الاصدار)/i.test(line)) return 'issue';
-    if (/^(?:date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|تاريخ الانتهاء)/i.test(line)) return 'expiry';
+    if (/^(?:name|full name)/i.test(line)) return 'name';
+    if (new RegExp(`^${alefTolerantLabel('الاسم')}`, 'i').test(line)) return 'name';
+    if (/^(?:nationality)/i.test(line)) return 'nationality';
+    if (new RegExp(`^${alefTolerantLabel('الجنسية')}`, 'i').test(line)) return 'nationality';
+    if (/^(?:date of birth|birth|dob)/i.test(line)) return 'dob';
+    if (new RegExp(`^(?:ميلاد|${alefTolerantLabel('تاريخ الميلاد')})`, 'i').test(line)) return 'dob';
+    if (/^(?:date of issue|issue date|issue)/i.test(line)) return 'issue';
+    if (new RegExp(`^(?:إصدار|اصدار|${alefTolerantLabel('تاريخ الإصدار')}|${alefTolerantLabel('تاريخ الاصدار')})`, 'i').test(line)) return 'issue';
+    if (/^(?:date of expiry|expiry date|expiry|valid until)/i.test(line)) return 'expiry';
+    if (new RegExp(`^(?:انتهاء|صالحة|${alefTolerantLabel('تاريخ الانتهاء')})`, 'i').test(line)) return 'expiry';
     return 'id';
   };
   // The next line is a value only if it is not itself a bare label.
@@ -250,13 +334,18 @@ export function parseArabicOrEnglishIdText(
     const line = lines[li];
     if (!fullName) {
       // Anchored: an unanchored /name/ also matches "Surname / Given names".
-      const m = line.match(/^(?:full name|name|الاسم)\s*[:：\-]?\s*(.+)/i);
-      if (m && m[1].trim().length >= 3 && /[\p{L}]/u.test(m[1])) {
-        fullName = m[1].replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
+      // A name is at least two words — a single-word value ("PHOTO", the
+      // placeholder box on a card) is never a person's name; accepting it
+      // produced a false accept in browser verification (the JPEG
+      // re-encode lost the ID line, the front extractor found no name,
+      // and the bare-label fallback took the PHOTO box as the name).
+      const m = line.match(new RegExp(`^(?:full name|name|${alefTolerantLabel('الاسم')})\\s*[:：\\-]?\\s*(.+)`, 'i'));
+      if (m && m[1].trim().length >= 3 && /[\p{L}]/u.test(m[1]) && m[1].trim().split(/\s+/).length >= 2) {
+        fullName = m[1].replace(new RegExp(`^(?:${alefTolerantLabel('الاسم')}|name)\\s*[:：\\-]?\\s*`, 'i'), '').trim();
         fullNameSource = line;
       } else if (bareLabelKind(line) === 'name') {
         const v = nextValue(li);
-        if (v && v.trim().length >= 3 && /[\p{L}]/u.test(v) && !DATE_RE.test(v)) {
+        if (v && v.trim().length >= 3 && /[\p{L}]/u.test(v) && !DATE_RE.test(v) && v.trim().split(/\s+/).length >= 2) {
           fullName = v.trim();
           fullNameSource = line;
         }
@@ -330,13 +419,19 @@ export function parseArabicOrEnglishIdText(
   // containing '/' or label words are headers, never a person's name.
   let nameHeuristic = false;
   if (!fullName && template === 'GENERIC' && !isPassportText) {
+    // A bare label line ("الاسم", "العنوان") is never a person's name —
+    // the old filter only excluded English/identity keywords, so a
+    // label-only line was picked as the name when the front extractor
+    // had no ID anchor (JPEG variant of fixture 01).
+    const GENERIC_NAME_LABEL_RE = /^(?:name|full name|الاسم|العنوان|الجنسية|تاريخ|المهنة|الديانة|الحالة|الرقم|بطاقة|جمهورية)/i;
     const candidate = lines.find(
       (l) =>
         l.length >= 5 &&
         !/\d{4}/.test(l) &&
         !/\//.test(l) &&
         !/\b(name|surname|given|passport|id)\b/i.test(l) &&
-        !/republic|identity|passport|بطاقة|جمهورية/i.test(l)
+        !/republic|identity|passport|بطاقة|جمهورية/i.test(l) &&
+        !GENERIC_NAME_LABEL_RE.test(l)
     );
     if (candidate) {
       fullName = candidate;
@@ -349,15 +444,20 @@ export function parseArabicOrEnglishIdText(
   // marker, which the MRZ path maps unknown characters to) must never
   // survive into a stored name — the MRZ parser already strips it, but
   // a visual-zone name can carry one too. Replace with a space.
-  const sanitizeName = (s: string): string => s.replace(/\?+/g, ' ').replace(/\s+/g, ' ').trim();
+  const sanitizeName = (s: string): string =>
+    repairArabicName(s.replace(/\?+/g, ' ').replace(/\s+/g, ' ').trim());
   fullName = sanitizeName(fullName);
   fullNameAr = sanitizeName(fullNameAr);
 
-  const docType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER' = isPassportText
-    ? 'PASSPORT'
-    : egyptianId || /national|هوية|بطاقة|رقم قومي/i.test(clean)
+  const docType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER' = isMarriage
+    ? 'OTHER'
+    : isIdBack
       ? 'NATIONAL_ID'
-      : 'OTHER';
+      : isPassportText
+        ? 'PASSPORT'
+        : egyptianId || /national|هوية|بطاقة|رقم قومي/i.test(clean)
+          ? 'NATIONAL_ID'
+          : 'OTHER';
   if (template === 'GENERIC' && docType === 'PASSPORT') template = 'PASSPORT_VISUAL';
 
   // Honest confidences: the measured OCR confidence, nothing invented.
@@ -389,7 +489,16 @@ export function parseArabicOrEnglishIdText(
     documentType: mkField(docType, docType === 'OTHER' ? Math.min(avg, 50) : avg, !typeGuessed && docType !== 'OTHER', undefined, typeGuessed),
     gender: mkField(gender, avg, Boolean(egyptianId || (mrz && mrz.sex))),
     address: mkField(address, avg, false),
-    governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk))
+    governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk)),
+    factoryNumber: mkField(idBack?.factoryNumber || '', avg, false, idBack?.sources.factoryNumber),
+    spouseFullName: mkField(marriage?.wife.fullName || '', avg, false, marriage?.sources['wife.fullName']),
+    spouseIdNumber: mkField(marriage?.wife.idNumber || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.idNumber']),
+    spouseDateOfBirth: mkField(marriage?.wife.dateOfBirth || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.dateOfBirth']),
+    spouseNationality: mkField(marriage?.wife.nationality || '', avg, false, marriage?.sources['wife.nationality']),
+    marriageDate: mkField(marriage?.marriageDate || '', avg, false, marriage?.sources.marriageDate),
+    marriagePlace: mkField(marriage?.marriagePlace || '', avg, false, marriage?.sources.marriagePlace),
+    certificateNumber: mkField(marriage?.certificateNumber || '', avg, false, marriage?.sources.certificateNumber),
+    registrar: mkField(marriage?.registrar || '', avg, false, marriage?.sources.registrar)
   };
 
   // Overall = mean of the four identity fields, counting a missing field
@@ -420,6 +529,8 @@ export function parseArabicOrEnglishIdText(
     fields,
     mrz,
     egyptianId,
+    ...(marriage ? { marriage } : {}),
+    ...(idBack ? { idBack } : {}),
     repairs,
     warnings,
     processingMs: 0,
@@ -485,7 +596,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     languageSet = cjkSet;
   }
 
-  let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side });
+  let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side, templateId: opts.templateId });
   parsed.languageSet = languageSet;
 
   // MRZ-crop second pass: bottom band, PSM 6, eng only, MRZ whitelist.
@@ -504,18 +615,25 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
       });
       mrzSecondPassRan = true;
-      const mrzParsed = parseArabicOrEnglishIdText(mrzRun.text, mrzRun.wordConfidences, mrzRun.confidence, { side: opts.side });
-      if (mrzParsed.mrz && (!parsed.mrz || !parsed.mrz.allChecksOk)) {
-        // Take the MRZ fields from the crop pass; keep the visual fields
-        // (name/address) from the whole-page pass when the crop has none.
+      // The crop alone often fails to parse (its name line lost its
+      // filler tail, so it has only one candidate line) while the
+      // MERGED text (whole-page name line + crop data line) parses
+      // cleanly — fixture 15 proved it. So attempt the merge whenever
+      // the crop has any MRZ candidate line and the whole-page MRZ is
+      // missing or failing, but accept the merged result ONLY when its
+      // MRZ passes ALL check digits (strictly better, never a guess).
+      const cropHasMrz = detectMrzLines(mrzRun.text).length >= 1;
+      if (cropHasMrz && (!parsed.mrz || !parsed.mrz.allChecksOk)) {
         const merged = parseArabicOrEnglishIdText(
           `${bestText}\n${mrzRun.text}`,
           [...bestWords, ...mrzRun.wordConfidences],
           Math.max(bestConf, mrzRun.confidence),
-          { side: opts.side }
+          { side: opts.side, templateId: opts.templateId }
         );
-        merged.languageSet = languageSet;
-        parsed = merged;
+        if (merged.mrz && merged.mrz.allChecksOk) {
+          merged.languageSet = languageSet;
+          parsed = merged;
+        }
       }
     } catch (err) {
       // A failed second pass must not fail the scan — the whole-page
@@ -531,7 +649,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     try {
       const accSet = pickLanguageSet({ languageHint: opts.languageHint, mode: 'accurate' });
       const acc = await pool.recognize(preprocessed.buffer, { languageSet: accSet, psm: '6' });
-      const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side });
+      const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side, templateId: opts.templateId });
       const filled = (r: OcrExtractionResult) =>
         [r.fields.fullName, r.fields.idNumber, r.fields.nationality, r.fields.dateOfBirth, r.fields.expiryDate].filter(
           (f) => f.value
