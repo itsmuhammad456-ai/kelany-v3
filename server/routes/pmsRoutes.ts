@@ -1104,46 +1104,92 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     }
 
     const fields = correctedFields || {};
-    const fullName = String(fields.fullName || '').trim();
+    // G3: a '?' placeholder must never be stored in a name — the reviewer
+    // may leave whatever the machine read in the field, and MRZ '?' runs
+    // used to land verbatim in guests.full_name / full_name_ar.
+    const cleanName = (v: unknown): string =>
+      String(v || '')
+        .replace(/\?+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // G1: a national ID has no Latin name — the Arabic name IS the name.
+    // Accept fullNameAr as the required name instead of 400ing.
+    const fullName = cleanName(fields.fullName) || cleanName(fields.fullNameAr);
+    // G3: full_name_ar is Arabic only. Never duplicate the Latin name
+    // into it (the old `fullNameAr || fullName` fallback stored the
+    // garbled Latin MRZ string as the "Arabic" name); leave it empty
+    // when no clean Arabic name exists.
+    const fullNameAr = cleanName(fields.fullNameAr);
     const idNumber = String(fields.idNumber || '').trim();
     if (!fullName || !idNumber) {
       throw new ReservationError('MISSING_OCR_FIELDS', 'Full name and ID number must be verified before approval');
     }
+    const spouseFullName = cleanName(fields.spouseFullName);
+    const spouseIdNumber = String(fields.spouseIdNumber || '').trim();
+
+    // One update path for every approve that lands on an EXISTING guest
+    // (duplicate match or explicit link): corrected fields are applied,
+    // empty ones preserve the stored value. Linking used to skip all
+    // guest updates entirely, so corrections on a linked guest were lost.
+    const applyCorrectedToGuest = (gid: number) => {
+      db.prepare(
+        `UPDATE guests SET
+           full_name = COALESCE(NULLIF(?, ''), full_name),
+           full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
+           nationality = COALESCE(NULLIF(?, ''), nationality),
+           date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
+           id_issue_date = COALESCE(NULLIF(?, ''), id_issue_date),
+           id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
+           gender = COALESCE(NULLIF(?, ''), gender),
+           address = COALESCE(NULLIF(?, ''), address),
+           spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
+           spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
+           updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        fullName,
+        fullNameAr,
+        fields.nationality || '',
+        fields.dateOfBirth || '',
+        fields.issueDate || '',
+        fields.expiryDate || '',
+        fields.gender || '',
+        fields.address || '',
+        spouseFullName,
+        spouseIdNumber,
+        gid
+      );
+    };
 
     let guestId = linkGuestId ? Number(linkGuestId) : null;
-    if (!guestId) {
+    if (guestId) {
+      const linked = db
+        .prepare('SELECT id FROM guests WHERE property_id = ? AND id = ? AND merged_into_guest_id IS NULL')
+        .get(pid, guestId) as { id: number } | undefined;
+      if (!linked) throw new ReservationError('NOT_FOUND', 'Linked guest not found', 404);
+      applyCorrectedToGuest(guestId);
+    } else {
       const existing = db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
         .get(pid, idNumber) as { id: number } | undefined;
       if (existing) {
         guestId = existing.id;
-        db.prepare(
-          `UPDATE guests SET
-             full_name = COALESCE(NULLIF(?, ''), full_name),
-             full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
-             nationality = COALESCE(NULLIF(?, ''), nationality),
-             date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
-             id_issue_date = COALESCE(NULLIF(?, ''), id_issue_date),
-             id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
-             gender = COALESCE(NULLIF(?, ''), gender),
-             address = COALESCE(NULLIF(?, ''), address),
-             updated_at = datetime('now')
-           WHERE id = ?`
-        ).run(fullName, fields.fullNameAr || '', fields.nationality || '', fields.dateOfBirth || '', fields.issueDate || '', fields.expiryDate || '', fields.gender || '', fields.address || '', guestId);
+        applyCorrectedToGuest(guestId);
       } else {
         const gCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
         const gIns = db
           .prepare(
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
-              nationality, date_of_birth, id_issue_date, id_expiry_date, phone, gender, address, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              nationality, date_of_birth, id_issue_date, id_expiry_date, phone, gender, address,
+              spouse_full_name, spouse_id_number, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
             gCode,
             fullName,
-            fields.fullNameAr || fullName,
+            fullNameAr,
             fields.documentType || doc.document_type,
             idNumber,
             fields.nationality || '',
@@ -1153,6 +1199,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             fields.phone || '',
             fields.gender || '',
             fields.address || '',
+            spouseFullName,
+            spouseIdNumber,
             req.user!.id
           );
         guestId = Number(gIns.lastInsertRowid);
@@ -1181,6 +1229,40 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
   });
 
   res.json(outcome);
+});
+
+// DELETE an OCR document: removes the row AND its image file from disk.
+// Manager-only (ocr.approve, like review). 404 when the document does
+// not exist. A missing image file never blocks deleting the row.
+pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.approve'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const docId = Number(req.params.id);
+  const doc = db.prepare('SELECT id, image_path, status FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+    | { id: number; image_path: string; status: string }
+    | undefined;
+  if (!doc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'OCR document not found' });
+    return;
+  }
+  if (doc.image_path) {
+    try {
+      if (fs.existsSync(doc.image_path)) fs.unlinkSync(doc.image_path);
+    } catch {
+      // best effort: the row delete below still runs
+    }
+  }
+  db.prepare('DELETE FROM ocr_documents WHERE id = ?').run(docId);
+  writeAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'OCR_DOCUMENT_DELETED',
+    entityType: 'OCR_DOCUMENT',
+    entityId: docId,
+    before: { status: doc.status }
+  });
+  res.json({ status: 'DELETED', documentId: docId });
 });
 
 // ===== RESERVATIONS, GROUPS & CALENDAR =====
