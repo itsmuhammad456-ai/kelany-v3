@@ -34,6 +34,7 @@ import { migration033 } from './033_fd_shifts.ts';
 import { migration034 } from './034_collections.ts';
 import { migration035 } from './035_receptionist_cash_view.ts';
 import { migration036 } from './036_ocr_spouse_fields.ts';
+import { migration037 } from './037_hr_roles_users_payroll.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -71,5 +72,6 @@ export const ALL_MIGRATIONS = [
   migration033,
   migration034,
   migration035,
-  migration036
+  migration036,
+  migration037
 ];
