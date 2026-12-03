@@ -1,0 +1,291 @@
+// Egyptian national ID (14-digit) parsing + front-of-card field extraction.
+// The 14th digit is a check digit whose OFFICIAL algorithm is unpublished;
+// a community reverse-engineered mod-11 scheme exists but is unofficial, so
+// it is reported as a WARNING ONLY (checksumWarning) and never rejects an ID.
+// Structure (century, real calendar date, governorate allow-list, gender)
+// is validated strictly instead.
+
+export const EGYPT_GOVERNORATES: Record<string, { en: string; ar: string }> = {
+  '01': { en: 'Cairo', ar: 'القاهرة' },
+  '02': { en: 'Alexandria', ar: 'الإسكندرية' },
+  '03': { en: 'Port Said', ar: 'بورسعيد' },
+  '04': { en: 'Suez', ar: 'السويس' },
+  '11': { en: 'Damietta', ar: 'دمياط' },
+  '12': { en: 'Dakahlia', ar: 'الدقهلية' },
+  '13': { en: 'Sharqia', ar: 'الشرقية' },
+  '14': { en: 'Qalyubia', ar: 'القليوبية' },
+  '15': { en: 'Kafr El Sheikh', ar: 'كفر الشيخ' },
+  '16': { en: 'Gharbia', ar: 'الغربية' },
+  '17': { en: 'Monufia', ar: 'المنوفية' },
+  '18': { en: 'Beheira', ar: 'البحيرة' },
+  '19': { en: 'Ismailia', ar: 'الإسماعيلية' },
+  '21': { en: 'Giza', ar: 'الجيزة' },
+  '22': { en: 'Beni Suef', ar: 'بني سويف' },
+  '23': { en: 'Faiyum', ar: 'الفيوم' },
+  '24': { en: 'Minya', ar: 'المنيا' },
+  '25': { en: 'Asyut', ar: 'أسيوط' },
+  '26': { en: 'Sohag', ar: 'سوهاج' },
+  '27': { en: 'Qena', ar: 'قنا' },
+  '28': { en: 'Aswan', ar: 'أسوان' },
+  '29': { en: 'Luxor', ar: 'الأقصر' },
+  '31': { en: 'Red Sea', ar: 'البحر الأحمر' },
+  '32': { en: 'New Valley', ar: 'الوادي الجديد' },
+  '33': { en: 'Matruh', ar: 'مطروح' },
+  '34': { en: 'North Sinai', ar: 'شمال سيناء' },
+  '35': { en: 'South Sinai', ar: 'جنوب سيناء' },
+  '88': { en: 'Born abroad', ar: 'مواليد الخارج' }
+};
+
+export interface EgyptianIdParse {
+  nationalId: string;
+  dateOfBirth: string; // ISO YYYY-MM-DD ('' when the encoded date is invalid)
+  governorateCode: string;
+  governorateNameEn: string;
+  governorateNameAr: string;
+  gender: 'male' | 'female';
+  serial: string; // digits 10-13
+  structureOk: boolean;
+  structureErrors: string[];
+  /** Unofficial mod-11 check disagrees — warning only, never a rejection. */
+  checksumWarning: boolean;
+}
+
+const EASTERN_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+
+/** Convert Eastern Arabic digits ٠-٩ to Western 0-9. */
+export function normalizeArabicDigits(text: string): string {
+  return text.replace(/[٠-٩]/g, (d) => String(EASTERN_DIGITS.indexOf(d)));
+}
+
+/**
+ * Normalise Arabic for MATCHING only (never for display): strip tatweel
+ * and diacritics, unify alef forms. Displayed names keep the original text.
+ */
+export function normalizeArabicForMatch(text: string): string {
+  return normalizeArabicDigits(text)
+    .replace(/ـ/g, '')
+    .replace(/[ً-ٰٟ]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه');
+}
+
+/** Unofficial community mod-11 scheme (PyPI egyptian-national-id, opt-in there). */
+function unofficialChecksumOk(digits: string): boolean {
+  const weights = [2, 7, 6, 5, 4, 3, 2, 7, 6, 5, 4, 3, 2];
+  let sum = 0;
+  for (let i = 0; i < 13; i++) sum += Number(digits[i]) * weights[i];
+  let check = 11 - (sum % 11);
+  if (check === 10 || check === 11) check = 0;
+  return check === Number(digits[13]);
+}
+
+function isRealDate(y: number, m: number, d: number): boolean {
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+export function parseEgyptianNationalId(input: string): EgyptianIdParse | null {
+  const digits = normalizeArabicDigits(input.trim());
+  if (!/^\d{14}$/.test(digits)) return null;
+  const errors: string[] = [];
+  const centuryDigit = digits[0];
+  if (centuryDigit !== '2' && centuryDigit !== '3') errors.push('century digit must be 2 or 3');
+  const year = Number(centuryDigit === '2' ? '19' + digits.slice(1, 3) : '20' + digits.slice(1, 3));
+  const month = Number(digits.slice(3, 5));
+  const day = Number(digits.slice(5, 7));
+  const dateValid = isRealDate(year, month, day);
+  if (!dateValid) errors.push('encoded date of birth is not a real calendar date');
+  const govCode = digits.slice(7, 9);
+  const gov = EGYPT_GOVERNORATES[govCode];
+  if (!gov) errors.push(`governorate code ${govCode} is not assigned`);
+  const gender: 'male' | 'female' = Number(digits[12]) % 2 === 1 ? 'male' : 'female';
+  return {
+    nationalId: digits,
+    dateOfBirth: dateValid
+      ? `${year}-${digits.slice(3, 5)}-${digits.slice(5, 7)}`
+      : '',
+    governorateCode: govCode,
+    governorateNameEn: gov ? gov.en : '',
+    governorateNameAr: gov ? gov.ar : '',
+    gender,
+    serial: digits.slice(9, 13),
+    structureOk: errors.length === 0,
+    structureErrors: errors,
+    checksumWarning: !unofficialChecksumOk(digits)
+  };
+}
+
+/** All 14-digit candidates in OCR text (Eastern digits normalised). */
+export function findEgyptianIds(rawText: string): string[] {
+  const normalized = normalizeArabicDigits(rawText);
+  const out: string[] = [];
+  for (const m of normalized.matchAll(/\b([23]\d{13})\b/g)) out.push(m[1]);
+  return out;
+}
+
+export interface EgyptianIdFrontFields {
+  id: EgyptianIdParse | null;
+  /** Arabic name as printed (largest Arabic block in the upper third). */
+  fullNameAr: string;
+  /** Two-line address block, joined, or '' when not found. */
+  address: string;
+  gender: 'male' | 'female' | '';
+  dateOfBirth: string;
+  issueDate: string;
+  expiryDate: string;
+  /** Cross-field mismatches / warnings for the reviewer (never silent). */
+  warnings: string[];
+  /** Which printed line each field came from, for review provenance. */
+  sources: Record<string, string>;
+}
+
+const LABEL_LINES = /جمهوري|بطاقة|الرقم القومي|رقم قومي|شخصية|وزارة|الداخلية/i;
+const ADDRESS_KEYWORDS = /شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|عمارة|شقة|طريق|ميدان/i;
+const DATE_RE = /(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})/;
+
+function normalizeDate(raw: string): string {
+  const p = raw.replace(/\//g, '-').split('-');
+  if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
+  return `${p[2]}-${p[1]}-${p[0]}`;
+}
+
+function hasArabic(s: string): boolean {
+  return /[\u0600-\u06FF]/.test(s);
+}
+
+function arabicWordCount(s: string): number {
+  return s.split(/\s+/).filter((w) => /[\u0600-\u06FF]/.test(w)).length;
+}
+
+/**
+ * Front-of-card extraction. Anchor = the 14-digit number (its internal
+ * structure validates itself; when several candidates exist the
+ * structurally valid one wins). Name = the largest Arabic text block in
+ * the upper third of the card — labels sit above/beside values on a real
+ * card, so `label: value` regexes are NOT used. Issue/expiry come only
+ * from printed labelled dates; the old first-date/last-date fallback is
+ * deliberately gone — a missing date stays blank instead of wrong.
+ */
+export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields {
+  const normalized = normalizeArabicDigits(rawText);
+  const lines = normalized
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const warnings: string[] = [];
+  const sources: Record<string, string> = {};
+
+  // Anchor: prefer a structurally valid 14-digit candidate.
+  let id: EgyptianIdParse | null = null;
+  let idLineIdx = -1;
+  const candidates: Array<{ parsed: EgyptianIdParse; idx: number }> = [];
+  lines.forEach((line, idx) => {
+    for (const m of line.matchAll(/\b([23]\d{13})\b/g)) {
+      const parsed = parseEgyptianNationalId(m[1]);
+      if (parsed) candidates.push({ parsed, idx });
+    }
+  });
+  const valid = candidates.find((c) => c.parsed.structureOk);
+  const chosen = valid || candidates[0];
+  if (chosen) {
+    id = chosen.parsed;
+    idLineIdx = chosen.idx;
+    sources.idNumber = lines[idLineIdx];
+    if (!id.structureOk) warnings.push(`ID structure invalid: ${id.structureErrors.join('; ')}`);
+    if (id.checksumWarning) warnings.push('Unofficial check digit disagrees (warning only — official algorithm unpublished)');
+  }
+
+  const result: EgyptianIdFrontFields = {
+    id,
+    fullNameAr: '',
+    address: '',
+    gender: id ? id.gender : '',
+    dateOfBirth: id ? id.dateOfBirth : '',
+    issueDate: '',
+    expiryDate: '',
+    warnings,
+    sources
+  };
+
+  // Name: largest Arabic block in the upper third (above the ID line when
+  // the anchor exists, else the top third of all lines). Skip label lines,
+  // digit-heavy lines and single words.
+  const upperEnd = idLineIdx >= 0 ? idLineIdx : Math.max(1, Math.ceil(lines.length / 3));
+  const namePool = lines.slice(0, upperEnd);
+  let bestName = '';
+  let bestScore = 0;
+  for (const line of namePool) {
+    if (LABEL_LINES.test(line)) continue;
+    if (ADDRESS_KEYWORDS.test(line)) continue; // address lines, not the name
+    if (/\d/.test(line)) continue;
+    const words = arabicWordCount(line);
+    if (words < 2) continue;
+    const score = words * 10 + line.length;
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = line;
+    }
+  }
+  if (bestName) {
+    // A label prefix on the same line ('الاسم: ...') is not part of the name.
+    bestName = bestName.replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
+    result.fullNameAr = bestName;
+    sources.fullNameAr = bestName;
+  }
+
+  // Address: Arabic lines below the name / around the ID line that are not
+  // labels, dates or the name itself — up to two lines, joined.
+  const addressLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i === idLineIdx) continue;
+    const line = lines[i];
+    if (line === bestName) continue;
+    if (LABEL_LINES.test(line)) continue;
+    if (DATE_RE.test(line)) continue;
+    if (!hasArabic(line)) continue;
+    if (arabicWordCount(line) < 2) continue;
+    if (/\d{4}/.test(line) && !/شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة/.test(line)) continue;
+    addressLines.push(line);
+    if (addressLines.length >= 2) break;
+  }
+  if (addressLines.length > 0) {
+    result.address = addressLines.join('، ');
+    sources.address = addressLines.join(' | ');
+  }
+
+  // Labelled dates only (issue / expiry). Never first/last date in text.
+  for (const line of lines) {
+    const dm = line.match(DATE_RE);
+    if (!dm) continue;
+    const date = normalizeDate(dm[1]);
+    if (!result.issueDate && /(إصدار|اصدار|issue)/i.test(line)) {
+      result.issueDate = date;
+      sources.issueDate = line;
+    }
+    if (!result.expiryDate && /(انتهاء|صالحة|سارية|expir|valid)/i.test(line)) {
+      result.expiryDate = date;
+      sources.expiryDate = line;
+    }
+  }
+
+  // Cross-checks against the ID-derived values (mismatch = warning, not error).
+  if (id && id.dateOfBirth) {
+    for (const line of lines) {
+      const dm = line.match(DATE_RE);
+      if (dm && /(ميلاد|birth|dob)/i.test(line)) {
+        const printed = normalizeDate(dm[1]);
+        if (printed !== id.dateOfBirth) warnings.push(`Printed birth date ${printed} differs from ID-derived ${id.dateOfBirth}`);
+        sources.dateOfBirth = line;
+        break;
+      }
+    }
+  }
+  for (const line of lines) {
+    if (/ذكر/.test(line) && id?.gender === 'female') warnings.push('Printed gender (male) differs from ID-derived gender (female)');
+    if (/أنثى|انثى/.test(line) && id?.gender === 'male') warnings.push('Printed gender (female) differs from ID-derived gender (male)');
+  }
+  return result;
+}
