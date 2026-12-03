@@ -145,3 +145,45 @@ test('Regression: old hand-written e2e MRZ string still extracts its values (che
   assert.equal(r.allChecksOk, false, 'hand-written check digits are wrong and must be flagged');
   assert.equal(r.surname, 'MANSOUR');
 });
+
+test('G3: multi-part given names separated by << are all kept (fixture 06)', () => {
+  const r = parseMrz([
+    'P<EGYTEST<<AHMED<<MOHAMED<<<<<<<<<<<<<<<<<<<',
+    'A123456784EGY9003222M3205105<<<<<<<<<<<<<<04'
+  ]);
+  assert.ok(r);
+  assert.equal(r.surname, 'TEST');
+  assert.equal(r.givenNames, 'AHMED MOHAMED', 'every given name after the first << must survive');
+  assert.equal(r.allChecksOk, true);
+});
+
+test("G3: '?' placeholders in the MRZ name never survive into the stored name", () => {
+  const r = parseMrz([
+    'P<EGYTEST<<AHMED<MOHAMED????????????????????',
+    'A123456784EGY9003222M3205105<<<<<<<<<<<<<<04'
+  ]);
+  assert.ok(r);
+  assert.equal(r.surname, 'TEST');
+  assert.equal(r.givenNames, 'AHMED MOHAMED');
+  assert.ok(!r.givenNames.includes('?') && !r.surname.includes('?'), 'no ? placeholder may remain');
+});
+
+test('G4: a leading bidi mark (U+200F) on an MRZ line does not corrupt the parse', () => {
+  const r = parseMrz([
+    '\u200FP<EGYTEST<<AHMED<MOHAMED<<<<<<<<<<<<<<<<<<<',
+    'A123456784EGY9003222M3205105<<<<<<<<<<<<<<04'
+  ]);
+  assert.ok(r);
+  assert.equal(r.documentNumber.value, 'A12345678');
+  assert.equal(r.allChecksOk, true);
+});
+
+test('G3: trailing filler misread as letters (AHMED<<<<CCCC) is dropped, real names kept', () => {
+  const r = parseMrz([
+    'P<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<<<<CCCCC',
+    'A123456784EGY8501020M3012316<<<<<<<<<<<<<<06'
+  ]);
+  assert.ok(r);
+  assert.equal(r.surname, 'MANSOUR');
+  assert.equal(r.givenNames, 'AHMED', 'letters after a long filler run are padding garbage, not a name');
+});
