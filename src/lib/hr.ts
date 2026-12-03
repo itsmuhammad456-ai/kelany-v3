@@ -29,6 +29,25 @@ export const canUsersManage = (p?: string[]) => hasAny(p, 'users.manage', 'admin
 export const canRolesView = (p?: string[]) => hasAny(p, 'roles.view', 'roles.manage', 'admin.users');
 export const canRolesManage = (p?: string[]) => hasAny(p, 'roles.manage', 'admin.users');
 
+// ---- Role-based gates the permission codes alone do NOT express ----
+// (server enforces these too; the UI gate only hides buttons that
+// would 403 — it never grants anything.)
+export function isManagerRole(user?: { roleCode?: string } | null): boolean {
+  return !!user && (user.roleCode === 'HOTEL_MANAGER' || user.roleCode === 'SYSTEM_ADMIN');
+}
+// Leave decisions are an Approvals Center action (approvals.decide),
+// not an attendance action — FRONT_DESK_MANAGER / HOTEL_MANAGER hold it,
+// HR_STAFF does not.
+export const canDecideApprovals = (p?: string[]) => hasAny(p, 'approvals.decide', 'hr.manage');
+// Manual attendance corrections: server allows only manager / HR_STAFF /
+// FRONT_DESK_MANAGER. hr.attendance.manage alone (receptionist) is NOT
+// enough — the receptionist scans, he does not correct.
+export function canCorrectAttendance(user?: { roleCode?: string; permissions?: string[] } | null): boolean {
+  if (!user) return false;
+  if (['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'HR_STAFF', 'FRONT_DESK_MANAGER'].includes(user.roleCode || '')) return true;
+  return hasAny(user.permissions, 'hr.manage');
+}
+
 // ---- Money: salaries are REDACTED by the API for hr.view-only callers.
 // Never render a redacted salary as 0.00 — show the hidden state. ----
 export function moneyOrHidden(value: number | null | undefined, currency: string): string {
@@ -134,6 +153,55 @@ export interface MonthDay {
   is_correction?: boolean;
   note?: string;
 }
+// ---- Response normalizers: the backend returns camelCase for the
+// computed attendance/points shapes (todayBoard, computeMonthAttendance,
+// pointsLeaderboard) while the DB rows stay snake_case. Every reader
+// accepts both, so a field rename on either side degrades gracefully. ----
+export function normalizeTodayRow(r: Record<string, unknown>): AttendanceRow {
+  const status = String(r.status || 'ABSENT');
+  return {
+    employee_id: Number(r.employeeId ?? r.employee_id ?? 0),
+    employee_code: String(r.employeeCode ?? r.employee_code ?? ''),
+    full_name: String(r.fullName ?? r.full_name ?? ''),
+    department: String(r.department ?? ''),
+    shift_name: String(r.shiftName ?? r.shift_name ?? ''),
+    in_at: (r.checkInAt ?? r.in_at ?? null) as string | null,
+    out_at: (r.checkOutAt ?? r.out_at ?? null) as string | null,
+    status: r.missingCheckout && status === 'PRESENT' ? 'NOT_CHECKED_OUT' : status,
+    late_minutes: Number(r.lateMinutes ?? r.late_minutes ?? 0),
+    method: String(r.method ?? '')
+  };
+}
+export function normalizeMonthDay(d: Record<string, unknown>): MonthDay {
+  return {
+    date: String(d.date || ''),
+    status: String(d.status || 'ABSENT'),
+    in_at: (d.checkInAt ?? d.in_at ?? null) as string | null,
+    out_at: (d.checkOutAt ?? d.out_at ?? null) as string | null,
+    late_minutes: Number(d.lateMinutes ?? d.late_minutes ?? 0),
+    method: String(d.method ?? ''),
+    is_correction: d.is_correction ? true : undefined
+  };
+}
+export function normalizePointsRow(r: Record<string, unknown>): PointsRow {
+  const breakdown: Record<string, number> = {};
+  if (Array.isArray(r.byType)) {
+    for (const b of r.byType as Array<Record<string, unknown>>) {
+      breakdown[String(b.eventType ?? b.event_type ?? '')] = Number(b.points || 0);
+    }
+  } else if (r.breakdown && typeof r.breakdown === 'object') {
+    Object.assign(breakdown, r.breakdown as Record<string, number>);
+  }
+  return {
+    employee_id: Number(r.employeeId ?? r.employee_id ?? 0),
+    user_id: (r.userId ?? r.user_id ?? null) as number | null,
+    full_name: String(r.fullName ?? r.full_name ?? ''),
+    points: Number(r.points || 0),
+    rooms_completed: (r.roomsCompleted ?? r.rooms_completed) as number | undefined,
+    avg_score: (r.avgScore ?? r.avg_score ?? null) as number | null,
+    breakdown
+  };
+}
 export interface LeaveRequest {
   id: number;
   employee_id: number;
@@ -221,6 +289,8 @@ export interface PayrollLine {
   buffet_deduction?: number | null;
   buffet_balance?: number | null;
   buffet_remaining?: number | null;
+  // Server sends the computed remainder camelCase on run lines.
+  buffetRemaining?: number | null;
   advance_installment?: number | null;
   advance_id?: number | null;
   advance_voucher?: string | null;
@@ -325,26 +395,46 @@ export interface PointsRow {
   breakdown?: Record<string, number>;
 }
 
-// ---- HR overview ----
+// ---- Employee detail (GET /api/hr/employees/:id → { employee: detail }) ----
+// The detail IS the employee row plus computed blocks — there is no
+// separate attendance/payroll array in it. Salary history is the
+// payroll tab here; run history lives on /hr/payroll.
+export interface SalaryHistoryRow {
+  id: number;
+  base_salary: number;
+  allowances_json?: string;
+  effective_from: string;
+  created_at?: string;
+}
+export interface EmployeeDetail extends Employee {
+  user?: { id: number; username: string; full_name: string; is_active: number } | null;
+  buffetBalance?: { total: number; paid: number; remaining: number } | null;
+  pointsTotal?: number;
+  openAdvances?: Advance[];
+  advances?: Advance[];
+  salaryHistory?: SalaryHistoryRow[];
+}
+
+// ---- HR overview (GET /api/hr/overview — real shape) ----
+// today = { date, counts: { present, late, absent, onLeave,
+// missingCheckout }, rows }; payDay is a NUMBER; currentRun carries the
+// month run; openAdvances is an ARRAY of advance rows; leaves is an
+// array (pending = status PENDING). pointsTop5 rows are camelCase —
+// normalize them on read with normalizePointsRow.
 export interface HrOverview {
   today?: {
     date?: string;
-    present?: number;
-    late?: number;
-    absent?: number;
-    onLeave?: number;
-    notCheckedOut?: number;
-    total?: number;
+    counts?: { present?: number; late?: number; absent?: number; onLeave?: number; missingCheckout?: number };
+    rows?: Array<Record<string, unknown>>;
   };
-  payDay?: { day?: number; daysLeft?: number; runStatus?: string; runId?: number | null; periodMonth?: string };
-  openAdvances?: { count?: number; total?: number };
-  pointsTop5?: PointsRow[];
-  pendingLeaves?: number;
-  pendingAdvances?: number;
-  employeesCount?: number;
-  // legacy shape (old /api/hr/overview): employees/payroll arrays
+  payDay?: number;
+  currentRun?: { voucherNumber?: string; status?: string; netTotal?: number | null } | null;
+  openAdvances?: Advance[];
+  pointsTop5?: Array<Record<string, unknown>>;
+  leaves?: LeaveRequest[];
   employees?: Employee[];
   payroll?: Array<{ id: number; full_name: string; period_month: string; net_salary: number; status: string }>;
+  attendance?: Array<Record<string, unknown>>;
 }
 
 export const MONTH_AR = (m: string): string => {
