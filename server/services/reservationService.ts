@@ -1072,10 +1072,11 @@ export function createBooking(
     dedupKey: `NEW_BOOKING:${bookingId}`
   });
 
-  // Deposit unpaid at creation: check-in is blocked until the deposit
-  // is fully paid, so a booking arriving today/tomorrow with an unpaid
-  // deposit warns the desk now, not at the door. At creation nothing
-  // is paid yet, so remaining == expected.
+  // Deposit unpaid at creation: check-in is no longer gated on the
+  // deposit (owner decision 2026-12-03), so this is now just a heads-up
+  // that money is still owed — the desk collects it, the reminder keeps
+  // tracking it, but the door is open. At creation nothing is paid yet,
+  // so remaining == expected.
   if (depositExpected > 0) {
     const earliestCheckIn = params.stays.map((s) => s.checkInDate).sort()[0];
     const todayStr = formatDateISO();
@@ -1087,8 +1088,8 @@ export function createBooking(
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
         titleAr: `عربون غير مدفوع — ${bookingNumber}`,
         titleEn: `Deposit unpaid — ${bookingNumber}`,
-        bodyAr: `الحجز ${bookingNumber} وصوله ${earliestCheckIn} وعربونه ${roundMoney(depositExpected)} ${currency} غير مدفوع — تسجيل الوصول سيتوقف حتى الدفع`,
-        bodyEn: `Booking ${bookingNumber} arrives ${earliestCheckIn} with deposit ${roundMoney(depositExpected)} ${currency} unpaid — check-in will be blocked until paid`,
+        bodyAr: `الحجز ${bookingNumber} وصوله ${earliestCheckIn} وعربونه ${roundMoney(depositExpected)} ${currency} غير مدفوع — الدخول مسموح، والمبلغ مستحق ويُتابَع في التذكير`,
+        bodyEn: `Booking ${bookingNumber} arrives ${earliestCheckIn} with deposit ${roundMoney(depositExpected)} ${currency} unpaid — check-in is allowed; the amount is still due and tracked in the reminder`,
         linkRoute: '/reservations',
         entityType: 'BOOKING',
         entityId: bookingId,
@@ -1904,18 +1905,15 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
   };
   assertClean(stay.room_number, stay.room_hk_status);
 
-  // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
-  // allow check-in with an unpaid deposit): a stay cannot check in while
-  // its booking still has an unpaid deposit. Only approved, settled
-  // payments count — a pending-approval payment does not unlock check-in.
-  const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
-  if (getBookingPolicy(db, propertyId).depositBlockCheckin && depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
-    throw new ReservationError(
-      'DEPOSIT_REQUIRED',
-      `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
-      409
-    );
-  }
+  // Deposit: check-in is NOT gated on the deposit any more (owner decision
+  // 2026-12-03: "لا دخول عادي مش شرط انه دافع" — plain check-in, no
+  // deposit condition). The deposit stays visible on the booking/room
+  // card and the collection reminder keeps tracking the real due; only
+  // the door is open. The old deposit_block_checkin setting is now
+  // inert (kept in the DB so no migration is needed).
+  //
+  // (Previously: if getBookingPolicy(db, propertyId).depositBlockCheckin
+  // && depositRemaining > 0, check-in threw DEPOSIT_REQUIRED 409.)
 
   // Whole-suite booking: a WHOLE suite is one unit — checking in one
   // room checks in every CONFIRMED room of the suite together, so the
@@ -2929,11 +2927,12 @@ export interface BulkStayResult {
 
 /**
  * Bulk check-in for a whole group: every CONFIRMED stay, one action.
- * Each stay runs in its own transaction inside checkInStay (deposit
- * block, dirty-room gate, whole-suite cascade all still apply per stay),
- * so one blocked room never cancels the rest — the result lists what
- * moved and what failed, with the reason, per room. Stays already moved
- * by a whole-suite cascade are skipped, not re-attempted.
+ * Each stay runs in its own transaction inside checkInStay (dirty-room
+ * gate, whole-suite cascade all still apply per stay), so one blocked
+ * room never cancels the rest — the result lists what moved and what
+ * failed, with the reason, per room. Stays already moved by a
+ * whole-suite cascade are skipped, not re-attempted. (Check-in is not
+ * gated on the deposit — owner decision 2026-12-03.)
  */
 export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedIn: number; failed: number } {
   const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
