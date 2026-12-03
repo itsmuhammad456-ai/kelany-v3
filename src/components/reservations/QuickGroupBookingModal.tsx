@@ -19,7 +19,7 @@ interface QuickGroupBookingModalProps {
   /** When set, the booking is added to this existing group (name hidden). */
   groupId?: number | null;
   groupName?: string;
-  roomTypes: Array<{ id: number; name_ar: string; name_en: string }>;
+  roomTypes: Array<{ id: number; name_ar: string; name_en: string; base_rate?: number }>;
   ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
   bookingSources: Array<{ id: number; name_ar: string; name_en: string }>;
   corporateAccounts: Array<{ id: number; name: string }>;
@@ -58,7 +58,13 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [result, setResult] = useState<{ groupId: number; groupCode: string; bookingNumber: string; rooms: string[] } | null>(null);
+  const [result, setResult] = useState<{ groupId: number; groupCode: string; bookingNumber: string; rooms: string[]; approvalRequired?: boolean; rateApprovals?: Array<{ roomNumber?: string; approvalRequestNumber?: string }>; message?: string } | null>(null);
+
+  // Standard rate of the chosen room type (from /rooms/meta, rt.*) — the
+  // comparison base for the nightly-rate warning below.
+  const typeBaseRate = roomTypes.find(rt => rt.id === roomTypeId)?.base_rate;
+  const enteredRate = nightlyRate !== '' ? Number(nightlyRate) : null;
+  const rateBelowBase = typeBaseRate != null && enteredRate != null && enteredRate < typeBaseRate;
 
   useEffect(() => {
     if (!leaderSearch.trim()) { setLeaderOptions([]); return; }
@@ -79,7 +85,7 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
     if (!checkIn || !checkOut || checkOut <= checkIn) { setErr(ar ? 'تواريخ غير صحيحة' : 'Invalid dates'); return; }
     setBusy(true);
     try {
-      const r = await apiFetch<{ groupId: number; groupCode: string; bookingNumber: string; rooms: string[] }>('/api/reservations/groups/quick-booking', {
+      const r = await apiFetch<{ groupId: number; groupCode: string; bookingNumber: string; rooms: string[]; approvalRequired?: boolean; rateApprovals?: Array<{ roomNumber?: string; approvalRequestNumber?: string }>; message?: string }>('/api/reservations/groups/quick-booking', {
         method: 'POST',
         body: JSON.stringify({
           groupId: groupId ?? undefined,
@@ -132,6 +138,17 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
               <button onClick={onClose} className="btn-secondary text-xs">{ar ? 'إغلاق' : 'Close'}</button>
               <button onClick={() => onCreated(result.groupId)} className="btn-primary text-xs">{ar ? 'فتح المجموعة' : 'Open Group'}</button>
             </div>
+            {result.approvalRequired && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 space-y-1">
+                <div className="font-bold">{ar ? 'طلب خفض سعر معلّق بانتظار اعتماد المدير' : 'Rate-reduction request awaiting manager approval'}</div>
+                <div>{result.message || (ar ? 'تم إنشاء الحجز بالسعر الأساسي — السعر المخفّض لن يسري قبل اعتماد المدير.' : 'The booking was created at the standard rate — the reduced rate does not apply before manager approval.')}</div>
+                {(result.rateApprovals || []).length > 0 && (
+                  <div className="font-mono font-bold">
+                    {(result.rateApprovals || []).map(a => `${a.roomNumber ? `#${a.roomNumber} ` : ''}${a.approvalRequestNumber || ''}`).filter(s => s.trim()).join(' • ')}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -196,6 +213,18 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
               <div>
                 <label className="label">{ar ? `سعر الليلة (${currency}) — فارغ = سعر النوع` : `Nightly rate (${currency}) — empty = type rate`}</label>
                 <input type="number" min={0} step="0.01" value={nightlyRate} onChange={e => setNightlyRate(e.target.value)} className="input" placeholder={ar ? 'اختياري' : 'Optional'} />
+                {typeBaseRate != null && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {ar ? `سعر النوع الأساسي: ${fmtMoney(typeBaseRate, currency)} /ليلة` : `Type standard rate: ${fmtMoney(typeBaseRate, currency)} /night`}
+                  </p>
+                )}
+                {rateBelowBase && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 font-bold mt-1 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-900/30">
+                    {ar
+                      ? `أقل من سعر النوع بفرق ${fmtMoney(typeBaseRate! - enteredRate!, currency)} /ليلة — سيُنشأ الحجز بالسعر الأساسي ويُرسل طلب اعتماد مستقل لكل غرفة مخفّضة.`
+                      : `Below the type rate by ${fmtMoney(typeBaseRate! - enteredRate!, currency)} /night — the booking is created at the standard rate with a separate approval request per reduced room.`}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="label">{ar ? 'بالغون في الغرفة' : 'Adults per room'}</label>
