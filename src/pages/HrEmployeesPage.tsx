@@ -41,6 +41,7 @@ export const HrEmployeesPage: React.FC<{
   const [detail, setDetail] = useState<Employee | null>(null);
   const [qrCard, setQrCard] = useState<{ employee: Employee; token: string; qrImage?: string; expiresAt?: string } | null>(null);
   const [qrPrintOpen, setQrPrintOpen] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
@@ -88,6 +89,24 @@ export const HrEmployeesPage: React.FC<{
       setQrCard({ employee: e, token: r.token, qrImage: r.qrImage, expiresAt: r.expiresAt });
     } catch (err) {
       setMsg(errMessage(err));
+    }
+  };
+  // "نسخ رابط التسجيل" (migration 039 track): builds the public
+  // /check-in?token=<the employee's CURRENT QR token> link from the
+  // token already shown on this card (qrCard.token) and copies it, so
+  // reception can send it to the employee (e.g. on WhatsApp). The
+  // token itself is never logged anywhere.
+  const copyCheckInLink = async () => {
+    if (!qrCard) return;
+    const url = `${window.location.origin}/check-in?token=${encodeURIComponent(qrCard.token)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 3000);
+    } catch {
+      // Clipboard API unavailable (non-secure context): fall back to a
+      // selectable prompt so the link can still be copied by hand.
+      window.prompt(ar ? 'انسخ رابط التسجيل:' : 'Copy the check-in link:', url);
     }
   };
   const revokeQr = async (e: Employee) => {
@@ -271,7 +290,8 @@ export const HrEmployeesPage: React.FC<{
               {ar ? 'امسح الرمز عند الاستقبال لتسجيل الحضور/الانصراف. الرمز موقع ومحدود الصلاحية — فقدان البطاقة يعني إعادة إصدارها فوراً من بطاقة الموظف.' : 'Scan at reception to clock in/out. The code is signed and time-limited — if the card is lost, re-issue it immediately from the employee card.'}
               {qrCard.expiresAt ? ` ${ar ? 'صالح حتى' : 'Valid until'} ${qrCard.expiresAt.slice(0, 10)}.` : ''}
             </p>
-            <div className="flex justify-center gap-2 pt-1">
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
+              <button onClick={copyCheckInLink} className={btnGold + ' flex items-center gap-1'}><Link2 className="w-3.5 h-3.5" />{linkCopied ? (ar ? 'تم النسخ ✓' : 'Copied ✓') : (ar ? 'نسخ رابط التسجيل' : 'Copy check-in link')}</button>
               <button onClick={() => setQrPrintOpen(true)} className={btnNavy + ' flex items-center gap-1'}><Printer className="w-3.5 h-3.5" />{ar ? 'طباعة البطاقة' : 'Print card'}</button>
               <button onClick={() => { revokeQr(qrCard.employee); setQrCard(null); }} className={btnDanger}>{ar ? 'إلغاء الرمز الحالي' : 'Revoke current code'}</button>
             </div>
