@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
-import { type AuthUser } from '../middleware/auth.ts';
+import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import {
   cairoDateString,
@@ -298,6 +298,18 @@ interface RecordEventOpts {
   /** Explicit type (manual desk entry). Omitted = auto-detect from the open session. */
   forcedEventType?: 'IN' | 'OUT';
   notes?: string;
+  /**
+   * Explicit check-in/out (the employee board's own حضور/انصراف
+   * buttons): the caller already declared the type AND the caller
+   * validated the open session (IN when open → ALREADY_CHECKED_IN,
+   * OUT when none open → NO_OPEN_SESSION), so the scan-oriented
+   * duplicate window must NOT swallow the tap — a deliberate OUT two
+   * minutes after IN (sent home early, wrong button corrected) is a
+   * real record, and swallowing it would answer 200 with the old IN
+   * event while nothing was recorded. The scan/manual flows keep the
+   * window (their taps carry no explicit type).
+   */
+  ignoreDuplicateWindow?: boolean;
 }
 
 /**
@@ -309,7 +321,7 @@ interface RecordEventOpts {
  * Used by the QR/device scan and by the manual desk fallback — the
  * only difference is the method recorded on the row.
  */
-function recordAttendanceEvent(
+export function recordAttendanceEvent(
   db: DatabaseSync,
   propertyId: number,
   employeeId: number,
@@ -338,7 +350,8 @@ function recordAttendanceEvent(
   // on ANY re-tap, not just same-type: with IN/OUT auto-detect the
   // next tap would otherwise flip to the opposite type, so a hasty
   // second tap of the same card would wrongly clock the employee out.
-  if (latest) {
+  // Explicit board taps skip this (see ignoreDuplicateWindow above).
+  if (latest && !opts.ignoreDuplicateWindow) {
     const gapMin = (Date.parse(eventAtIso) - Date.parse(latest.event_at)) / 60000;
     if (gapMin >= 0 && gapMin < settings.duplicateWindowMinutes) {
       return {
@@ -406,12 +419,22 @@ export function manualCheckIn(
     forcedEventType = t;
   }
   const reason = String(input.reason || '').trim();
-  return recordAttendanceEvent(db, propertyId, employeeId, actor, {
+  const out = recordAttendanceEvent(db, propertyId, employeeId, actor, {
     method: 'MANUAL',
     deviceId: 'MANUAL',
     forcedEventType,
     notes: reason ? `تسجيل يدوي: ${reason}` : 'تسجيل يدوي من مكتب الاستقبال'
   });
+  // Audit (item 6): the row already carries recorded_by + notes, but
+  // the audit trail needs a searchable audit_logs entry — who recorded
+  // whom, when, and why.
+  writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_MANUAL_RECORDED', entityType: 'ATTENDANCE_EVENT', entityId: out.event.id,
+    reason,
+    after: { employeeId, eventType: out.eventType, eventAt: out.event.event_at, method: 'MANUAL', isDuplicate: out.isDuplicate }
+  });
+  return out;
 }
 
 export function scanAttendance(
@@ -551,6 +574,16 @@ export function correctAttendance(
       input.correctsEventId ? Number(input.correctsEventId) : null, 'تصحيح يدوي'
     );
   const id = Number(res.lastInsertRowid);
+  // Audit (item 6): the row carries verified_by + verification_note +
+  // is_correction + corrects_event_id, but the searchable audit trail
+  // also needs an audit_logs entry — who corrected whom, when, why.
+  writeAuditLog(db, {
+    propertyId, userId: verifier.id, username: verifier.username,
+    action: 'ATTENDANCE_CORRECTED', entityType: 'ATTENDANCE_EVENT', entityId: id,
+    reason: String(input.reason).trim(),
+    before: { correctsEventId: input.correctsEventId ? Number(input.correctsEventId) : null },
+    after: { employeeId: emp.id, eventType: input.eventType, eventDate: input.eventDate, eventAt: at.toISOString() }
+  });
   syncAttendanceLogs(db, propertyId, emp.id, input.eventDate.slice(0, 7));
   return db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as unknown as AttendanceEventRow;
 }
