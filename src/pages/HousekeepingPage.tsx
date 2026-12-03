@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Sparkles, Wrench, Trophy, Users, Package, ClipboardList, Plus, UserCheck, Search, X, Check, AlertTriangle, Clock, BedDouble, Star, Eye } from 'lucide-react';
-import type { Lang, UserSession } from '../types';
+import { Sparkles, Wrench, Trophy, Users, Package, ClipboardList, Plus, UserCheck, Search, X, Check, AlertTriangle, Clock, BedDouble, Star, Eye, Medal } from 'lucide-react';
+import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage } from '../components/Pagination';
 
@@ -135,9 +135,10 @@ const btnNavy = 'px-3 py-1.5 rounded-lg bg-[#0d2a45] text-white text-xs font-bol
 const btnGold = 'px-3 py-1.5 rounded-lg bg-[#c9a227] text-slate-950 text-xs font-bold hover:bg-[#d9b23a] disabled:opacity-40';
 const btnGhost = 'px-3 py-1.5 rounded-lg border text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40';
 
-type TabKey = 'today' | 'team' | 'mine' | 'lost' | 'maintenance';
+type TabKey = 'today' | 'team' | 'points' | 'mine' | 'lost' | 'maintenance';
+type LeaderPeriod = 'day' | 'week' | 'month' | 'all';
 
-export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> = ({ lang, refreshSignal }) => {
+export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onNavigate?: (r: RouteKey) => void }> = ({ lang, refreshSignal, onNavigate }) => {
   const ar = lang === 'ar';
   const [me, setMe] = useState<UserSession | null>(null);
   const [tab, setTab] = useState<TabKey>('today');
@@ -145,7 +146,8 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
   const [board, setBoard] = useState<BoardData | null>(null);
   const [team, setTeam] = useState<TeamMember[]>([]);
   const [leader, setLeader] = useState<LeaderRow[]>([]);
-  const [leaderPeriod, setLeaderPeriod] = useState<'day' | 'week' | 'month'>('day');
+  const [leaderPeriod, setLeaderPeriod] = useState<LeaderPeriod>('day');
+  const [leaderAllFallback, setLeaderAllFallback] = useState(false);
   const [pointsEnabled, setPointsEnabled] = useState(true);
   const [lostItems, setLostItems] = useState<LostItem[]>([]);
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -193,10 +195,25 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
     setRooms(rm.rooms);
     if (m.user) setMe(m.user);
   };
-  const loadLeader = async (period: 'day' | 'week' | 'month') => {
-    const r = await apiFetch<{ leaderboard: LeaderRow[]; pointsEnabled: boolean }>(`/api/housekeeping/leaderboard?period=${period}&date=${workDate}`).catch(() => ({ leaderboard: [], pointsEnabled: true }));
-    setLeader(r.leaderboard);
-    setPointsEnabled(r.pointsEnabled);
+  const loadLeader = async (period: LeaderPeriod) => {
+    setLeaderAllFallback(false);
+    try {
+      const r = await apiFetch<{ leaderboard: LeaderRow[]; pointsEnabled: boolean }>(`/api/housekeeping/leaderboard?period=${period}&date=${workDate}`);
+      setLeader(r.leaderboard);
+      setPointsEnabled(r.pointsEnabled);
+    } catch {
+      // 'all-time' may not exist on older backends yet — fall back to
+      // the month view and say so, instead of showing an empty board.
+      if (period === 'all') {
+        setLeaderAllFallback(true);
+        const r = await apiFetch<{ leaderboard: LeaderRow[]; pointsEnabled: boolean }>(`/api/housekeeping/leaderboard?period=month&date=${workDate}`).catch(() => ({ leaderboard: [], pointsEnabled: true }));
+        setLeader(r.leaderboard);
+        setPointsEnabled(r.pointsEnabled);
+      } else {
+        setLeader([]);
+        setPointsEnabled(true);
+      }
+    }
   };
 
   useEffect(() => { load(); }, [refreshSignal, workDate]);
@@ -227,6 +244,12 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
   const lostPageItems = paginate(lostFiltered, lostPage, perPage);
   const { page: tkPage, setPage: setTkPage, totalPages: tkTotal } = usePagination(tickets.length, perPage, 'tk');
   const tkPageItems = paginate(tickets, tkPage, perPage);
+  // Points-ranking tab (HR track): ranked list, medals for top 3,
+  // breakdown by event type, period day/week/month/all-time.
+  const { page: ptsPage, setPage: setPtsPage, totalPages: ptsTotal } = usePagination(leader.length, perPage, leaderPeriod);
+  const ptsPageRows = paginate(leader, ptsPage, perPage);
+  // Users with no employee link: their points never reach the ranking.
+  const unlinked = team.filter((m) => m.user_id !== null && m.employee_id === null);
 
   const act = async (fn: () => Promise<unknown>, okMsg?: string) => {
     setMsg('');
@@ -255,6 +278,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
   const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
     { key: 'today', label: ar ? 'لوحة اليوم' : 'Today Board', icon: <ClipboardList className="w-4 h-4" /> },
     { key: 'team', label: ar ? 'الفريق والنقاط' : 'Team & Points', icon: <Trophy className="w-4 h-4" /> },
+    { key: 'points', label: ar ? 'ترتيب النقاط' : 'Points Ranking', icon: <Trophy className="w-4 h-4" /> },
     { key: 'mine', label: ar ? 'غرفي' : 'My Rooms', icon: <UserCheck className="w-4 h-4" /> },
     { key: 'lost', label: ar ? 'المفقودات' : 'Lost & Found', icon: <Package className="w-4 h-4" /> },
     { key: 'maintenance', label: ar ? 'الصيانة' : 'Maintenance', icon: <Wrench className="w-4 h-4" /> }
@@ -444,7 +468,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
               <div className="font-extrabold text-sm flex items-center gap-2"><Users className="w-4 h-4 text-[#c9a227]" />{ar ? 'عبء العمل اليوم' : 'Today’s Workload'}</div>
               {team.map((m) => (
                 <div key={m.user_id ?? m.full_name} className="flex items-center justify-between gap-2 p-2 rounded-lg border text-xs">
-                  <div><div className="font-bold">{m.full_name}</div><div className="text-slate-500">{m.shift_name}</div></div>
+                  <div><div className="font-bold">{m.full_name}</div><div className="text-slate-500">{m.shift_name}</div>{m.user_id !== null && m.employee_id === null && <div className="text-amber-700 font-bold">{ar ? 'غير مربوط بموظف — النقاط لن تظهر في الترتيب' : 'Not linked to an employee — points will not appear in the ranking'}</div>}</div>
                   <div className="text-center"><div className="font-black text-base">{m.open_tasks}</div><div className="text-slate-500 text-[10px]">{ar ? 'مفتوحة' : 'open'}</div></div>
                   <div className="text-center"><div className="font-black text-base text-emerald-600">{m.done_tasks}</div><div className="text-slate-500 text-[10px]">{ar ? 'منجزة' : 'done'}</div></div>
                   <div className="text-center"><div className="font-black text-base text-[#c9a227]">{m.points_today}</div><div className="text-slate-500 text-[10px]">{ar ? 'نقاط اليوم' : 'pts today'}</div></div>
@@ -494,6 +518,80 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number }> =
                 {ar ? 'القاعدة: مغادرة 10 • إقامة 4 • عميق 20 • تسليم 15 • لمسات 3 • حظر وصول +5 • مبكر +2 • درجة عالية +3 • تغطية +3 • فشل −5 • تأخير −2 — كل القيم من الإعدادات' : 'Base: checkout 10 • stayover 4 • deep 20 • turnover 15 • touch-up 3 • blocking +5 • early +2 • high score +3 • cover +3 • fail −5 • late −2 — all values from settings'}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== TAB — POINTS RANKING (ترتيب النقاط) ===== */}
+      {tab === 'points' && (
+        <div className="flex-1 min-h-0 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex gap-1 text-xs">
+              {(['day', 'week', 'month', 'all'] as const).map((p) => (
+                <button key={p} onClick={() => setLeaderPeriod(p)} className={`px-3 py-1.5 rounded-lg font-bold ${leaderPeriod === p ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>
+                  {p === 'day' ? (ar ? 'اليوم' : 'Day') : p === 'week' ? (ar ? 'الأسبوع' : 'Week') : p === 'month' ? (ar ? 'الشهر' : 'Month') : (ar ? 'كل الأوقات' : 'All-time')}
+                </button>
+              ))}
+            </div>
+            {leaderAllFallback && <span className="text-[11px] text-amber-700 font-bold">{ar ? 'عرض الشهر بدلاً من كل الأوقات (الخادم لا يدعمها بعد)' : 'Showing month instead of all-time (server does not support it yet)'}</span>}
+            {!pointsEnabled && <span className="text-xs font-bold text-amber-600">{ar ? 'النقاط متوقفة من الإعدادات' : 'Points are disabled in settings'}</span>}
+          </div>
+          {/* Unlinked-user warning: a task assigned to a user with no
+              employee link earns points that never appear in the ranking. */}
+          {unlinked.length > 0 && (
+            <div className="shrink-0 p-3 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 text-xs space-y-1">
+              <div className="font-extrabold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" />{ar ? 'المهمة مسندة لمستخدم غير مربوط بموظف — النقاط لن تظهر في الترتيب' : 'A task is assigned to a user with no linked employee — the points will not appear in the ranking'}</div>
+              <div>{unlinked.map((m) => m.full_name).join('، ')}</div>
+              <div>{ar ? 'اربط كل مستخدم بموظف من صفحة الموظفون (زر «تعديل» ثم «ربط بحساب دخول») لتظهر نقاطه من المهام القادمة.' : 'Link each user to an employee from the Employees page (Edit → link to a login account) so future points appear.'}</div>
+              {onNavigate && <button onClick={() => onNavigate('hr_employees')} className={btnGold + ' mt-1'}>{ar ? 'فتح الموظفون للربط' : 'Open Employees to link'}</button>}
+            </div>
+          )}
+          {/* Medals — top 3 */}
+          {ptsPageRows.length > 0 && ptsPage === 1 && (
+            <div className="grid grid-cols-3 gap-2 shrink-0 text-center">
+              {ptsPageRows.slice(0, 3).map((r, i) => (
+                <div key={r.employee_id} className={`rounded-xl border p-3 ${i === 0 ? 'bg-amber-50 dark:bg-amber-900/20 border-amber-300' : i === 1 ? 'bg-slate-50 dark:bg-slate-800 border-slate-300' : 'bg-orange-50 dark:bg-orange-900/20 border-orange-300'}`}>
+                  <Medal className={`w-7 h-7 mx-auto ${i === 0 ? 'text-[#c9a227]' : i === 1 ? 'text-slate-400' : 'text-orange-400'}`} />
+                  <div className="font-extrabold text-sm truncate">{r.full_name}</div>
+                  <div className="font-black text-lg text-[#c9a227]">{r.points} {ar ? 'نقطة' : 'pts'}</div>
+                  <div className="text-[11px] text-slate-500">{r.rooms_completed} {ar ? 'غرفة' : 'rooms'}{r.avg_score !== null ? ` • ${ar ? 'متوسط' : 'avg'} ${r.avg_score}` : ''}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          {/* Ranked list with breakdown by event type */}
+          <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+            {ptsPageRows.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد نقاط بعد في هذه الفترة — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح' : 'No points yet in this period — points are awarded when a room is marked Ready after a passed inspection'}</div>}
+            {ptsPageRows.map((r, i) => {
+              const rank = (ptsPage - 1) * perPage + i + 1;
+              return (
+                <div key={r.employee_id} className={`flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900 ${rank === 1 ? 'border-amber-300' : ''}`}>
+                  <span className={`w-7 h-7 rounded-full flex items-center justify-center font-black text-sm shrink-0 ${rank === 1 ? 'bg-[#c9a227] text-slate-950' : rank === 2 ? 'bg-slate-300 text-slate-800' : rank === 3 ? 'bg-orange-300 text-slate-800' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>{rank}</span>
+                  {rank === 1 && <Star className="w-4 h-4 text-[#c9a227] shrink-0" />}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold truncate">{r.full_name}</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {Object.entries(r.breakdown).map(([k2, v]) => `${k2}: ${v > 0 ? '+' : ''}${v}`).join(' • ') || (ar ? 'لا توجد تفاصيل' : 'No breakdown')}
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-500 shrink-0">{r.rooms_completed} {ar ? 'غرفة' : 'rooms'}</span>
+                  <span className="text-[11px] text-slate-500 shrink-0">{ar ? 'متوسط' : 'avg'} {r.avg_score !== null ? r.avg_score : '—'}</span>
+                  <span className="font-black text-base text-[#c9a227] shrink-0">{r.points} {ar ? 'نقطة' : 'pts'}</span>
+                </div>
+              );
+            })}
+            {ptsPageRows.length > 0 && ptsPageRows.length < perPage && <div className="flex-1" />}
+          </div>
+          <div className="shrink-0 flex items-center justify-center gap-1 text-xs">
+            <button disabled={ptsPage <= 1} onClick={() => setPtsPage(ptsPage - 1)} className={btnGhost}>‹</button>
+            {Array.from({ length: ptsTotal }, (_, i) => i + 1).map((p) => (
+              <button key={p} onClick={() => setPtsPage(p)} className={`w-7 h-7 rounded-lg font-bold ${p === ptsPage ? 'bg-[#0d2a45] text-white' : 'border bg-white dark:bg-slate-900'}`}>{p}</button>
+            ))}
+            <button disabled={ptsPage >= ptsTotal} onClick={() => setPtsPage(ptsPage + 1)} className={btnGhost}>›</button>
+            <span className="text-slate-500 ms-2">{leader.length} {ar ? 'موظف في الترتيب' : 'employees ranked'}</span>
+          </div>
+          <div className="text-[11px] text-slate-500 shrink-0">
+            {ar ? 'النقاط تقدير فقط — لا تدخل في الراتب. الدفتر لا يُعدَّل: الترتيب مجموع فوق دفتر النقاط، لا رقم مخزّن.' : 'Points are recognition only — they do not enter salary. The ledger is append-only: the ranking is a SUM over the ledger, never a stored total.'}
           </div>
         </div>
       )}
