@@ -85,4 +85,5 @@ export type RouteKey =
   | 'admin'
   | 'channels'
   | 'notifications'
-  | 'my_devices';
+  | 'my_devices'
+  | 'myboard';
