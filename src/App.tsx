@@ -30,6 +30,7 @@ import { RolesPage } from './pages/RolesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ChannelsPage } from './pages/ChannelsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
+import { MyDevicesPage } from './pages/MyDevicesPage';
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 
 export default function App() {
@@ -46,7 +47,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -365,6 +366,7 @@ export default function App() {
       {activeRoute === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
+      {activeRoute === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
     </Layout>
   );
 }

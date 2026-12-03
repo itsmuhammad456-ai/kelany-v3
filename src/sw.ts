@@ -1,0 +1,89 @@
+/// <reference lib="webworker" />
+import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
+import { registerRoute } from 'workbox-routing';
+import { NetworkOnly } from 'workbox-strategies';
+
+/**
+ * Kelany custom service worker (vite-plugin-pwa `injectManifest`,
+ * srcDir 'src', filename 'sw.ts').
+ *
+ * - Precaches the app shell the build generates (injected into
+ *   `self.__WB_MANIFEST`); drops caches from older, incompatible
+ *   precache versions.
+ * - /api/ traffic is NEVER cached: every API request goes straight
+ *   to the network, so no mutating call is cached and no stale
+ *   financial data is ever served as fresh.
+ * - 'push' shows the notification (title / body / link from the
+ *   payload, tag = notification id so a re-send replaces instead of
+ *   stacking); 'notificationclick' focuses the open tab on that page
+ *   or opens a new window.
+ * - 'message' { type: 'SKIP_WAITING' } lets the page (virtual:pwa-
+ *   register, registerType autoUpdate) activate a waiting update.
+ */
+
+declare const self: ServiceWorkerGlobalScope;
+
+precacheAndRoute(self.__WB_MANIFEST);
+cleanupOutdatedCaches();
+
+registerRoute(({ url }) => url.pathname.startsWith('/api/'), new NetworkOnly());
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    void self.skipWaiting();
+  }
+});
+
+interface PushPayload {
+  title?: string;
+  body?: string;
+  /** Real payloads use `link` (test payload too); `url` is accepted as an alias. */
+  link?: string;
+  url?: string;
+  notificationId?: number | string;
+  id?: number | string;
+  tag?: string;
+}
+
+self.addEventListener('push', (event) => {
+  let data: PushPayload = {};
+  try {
+    data = event.data ? (event.data.json() as PushPayload) : {};
+  } catch {
+    data = { body: event.data?.text() || '' };
+  }
+  const title = data.title || 'كيلاني — إشعار جديد';
+  // One notification per id: a re-send replaces the old one instead
+  // of stacking identical rows on the phone.
+  const tag = String(data.tag ?? data.notificationId ?? data.id ?? 'kelany-notification');
+  const url = data.link || data.url || '/notifications';
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body: data.body || '',
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
+      tag,
+      data: { url }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = ((event.notification.data as { url?: string } | undefined)?.url || '/notifications');
+  const target = new URL(url, self.location.origin).href;
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      // Focus the tab already open on that page, if there is one…
+      for (const client of clients) {
+        if (client.url === target) {
+          await client.focus();
+          return;
+        }
+      }
+      // …otherwise open a new window on it.
+      await self.clients.openWindow(target);
+    })()
+  );
+});

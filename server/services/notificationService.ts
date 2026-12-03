@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { AuthUser } from '../middleware/auth.ts';
 import { broadcastNotification } from '../ws.ts';
+import { processPushOutbox } from './pushService.ts';
 
 /**
  * Notification service (notifications v2) — the ONE emit API other
@@ -170,9 +171,36 @@ export interface NotificationRow {
 }
 
 /**
- * Emit one notification per audience target. Returns the notification
- * ids (one per row written or refreshed).
+ * Enqueue one push_outbox row for a notification, inside the same
+ * (possibly outer) transaction as the notification write — if the
+ * business write rolls back, the outbox row rolls back with it.
+ * Guarded: if the push tables are missing (pre-038 DB), the bell
+ * notification still stands and push is silently skipped.
  */
+function enqueuePush(db: DatabaseSync, propertyId: number, notificationId: number): void {
+  try {
+    db.prepare('INSERT INTO push_outbox (property_id, notification_id) VALUES (?, ?)').run(
+      propertyId,
+      notificationId
+    );
+  } catch {
+    // Push is an add-on: never break the bell notification.
+  }
+}
+
+/**
+ * Schedule one non-blocking outbox drain per emit call (not per row).
+ * Disabled when KELANY_DISABLE_PUSH_DRAIN=1 (tests drain manually
+ * with a fake sender so the real web-push sender never races them).
+ */
+function schedulePushDrain(db: DatabaseSync): void {
+  if (process.env.KELANY_DISABLE_PUSH_DRAIN === '1') return;
+  setImmediate(() => {
+    processPushOutbox(db).catch((err) => {
+      console.error('[push] outbox drain failed:', err instanceof Error ? err.message : err);
+    });
+  });
+}
 export function emitNotification(db: DatabaseSync, params: EmitNotificationParams): number[] {
   const severity: NotificationSeverity =
     params.severity && SEVERITIES.includes(params.severity)
@@ -222,6 +250,7 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
         );
         const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(existing.id) as unknown as NotificationRow;
         broadcastNotification(params.propertyId, target, row as unknown as Record<string, unknown>);
+        enqueuePush(db, params.propertyId, existing.id);
         ids.push(existing.id);
         continue;
       }
@@ -263,9 +292,11 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
     const id = Number(res.lastInsertRowid);
     const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(id) as unknown as NotificationRow;
     broadcastNotification(params.propertyId, target, row as unknown as Record<string, unknown>);
+    enqueuePush(db, params.propertyId, id);
     ids.push(id);
   }
 
+  if (ids.length > 0) schedulePushDrain(db);
   return ids;
 }
 

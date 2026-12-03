@@ -36,7 +36,8 @@ import {
   Clock3,
   Globe,
   KeyRound,
-  HandCoins
+  HandCoins,
+  Smartphone
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -103,7 +104,8 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   settings: Settings,
   admin: Shield,
   channels: Globe,
-  notifications: Bell
+  notifications: Bell,
+  my_devices: Smartphone
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>
