@@ -15,6 +15,7 @@ import { expenseRouter } from './routes/expenseRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
 import { opsRouter } from './routes/operationsRoutes.ts';
 import { shiftRouter } from './routes/shiftRoutes.ts';
+import { assistantRouter } from './routes/assistantRoutes.ts';
 import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
@@ -47,6 +48,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   app.use('/api', containerAdminRouter);
   app.use('/api', opsRouter);
   app.use('/api', shiftRouter);
+  app.use('/api', assistantRouter);
 
   // Serve built frontend in production if dist/ exists
   const distDir = path.resolve('./dist');
