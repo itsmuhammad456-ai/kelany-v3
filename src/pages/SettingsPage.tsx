@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell, MapPin } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
@@ -87,6 +87,37 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
   const [wizard, setWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState(0);
 
+  // Geofence "capture my location" (HR modal, migration 039 track):
+  // fills the hotel coordinates from the manager's browser while he
+  // is physically at the hotel. Location is used once, never stored.
+  // Keys are the backend keys (hotel_latitude / hotel_longitude /
+  // hotel_geofence_radius_m) — see settingsService allowlist.
+  const [geoBusy, setGeoBusy] = useState(false);
+  const [geoMsg, setGeoMsg] = useState('');
+  const captureHotelLocation = () => {
+    if (!('geolocation' in navigator)) {
+      setGeoMsg(ar ? 'متصفحك لا يدعم تحديد الموقع.' : 'This browser does not support geolocation.');
+      return;
+    }
+    setGeoBusy(true);
+    setGeoMsg('');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        set('hotel_latitude', String(pos.coords.latitude.toFixed(6)));
+        set('hotel_longitude', String(pos.coords.longitude.toFixed(6)));
+        setGeoMsg(ar ? 'تم التقاط موقعك الحالي — راجع الإحداثيات ثم احفظ.' : 'Current location captured — review the coordinates, then save.');
+        setGeoBusy(false);
+      },
+      (err) => {
+        setGeoMsg(err.code === 1
+          ? (ar ? 'تم رفض إذن الموقع — فعّله من المتصفح وحاول مجددًا.' : 'Location permission denied — enable it in the browser and retry.')
+          : (ar ? 'تعذّر تحديد موقعك — حاول مجددًا.' : 'Could not determine your location — retry.'));
+        setGeoBusy(false);
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  };
+
   const load = async () => {
     setLoading(true);
     setError('');
@@ -123,7 +154,12 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         hr_advance_max_months: Number(s.hr_advance_max_months ?? 1), hr_advance_max_installments: Number(s.hr_advance_max_installments ?? 3),
         hr_advance_allow_multiple: s.hr_advance_allow_multiple === '1', hr_qr_token_days: Number(s.hr_qr_token_days ?? 90),
         hr_self_scan_enabled: s.hr_self_scan_enabled === '1', hr_scan_duplicate_window_minutes: Number(s.hr_scan_duplicate_window_minutes ?? 5),
-        hr_auto_checkout_time: s.hr_auto_checkout_time || '23:59', hr_buffet_settle_default: s.hr_buffet_settle_default || 'payroll'
+        hr_auto_checkout_time: s.hr_auto_checkout_time || '23:59', hr_buffet_settle_default: s.hr_buffet_settle_default || 'payroll',
+        // Geofence (migration 039 track) — hotel coordinates + radius
+        // checked at check-in/out moment only; salary-visibility toggle.
+        hotel_latitude: s.hotel_latitude ?? '', hotel_longitude: s.hotel_longitude ?? '',
+        hotel_geofence_radius_m: Number(s.hotel_geofence_radius_m ?? 150),
+        hr_employee_sees_own_salary: s.hr_employee_sees_own_salary !== '0'
       }
     }[section] || {};
     setForm(base);
@@ -196,6 +232,11 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 5));
       settings.hr_auto_checkout_time = String(form.hr_auto_checkout_time || '23:59');
       settings.hr_buffet_settle_default = String(form.hr_buffet_settle_default || 'payroll');
+      // Geofence + own-salary visibility (migration 039 track).
+      settings.hotel_latitude = String(form.hotel_latitude ?? '');
+      settings.hotel_longitude = String(form.hotel_longitude ?? '');
+      settings.hotel_geofence_radius_m = String(Number(form.hotel_geofence_radius_m ?? 150));
+      settings.hr_employee_sees_own_salary = form.hr_employee_sees_own_salary ? '1' : '0';
     } else {
       for (const [k, v] of Object.entries(form)) body[k] = v;
     }
@@ -422,6 +463,11 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
           {row(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', s.hr_auto_checkout_time || '23:59')}
           {row(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (s.hr_buffet_settle_default || 'payroll') === 'payroll' ? (ar ? 'تُخصم من الراتب' : 'Deduct from salary') : (ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'))}
+          <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h3>
+          <p className="text-[11px] text-slate-500 mb-1">{ar ? 'يُفحص موقع الموظف لحظة تسجيل الحضور/الانصراف فقط — لا تتبع مستمر، ولا يُخزَّن الموقع. إن لم تُضبط الإحداثيات يرفض التسجيل برسالة واضحة.' : 'The employee location is checked only at the check-in/out moment — no continuous tracking, and the location is never stored. Without coordinates, check-in is refused with a clear message.'}</p>
+          {row(ar ? 'إحداثيات الفندق' : 'Hotel coordinates', (s.hotel_latitude ?? '') !== '' && (s.hotel_longitude ?? '') !== '' ? `${s.hotel_latitude}، ${s.hotel_longitude}` : (ar ? 'غير مضبوطة بعد' : 'Not configured yet'))}
+          {row(ar ? 'نصف قطر نطاق الحضور' : 'Attendance radius', `${Number(s.hotel_geofence_radius_m ?? 150)} ${ar ? 'متر' : 'm'}`)}
+          {row(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', boolBadge(s.hr_employee_sees_own_salary !== '0'))}
           {onNavigate && <button onClick={() => onNavigate('hr')} className="btn-secondary mt-3 !text-xs">{ar ? 'فتح لوحة الموارد البشرية' : 'Open HR dashboard'}</button>}
         </div>
       )}
@@ -547,6 +593,18 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                       <option value="cash">{ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'}</option>
                     </select>
                   ))}
+                <h4 className="font-extrabold text-sm pt-2">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h4>
+                <p className="text-[11px] text-slate-500 -mt-1">{ar ? 'يُفحص موقع الموظف لحظة التسجيل فقط — لا تتبع مستمر. اضغط «التقط موقعي» وأنت داخل الفندق لملء الإحداثيات تلقائياً.' : 'Checked only at the check-in/out moment — no continuous tracking. Tap “Capture my location” while inside the hotel to fill the coordinates automatically.'}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'خط العرض (Latitude)' : 'Latitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_latitude ?? '')} onChange={(e) => set('hotel_latitude', e.target.value)} placeholder="30.0444" dir="ltr" />)}
+                  {field(ar ? 'خط الطول (Longitude)' : 'Longitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_longitude ?? '')} onChange={(e) => set('hotel_longitude', e.target.value)} placeholder="31.2357" dir="ltr" />)}
+                </div>
+                {field(ar ? 'نصف قطر نطاق الحضور (متر)' : 'Attendance radius (m)', <input type="number" min={10} max={5000} className={inputCls} value={Number(form.hotel_geofence_radius_m ?? 150)} onChange={(e) => set('hotel_geofence_radius_m', Number(e.target.value))} />)}
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={captureHotelLocation} disabled={geoBusy} className="btn-secondary !py-1.5 !px-3 !text-xs flex items-center gap-1"><MapPin className="w-3.5 h-3.5" />{geoBusy ? '…' : (ar ? 'التقط موقعي الحالي' : 'Capture my current location')}</button>
+                  {geoMsg && <span className="text-[11px] text-slate-500">{geoMsg}</span>}
+                </div>
+                {checkField(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', ar ? 'ظاهر افتراضياً — يرى الموظف مرتبه ومسيره فقط، لا مرتبات زملائه. إيقافه يعرض «المرتب مخفي بقرار الإدارة» في لوحته.' : 'Visible by default — the employee sees only his own salary and payslip, never colleagues’. Off shows “Salary hidden by management decision” on his board.', 'hr_employee_sees_own_salary')}
                 </div>
                 {checkField(ar ? 'تفعيل الإضافي (أوفر تايم)' : 'Enable overtime', ar ? 'متوقف افتراضياً — يُدفع فقط عند التفعيل، ولساعات الخروج المسجلة فقط (لا خروج تلقائي).' : 'Off by default — paid only when enabled, and only for recorded check-outs (never auto-closed).', 'hr_overtime_enabled')}
                 {checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
