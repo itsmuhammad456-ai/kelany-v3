@@ -7,6 +7,9 @@ import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } f
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
 import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
+import { executeAdvanceApproval, rejectAdvance } from './advanceService.ts';
+import { executeLeaveApproval, rejectLeave } from './leaveService.ts';
+import { executePayrollRunApproval, rejectRun } from './payrollRunService.ts';
 import { cancelStay } from './reservationService.ts';
 import { createFbOrder } from './fbOrderService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -114,7 +117,13 @@ export function createApprovalRequest(
       ? 'EXCHANGE_AWAITING_APPROVAL'
       : params.operationType === 'EXPENSE_PAYMENT'
         ? 'EXPENSE_AWAITING_APPROVAL'
-        : 'APPROVAL_PENDING';
+        : params.operationType === 'SALARY_ADVANCE'
+          ? 'ADVANCE_REQUESTED'
+          : params.operationType === 'PAYROLL_RUN'
+            ? 'PAYROLL_AWAITING_APPROVAL'
+            : params.operationType === 'LEAVE_REQUEST'
+              ? 'LEAVE_REQUESTED'
+              : 'APPROVAL_PENDING';
   emitNotification(db, {
     propertyId: params.propertyId,
     type: pendingType,
@@ -293,6 +302,51 @@ export function decideApprovalRequest(
         messageAr: `تم رفض القيد اليدوي ${je?.entry_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — بقي مسودة ولم يُرحَّل — السبب: ${rejectReason}`,
         reason: rejectReason,
         after: { status: 'DRAFT', amount: reqRow.amount }
+      });
+    } else if (reqRow.entity_type === 'EMPLOYEE_ADVANCE') {
+      const adv = db
+        .prepare('SELECT voucher_number FROM employee_advances WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { voucher_number: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'ADVANCE_REJECTED',
+        entityType: 'EMPLOYEE_ADVANCE',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: adv?.voucher_number || '',
+        messageAr: `تم رفض سلفة ${adv?.voucher_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — لم يتحرك مال — السبب: ${rejectReason}`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
+      });
+    } else if (reqRow.entity_type === 'PAYROLL_RUN') {
+      const run = db
+        .prepare('SELECT voucher_number, period_month FROM payroll_runs WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { voucher_number: string; period_month: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'PAYROLL_RUN_REJECTED',
+        entityType: 'PAYROLL_RUN',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: run?.voucher_number || '',
+        messageAr: `تم رفض مسير رواتب شهر ${run?.period_month || ''} (${run?.voucher_number || ''}) — السبب: ${rejectReason} — يمكن تصحيحه وإعادة إرساله`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
+      });
+    } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'LEAVE_REJECTED',
+        entityType: 'LEAVE_REQUEST',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: '',
+        messageAr: `تم رفض طلب الإجازة — السبب: ${rejectReason}`,
+        reason: rejectReason,
+        after: { status: 'REJECTED' }
       });
     }
 
@@ -483,6 +537,47 @@ export function decideApprovalRequest(
       reason: params.reason || '',
       after: { status: 'POSTED', amount: reqRow.amount, journalEntryId: exec.journalEntryId }
     });
+  } else if (reqRow.operation_type === 'SALARY_ADVANCE') {
+    const exec = executionResult as { advanceId?: number; voucherNumber?: string };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'ADVANCE_APPROVED',
+      entityType: 'EMPLOYEE_ADVANCE',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: exec.voucherNumber || '',
+      messageAr: `تم اعتماد سلفة ${exec.voucherNumber || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — بانتظار الصرف (لا يتحرك مال عند الاعتماد)`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: reqRow.amount }
+    });
+  } else if (reqRow.operation_type === 'PAYROLL_RUN') {
+    const exec = executionResult as { journalEntryId?: number | null; journalNumber?: string | null };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'PAYROLL_RUN_APPROVED',
+      entityType: 'PAYROLL_RUN',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: (payload.voucherNumber as string) || '',
+      messageAr: `تم اعتماد مسير الرواتب ${(payload.voucherNumber as string) || ''} بقيمة صافي ${reqRow.amount} ${reqRow.currency}${exec.journalNumber ? ` — قيد الاستحقاق ${exec.journalNumber}` : ''}`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: reqRow.amount, journalEntryId: exec.journalEntryId }
+    });
+  } else if (reqRow.operation_type === 'LEAVE_REQUEST') {
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'LEAVE_APPROVED',
+      entityType: 'LEAVE_REQUEST',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: '',
+      messageAr: `تم اعتماد طلب الإجازة — ${reqRow.reason}`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED' }
+    });
   }
   // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
   // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
@@ -511,7 +606,7 @@ export function decideApprovalRequest(
 
 function handleRejectionSideEffects(
   db: DatabaseSync,
-  reqRow: { entity_type: string; entity_id: string },
+  reqRow: { property_id: number; entity_type: string; entity_id: string },
   user: AuthUser,
   reason: string
 ) {
@@ -539,6 +634,16 @@ function handleRejectionSideEffects(
        SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, updated_at = datetime('now')
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
     ).run(reason, user.id, Number(reqRow.entity_id));
+  } else if (reqRow.entity_type === 'EMPLOYEE_ADVANCE') {
+    // HR: a rejected advance stays REJECTED with the reason — no money
+    // ever moved (disbursement is a separate step after approval).
+    rejectAdvance(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+  } else if (reqRow.entity_type === 'PAYROLL_RUN') {
+    // HR: rejection is NOT terminal — the run goes back to REJECTED
+    // so it can be corrected, reopened to DRAFT and re-submitted.
+    rejectRun(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+  } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
+    rejectLeave(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   }
 }
 
@@ -998,6 +1103,24 @@ function executeApprovedOperation(
       discountAmount: reqRow.amount,
       requestedBy: reqRow.requested_by
     };
+  }
+
+  // HR track — approval executors (same shape as EXPENSE: the
+  // executor is the ONLY place the state change / journal happens,
+  // and decideApprovalRequest already enforced SoD + role).
+  if (reqRow.operation_type === 'SALARY_ADVANCE') {
+    const exec = executeAdvanceApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    return { advanceId: exec.advanceId, voucherNumber: exec.voucherNumber };
+  }
+
+  if (reqRow.operation_type === 'PAYROLL_RUN') {
+    const exec = executePayrollRunApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    return { runId: Number(reqRow.entity_id), journalEntryId: exec.journalEntryId, journalNumber: exec.journalNumber };
+  }
+
+  if (reqRow.operation_type === 'LEAVE_REQUEST') {
+    const exec = executeLeaveApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    return { leaveId: exec.leaveId };
   }
 
   return { approved: true };
