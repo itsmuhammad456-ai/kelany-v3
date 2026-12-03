@@ -263,7 +263,7 @@ export function createEmployee(
     .prepare('SELECT id FROM employees WHERE property_id = ? AND employee_code = ?')
     .get(propertyId, code) as { id: number } | undefined;
   if (dup) throw hrError('EMPLOYEE_CODE_DUPLICATE', `كود الموظف ${code} مستخدم بالفعل`, 409);
-  const userId = input.userId === undefined || input.userId === null || input.userId === '' ? null : Number(input.userId);
+  const userId = input.userId === undefined || input.userId === null ? null : Number(input.userId);
   assertUserLinkFree(db, propertyId, userId);
   const allowances = parseAllowances(JSON.stringify(input.allowances || []));
   const hireDate = input.hireDate || formatDateISO();
@@ -315,7 +315,7 @@ export function updateEmployee(
 ): EmployeeRow {
   const before = getEmployeeOrThrow(db, propertyId, employeeId);
   if (input.userId !== undefined) {
-    const userId = input.userId === null || input.userId === '' ? null : Number(input.userId);
+    const userId = input.userId === null ? null : Number(input.userId);
     assertUserLinkFree(db, propertyId, userId, employeeId);
   }
   const nextBase = input.baseSalary !== undefined ? roundMoney(Number(input.baseSalary)) : before.base_salary;
@@ -341,7 +341,7 @@ export function updateEmployee(
     input.nationalId !== undefined ? String(input.nationalId) : before.national_id,
     nextAllowancesJson,
     salaryChanged ? effectiveFrom : before.salary_effective_from,
-    input.userId !== undefined ? (input.userId === null || input.userId === '' ? null : Number(input.userId)) : before.user_id,
+    input.userId !== undefined ? (input.userId === null ? null : Number(input.userId)) : before.user_id,
     input.defaultContainerId !== undefined ? (input.defaultContainerId ? Number(input.defaultContainerId) : null) : before.default_container_id,
     employeeId, propertyId
   );
@@ -509,7 +509,13 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
   const base = roundMoney(input.baseSalary);
   const allowances = roundMoney(input.allowances);
   const dailyRate = roundMoney(base / s.workdaysPerMonth);
-  const absencePerDay = s.absencePerDay ?? dailyRate;
+  // Absence uses the UNROUNDED daily rate: a rounded daily × absent
+  // days can overshoot the base (9500/30 → 316.67 × 30 = 9500.1, so a
+  // fully-absent month came out gross −0.1) or leave a phantom 0.1
+  // (8500/30 → 283.33 × 30 = 8499.9). Rounding happens once, on the
+  // deduction itself, so a fully-absent month deducts exactly the base.
+  // An explicit per-day setting (already a money amount) is used as-is.
+  const absencePerDay = s.absencePerDay ?? base / s.workdaysPerMonth;
   const absenceDeduction = roundMoney(input.absentDays * absencePerDay);
   const lateMinutes = input.lateDays.reduce((sum, d) => sum + Math.max(0, d.minutes), 0);
   let lateDeduction = 0;
@@ -523,7 +529,10 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
     lateDeduction = roundMoney(lateDeduction + Math.min(dayAmount, s.lateMaxPerDay));
   }
   const overtimeAmount = s.overtimeEnabled ? roundMoney(input.overtimeHours * s.overtimeRatePerHour) : 0;
-  const gross = roundMoney(base + allowances + overtimeAmount - absenceDeduction - lateDeduction);
+  // Gross never goes below 0: deductions (absence + late) cannot exceed
+  // earnings — otherwise the gross = net + advance + buffet identity
+  // breaks and the approve guard rightly refuses the run.
+  const gross = roundMoney(Math.max(0, base + allowances + overtimeAmount - absenceDeduction - lateDeduction));
   // Deduction order is fixed: advance first, then buffet; net never < 0.
   const advanceInstallment = roundMoney(Math.min(Math.max(0, input.advanceInstallment), Math.max(0, gross)));
   const afterAdvance = roundMoney(gross - advanceInstallment);
