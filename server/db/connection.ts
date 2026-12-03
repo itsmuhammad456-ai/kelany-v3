@@ -6,6 +6,18 @@ export interface Migration {
   id: string;
   name: string;
   up: (db: DatabaseSync) => void;
+  /**
+   * Set when `up()` rebuilds tables (CREATE *_new + copy + DROP +
+   * RENAME), the documented SQLite procedure for ALTER-ing a CHECK.
+   * `PRAGMA foreign_keys` is a no-op INSIDE a transaction, and
+   * runMigrations wraps every migration in one — so a rebuild that
+   * toggles the pragma inside `up()` never actually disables FK
+   * enforcement, and DROP-ing a parent table with live child rows
+   * fails with `FOREIGN KEY constraint failed` (migration 040 on a
+   * real DB). When this flag is set, runMigrations disables FK
+   * enforcement OUTSIDE the transaction and restores it afterwards.
+   */
+  needsForeignKeysOff?: boolean;
 }
 
 let activeDb: DatabaseSync | null = null;
@@ -132,13 +144,23 @@ export function runMigrations(db: DatabaseSync, migrations: Migration[]): string
 
   for (const migration of migrations) {
     if (appliedSet.has(migration.id)) continue;
-    withTransaction(db, () => {
-      migration.up(db);
-      db.prepare('INSERT INTO schema_migrations (id, name) VALUES (?, ?)').run(
-        migration.id,
-        migration.name
-      );
-    });
+    // Table rebuilds need FK enforcement OFF, but PRAGMA foreign_keys
+    // is a no-op inside a transaction — so it must be toggled OUTSIDE
+    // the withTransaction() below. Restored in `finally`, even on
+    // failure, so the connection never stays with FK enforcement off.
+    const fkOff = migration.needsForeignKeysOff === true;
+    if (fkOff) db.exec('PRAGMA foreign_keys=OFF');
+    try {
+      withTransaction(db, () => {
+        migration.up(db);
+        db.prepare('INSERT INTO schema_migrations (id, name) VALUES (?, ?)').run(
+          migration.id,
+          migration.name
+        );
+      });
+    } finally {
+      if (fkOff) db.exec('PRAGMA foreign_keys=ON');
+    }
     newlyApplied.push(migration.id);
   }
 

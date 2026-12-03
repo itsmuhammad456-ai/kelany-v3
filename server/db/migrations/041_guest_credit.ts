@@ -27,6 +27,11 @@ import type { Migration } from '../connection.ts';
 export const migration041: Migration = {
   id: '041',
   name: 'guest_credit',
+  // The laundry/tour CHECK rebuilds below need FK enforcement OFF.
+  // The pragma is toggled OUTSIDE the transaction by runMigrations —
+  // toggling it inside up() is a no-op (same failure as 040 on a
+  // real DB with live laundry rows).
+  needsForeignKeysOff: true,
   up: (db) => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS guest_credit_transactions (
@@ -78,15 +83,11 @@ export const migration041: Migration = {
       );
       if (widened === row.sql) continue;
       const newSql = widened.replace(`CREATE TABLE ${table}`, `CREATE TABLE ${table}_new`);
-      db.exec('PRAGMA foreign_keys=OFF');
-      try {
-        db.exec(newSql);
-        db.exec(`INSERT INTO ${table}_new SELECT * FROM ${table}`);
-        db.exec(`DROP TABLE ${table}`);
-        db.exec(`ALTER TABLE ${table}_new RENAME TO ${table}`);
-      } finally {
-        db.exec('PRAGMA foreign_keys=ON');
-      }
+      // No PRAGMA toggle here — no-op inside the transaction (see 040).
+      db.exec(newSql);
+      db.exec(`INSERT INTO ${table}_new SELECT * FROM ${table}`);
+      db.exec(`DROP TABLE ${table}`);
+      db.exec(`ALTER TABLE ${table}_new RENAME TO ${table}`);
     }
 
     // GL account 2304 (free — 2301 is guest deposits, 2302 salaries
