@@ -92,17 +92,33 @@ function parseYymmdd(raw: string, isDob: boolean, now = new Date()): { iso: stri
 }
 
 function parseName(nameField: string): { surname: string; givenNames: string } {
-  // Surname = before the first '<<'; given names = after it, cut at the
-  // next '<<' — everything after that is filler. (OCR often turns trailing
-  // filler '<' into letters like 'C'; those sit after a '<<' run, so this
-  // cut removes them. A real given name never contains '<<'.)
+  // Surname = before the first '<<'; given names = EVERYTHING after it.
+  // (An earlier version cut the given names at the next '<<', which
+  // dropped every given name after the first — "AHMED<<MOHAMED" became
+  // just "AHMED". Per ICAO the separator inside given names is a single
+  // '<', but OCR/synthetic MRZ regularly uses '<<' there too.)
+  // Trailing filler is a LONG run of '<' — and Tesseract often reads
+  // that filler as letters ("AHMED<<<<<<<<<<" -> "AHMED CCCCCC"). So a
+  // name token is kept only when the filler run before it is SHORT
+  // (1-2 chars: the real separator); a token after a run of 3+ fillers
+  // is padding garbage — drop it and everything after it.
+  // '?' is Tesseract's placeholder for a glyph it could not place in the
+  // MRZ alphabet — it is NEVER part of a name: a '?' run counts as filler
+  // (a lone '?' inside a name becomes a space, per the same rule).
   const sep = nameField.indexOf('<<');
   const surnameRaw = sep >= 0 ? nameField.slice(0, sep) : nameField;
-  let givenRaw = sep >= 0 ? nameField.slice(sep + 2) : '';
-  const fillerAt = givenRaw.indexOf('<<');
-  if (fillerAt >= 0) givenRaw = givenRaw.slice(0, fillerAt);
-  const clean = (s: string) => s.replace(/</g, ' ').replace(/\s+/g, ' ').trim();
-  return { surname: clean(surnameRaw), givenNames: clean(givenRaw) };
+  const givenRaw = sep >= 0 ? nameField.slice(sep + 2) : '';
+  const clean = (s: string) => s.replace(/[<?]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const givenParts: string[] = [];
+  // Split on filler runs, keeping the run lengths: [token, run, token, ...]
+  const segments = givenRaw.split(/([<?]+)/);
+  for (let i = 0; i < segments.length; i += 2) {
+    const token = segments[i];
+    if (!token) continue;
+    if (i > 0 && (segments[i - 1]?.length ?? 0) >= 3) break; // filler territory: stop
+    givenParts.push(clean(token));
+  }
+  return { surname: clean(surnameRaw), givenNames: givenParts.join(' ') };
 }
 
 /**
@@ -242,6 +258,7 @@ function tryParse(rawLines: string[], format: MrzFormat, now: Date): RawParse | 
  */
 function normaliseLine(line: string): string {
   return line
+    .replace(/[\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\uFEFF]/g, '') // bidi marks: a leading U+200F would otherwise become a '?' at position 0
     .toUpperCase()
     .replace(/\s+/g, '')
     .replace(/[^A-Z0-9<?]/g, '?');
