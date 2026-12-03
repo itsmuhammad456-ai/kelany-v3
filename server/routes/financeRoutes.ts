@@ -22,6 +22,16 @@ import {
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
+import {
+  APPROVAL_DIRECTION_SQL,
+  APPROVAL_SOURCE_SQL,
+  correctPaymentMethod,
+  displayKeyFor,
+  getApprovalDetail,
+  isManagerRole,
+  reverseApproval,
+  translateMethodFilter
+} from '../services/approvalDetailService.ts';
 import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
 import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import {
@@ -845,28 +855,140 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
 });
 
 // ===== APPROVAL CENTER =====
+// List filters (§7.3 + §7.5): status / direction / method / source /
+// from / to / employee_ids — all optional and backwards compatible
+// (no params = the old behaviour, except the §7.5 visibility rule:
+// a non-manager only ever sees their own requests, and any
+// employee_ids they send is silently ignored).
 financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
+  const isManager = isManagerRole(req.user!);
   const status = req.query.status ? String(req.query.status) : '';
+  const direction = req.query.direction ? String(req.query.direction).toUpperCase() : '';
+  const method = req.query.method ? String(req.query.method).toUpperCase() : '';
+  const source = req.query.source ? String(req.query.source) : '';
+  const from = req.query.from ? String(req.query.from) : '';
+  const to = req.query.to ? String(req.query.to) : '';
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if ((from && !dateRe.test(from)) || (to && !dateRe.test(to))) {
+    res.status(400).json({ error: 'INVALID_DATE', message: 'from/to يجب أن يكونا تاريخًا بصيغة YYYY-MM-DD' });
+    return;
+  }
+  if (direction && !['INBOUND', 'OUTBOUND'].includes(direction)) {
+    res.status(400).json({ error: 'INVALID_DIRECTION', message: 'direction يجب أن يكون INBOUND أو OUTBOUND' });
+    return;
+  }
+  if (source && !['bookings', 'buffet', 'laundry', 'tours', 'manual', 'transfer'].includes(source)) {
+    res.status(400).json({ error: 'INVALID_SOURCE', message: 'source غير معروف' });
+    return;
+  }
+  const employeeIds = String(req.query.employee_ids || '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0);
+
+  const where: string[] = ['ar.property_id = ?'];
+  const params: Array<string | number> = [pid];
+  if (status) {
+    where.push('ar.status = ?');
+    params.push(status);
+  }
+  if (direction) {
+    where.push(`${APPROVAL_DIRECTION_SQL} = ?`);
+    params.push(direction);
+  }
+  if (method) {
+    // §8: the filter accepts DISPLAY keys — INSTAPAY = WALLET method +
+    // INSTAPAY-kind container (there is no INSTAPAY payment_method).
+    const translated = translateMethodFilter(method);
+    where.push('ar.payment_method = ?');
+    params.push(translated.method);
+    if (translated.containerKind) {
+      where.push('cc.kind = ?');
+      params.push(translated.containerKind);
+    }
+  }
+  if (source) {
+    where.push(`${APPROVAL_SOURCE_SQL} = ?`);
+    params.push(source);
+  }
+  if (from) {
+    where.push('date(ar.requested_at) >= ?');
+    params.push(from);
+  }
+  if (to) {
+    where.push('date(ar.requested_at) <= ?');
+    params.push(to);
+  }
+  if (!isManager) {
+    // §7.5: forced to self; any employee_ids sent is ignored.
+    where.push('ar.requested_by = ?');
+    params.push(req.user!.id);
+  } else if (employeeIds.length > 0) {
+    where.push(`ar.requested_by IN (${employeeIds.map(() => '?').join(',')})`);
+    params.push(...employeeIds);
+  }
+
   const rows = db
     .prepare(
       `SELECT ar.*, u1.full_name AS requester_name, u1.username AS requester_username,
-              u2.full_name AS decider_name, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
-              bk.booking_number, cb.name_ar AS cash_box_name_ar
+              u2.full_name AS decider_name, u3.full_name AS reversed_by_name,
+              g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
+              bk.booking_number, cb.name_ar AS cash_box_name_ar, cc.kind AS container_kind,
+              ${APPROVAL_SOURCE_SQL} AS source, ${APPROVAL_DIRECTION_SQL} AS direction
        FROM approval_requests ar
        JOIN users u1 ON u1.id = ar.requested_by
        LEFT JOIN users u2 ON u2.id = ar.final_decision_by
+       LEFT JOIN users u3 ON u3.id = ar.reversed_by
        LEFT JOIN guests g ON g.id = ar.guest_id
        LEFT JOIN bookings bk ON bk.id = ar.booking_id
        LEFT JOIN cash_boxes cb ON cb.id = ar.cash_box_id
-       WHERE ar.property_id = ? AND (? = '' OR ar.status = ?)
+       LEFT JOIN payments p ON p.id = CAST(ar.entity_id AS INTEGER) AND ar.entity_type = 'PAYMENT'
+       LEFT JOIN cash_containers cc ON cc.id = p.container_id
+       WHERE ${where.join(' AND ')}
        ORDER BY CASE WHEN ar.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, ar.requested_at DESC LIMIT 150`
     )
-    .all(pid, status, status) as Array<{ id: number }>;
+    .all(...params) as Array<{ id: number; status: string; amount: number; payment_method: string; container_kind: string | null }>;
+
+  // One query for the page's latest corrections (§8: last_correction in
+  // list rows too) — never one query per row.
+  const corrections = new Map<number, { from_method: string; to_method: string; corrected_by_name: string; corrected_at: string; reason?: string }>();
+  if (rows.length > 0) {
+    const corrRows = db
+      .prepare(
+        `SELECT al.entity_id, al.after_json, al.created_at, al.username, al.reason AS audit_reason, u.full_name AS user_full_name FROM audit_logs al
+         LEFT JOIN users u ON u.id = al.user_id
+         WHERE al.property_id = ? AND al.action = 'PAYMENT_METHOD_CORRECTED' AND al.entity_type = 'APPROVAL_REQUEST'
+           AND CAST(al.entity_id AS INTEGER) IN (${rows.map(() => '?').join(',')})
+         ORDER BY al.id DESC`
+      )
+      .all(pid, ...rows.map((r) => r.id)) as Array<{ entity_id: string; after_json: string; created_at: string; username: string; audit_reason: string | null; user_full_name: string | null }>;
+    for (const c of corrRows) {
+      const id = Number(c.entity_id);
+      if (corrections.has(id)) continue; // ORDER BY id DESC → first row is the latest
+      try {
+        const after = JSON.parse(c.after_json || '{}') as Record<string, unknown>;
+        corrections.set(id, {
+          from_method: String(after.fromMethod || ''),
+          to_method: String(after.toMethod || ''),
+          corrected_by_name: c.user_full_name || c.username || '',
+          corrected_at: c.created_at,
+          reason: c.audit_reason || undefined
+        });
+      } catch {
+        // ignore a malformed audit row — the list still renders
+      }
+    }
+  }
 
   const enriched = rows.map((r) => ({
     ...r,
+    // §8: reversed_amount is the request amount once it is REVERSED;
+    // method_display resolves WALLET + INSTAPAY-kind to INSTAPAY.
+    reversed_amount: r.status === 'REVERSED' ? r.amount : undefined,
+    method_display: displayKeyFor(r.payment_method, r.container_kind ?? null),
+    last_correction: corrections.get(r.id),
     decisions: db
       .prepare(
         `SELECT ad.*, u.full_name AS decider_name FROM approval_decisions ad
@@ -875,6 +997,45 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
       .all(r.id)
   }));
   res.json({ approvals: enriched });
+});
+
+// Employee picker source (§7.5): every active user. Permission is
+// approvals.view; the visibility rule itself is enforced on the list
+// and detail endpoints, not here.
+financeRouter.get('/approvals/requesters', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT u.id, u.full_name AS name, u.username, r.code AS role_code
+       FROM users u JOIN roles r ON r.id = u.role_id
+       WHERE u.property_id = ? AND u.is_active = 1 ORDER BY u.full_name ASC`
+    )
+    .all(req.user!.propertyId) as Array<{ id: number; name: string; username: string; role_code: string }>;
+  res.json({ requesters: rows });
+});
+
+// Full detail for one approval (§3). Never 500 on a resolvable
+// request: an unresolvable kind returns GENERIC + unresolved_note.
+financeRouter.get('/approvals/:id/detail', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const out = getApprovalDetail(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  res.json(out);
+});
+
+// Correct the payment method (§7.1) — manager only.
+financeRouter.post('/approvals/:id/correct-method', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const out = correctPaymentMethod(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).payment_method, (req.body || {}).reason);
+    return { body: out };
+  });
+});
+
+// Reverse an executed approval (§7.2) — manager only, reason ≥ 10 chars.
+financeRouter.post('/approvals/:id/reverse', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const out = reverseApproval(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason);
+    return { body: out };
+  });
 });
 
 financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
