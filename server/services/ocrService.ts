@@ -13,7 +13,7 @@
 //   stores no row). Nothing like `OCR_ENGINE_FALLBACK:` is ever stored.
 import fs from 'node:fs';
 import { parseMrz, detectMrzLines, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
-import { extractEgyptianIdFields, normalizeArabicDigits, type EgyptianIdParse } from './egyptianId.ts';
+import { extractEgyptianIdFields, normalizeArabicDigits, stripBidiMarks, type EgyptianIdParse } from './egyptianId.ts';
 import { preprocessImage, cropMrzBand, PreprocessError } from './ocrPreprocess.ts';
 import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
 import { pickLanguageSet, type LanguageSetId } from './ocrLanguages.ts';
@@ -108,8 +108,10 @@ export function parseArabicOrEnglishIdText(
 ): OcrExtractionResult {
   // Normalise digits across the WHOLE text before line-splitting (the old
   // code only normalised inside two regexes, so the key-value loop still
-  // saw Eastern Arabic digits).
-  const clean = normalizeArabicDigits(rawText.replace(/\r/g, '\n')).trim();
+  // saw Eastern Arabic digits). Bidi marks are stripped too: Tesseract
+  // emits a leading U+200F on RTL lines, which breaks ^-anchored label
+  // matching ("الاسم: ..." never matched) — see G4.
+  const clean = stripBidiMarks(normalizeArabicDigits(rawText.replace(/\r/g, '\n'))).trim();
   const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
   const now = opts.now || new Date();
   const avg = Math.max(0, Math.min(100, avgConfidence || 0));
@@ -251,6 +253,14 @@ export function parseArabicOrEnglishIdText(
       nameHeuristic = true;
     }
   }
+
+  // G3 defence in depth: a '?' placeholder (Tesseract's "unplaced glyph"
+  // marker, which the MRZ path maps unknown characters to) must never
+  // survive into a stored name — the MRZ parser already strips it, but
+  // a visual-zone name can carry one too. Replace with a space.
+  const sanitizeName = (s: string): string => s.replace(/\?+/g, ' ').replace(/\s+/g, ' ').trim();
+  fullName = sanitizeName(fullName);
+  fullNameAr = sanitizeName(fullNameAr);
 
   const docType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER' = isPassportText
     ? 'PASSPORT'
