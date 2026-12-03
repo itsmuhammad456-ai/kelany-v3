@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Search,
   Bell,
+  MessageCircle,
   Sun,
   Moon,
   Languages,
@@ -48,6 +49,8 @@ import {
   severityMeta,
   useNotifications
 } from '../lib/notifications';
+import { getAnomalyFlags } from '../lib/assistant';
+import { AssistantPanel } from './AssistantPanel';
 
 interface LayoutProps {
   lang: Lang;
@@ -128,6 +131,29 @@ export const Layout: React.FC<LayoutProps> = ({
   const [searchQ, setSearchQ] = useState('');
   const [searchResults, setSearchResults] = useState<Array<{ type: string; id: number; title: string; subtitle: string; route: string }>>([]);
   const [notifOpen, setNotifOpen] = useState(false);
+  // «مساعد كيلاني» — popup chat window (NOT a drawer). Open state is
+  // persisted in localStorage, DEFAULT CLOSED — the assistant never
+  // imposes itself on entry.
+  const [assistantOpen, setAssistantOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('kelany_assistant_open') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [hasAnomalyFlags, setHasAnomalyFlags] = useState(false);
+
+  const toggleAssistant = () => {
+    setAssistantOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('kelany_assistant_open', next ? '1' : '0');
+      } catch {
+        // persistence is a nicety; the toggle still works
+      }
+      return next;
+    });
+  };
   // The bell reads the shared notifications store (live over WS) —
   // it no longer reloads only when the user navigates.
   const { list: notifications, unreadCount } = useNotifications();
@@ -161,6 +187,28 @@ export const Layout: React.FC<LayoutProps> = ({
   useEffect(() => {
     notificationsStore.resync();
   }, []);
+
+  // Gold dot on the assistant button only when something is
+  // attention-worthy. Fetch on mount only, and only for roles that may
+  // see anomaly flags (reports.view or approvals.view). A 403 (or any
+  // failure) means no dot and no error shown — silent by design.
+  useEffect(() => {
+    const perms = user.permissions || [];
+    if (!perms.includes('reports.view') && !perms.includes('approvals.view')) return;
+    let cancelled = false;
+    getAnomalyFlags()
+      .then((data) => {
+        if (!cancelled) setHasAnomalyFlags((data.flags || []).length > 0);
+      })
+      .catch(() => {
+        // silent — no dot, no error
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
 
   useEffect(() => {
     loadFx();
@@ -349,6 +397,23 @@ export const Layout: React.FC<LayoutProps> = ({
             {dark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
           </button>
 
+          {/* «مساعد كيلاني» — chat popup button, next to the bell, same style.
+              Gold dot only when anomaly flags say something is
+              attention-worthy. */}
+          <button
+            onClick={toggleAssistant}
+            className="p-2 rounded-lg border border-white/25 hover:bg-white/10 relative text-white"
+            title={lang === 'ar' ? 'مساعد كيلاني' : 'Kelany Assistant'}
+            aria-label={lang === 'ar' ? 'مساعد كيلاني' : 'Kelany Assistant'}
+            aria-expanded={assistantOpen}
+          >
+            <MessageCircle className="w-4 h-4" />
+            {hasAnomalyFlags && (
+              <span className="absolute -top-0.5 -end-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-[#0d2a45]" />
+            )}
+          </button>
+
+
           <div className="relative">
             <button
               onClick={() => setNotifOpen(!notifOpen)}
@@ -485,6 +550,22 @@ export const Layout: React.FC<LayoutProps> = ({
       <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
         <div className="h-full min-h-0 p-3 sm:p-4 max-w-[1760px] w-full mx-auto">{children}</div>
       </main>
+
+      {/* «مساعد كيلاني» — floating popup window (overlay, never a drawer,
+          never squeezes the page). Rendered at root level; fixed position. */}
+      <AssistantPanel
+        open={assistantOpen}
+        onClose={() => {
+          setAssistantOpen(false);
+          try {
+            localStorage.setItem('kelany_assistant_open', '0');
+          } catch {
+            // ignore
+          }
+        }}
+        user={user}
+        lang={lang}
+      />
     </div>
   );
 };
