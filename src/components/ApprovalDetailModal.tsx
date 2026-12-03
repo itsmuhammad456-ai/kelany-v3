@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowLeftRight, Banknote, CalendarDays, Check, CheckCircle2,
+  AlertTriangle, ArrowLeftRight, Banknote, BedDouble, CalendarDays, Check, CheckCircle2,
   ChevronDown, ChevronUp, Clock, CreditCard, Receipt, RotateCcw, User,
   Wallet, X, XCircle
 } from 'lucide-react';
@@ -64,7 +64,7 @@ export interface ApprovalDetailRequest {
 export type ApprovalDetailKind =
   | 'BOOKING_PAYMENT' | 'BUFFET_COLLECTION' | 'EXPENSE' | 'EXCHANGE' | 'ADVANCE'
   | 'PAYROLL_RUN' | 'SHIFT_RECEIVE' | 'DISCOUNT' | 'REFUND' | 'CANCEL_FEE'
-  | 'MANUAL_JOURNAL' | 'GENERIC';
+  | 'MANUAL_JOURNAL' | 'RATE_OVERRIDE' | 'GENERIC';
 
 export interface BuffetOrderItem { name: string; qty: number; unit_price: number; total: number }
 export interface BuffetOrder {
@@ -116,6 +116,16 @@ export interface ApprovalDetail {
   discount?: { booking_number?: string; guest_name?: string; original?: number; discount?: number; final?: number };
   refund?: { booking_number?: string; guest_name?: string; amount?: number; reason?: string };
   cancelFee?: { booking_number?: string; guest_name?: string; fee?: number };
+  /** RATE_OVERRIDE detail (design §5.4 / §10.2): standard vs current vs
+      requested nightly rate, the difference, nights, half-day effect and
+      the original reason. All fields optional — older servers send none. */
+  rateChange?: {
+    booking_number?: string; guest_name?: string; room_number?: string;
+    stay_id?: number; nights?: number;
+    base_nightly_rate?: number; old_nightly_rate?: number; requested_nightly_rate?: number;
+    nightly_diff?: number; total_diff?: number; half_day_effect?: number;
+    currency?: string; reason?: string;
+  };
   journal?: { lines: JournalLine[] };
 }
 
@@ -181,6 +191,7 @@ const KIND_LABEL: Record<ApprovalDetailKind, string> = {
   REFUND: 'رد مبلغ',
   CANCEL_FEE: 'رسوم إلغاء',
   MANUAL_JOURNAL: 'قيد يدوي',
+  RATE_OVERRIDE: 'تجاوز سعر الغرفة',
   GENERIC: 'طلب عام'
 };
 
@@ -732,6 +743,69 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                       {det.cancelFee.booking_number && <KV label={ar ? 'رقم الحجز' : 'Booking'} value={det.cancelFee.booking_number} />}
                       {det.cancelFee.guest_name && <KV label={ar ? 'النزيل' : 'Guest'} value={det.cancelFee.guest_name} />}
                       {det.cancelFee.fee != null && <KV label={ar ? 'الرسوم' : 'Fee'} value={fmtMoney(det.cancelFee.fee, req.currency || cur)} bold />}
+                    </Section>
+                  )}
+
+                  {/* RATE_OVERRIDE (§5.4): who asked, who decided (names +
+                      times — the right column + decision trail), old ← new,
+                      the difference, nights, half-day effect, reason. The
+                      section also renders from the request header alone
+                      when the server sends no rateChange block yet. */}
+                  {(det.rateChange || row.operation_type === 'RATE_OVERRIDE') && (
+                    <Section title={ar ? 'تجاوز سعر الغرفة' : 'Room rate override'} icon={<BedDouble className="w-4 h-4 text-slate-400" />} defaultOpen={openFor('RATE_OVERRIDE') || row.operation_type === 'RATE_OVERRIDE'}>
+                      {(() => {
+                        const rc = det.rateChange;
+                        const rCur = rc?.currency || req.currency || cur;
+                        const base = rc?.base_nightly_rate;
+                        const oldR = rc?.old_nightly_rate;
+                        const reqR = rc?.requested_nightly_rate;
+                        const diff = rc?.nightly_diff ?? (oldR != null && reqR != null ? Math.round((reqR - oldR) * 100) / 100 : undefined);
+                        const pct = base != null && base > 0 && diff != null ? Math.round((diff / base) * 1000) / 10 : undefined;
+                        return (
+                          <>
+                            {rc?.booking_number && <KV label={ar ? 'رقم الحجز' : 'Booking'} value={rc.booking_number} />}
+                            {rc?.guest_name && <KV label={ar ? 'النزيل' : 'Guest'} value={rc.guest_name} />}
+                            {rc?.room_number && <KV label={ar ? 'الغرفة' : 'Room'} value={`#${rc.room_number}`} />}
+                            {rc?.nights != null && <KV label={ar ? 'عدد الليالي' : 'Nights'} value={String(rc.nights)} />}
+                            {base != null && <KV label={ar ? 'السعر الأساسي' : 'Standard rate'} value={`${fmtMoney(base, rCur)}${ar ? ' /ليلة' : ' /night'}`} />}
+                            {oldR != null && <KV label={ar ? 'السعر الحالي' : 'Current rate'} value={`${fmtMoney(oldR, rCur)}${ar ? ' /ليلة' : ' /night'}`} />}
+                            {reqR != null && (
+                              <KV
+                                label={ar ? 'السعر المطلوب' : 'Requested rate'}
+                                value={<span className="text-amber-600">{fmtMoney(reqR, rCur)}{ar ? ' /ليلة' : ' /night'}</span>}
+                                bold
+                              />
+                            )}
+                            {oldR != null && reqR != null && (
+                              <div className="py-0.5 text-center font-extrabold text-sm">
+                                {fmtMoney(oldR, rCur)} ← {fmtMoney(reqR, rCur)}
+                              </div>
+                            )}
+                            {diff != null && (
+                              <KV
+                                label={ar ? 'الفرق /ليلة' : 'Difference /night'}
+                                value={<span className={diff < 0 ? 'text-amber-600' : 'text-emerald-600'}>{diff > 0 ? '+' : ''}{fmtMoney(diff, rCur)}{pct != null ? ` (${pct}%)` : ''}</span>}
+                                bold
+                              />
+                            )}
+                            {rc?.total_diff != null && <KV label={ar ? 'الأثر الكلي على الحجز' : 'Total effect on booking'} value={fmtMoney(rc.total_diff, rCur)} bold />}
+                            {rc?.half_day_effect != null && rc.half_day_effect !== 0 && <KV label={ar ? 'أثر نصف اليوم' : 'Half-day effect'} value={fmtMoney(rc.half_day_effect, rCur)} />}
+                            {(rc?.reason || req.reason) && <KV label={ar ? 'سبب الطلب' : 'Request reason'} value={rc?.reason || req.reason} />}
+                            {!rc && (
+                              <div className="text-slate-500">
+                                {ar
+                                  ? 'تفاصيل السعر الكاملة (الأساسي/الحالي/المطلوب) غير متوفرة من الخادم بعد — المبلغ أعلاه هو الأثر المالي الكلي للخفض.'
+                                  : 'Full rate details (standard/current/requested) are not available from the server yet — the amount above is the total financial effect of the reduction.'}
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-400 pt-0.5">
+                              {ar
+                                ? 'السعر الحالي يبقى ساريًا حتى الاعتماد؛ الرفض يبقيه كما هو. تغيير السعر المعتمَد لا يُعكس من هنا — يُصحَّح بتغيير سعر جديد يمرّ بنفس البوابة.'
+                                : 'The current rate stays in force until approval; rejection leaves it unchanged. An approved rate change is not reversed here — it is corrected by a new rate change through the same gate.'}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </Section>
                   )}
 
