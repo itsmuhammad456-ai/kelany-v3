@@ -43,6 +43,15 @@ export type NotificationType =
   | 'NEW_BOOKING'
   | 'ROOM_READY_CLEANING'
   | 'NO_SHOW'
+  | 'ADVANCE_REQUESTED'
+  | 'ADVANCE_DECIDED'
+  | 'PAYROLL_AWAITING_APPROVAL'
+  | 'PAYROLL_APPROVED'
+  | 'PAYROLL_PAID'
+  | 'PAYROLL_REJECTED'
+  | 'LEAVE_REQUESTED'
+  | 'LEAVE_DECIDED'
+  | 'HR_ATTENDANCE_MISSING_CHECKOUT'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'
@@ -73,6 +82,15 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   SHIFT_OPENED: 'info',
   SHIFT_CLOSED: 'warning',
   SHIFT_RECEIVED: 'success',
+  ADVANCE_REQUESTED: 'warning',
+  ADVANCE_DECIDED: 'success',
+  PAYROLL_AWAITING_APPROVAL: 'warning',
+  PAYROLL_APPROVED: 'success',
+  PAYROLL_PAID: 'success',
+  PAYROLL_REJECTED: 'error',
+  LEAVE_REQUESTED: 'warning',
+  LEAVE_DECIDED: 'success',
+  HR_ATTENDANCE_MISSING_CHECKOUT: 'warning',
   FX_STALE: 'warning',
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',
@@ -256,7 +274,10 @@ const APPROVAL_PENDING_CATEGORIES = [
   'APPROVAL',
   'APPROVAL_PENDING',
   'EXCHANGE_AWAITING_APPROVAL',
-  'EXPENSE_AWAITING_APPROVAL'
+  'EXPENSE_AWAITING_APPROVAL',
+  'ADVANCE_REQUESTED',
+  'PAYROLL_AWAITING_APPROVAL',
+  'LEAVE_REQUESTED'
 ];
 
 /**
