@@ -187,3 +187,17 @@ test('G3: trailing filler misread as letters (AHMED<<<<CCCC) is dropped, real na
   assert.equal(r.surname, 'MANSOUR');
   assert.equal(r.givenNames, 'AHMED', 'letters after a long filler run are padding garbage, not a name');
 });
+
+test('After-run regression: 47-char MRZ line 1 (filler read as letters) still parses', () => {
+  // Fixtures 12/15: Tesseract turned trailing '<' filler into C/E
+  // letters, extending line 1 to 47 chars. The old 46-char candidate
+  // cap dropped the whole MRZ and every MRZ field came back empty.
+  const r = parseMrz([
+    'P<TWNCHAN<<TAIMANK<<<<<CCECEEEECEEECEEECEECEECE',
+    'F876543215TWN8809092M3209088<<<<<<<<<<<<<<06'
+  ]);
+  assert.ok(r, 'over-long line 1 must not kill the MRZ');
+  assert.equal(r.format, 'TD3');
+  assert.equal(r.documentNumber.value, 'F87654321');
+  assert.equal(r.allChecksOk, true);
+});
