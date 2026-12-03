@@ -563,7 +563,7 @@ authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), (r
   }
 });
 
-authRouter.get('/admin/users', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/users', requireAuth, requirePermission('admin.users', 'users.view', 'users.manage'), (req: AuthedRequest, res) => {
   const db = getDb();
   const users = db
     .prepare(
