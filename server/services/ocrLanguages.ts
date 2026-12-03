@@ -1,14 +1,18 @@
-// On-demand OCR language sets (WP-5). Language data is SELF-HOSTED:
-// downloaded once into data/tessdata/ (gitignored, never committed) and
-// loaded from there via tesseract.js `langPath`. If the cache is empty for
-// a pack, the download is retried (GitHub raw, jsDelivr fallback); only if
-// that fails too does tesseract fall back to its CDN default — and that
-// fallback is logged loudly, never a silent downgrade to English-only.
+// On-demand OCR language sets (WP-5). Language data priority:
+// 1. BUNDLED with the repo: server/assets/tessdata/<tier>/ (eng+ara fast
+//    ship in git, so a fresh pull works with zero downloads — this is what
+//    makes ID/passport scans work on a machine whose data/tessdata/ is empty).
+// 2. On-disk cache: data/tessdata/<tier>/ (gitignored, never committed),
+//    filled on demand by ensureLanguageData (GitHub raw, jsDelivr fallback).
+// 3. Only if neither has the full set does tesseract fall back to its CDN
+//    default — and that fallback is logged loudly, never a silent downgrade
+//    to English-only.
 // Sizes (on disk, .traineddata): fast eng 4.11 MB, ara 1.43 MB,
 // chi_sim 2.47 MB, chi_tra ~2.5 MB; standard eng 15.4 MB, ara 12.6 MB,
 // chi_sim 13.1 MB, chi_tra 13 MB.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export type LanguageSetId = 'core' | 'core-accurate' | 'cjk-sim' | 'cjk-tra' | 'cjk-accurate';
 
@@ -29,6 +33,16 @@ export const LANGUAGE_SETS: Record<LanguageSetId, LanguageSet> = {
 
 export function tessdataDir(tier: 'fast' | 'standard' = 'fast'): string {
   return path.resolve(process.env.KELANY_TESSDATA_DIR || `./data/tessdata/${tier}`);
+}
+
+/**
+ * Repo-bundled language data: server/assets/tessdata/<tier>/, shipped in
+ * git (fast eng+ara only, ~5.5 MB). Resolved relative to this module file,
+ * never to the working directory, so it works from any cwd and on a fresh
+ * pull with an empty data/tessdata/ and no network at all.
+ */
+export function bundledTessdataDir(tier: 'fast' | 'standard' = 'fast'): string {
+  return fileURLToPath(new URL(`../assets/tessdata/${tier}`, import.meta.url));
 }
 
 function downloadUrls(lang: string, tier: 'fast' | 'standard'): string[] {
@@ -134,7 +148,7 @@ export function pickLanguageSet(opts: {
   return accurate ? 'core-accurate' : 'core';
 }
 
-/** langPath to pass to createWorker, or undefined when the set is not fully cached (CDN default). */
+/** langPath to pass to createWorker, or undefined when the set is in neither the bundled data nor the cache (CDN default). */
 export function langPathForSet(setId: LanguageSetId): string | undefined {
   const set = LANGUAGE_SETS[setId];
   return langPathForLangs(set.langs, set.tier);
@@ -142,10 +156,15 @@ export function langPathForSet(setId: LanguageSetId): string | undefined {
 
 /** langPath for an arbitrary language list (e.g. the eng-only MRZ pass). */
 export function langPathForLangs(langs: string[], tier: 'fast' | 'standard' = 'fast'): string | undefined {
-  const dir = tessdataDir(tier);
-  const complete = langs.every((lang) => {
-    const f = path.join(dir, `${lang}.traineddata`);
-    return fs.existsSync(f) && fs.statSync(f).size > 100_000;
-  });
-  return complete ? dir : undefined;
+  // 1. Bundled with the repo (fast eng+ara) — works on a fresh pull with
+  //    an empty data/tessdata/ and no network at all.
+  // 2. On-disk cache (data/tessdata/<tier>/, possibly downloaded on demand).
+  for (const dir of [bundledTessdataDir(tier), tessdataDir(tier)]) {
+    const complete = langs.every((lang) => {
+      const f = path.join(dir, `${lang}.traineddata`);
+      return fs.existsSync(f) && fs.statSync(f).size > 100_000;
+    });
+    if (complete) return dir;
+  }
+  return undefined;
 }
