@@ -98,7 +98,7 @@ export function getRunLines(db: DatabaseSync, propertyId: number, runId: number)
        FROM payroll_entries pe JOIN employees e ON e.id = pe.employee_id
        WHERE pe.property_id = ? AND pe.run_id = ? ORDER BY e.id ASC`
     )
-    .all(propertyId, runId) as PayrollLineRow[];
+    .all(propertyId, runId) as unknown as PayrollLineRow[];
 }
 
 /** Run totals are always the sum of the INCLUDED lines (excluded lines never post). */
@@ -854,7 +854,7 @@ export function correctLine(
     lineId, propertyId
   );
   recalcRunTotals(db, propertyId, runId);
-  const after = db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as PayrollLineRow;
+  const after = db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as unknown as PayrollLineRow;
   logHrArabic(db, {
     propertyId, user: actor, action: 'PAYROLL_LINE_CORRECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
