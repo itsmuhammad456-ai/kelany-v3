@@ -1,0 +1,502 @@
+import type { DatabaseSync } from 'node:sqlite';
+import * as webpush from 'web-push';
+import type { NotificationType } from './notificationService.ts';
+import {
+  NOTIFICATION_TYPES,
+  ROUTING_CHANNELS,
+  getDefaultChannel,
+  type RoutingChannel,
+  type RoutingRule
+} from './notificationRouting.ts';
+
+/**
+ * Web Push service (notifications track 038).
+ *
+ * - VAPID keys live ONLY in push_config (DB). The private key is
+ *   never returned by any API — getOrCreateVapidKeys is server-side
+ *   only; routes expose just the public key.
+ * - emitNotification() enqueues one push_outbox row per notification;
+ *   processPushOutbox() drains it (fan-out by audience + routing).
+ * - sendPushToSubscription takes an injectable sender so tests can
+ *   pass a fake; production uses the real web-push sender.
+ */
+
+export const VAPID_SUBJECT_DEFAULT = 'mailto:kelany@hotel.local';
+
+export interface VapidKeys {
+  publicKey: string;
+  privateKey: string;
+  subject: string;
+}
+
+export interface PushSubscriptionRow {
+  id: number;
+  property_id: number;
+  user_id: number;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  device_name: string;
+  device_type: string;
+  browser: string;
+  enabled: number;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+/** Injectable push sender: (subscription, payload) => Promise. */
+export type PushSender = (
+  subscription: { endpoint: string; keys: { p256dh: string; auth: string } },
+  payload: string
+) => Promise<unknown>;
+
+/** Arabic labels for every catalog type (GET /routing shows these). */
+export const NOTIFICATION_TYPE_LABELS_AR: Record<string, string> = {
+  APPROVAL_PENDING: 'موافقة معلّقة',
+  APPROVAL_DECIDED: 'قرار موافقة',
+  EXCHANGE_AWAITING_APPROVAL: 'صرافة بانتظار الاعتماد',
+  EXPENSE_AWAITING_APPROVAL: 'مصروف بانتظار الاعتماد',
+  ARRIVALS_TODAY: 'وصول اليوم',
+  DEPARTURES_TODAY: 'مغادرة اليوم',
+  OVERDUE_CHECKOUT: 'تجاوز وقت المغادرة',
+  CHECKED_OUT_WITH_BALANCE: 'غادر وعليه رصيد',
+  DEPOSIT_UNPAID: 'عربون غير مدفوع',
+  COLLECTION_DUE_TODAY: 'تحصيل مستحق اليوم',
+  COLLECTION_OVERDUE: 'تحصيل متأخر',
+  LOW_STOCK: 'مخزون منخفض',
+  CASH_SHORTAGE: 'عجز في الخزينة',
+  SHIFT_HANDOVER_SUBMITTED: 'تسليم وردية',
+  SHIFT_OPENED: 'فتح وردية',
+  SHIFT_CLOSED: 'إغلاق وردية',
+  SHIFT_RECEIVED: 'استلام وردية',
+  FX_STALE: 'سعر صرف قديم',
+  NEW_BOOKING: 'حجز جديد',
+  ROOM_READY_CLEANING: 'غرفة جاهزة بعد التنظيف',
+  NO_SHOW: 'عدم حضور (No-show)',
+  ADVANCE_REQUESTED: 'طلب سلفة',
+  ADVANCE_DECIDED: 'قرار سلفة',
+  PAYROLL_AWAITING_APPROVAL: 'مسير رواتب بانتظار الاعتماد',
+  PAYROLL_APPROVED: 'اعتماد مسير رواتب',
+  PAYROLL_PAID: 'صرف رواتب',
+  PAYROLL_REJECTED: 'رفض مسير رواتب',
+  LEAVE_REQUESTED: 'طلب إجازة',
+  LEAVE_DECIDED: 'قرار إجازة',
+  HR_ATTENDANCE_MISSING_CHECKOUT: 'حضور بلا انصراف',
+  SYSTEM: 'تنبيه نظام',
+  APPROVAL: 'موافقة',
+  INVENTORY: 'مخزون',
+  RESERVATION: 'حجز',
+  HOUSEKEEPING: 'نظافة'
+};
+
+export function getTypeLabelAr(type: string): string {
+  return NOTIFICATION_TYPE_LABELS_AR[type] || type;
+}
+
+/** Is this string a known catalog type? */
+export function isKnownNotificationType(type: string): type is NotificationType {
+  return (NOTIFICATION_TYPES as string[]).includes(type);
+}
+
+function toVapidKeys(row: { public_key: string; private_key: string; subject: string }): VapidKeys {
+  return { publicKey: row.public_key, privateKey: row.private_key, subject: row.subject };
+}
+
+/**
+ * Load the property's VAPID keys, generating + storing them on first
+ * use. The subject defaults to KELANY_VAPID_SUBJECT or the local
+ * mailto fallback. Never expose the private key outside this module's
+ * server-side callers.
+ */
+export function getOrCreateVapidKeys(db: DatabaseSync, propertyId: number): VapidKeys {
+  const existing = db
+    .prepare('SELECT public_key, private_key, subject FROM push_config WHERE property_id = ?')
+    .get(propertyId) as { public_key: string; private_key: string; subject: string } | undefined;
+  if (existing) return toVapidKeys(existing);
+
+  const keys = webpush.generateVAPIDKeys();
+  const subject = process.env.KELANY_VAPID_SUBJECT || VAPID_SUBJECT_DEFAULT;
+  db.prepare(
+    `INSERT INTO push_config (property_id, public_key, private_key, subject) VALUES (?, ?, ?, ?)`
+  ).run(propertyId, keys.publicKey, keys.privateKey, subject);
+  return { publicKey: keys.publicKey, privateKey: keys.privateKey, subject };
+}
+
+/** Configure the module-level web-push VAPID details for a property. */
+export function ensureVapidConfigured(db: DatabaseSync, propertyId: number): VapidKeys {
+  const keys = getOrCreateVapidKeys(db, propertyId);
+  webpush.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
+  return keys;
+}
+
+// ---- routing rules ----
+
+export interface StoredRoutingRule {
+  type: string;
+  target_role_code: string;
+  channel: RoutingChannel;
+}
+
+/** Stored rules for a property (may be a subset — see effective rules). */
+export function getRoutingRules(db: DatabaseSync, propertyId: number): StoredRoutingRule[] {
+  const rows = db
+    .prepare(
+      `SELECT type, target_role_code, channel FROM notification_routing_rules
+       WHERE property_id = ? ORDER BY target_role_code, type`
+    )
+    .all(propertyId) as Array<{ type: string; target_role_code: string; channel: string }>;
+  return rows.map((r) => ({
+    type: r.type,
+    target_role_code: r.target_role_code,
+    channel: r.channel as RoutingChannel
+  }));
+}
+
+/** Effective channel for one (type, role): stored row wins, else default. */
+export function getEffectiveChannel(
+  db: DatabaseSync,
+  propertyId: number,
+  type: string,
+  roleCode: string
+): RoutingChannel {
+  const row = db
+    .prepare(
+      `SELECT channel FROM notification_routing_rules
+       WHERE property_id = ? AND type = ? AND target_role_code = ?`
+    )
+    .get(propertyId, type, roleCode) as { channel: string } | undefined;
+  if (row) return row.channel as RoutingChannel;
+  return getDefaultChannel(roleCode, type);
+}
+
+/** Effective rules for every (type × role) pair the UI lists. */
+export function getEffectiveRoutingRules(
+  db: DatabaseSync,
+  propertyId: number
+): Array<RoutingRule & { labelAr: string }> {
+  const stored = new Map(
+    getRoutingRules(db, propertyId).map((r) => [`${r.target_role_code}:${r.type}`, r.channel])
+  );
+  const roles = db.prepare('SELECT code FROM roles ORDER BY id ASC').all() as Array<{ code: string }>;
+  const out: Array<RoutingRule & { labelAr: string }> = [];
+  for (const { code } of roles) {
+    for (const type of NOTIFICATION_TYPES) {
+      const key = `${code}:${type}`;
+      out.push({
+        roleCode: code,
+        type,
+        channel: stored.get(key) || getDefaultChannel(code, type),
+        labelAr: getTypeLabelAr(type)
+      });
+    }
+  }
+  return out;
+}
+
+export class RoutingValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RoutingValidationError';
+  }
+}
+
+/**
+ * Validate + replace the whole routing matrix for a property, in one
+ * transaction. Throws RoutingValidationError on any bad type / role /
+ * channel — nothing is written then.
+ */
+export function setRoutingRules(
+  db: DatabaseSync,
+  propertyId: number,
+  rules: Array<{ type: string; roleCode: string; channel: string }>
+): StoredRoutingRule[] {
+  for (const rule of rules) {
+    if (!isKnownNotificationType(rule.type)) {
+      throw new RoutingValidationError(`Unknown notification type: ${rule.type}`);
+    }
+    if (!ROUTING_CHANNELS.includes(rule.channel as RoutingChannel)) {
+      throw new RoutingValidationError(`Invalid channel: ${rule.channel}`);
+    }
+    const role = db.prepare('SELECT id FROM roles WHERE code = ?').get(rule.roleCode) as
+      | { id: number }
+      | undefined;
+    if (!role) {
+      throw new RoutingValidationError(`Unknown role: ${rule.roleCode}`);
+    }
+  }
+  db.prepare('DELETE FROM notification_routing_rules WHERE property_id = ?').run(propertyId);
+  const ins = db.prepare(
+    `INSERT INTO notification_routing_rules (property_id, type, target_role_code, channel) VALUES (?, ?, ?, ?)`
+  );
+  for (const rule of rules) {
+    ins.run(propertyId, rule.type, rule.roleCode, rule.channel);
+  }
+  return getRoutingRules(db, propertyId);
+}
+
+// ---- sending ----
+
+export function toWebPushSubscription(sub: PushSubscriptionRow): {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+} {
+  return { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } };
+}
+
+const defaultSender: PushSender = (subscription, payload) =>
+  webpush.sendNotification(subscription, payload);
+
+/**
+ * Send one push. Returns { gone: true } when the push service says
+ * the subscription is dead (410/404) — the caller deletes the row
+ * and logs 'gone'. Other failures throw so the caller can log
+ * 'failed' and retry later.
+ */
+export async function sendPushToSubscription(
+  sub: PushSubscriptionRow,
+  payload: string,
+  sender: PushSender = defaultSender
+): Promise<{ gone: boolean }> {
+  try {
+    await sender(toWebPushSubscription(sub), payload);
+    return { gone: false };
+  } catch (err) {
+    const status = (err as { statusCode?: number })?.statusCode;
+    if (status === 410 || status === 404) return { gone: true };
+    throw err;
+  }
+}
+
+// ---- outbox drain ----
+
+interface OutboxRow {
+  id: number;
+  property_id: number;
+  notification_id: number;
+  status: string;
+  attempts: number;
+}
+
+interface NotificationForPush {
+  id: number;
+  property_id: number;
+  user_id: number | null;
+  target_role_code: string | null;
+  category: string;
+  title_ar: string;
+  body_ar: string;
+  link_route: string;
+}
+
+function logDelivery(
+  db: DatabaseSync,
+  propertyId: number,
+  notificationId: number,
+  subscriptionId: number | null,
+  status: string,
+  error = ''
+): void {
+  db.prepare(
+    `INSERT INTO push_delivery_log (property_id, notification_id, subscription_id, status, error)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(propertyId, notificationId, subscriptionId, status, error);
+}
+
+/**
+ * Drain up to 50 pending outbox rows. For each row:
+ * - claim it atomically (attempts+1 where still pending) so two
+ *   concurrent drains never double-send;
+ * - resolve the audience (user → their devices; role → every user of
+ *   that role in the property; broadcast → bell only, no push);
+ * - apply the routing rule (no rule → 'bell' → no push);
+ * - send to enabled devices only (deduped by endpoint), logging
+ *   sent / failed / gone / skipped_disabled per subscription;
+ * - mark the row sent (≥1 delivered/gone, or nothing to send) or
+ *   failed (all sends failed; after 3 attempts → dead).
+ */
+let drainRunning = false;
+
+export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): Promise<void> {
+  // Single-process guard: Node is single-threaded, so two drains can
+  // only interleave at an await — never run two at once.
+  if (drainRunning) return;
+  drainRunning = true;
+  try {
+    // Retry: failed rows with attempts left go back to pending so this
+    // drain retries them (after 3 attempts a row is 'dead', never retried).
+    requeueFailedOutbox(db);
+
+    const pending = db
+      .prepare(
+        `SELECT id, property_id, notification_id, status, attempts FROM push_outbox
+         WHERE status = 'pending' ORDER BY created_at ASC, id ASC LIMIT 50`
+      )
+      .all() as unknown as OutboxRow[];
+
+    for (const row of pending) {
+      // Atomic claim: only the drain that wins this UPDATE owns the
+      // row (attempts must still be the value we just read).
+      const claimed = db
+        .prepare(
+          `UPDATE push_outbox SET attempts = attempts + 1
+           WHERE id = ? AND status = 'pending' AND attempts = ?`
+        )
+        .run(row.id, row.attempts);
+      if (claimed.changes === 0) continue;
+      const attempts = row.attempts + 1;
+
+    const fail = () => {
+      if (attempts >= 3) {
+        db.prepare(`UPDATE push_outbox SET status = 'dead' WHERE id = ?`).run(row.id);
+      } else {
+        db.prepare(`UPDATE push_outbox SET status = 'failed' WHERE id = ?`).run(row.id);
+      }
+    };
+    const done = () => {
+      db.prepare(`UPDATE push_outbox SET status = 'sent' WHERE id = ?`).run(row.id);
+    };
+
+    try {
+      const notif = db
+        .prepare(
+          `SELECT id, property_id, user_id, target_role_code, category, title_ar, body_ar, link_route
+           FROM notifications WHERE id = ?`
+        )
+        .get(row.notification_id) as NotificationForPush | undefined;
+      if (!notif) {
+        // Notification vanished (wiped test data) — nothing to send.
+        done();
+        continue;
+      }
+
+      // Resolve audience → (userId, roleCode) pairs.
+      const targets: Array<{ userId: number; roleCode: string }> = [];
+      if (notif.user_id != null) {
+        const u = db
+          .prepare('SELECT role_id FROM users WHERE id = ? AND property_id = ?')
+          .get(notif.user_id, notif.property_id) as { role_id: number } | undefined;
+        if (u) {
+          const role = db.prepare('SELECT code FROM roles WHERE id = ?').get(u.role_id) as
+            | { code: string }
+            | undefined;
+          if (role) targets.push({ userId: notif.user_id, roleCode: role.code });
+        }
+      } else if (notif.target_role_code) {
+        const users = db
+          .prepare(
+            `SELECT u.id, r.code AS role_code FROM users u JOIN roles r ON r.id = u.role_id
+             WHERE u.property_id = ? AND r.code = ? AND u.is_active = 1`
+          )
+          .all(notif.property_id, notif.target_role_code) as Array<{ id: number; role_code: string }>;
+        for (const u of users) targets.push({ userId: u.id, roleCode: u.role_code });
+      } else {
+        // Broadcast = bell only, never push.
+        done();
+        continue;
+      }
+      if (targets.length === 0) {
+        done();
+        continue;
+      }
+
+      // Routing: keep only targets whose (type, role) channel is push/both.
+      const pushTargets = targets.filter((t) => {
+        const channel = getEffectiveChannel(db, notif.property_id, notif.category, t.roleCode);
+        return channel === 'push' || channel === 'both';
+      });
+      if (pushTargets.length === 0) {
+        done();
+        continue;
+      }
+
+      const userIds = [...new Set(pushTargets.map((t) => t.userId))];
+      const subs = db
+        .prepare(
+          `SELECT * FROM push_subscriptions WHERE property_id = ? AND user_id IN (${userIds
+            .map(() => '?')
+            .join(', ')}) ORDER BY id ASC`
+        )
+        .all(notif.property_id, ...userIds) as unknown as PushSubscriptionRow[];
+      if (subs.length === 0) {
+        done();
+        continue;
+      }
+
+      // VAPID details are module-level in web-push: configure once
+      // per property before sending (no-op for a fake sender).
+      if (!sender) ensureVapidConfigured(db, notif.property_id);
+
+      const payload = JSON.stringify({
+        title: notif.title_ar,
+        body: notif.body_ar,
+        link: notif.link_route || '/notifications',
+        notificationId: notif.id,
+        type: notif.category
+      });
+
+      const seenEndpoints = new Set<string>();
+      let sentCount = 0;
+      let goneCount = 0;
+      let failedCount = 0;
+      for (const sub of subs) {
+        if (seenEndpoints.has(sub.endpoint)) continue;
+        seenEndpoints.add(sub.endpoint);
+        if (!sub.enabled) {
+          logDelivery(db, notif.property_id, notif.id, sub.id, 'skipped_disabled');
+          continue;
+        }
+        try {
+          const res = await sendPushToSubscription(sub, payload, sender);
+          if (res.gone) {
+            goneCount++;
+            // Null out earlier delivery-log rows for this subscription
+            // first: push_delivery_log.subscription_id is a FK, and
+            // the delete would fail while a log row still points at it.
+            db.prepare('UPDATE push_delivery_log SET subscription_id = NULL WHERE subscription_id = ?').run(sub.id);
+            db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+            logDelivery(db, notif.property_id, notif.id, null, 'gone', 'Subscription gone (410/404)');
+          } else {
+            sentCount++;
+            db.prepare(`UPDATE push_subscriptions SET last_used_at = datetime('now') WHERE id = ?`).run(sub.id);
+            logDelivery(db, notif.property_id, notif.id, sub.id, 'sent');
+          }
+        } catch (err) {
+          failedCount++;
+          logDelivery(
+            db,
+            notif.property_id,
+            notif.id,
+            sub.id,
+            'failed',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
+
+      if (sentCount + goneCount > 0 || failedCount === 0) done();
+      else fail();
+    } catch (err) {
+      // Unexpected drain error for this row — count it as a failure.
+      try {
+        logDelivery(db, row.property_id, row.notification_id, null, 'failed', err instanceof Error ? err.message : String(err));
+      } catch {
+        // logging must never break the drain loop
+      }
+      fail();
+    }
+    } // end for
+  } finally {
+    drainRunning = false;
+  }
+}
+
+/**
+ * Re-queue failed rows that still have attempts left, so a later
+ * drain retries them. Called at the start of every drain pass.
+ */
+export function requeueFailedOutbox(db: DatabaseSync): number {
+  const res = db
+    .prepare(`UPDATE push_outbox SET status = 'pending' WHERE status = 'failed' AND attempts < 3`)
+    .run();
+  return Number(res.changes);
+}
