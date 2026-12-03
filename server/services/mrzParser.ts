@@ -116,6 +116,14 @@ function parseName(nameField: string): { surname: string; givenNames: string } {
     const token = segments[i];
     if (!token) continue;
     if (i > 0 && (segments[i - 1]?.length ?? 0) >= 3) break; // filler territory: stop
+    // Filler read as letters: Tesseract reads the trailing '<' run as
+    // C/E/Q letters, and when the filler directly follows the '<<'
+    // separator the run-length rule above never fires (the separator is
+    // only 2 chars) — "KHALED<<CCCCECECCCECCCEECC" kept the garbage as
+    // a given name. A token of only C/E/Q letters (length ≥5) is never
+    // a real given name — it is the filler, so drop it and stop. The
+    // ≥5 floor keeps a real short name such as "CECE" safe.
+    if (/^[CEQ]{5,}$/.test(token)) break;
     givenParts.push(clean(token));
   }
   return { surname: clean(surnameRaw), givenNames: givenParts.join(' ') };
@@ -266,14 +274,21 @@ function normaliseLine(line: string): string {
 
 function isCandidate(line: string): boolean {
   const n = normaliseLine(line);
-  if (n.length < 28) return false;
+  // 28 is the normal minimum — but a TD3 name line whose trailing '<'
+  // filler Tesseract dropped (the MRZ-crop pass reads "P<EGYTEST<<OMAR<<
+  // KHALED<<<<" as 27 chars) is unambiguously an MRZ name line when it
+  // starts with a document code (P</I</V< + 3-letter issuing state), so
+  // those are accepted from 20 chars. A short non-code line is still
+  // rejected — the 28-char floor stands for everything else.
+  const minLen = /^[PIV]<[A-Z]{3}/.test(n) ? 20 : 28;
+  if (n.length < minLen) return false;
   // Upper bound 50, not 44: Tesseract regularly reads trailing '<'
   // filler as letters (C/E/Q), which EXTENDS the line past 44 — a
   // 47-char line 1 is a real MRZ with garbage filler, not noise.
   // attemptRepair truncates the (check-digit-free) name line to the
   // format length; the check-bearing lines are length-gated again in
   // parseMrz, so a long line can never smuggle a bad check digit in.
-  if (/^[A-Z0-9<?]{28,50}$/.test(n) && (n.includes('<<') || /^[PIV][<A-Z]/.test(n))) return true;
+  if (/^[A-Z0-9<?]{20,50}$/.test(n) && (n.includes('<<') || /^[PIV][<A-Z]/.test(n))) return true;
   return false;
 }
 
@@ -491,7 +506,12 @@ function attemptRepair(lines: string[], format: MrzFormat, now: Date): RawParse 
  */
 export function parseMrz(input: string[] | string, now = new Date()): MrzParseResult | null {
   const rawLines = Array.isArray(input) ? input : detectMrzLines(input);
-  const candidates = rawLines.map(normaliseLine).filter((l) => l.length >= 28);
+  // Same floor as isCandidate: a TD3 name line whose trailing '<' filler
+  // Tesseract dropped (27 chars) is a candidate when it starts with a
+  // document code (P</I</V< + 3-letter issuing state); other lines need 28.
+  const candidates = rawLines
+    .map(normaliseLine)
+    .filter((l) => (/^[PIV]<[A-Z]{3}/.test(l) ? l.length >= 20 : l.length >= 28));
   if (candidates.length < 2) return null;
 
   // Group consecutive candidates; try every 2-line and 3-line window.
