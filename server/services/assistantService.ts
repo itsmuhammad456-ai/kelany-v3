@@ -423,7 +423,7 @@ export interface BoardData {
   receivablesBase: number;
   receivablesFxUnconverted: string[];
   pendingApprovalsCount: number;
-  checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; currency: string }>;
+  checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; guest_due: number; pending_amount: number; pending_covered_due: number; currency: string }>;
 }
 
 export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
@@ -442,19 +442,30 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     JOIN guests g ON g.id = bk.primary_guest_id
     WHERE s.property_id = ?
   `;
-  const balanceCache = new Map<number, number>();
+  const balanceCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
   const balanceDueFor = (bookingId: number): number => {
     const hit = balanceCache.get(bookingId);
-    if (hit !== undefined) return hit;
-    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
-    balanceCache.set(bookingId, due);
-    return due;
+    if (hit !== undefined) return hit.balanceDue;
+    const fin = getBookingFinancialSummary(db, bookingId);
+    const v = {
+      balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+      guestDue: Math.max(0, roundMoney(fin.guestDue)),
+      pendingAmount: roundMoney(fin.pendingApprovalAmount),
+      pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+    };
+    balanceCache.set(bookingId, v);
+    return v.balanceDue;
+  };
+  const finFor = (bookingId: number) => {
+    balanceDueFor(bookingId);
+    return balanceCache.get(bookingId)!;
   };
   const withBalance = (rows: Array<Record<string, unknown>>) =>
     rows.map((row) => {
       const { booking_currency, ...rest } = row;
       const currency = String(booking_currency || baseCurrency);
-      return { ...rest, balance_due: balanceDueFor(Number(row.booking_id)), balance_currency: currency };
+      const fin = finFor(Number(row.booking_id));
+      return { ...rest, balance_due: fin.balanceDue, guest_due: fin.guestDue, pending_amount: fin.pendingAmount, pending_covered_due: fin.pendingCoveredDue, balance_currency: currency };
     });
 
   const arrivals = withBalance(
@@ -473,15 +484,18 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
       .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
       .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
     for (const row of rows) {
-      const due = balanceDueFor(Number(row.booking_id));
-      if (due <= 0) continue;
+      const fin = finFor(Number(row.booking_id));
+      if (fin.balanceDue <= 0) continue;
       checkedOutWithBalance.push({
         booking_id: Number(row.booking_id),
         booking_number: String(row.booking_number),
         guest_name: String(row.full_name_ar || row.full_name),
         room_number: String(row.room_number),
         check_out_date: String(row.check_out_date),
-        balance_due: due,
+        balance_due: fin.balanceDue,
+        guest_due: fin.guestDue,
+        pending_amount: fin.pendingAmount,
+        pending_covered_due: fin.pendingCoveredDue,
         currency: String(row.booking_currency || baseCurrency)
       });
       if (checkedOutWithBalance.length >= 20) break;
@@ -686,7 +700,7 @@ function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
       dueGuests = roundMoney(dueGuests + orderRemaining);
       continue;
     }
-    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.balanceDue) * rate)));
+    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.guestDue) * rate)));
   }
   const staffDueRow = db
     .prepare(
@@ -1105,15 +1119,18 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
     }
   } catch { /* ignore */ }
 
-  // 4. Checked out with balance (last 30 days) — the pocketed-payment signal.
+  // 4. Checked out with a REAL balance (last 30 days) — the pocketed-payment signal.
+  // A booking covered only by pending payments is NOT flagged here: the
+  // money was recorded, it is just awaiting confirmation.
   try {
     const board = getBoardData(db, propertyId);
     for (const c of board.checkedOutWithBalance.slice(0, 5)) {
+      if (c.guest_due <= 0.01) continue;
       flags.push({
         rule: 'checked_out_with_balance',
         severity: 'high',
         evidence: {
-          text: `الضيف ${c.guest_name} غادر من الغرفة ${c.room_number} بتاريخ ${c.check_out_date} وما زال عليه ${fmtMoney(c.balance_due, c.currency)} — راجع الدفعات والإيصالات.`,
+          text: `الضيف ${c.guest_name} غادر من الغرفة ${c.room_number} بتاريخ ${c.check_out_date} وما زال عليه ${fmtMoney(c.guest_due, c.currency)} — راجع الدفعات والإيصالات.`,
           ref: c.booking_number
         }
       });
@@ -1303,11 +1320,14 @@ function bookingBalanceText(db: DatabaseSync, booking: { id: number; booking_num
   const fin = getBookingFinancialSummary(db, booking.id);
   const cur = String(fin.currency || booking.currency || baseCurrency);
   const lines = [
-    `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.balanceDue, cur)}.`,
+    `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.guestDue, cur)}.`,
     `الإجمالي ${fmtMoney(fin.totalAmount, cur)}، والمدفوع المعتمد ${fmtMoney(fin.netCollected, cur)}.`
   ];
   if (fin.pendingApprovalAmount > 0) {
-    lines.push(`فيه مبلغ معلّق بانتظار الاعتماد ${fmtMoney(fin.pendingApprovalAmount, cur)} — لا يقلل المتبقي حتى يُعتمد.`);
+    lines.push(`فيه مبلغ معلّق بانتظار الاعتماد ${fmtMoney(fin.pendingApprovalAmount, cur)} — يُعتبر مدفوعًا على حساب النزيل (يقلل المتبقي عليه)، ويبقى بانتظار التأكيد داخليًا، ولا يُحسب محصَّلًا معتمدًا.`);
+    if (fin.balanceDue > fin.guestDue) {
+      lines.push(`المتبقي الرسمي قبل الاعتماد ${fmtMoney(fin.balanceDue, cur)}.`);
+    }
   }
   if (fin.overpayment > 0) {
     lines.push(`فيه زيادة مدفوعة ${fmtMoney(fin.overpayment, cur)} فوق الإجمالي.`);
@@ -1626,7 +1646,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           if (board.departures.length === 0) {
             return { intent, answer: `لا توجد مغادرة اليوم (${today}) — تمت مغادرة ${board.departuresDone}.`, sources: src, refused: false };
           }
-          const names = board.departures.slice(0, 10).map((a) => `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)} — عليه ${fmtMoney(Number(a.balance_due || 0), String(a.balance_currency || board.baseCurrency))})`).join('، ');
+          const names = board.departures.slice(0, 10).map((a) => {
+            const guestDue = Number((a as Record<string, unknown>).guest_due ?? (a as Record<string, unknown>).balance_due ?? 0);
+            const pending = Number((a as Record<string, unknown>).pending_covered_due ?? 0);
+            const cur = String(a.balance_currency || board.baseCurrency);
+            return `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)} — عليه ${fmtMoney(guestDue, cur)}${pending > 0.01 ? ` + معلّق ${fmtMoney(pending, cur)}` : ''})`;
+          }).join('، ');
           const more = board.departures.length > 10 ? `، و${board.departures.length - 10} آخرين` : '';
           return { intent, answer: `ماشي النهاردة ${board.departures.length} — تمت مغادرة ${board.departuresDone} منهم: ${names}${more}.`, sources: src, refused: false };
         }
@@ -1668,7 +1693,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         if (board.checkedOutWithBalance.length === 0) {
           return { intent, answer: 'لا يوجد ضيوف غادروا خلال آخر 30 يومًا وما زال عليهم مبلغ.', sources: src, refused: false };
         }
-        const names = board.checkedOutWithBalance.slice(0, 5).map((c) => `${c.guest_name} (غرفة ${c.room_number} — ${fmtMoney(c.balance_due, c.currency)} — غادر ${c.check_out_date})`).join('، ');
+        const names = board.checkedOutWithBalance.slice(0, 5).map((c) => {
+          const duePart = c.guest_due > 0.01
+            ? fmtMoney(c.guest_due, c.currency)
+            : `معلّق بانتظار التأكيد ${fmtMoney(c.pending_covered_due, c.currency)}`;
+          return `${c.guest_name} (غرفة ${c.room_number} — ${duePart} — غادر ${c.check_out_date})`;
+        }).join('، ');
         const more = board.checkedOutWithBalance.length > 5 ? ` — والإجمالي ${board.checkedOutWithBalance.length} ضيوف` : '';
         return { intent, answer: `غادروا وعليهم فلوس: ${names}${more}.`, sources: src, refused: false };
       }
@@ -1681,7 +1711,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
             : '';
           return {
             intent,
-            answer: `المعلق علينا ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، وعدد طلبات الاعتماد المعلقة ${board.pendingApprovalsCount}. المعلق لا يُحسب محصَّلًا ولا يقلل أي مستحق.${warn}`,
+            answer: `المعلق علينا ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، وعدد طلبات الاعتماد المعلقة ${board.pendingApprovalsCount}. المعلق لا يُحسب محصَّلًا معتمدًا، لكنه يُعتبر مدفوعًا على حساب النزيل (يقلل المتبقي عليه) حتى يُعتمد أو يُرفض.${warn}`,
             sources: src,
             refused: false
           };
@@ -1980,7 +2010,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           parts.push(`وصول اليوم ${board.arrivals.length} (تم ${board.arrivalsDone})، ومغادرة ${board.departures.length} (تم ${board.departuresDone})، والمقيمون ${board.inHouseCount}، والإشغال ${fmtPct(board.occupancyPct)}.`);
           parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
           if (board.checkedOutWithBalance.length > 0) {
-            parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، أكبرهم ${fmtMoney(Math.max(...board.checkedOutWithBalance.map((c) => c.balance_due)), board.checkedOutWithBalance[0].currency)}.`);
+            const realDue = board.checkedOutWithBalance.filter((c) => c.guest_due > 0.01);
+            if (realDue.length > 0) {
+              parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، أكبرهم ${fmtMoney(Math.max(...realDue.map((c) => c.guest_due)), realDue[0].currency)}.`);
+            } else {
+              parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، كلها مبالغ معلّقة بانتظار التأكيد.`);
+            }
           }
           if (hasPerm(user, 'approvals.view')) {
             parts.push(`موافقات معلقة: ${board.pendingApprovalsCount}.`);
