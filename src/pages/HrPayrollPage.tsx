@@ -6,7 +6,7 @@ import { fmtMoney } from '../i18n';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import { PrintModal } from '../components/PrintModal';
 import {
-  canPayrollPrepare, canPayrollPay, canHrView, salaryHidden, moneyOrHidden,
+  canPayrollPrepare, canPayrollPay, canHrView, isManagerRole, salaryHidden, moneyOrHidden,
   RUN_STATUS_AR, RUN_STATUS_CLS, MONTH_AR, type PayrollRun, type PayrollLine
 } from '../lib/hr';
 import {
@@ -191,6 +191,9 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
   const perms = user.permissions || [];
   const canPrepare = canPayrollPrepare(perms);
   const canPay = canPayrollPay(perms);
+  // Reverse needs hr.payroll.prepare AND a manager role on the server —
+  // hr.payroll.pay alone (accounting) must not see the button.
+  const canReverse = canPrepare && isManagerRole(user);
   const [detail, setDetail] = useState<{ run: PayrollRun; lines: PayrollLine[] } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -205,7 +208,23 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
     setLoading(true);
     try {
       const res = await apiFetch<{ run: PayrollRun; lines: PayrollLine[] }>(`/api/hr/payroll/runs/${run.id}`);
-      setDetail({ run: res.run, lines: res.lines || [] });
+      // Lines carry the computed remainder as camelCase `buffetRemaining`
+      // and NO buffet_balance column. Balance = deduction + remaining
+      // before pay; after pay the live balance already excludes the
+      // deduction, so balance = remaining.
+      const paid = res.run?.status === 'PAID';
+      const lines = (res.lines || []).map((l) => {
+        const remaining = l.buffetRemaining ?? l.buffet_remaining;
+        const deducted = l.buffet_deduction;
+        // Redacted callers get buffet_deduction DELETED (not 0) — keep
+        // the balance null so it renders "مخفي", never a fake 0.00.
+        return {
+          ...l,
+          buffet_remaining: remaining ?? null,
+          buffet_balance: (remaining == null || deducted == null) ? null : (paid ? remaining : deducted + remaining)
+        };
+      });
+      setDetail({ run: res.run, lines });
       setError('');
     } catch (e) {
       setError(errMessage(e));
@@ -258,9 +277,14 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
               <Banknote className="w-3.5 h-3.5" />{ar ? 'صرف الرواتب' : 'Pay salaries'}
             </button>
           )}
-          {canPay && (isApproved || isPaid) && (
+          {canReverse && (isApproved || isPaid) && (
             <button onClick={() => setReverseOpen(true)} className={btnDanger + ' flex items-center gap-1'}>
               <Undo2 className="w-3.5 h-3.5" />{ar ? 'عكس المسير' : 'Reverse run'}
+            </button>
+          )}
+          {canPrepare && r.status === 'REJECTED' && (
+            <button disabled={busy} onClick={() => act(`/api/hr/payroll/runs/${r.id}/reopen`, {}, ar ? 'تمت إعادة فتح المسير كمسودة — صحّح السطور وأعد إرساله.' : 'Run reopened as draft — correct the lines and resubmit.')} className={btnNavy + ' flex items-center gap-1'}>
+              <RefreshCw className="w-3.5 h-3.5" />{ar ? 'إعادة فتح كمسودة' : 'Reopen as draft'}
             </button>
           )}
         </div>
@@ -268,7 +292,7 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
       {error && <div className="shrink-0 p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{error}</div>}
       {r.status === 'REJECTED' && (
         <div className="shrink-0 p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">
-          {ar ? 'رُفض المسير — صحّح المسودة وأعد إرساله. الرفض ليس نهائياً.' : 'Run was rejected — correct the draft and resubmit. Rejection is not terminal.'}
+          {ar ? 'رُفض المسير — اضغط «إعادة فتح كمسودة» ثم صحّح السطور وأعد إرساله. الرفض ليس نهائياً.' : 'Run was rejected — press "Reopen as draft", correct the lines and resubmit. Rejection is not terminal.'}
         </div>
       )}
       <div className="grid grid-cols-3 gap-2 shrink-0 text-center">
@@ -503,10 +527,32 @@ function CorrectLineModal({ lang, currency, line, runId, onClose, onDone }: {
 }
 
 // ===== Payslip print (buffet is its own line, never merged) =====
+// Fetches the dedicated payslip endpoint so the advance voucher number
+// and the settings snapshot come from the server, not from the run
+// line (the line carries advance_id only, never the voucher).
 function PayslipModal({ lang, property, currency, line, run, onClose }: {
   lang: Lang; property: HotelProperty | null; currency: string; line: PayrollLine; run: PayrollRun; onClose: () => void;
 }) {
   const ar = lang === 'ar';
+  const [slip, setSlip] = useState<{
+    line: PayrollLine;
+    advance?: { voucher_number?: string; amount?: number; remaining?: number } | null;
+    employee?: { fullName?: string; employeeCode?: string };
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    apiFetch<{ payslip: { line: PayrollLine; advance?: { voucher_number?: string; amount?: number; remaining?: number } | null; employee?: { fullName?: string; employeeCode?: string } } }>(
+      `/api/hr/payroll/runs/${run.id}/payslip/${line.employee_id}`
+    )
+      .then((r) => { if (alive) { setSlip(r.payslip); setLoading(false); } })
+      .catch(() => { if (alive) { setFailed(true); setLoading(false); } });
+    return () => { alive = false; };
+  }, [run.id, line.employee_id]);
+  // Fallback: the run line passed in (same figures, no advance voucher).
+  const l = slip?.line || line;
+  const advanceVoucher = slip?.advance?.voucher_number || line.advance_voucher || '';
   const row = (label: string, value: string, bold = false) => (
     <div className="flex justify-between py-1 border-b border-slate-100 last:border-0">
       <span className="text-slate-600">{label}</span>
@@ -515,43 +561,47 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
   );
   return (
     <PrintModal open onClose={onClose} title={ar ? 'كشف راتب' : 'Payslip'} lang={lang} property={property}>
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري تحميل كشف الراتب…' : 'Loading payslip…'}</div>}
+      {!loading && (
       <div className="space-y-3 text-sm">
+        {failed && <div className="text-[11px] text-amber-700">{ar ? 'تعذر تحميل تفاصيل كشف الراتب من الخادم — المعروض أرقام سطر المسير.' : 'Could not load the payslip details from the server — showing the run-line figures.'}</div>}
         <div className="flex justify-between">
-          <div><div className="font-extrabold text-base">{line.full_name}</div><div className="text-xs text-slate-500">{line.employee_code || ''}</div></div>
+          <div><div className="font-extrabold text-base">{slip?.employee?.fullName || l.full_name}</div><div className="text-xs text-slate-500">{slip?.employee?.employeeCode || l.employee_code || ''}</div></div>
           <div className="text-end text-xs">
             <div className="font-bold">{MONTH_AR(run.period_month)}</div>
-            <div className="font-mono text-slate-500">{line.payslip_number || run.voucher_number}</div>
+            <div className="font-mono text-slate-500">{l.payslip_number || run.voucher_number}</div>
           </div>
         </div>
         <div>
-          {row(ar ? 'الراتب الأساسي' : 'Base salary', moneyOrHidden(line.base_salary, currency))}
-          {row(ar ? 'البدلات' : 'Allowances', moneyOrHidden(line.allowances, currency))}
-          {(line.overtime_amount || 0) > 0 && row(ar ? 'إضافي' : 'Overtime', moneyOrHidden(line.overtime_amount, currency))}
-          {row(ar ? `خصم تأخير (${line.late_minutes || 0} دقيقة)` : `Late deduction (${line.late_minutes || 0} min)`, `− ${moneyOrHidden(line.late_deduction, currency)}`)}
-          {row(ar ? `خصم غياب (${line.absent_days || 0} يوم)` : `Absence deduction (${line.absent_days || 0} days)`, `− ${moneyOrHidden(line.absence_deduction, currency)}`)}
-          {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(line.gross_salary, currency), true)}
+          {row(ar ? 'الراتب الأساسي' : 'Base salary', moneyOrHidden(l.base_salary, currency))}
+          {row(ar ? 'البدلات' : 'Allowances', moneyOrHidden(l.allowances, currency))}
+          {(l.overtime_amount || 0) > 0 && row(ar ? 'إضافي' : 'Overtime', moneyOrHidden(l.overtime_amount, currency))}
+          {row(ar ? `خصم تأخير (${l.late_minutes || 0} دقيقة)` : `Late deduction (${l.late_minutes || 0} min)`, `− ${moneyOrHidden(l.late_deduction, currency)}`)}
+          {row(ar ? `خصم غياب (${l.absent_days || 0} يوم)` : `Absence deduction (${l.absent_days || 0} days)`, `− ${moneyOrHidden(l.absence_deduction, currency)}`)}
+          {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(l.gross_salary, currency), true)}
         </div>
         <div>
           <div className="font-extrabold text-xs text-slate-500 mb-1">{ar ? 'الخصومات' : 'Deductions'}</div>
-          {(line.advance_installment || 0) > 0 && row(
-            ar ? `قسط سلفة${line.advance_voucher ? ` (${line.advance_voucher})` : ''}` : `Advance installment${line.advance_voucher ? ` (${line.advance_voucher})` : ''}`,
-            `− ${moneyOrHidden(line.advance_installment, currency)}`
+          {(l.advance_installment || 0) > 0 && row(
+            ar ? `قسط سلفة${advanceVoucher ? ` (${advanceVoucher})` : ''}` : `Advance installment${advanceVoucher ? ` (${advanceVoucher})` : ''}`,
+            `− ${moneyOrHidden(l.advance_installment, currency)}`
           )}
           {/* Buffet deduction is ALWAYS its own line — never merged into "deductions". */}
           {row(
-            ar ? `خصم بوفيه — رصيد مستحق ${moneyOrHidden(line.buffet_balance, currency)}، خُصم ${moneyOrHidden(line.buffet_deduction, currency)}، متبقٍ ${moneyOrHidden(line.buffet_remaining, currency)}` : `Buffet deduction — balance ${moneyOrHidden(line.buffet_balance, currency)}, deducted ${moneyOrHidden(line.buffet_deduction, currency)}, remaining ${moneyOrHidden(line.buffet_remaining, currency)}`,
-            `− ${moneyOrHidden(line.buffet_deduction, currency)}`
+            ar ? `خصم بوفيه — رصيد مستحق ${moneyOrHidden(l.buffet_balance, currency)}، خُصم ${moneyOrHidden(l.buffet_deduction, currency)}، متبقٍ ${moneyOrHidden(l.buffet_remaining, currency)}` : `Buffet deduction — balance ${moneyOrHidden(l.buffet_balance, currency)}, deducted ${moneyOrHidden(l.buffet_deduction, currency)}, remaining ${moneyOrHidden(l.buffet_remaining, currency)}`,
+            `− ${moneyOrHidden(l.buffet_deduction, currency)}`
           )}
         </div>
         <div className="flex justify-between pt-2 border-t-2 border-slate-900">
           <span className="font-extrabold">{ar ? 'صافي الراتب' : 'Net salary'}</span>
-          <span className="font-black text-base">{moneyOrHidden(line.net_salary, currency)}</span>
+          <span className="font-black text-base">{moneyOrHidden(l.net_salary, currency)}</span>
         </div>
         <div className="text-[11px] text-slate-500">
-          {ar ? 'أيام الحضور:' : 'Present days:'} {line.present_days ?? '—'}
+          {ar ? 'أيام الحضور:' : 'Present days:'} {l.present_days ?? '—'}
           {ar ? ' — حُسب حسب إعدادات الموارد البشرية السارية وقت إنشاء المسير.' : ' — computed under the HR settings in effect when the run was created.'}
         </div>
       </div>
+      )}
     </PrintModal>
   );
 }
