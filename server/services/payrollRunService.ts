@@ -1,0 +1,960 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { type AuthUser } from '../middleware/auth.ts';
+import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
+import {
+  applyContainerDelta,
+  getBoxIdByDepartment,
+  getContainerOrThrow,
+  getPortionBalance,
+  resolvePortionBoxId
+} from './cashContainerService.ts';
+import { getBaseCurrency } from './fxService.ts';
+import {
+  allowancesTotal,
+  assertBaseCurrencyContainer,
+  computeSalaryLine,
+  getEmployeeOrThrow,
+  getHrSettings,
+  hrError,
+  hrSettingsSnapshot,
+  isValidPeriodMonth,
+  logHrArabic,
+  monthEnd,
+  monthStart,
+  nextHrVoucher,
+  salaryOnDate,
+  staffBuffetBalance,
+  type HrSettings
+} from './hrService.ts';
+import { computeMonthAttendance, syncAttendanceLogs } from './attendanceService.ts';
+import { nextInstallmentFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
+import { emitNotification } from './notificationService.ts';
+import { broadcastEvent } from '../ws.ts';
+
+export interface PayrollRunRow {
+  id: number;
+  property_id: number;
+  period_month: string;
+  voucher_number: string;
+  status: string;
+  approval_request_id: number | null;
+  journal_entry_id: number | null;
+  employee_count: number;
+  gross_total: number;
+  net_total: number;
+  notes: string;
+  settings_snapshot: string;
+  prepared_by: number;
+  approved_by: number | null;
+  paid_by: number | null;
+  paid_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PayrollLineRow {
+  id: number;
+  property_id: number;
+  employee_id: number;
+  period_month: string;
+  base_salary: number;
+  bonuses: number;
+  advances: number;
+  deductions: number;
+  net_salary: number;
+  status: string;
+  journal_entry_id: number | null;
+  created_by: number | null;
+  run_id: number | null;
+  allowances: number;
+  overtime_amount: number;
+  overtime_hours: number;
+  late_minutes: number;
+  late_deduction: number;
+  absent_days: number;
+  absence_deduction: number;
+  buffet_deduction: number;
+  advance_installment: number;
+  advance_id: number | null;
+  gross_salary: number;
+  present_days: number;
+  payslip_number: string;
+  paid_container_id: number | null;
+  paid_at: string | null;
+  excluded: number;
+}
+
+export function getRunOrThrow(db: DatabaseSync, propertyId: number, runId: number): PayrollRunRow {
+  const row = db.prepare('SELECT * FROM payroll_runs WHERE id = ? AND property_id = ?').get(runId, propertyId) as PayrollRunRow | undefined;
+  if (!row) throw hrError('NOT_FOUND', 'مسير الرواتب غير موجود', 404);
+  return row;
+}
+
+export function getRunLines(db: DatabaseSync, propertyId: number, runId: number): PayrollLineRow[] {
+  return db
+    .prepare(
+      `SELECT pe.*, e.full_name, e.employee_code, e.department
+       FROM payroll_entries pe JOIN employees e ON e.id = pe.employee_id
+       WHERE pe.property_id = ? AND pe.run_id = ? ORDER BY e.id ASC`
+    )
+    .all(propertyId, runId) as PayrollLineRow[];
+}
+
+/** Run totals are always the sum of the INCLUDED lines (excluded lines never post). */
+export function recalcRunTotals(db: DatabaseSync, propertyId: number, runId: number): { grossTotal: number; netTotal: number; employeeCount: number } {
+  const agg = db
+    .prepare(
+      `SELECT COALESCE(SUM(gross_salary), 0) AS g, COALESCE(SUM(net_salary), 0) AS n, COUNT(*) AS c
+       FROM payroll_entries WHERE property_id = ? AND run_id = ? AND (excluded IS NULL OR excluded = 0)`
+    )
+    .get(propertyId, runId) as { g: number; n: number; c: number };
+  const totals = { grossTotal: roundMoney(Number(agg.g || 0)), netTotal: roundMoney(Number(agg.n || 0)), employeeCount: Number(agg.c || 0) };
+  db.prepare(
+    `UPDATE payroll_runs SET gross_total = ?, net_total = ?, employee_count = ?, updated_at = datetime('now') WHERE id = ? AND property_id = ?`
+  ).run(totals.grossTotal, totals.netTotal, totals.employeeCount, runId, propertyId);
+  return totals;
+}
+
+function upsertLine(
+  db: DatabaseSync,
+  propertyId: number,
+  run: PayrollRunRow,
+  empId: number,
+  values: {
+    baseSalary: number;
+    allowances: number;
+    overtimeAmount: number;
+    overtimeHours: number;
+    lateMinutes: number;
+    lateDeduction: number;
+    absentDays: number;
+    absenceDeduction: number;
+    buffetDeduction: number;
+    advanceInstallment: number;
+    advanceId: number | null;
+    grossSalary: number;
+    presentDays: number;
+    netSalary: number;
+    payslipNumber: string;
+  },
+  preparedBy: number
+): void {
+  const deductions = roundMoney(values.lateDeduction + values.absenceDeduction);
+  db.prepare(
+    `INSERT INTO payroll_entries (
+       property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
+       status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
+       absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
+       present_days, payslip_number, excluded
+     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+     ON CONFLICT(employee_id, period_month) DO UPDATE SET
+       run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
+       deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
+       journal_entry_id = NULL, paid_container_id = NULL, paid_at = NULL,
+       allowances = excluded.allowances, overtime_amount = excluded.overtime_amount,
+       overtime_hours = excluded.overtime_hours, late_minutes = excluded.late_minutes,
+       late_deduction = excluded.late_deduction, absent_days = excluded.absent_days,
+       absence_deduction = excluded.absence_deduction, buffet_deduction = excluded.buffet_deduction,
+       advance_installment = excluded.advance_installment, advance_id = excluded.advance_id,
+       gross_salary = excluded.gross_salary, present_days = excluded.present_days,
+       payslip_number = excluded.payslip_number, excluded = 0`
+  ).run(
+    propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
+    preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
+    values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
+    values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber
+  );
+}
+
+/**
+ * Compute (or recompute) every line of a DRAFT run from the live
+ * inputs: salary snapshot effective on the 1st of the month,
+ * attendance events + approved leaves, the open advance, the computed
+ * staff buffet balance. Recompute overwrites DRAFT lines only.
+ */
+export function computeRunLines(
+  db: DatabaseSync,
+  propertyId: number,
+  run: PayrollRunRow,
+  settings: HrSettings
+): void {
+  const employees = db
+    .prepare(
+      `SELECT * FROM employees WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY id ASC`
+    )
+    .all(propertyId) as Array<{ id: number }>;
+  let seq = 0;
+  for (const emp of employees) {
+    seq++;
+    const salary = salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
+    const att = computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
+    syncAttendanceLogs(db, propertyId, emp.id, run.period_month, att);
+    const advance = nextInstallmentFor(db, propertyId, emp.id);
+    const buffetBalance =
+      settings.buffetSettleDefault === 'payroll' ? staffBuffetBalance(db, propertyId, emp.id).remaining : 0;
+    const line = computeSalaryLine({
+      baseSalary: salary.baseSalary,
+      allowances: allowancesTotal(salary.allowancesJson),
+      overtimeHours: att.overtimeHoursTotal,
+      lateDays: att.lateDays,
+      absentDays: att.absentDays,
+      advanceInstallment: advance?.installment ?? 0,
+      buffetBalance,
+      settings
+    });
+    upsertLine(db, propertyId, run, emp.id, {
+      baseSalary: salary.baseSalary,
+      allowances: line.allowances,
+      overtimeAmount: line.overtimeAmount,
+      overtimeHours: att.overtimeHoursTotal,
+      lateMinutes: line.lateMinutes,
+      lateDeduction: line.lateDeduction,
+      absentDays: att.absentDays,
+      absenceDeduction: line.absenceDeduction,
+      buffetDeduction: line.buffetDeduction,
+      advanceInstallment: line.advanceInstallment,
+      advanceId: advance?.advance.id ?? null,
+      grossSalary: line.gross,
+      presentDays: att.presentDays,
+      netSalary: line.net,
+      payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
+    }, run.prepared_by);
+  }
+  recalcRunTotals(db, propertyId, run.id);
+}
+
+export function createRun(
+  db: DatabaseSync,
+  propertyId: number,
+  periodMonth: string,
+  preparedBy: AuthUser,
+  notes?: string
+): PayrollRunRow {
+  if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
+  const existing = db
+    .prepare(
+      `SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? AND status NOT IN ('REVERSED','REJECTED') ORDER BY id DESC LIMIT 1`
+    )
+    .get(propertyId, periodMonth) as PayrollRunRow | undefined;
+  if (existing) {
+    throw hrError(
+      'PAYROLL_RUN_EXISTS',
+      `يوجد مسير رواتب مفتوح بالفعل لشهر ${periodMonth} (${existing.voucher_number} — الحالة: ${existing.status})`,
+      409
+    );
+  }
+  const legacy = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM payroll_entries WHERE property_id = ? AND period_month = ? AND run_id IS NULL`
+    )
+    .get(propertyId, periodMonth) as { c: number };
+  if (Number(legacy.c || 0) > 0) {
+    // The old single-employee payroll already posted for this month —
+    // accruing the same month again in a run would double-post.
+    throw hrError(
+      'PAYROLL_LEGACY_ENTRIES_EXIST',
+      `يوجد ${legacy.c} قيد راتب فردي (المسار القديم) لشهر ${periodMonth} — لا يمكن إنشاء مسير لنفس الشهر حتى لا يُرحَّل الراتب مرتين`,
+      409
+    );
+  }
+  const voucher = nextHrVoucher(db, propertyId, 'payroll_runs', 'voucher_number', 'PAY');
+  const settings = getHrSettings(db, propertyId);
+  const res = db
+    .prepare(
+      `INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, notes, settings_snapshot, prepared_by)
+       VALUES (?, ?, ?, 'DRAFT', ?, ?, ?)`
+    )
+    .run(propertyId, periodMonth, voucher, String(notes || ''), hrSettingsSnapshot(db, propertyId), preparedBy.id);
+  const run = getRunOrThrow(db, propertyId, Number(res.lastInsertRowid));
+  try {
+    computeRunLines(db, propertyId, run, settings);
+  } catch (err) {
+    // A failed draft must not leave a half-computed run behind.
+    db.prepare('DELETE FROM payroll_entries WHERE run_id = ?').run(run.id);
+    db.prepare('DELETE FROM payroll_runs WHERE id = ?').run(run.id);
+    throw err;
+  }
+  logHrArabic(db, {
+    propertyId, user: preparedBy, action: 'PAYROLL_RUN_CREATED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: voucher,
+    messageAr: `تم إنشاء مسير رواتب شهر ${periodMonth} (${voucher}) كمسودة`,
+    after: { voucherNumber: voucher, periodMonth }
+  });
+  broadcastEvent(propertyId, 'PAYROLL_RUN_CREATED', { runId: run.id, voucherNumber: voucher });
+  return getRunOrThrow(db, propertyId, run.id);
+}
+
+export function recomputeRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'DRAFT') {
+    throw hrError('INVALID_RUN_STATE', `لا يمكن إعادة حساب مسير ${run.voucher_number} — حالته ${run.status} (إعادة الحساب للمسودة فقط)`, 409);
+  }
+  computeRunLines(db, propertyId, run, getHrSettings(db, propertyId));
+  return getRunOrThrow(db, propertyId, runId);
+}
+
+/** DRAFT -> PENDING_APPROVAL data for the route to file the approval request. */
+export function prepareSubmit(db: DatabaseSync, propertyId: number, runId: number): { run: PayrollRunRow; netTotal: number } {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'DRAFT') {
+    throw hrError('INVALID_RUN_STATE', `لا يمكن إرسال مسير ${run.voucher_number} للاعتماد — حالته ${run.status}`, 409);
+  }
+  const totals = recalcRunTotals(db, propertyId, runId);
+  return { run: getRunOrThrow(db, propertyId, runId), netTotal: totals.netTotal };
+}
+
+export function markRunPendingApproval(db: DatabaseSync, propertyId: number, runId: number, approvalRequestId: number): void {
+  const upd = db
+    .prepare(`UPDATE payroll_runs SET status = 'PENDING_APPROVAL', approval_request_id = ?, updated_at = datetime('now') WHERE id = ? AND property_id = ? AND status = 'DRAFT'`)
+    .run(approvalRequestId, runId, propertyId);
+  if (upd.changes !== 1) throw hrError('INVALID_RUN_STATE', 'تغيّرت حالة المسير أثناء الإرسال للاعتماد', 409);
+}
+
+/** Rejection side effect (called from approvalService): back to DRAFT-able REJECTED. */
+export function rejectRun(db: DatabaseSync, propertyId: number, runId: number, reason: string, user: AuthUser): void {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'PENDING_APPROVAL') return;
+  db.prepare(`UPDATE payroll_runs SET status = 'REJECTED', updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
+  logHrArabic(db, {
+    propertyId, user, action: 'PAYROLL_RUN_REJECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `تم رفض مسير رواتب شهر ${run.period_month} (${run.voucher_number}) — السبب: ${reason} — يمكن تصحيحه وإعادة إرساله`,
+    reason, after: { status: 'REJECTED' }
+  });
+  emitNotification(db, {
+    propertyId, type: 'PAYROLL_REJECTED', severity: 'error',
+    audience: { userId: run.prepared_by },
+    titleAr: `تم رفض مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Rejected (${run.voucher_number})`,
+    bodyAr: `السبب: ${reason}`, bodyEn: `Reason: ${reason}`,
+    linkRoute: '/hr/payroll', entityType: 'PAYROLL_RUN', entityId: run.id,
+    data: { runId: run.id, voucherNumber: run.voucher_number },
+    dedupKey: `PAYROLL_REJECTED:${run.voucher_number}`
+  });
+}
+
+/** A REJECTED run goes back to DRAFT for correction (rejection is not terminal). */
+export function reopenRejectedRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'REJECTED') throw hrError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس مرفوضًا (${run.status})`, 409);
+  db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
+  return getRunOrThrow(db, propertyId, runId);
+}
+
+/**
+ * Approval executor (called from approvalService): posts the ONE
+ * accrual journal for the run — Dr 5301 Σgross / Cr 2302 Σnet +
+ * 1207 Σadvance + 1203 Σbuffet — and marks the run APPROVED.
+ * Idempotent: an already-APPROVED run returns its existing journal.
+ */
+export function executePayrollRunApproval(
+  db: DatabaseSync,
+  propertyId: number,
+  runId: number,
+  approver: AuthUser
+): { journalEntryId: number | null; journalNumber: string | null } {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status === 'APPROVED' && run.journal_entry_id) {
+    const je = db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(run.journal_entry_id) as
+      | { entry_number: string }
+      | undefined;
+    return { journalEntryId: run.journal_entry_id, journalNumber: je?.entry_number || null };
+  }
+  if (run.status !== 'PENDING_APPROVAL') {
+    throw new AccountingError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس في حالة انتظار الاعتماد (${run.status})`, 409);
+  }
+  const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded);
+  const grossTotal = roundMoney(lines.reduce((s, l) => s + Number(l.gross_salary || 0), 0));
+  const netTotal = roundMoney(lines.reduce((s, l) => s + Number(l.net_salary || 0), 0));
+  const advTotal = roundMoney(lines.reduce((s, l) => s + Number(l.advance_installment || 0), 0));
+  const bufTotal = roundMoney(lines.reduce((s, l) => s + Number(l.buffet_deduction || 0), 0));
+  // Balanced by construction (§3.2: gross − advance − buffet = net);
+  // assert before insert — the trial-balance guard.
+  if (toMinorUnits(grossTotal) !== toMinorUnits(roundMoney(netTotal + advTotal + bufTotal))) {
+    throw new AccountingError(
+      'UNBALANCED_PAYROLL',
+      `مسير ${run.voucher_number} غير متوازن: إجمالي ${grossTotal} ≠ صافي ${netTotal} + سلف ${advTotal} + بوفيه ${bufTotal}`,
+      409
+    );
+  }
+  let journalEntryId: number | null = null;
+  let journalNumber: string | null = null;
+  if (grossTotal > 0) {
+    const creditLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
+    if (netTotal > 0) {
+      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: 0, credit: netTotal, description: `رواتب مستحقة — ${run.voucher_number}` });
+    }
+    if (advTotal > 0) {
+      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: 0, credit: advTotal, description: `استرداد سلف من مسير ${run.voucher_number}` });
+    }
+    if (bufTotal > 0) {
+      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'STAFF_AR'), debit: 0, credit: bufTotal, description: `خصم بوفيه من مسير ${run.voucher_number}` });
+    }
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: formatDateISO(),
+      sourceModule: 'HR_PAYROLL',
+      sourceId: run.id,
+      referenceNumber: run.voucher_number,
+      description: `استحقاق رواتب شهر ${run.period_month} (${run.voucher_number}) — ${lines.length} موظف`,
+      createdBy: run.prepared_by,
+      approvedBy: approver.id,
+      approvalRequestId: run.approval_request_id,
+      lines: [
+        { accountId: getAccountIdByRole(db, propertyId, 'EXP_PAYROLL'), debit: grossTotal, credit: 0, description: `رواتب شهر ${run.period_month}`, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ADMIN') },
+        ...creditLines
+      ]
+    });
+    journalEntryId = je.id;
+    journalNumber = je.entryNumber;
+  }
+  const upd = db
+    .prepare(
+      `UPDATE payroll_runs SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, gross_total = ?, net_total = ?, updated_at = datetime('now')
+       WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
+    )
+    .run(journalEntryId, approver.id, grossTotal, netTotal, runId, propertyId);
+  if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة المسير أثناء الاعتماد', 409);
+  db.prepare(`UPDATE payroll_entries SET status = 'APPROVED', journal_entry_id = ? WHERE run_id = ? AND (excluded IS NULL OR excluded = 0)`).run(
+    journalEntryId, runId
+  );
+  logHrArabic(db, {
+    propertyId, user: approver, action: 'PAYROLL_RUN_APPROVED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `تم اعتماد مسير رواتب شهر ${run.period_month} (${run.voucher_number}): إجمالي ${grossTotal} — صافي مستحق ${netTotal} — سلف ${advTotal} — بوفيه ${bufTotal}${journalNumber ? ` — قيد ${journalNumber}` : ''}`,
+    after: { status: 'APPROVED', grossTotal, netTotal, advTotal, bufTotal, journalEntryId }
+  });
+  emitNotification(db, {
+    propertyId, type: 'PAYROLL_APPROVED', severity: 'success',
+    audience: { userId: run.prepared_by },
+    titleAr: `تم اعتماد مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Approved (${run.voucher_number})`,
+    bodyAr: `مسير شهر ${run.period_month}: صافي مستحق ${netTotal} — جاهز للصرف.`,
+    bodyEn: `Payroll for ${run.period_month}: net payable ${netTotal} — ready to pay.`,
+    linkRoute: '/hr/payroll', entityType: 'PAYROLL_RUN', entityId: run.id,
+    data: { runId: run.id, voucherNumber: run.voucher_number, netTotal },
+    dedupKey: `PAYROLL_APPROVED:${run.voucher_number}`
+  });
+  broadcastEvent(propertyId, 'PAYROLL_RUN_APPROVED', { runId: run.id, voucherNumber: run.voucher_number });
+  return { journalEntryId, journalNumber };
+}
+
+// ---------- buffet settlement inside the run ----------
+
+function settleBuffetForLine(
+  db: DatabaseSync,
+  propertyId: number,
+  run: PayrollRunRow,
+  line: PayrollLineRow,
+  actor: AuthUser
+): void {
+  const amount = roundMoney(line.buffet_deduction);
+  if (amount <= 0) return;
+  const start = monthStart(run.period_month);
+  const end = monthEnd(run.period_month);
+  const setRes = db
+    .prepare(
+      `INSERT INTO staff_buffet_settlements (property_id, employee_id, period_start, period_end, total_amount, settlement_mode, journal_entry_id, created_by)
+       VALUES (?, ?, ?, ?, ?, 'PAYROLL', ?, ?)`
+    )
+    .run(propertyId, line.employee_id, start, end, amount, run.journal_entry_id, actor.id);
+  const settlementId = Number(setRes.lastInsertRowid);
+  const orders = db
+    .prepare(
+      `SELECT po.id, po.total_amount,
+              COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE pos_order_id = po.id), 0) AS paid
+       FROM pos_orders po
+       WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.staff_employee_id = ?
+         AND po.payment_status = 'CHARGED_TO_ROOM' AND po.staff_pay_status = 'ON_ACCOUNT'
+       ORDER BY po.id ASC`
+    )
+    .all(propertyId, line.employee_id) as Array<{ id: number; total_amount: number; paid: number }>;
+  let remaining = amount;
+  const insPay = db.prepare(
+    `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, settlement_id, journal_entry_id, pos_order_id, notes, created_by)
+     VALUES (?, ?, ?, 'PAYROLL', NULL, NULL, ?, ?, ?, ?, ?)`
+  );
+  for (const order of orders) {
+    if (remaining <= 0) break;
+    const orderRemaining = roundMoney(Number(order.total_amount || 0) - Number(order.paid || 0));
+    if (orderRemaining <= 0) continue;
+    const pay = roundMoney(Math.min(orderRemaining, remaining));
+    insPay.run(propertyId, line.employee_id, pay, settlementId, run.journal_entry_id, order.id, `خصم من مسير الرواتب ${run.voucher_number}`, actor.id);
+    remaining = roundMoney(remaining - pay);
+    if (pay >= orderRemaining - 0.005) {
+      db.prepare(`UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`).run(order.id);
+    }
+  }
+  if (remaining > 0.005) {
+    // Safety net: deduction exceeded the sum of open order remainders
+    // (rounding) — the lump row keeps staffBalance() exact.
+    insPay.run(propertyId, line.employee_id, remaining, settlementId, run.journal_entry_id, null, `خصم من مسير الرواتب ${run.voucher_number} (متبقٍ)`, actor.id);
+  }
+}
+
+// ---------- pay ----------
+
+function findPaymentJournal(db: DatabaseSync, propertyId: number, voucher: string): { id: number; entry_number: string } | undefined {
+  return db
+    .prepare(
+      `SELECT id, entry_number FROM journal_entries WHERE property_id = ? AND source_module = 'HR_PAYROLL_PAYMENT' AND reference_number = ? ORDER BY id DESC LIMIT 1`
+    )
+    .get(propertyId, voucher) as { id: number; entry_number: string } | undefined;
+}
+
+/**
+ * Pay an APPROVED run, atomically: one payment journal
+ * (Dr 2302 Σnet / Cr container(s)), one portion move per container,
+ * advance recoveries + buffet settlements per line. Any short
+ * container refuses the WHOLE run (409, nothing half-paid).
+ * Idempotent: an already-PAID run returns its existing payment journal.
+ */
+export function payRun(
+  db: DatabaseSync,
+  propertyId: number,
+  runId: number,
+  containerId: number,
+  actor: AuthUser,
+  lineContainers?: Record<number, number>
+): { paymentJournalEntryId: number | null; paymentJournalNumber: string | null; alreadyPaid: boolean } {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status === 'PAID') {
+    const existing = findPaymentJournal(db, propertyId, run.voucher_number);
+    return { paymentJournalEntryId: existing?.id ?? null, paymentJournalNumber: existing?.entry_number ?? null, alreadyPaid: true };
+  }
+  if (run.status !== 'APPROVED') {
+    throw hrError('INVALID_RUN_STATE', `لا يمكن صرف مسير ${run.voucher_number} — حالته ${run.status} (الصرف بعد الاعتماد فقط)`, 409);
+  }
+  const base = getBaseCurrency(db, propertyId);
+  const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded);
+  // Group net pay by container (run default, per-line override wins).
+  const byContainer = new Map<number, { container: ReturnType<typeof getContainerOrThrow>; boxId: number; boxName: string; amount: number }>();
+  const adminBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+  for (const line of lines) {
+    const net = roundMoney(Number(line.net_salary || 0));
+    if (net <= 0) continue;
+    const cid = lineContainers?.[line.id] ?? line.paid_container_id ?? Number(containerId);
+    let group = byContainer.get(cid);
+    if (!group) {
+      const container = getContainerOrThrow(db, propertyId, cid);
+      assertBaseCurrencyContainer(db, propertyId, container);
+      const boxId = resolvePortionBoxId(db, propertyId, container, adminBoxId);
+      if (!boxId) throw hrError('CASH_BOX_NOT_FOUND', `الحاوية ${container.name_ar} غير مرتبطة بأي خزنة`, 404);
+      const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
+        | { name_ar: string }
+        | undefined;
+      group = { container, boxId, boxName: box?.name_ar || '', amount: 0 };
+      byContainer.set(cid, group);
+    }
+    group.amount = roundMoney(group.amount + net);
+  }
+  const netTotal = roundMoney([...byContainer.values()].reduce((s, g) => s + g.amount, 0));
+  // Sufficiency FIRST (all containers), before anything is written.
+  for (const group of byContainer.values()) {
+    const portion = getPortionBalance(db, propertyId, group.container.id, group.boxId);
+    if (portion < group.amount) {
+      throw hrError(
+        'INSUFFICIENT_CASH',
+        `الحصة المتاحة من حاوية ${group.container.name_ar} في خزنة ${group.boxName} هي ${portion} ${group.container.currency} والمبلغ المطلوب ${group.amount} ${group.container.currency} — لم يُصرف شيء من المسير`,
+        409
+      );
+    }
+  }
+  let paymentJournalEntryId: number | null = null;
+  let paymentJournalNumber: string | null = null;
+  if (netTotal > 0) {
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: formatDateISO(),
+      sourceModule: 'HR_PAYROLL_PAYMENT',
+      sourceId: run.id,
+      referenceNumber: run.voucher_number,
+      description: `صرف رواتب شهر ${run.period_month} (${run.voucher_number})`,
+      createdBy: run.prepared_by,
+      approvedBy: actor.id,
+      lines: [
+        { accountId: getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: netTotal, credit: 0, description: `صرف رواتب — ${run.voucher_number}` },
+        ...[...byContainer.values()].map((g) => ({
+          accountId: g.container.account_id,
+          debit: 0,
+          credit: g.amount,
+          description: `صرف رواتب من ${g.container.name_ar} — ${run.voucher_number}`
+        }))
+      ]
+    });
+    paymentJournalEntryId = je.id;
+    paymentJournalNumber = je.entryNumber;
+    for (const group of byContainer.values()) {
+      applyContainerDelta(db, propertyId, group.container, -group.amount, {
+        txType: 'WITHDRAWAL',
+        boxTxType: 'PAYMENT',
+        description: `صرف رواتب شهر ${run.period_month} (${run.voucher_number})`,
+        journalEntryId: je.id,
+        boxId: group.boxId,
+        referenceType: 'PAYROLL',
+        referenceId: String(run.id),
+        userId: actor.id
+      });
+    }
+  }
+  // Per-line effects: advance recoveries + buffet settlements.
+  for (const line of lines) {
+    if (Number(line.advance_installment || 0) > 0 && line.advance_id) {
+      recordRecovery(db, propertyId, line.advance_id, run.id, Number(line.advance_installment));
+    }
+    if (Number(line.buffet_deduction || 0) > 0) {
+      settleBuffetForLine(db, propertyId, run, line, actor);
+    }
+    const net = roundMoney(Number(line.net_salary || 0));
+    const cid = lineContainers?.[line.id] ?? line.paid_container_id ?? Number(containerId);
+    db.prepare(
+      `UPDATE payroll_entries SET status = 'PAID', paid_container_id = ?, paid_at = datetime('now') WHERE id = ? AND property_id = ?`
+    ).run(net > 0 ? cid : line.paid_container_id ?? null, line.id, propertyId);
+  }
+  db.prepare(
+    `UPDATE payroll_runs SET status = 'PAID', paid_by = ?, paid_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND property_id = ?`
+  ).run(actor.id, runId, propertyId);
+  logHrArabic(db, {
+    propertyId, user: actor, action: 'PAYROLL_RUN_PAID', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `تم صرف مسير رواتب شهر ${run.period_month} (${run.voucher_number}): صافي ${netTotal} ${base}${paymentJournalNumber ? ` — قيد ${paymentJournalNumber}` : ''}`,
+    after: { status: 'PAID', netTotal, paymentJournalEntryId }
+  });
+  emitNotification(db, {
+    propertyId, type: 'PAYROLL_PAID', severity: 'success',
+    audience: { userId: run.prepared_by },
+    titleAr: `تم صرف مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Paid (${run.voucher_number})`,
+    bodyAr: `تم صرف رواتب شهر ${run.period_month}: ${netTotal} ${base}.`,
+    bodyEn: `Salaries for ${run.period_month} paid: ${netTotal} ${base}.`,
+    linkRoute: '/hr/payroll', entityType: 'PAYROLL_RUN', entityId: run.id,
+    data: { runId: run.id, voucherNumber: run.voucher_number, netTotal },
+    dedupKey: `PAYROLL_PAID:${run.voucher_number}`
+  });
+  broadcastEvent(propertyId, 'PAYROLL_RUN_PAID', { runId: run.id, voucherNumber: run.voucher_number });
+  return { paymentJournalEntryId, paymentJournalNumber, alreadyPaid: false };
+}
+
+// ---------- reversal ----------
+
+function mirrorJournal(
+  db: DatabaseSync,
+  propertyId: number,
+  entryId: number,
+  sourceModule: string,
+  referenceNumber: string,
+  actor: AuthUser,
+  createdBy: number
+): { id: number; entryNumber: string } {
+  const entry = db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(entryId, propertyId) as
+    | { id: number; entry_number: string; status: string }
+    | undefined;
+  if (!entry) throw hrError('NOT_FOUND', 'القيد الأصلي غير موجود', 404);
+  const lines = db.prepare('SELECT * FROM journal_lines WHERE journal_entry_id = ? ORDER BY id ASC').all(entryId) as Array<{
+    account_id: number; cost_center_id: number | null; debit: number; credit: number; description: string; party_type: string; party_id: number | null;
+  }>;
+  const je = postJournalEntry(db, {
+    propertyId,
+    entryDate: formatDateISO(),
+    sourceModule,
+    sourceId: entryId,
+    referenceNumber,
+    description: `عكس قيد ${entry.entry_number} (${referenceNumber})`,
+    createdBy,
+    approvedBy: actor.id,
+    reversalOfEntryId: entryId,
+    lines: lines.map((l) => ({
+      accountId: l.account_id,
+      costCenterId: l.cost_center_id,
+      debit: roundMoney(Number(l.credit || 0)),
+      credit: roundMoney(Number(l.debit || 0)),
+      description: l.description,
+      partyType: l.party_type || '',
+      partyId: l.party_id
+    }))
+  });
+  return { id: je.id, entryNumber: je.entryNumber };
+}
+
+/**
+ * Reverse an APPROVED or PAID run. Posts the mirror of the accrual
+ * journal (and, for a PAID run, the mirror of the payment journal
+ * plus the container portions back), restores advance recoveries and
+ * buffet settlements, and frees the month for a corrected re-run.
+ * Idempotent: a second reverse returns the existing reversal journal.
+ */
+export function reverseRun(
+  db: DatabaseSync,
+  propertyId: number,
+  runId: number,
+  actor: AuthUser,
+  reason?: string
+): { reversalJournalEntryId: number | null; paymentReversalJournalEntryId: number | null } {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status === 'REVERSED') {
+    const existing = db
+      .prepare(
+        `SELECT id FROM journal_entries WHERE property_id = ? AND source_module = 'HR_PAYROLL_REVERSAL' AND reference_number = ? ORDER BY id DESC LIMIT 1`
+      )
+      .get(propertyId, `${run.voucher_number}-R`) as { id: number } | undefined;
+    return { reversalJournalEntryId: existing?.id ?? null, paymentReversalJournalEntryId: null };
+  }
+  if (run.status !== 'APPROVED' && run.status !== 'PAID') {
+    throw hrError('INVALID_RUN_STATE', `لا يمكن عكس مسير ${run.voucher_number} — حالته ${run.status} (العكس بعد الاعتماد/الصرف فقط)`, 409);
+  }
+  if (!reason || !String(reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب العكس مطلوب', 400);
+  let reversalJournalEntryId: number | null = null;
+  let paymentReversalJournalEntryId: number | null = null;
+  if (run.journal_entry_id) {
+    const mirror = mirrorJournal(db, propertyId, run.journal_entry_id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R`, actor, run.prepared_by);
+    reversalJournalEntryId = mirror.id;
+  }
+  if (run.status === 'PAID') {
+    const paymentJe = findPaymentJournal(db, propertyId, run.voucher_number);
+    if (paymentJe) {
+      const mirror = mirrorJournal(db, propertyId, paymentJe.id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R-PAY`, actor, run.prepared_by);
+      paymentReversalJournalEntryId = mirror.id;
+      // Restore the container portions the payment took.
+      const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded && Number(l.net_salary || 0) > 0);
+      const adminBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+      const byContainer = new Map<number, number>();
+      for (const line of lines) {
+        const cid = Number(line.paid_container_id || 0);
+        if (!cid) continue;
+        byContainer.set(cid, roundMoney((byContainer.get(cid) || 0) + Number(line.net_salary || 0)));
+      }
+      for (const [cid, amount] of byContainer) {
+        const container = getContainerOrThrow(db, propertyId, cid);
+        applyContainerDelta(db, propertyId, container, amount, {
+          txType: 'DEPOSIT',
+          boxTxType: 'RECEIPT',
+          description: `عكس صرف رواتب ${run.voucher_number} — ${run.period_month}`,
+          journalEntryId: mirror.id,
+          boxId: resolvePortionBoxId(db, propertyId, container, adminBoxId),
+          referenceType: 'PAYROLL',
+          referenceId: String(run.id),
+          userId: actor.id
+        });
+      }
+    }
+  }
+  // Free the month + restore advances (recoveries of a REVERSED run
+  // no longer count) and buffet settlements (per-order precise).
+  db.prepare(`UPDATE payroll_runs SET status = 'REVERSED', updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
+  const affectedAdvances = db
+    .prepare(`SELECT DISTINCT advance_id FROM employee_advance_recoveries WHERE payroll_run_id = ?`)
+    .all(runId) as Array<{ advance_id: number }>;
+  if (run.journal_entry_id) {
+    const settlements = db
+      .prepare(`SELECT id FROM staff_buffet_settlements WHERE property_id = ? AND journal_entry_id = ? AND settlement_mode = 'PAYROLL'`)
+      .all(propertyId, run.journal_entry_id) as Array<{ id: number }>;
+    if (settlements.length > 0) {
+      const ids = settlements.map((s) => s.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const orderIds = db
+        .prepare(`SELECT DISTINCT pos_order_id FROM staff_buffet_payments WHERE settlement_id IN (${placeholders}) AND pos_order_id IS NOT NULL`)
+        .all(...ids) as Array<{ pos_order_id: number }>;
+      for (const o of orderIds) {
+        db.prepare(`UPDATE pos_orders SET staff_pay_status = 'ON_ACCOUNT', is_archived = 0, archived_at = NULL WHERE id = ?`).run(o.pos_order_id);
+      }
+      db.prepare(`DELETE FROM staff_buffet_payments WHERE settlement_id IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM staff_buffet_settlements WHERE id IN (${placeholders})`).run(...ids);
+    }
+  }
+  for (const a of affectedAdvances) recomputeAdvanceState(db, propertyId, a.advance_id);
+  db.prepare(
+    `UPDATE payroll_entries SET status = 'DRAFT', journal_entry_id = NULL, paid_container_id = NULL, paid_at = NULL WHERE run_id = ?`
+  ).run(runId);
+  logHrArabic(db, {
+    propertyId, user: actor, action: 'PAYROLL_RUN_REVERSED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `تم عكس مسير رواتب شهر ${run.period_month} (${run.voucher_number}) — السبب: ${reason} — الشهر متاح الآن لمسير مصحح`,
+    reason, after: { status: 'REVERSED', reversalJournalEntryId, paymentReversalJournalEntryId }
+  });
+  broadcastEvent(propertyId, 'PAYROLL_RUN_REVERSED', { runId: run.id, voucherNumber: run.voucher_number });
+  return { reversalJournalEntryId, paymentReversalJournalEntryId };
+}
+
+// ---------- manual line correction (DRAFT only) ----------
+
+export function correctLine(
+  db: DatabaseSync,
+  propertyId: number,
+  runId: number,
+  lineId: number,
+  input: {
+    reason: string;
+    grossSalary?: number;
+    netSalary?: number;
+    allowances?: number;
+    overtimeAmount?: number;
+    overtimeHours?: number;
+    lateMinutes?: number;
+    lateDeduction?: number;
+    absentDays?: number;
+    absenceDeduction?: number;
+    buffetDeduction?: number;
+    advanceInstallment?: number;
+    presentDays?: number;
+    excluded?: boolean;
+    paidContainerId?: number | null;
+  },
+  actor: AuthUser
+): PayrollLineRow {
+  const run = getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'DRAFT') {
+    throw hrError('INVALID_RUN_STATE', `لا يمكن تصحيح سطر في مسير ${run.voucher_number} — حالته ${run.status} (التصحيح للمسودة فقط)`, 409);
+  }
+  if (!input.reason || !String(input.reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
+  const line = db.prepare('SELECT * FROM payroll_entries WHERE id = ? AND run_id = ? AND property_id = ?').get(lineId, runId, propertyId) as
+    | PayrollLineRow
+    | undefined;
+  if (!line) throw hrError('NOT_FOUND', 'سطر المسير غير موجود', 404);
+  const num = (v: number | undefined, fallback: number): number => {
+    if (v === undefined || v === null) return fallback;
+    const n = roundMoney(Number(v));
+    if (!Number.isFinite(n) || n < 0) throw hrError('VALIDATION_ERROR', 'مبالغ التصحيح يجب أن تكون أرقامًا ≥ 0');
+    return n;
+  };
+  const next = {
+    grossSalary: num(input.grossSalary, Number(line.gross_salary || 0)),
+    netSalary: num(input.netSalary, Number(line.net_salary || 0)),
+    advanceInstallment: num(input.advanceInstallment, Number(line.advance_installment || 0)),
+    buffetDeduction: num(input.buffetDeduction, Number(line.buffet_deduction || 0))
+  };
+  // The line must stay consistent or the accrual journal cannot
+  // balance at approve time: net = gross − advance − buffet.
+  if (toMinorUnits(next.netSalary) !== toMinorUnits(roundMoney(next.grossSalary - next.advanceInstallment - next.buffetDeduction))) {
+    throw hrError(
+      'VALIDATION_ERROR',
+      `الصافي يجب أن يساوي الإجمالي − السلفة − البوفيه (${next.grossSalary} − ${next.advanceInstallment} − ${next.buffetDeduction} = ${roundMoney(next.grossSalary - next.advanceInstallment - next.buffetDeduction)})`,
+      400
+    );
+  }
+  const before = { ...line };
+  db.prepare(
+    `UPDATE payroll_entries SET
+       gross_salary = ?, net_salary = ?, allowances = ?, overtime_amount = ?, overtime_hours = ?,
+       late_minutes = ?, late_deduction = ?, absent_days = ?, absence_deduction = ?,
+       buffet_deduction = ?, advance_installment = ?, present_days = ?, excluded = ?,
+       paid_container_id = ?, deductions = ?
+     WHERE id = ? AND property_id = ?`
+  ).run(
+    next.grossSalary, next.netSalary,
+    num(input.allowances, Number(line.allowances || 0)),
+    num(input.overtimeAmount, Number(line.overtime_amount || 0)),
+    input.overtimeHours !== undefined ? roundMoney(Number(input.overtimeHours)) : Number(line.overtime_hours || 0),
+    input.lateMinutes !== undefined ? Math.max(0, Math.floor(Number(input.lateMinutes))) : Number(line.late_minutes || 0),
+    num(input.lateDeduction, Number(line.late_deduction || 0)),
+    input.absentDays !== undefined ? roundMoney(Number(input.absentDays)) : Number(line.absent_days || 0),
+    num(input.absenceDeduction, Number(line.absence_deduction || 0)),
+    next.buffetDeduction, next.advanceInstallment,
+    input.presentDays !== undefined ? roundMoney(Number(input.presentDays)) : Number(line.present_days || 0),
+    input.excluded !== undefined ? (input.excluded ? 1 : 0) : Number(line.excluded || 0),
+    input.paidContainerId !== undefined ? (input.paidContainerId ? Number(input.paidContainerId) : null) : line.paid_container_id,
+    roundMoney(num(input.lateDeduction, Number(line.late_deduction || 0)) + num(input.absenceDeduction, Number(line.absence_deduction || 0))),
+    lineId, propertyId
+  );
+  recalcRunTotals(db, propertyId, runId);
+  const after = db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as PayrollLineRow;
+  logHrArabic(db, {
+    propertyId, user: actor, action: 'PAYROLL_LINE_CORRECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `تم تصحيح سطر الموظف في مسير ${run.voucher_number} يدويًا — السبب: ${input.reason}`,
+    reason: input.reason,
+    before: { grossSalary: before.gross_salary, netSalary: before.net_salary, advanceInstallment: before.advance_installment, buffetDeduction: before.buffet_deduction },
+    after: { grossSalary: after.gross_salary, netSalary: after.net_salary, advanceInstallment: after.advance_installment, buffetDeduction: after.buffet_deduction }
+  });
+  return after;
+}
+
+// ---------- read helpers ----------
+
+export function getRunDetail(db: DatabaseSync, propertyId: number, runId: number) {
+  const run = getRunOrThrow(db, propertyId, runId);
+  const lines = getRunLines(db, propertyId, runId).map((l) => {
+    const emp = l as PayrollLineRow & { full_name: string; employee_code: string; department: string };
+    // Buffet remainder: the live balance minus this run's deduction
+    // (before pay); after pay the live balance already excludes it.
+    const live = staffBuffetBalance(db, propertyId, l.employee_id).remaining;
+    const buffetRemaining = run.status === 'PAID'
+      ? live
+      : roundMoney(Math.max(0, live - Number(l.buffet_deduction || 0)));
+    return { ...emp, buffetRemaining };
+  });
+  return { run, lines };
+}
+
+export function getPayslip(db: DatabaseSync, propertyId: number, runId: number, employeeId: number) {
+  const run = getRunOrThrow(db, propertyId, runId);
+  const line = db
+    .prepare(`SELECT * FROM payroll_entries WHERE run_id = ? AND employee_id = ? AND property_id = ?`)
+    .get(runId, employeeId, propertyId) as PayrollLineRow | undefined;
+  if (!line) throw hrError('NOT_FOUND', 'لا يوجد سطر لهذا الموظف في المسير', 404);
+  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const advance = line.advance_id
+    ? (db.prepare('SELECT voucher_number, amount, remaining FROM employee_advances WHERE id = ?').get(line.advance_id) as
+        | { voucher_number: string; amount: number; remaining: number }
+        | undefined)
+    : null;
+  let settingsSnapshot: HrSettings | null = null;
+  try {
+    settingsSnapshot = JSON.parse(run.settings_snapshot || '{}') as HrSettings;
+  } catch {
+    settingsSnapshot = null;
+  }
+  return {
+    run: { id: run.id, periodMonth: run.period_month, voucherNumber: run.voucher_number, status: run.status },
+    employee: { id: emp.id, employeeCode: emp.employee_code, fullName: emp.full_name, department: emp.department, jobTitle: emp.job_title },
+    line,
+    advance,
+    settingsSnapshot,
+    baseCurrency: getBaseCurrency(db, propertyId)
+  };
+}
+
+/** Points leaderboard — one query, SUM over the append-only ledger. */
+export function pointsLeaderboard(
+  db: DatabaseSync,
+  propertyId: number,
+  period: 'day' | 'week' | 'month' | 'all'
+): Array<{ employeeId: number; fullName: string; employeeCode: string; department: string; points: number; byType: Array<{ eventType: string; points: number }> }> {
+  const today = formatDateISO();
+  const month = today.slice(0, 7);
+  let where = '';
+  let params: Array<string | number> = [propertyId];
+  if (period === 'day') {
+    where = 'AND period_day = ?';
+    params.push(today);
+  } else if (period === 'week') {
+    const d = new Date(`${today}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - 6);
+    where = 'AND period_day >= ?';
+    params.push(d.toISOString().slice(0, 10));
+  } else if (period === 'month') {
+    where = 'AND substr(period_day, 1, 7) = ?';
+    params.push(month);
+  }
+  const rows = db
+    .prepare(
+      `SELECT l.employee_id, e.full_name, e.employee_code, e.department, COALESCE(SUM(l.points), 0) AS points
+       FROM housekeeping_points_ledger l JOIN employees e ON e.id = l.employee_id
+       WHERE l.property_id = ? ${where}
+       GROUP BY l.employee_id ORDER BY points DESC`
+    )
+    .all(...params) as Array<{ employee_id: number; full_name: string; employee_code: string; department: string; points: number }>;
+  return rows.map((r) => {
+    const byType = db
+      .prepare(
+        `SELECT event_type, COALESCE(SUM(points), 0) AS points FROM housekeeping_points_ledger
+         WHERE property_id = ? AND employee_id = ? ${where} GROUP BY event_type ORDER BY points DESC`
+      )
+      .all(propertyId, r.employee_id, ...params.slice(1)) as Array<{ event_type: string; points: number }>;
+    return {
+      employeeId: r.employee_id,
+      fullName: r.full_name,
+      employeeCode: r.employee_code,
+      department: r.department,
+      points: Number(r.points || 0),
+      byType: byType.map((b) => ({ eventType: b.event_type, points: Number(b.points || 0) }))
+    };
+  });
+}
