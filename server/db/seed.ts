@@ -100,6 +100,10 @@ export const PERMISSIONS_SEED = [
   { code: 'hr.payroll.pay', module: 'hr', name_ar: 'صرف الرواتب', name_en: 'Pay Salaries' },
   { code: 'hr.settings.manage', module: 'hr', name_ar: 'إدارة إعدادات الموارد البشرية', name_en: 'Manage HR Settings' },
   { code: 'hr.points.manage', module: 'hr', name_ar: 'إدارة نقاط الموظفين', name_en: 'Manage Employee Points' },
+  // Employee personal board + geofence (migration 039)
+  { code: 'board.view', module: 'board', name_ar: 'عرض لوحتي الشخصية', name_en: 'View My Personal Board' },
+  { code: 'hr.geofence.manage', module: 'hr', name_ar: 'إدارة موقع الفندق ونطاق الحضور', name_en: 'Manage Hotel Location & Geofence' },
+  { code: 'hr.geofence.view', module: 'hr', name_ar: 'عرض سجل محاولات الحضور الجغرافي', name_en: 'View Geofence Attempts Log' },
   // Reports, Printing, Admin
   { code: 'reports.view', module: 'reports', name_ar: 'عرض التقارير', name_en: 'View Reports' },
   { code: 'reports.export', module: 'reports', name_ar: 'طباعة وتصدير التقارير', name_en: 'Print & Export Reports' },
@@ -117,7 +121,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   // what from the editable roles screen in Admin & Security.
   HOTEL_MANAGER: PERMISSIONS_SEED.map((p) => p.code),
   FRONT_DESK_MANAGER: [
-    'dashboard.view', 'rooms.view', 'rooms.manage', 'reservations.view', 'reservations.create',
+    'board.view', 'dashboard.view', 'rooms.view', 'rooms.manage', 'reservations.view', 'reservations.create',
     'reservations.edit', 'reservations.cancel', 'reservations.discount', 'frontdesk.operate',
     'guests.view', 'guests.manage', 'guests.merge', 'ocr.scan', 'ocr.approve', 'ocr.view_pii',
     'payments.view', 'payments.record', 'approvals.view', 'approvals.decide',
@@ -126,7 +130,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive'
   ],
   RECEPTIONIST: [
-    'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
+    'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
     'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
@@ -134,50 +138,50 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'hr.view', 'hr.attendance.manage'
   ],
   ACCOUNTING_MANAGER: [
-    'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
+    'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
     'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view'
   ],
   ACCOUNTANT: [
-    'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
+    'board.view', 'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
     'invoices.view', 'invoices.manage', 'accounting.view', 'accounting.post_manual',
     'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view',
     'hr.view', 'hr.payroll.prepare'
   ],
   TREASURER: [
-    'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
+    'board.view', 'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
     'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record', 'shifts.view',
     'hr.payroll.pay', 'hr.advances.disburse'
   ],
   STOREKEEPER: [
-    'dashboard.view', 'inventory.view', 'inventory.operate', 'fb.view', 'maintenance.view', 'reports.view'
+    'board.view', 'dashboard.view', 'inventory.view', 'inventory.operate', 'fb.view', 'maintenance.view', 'reports.view'
   ],
   RESTAURANT_MANAGER: [
-    'dashboard.view', 'fb.view', 'fb.operate', 'fb.manage', 'inventory.view', 'inventory.operate',
+    'board.view', 'dashboard.view', 'fb.view', 'fb.operate', 'fb.manage', 'inventory.view', 'inventory.operate',
     'approvals.view', 'approvals.decide', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record'
   ],
   BUFFET_STAFF: [
-    'dashboard.view', 'fb.view', 'fb.operate', 'reservations.view', 'guests.view'
+    'board.view', 'dashboard.view', 'fb.view', 'fb.operate', 'reservations.view', 'guests.view'
   ],
   LAUNDRY_STAFF: [
-    'dashboard.view', 'laundry.view', 'laundry.operate', 'rooms.view', 'guests.view'
+    'board.view', 'dashboard.view', 'laundry.view', 'laundry.operate', 'rooms.view', 'guests.view'
   ],
   TOURS_STAFF: [
-    'dashboard.view', 'tours.view', 'tours.operate', 'guests.view', 'reservations.view'
+    'board.view', 'dashboard.view', 'tours.view', 'tours.operate', 'guests.view', 'reservations.view'
   ],
   MAINTENANCE_STAFF: [
-    'dashboard.view', 'maintenance.view', 'maintenance.operate', 'rooms.view', 'inventory.view'
+    'board.view', 'dashboard.view', 'maintenance.view', 'maintenance.operate', 'rooms.view', 'inventory.view'
   ],
   HOUSEKEEPING_STAFF: [
-    'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign', 'housekeeping.inspect', 'housekeeping.view_team',
+    'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign', 'housekeeping.inspect', 'housekeeping.view_team',
     'rooms.view', 'maintenance.operate'
   ],
   HR_STAFF: [
-    'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
+    'board.view', 'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
     'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view',
     'hr.advances.request', 'hr.advances.disburse',
     'hr.payroll.prepare', 'hr.payroll.pay', 'hr.points.manage'
@@ -917,7 +921,9 @@ export function seedDatabase(db: DatabaseSync): void {
       ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
       ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],
       ['hr_shift_start_EVENING', '16:00'], ['hr_shift_end_EVENING', '00:00'],
-      ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00']
+      ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00'],
+      ['hotel_latitude', ''], ['hotel_longitude', ''], ['hotel_geofence_radius_m', '150'],
+      ['hr_employee_sees_own_salary', '1']
     ];
     for (const [k, v] of hrDefaults) insHk.run(propertyId, k, v);
 
