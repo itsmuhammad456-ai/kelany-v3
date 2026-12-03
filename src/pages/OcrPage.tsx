@@ -81,12 +81,17 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
     }
     try {
       const parsed = JSON.parse(d.extracted_json) as Record<string, unknown>;
-      // extracted_json stores the fields map; the modal needs the full extraction shape.
+      // extracted_json stores { fields, template, marriage?, idBack? } for
+      // new rows, and the flat fields map for old rows — accept both.
+      const fields = (parsed.fields as OcrExistingDoc['extraction']['fields']) || (parsed as OcrExistingDoc['extraction']['fields']);
       const extraction = {
         documentType: d.document_type,
+        template: (parsed.template as string) || undefined,
         rawText: '',
         overallConfidence: d.overall_confidence,
-        fields: parsed as OcrExistingDoc['extraction']['fields']
+        fields,
+        ...(parsed.marriage ? { marriage: parsed.marriage as OcrExistingDoc['extraction']['marriage'] } : {}),
+        ...(parsed.idBack ? { idBack: parsed.idBack as OcrExistingDoc['extraction']['idBack'] } : {})
       };
       setExistingDoc({ documentId: d.id, extraction, duplicateGuest: null });
       setModalOpen(true);
