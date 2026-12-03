@@ -24,6 +24,7 @@ import {
   autoCheckoutOpenSessions,
   computeMonthAttendance,
   correctAttendance,
+  manualCheckIn,
   scanAttendance,
   todayBoard
 } from '../services/attendanceService.ts';
@@ -210,6 +211,18 @@ hrRouter.get('/hr/employees/:id/qr-card', requireAuth, requirePermission('hr.emp
 hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendance.manage'), (req: AuthedRequest, res) => {
   runIdempotent(req, res, (db) => {
     const out = scanAttendance(db, req.user!.propertyId, req.body || {}, req.user!);
+    return { body: out };
+  });
+});
+
+// Manual desk fallback (design §11.2 Q10): the camera/QR fails, so the
+// receptionist types the employee code. Same auto-detect, duplicate
+// window and late-flag logic as the scan endpoint; the row is written
+// with method='MANUAL' and recorded_by = the receptionist. This is NOT
+// a correction — POST /hr/attendance/correct stays manager/HR only.
+hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attendance.manage'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const out = manualCheckIn(db, req.user!.propertyId, req.body || {}, req.user!);
     return { body: out };
   });
 });
@@ -456,7 +469,7 @@ hrRouter.post('/hr/payroll/runs', requireAuth, requirePermission('hr.payroll.pre
 hrRouter.get('/hr/payroll/runs/:id', requireAuth, requirePermission('hr.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const detail = getRunDetail(db, req.user!.propertyId, Number(req.params.id));
-  res.json(redactRun(detail as { run: Record<string, unknown>; lines: Array<Record<string, unknown>> }, req.user!));
+  res.json(redactRun(detail as unknown as { run: Record<string, unknown>; lines: Array<Record<string, unknown>> }, req.user!));
 });
 
 hrRouter.post('/hr/payroll/runs/:id/recompute', requireAuth, requirePermission('hr.payroll.prepare'), (req: AuthedRequest, res) => {
