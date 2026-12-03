@@ -436,7 +436,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     exchangeRateSource: fx.exchangeRateSource,
     exchangeRateStale: fx.exchangeRateStale,
     proofPhotoPath: proofPhotoPath || null,
-    dueAfter: financials ? financials.balanceDue : null,
+    dueAfter: financials ? financials.guestDue : null,
     overpayment: financials ? financials.overpayment : null
   };
 }
@@ -544,7 +544,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
     const financials = getBookingFinancialSummary(txDb, Number(b.bookingId));
     return {
       statusCode: 201,
-      body: { payments, totalAccounting, dueAfter: financials.balanceDue, overpayment: financials.overpayment }
+      body: { payments, totalAccounting, dueAfter: financials.guestDue, overpayment: financials.overpayment }
     };
   });
 });
