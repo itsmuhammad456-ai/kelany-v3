@@ -3055,7 +3055,7 @@ export function cancelGroup(db: DatabaseSync, propertyId: number, groupId: numbe
 export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
   const bookingRow = db
     .prepare(
-      'SELECT property_id, currency, discount_type, discount_value, deposit_expected FROM bookings WHERE id = ?'
+      'SELECT property_id, currency, discount_type, discount_value, deposit_expected, primary_guest_id FROM bookings WHERE id = ?'
     )
     .get(bookingId) as
     | {
@@ -3064,6 +3064,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
         discount_type: string;
         discount_value: number;
         deposit_expected: number;
+        primary_guest_id: number;
       }
     | undefined;
   const depositExpected = roundMoney(bookingRow?.deposit_expected || 0);
@@ -3239,8 +3240,67 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // the old code subtracted nothing here, so collections were overstated
   // after any refund.
   const netCollectedBase = roundMoney(paidRow.approved_paid_base - paidRow.approved_refunded_base);
+
+  // Guest credit (migration 041): a FOLIO spend settles a charge that
+  // is already in this folio (buffet / laundry / tour on the room card).
+  // Its journal is Dr 2304 / Cr GUEST_AR, so the folio due must drop
+  // by the same amount — otherwise the guest would be shown as owing
+  // a charge he already paid from his credit. Amounts are stored in
+  // base currency and converted to the booking currency at the stored
+  // base→booking rate (the same direction the folio charge itself was
+  // converted at creation); when no rate exists the spend is ignored
+  // here (due overstated, never understated). Approved spends reduce
+  // the official due; pending spends reduce only the guest view
+  // (pending-as-paid, same as pending payments). DIRECT spends never
+  // touch a folio — they are not in this query at all (service_kind).
+  const creditSpendRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'SPEND' AND service_kind = 'FOLIO' THEN amount ELSE 0 END), 0) AS approved_spend_base,
+         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'SPEND' AND service_kind = 'FOLIO' THEN amount ELSE 0 END), 0) AS pending_spend_base
+       FROM guest_credit_transactions WHERE booking_id = ? AND property_id = ?`
+    )
+    .get(bookingId, bookingRow?.property_id || 0) as { approved_spend_base: number; pending_spend_base: number };
+  const creditRate =
+    currency.toUpperCase() === baseCurrency.toUpperCase()
+      ? 1
+      : storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrency, currency);
+  const creditSpendApproved = roundMoney(Number(creditSpendRow.approved_spend_base || 0) * (creditRate ?? 0));
+  const creditSpendPending = roundMoney(Number(creditSpendRow.pending_spend_base || 0) * (creditRate ?? 0));
+  const creditSpendApprovedBase = roundMoney(Number(creditSpendRow.approved_spend_base || 0));
+  const creditSpendPendingBase = roundMoney(Number(creditSpendRow.pending_spend_base || 0));
+
+  // Guest-credit balance of the booking's primary guest (migration
+  // 041), in the booking currency — so the booking card can show it.
+  // Same stored base→booking rate as the spends above; null when the
+  // rate is missing (never guess a conversion). Computed inline here
+  // (no import) because guestCreditService imports this module.
+  const guestCreditRow = bookingRow?.primary_guest_id
+    ? (db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'TOP_UP' THEN amount ELSE 0 END), 0) AS top_up_base,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'SPEND' THEN amount ELSE 0 END), 0) AS spend_base,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'REFUND' THEN amount ELSE 0 END), 0) AS refund_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'TOP_UP' THEN amount ELSE 0 END), 0) AS pending_top_up_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'SPEND' THEN amount ELSE 0 END), 0) AS pending_spend_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'REFUND' THEN amount ELSE 0 END), 0) AS pending_refund_base
+           FROM guest_credit_transactions WHERE guest_id = ? AND property_id = ?`
+        )
+        .get(bookingRow.primary_guest_id, bookingRow.property_id) as { top_up_base: number; spend_base: number; refund_base: number; pending_top_up_base: number; pending_spend_base: number; pending_refund_base: number })
+    : null;
+  const guestCredit =
+    guestCreditRow && creditRate !== null
+      ? {
+          currency,
+          balance: roundMoney((Number(guestCreditRow.top_up_base || 0) - Number(guestCreditRow.spend_base || 0) - Number(guestCreditRow.refund_base || 0)) * creditRate),
+          available: roundMoney((Number(guestCreditRow.top_up_base || 0) - Number(guestCreditRow.spend_base || 0) - Number(guestCreditRow.refund_base || 0) - Number(guestCreditRow.pending_spend_base || 0) - Number(guestCreditRow.pending_refund_base || 0)) * creditRate),
+          pendingTopUp: roundMoney(Number(guestCreditRow.pending_top_up_base || 0) * creditRate)
+        }
+      : null;
+
   // Pending & rejected payments NEVER reduce the guest's OFFICIAL due balance!
-  const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
+  const balanceDue = roundMoney(Math.max(totalAmount - netCollected - creditSpendApproved, 0));
   // Guest view (pending-as-paid): a payment the receptionist already
   // recorded counts as paid ON THE GUEST'S ACCOUNT even while it waits
   // for internal approval — otherwise the guest is shown as owing money
@@ -3249,7 +3309,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // guest still owes, and `pendingCoveredDue` is how much of the official
   // due is already covered by pending payments.
   const pendingApprovalAmount = roundMoney(paidRow.pending_approval_paid);
-  const guestDue = roundMoney(Math.max(totalAmount - netCollected - pendingApprovalAmount, 0));
+  const guestDue = roundMoney(Math.max(totalAmount - netCollected - pendingApprovalAmount - creditSpendApproved - creditSpendPending, 0));
   const pendingCoveredDue = roundMoney(Math.min(pendingApprovalAmount, balanceDue));
   const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
 
@@ -3295,6 +3355,14 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     discountAmount,
     totalAmount,
     overpayment,
+    // Guest credit settled against this folio (migration 041).
+    creditSpendApproved,
+    creditSpendPending,
+    creditSpendApprovedBase,
+    creditSpendPendingBase,
+    // The primary guest's credit balance in the booking currency
+    // (null when unconvertible) — shown on the booking card.
+    guestCredit,
     // True when a legacy payment (no frozen booking-currency amount,
     // payment currency != booking currency) could not be valued because
     // no stored base→booking rate exists — its amount is NOT counted
@@ -3304,6 +3372,28 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     legacyFxUnknown,
     legacyFxCurrencies
   };
+}
+
+/**
+ * Guest credit (migration 041): how much of a NEWLY approved inbound
+ * payment (base currency) is overpayment — i.e. how much of it must
+ * become the guest's credit (2304) instead of shrinking the guest
+ * receivable. Computed BEFORE the payment is counted as collected:
+ * over = max(approved net collected (base) + this payment − total
+ * (base), 0), capped at the payment itself. When the total cannot be
+ * converted to base (no stored rate) it returns 0 — the payment stays
+ * a plain receivable credit, exactly as before (never a 1:1 guess).
+ */
+export function computeNewOverpaymentBase(db: DatabaseSync, bookingId: number, extraBaseAmount: number): number {
+  const fin = getBookingFinancialSummary(db, bookingId);
+  const pid = (
+    db.prepare('SELECT property_id FROM bookings WHERE id = ?').get(bookingId) as { property_id: number } | undefined
+  )?.property_id;
+  if (!pid) return 0;
+  const totalConv = sumInBaseCurrency(db, pid, [{ amount: fin.totalAmount, currency: fin.currency }]);
+  if (totalConv.unconvertedCurrencies.length > 0) return 0;
+  const over = roundMoney(Math.max(fin.netCollectedBase + roundMoney(extraBaseAmount) - roundMoney(totalConv.total), 0));
+  return roundMoney(Math.min(over, roundMoney(extraBaseAmount)));
 }
 
 /**
