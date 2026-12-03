@@ -16,7 +16,7 @@ type EffectiveSettings = {
   property: HotelProperty & Record<string, unknown>;
   settings: Record<string, string>;
   taxPolicy: { taxEnabled: boolean; taxRate: number; serviceEnabled: boolean; serviceRate: number; cityTaxEnabled: boolean; cityTaxRate: number; posTaxEnabled: boolean };
-  bookingPolicy: { depositPercent: number; depositBlockCheckin: boolean; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
+  bookingPolicy: { depositPercent: number; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
   fxPolicy: { primary: string; fallback: string; staleHours: number; activeCurrencies: string[]; baseCurrency: string };
   paymentMethods: string[];
   approvalRules: Array<{ id: number; operation_type: string; min_amount: number; max_amount: number | null; required_levels: number; approver_role_code: string; second_approver_role_code: string | null; require_sod: number; is_active: number }>;
@@ -141,7 +141,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
-      booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
+      booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
       payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock },
       hr: {
@@ -189,7 +189,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     const settings: Record<string, unknown> = {};
     if (modal === 'booking') {
       Object.assign(body, {
-        deposit_percent: Number(form.deposit_percent ?? 0), deposit_block_checkin: form.deposit_block_checkin ? 1 : 0,
+        deposit_percent: Number(form.deposit_percent ?? 0),
         cancel_free_days: Number(form.cancel_free_days ?? 1), cancel_fee_nights: Number(form.cancel_fee_nights ?? 1),
         no_show_fee_nights: Number(form.no_show_fee_nights ?? 1),
         half_day_checkin_time: form.half_day_checkin_time, half_day_checkout_time: form.half_day_checkout_time,
@@ -368,7 +368,6 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
           <div className="flex items-center justify-between mb-2"><h2 className="font-extrabold text-sm">{ar ? 'الحجز والإلغاء ونصف اليوم' : 'Booking, cancellation & half-day'}</h2><button onClick={() => openModal('booking')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button></div>
           {row(ar ? 'نسبة العربون الافتراضية' : 'Default deposit %', `${data.bookingPolicy.depositPercent}%`)}
-          {row(ar ? 'منع تسجيل الوصول قبل دفع العربون' : 'Block check-in until deposit paid', boolBadge(data.bookingPolicy.depositBlockCheckin))}
           {row(ar ? 'إلغاء مجاني قبل الوصول بـ' : 'Free cancellation before arrival by', `${data.bookingPolicy.cancelFreeDays} ${ar ? 'يوم' : 'day(s)'}`)}
           {row(ar ? 'رسوم الإلغاء داخل المهلة' : 'Cancellation fee inside window', `${data.bookingPolicy.cancelFeeNights} ${ar ? 'ليلة' : 'night(s)'}`)}
           {row(ar ? 'رسوم عدم الحضور' : 'No-show fee', `${data.bookingPolicy.noShowFeeNights} ${ar ? 'ليلة' : 'night(s)'}`)}
@@ -521,7 +520,6 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
               </>)}
               {modal === 'booking' && (<>
                 {field(ar ? 'نسبة العربون الافتراضية %' : 'Default deposit %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.deposit_percent ?? 0)} onChange={(e) => set('deposit_percent', Number(e.target.value))} />)}
-                {checkField(ar ? 'منع تسجيل الوصول قبل دفع العربون' : 'Block check-in until deposit paid', ar ? 'إذا أوقفتها، يسمح بتسجيل الوصول مع عربون غير مكتمل.' : 'When off, check-in is allowed with an unpaid deposit.', 'deposit_block_checkin')}
                 <div className="grid grid-cols-3 gap-3">
                   {field(ar ? 'إلغاء مجاني قبل (يوم)' : 'Free cancel before (days)', <input type="number" min={0} max={365} className={inputCls} value={Number(form.cancel_free_days ?? 1)} onChange={(e) => set('cancel_free_days', Number(e.target.value))} />)}
                   {field(ar ? 'رسوم الإلغاء (ليلة)' : 'Cancel fee (nights)', <input type="number" step="0.5" min={0} max={30} className={inputCls} value={Number(form.cancel_fee_nights ?? 1)} onChange={(e) => set('cancel_fee_nights', Number(e.target.value))} />)}
