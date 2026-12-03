@@ -204,7 +204,16 @@ export function decideApprovalRequest(
 
   const rule = getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
 
-  if ((prop.enable_separation_of_duties || rule.require_sod) && reqRow.requested_by === params.user.id) {
+  // SYSTEM_ADMIN SoD override (owner decision 2026-12-03): the System Admin
+  // holds every permission and may decide any pending request, including
+  // their own. Every other role keeps SoD. The override is never silent:
+  // a self-decision by a System Admin is flagged in the audit log and in
+  // the decision trail (SELF_APPROVAL_BY_SYSTEM_ADMIN, see below).
+  const isSelfDecision = reqRow.requested_by === params.user.id;
+  const isSystemAdmin = params.user.roleCode === 'SYSTEM_ADMIN';
+  const selfDecisionBySystemAdmin = isSelfDecision && isSystemAdmin;
+
+  if ((prop.enable_separation_of_duties || rule.require_sod) && isSelfDecision && !isSystemAdmin) {
     throw new ApprovalError(
       'SOD_VIOLATION',
       'Separation of Duties: requester cannot approve or reject their own request',
@@ -233,10 +242,16 @@ export function decideApprovalRequest(
       throw new ApprovalError('REJECTION_REASON_REQUIRED', 'A rejection reason must be provided');
     }
 
+    // Flag a self-rejection by the System Admin in the decision trail, so
+    // it stays visible in the Approvals Center history. The user-facing
+    // rejection_reason stored on the request itself stays clean.
+    const decisionReason = selfDecisionBySystemAdmin
+      ? `${rejectReason} [SELF_REJECTION_BY_SYSTEM_ADMIN]`
+      : rejectReason;
     db.prepare(
       `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
        VALUES (?, ?, 'REJECTED', ?, ?)`
-    ).run(reqRow.id, reqRow.current_level, rejectReason, params.user.id);
+    ).run(reqRow.id, reqRow.current_level, decisionReason, params.user.id);
 
     db.prepare(
       `UPDATE approval_requests
@@ -358,8 +373,21 @@ export function decideApprovalRequest(
       entityType: 'APPROVAL_REQUEST',
       entityId: reqRow.id,
       reason: rejectReason,
-      after: { status: 'REJECTED', operationType: reqRow.operation_type }
+      after: { status: 'REJECTED', operationType: reqRow.operation_type, selfDecisionBySystemAdmin }
     });
+
+    if (selfDecisionBySystemAdmin) {
+      writeAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'SELF_REJECTION_BY_SYSTEM_ADMIN',
+        entityType: 'APPROVAL_REQUEST',
+        entityId: reqRow.id,
+        reason: `رفض ذاتي من مدير النظام للطلب ${reqRow.request_number} (${reqRow.operation_type}) بقيمة ${reqRow.amount} ${reqRow.currency} — سجّله هو بنفسه ورفضه هو (تجاوز فصل المهام المسموح لمدير النظام فقط)`,
+        after: { selfDecisionBySystemAdmin: true, decision: 'REJECTED', requestNumber: reqRow.request_number, operationType: reqRow.operation_type, amount: reqRow.amount, currency: reqRow.currency }
+      });
+    }
 
     emitNotification(db, {
       propertyId: params.propertyId,
@@ -382,10 +410,28 @@ export function decideApprovalRequest(
   }
 
   // APPROVED
+  // Flag a self-approval by the System Admin in the decision trail so it
+  // stays visible in the Approvals Center history.
+  const approveReason = selfDecisionBySystemAdmin
+    ? `${params.reason || 'Approved'} [SELF_APPROVAL_BY_SYSTEM_ADMIN]`
+    : params.reason || 'Approved';
   db.prepare(
     `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
      VALUES (?, ?, 'APPROVED', ?, ?)`
-  ).run(reqRow.id, reqRow.current_level, params.reason || 'Approved', params.user.id);
+  ).run(reqRow.id, reqRow.current_level, approveReason, params.user.id);
+
+  if (selfDecisionBySystemAdmin) {
+    writeAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'SELF_APPROVAL_BY_SYSTEM_ADMIN',
+      entityType: 'APPROVAL_REQUEST',
+      entityId: reqRow.id,
+      reason: `اعتماد ذاتي من مدير النظام للطلب ${reqRow.request_number} (${reqRow.operation_type}) بقيمة ${reqRow.amount} ${reqRow.currency} — سجّله هو بنفسه واعتمده هو (تجاوز فصل المهام المسموح لمدير النظام فقط)`,
+      after: { selfDecisionBySystemAdmin: true, decision: 'APPROVED', requestNumber: reqRow.request_number, operationType: reqRow.operation_type, amount: reqRow.amount, currency: reqRow.currency }
+    });
+  }
 
   if (reqRow.current_level < reqRow.required_levels) {
     const nextLevel = reqRow.current_level + 1;
@@ -433,7 +479,7 @@ export function decideApprovalRequest(
     entityType: 'APPROVAL_REQUEST',
     entityId: reqRow.id,
     reason: params.reason || 'Approved',
-    after: { status: 'APPROVED', operationType: reqRow.operation_type, executionResult }
+    after: { status: 'APPROVED', operationType: reqRow.operation_type, executionResult, selfDecisionBySystemAdmin }
   });
 
   // Arabic audit on the affected record itself, so the decision shows in
