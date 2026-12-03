@@ -713,14 +713,6 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               </div>
             )}
 
-            {stayModal.action === 'checkin' && (stayModal.booking.financials.depositExpected ?? 0) > 0 && stayModal.booking.financials.depositStatus !== 'PAID' && (
-              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
-                {ar
-                  ? `العربون غير مكتمل: مدفوع ${fmtMoney(stayModal.booking.financials.depositPaid || 0, cur)} من ${fmtMoney(stayModal.booking.financials.depositExpected ?? 0, cur)} — سجّل الدفعة أولاً قبل تسجيل الوصول.`
-                  : `Deposit incomplete: ${fmtMoney(stayModal.booking.financials.depositPaid || 0, cur)} paid of ${fmtMoney(stayModal.booking.financials.depositExpected ?? 0, cur)} — record the payment first.`}
-              </div>
-            )}
-
             {/* Track 1 P0 — check-out with a balance due is blocked on the
                 server. The modal shows the GUEST's due (guestDue — pending
                 already counts as collected); a manager may override
