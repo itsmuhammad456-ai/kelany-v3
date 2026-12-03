@@ -35,6 +35,10 @@ import {
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
+import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
+import { todayBoard } from '../services/attendanceService.ts';
+import { pointsLeaderboard } from '../services/payrollRunService.ts';
+import { getSetting } from '../services/fxService.ts';
 
 export const opsRouter = Router();
 
@@ -4794,7 +4798,7 @@ opsRouter.patch('/housekeeping/lost-found/:id', requireAuth, requirePermission('
 opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const employees = db.prepare('SELECT * FROM employees WHERE property_id = ? ORDER BY id').all(pid);
+  const employees = db.prepare('SELECT * FROM employees WHERE property_id = ? ORDER BY id').all(pid) as Array<Record<string, unknown>>;
   const attendance = db
     .prepare(
       `SELECT al.*, e.full_name, e.department FROM attendance_logs al JOIN employees e ON e.id = al.employee_id
@@ -4813,17 +4817,58 @@ opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), (req: A
        WHERE pe.property_id = ? ORDER BY pe.period_month DESC, pe.id DESC LIMIT 100`
     )
     .all(pid);
-  res.json({ employees, attendance, leaves, payroll });
+  // HR dashboard numbers (new overview fields; the legacy arrays above
+  // keep feeding the old page until the frontend replaces it).
+  const today = todayBoard(db, pid);
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentRun = db
+    .prepare(`SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? ORDER BY id DESC LIMIT 1`)
+    .get(pid, currentMonth) as { voucher_number?: string; status?: string; net_total?: number } | undefined;
+  const openAdvances = db
+    .prepare(
+      `SELECT a.*, e.full_name, e.employee_code FROM employee_advances a JOIN employees e ON e.id = a.employee_id
+       WHERE a.property_id = ? AND a.status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING') ORDER BY a.id DESC`
+    )
+    .all(pid);
+  const payDay = Number(getSetting(db, pid, 'hr_pay_day', '28'));
+  res.json({
+    employees: employees.map((e) => stripSalaryFields(e, req.user!)),
+    attendance,
+    leaves,
+    payroll,
+    today,
+    payDay,
+    currentRun: currentRun
+      ? {
+          voucherNumber: currentRun.voucher_number,
+          status: currentRun.status,
+          netTotal: canViewSalaries(req.user!) ? currentRun.net_total : undefined
+        }
+      : null,
+    openAdvances,
+    pointsTop5: pointsLeaderboard(db, pid, 'month').slice(0, 5)
+  });
 });
 
 opsRouter.post('/hr/employees', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
-  const { employeeCode, fullName, department, jobTitle, phone, hireDate, baseSalary, shiftName } = req.body || {};
-  const r = getDb()
-    .prepare(
-      'INSERT INTO employees (property_id, employee_code, full_name, department, job_title, phone, hire_date, base_salary, shift_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    )
-    .run(req.user!.propertyId, employeeCode, fullName, department, jobTitle, phone || '', hireDate || formatDateISO(), Number(baseSalary || 0), shiftName || 'MORNING');
-  res.status(201).json({ id: Number(r.lastInsertRowid) });
+  // Delegates to the same service as POST /hr/employees in hrRoutes
+  // (user linking, allowances, salary history) — whichever router
+  // wins the mount order, the behaviour is identical.
+  const db = getDb();
+  const { employeeCode, fullName, department, jobTitle, phone, hireDate, baseSalary, shiftName, userId, nationalId, allowances, salaryEffectiveFrom, defaultContainerId } = req.body || {};
+  try {
+    const emp = withTransaction(db, () =>
+      createEmployee(db, req.user!.propertyId, {
+        employeeCode, fullName, department, jobTitle, phone, hireDate,
+        baseSalary: Number(baseSalary || 0), shiftName, userId, nationalId,
+        allowances, salaryEffectiveFrom, defaultContainerId
+      }, req.user!)
+    );
+    res.status(201).json({ id: emp.id });
+  } catch (err) {
+    const e = err as { statusCode?: number; code?: string; message?: string };
+    res.status(e.statusCode || 400).json({ error: e.code || 'SERVER_ERROR', message: e.message || 'Unexpected error' });
+  }
 });
 
 opsRouter.post('/hr/attendance', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
