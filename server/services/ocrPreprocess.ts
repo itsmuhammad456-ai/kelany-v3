@@ -113,7 +113,13 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
   // 2. Main pipeline.
   const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
   let pipeline = sharp(input).rotate();
-  if (angleCorrected !== 0) pipeline = pipeline.rotate(angleCorrected);
+  // Deskew rotation MUST fill the new corners with white: sharp's default
+  // rotate() background is transparent, which becomes BLACK in the
+  // greyscale pipeline — a tilted phone photo then reads as ~40 chars
+  // (conf ~46) instead of ~390 (conf ~76). Proven 2026-12-04 on
+  // fixture 03 (rotated +3°): raw 427 chars/conf 87, after pipeline
+  // with black corners 41 chars/conf 46, with white corners 387/conf 76.
+  if (angleCorrected !== 0) pipeline = pipeline.rotate(angleCorrected, { background: '#ffffff' });
   pipeline = pipeline
     .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
     .greyscale()
