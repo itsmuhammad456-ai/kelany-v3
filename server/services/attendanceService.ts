@@ -113,7 +113,7 @@ function eventsInRange(
        WHERE property_id = ? AND employee_id = ? AND event_date >= ? AND event_date <= ?
        ORDER BY event_at ASC, id ASC`
     )
-    .all(propertyId, employeeId, fromDate, toDate) as AttendanceEventRow[];
+    .all(propertyId, employeeId, fromDate, toDate) as unknown as AttendanceEventRow[];
 }
 
 function addDays(dateStr: string, days: number): string {
@@ -278,18 +278,148 @@ export interface ScanInput {
   eventAt?: string;
 }
 
-export function scanAttendance(
-  db: DatabaseSync,
-  propertyId: number,
-  input: ScanInput,
-  actor: AuthUser | null
-): {
+// ---------- shared event recording (scan + manual) ----------
+
+export interface ScanResult {
   event: AttendanceEventRow;
   employee: { id: number; fullName: string; employeeCode: string };
   eventType: 'IN' | 'OUT';
   lateMinutes: number;
   isDuplicate: boolean;
-} {
+}
+
+interface RecordEventOpts {
+  method: string;
+  deviceId?: string;
+  deviceLabel?: string;
+  tokenId?: number | null;
+  /** Resolved event time (server clock unless the caller supplied a sane time). */
+  eventAt?: Date;
+  /** Explicit type (manual desk entry). Omitted = auto-detect from the open session. */
+  forcedEventType?: 'IN' | 'OUT';
+  notes?: string;
+}
+
+/**
+ * The single place an attendance event is written: the employee must
+ * be ACTIVE, IN/OUT auto-detects (an open IN closes with OUT) unless
+ * the caller forced a type, a re-tap inside the duplicate window
+ * returns the first event instead of writing a second one, an IN gets
+ * its chargeable late minutes, and the affected month summaries sync.
+ * Used by the QR/device scan and by the manual desk fallback — the
+ * only difference is the method recorded on the row.
+ */
+function recordAttendanceEvent(
+  db: DatabaseSync,
+  propertyId: number,
+  employeeId: number,
+  actor: AuthUser | null,
+  opts: RecordEventOpts
+): ScanResult {
+  const settings = getHrSettings(db, propertyId);
+  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    throw attError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
+  }
+  const eventAt = opts.eventAt ?? new Date();
+  const eventDate = cairoDateString(eventAt);
+  const eventAtIso = eventAt.toISOString();
+
+  // IN/OUT auto-detect: an open IN (latest event is IN) closes with OUT.
+  const latest = db
+    .prepare(
+      `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? ORDER BY event_at DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, employeeId) as AttendanceEventRow | undefined;
+  const eventType: 'IN' | 'OUT' = opts.forcedEventType ?? (latest && latest.event_type === 'IN' ? 'OUT' : 'IN');
+
+  // Double tap: a re-tap inside the duplicate window is ignored and
+  // returns the first event ("تم تسجيله بالفعل الساعة X"). The check is
+  // on ANY re-tap, not just same-type: with IN/OUT auto-detect the
+  // next tap would otherwise flip to the opposite type, so a hasty
+  // second tap of the same card would wrongly clock the employee out.
+  if (latest) {
+    const gapMin = (Date.parse(eventAtIso) - Date.parse(latest.event_at)) / 60000;
+    if (gapMin >= 0 && gapMin < settings.duplicateWindowMinutes) {
+      return {
+        event: latest,
+        employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
+        eventType: latest.event_type,
+        lateMinutes: 0,
+        isDuplicate: true
+      };
+    }
+  }
+
+  const res = db
+    .prepare(
+      `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, device_id, device_label, token_id, recorded_by, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(propertyId, employeeId, eventAtIso, eventDate, eventType, opts.method, opts.deviceId || '', opts.deviceLabel || '', opts.tokenId ?? null, actor ? actor.id : null, opts.notes || '');
+  const eventId = Number(res.lastInsertRowid);
+
+  // Late flag for an IN (chargeable minutes beyond start + grace).
+  let lateMinutes = 0;
+  if (eventType === 'IN') {
+    const shiftStart = settings.shiftStarts[emp.shift_name] || settings.shiftStarts.MORNING || '08:00';
+    lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
+  }
+  // Sync the event's month — and, for an OUT closing yesterday's IN,
+  // the IN's month too (a 02:00 OUT belongs to the previous day).
+  const months = new Set([eventDate.slice(0, 7)]);
+  if (latest && latest.event_type === 'IN') months.add(latest.event_date.slice(0, 7));
+  for (const m of months) syncAttendanceLogs(db, propertyId, employeeId, m);
+  const event = db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(eventId) as unknown as AttendanceEventRow;
+  return {
+    event,
+    employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
+    eventType,
+    lateMinutes,
+    isDuplicate: false
+  };
+}
+
+/**
+ * Manual desk fallback (design §11.2 Q10): the camera/QR fails, so
+ * the receptionist types the employee code. Same auto-detect,
+ * duplicate window and late-flag logic as the scan endpoint; the row
+ * is written with method='MANUAL' and recorded_by = the receptionist.
+ * An explicit eventType is honoured when given (the desk knows
+ * whether the employee is coming or going); omitted = auto-detect.
+ * This is NOT a correction — waiving lateness or rewriting history
+ * stays in POST /hr/attendance/correct (manager/HR only).
+ */
+export function manualCheckIn(
+  db: DatabaseSync,
+  propertyId: number,
+  input: { employeeId?: unknown; eventType?: unknown; reason?: unknown },
+  actor: AuthUser | null
+): ScanResult {
+  if (!actor) throw attError('UNAUTHENTICATED', 'التسجيل اليدوي يتطلب مستخدمًا مسجلًا دخوله', 401);
+  const employeeId = Number(input.employeeId);
+  if (!employeeId) throw attError('VALIDATION_ERROR', 'employeeId مطلوب', 400);
+  let forcedEventType: 'IN' | 'OUT' | undefined;
+  if (input.eventType !== undefined && input.eventType !== null && input.eventType !== '') {
+    const t = String(input.eventType).toUpperCase();
+    if (t !== 'IN' && t !== 'OUT') throw attError('VALIDATION_ERROR', 'eventType must be IN or OUT', 400);
+    forcedEventType = t;
+  }
+  const reason = String(input.reason || '').trim();
+  return recordAttendanceEvent(db, propertyId, employeeId, actor, {
+    method: 'MANUAL',
+    deviceId: 'MANUAL',
+    forcedEventType,
+    notes: reason ? `تسجيل يدوي: ${reason}` : 'تسجيل يدوي من مكتب الاستقبال'
+  });
+}
+
+export function scanAttendance(
+  db: DatabaseSync,
+  propertyId: number,
+  input: ScanInput,
+  actor: AuthUser | null
+): ScanResult {
   const settings = getHrSettings(db, propertyId);
   let employeeId: number;
   let method: string;
@@ -341,55 +471,16 @@ export function scanAttendance(
       }
     }
   }
-  const eventDate = cairoDateString(eventAt);
-  const eventAtIso = eventAt.toISOString();
-
-  // IN/OUT auto-detect: an open IN (latest event is IN) closes with OUT.
-  const latest = db
-    .prepare(
-      `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? ORDER BY event_at DESC, id DESC LIMIT 1`
-    )
-    .get(propertyId, employeeId) as AttendanceEventRow | undefined;
-  const eventType: 'IN' | 'OUT' = latest && latest.event_type === 'IN' ? 'OUT' : 'IN';
-
-  // Double scan: same employee, same type, inside the duplicate window.
-  if (latest && latest.event_type === eventType) {
-    const gapMin = (Date.parse(eventAtIso) - Date.parse(latest.event_at)) / 60000;
-    if (gapMin >= 0 && gapMin < settings.duplicateWindowMinutes) {
-      return {
-        event: latest,
-        employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
-        eventType,
-        lateMinutes: 0,
-        isDuplicate: true
-      };
-    }
-  }
-
-  const res = db
-    .prepare(
-      `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, device_id, device_label, token_id, recorded_by, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(propertyId, employeeId, eventAtIso, eventDate, eventType, method, deviceId, deviceLabel, tokenId, actor ? actor.id : null, clockNote);
-  const eventId = Number(res.lastInsertRowid);
-  if (tokenId) markTokenUsed(db, tokenId);
-
-  // Late flag for an IN (chargeable minutes beyond start + grace).
-  let lateMinutes = 0;
-  if (eventType === 'IN') {
-    const shiftStart = settings.shiftStarts[emp.shift_name] || settings.shiftStarts.MORNING || '08:00';
-    lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
-  }
-  syncAttendanceLogs(db, propertyId, employeeId, eventDate.slice(0, 7));
-  const event = db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(eventId) as AttendanceEventRow;
-  return {
-    event,
-    employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
-    eventType,
-    lateMinutes,
-    isDuplicate: false
-  };
+  const out = recordAttendanceEvent(db, propertyId, employeeId, actor, {
+    method,
+    deviceId,
+    deviceLabel,
+    tokenId,
+    eventAt,
+    notes: clockNote
+  });
+  if (tokenId && !out.isDuplicate) markTokenUsed(db, tokenId);
+  return out;
 }
 
 // ---------- today board ----------
@@ -461,7 +552,7 @@ export function correctAttendance(
     );
   const id = Number(res.lastInsertRowid);
   syncAttendanceLogs(db, propertyId, emp.id, input.eventDate.slice(0, 7));
-  return db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as AttendanceEventRow;
+  return db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as unknown as AttendanceEventRow;
 }
 
 // ---------- auto-checkout (nightly job, same pattern as fbAutoArchive) ----------
