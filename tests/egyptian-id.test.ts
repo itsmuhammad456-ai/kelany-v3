@@ -136,3 +136,33 @@ test('Front extraction: structurally invalid ID is flagged, not dropped', () => 
   assert.equal(f.id.structureOk, false);
   assert.ok(f.warnings.some((w) => w.includes('governorate')));
 });
+
+test('G4: label with a leading RTL mark (U+200F) is stripped from the name', () => {
+  const text = [
+    'جمهورية مصر العربية',
+    'بطاقة تحقيق شخصية',
+    '\u200Fالاسم: أحمد محمد علي اختبار',
+    'العنوان: 12 شارع التحرير القاهرة',
+    '29205150102316'
+  ].join('\n');
+  const f = extractEgyptianIdFields(text);
+  assert.ok(f.id);
+  assert.equal(f.id.nationalId, '29205150102316');
+  assert.equal(f.fullNameAr, 'أحمد محمد علي اختبار', 'the الاسم: label (after an invisible RTL mark) must not be stored');
+  assert.ok(!f.fullNameAr.includes('الاسم'), 'label must be gone');
+  assert.equal(f.address, '12 شارع التحرير القاهرة', 'the العنوان: label must not be stored in the address');
+  assert.ok(!f.address.includes('العنوان'), 'address label must be gone');
+  assert.ok(!f.address.includes('أحمد محمد علي'), 'the name line must not leak into the address');
+});
+
+test('G4: glued name words from Tesseract segmentation are split best-effort', () => {
+  const text = ['جمهورية مصر العربية', 'أحمد محمدعلي اختبار', '29205150102316'].join('\n');
+  const f = extractEgyptianIdFields(text);
+  assert.equal(f.fullNameAr, 'أحمد محمد علي اختبار', '"محمدعلي" should split into "محمد علي"');
+});
+
+test('G4: conventionally-joined names are never split', () => {
+  const text = ['جمهورية مصر العربية', 'عبدالله أحمد حسن', '29205150102316'].join('\n');
+  const f = extractEgyptianIdFields(text);
+  assert.equal(f.fullNameAr, 'عبدالله أحمد حسن', '"عبدالله" is a legitimate single spelling');
+});
