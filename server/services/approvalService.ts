@@ -10,8 +10,16 @@ import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
 import { executeAdvanceApproval, rejectAdvance } from './advanceService.ts';
 import { executeLeaveApproval, rejectLeave } from './leaveService.ts';
 import { executePayrollRunApproval, rejectRun } from './payrollRunService.ts';
-import { cancelStay } from './reservationService.ts';
+import { cancelStay, computeNewOverpaymentBase } from './reservationService.ts';
 import { createFbOrder } from './fbOrderService.ts';
+import {
+  approvePendingTopUpForPayment,
+  executeRefundApproval,
+  executeSpendApproval,
+  getGuestCreditTxOrThrow,
+  markGuestCreditRejected,
+  recordTopUpFromPayment
+} from './guestCreditService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -363,6 +371,21 @@ export function decideApprovalRequest(
         reason: rejectReason,
         after: { status: 'REJECTED' }
       });
+    } else if (reqRow.entity_type === 'GUEST_CREDIT') {
+      // Guest credit (migration 041): the reservation releases — the
+      // spend/refund never posted, so the credit is free again.
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'GUEST_CREDIT_REJECTED',
+        entityType: 'GUEST',
+        entityId: reqRow.guest_id || 0,
+        entityLabel: '',
+        messageAr: `تم رفض ${reqRow.operation_type === 'GUEST_CREDIT_REFUND' ? 'طلب استرداد' : 'صرف'} ${reqRow.amount} ${reqRow.currency} من رصيد الضيف — السبب: ${rejectReason} — الرصيد المحجوز تحرّر ولم يتحرك مال`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount, operationType: reqRow.operation_type }
+      });
     }
 
     writeAuditLog(db, {
@@ -624,6 +647,23 @@ export function decideApprovalRequest(
       reason: params.reason || '',
       after: { status: 'APPROVED' }
     });
+  } else if (reqRow.operation_type === 'GUEST_CREDIT_SPEND' || reqRow.operation_type === 'GUEST_CREDIT_REFUND') {
+    const exec = executionResult as { journalEntryId?: number; amount?: number };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: reqRow.operation_type === 'GUEST_CREDIT_REFUND' ? 'GUEST_CREDIT_REFUND_APPROVED' : 'GUEST_CREDIT_SPEND_APPROVED',
+      entityType: 'GUEST',
+      entityId: reqRow.guest_id || 0,
+      entityLabel: '',
+      messageAr:
+        reqRow.operation_type === 'GUEST_CREDIT_REFUND'
+          ? `تم اعتماد استرداد ${exec.amount ?? reqRow.amount} ${reqRow.currency} نقدًا من رصيد الضيف`
+          : `تم اعتماد صرف ${exec.amount ?? reqRow.amount} ${reqRow.currency} من رصيد الضيف — قيد داخلي فقط، لم تتحرك نقدية`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: exec.amount ?? reqRow.amount, journalEntryId: exec.journalEntryId }
+    });
   }
   // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
   // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
@@ -688,9 +728,36 @@ function handleRejectionSideEffects(
     // HR: rejection is NOT terminal — the run goes back to REJECTED
     // so it can be corrected, reopened to DRAFT and re-submitted.
     rejectRun(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+  } else if (reqRow.entity_type === 'GUEST_CREDIT') {
+    // Guest credit (migration 041): rejection releases the reservation
+    // — the spend/refund never posted, so there is nothing to reverse.
+    markGuestCreditRejected(db, Number(reqRow.entity_id), reason, user.id);
   } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
     rejectLeave(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   }
+}
+
+/**
+ * Guest credit (migration 041): how much of an inbound payment becomes
+ * the guest's credit at approval time. Direct top-up (no booking) =
+ * the whole payment; a booking payment = only the part above the due.
+ * Card payments awaiting gateway settlement convert at settlement,
+ * when the money has actually arrived — never before.
+ */
+function guestCreditTopUpBase(
+  db: DatabaseSync,
+  payment: { direction: string; guest_id: number | null; booking_id: number | null; amount: number },
+  payload: Record<string, unknown>,
+  isCardNeedingGateway: boolean
+): number {
+  if (payment.direction !== 'INBOUND' || !payment.guest_id) return 0;
+  // A direct top-up is credit in full even while the card sits in
+  // clearing — the journal credits 2304 at approval, but the top-up
+  // row itself stays PENDING (unspendable) until gateway settlement.
+  if (payload.creditTopUp === true && !payment.booking_id) return roundMoney(payment.amount);
+  if (isCardNeedingGateway) return 0;
+  if (payment.booking_id) return computeNewOverpaymentBase(db, payment.booking_id, payment.amount);
+  return 0;
 }
 
 function executeApprovedOperation(
@@ -764,6 +831,7 @@ function executeApprovedOperation(
           amount_booking_currency: number | null;
           status: string;
           gateway_status: string;
+          recorded_by: number;
         }
       | undefined;
 
@@ -831,6 +899,55 @@ function executeApprovedOperation(
       creditAccId = cashAccountId;
     }
 
+    // Guest credit (migration 041): the part of an inbound payment
+    // above the booking due is NOT a smaller receivable — it is the
+    // hotel's liability to the guest (2304). A direct top-up (no
+    // booking, creditTopUp flag) is credit in full. A card payment
+    // still awaiting gateway settlement converts only at settlement,
+    // when the money has actually arrived.
+    const creditTopUpBase = guestCreditTopUpBase(db, payment, payload, isCardNeedingGateway);
+    const creditSideLines: Array<{
+      accountId: number;
+      debit: number;
+      credit: number;
+      description: string;
+      partyType: string;
+      partyId: number | null;
+    }> =
+      creditTopUpBase > 0
+        ? [
+            ...(roundMoney(payment.amount - creditTopUpBase) > 0
+              ? [
+                  {
+                    accountId: creditAccId,
+                    debit: 0,
+                    credit: roundMoney(payment.amount - creditTopUpBase),
+                    description: receiptNumber,
+                    partyType: payment.guest_id ? 'GUEST' : '',
+                    partyId: payment.guest_id
+                  }
+                ]
+              : []),
+            {
+              accountId: getAccountIdByRole(db, propertyId, 'GUEST_CREDIT'),
+              debit: 0,
+              credit: creditTopUpBase,
+              description: `رصيد ائتماني للضيف — ${receiptNumber}`,
+              partyType: payment.guest_id ? 'GUEST' : '',
+              partyId: payment.guest_id
+            }
+          ]
+        : [
+            {
+              accountId: creditAccId,
+              debit: 0,
+              credit: payment.amount,
+              description: receiptNumber,
+              partyType: payment.guest_id ? 'GUEST' : '',
+              partyId: payment.guest_id
+            }
+          ];
+
     const je = postJournalEntry(db, {
       propertyId,
       entryDate: today,
@@ -849,14 +966,7 @@ function executeApprovedOperation(
           partyType: payment.guest_id ? 'GUEST' : '',
           partyId: payment.guest_id
         },
-        {
-          accountId: creditAccId,
-          debit: 0,
-          credit: payment.amount,
-          description: receiptNumber,
-          partyType: payment.guest_id ? 'GUEST' : '',
-          partyId: payment.guest_id
-        }
+        ...creditSideLines
       ]
     });
 
@@ -942,6 +1052,49 @@ function executeApprovedOperation(
        WHERE id = ?`
     ).run(gatewayStatus, receiptNumber, je.id, approver.id, payment.id);
 
+    // Guest credit (migration 041): the overpayment / top-up part of
+    // this payment becomes the guest's credit balance (2304) — the
+    // liability row lives next to the payment, same journal entry.
+    // A direct top-up flips its PENDING row to APPROVED (cash/card
+    // settled now); a card top-up still awaiting gateway settlement
+    // keeps the row PENDING until settlement flips it. A booking
+    // overpayment inserts its APPROVED row here (its amount was only
+    // known at approval).
+    if (creditTopUpBase > 0 && payment.guest_id) {
+      if (payload.creditTopUp === true && !payment.booking_id) {
+        if (!isCardNeedingGateway) {
+          const flipped = approvePendingTopUpForPayment(db, propertyId, payment.id, je.id, approver.id);
+          if (!flipped) {
+            recordTopUpFromPayment(db, {
+              propertyId,
+              guestId: payment.guest_id,
+              bookingId: payment.booking_id,
+              amount: creditTopUpBase,
+              currency: getBaseCurrency(db, propertyId),
+              paymentId: payment.id,
+              journalEntryId: je.id,
+              recordedBy: payment.recorded_by ?? reqRow.requested_by,
+              approvedBy: approver.id,
+              approverUsername: approver.username
+            });
+          }
+        }
+      } else {
+        recordTopUpFromPayment(db, {
+          propertyId,
+          guestId: payment.guest_id,
+          bookingId: payment.booking_id,
+          amount: creditTopUpBase,
+          currency: getBaseCurrency(db, propertyId),
+          paymentId: payment.id,
+          journalEntryId: je.id,
+          recordedBy: payment.recorded_by ?? reqRow.requested_by,
+          approvedBy: approver.id,
+          approverUsername: approver.username
+        });
+      }
+    }
+
     // Update invoice paid_amount if linked and not waiting gateway.
     // Invoices are in the BOOKING currency, so the increment must be
     // the payment's frozen booking-currency amount — adding the base
@@ -972,7 +1125,22 @@ function executeApprovedOperation(
     }
 
     broadcastEvent(propertyId, 'PAYMENT_APPROVED', { paymentId: payment.id, bookingId: payment.booking_id });
-    return { paymentId: payment.id, receiptNumber, journalEntryId: je.id, gatewayStatus };
+    return { paymentId: payment.id, receiptNumber, journalEntryId: je.id, gatewayStatus, guestCreditTopUp: creditTopUpBase };
+  }
+
+  // Guest credit (migration 041): spend / refund executions. The
+  // decision (SoD + manager role) was already enforced above by
+  // decideApprovalRequest; these executors post the journals.
+  if (reqRow.operation_type === 'GUEST_CREDIT_SPEND') {
+    const tx = getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = executeSpendApproval(db, propertyId, tx, approver);
+    return { transactionId: exec.transactionId, journalEntryId: exec.journalEntryId, guestId: tx.guest_id, amount: tx.amount };
+  }
+
+  if (reqRow.operation_type === 'GUEST_CREDIT_REFUND') {
+    const tx = getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = executeRefundApproval(db, propertyId, tx, approver);
+    return { transactionId: exec.transactionId, journalEntryId: exec.journalEntryId, guestId: tx.guest_id, amount: tx.amount };
   }
 
   if (reqRow.operation_type === 'EXCEPTIONAL_DISCOUNT') {
