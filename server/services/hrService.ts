@@ -363,6 +363,64 @@ export function updateEmployee(
   return after;
 }
 
+/**
+ * Terminate — employment ends, history stays readable, the LOGIN is
+ * NOT deactivated (that is a separate explicit admin action on the
+ * Users page). Active QR tokens die at once (version bump + revoke).
+ * Caller owns the transaction.
+ */
+export function terminateEmployee(
+  db: DatabaseSync,
+  propertyId: number,
+  employeeId: number,
+  actor: AuthUser,
+  reason?: string
+): EmployeeRow {
+  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  if (emp.employment_status === 'TERMINATED') {
+    throw hrError('INVALID_EMPLOYEE_STATE', `الموظف ${emp.full_name} منتهٍ بالفعل`, 409);
+  }
+  db.prepare(
+    `UPDATE employees SET employment_status = 'TERMINATED', terminated_at = datetime('now'), is_active = 0 WHERE id = ? AND property_id = ?`
+  ).run(employeeId, propertyId);
+  db.prepare(
+    `UPDATE qr_tokens SET revoked_at = datetime('now'), revoked_by = ? WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL`
+  ).run(actor.id, propertyId, employeeId);
+  db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
+  const after = getEmployeeOrThrow(db, propertyId, employeeId);
+  writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_TERMINATED',
+    entityType: 'EMPLOYEE', entityId: employeeId, reason: reason || '',
+    before: { employmentStatus: emp.employment_status, isActive: emp.is_active },
+    after: { employmentStatus: 'TERMINATED', isActive: 0 }
+  });
+  broadcastEvent(propertyId, 'EMPLOYEE_TERMINATED', { employeeId });
+  return after;
+}
+
+export function reactivateEmployee(
+  db: DatabaseSync,
+  propertyId: number,
+  employeeId: number,
+  actor: AuthUser
+): EmployeeRow {
+  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  if (emp.employment_status !== 'TERMINATED') {
+    throw hrError('INVALID_EMPLOYEE_STATE', `الموظف ${emp.full_name} ليس منتهيًا (${emp.employment_status})`, 409);
+  }
+  db.prepare(
+    `UPDATE employees SET employment_status = 'ACTIVE', terminated_at = NULL, is_active = 1 WHERE id = ? AND property_id = ?`
+  ).run(employeeId, propertyId);
+  const after = getEmployeeOrThrow(db, propertyId, employeeId);
+  writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_REACTIVATED',
+    entityType: 'EMPLOYEE', entityId: employeeId,
+    before: { employmentStatus: 'TERMINATED' },
+    after: { employmentStatus: 'ACTIVE' }
+  });
+  return after;
+}
+
 /** Salary snapshot effective on a date (the row effective on the 1st of the run month wins). */
 export function salaryOnDate(
   db: DatabaseSync,
