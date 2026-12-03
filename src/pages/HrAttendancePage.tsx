@@ -13,8 +13,9 @@ import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, Chip
 } from '../components/HrShared';
+import { fetchGeofenceAttempts, pick, friendlyErrorMessage } from '../lib/board';
 
-type SubTab = 'today' | 'month' | 'leaves';
+type SubTab = 'today' | 'month' | 'leaves' | 'geofence';
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -170,7 +171,11 @@ export const HrAttendancePage: React.FC<{
         {([
           ['today', ar ? 'حضور اليوم' : 'Today'],
           ['month', ar ? 'شهر موظف' : 'Employee month'],
-          ['leaves', ar ? `الإجازات${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}` : `Leaves${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}`]
+          ['leaves', ar ? `الإجازات${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}` : `Leaves${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}`],
+          // Geofence attempts (migration 039 track) — manager/HR only:
+          // every check-in/out refused for being outside the hotel
+          // radius, so a fake "I was at the hotel" claim is checkable.
+          ...(canCorrect ? [['geofence', ar ? 'محاولات خارج النطاق' : 'Out-of-range attempts'] as [SubTab, string]] : [])
         ] as Array<[SubTab, string]>).map(([k, label]) => (
           <button key={k} onClick={() => setSubTab(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${subTab === k ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>{label}</button>
         ))}
@@ -254,6 +259,8 @@ export const HrAttendancePage: React.FC<{
 
       {subTab === 'month' && <MonthView lang={lang} employees={employees} canCorrect={canCorrect} onCorrect={(row) => setCorrectOpen(row)} />}
 
+      {subTab === 'geofence' && <GeofenceAttemptsView lang={lang} />}
+
       {subTab === 'leaves' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2">
           <div className="flex items-center justify-between shrink-0">
@@ -297,6 +304,82 @@ export const HrAttendancePage: React.FC<{
     </div>
   );
 };
+
+// ===== Out-of-range attempts (migration 039 track, manager/HR only) =====
+// DENIED geofenced check-in/out attempts land here
+// (GET /api/hr/attendance/geofence-attempts?result=DENIED — rows are the
+// raw geofence_attempts rows, snake_case: full_name, attempted_at,
+// distance_m, reason, device_label): who, when, how far away, why, from
+// which device. NOTE: the backend logs EVERY evaluated attempt
+// (ALLOWED and DENIED, with coordinates) in geofence_attempts for
+// audit; this tab lists the DENIED ones only.
+function GeofenceAttemptsView({ lang }: { lang: Lang }) {
+  const ar = lang === 'ar';
+  const [attempts, setAttempts] = useState<Array<Record<string, unknown>>>([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const load = async () => {
+    setLoading(true);
+    setErr('');
+    try {
+      const list = await fetchGeofenceAttempts();
+      setAttempts(list as unknown as Array<Record<string, unknown>>);
+    } catch (e) {
+      const err = e as { status?: number };
+      setErr(err.status === 404
+        ? (ar ? 'سجل المحاولات غير متاح بعد على الخادم — يظهر هنا فور توفره.' : 'The attempts log is not available on the server yet — it will appear here once available.')
+        : friendlyErrorMessage(e, ar ? 'تعذّر تحميل سجل المحاولات — حاول مجددًا.' : 'Could not load the attempts log — retry.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, []);
+  const perPage = useViewportPerPage(8, 6, 5);
+  const { page, setPage, totalPages } = usePagination(attempts.length, perPage, 'geofence');
+  const pageItems = paginate(attempts, page, perPage);
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2">
+      <div className="flex items-center justify-between shrink-0">
+        <span className="text-xs font-bold text-slate-500">
+          {ar
+            ? 'محاولات تسجيل حضور/انصراف رُفضت لأن الموظف كان خارج نطاق الفندق أو لأن موقع الفندق غير مضبوط — مع المسافة والسبب والجهاز.'
+            : 'Check-in/out attempts refused because the employee was outside the hotel radius or the hotel location is not configured — with distance, reason and device.'}
+        </span>
+        <button onClick={load} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+      {err && <div className="text-xs text-rose-600">{err}</div>}
+      {!loading && !err && pageItems.length === 0 && (
+        <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">
+          {ar ? 'لا توجد محاولات خارج النطاق — كل التسجيلات كانت داخل الفندق.' : 'No out-of-range attempts — every record was inside the hotel.'}
+        </div>
+      )}
+      <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+        {pageItems.map((a, i) => {
+          const name = pick(a.employeeName as string, a.fullName as string, a.full_name as string, a.name as string) || '—';
+          const at = pick(a.attemptedAt as string, a.attempted_at as string, a.createdAt as string, a.created_at as string, a.at as string) || '';
+          const dist = pick(a.distanceM as number, a.distance_m as number, a.distance as number);
+          const device = pick(a.deviceLabel as string, a.device_label as string, a.device as string) || '—';
+          const reason = (a.reason as string) || '';
+          return (
+            <div key={i} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 text-xs">
+              <span className="font-extrabold text-sm flex-1 min-w-0 truncate">{name}</span>
+              <span className="text-slate-500 shrink-0" dir="ltr">{at ? String(at).slice(0, 16).replace('T', ' ') : '—'}</span>
+              <span className="font-black text-rose-600 shrink-0" dir="ltr">{dist !== undefined && dist !== null ? `${Math.round(Number(dist)).toLocaleString('en-US')} m` : '—'}</span>
+              {reason === 'NOT_CONFIGURED' && <span className="font-bold text-amber-600 shrink-0">{ar ? 'الموقع غير مضبوط' : 'Not configured'}</span>}
+              <span className="text-slate-500 shrink-0 truncate max-w-32" dir="ltr">{device}</span>
+            </div>
+          );
+        })}
+      </div>
+      {attempts.length > 0 && (
+        <div className="shrink-0">
+          <Pagination page={page} totalPages={totalPages} onPage={setPage} total={attempts.length} perPage={perPage} lang={lang} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ===== Month view per employee =====
 function MonthView({ lang, employees, canCorrect, onCorrect }: {

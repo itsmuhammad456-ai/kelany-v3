@@ -25,6 +25,13 @@ export interface FrontDeskStay {
   // on every stay row; the UI warns on departures when > 0.
   balance_due?: number;
   balance_currency?: string;
+  // Guest view (server sends these snake_case, like the rest of the
+  // board): guest_due counts pending payments as collected on the
+  // guest; pending_amount is the pending total. Guest-facing "remaining"
+  // must use guest_due, never balance_due — see src/lib/guestDue.ts.
+  guest_due?: number;
+  pending_amount?: number;
+  pending_covered_due?: number;
 }
 
 export interface BoardKpis {
@@ -60,6 +67,17 @@ export interface CheckedOutBalance {
   check_out_date: string;
   balance_due: number;
   currency: string;
+  /** Server contract: remaining on the GUEST (total − approved − pending)
+      and the pending amount covering the rest. NOTE — casing: the board
+      actually sends these SNAKE_CASE (`guest_due`, `pending_amount`,
+      `pending_covered_due`), like the rest of the board payload; the
+      camelCase spellings are accepted too in case the server renames
+      them later. The panel reads snake_case first. */
+  guestDue?: number;
+  pendingAmount?: number;
+  guest_due?: number;
+  pending_amount?: number;
+  pending_covered_due?: number;
 }
 
 export interface HousekeepingSummary {

@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
+import { confirmedCollectedOf, guestDueOf, isGuestSettled } from '../../lib/guestDue';
 
 export interface StaySummary {
   id: number;
@@ -85,6 +86,14 @@ export interface BookingRow {
     approvedAwaitingGateway: number;
     pendingApprovalAmount: number;
     rejectedAmount: number;
+    /** Server contract: remaining on the GUEST = total − approved − pending.
+        Optional until the server sends it — `guestDueOf` derives the same
+        number from balanceDue − pendingApprovalAmount meanwhile. */
+    guestDue?: number;
+    /** Server contract: the part of the due covered by pending payments. */
+    pendingCoveredDue?: number;
+    /** Confirmed collected (approved − refunded). Falls back to approvedCollected. */
+    netCollected?: number;
     balanceDue: number;
     /** True when a legacy payment could not be converted (no stored FX
         rate): its amount is NOT in Paid, so Due may be overstated.
@@ -157,12 +166,13 @@ interface BookingCardProps {
  * receptionist needs in 3 seconds — was the same size as the services
  * footnote. The redesign keeps every money behaviour (P0: check-out
  * block, FX warning, gateway / overpayment / rejected lines; pending
- * never reduces Due) and subtracts everything else:
+ * counts as collected on the guest — see src/lib/guestDue.ts) and
+ * subtracts everything else:
  *
  * - ONE primary action per card (the context's next step: Check-in, or
  *   Check-out, or Pay when there is a due, else Details) PLUS a pay
- *   button next to it whenever anything is due — paying is a daily
- *   receptionist action and must never hide inside the drawer.
+ *   button next to it whenever the GUEST still owes anything — paying is
+ *   a daily receptionist action and must never hide inside the drawer.
  *   Everything else lives in the details drawer (edit / amend / cancel /
  *   print are one click away there).
  * - Due is the single large number, with the booking currency code next
@@ -197,17 +207,28 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const totalGuests = displayStays.reduce((sum, s) => sum + (s.adults || 1) + (s.children || 0), 0);
 
   const totalAmount = getBookingTotal(booking);
-  const paidAmount = booking.financials.approvedCollected;
-  const balanceDue = booking.financials.balanceDue;
-  const paidPct = totalAmount > 0 ? Math.min(100, Math.round((paidAmount / totalAmount) * 100)) : 0;
+  // Guest-account rule — "محصّل بانتظار التأكيد": a recorded payment
+  // counts as collected on the guest the moment it is recorded, so the
+  // guest's remaining (`guestDue`) already subtracts pending payments.
+  // `balanceDue` stays the OFFICIAL figure (approved only) and is used
+  // nowhere on this card except as the fallback inside guestDueOf.
+  const paidAmount = confirmedCollectedOf(booking.financials);
+  const pendingAmount = booking.financials.pendingApprovalAmount || 0;
+  const guestDue = guestDueOf(booking.financials);
+  const guestSettled = isGuestSettled(booking.financials);
+  const paidPct = totalAmount > 0 ? Math.min(100, Math.round(((totalAmount - guestDue) / totalAmount) * 100)) : 0;
 
   const firstConfirmedStay = booking.stays.find(s => s.status === 'CONFIRMED');
   const firstCheckedInStay = booking.stays.find(s => s.status === 'CHECKED_IN');
 
+  // Pay indicator — from the GUEST's point of view: settled means
+  // nothing more is owed, even if part of it still awaits confirmation.
   const payIndicator =
-    balanceDue <= 0.01 && totalAmount > 0
-      ? { label: ar ? 'مدفوع بالكامل' : 'Paid', bar: 'bg-emerald-500', text: 'text-emerald-600 dark:text-emerald-400' }
-      : paidAmount > 0
+    guestSettled && totalAmount > 0
+      ? pendingAmount > 0
+        ? { label: ar ? 'بانتظار التأكيد' : 'Awaiting confirmation', bar: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400' }
+        : { label: ar ? 'مدفوع بالكامل' : 'Paid', bar: 'bg-emerald-500', text: 'text-emerald-600 dark:text-emerald-400' }
+      : paidAmount > 0 || pendingAmount > 0
       ? { label: ar ? 'مدفوع جزئياً' : 'Partial', bar: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400' }
       : { label: ar ? 'غير مدفوع' : 'Unpaid', bar: 'bg-rose-500', text: 'text-rose-600 dark:text-rose-400' };
 
@@ -254,8 +275,8 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       ? { kind: 'checkin' as const, label: ar ? 'تسجيل وصول' : 'Check-in', cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <LogIn className="w-4 h-4" /> }
       : canOperate && firstCheckedInStay
       ? { kind: 'checkout' as const, label: ar ? 'تسجيل مغادرة' : 'Check-out', cls: 'bg-blue-600 hover:bg-blue-700 text-white', icon: <LogOut className="w-4 h-4" /> }
-      : canPay && balanceDue > 0.01 && booking.status !== 'CANCELLED'
-      ? { kind: 'pay' as const, label: ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`, cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <CreditCard className="w-4 h-4" /> }
+      : canPay && guestDue > 0.01 && booking.status !== 'CANCELLED'
+      ? { kind: 'pay' as const, label: ar ? `دفع ${fmtMoney(guestDue, cur)}` : `Pay ${fmtMoney(guestDue, cur)}`, cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <CreditCard className="w-4 h-4" /> }
       : { kind: 'details' as const, label: ar ? 'التفاصيل' : 'Details', cls: 'bg-[#0d2a45] hover:bg-[#123a5e] text-white', icon: <Eye className="w-4 h-4" /> };
 
   const runPrimary = () => {
@@ -265,13 +286,19 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     else onOpenDetails(booking);
   };
 
-  // Pay button next to the primary action whenever anything is due
-  // (approved payments only — pending never reduces Due; balanceDue
-  // already reflects that). Hidden when nothing is due, when the user
-  // cannot record payments, when the booking is cancelled, or when
-  // pay is already the primary action.
+  // Pay button next to the primary action whenever the GUEST still owes
+  // anything (guestDue — pending already counts as collected, so a guest
+  // fully covered by pending payments gets NO pay button at all: charging
+  // him again is exactly the bug this track fixes). Hidden when nothing
+  // is due, when the user cannot record payments, when the booking is
+  // cancelled, or when pay is already the primary action.
   const showPay =
-    canPay && balanceDue > 0.01 && booking.status !== 'CANCELLED' && primaryAction.kind !== 'pay';
+    canPay && guestDue > 0.01 && booking.status !== 'CANCELLED' && primaryAction.kind !== 'pay';
+
+  // Guest fully covered by pending payments only: no pay button — an
+  // amber "awaiting confirmation" badge takes its place in the footer.
+  const showPendingBadge =
+    pendingAmount > 0 && guestDue <= 0.01 && booking.status !== 'CANCELLED' && primaryAction.kind !== 'details';
 
   return (
     <div className="h-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md hover:border-blue-300 dark:hover:border-blue-700 transition-all flex flex-col overflow-hidden">
@@ -354,37 +381,43 @@ export const BookingCard: React.FC<BookingCardProps> = ({
         )}
       </div>
 
-      {/* Money hero (D-7): Due is the one large number; Total/Paid small grey. */}
+      {/* Money hero (D-7): Due is the one large number; Total/Paid small grey.
+          Three guest lines: مؤكد (approved − refunded) / معلّق — تم التحصيل،
+          بانتظار التأكيد / المتبقي على النزيل (guestDue — pending counts). */}
       <div className="px-4 pb-2">
         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 px-3 py-2.5">
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[11px] font-medium text-slate-500">{ar ? 'المتبقي' : 'Balance Due'}</span>
-            <span className={`text-xl font-black leading-none ${balanceDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-              {fmtMoney(balanceDue, cur)}
+            <span className={`text-xl font-black leading-none ${guestDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+              {fmtMoney(guestDue, cur)}
             </span>
           </div>
           <div className="flex items-center justify-between mt-1.5 text-[11px] text-slate-500">
             <span>{ar ? 'الإجمالي' : 'Total'} <span className="font-bold text-slate-700 dark:text-slate-200">{fmtMoney(totalAmount, cur)}</span></span>
-            <span>{ar ? 'المدفوع' : 'Paid'} <span className="font-bold text-slate-700 dark:text-slate-200">{fmtMoney(paidAmount, cur)}</span></span>
+            <span>{ar ? 'مؤكد' : 'Confirmed'} <span className="font-bold text-slate-700 dark:text-slate-200">{fmtMoney(paidAmount, cur)}</span></span>
+            {pendingAmount > 0 && (
+              <span className="font-bold text-amber-600 dark:text-amber-400">{ar ? `معلّق ${fmtMoney(pendingAmount, cur)}` : `Pending ${fmtMoney(pendingAmount, cur)}`}</span>
+            )}
             <span className={`font-bold ${payIndicator.text}`}>{payIndicator.label}</span>
           </div>
           <div className="h-1 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden mt-2">
             <div className={`h-full rounded-full ${payIndicator.bar}`} style={{ width: `${paidPct}%` }} />
           </div>
+          {pendingAmount > 0 && (
+            <div className="flex items-center gap-1 mt-2 text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+              <Clock className="w-3 h-3 shrink-0" />
+              {ar ? `معلّق — تم التحصيل، بانتظار التأكيد: ${fmtMoney(pendingAmount, cur)}` : `Pending — collected, awaiting confirmation: ${fmtMoney(pendingAmount, cur)}`}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Exceptions — each its own line, ONLY when it exists (P0 kept).
-          Pending never reduces Due; gateway money is in flight (not paid
-          yet); overpayment is shown, never netted silently; rejected money
-          is not hidden; a legacy payment with no FX rate warns honestly. */}
+          Gateway money is in flight (not paid yet); overpayment is shown,
+          never netted silently; rejected money is not hidden; a legacy
+          payment with no FX rate warns honestly. Pending is NOT listed
+          here any more — it has its own line in the money hero above. */}
       <div className="px-4 pb-2 space-y-1">
-        {booking.financials.pendingApprovalAmount > 0 && (
-          <div className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 font-medium">
-            <Clock className="w-3 h-3 shrink-0" />
-            {ar ? `بانتظار موافقة: ${fmtMoney(booking.financials.pendingApprovalAmount, cur)} — لا تقلل المتبقي` : `Pending approval: ${fmtMoney(booking.financials.pendingApprovalAmount, cur)} — does not reduce due`}
-          </div>
-        )}
         {booking.financials.approvedAwaitingGateway > 0 && (
           <div className="flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
             <Clock className="w-3 h-3 shrink-0" />
@@ -435,28 +468,38 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       <div className="mt-auto px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
         <button
           onClick={runPrimary}
-          title={primaryAction.kind === 'checkout' && balanceDue > 0.01
-            ? (ar ? `يوجد رصيد مستحق ${fmtMoney(balanceDue, cur)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(balanceDue, cur)} — collect it first (or manager override with reason)`)
+          title={primaryAction.kind === 'checkout' && guestDue > 0.01
+            ? (ar ? `يوجد رصيد مستحق ${fmtMoney(guestDue, cur)} — يجب تحصيله أولاً (أو تجاوز مدير بسبب)` : `Balance due ${fmtMoney(guestDue, cur)} — collect it first (or manager override with reason)`)
+            : primaryAction.kind === 'checkout' && pendingAmount > 0
+            ? (ar ? `المتبقي على النزيل صفر — ${fmtMoney(pendingAmount, cur)} معلّق بانتظار التأكيد` : `Guest due is zero — ${fmtMoney(pendingAmount, cur)} awaits confirmation`)
             : undefined}
           className={`flex-1 min-w-0 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${primaryAction.cls}`}
         >
           <span className="shrink-0">{primaryAction.icon}</span>
           <span className="truncate">
             {primaryAction.label}
-            {primaryAction.kind === 'checkout' && balanceDue > 0.01 && !showPay && (
-              <> • {ar ? `متبقٍ ${fmtMoney(balanceDue, cur)}` : `due ${fmtMoney(balanceDue, cur)}`}</>
+            {primaryAction.kind === 'checkout' && guestDue > 0.01 && !showPay && (
+              <> • {ar ? `متبقٍ ${fmtMoney(guestDue, cur)}` : `due ${fmtMoney(guestDue, cur)}`}</>
             )}
           </span>
         </button>
         {showPay ? (
           <button
             onClick={() => onOpenPayment(booking)}
-            title={ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`}
+            title={ar ? `دفع ${fmtMoney(guestDue, cur)}` : `Pay ${fmtMoney(guestDue, cur)}`}
             className="flex-1 min-w-0 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 bg-[#c9a227] hover:bg-[#b8941f] text-[#0d2a45] transition-colors cursor-pointer"
           >
             <CreditCard className="w-4 h-4 shrink-0" />
-            <span className="truncate">{ar ? `دفع ${fmtMoney(balanceDue, cur)}` : `Pay ${fmtMoney(balanceDue, cur)}`}</span>
+            <span className="truncate">{ar ? `دفع ${fmtMoney(guestDue, cur)}` : `Pay ${fmtMoney(guestDue, cur)}`}</span>
           </button>
+        ) : showPendingBadge ? (
+          <span
+            title={ar ? `تم تحصيل ${fmtMoney(pendingAmount, cur)} — بانتظار تأكيد المدير` : `${fmtMoney(pendingAmount, cur)} collected — awaiting manager confirmation`}
+            className="flex-1 min-w-0 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700"
+          >
+            <Clock className="w-4 h-4 shrink-0" />
+            <span className="truncate">{ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}</span>
+          </span>
         ) : primaryAction.kind !== 'details' ? (
           <button onClick={() => onOpenDetails(booking)} title={ar ? 'عرض التفاصيل' : 'Details'}
             className="h-9 w-9 shrink-0 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 hover:border-blue-300 dark:hover:border-blue-700 flex items-center justify-center transition-colors cursor-pointer">

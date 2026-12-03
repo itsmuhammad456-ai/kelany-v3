@@ -19,7 +19,7 @@ import {
   terminateEmployee,
   updateEmployee
 } from '../services/hrService.ts';
-import { issueQrToken, qrCardPayload, revokeQrToken } from '../services/qrService.ts';
+import { getActiveQrToken, issueQrToken, qrCardPayload, revokeQrToken } from '../services/qrService.ts';
 import {
   autoCheckoutOpenSessions,
   computeMonthAttendance,
@@ -51,6 +51,7 @@ import {
   reverseRun
 } from '../services/payrollRunService.ts';
 import { getHrSettings } from '../services/hrService.ts';
+import { listGeofenceAttempts } from '../services/myBoardService.ts';
 
 export const hrRouter = Router();
 
@@ -206,6 +207,26 @@ hrRouter.get('/hr/employees/:id/qr-card', requireAuth, requirePermission('hr.emp
   res.json({ card });
 });
 
+// Reception-issued self check-in link: the employee opens
+// /check-in?token=... on their phone and taps حضور/انصراف (geofenced).
+// Reuses the existing QR token — no new token system. The token value
+// itself is never written to any log; only the link is returned, same
+// as the qr-card endpoint above (reception already has hr.view).
+hrRouter.get('/hr/employees/:id/checkin-link', requireAuth, requirePermission('hr.employees.manage', 'hr.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const active = getActiveQrToken(db, req.user!.propertyId, Number(req.params.id));
+  if (!active) {
+    res.status(404).json({ error: 'NO_ACTIVE_TOKEN', message: 'لا يوجد رمز QR نشط لهذا الموظف — أصدر رمزًا أولًا' });
+    return;
+  }
+  res.json({
+    employeeId: Number(req.params.id),
+    checkinPath: `/check-in?token=${active.token}`,
+    expiresAt: active.expiresAt,
+    tokenVersion: active.tokenVersion
+  });
+});
+
 // ===== ATTENDANCE =====
 
 hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendance.manage'), (req: AuthedRequest, res) => {
@@ -230,6 +251,17 @@ hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attend
 hrRouter.get('/hr/attendance/today', requireAuth, requirePermission('hr.attendance.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(todayBoard(db, req.user!.propertyId));
+});
+
+// Geofence attempts log (migration 039) — manager/admin only
+// (hr.geofence.view). Newest first, both ALLOWED and DENIED.
+hrRouter.get('/hr/attendance/geofence-attempts', requireAuth, requirePermission('hr.geofence.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const result = typeof req.query.result === 'string' ? req.query.result : undefined;
+  const employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
+  res.json(listGeofenceAttempts(db, req.user!.propertyId, { limit, offset, result, employeeId }));
 });
 
 hrRouter.get('/hr/attendance/month', requireAuth, requirePermission('hr.attendance.view'), (req: AuthedRequest, res) => {

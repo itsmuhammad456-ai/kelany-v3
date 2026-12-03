@@ -102,10 +102,38 @@ function Panel({
   );
 }
 
+// Guest-account rule (mirrors ExceptionsPanel / WorkLists): pending
+// payments count as collected on the guest — never show balance_due as
+// the guest's remaining. Server sends snake_case first, camelCase as a
+// fallback; without the fields, guestDue falls back to
+// max(0, balance_due − pending_amount).
+interface DueFields {
+  balance_due?: number;
+  guest_due?: number;
+  guestDue?: number;
+  pending_amount?: number;
+  pendingAmount?: number;
+  pending_covered_due?: number;
+  pendingCoveredDue?: number;
+}
+
+function guestDueOfRow(r: DueFields): { guestDue: number; pending: number } {
+  const pendingTotal = r.pending_amount ?? r.pendingAmount ?? 0;
+  const guestDue = typeof (r.guest_due ?? r.guestDue) === 'number'
+    ? Math.max(0, (r.guest_due ?? r.guestDue) as number)
+    : Math.max(0, (r.balance_due ?? 0) - pendingTotal);
+  // What awaits confirmation is the COVERED part, not the raw pending
+  // total — prefer pending_covered_due when the server sends it.
+  const pending = (r.pending_covered_due ?? r.pendingCoveredDue ?? pendingTotal) > 0
+    ? (r.pending_covered_due ?? r.pendingCoveredDue ?? pendingTotal)
+    : Math.max(0, (r.balance_due ?? 0) - guestDue);
+  return { guestDue, pending };
+}
+
 function QueueRow({
-  room, guest, due, currency, onOpen
+  room, guest, due, pending, pendingLabel, currency, onOpen
 }: {
-  room: string; guest: string; due?: number; currency?: string; onOpen: () => void;
+  room: string; guest: string; due?: number; pending?: number; pendingLabel?: string; currency?: string; onOpen: () => void;
 }) {
   return (
     <button onClick={onOpen} className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60 text-start cursor-pointer">
@@ -113,9 +141,16 @@ function QueueRow({
         <span className="font-black text-slate-800 dark:text-slate-100">#{room}</span>
         <span className="text-xs text-slate-600 dark:text-slate-300 truncate">{guest}</span>
       </span>
-      {typeof due === 'number' && due > 0.01 && (
-        <span className="text-[11px] font-bold text-rose-600 shrink-0">{fmtMoney(due, currency || 'EGP')}</span>
-      )}
+      <span className="flex items-center gap-1 shrink-0">
+        {typeof pending === 'number' && pending > 0.01 && (
+          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 dark:bg-amber-950 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300" title={pendingLabel}>
+            <Clock className="w-3 h-3" /> {pendingLabel ? `${pendingLabel} ` : ''}{fmtMoney(pending, currency || 'EGP')}
+          </span>
+        )}
+        {typeof due === 'number' && due > 0.01 && (
+          <span className="text-[11px] font-bold text-rose-600 shrink-0">{fmtMoney(due, currency || 'EGP')}</span>
+        )}
+      </span>
     </button>
   );
 }
@@ -151,6 +186,12 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
   const waitingCheckIn = (board?.arrivals || []).filter((s) => s.status === 'CONFIRMED');
   const pendingCheckOut = (board?.departures || []).filter((s) => s.status === 'CHECKED_IN');
   const withBalance = board?.checkedOutWithBalance || [];
+  // Strip shows the FIRST checked-out row only — resolve its guest due
+  // with the same rule as the rows below (pending counts as collected).
+  const firstCheckedOut = withBalance.length > 0 ? guestDueOfRow(withBalance[0]) : null;
+  const firstCheckedOutPendingOnly = firstCheckedOut !== null
+    && firstCheckedOut.guestDue <= 0.01
+    && (withBalance[0].balance_due > 0.01 || firstCheckedOut.pending > 0);
   const hk = board?.housekeeping;
   const blocking = hk?.blockingList || [];
   const queueTotal = waitingCheckIn.length + pendingCheckOut.length + withBalance.length;
@@ -199,9 +240,10 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
             </div>
             {waitingCheckIn.length === 0 ? (
               <p className="text-[11px] text-slate-400 px-2">{ar ? 'لا أحد بانتظار الوصول الآن.' : 'No arrivals waiting.'}</p>
-            ) : waitingCheckIn.slice(0, 2).map((s) => (
-              <QueueRow key={s.id} room={s.room_number} guest={s.full_name_ar || s.full_name} due={s.balance_due} currency={s.balance_currency || currency} onOpen={() => openStayBooking(s)} />
-            ))}
+            ) : waitingCheckIn.slice(0, 2).map((s) => {
+              const d = guestDueOfRow(s);
+              return <QueueRow key={s.id} room={s.room_number} guest={s.full_name_ar || s.full_name} due={d.guestDue} pending={d.pending} pendingLabel={ar ? 'معلّق' : 'Pending'} currency={s.balance_currency || currency} onOpen={() => openStayBooking(s)} />;
+            })}
           </div>
           <div className="space-y-1 border-t border-slate-100 dark:border-slate-800 pt-1.5">
             <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1">
@@ -209,17 +251,22 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
             </div>
             {pendingCheckOut.length === 0 ? (
               <p className="text-[11px] text-slate-400 px-2">{ar ? 'لا أحد بانتظار المغادرة الآن.' : 'No check-outs pending.'}</p>
-            ) : pendingCheckOut.slice(0, 2).map((s) => (
-              <QueueRow key={s.id} room={s.room_number} guest={s.full_name_ar || s.full_name} due={s.balance_due} currency={s.balance_currency || currency} onOpen={() => openStayBooking(s)} />
-            ))}
+            ) : pendingCheckOut.slice(0, 2).map((s) => {
+              const d = guestDueOfRow(s);
+              return <QueueRow key={s.id} room={s.room_number} guest={s.full_name_ar || s.full_name} due={d.guestDue} pending={d.pending} pendingLabel={ar ? 'معلّق' : 'Pending'} currency={s.balance_currency || currency} onOpen={() => openStayBooking(s)} />;
+            })}
           </div>
-          {withBalance.length > 0 && (
-            <div className="rounded-lg bg-rose-50 dark:bg-rose-900/20 border border-rose-100 dark:border-rose-900/40 px-2 py-1 flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-              <span className="text-[11px] font-bold text-rose-700 dark:text-rose-300 truncate">
+          {withBalance.length > 0 && firstCheckedOut && (
+            <div className={`rounded-lg px-2 py-1 flex items-center gap-2 ${firstCheckedOutPendingOnly ? 'bg-amber-50 dark:bg-amber-900/20 border border-amber-100 dark:border-amber-900/40' : 'bg-rose-50 dark:bg-rose-900/20 border border-rose-100 dark:border-rose-900/40'}`}>
+              <AlertTriangle className={`w-3.5 h-3.5 shrink-0 ${firstCheckedOutPendingOnly ? 'text-amber-600' : 'text-rose-600'}`} />
+              <span className={`text-[11px] font-bold truncate ${firstCheckedOutPendingOnly ? 'text-amber-700 dark:text-amber-300' : 'text-rose-700 dark:text-rose-300'}`}>
                 {ar
-                  ? `${withBalance.length} غادروا وما زال عليهم رصيد — أولهم: ${withBalance[0].guest_name} (${fmtMoney(withBalance[0].balance_due, withBalance[0].currency)})`
-                  : `${withBalance.length} checked out with a balance due — first: ${withBalance[0].guest_name} (${fmtMoney(withBalance[0].balance_due, withBalance[0].currency)})`}
+                  ? firstCheckedOutPendingOnly
+                    ? `${withBalance.length} غادروا ومدفوعاتهم معلّقة بانتظار التأكيد — أولهم: ${withBalance[0].guest_name} (${fmtMoney(firstCheckedOut.pending, withBalance[0].currency)})`
+                    : `${withBalance.length} غادروا وما زال عليهم رصيد — أولهم: ${withBalance[0].guest_name} (${fmtMoney(firstCheckedOut.guestDue, withBalance[0].currency)})`
+                  : firstCheckedOutPendingOnly
+                    ? `${withBalance.length} checked out with payments pending confirmation — first: ${withBalance[0].guest_name} (${fmtMoney(firstCheckedOut.pending, withBalance[0].currency)})`
+                    : `${withBalance.length} checked out with a balance due — first: ${withBalance[0].guest_name} (${fmtMoney(firstCheckedOut.guestDue, withBalance[0].currency)})`}
               </span>
             </div>
           )}

@@ -1072,10 +1072,11 @@ export function createBooking(
     dedupKey: `NEW_BOOKING:${bookingId}`
   });
 
-  // Deposit unpaid at creation: check-in is blocked until the deposit
-  // is fully paid, so a booking arriving today/tomorrow with an unpaid
-  // deposit warns the desk now, not at the door. At creation nothing
-  // is paid yet, so remaining == expected.
+  // Deposit unpaid at creation: check-in is no longer gated on the
+  // deposit (owner decision 2026-12-03), so this is now just a heads-up
+  // that money is still owed — the desk collects it, the reminder keeps
+  // tracking it, but the door is open. At creation nothing is paid yet,
+  // so remaining == expected.
   if (depositExpected > 0) {
     const earliestCheckIn = params.stays.map((s) => s.checkInDate).sort()[0];
     const todayStr = formatDateISO();
@@ -1087,8 +1088,8 @@ export function createBooking(
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
         titleAr: `عربون غير مدفوع — ${bookingNumber}`,
         titleEn: `Deposit unpaid — ${bookingNumber}`,
-        bodyAr: `الحجز ${bookingNumber} وصوله ${earliestCheckIn} وعربونه ${roundMoney(depositExpected)} ${currency} غير مدفوع — تسجيل الوصول سيتوقف حتى الدفع`,
-        bodyEn: `Booking ${bookingNumber} arrives ${earliestCheckIn} with deposit ${roundMoney(depositExpected)} ${currency} unpaid — check-in will be blocked until paid`,
+        bodyAr: `الحجز ${bookingNumber} وصوله ${earliestCheckIn} وعربونه ${roundMoney(depositExpected)} ${currency} غير مدفوع — الدخول مسموح، والمبلغ مستحق ويُتابَع في التذكير`,
+        bodyEn: `Booking ${bookingNumber} arrives ${earliestCheckIn} with deposit ${roundMoney(depositExpected)} ${currency} unpaid — check-in is allowed; the amount is still due and tracked in the reminder`,
         linkRoute: '/reservations',
         entityType: 'BOOKING',
         entityId: bookingId,
@@ -1904,18 +1905,15 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
   };
   assertClean(stay.room_number, stay.room_hk_status);
 
-  // Deposit enforcement (Settings: deposit_block_checkin — a hotel can
-  // allow check-in with an unpaid deposit): a stay cannot check in while
-  // its booking still has an unpaid deposit. Only approved, settled
-  // payments count — a pending-approval payment does not unlock check-in.
-  const depositSummary = getBookingFinancialSummary(db, stay.booking_id);
-  if (getBookingPolicy(db, propertyId).depositBlockCheckin && depositSummary.depositExpected > 0 && depositSummary.depositRemaining > 0.01) {
-    throw new ReservationError(
-      'DEPOSIT_REQUIRED',
-      `Deposit required before check-in: ${depositSummary.depositRemaining} remaining of ${depositSummary.depositExpected} expected (paid ${depositSummary.depositPaid})`,
-      409
-    );
-  }
+  // Deposit: check-in is NOT gated on the deposit any more (owner decision
+  // 2026-12-03: "لا دخول عادي مش شرط انه دافع" — plain check-in, no
+  // deposit condition). The deposit stays visible on the booking/room
+  // card and the collection reminder keeps tracking the real due; only
+  // the door is open. The old deposit_block_checkin setting is now
+  // inert (kept in the DB so no migration is needed).
+  //
+  // (Previously: if getBookingPolicy(db, propertyId).depositBlockCheckin
+  // && depositRemaining > 0, check-in threw DEPOSIT_REQUIRED 409.)
 
   // Whole-suite booking: a WHOLE suite is one unit — checking in one
   // room checks in every CONFIRMED room of the suite together, so the
@@ -2076,19 +2074,22 @@ export function checkOutStay(
     throw new ReservationError('INVALID_CHECKOUT', `Cannot check out stay with status ${stay.status}`, 409);
   }
 
-  // P0 (Track 1): a guest must never leave with a balance due. The
-  // check-out refuses while the booking's balance due > 0 — the amount
-  // is named in the error so the receptionist knows exactly what to
-  // collect. Only a manager may override, explicitly, with a reason,
-  // and the override is audit-logged (same pattern as the dirty-room
-  // check-in override). The manager alert below still fires on an
-  // override, so the balance stays visible after the guest leaves.
+  // P0 (Track 1): a guest must never leave with a REAL balance due.
+  // The block is on the GUEST due (guestDue): a payment the receptionist
+  // already recorded counts as paid on the guest's account even while it
+  // waits for approval, so a pending-covered booking checks out WITHOUT
+  // a manager override — the pending warning + manager notification
+  // below still fire, so the unconfirmed money stays visible. Only a
+  // manager may override a real (uncovered) due, explicitly, with a
+  // reason, and the override is audit-logged (same pattern as the
+  // dirty-room check-in override). The manager alert below still fires
+  // on an override, so the balance stays visible after the guest leaves.
   const checkoutFinPre = getBookingFinancialSummary(db, stay.booking_id);
-  if (checkoutFinPre.balanceDue > 0.01) {
+  if (checkoutFinPre.guestDue > 0.01) {
     if (!opts?.forceWithBalance) {
       throw new ReservationError(
         'CHECKOUT_BALANCE_DUE',
-        `Cannot check out ${stay.booking_number} (room ${stay.room_number}) with balance due ${roundMoney(checkoutFinPre.balanceDue)} ${checkoutFinPre.currency} of total ${roundMoney(checkoutFinPre.totalAmount || 0)} ${checkoutFinPre.currency} — collect the payment first`,
+        `Cannot check out ${stay.booking_number} (room ${stay.room_number}) with balance due ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} of total ${roundMoney(checkoutFinPre.totalAmount || 0)} ${checkoutFinPre.currency} — collect the payment first`,
         409
       );
     }
@@ -2112,9 +2113,9 @@ export function checkOutStay(
       entityType: 'STAY',
       entityId: stay.id,
       entityLabel: stay.stay_number,
-      messageAr: `تجاوز مدير: تم تسجيل مغادرة الحجز ${stay.booking_number} — غرفة ${stay.room_number} — رغم وجود رصيد مستحق ${roundMoney(checkoutFinPre.balanceDue)} ${checkoutFinPre.currency} — السبب: ${overrideReason}`,
+      messageAr: `تجاوز مدير: تم تسجيل مغادرة الحجز ${stay.booking_number} — غرفة ${stay.room_number} — رغم وجود رصيد مستحق ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} — السبب: ${overrideReason}`,
       reason: overrideReason,
-      after: { roomNumber: stay.room_number, balanceDue: checkoutFinPre.balanceDue, currency: checkoutFinPre.currency }
+      after: { roomNumber: stay.room_number, balanceDue: checkoutFinPre.guestDue, officialBalanceDue: checkoutFinPre.balanceDue, currency: checkoutFinPre.currency }
     });
   }
 
@@ -2143,12 +2144,15 @@ export function checkOutStay(
   // Sync booking status once, after all stays moved.
   syncBookingStatus(db, stay.booking_id);
 
-  // Checked out with a balance due (error): the receipt-serial fraud
+  // Checked out with a REAL balance due (error): the receipt-serial fraud
   // check from the shifts design — the booking still shows due, so the
   // manager/accountant must see it now, not at month-end. Amounts come
-  // from getBookingFinancialSummary, the same source as the folio.
+  // from getBookingFinancialSummary, the same source as the folio. This
+  // fires ONLY on the guest due (guestDue): a booking whose official due
+  // is covered by pending payments gets the pending warning below instead.
   const checkoutFin = getBookingFinancialSummary(db, stay.booking_id);
-  if (checkoutFin.balanceDue > 0.01) {
+  let pendingWarning: { amount: number; currency: string; count: number } | undefined;
+  if (checkoutFin.guestDue > 0.01) {
     const currency = checkoutFin.currency;
     emitNotification(db, {
       propertyId,
@@ -2157,18 +2161,49 @@ export function checkOutStay(
       audience: { roleCodes: ['HOTEL_MANAGER', 'ACCOUNTANT', 'FRONT_DESK_MANAGER'] },
       titleAr: `مغادرة برصيد مستحق — ${stay.booking_number}`,
       titleEn: `Checked out with balance due — ${stay.booking_number}`,
-      bodyAr: `تم تسجيل خروج الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وما زال عليه رصيد مستحق ${roundMoney(checkoutFin.balanceDue)} ${currency} من إجمالي ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
-      bodyEn: `Booking ${stay.booking_number} (room ${stay.room_number}) checked out with balance due ${roundMoney(checkoutFin.balanceDue)} ${currency} of total ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
+      bodyAr: `تم تسجيل خروج الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وما زال عليه رصيد مستحق ${roundMoney(checkoutFin.guestDue)} ${currency} من إجمالي ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
+      bodyEn: `Booking ${stay.booking_number} (room ${stay.room_number}) checked out with balance due ${roundMoney(checkoutFin.guestDue)} ${currency} of total ${roundMoney(checkoutFin.totalAmount || 0)} ${currency}`,
       linkRoute: '/reservations',
       entityType: 'BOOKING',
       entityId: stay.booking_id,
-      data: { bookingId: stay.booking_id, bookingNumber: stay.booking_number, roomNumber: stay.room_number, balanceDue: checkoutFin.balanceDue, totalAmount: checkoutFin.totalAmount || 0, currency },
+      data: { bookingId: stay.booking_id, bookingNumber: stay.booking_number, roomNumber: stay.room_number, balanceDue: checkoutFin.guestDue, officialBalanceDue: checkoutFin.balanceDue, totalAmount: checkoutFin.totalAmount || 0, currency },
       dedupKey: `CHECKED_OUT_BALANCE:${stay.booking_id}`
+    });
+  } else if (checkoutFin.balanceDue > 0.01) {
+    // Checked out with the official due covered ONLY by pending-approval
+    // payments: the guest owed nothing on his account, so no override was
+    // needed — but the money is still unconfirmed, so the manager is
+    // warned (and the caller gets pendingWarning in the result).
+    const currency = checkoutFin.currency;
+    const pendingCount = Number(
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM payments WHERE booking_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
+          )
+          .get(stay.booking_id) as { cnt: number }
+      ).cnt || 0
+    );
+    pendingWarning = { amount: roundMoney(checkoutFin.pendingCoveredDue), currency, count: pendingCount };
+    emitNotification(db, {
+      propertyId,
+      type: 'CHECKED_OUT_WITH_PENDING',
+      severity: 'warning',
+      audience: { roleCodes: ['HOTEL_MANAGER', 'ACCOUNTANT', 'FRONT_DESK_MANAGER'] },
+      titleAr: `مغادرة بمبالغ معلّقة بانتظار التأكيد — ${stay.booking_number}`,
+      titleEn: `Checked out with pending amounts awaiting confirmation — ${stay.booking_number}`,
+      bodyAr: `تم تسجيل خروج الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وعليه مبلغ معلّق بانتظار التأكيد ${roundMoney(checkoutFin.pendingCoveredDue)} ${currency} — راجع الاعتماد قبل اعتباره محصَّلًا`,
+      bodyEn: `Booking ${stay.booking_number} (room ${stay.room_number}) checked out with ${roundMoney(checkoutFin.pendingCoveredDue)} ${currency} pending approval — review the approval before counting it as collected`,
+      linkRoute: '/reservations',
+      entityType: 'BOOKING',
+      entityId: stay.booking_id,
+      data: { bookingId: stay.booking_id, bookingNumber: stay.booking_number, roomNumber: stay.room_number, pendingAmount: checkoutFin.pendingCoveredDue, pendingCount, officialBalanceDue: checkoutFin.balanceDue, currency },
+      dedupKey: `CHECKED_OUT_PENDING:${stay.booking_id}`
     });
   }
 
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT', stayIds: staysToCheckOut.map((s) => s.id) });
-  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id) };
+  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id), ...(pendingWarning ? { pendingWarning } : {}) };
 }
 
 /**
@@ -2741,6 +2776,8 @@ export interface GroupBookingLine {
   totalAmount: number;
   netCollected: number;
   balanceDue: number;
+  /** Guest view: balanceDue minus pending-approval payments (see getBookingFinancialSummary). */
+  guestDue: number;
   pendingApprovalAmount: number;
   overpayment: number;
 }
@@ -2754,7 +2791,7 @@ export interface GroupFinancialSummary {
   baseCurrency: string;
   bookings: GroupBookingLine[];
   counts: { bookings: number; stays: number; guests: number; confirmedStays: number; checkedInStays: number; checkedOutStays: number };
-  totalsBase: { total: number; paid: number; due: number; pending: number; overpayment: number };
+  totalsBase: { total: number; paid: number; due: number; guestDue: number; pending: number; overpayment: number };
   fxUnconvertedCurrencies: string[];
 }
 
@@ -2821,6 +2858,7 @@ export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, g
       totalAmount: fin.totalAmount,
       netCollected: fin.netCollected,
       balanceDue: fin.balanceDue,
+      guestDue: fin.guestDue,
       pendingApprovalAmount: fin.pendingApprovalAmount,
       overpayment: fin.overpayment
     };
@@ -2835,6 +2873,7 @@ export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, g
   const totalConv = toBase((l) => l.totalAmount);
   const paidConv = toBase((l) => l.netCollected);
   const dueConv = toBase((l) => l.balanceDue);
+  const guestDueConv = toBase((l) => l.guestDue);
   const pendingConv = toBase((l) => l.pendingApprovalAmount);
   const overConv = toBase((l) => l.overpayment);
   const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies, ...dueConv.unconvertedCurrencies, ...pendingConv.unconvertedCurrencies, ...overConv.unconvertedCurrencies])].sort();
@@ -2868,6 +2907,7 @@ export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, g
       total: roundMoney(totalConv.total),
       paid: roundMoney(paidConv.total),
       due: roundMoney(dueConv.total),
+      guestDue: roundMoney(guestDueConv.total),
       pending: roundMoney(pendingConv.total),
       overpayment: roundMoney(overConv.total)
     },
@@ -2887,11 +2927,12 @@ export interface BulkStayResult {
 
 /**
  * Bulk check-in for a whole group: every CONFIRMED stay, one action.
- * Each stay runs in its own transaction inside checkInStay (deposit
- * block, dirty-room gate, whole-suite cascade all still apply per stay),
- * so one blocked room never cancels the rest — the result lists what
- * moved and what failed, with the reason, per room. Stays already moved
- * by a whole-suite cascade are skipped, not re-attempted.
+ * Each stay runs in its own transaction inside checkInStay (dirty-room
+ * gate, whole-suite cascade all still apply per stay), so one blocked
+ * room never cancels the rest — the result lists what moved and what
+ * failed, with the reason, per room. Stays already moved by a
+ * whole-suite cascade are skipped, not re-attempted. (Check-in is not
+ * gated on the deposit — owner decision 2026-12-03.)
  */
 export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedIn: number; failed: number } {
   const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
@@ -3198,8 +3239,18 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // the old code subtracted nothing here, so collections were overstated
   // after any refund.
   const netCollectedBase = roundMoney(paidRow.approved_paid_base - paidRow.approved_refunded_base);
-  // Pending & rejected payments NEVER reduce the guest's official due balance!
+  // Pending & rejected payments NEVER reduce the guest's OFFICIAL due balance!
   const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
+  // Guest view (pending-as-paid): a payment the receptionist already
+  // recorded counts as paid ON THE GUEST'S ACCOUNT even while it waits
+  // for internal approval — otherwise the guest is shown as owing money
+  // he already handed over and may be charged twice. `balanceDue` above
+  // stays the official, approved-only figure; `guestDue` is what the
+  // guest still owes, and `pendingCoveredDue` is how much of the official
+  // due is already covered by pending payments.
+  const pendingApprovalAmount = roundMoney(paidRow.pending_approval_paid);
+  const guestDue = roundMoney(Math.max(totalAmount - netCollected - pendingApprovalAmount, 0));
+  const pendingCoveredDue = roundMoney(Math.min(pendingApprovalAmount, balanceDue));
   const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
 
   // Deposit: expected amount from the booking, paid from approved net collections.
@@ -3221,6 +3272,10 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     netCollected,
     netCollectedBase,
     balanceDue,
+    // Guest view: what the guest still owes after pending payments are
+    // counted as paid on his account (see the note at `balanceDue`).
+    guestDue,
+    pendingCoveredDue,
     depositExpected,
     depositPaid,
     depositRemaining,
@@ -4349,6 +4404,8 @@ export function previewBookingEdit(
   const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
   const netCollected = oldFinancials.netCollected;
   const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
+  const pendingApprovalAmount = roundMoney(oldFinancials.pendingApprovalAmount || 0);
+  const guestDue = roundMoney(Math.max(totalAmount - netCollected - pendingApprovalAmount, 0));
   const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
   const depositExpected = params.depositExpected ?? booking.deposit_expected;
   const diff = roundMoney(totalAmount - oldFinancials.totalAmount);
@@ -4358,6 +4415,7 @@ export function previewBookingEdit(
     old: {
       totalAmount: oldFinancials.totalAmount,
       balanceDue: oldFinancials.balanceDue,
+      guestDue: oldFinancials.guestDue,
       grossTotal: oldFinancials.grossTotal,
       discountAmount: oldFinancials.discountAmount
     },
@@ -4375,6 +4433,7 @@ export function previewBookingEdit(
       totalAmount,
       netCollected,
       balanceDue,
+      guestDue,
       overpayment,
       depositExpected: roundMoney(depositExpected),
       depositExceedsTotal: depositExpected > totalAmount + 0.01

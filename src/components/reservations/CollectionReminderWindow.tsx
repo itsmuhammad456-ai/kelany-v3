@@ -86,6 +86,11 @@ export const CollectionReminderWindow: React.FC<{
 
   const shownRows = data.rows.slice(0, 5);
   const extra = data.rows.length - shownRows.length;
+  // Fully covered by a pending payment (server contract `pendingRows`):
+  // shown in a separate, NON-alerting section below — never in the
+  // reminder rows, never counted, and with NO pay button (charging the
+  // guest again is exactly the bug this track fixes).
+  const pendingRows = data.pendingRows || [];
 
   return (
     <>
@@ -105,8 +110,8 @@ export const CollectionReminderWindow: React.FC<{
             </div>
             <div className="text-[11px] text-slate-500">
               {ar
-                ? `${data.rows.length} ${data.rows.length === 1 ? 'غرفة' : 'غرف'} • ${data.frequencyLabelAr}`
-                : `${data.rows.length} room(s) • ${data.frequencyLabelEn}`}
+                ? `${data.rows.length} ${data.rows.length === 1 ? 'غرفة' : 'غرف'} • ${data.frequencyLabelAr}${pendingRows.length > 0 ? ` • بانتظار التأكيد ${pendingRows.length}` : ''}`
+                : `${data.rows.length} room(s) • ${data.frequencyLabelEn}${pendingRows.length > 0 ? ` • awaiting confirmation ${pendingRows.length}` : ''}`}
             </div>
           </div>
           <button
@@ -119,7 +124,10 @@ export const CollectionReminderWindow: React.FC<{
           </button>
         </div>
 
-        {/* Rows — room / guest / amount / ONE pay button. */}
+        {/* Rows — room / guest / amount / ONE pay button. The amount is
+            the UNCOVERED remainder only (server contract): pending money
+            already collected is not in it, so paying here can never
+            charge the guest twice. */}
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {shownRows.map((row) => (
             <div key={row.stayId} className="flex items-center gap-2 px-4 py-2 text-xs">
@@ -130,6 +138,11 @@ export const CollectionReminderWindow: React.FC<{
               {row.overdue > 0.005 && (
                 <span className="shrink-0 rounded-full bg-rose-100 dark:bg-rose-900/40 px-2 py-0.5 text-[10px] font-extrabold text-rose-700 dark:text-rose-300">
                   {ar ? `متأخر ${row.daysLate} ${row.daysLate === 1 ? 'يوم' : 'أيام'}` : `${row.daysLate}d late`}
+                </span>
+              )}
+              {(row.pendingAmount || 0) > 0.005 && (
+                <span className="shrink-0 rounded-full bg-amber-100 dark:bg-amber-900/40 px-2 py-0.5 text-[10px] font-extrabold text-amber-700 dark:text-amber-300">
+                  {ar ? `معلّق ${fmtMoney(row.pendingAmount || 0, row.currency)}` : `Pending ${fmtMoney(row.pendingAmount || 0, row.currency)}`}
                 </span>
               )}
               <span className="shrink-0 font-extrabold text-slate-900 dark:text-white">
@@ -147,6 +160,37 @@ export const CollectionReminderWindow: React.FC<{
           ))}
         </div>
 
+        {/* Awaiting confirmation — visible, NOT alerting, NO pay button:
+            these guests already paid; their money waits for the manager. */}
+        {pendingRows.length > 0 && (
+          <div className="border-t border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20">
+            <div className="px-4 pt-2 pb-1 text-[11px] font-extrabold text-amber-700 dark:text-amber-300">
+              {ar ? `بانتظار التأكيد (${pendingRows.length}) — تم التحصيل، ولا يُحصَّل مرة ثانية` : `Awaiting confirmation (${pendingRows.length}) — already collected, never charged twice`}
+            </div>
+            <div className="divide-y divide-amber-100 dark:divide-amber-900/50">
+              {pendingRows.slice(0, 5).map((row) => (
+                <div key={row.stayId} className="flex items-center gap-2 px-4 py-2 text-xs">
+                  <span className="shrink-0 rounded-lg bg-amber-100 dark:bg-amber-900/40 px-2 py-1 text-sm font-extrabold text-amber-800 dark:text-amber-300">
+                    #{row.roomNumber}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-bold">{guestDisplayName(row, ar)}</span>
+                  <span className="shrink-0 rounded-full bg-amber-100 dark:bg-amber-900/40 px-2 py-0.5 text-[10px] font-extrabold text-amber-700 dark:text-amber-300">
+                    {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
+                  </span>
+                  <span className="shrink-0 font-extrabold text-amber-700 dark:text-amber-300">
+                    {fmtMoney(row.pendingAmount ?? row.totalDue, row.currency)}
+                  </span>
+                </div>
+              ))}
+              {pendingRows.length > 5 && (
+                <div className="px-4 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  {ar ? `+${pendingRows.length - 5} آخرون — اعرض الكل من القائمة` : `+${pendingRows.length - 5} more — see all in the list`}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Footer — view all + calm note (the window never nags). */}
         <div className="flex items-center justify-between gap-2 px-4 py-2 border-t border-slate-200 dark:border-slate-800">
           <span className="text-[11px] text-slate-500">
@@ -157,10 +201,18 @@ export const CollectionReminderWindow: React.FC<{
               {ar ? `عرض الكل (+${extra})` : `View all (+${extra})`}
             </button>
           )}
+          {extra <= 0 && pendingRows.length > 0 && (
+            <button type="button" onClick={onOpenList} className="cursor-pointer text-xs font-bold text-amber-600 hover:underline">
+              {ar ? 'عرض الكل' : 'View all'}
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Pay — the NORMAL payment modal, prefilled with exactly today's due. */}
+      {/* Pay — the NORMAL payment modal, prefilled with exactly the
+          UNCOVERED remainder (row.totalDue per the server contract).
+          The modal caps at the guest's remaining, so a partially
+          pending guest can only ever pay what is still uncovered. */}
       {payRow && (
         <MultiCurrencyPaymentModal
           open

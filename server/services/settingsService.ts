@@ -246,7 +246,14 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       hr_shift_end_MORNING: settings.hr_shift_end_MORNING ?? '16:00',
       hr_shift_end_DAY: settings.hr_shift_end_DAY ?? '17:00',
       hr_shift_end_EVENING: settings.hr_shift_end_EVENING ?? '00:00',
-      hr_shift_end_NIGHT: settings.hr_shift_end_NIGHT ?? '06:00'
+      hr_shift_end_NIGHT: settings.hr_shift_end_NIGHT ?? '06:00',
+      // Employee board + geofence (migration 039) — the hotel location
+      // stays EMPTY until the manager sets it; an unset location denies
+      // board check-in (never implicitly allows).
+      hotel_latitude: settings.hotel_latitude ?? '',
+      hotel_longitude: settings.hotel_longitude ?? '',
+      hotel_geofence_radius_m: settings.hotel_geofence_radius_m ?? '150',
+      hr_employee_sees_own_salary: settings.hr_employee_sees_own_salary ?? '1'
     },
     taxPolicy: getTaxPolicy(db, propertyId),
     bookingPolicy: getBookingPolicy(db, propertyId),
@@ -283,7 +290,10 @@ const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'p
   'hr_qr_token_days', 'hr_self_scan_enabled', 'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time',
   'hr_buffet_settle_default',
   'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
-  'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT'] as const;
+  'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT',
+  // Employee board + geofence (migration 039) — without these, PUT
+  // /api/settings silently drops the keys and the Settings page is a no-op.
+  'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -390,6 +400,23 @@ export function updateEffectiveSettings(
   if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
   for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT']) {
     if (kv[k] !== undefined) kv[k] = validateTime(kv[k], k);
+  }
+  // Employee board + geofence (migration 039): latitude/longitude may
+  // be EMPTY (unset = geofence denies); otherwise a real coordinate.
+  // Radius 10–5000 m; salary visibility is strictly '0'/'1'.
+  for (const [k, min, max] of [['hotel_latitude', -90, 90], ['hotel_longitude', -180, 180]] as const) {
+    if (kv[k] !== undefined && kv[k] !== '') {
+      const n = Number(kv[k]);
+      if (!Number.isFinite(n)) throw new Error(`INVALID_SETTING_${k}`);
+      kv[k] = String(clamp(n, min, max, k));
+    }
+  }
+  if (kv.hotel_geofence_radius_m !== undefined) kv.hotel_geofence_radius_m = String(clamp(Math.round(Number(kv.hotel_geofence_radius_m)), 10, 5000, 'hotel_geofence_radius_m'));
+  if (kv.hr_employee_sees_own_salary !== undefined) {
+    const v = String(kv.hr_employee_sees_own_salary).trim().toLowerCase();
+    if (['1', 'true'].includes(v)) kv.hr_employee_sees_own_salary = '1';
+    else if (['0', 'false'].includes(v)) kv.hr_employee_sees_own_salary = '0';
+    else throw new Error('INVALID_SETTING_hr_employee_sees_own_salary');
   }
   if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(clamp(Math.round(Number(kv.hk_max_rooms_per_housekeeper_per_shift)), 1, 100, 'hk_max_rooms'));
   if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(clamp(Math.round(Number(kv.hk_sla_minutes_turnover)), 0, 1440, 'hk_sla_minutes_turnover'));

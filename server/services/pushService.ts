@@ -60,6 +60,7 @@ export const NOTIFICATION_TYPE_LABELS_AR: Record<string, string> = {
   DEPARTURES_TODAY: 'مغادرة اليوم',
   OVERDUE_CHECKOUT: 'تجاوز وقت المغادرة',
   CHECKED_OUT_WITH_BALANCE: 'غادر وعليه رصيد',
+  CHECKED_OUT_WITH_PENDING: 'غادر بمبالغ معلّقة',
   DEPOSIT_UNPAID: 'عربون غير مدفوع',
   COLLECTION_DUE_TODAY: 'تحصيل مستحق اليوم',
   COLLECTION_OVERDUE: 'تحصيل متأخر',

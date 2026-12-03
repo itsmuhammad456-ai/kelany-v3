@@ -79,9 +79,14 @@ export const WorkLists: React.FC<WorkListsProps> = ({
   const guestName = (st: FrontDeskStay) => st.full_name_ar || st.full_name;
   const currencyOf = (st: FrontDeskStay) => st.balance_currency || 'EGP';
 
-  /** Balance-due chip. Rendered from props only — never computed client-side. */
+  /** Balance-due chip. Rendered from props only — never computed client-side.
+      Guest view: the board sends guest_due (pending counts as collected);
+      balance_due stays the official figure and is never shown as the
+      guest's remaining. A guest covered by pending only gets an amber
+      "awaiting confirmation" chip, never a red due chip. */
   const BalanceChip: React.FC<{ stay: FrontDeskStay; kind: SectionKind }> = ({ stay, kind }) => {
-    const due = stay.balance_due ?? 0;
+    const due = stay.guest_due ?? stay.balance_due ?? 0;
+    const pending = stay.pending_amount ?? 0;
     if (due > 0) {
       const label = ar
         ? `متبقٍ ${fmtMoney(due, currencyOf(stay))}`
@@ -101,11 +106,26 @@ export const WorkLists: React.FC<WorkListsProps> = ({
         </span>
       );
     }
-    // Fully paid — shown only on departure rows.
+    // Fully paid — shown only on departure rows. Pending-only cover is
+    // amber, not green: the money was collected but not yet confirmed.
     if (kind === 'departure') {
+      if (pending > 0) {
+        return (
+          <span className="inline-flex shrink-0 items-center rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+            {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
+          </span>
+        );
+      }
       return (
         <span className="inline-flex shrink-0 items-center rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
           {ar ? 'مدفوع' : 'Paid'}
+        </span>
+      );
+    }
+    if (pending > 0) {
+      return (
+        <span className="inline-flex shrink-0 items-center rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+          {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
         </span>
       );
     }
@@ -218,7 +238,9 @@ export const WorkLists: React.FC<WorkListsProps> = ({
   };
 
   const sel = selected?.stay;
-  const selDue = sel ? sel.balance_due ?? 0 : 0;
+  // Guest view (board snake_case): pending counts as collected.
+  const selDue = sel ? (sel.guest_due ?? sel.balance_due ?? 0) : 0;
+  const selPending = sel ? (sel.pending_amount ?? 0) : 0;
 
   // Single-section (tab) mode: one section stretched to fill, same
   // titles/actions as the grid. The detail popup below still renders.
@@ -355,10 +377,17 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                 >
                   {selDue > 0
                     ? fmtMoney(selDue, currencyOf(sel))
-                    : ar
-                      ? 'مدفوع بالكامل'
-                      : 'Fully paid'}
+                    : selPending > 0
+                      ? fmtMoney(selPending, currencyOf(sel))
+                      : ar
+                        ? 'مدفوع بالكامل'
+                        : 'Fully paid'}
                 </div>
+                {selDue <= 0 && selPending > 0 && (
+                  <div className="mt-1 text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                    {ar ? 'معلّق — تم التحصيل، بانتظار التأكيد' : 'Pending — collected, awaiting confirmation'}
+                  </div>
+                )}
               </div>
               {selected.action && (
                 <button

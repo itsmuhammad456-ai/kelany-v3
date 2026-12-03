@@ -1087,11 +1087,6 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     <div><span className="text-slate-500">{ar ? 'دفع آجل:' : 'Pay later:'}</span> <strong className="text-amber-600">{payLaterNote || (ar ? 'ضيف موثوق — الدافع غير محدد بعد' : 'Trusted guest — payer not specified yet')}</strong></div>
                   )}
                 </div>
-                {depositExpected > 0 && (
-                  <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
-                    {ar ? 'لن يتم تسجيل الوصول قبل دفع العربون كاملاً.' : 'Check-in will be blocked until the deposit is fully paid.'}
-                  </p>
-                )}
               </div>
 
               <div className="space-y-2">

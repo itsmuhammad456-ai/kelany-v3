@@ -199,6 +199,7 @@ async function collectionsToday(ctx: Ctx) {
   return res.json as {
     rows: Array<Record<string, any>>;
     overdueRows: Array<Record<string, any>>;
+    pendingRows: Array<Record<string, any>>;
     window: { show: boolean; shownCount: number; times: number; mode: string };
     frequency: { raw: string };
   };
@@ -233,7 +234,10 @@ test('1. 4-day pay-daily stay: day 2 due = 1 night; pay it -> clears; day 3 due 
     assert.equal(row.overdue, 0, 'Nothing overdue on day 2 when night 1 was paid');
     assert.equal(row.daysLate, 0);
 
-    // Pay day 2 from the reminder: while PENDING it must NOT reduce the due.
+    // Pay day 2 from the reminder: while PENDING it counts as paid on
+    // the guest's account (pending-as-paid) — the row leaves the
+    // receptionist list and moves to pendingRows (manager-visible, no
+    // reminder), so the same night is never collected twice.
     const pay = await ctx.api('/api/payments', {
       method: 'POST',
       token: ctx.rec,
@@ -244,10 +248,13 @@ test('1. 4-day pay-daily stay: day 2 due = 1 night; pay it -> clears; day 3 due 
     assert.equal(pay.json.status, 'PENDING_APPROVAL');
     today = await collectionsToday(ctx);
     row = today.rows.find((r) => r.bookingId === stay.bookingId);
-    assert.ok(row, 'Row must still show while the day-2 payment is pending approval');
-    assert.equal(row.dueToday, stay.rate, 'Pending payment must NOT reduce due today');
+    assert.equal(row, undefined, 'Row must LEAVE the receptionist list while the day-2 payment is pending approval');
+    const pendingRow = today.pendingRows.find((r) => r.bookingId === stay.bookingId);
+    assert.ok(pendingRow, 'Row must appear in pendingRows while the day-2 payment is pending approval');
+    assert.equal(pendingRow.dueToday, stay.rate, 'pendingRows dueToday holds the covered amount');
+    assert.equal(pendingRow.pendingAmount, stay.rate);
 
-    // Approve it: day 2 clears completely.
+    // Approve it: day 2 clears completely (from pendingRows too).
     const dec = await ctx.api(`/api/approvals/${Number(pay.json.approvalRequestId)}/decide`, {
       method: 'POST',
       token: ctx.mgr,
@@ -257,6 +264,7 @@ test('1. 4-day pay-daily stay: day 2 due = 1 night; pay it -> clears; day 3 due 
     today = await collectionsToday(ctx);
     row = today.rows.find((r) => r.bookingId === stay.bookingId);
     assert.equal(row, undefined, 'Day 2 must clear once its payment is approved');
+    assert.equal(today.pendingRows.find((r) => r.bookingId === stay.bookingId), undefined, 'Day 2 must clear from pendingRows once approved');
 
     // Day 3: move the stay one day back (check-in 2 days ago) — the next
     // morning shows exactly 1 night due again (night 3).

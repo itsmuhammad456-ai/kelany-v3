@@ -123,9 +123,15 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     .all(propertyId, today) as Array<{ booking_id: number; room_number: string; booking_number: string }>;
   if (depRows.length > 0) {
     let withBalance = 0;
+    let withPendingOnly = 0;
     for (const row of depRows) {
       const fin = getBookingFinancialSummary(db, row.booking_id);
-      if (fin.balanceDue > 0.01) withBalance++;
+      // Guest view: a departure counts as "owing" only when the guest
+      // still owes real money (guestDue). A booking covered only by
+      // pending payments is counted separately — the guest is not
+      // chased for money he already handed over.
+      if (fin.guestDue > 0.01) withBalance++;
+      else if (fin.balanceDue > 0.01) withPendingOnly++;
     }
     const first = depRows[0];
     note(
@@ -139,16 +145,20 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
         titleEn: `Departures today — ${depRows.length} booking(s)`,
         bodyAr:
           withBalance > 0
-            ? `${depRows.length} مغادرة اليوم — ${withBalance} منها عليها رصيد مستحق — أول غرفة ${first.room_number}`
-            : `${depRows.length} مغادرة اليوم — أول غرفة ${first.room_number} (${first.booking_number})`,
+            ? `${depRows.length} مغادرة اليوم — ${withBalance} منها عليها رصيد مستحق${withPendingOnly > 0 ? `، و${withPendingOnly} معلّقة بانتظار التأكيد` : ''} — أول غرفة ${first.room_number}`
+            : withPendingOnly > 0
+              ? `${depRows.length} مغادرة اليوم — ${withPendingOnly} منها معلّقة بانتظار التأكيد — أول غرفة ${first.room_number}`
+              : `${depRows.length} مغادرة اليوم — أول غرفة ${first.room_number} (${first.booking_number})`,
         bodyEn:
           withBalance > 0
-            ? `${depRows.length} departure(s) today — ${withBalance} with balance due — first room ${first.room_number}`
-            : `${depRows.length} departure(s) today — first room ${first.room_number} (${first.booking_number})`,
+            ? `${depRows.length} departure(s) today — ${withBalance} with balance due${withPendingOnly > 0 ? `, ${withPendingOnly} pending confirmation` : ''} — first room ${first.room_number}`
+            : withPendingOnly > 0
+              ? `${depRows.length} departure(s) today — ${withPendingOnly} pending confirmation — first room ${first.room_number}`
+              : `${depRows.length} departure(s) today — first room ${first.room_number} (${first.booking_number})`,
         linkRoute: '/frontdesk',
         entityType: 'DIGEST',
         entityId: today,
-        data: { date: today, count: depRows.length, withBalance },
+        data: { date: today, count: depRows.length, withBalance, withPendingOnly },
         dedupKey: `DEPARTURES:${today}`,
         expiresAt
       })
@@ -193,9 +203,10 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   }
 
   // --- Deposit unpaid: check-in today/tomorrow, deposit not fully paid ---
-  // Check-in is blocked until the deposit is fully paid, so this is the
-  // "will block" warning. Amounts come from getBookingFinancialSummary
-  // — the same source the booking card and the check-in block use.
+  // Check-in is NOT gated on the deposit any more (owner decision
+  // 2026-12-03), so this is a collection heads-up, not a "will block"
+  // warning. Amounts come from getBookingFinancialSummary — the same
+  // source the booking card uses.
   const depBookings = db
     .prepare(
       `SELECT DISTINCT b.id, b.booking_number, b.currency
@@ -222,8 +233,8 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
         titleAr: `عربون غير مكتمل — ${unpaid.length} حجز`,
         titleEn: `Deposit unpaid — ${unpaid.length} booking(s)`,
-        bodyAr: `${unpaid.length} حجز وصوله اليوم/غداً وعربونه غير مكتمل — أكبر مبلغ متبقٍ ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — تسجيل الوصول سيتوقف حتى اكتمال العربون`,
-        bodyEn: `${unpaid.length} booking(s) arriving today/tomorrow with deposit unpaid — largest remaining ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — check-in will be blocked until the deposit is paid`,
+        bodyAr: `${unpaid.length} حجز وصوله اليوم/غداً وعربونه غير مكتمل — أكبر مبلغ متبقٍ ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — الدخول مسموح، والمبلغ مستحق ويُتابَع في التذكير`,
+        bodyEn: `${unpaid.length} booking(s) arriving today/tomorrow with deposit unpaid — largest remaining ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — check-in is allowed; the amount is still due and tracked in the reminder`,
         linkRoute: '/reservations',
         entityType: 'DIGEST',
         entityId: today,

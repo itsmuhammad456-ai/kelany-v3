@@ -15,8 +15,9 @@ import { MultiCurrencyPaymentModal } from './MultiCurrencyPaymentModal';
  * manager's trusted follow-ups when the viewer is a manager.
  *
  * Pay opens the NORMAL payment modal prefilled with exactly the row's
- * due (today + overdue). The payment goes pending approval as usual;
- * only approved payments reduce the due.
+ * uncovered due (today + overdue, pending-covered part excluded). The
+ * payment goes pending approval as usual; a pending payment already
+ * counts as collected on the guest — it is never charged twice.
  */
 export const CollectionListModal: React.FC<{
   open: boolean;
@@ -52,6 +53,7 @@ export const CollectionListModal: React.FC<{
   if (!open) return null;
 
   const rows = data?.rows || [];
+  const pendingRows = data?.pendingRows || [];
   const followUps = data?.followUpRows || [];
   const m = data?.monitor;
 
@@ -120,6 +122,11 @@ export const CollectionListModal: React.FC<{
                       ? `متأخر ${fmtMoney(row.overdue, row.currency)}`
                       : `Overdue ${fmtMoney(row.overdue, row.currency)}`}
                 </div>
+                {(row.pendingAmount || 0) > 0.005 && (
+                  <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                    {ar ? `معلّق ${fmtMoney(row.pendingAmount || 0, row.currency)}` : `Pending ${fmtMoney(row.pendingAmount || 0, row.currency)}`}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -131,6 +138,39 @@ export const CollectionListModal: React.FC<{
               </button>
             </div>
           ))}
+
+          {/* Awaiting confirmation — visible, NOT a collection list, NO
+              pay button: these guests already paid; the money waits for
+              the manager's confirmation. */}
+          {pendingRows.length > 0 && (
+            <div className="pt-2">
+              <div className="text-xs font-extrabold text-amber-700 dark:text-amber-300 mb-1.5">
+                {ar ? `بانتظار التأكيد (${pendingRows.length}) — تم التحصيل، ولا يُحصَّل مرة ثانية` : `Awaiting confirmation (${pendingRows.length}) — already collected, never charged twice`}
+              </div>
+              {pendingRows.map((row) => (
+                <div
+                  key={row.stayId}
+                  className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/20 px-3 py-2.5 text-xs mb-1.5"
+                >
+                  <span className="shrink-0 rounded-lg bg-amber-100 dark:bg-amber-900/40 px-2 py-1 text-sm font-extrabold text-amber-800 dark:text-amber-300">
+                    #{row.roomNumber}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-bold">{guestDisplayName(row, ar)}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {row.bookingNumber} • {row.checkInDate} → {row.checkOutDate}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-end">
+                    <div className="font-extrabold text-amber-700 dark:text-amber-300">{fmtMoney(row.pendingAmount ?? row.totalDue, row.currency)}</div>
+                    <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                      {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Manager follow-up — trusted / pay-later guests (never a
               collection nag; their balance stays due and visible).
@@ -156,8 +196,13 @@ export const CollectionListModal: React.FC<{
                     </div>
                   </div>
                   <div className="shrink-0 text-end font-extrabold text-slate-900 dark:text-white">
-                    {fmtMoney(f.balanceDue, f.currency)}
+                    {fmtMoney(Math.max(0, f.balanceDue - (f.pendingAmount || 0)), f.currency)}
                   </div>
+                  {(f.pendingAmount || 0) > 0.005 && (
+                    <span className="shrink-0 rounded-full bg-amber-100 dark:bg-amber-900/40 px-2 py-0.5 text-[10px] font-extrabold text-amber-700 dark:text-amber-300">
+                      {ar ? `معلّق ${fmtMoney(f.pendingAmount || 0, f.currency)}` : `Pending ${fmtMoney(f.pendingAmount || 0, f.currency)}`}
+                    </span>
+                  )}
                 </div>
               ))}
             </div>
@@ -167,8 +212,8 @@ export const CollectionListModal: React.FC<{
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <span className="text-[11px] text-slate-500">
             {ar
-              ? 'الدفعات بانتظار الاعتماد لا تقلل المستحق — فقط المعتمدة تُسدّد.'
-              : 'Payments pending approval do not reduce the due — only approved payments settle it.'}
+              ? 'الدفعة المعلّقة تُحسب مدفوعة على حساب النزيل — التأكيد خطوة داخلية، ولا تُحصَّل مرتين.'
+              : 'A pending payment already counts as collected on the guest — confirmation is an internal step, never charged twice.'}
           </span>
           <button onClick={onClose} className="btn-secondary text-xs cursor-pointer">
             {ar ? 'إغلاق' : 'Close'}

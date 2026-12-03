@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2, XCircle, ShieldCheck, CreditCard, Search, Clock, User,
   CalendarDays, Wallet, Percent, RotateCcw, Ban, Tag, Layers, History,
-  Inbox, AlertTriangle, CheckCheck, ChevronDown, ChevronUp, RefreshCw
+  Inbox, AlertTriangle, CheckCheck, RefreshCw, Users, SlidersHorizontal
 } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { ApprovalDetailModal } from '../components/ApprovalDetailModal';
+import { EmployeePickerModal } from '../components/EmployeePickerModal';
+import type { Requester } from '../components/EmployeePickerModal';
 
 /* ------------------------------------------------------------------ */
 /* Types — same payload the server already returns (GET /api/approvals) */
@@ -30,10 +33,12 @@ interface ApprovalRow {
   guest_name_en?: string;
   cash_box_name_ar?: string;
   payment_method: string;
+  method_display?: string;
   amount: number;
   currency?: string;
   reason: string;
   status: string;
+  source?: string;
   current_level: number;
   required_levels: number;
   requested_by: number;
@@ -103,8 +108,34 @@ const TYPE_LABEL: Record<string, { ar: string; en: string }> = {
 };
 
 const METHOD_LABEL: Record<string, string> = {
-  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي', CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة'
+  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي', CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة',
+  WALLET: 'محفظة إلكترونية', INSTAPAY: 'إنستا باي', VODAFONE: 'فودافون كاش', FAWRY: 'فوري', BANK: 'بنكي'
 };
+
+/* Payment methods the system actually stores (payments CHECK, mig. 003 + 018),
+   plus the wallet provider display keys (§8): INSTAPAY / VODAFONE / FAWRY map
+   to stored WALLET + the matching container type. The generic "محفظة" option
+   matches all wallet rows; the three provider options narrow to one. */
+const METHOD_FILTER_OPTIONS: { code: string; ar: string }[] = [
+  { code: 'CASH', ar: 'نقدي' },
+  { code: 'CARD', ar: 'بطاقة' },
+  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي' },
+  { code: 'WALLET', ar: 'محفظة إلكترونية' },
+  { code: 'INSTAPAY', ar: 'إنستا باي' },
+  { code: 'VODAFONE', ar: 'فودافون كاش' },
+  { code: 'FAWRY', ar: 'فوري' },
+  { code: 'CHEQUE', ar: 'شيك' },
+  { code: 'CORPORATE_AR', ar: 'حساب شركة' }
+];
+
+const SOURCE_FILTER_OPTIONS: { code: string; ar: string }[] = [
+  { code: 'bookings', ar: 'حجوزات' },
+  { code: 'buffet', ar: 'بوفيه' },
+  { code: 'laundry', ar: 'لاندري' },
+  { code: 'tours', ar: 'رحلات' },
+  { code: 'manual', ar: 'يدوي' },
+  { code: 'transfer', ar: 'تحويل' }
+];
 
 function typeLabel(op: string, lang: Lang): string {
   const l = TYPE_LABEL[op];
@@ -142,6 +173,79 @@ function fmtDateTime(s?: string): string {
   return Number.isNaN(d.getTime()) ? s : d.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+/* ------------------------------------------------------------------ */
+/* Period presets — computed in Africa/Cairo, sent as from/to (ISO     */
+/* date) to GET /api/approvals. The server holds no preset logic.      */
+/* ------------------------------------------------------------------ */
+function cairoToday(): { y: number; m: number; d: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value || 0);
+  return { y: get('year'), m: get('month'), d: get('day') };
+}
+
+function fmtYMD(y: number, m: number, d: number): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${y}-${p(m)}-${p(d)}`;
+}
+
+function addDaysYMD(ymd: string, n: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return fmtYMD(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function lastDayOfMonth(y: number, m: number): number {
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+type PeriodKey = 'all' | 'today' | 'yesterday' | 'week' | 'last7' | 'last30' | 'month' | 'specificMonth' | 'custom';
+
+const PERIOD_OPTIONS: { key: PeriodKey; ar: string }[] = [
+  { key: 'all', ar: 'كل الفترات' },
+  { key: 'today', ar: 'اليوم' },
+  { key: 'yesterday', ar: 'أمس' },
+  { key: 'week', ar: 'هذا الأسبوع' },
+  { key: 'last7', ar: 'آخر 7 أيام' },
+  { key: 'last30', ar: 'آخر 30 يوم' },
+  { key: 'month', ar: 'هذا الشهر' },
+  { key: 'specificMonth', ar: 'شهر معين' },
+  { key: 'custom', ar: 'نطاق مخصص' }
+];
+
+function periodRange(period: PeriodKey, month: string, from: string, to: string): { from?: string; to?: string } {
+  const t = cairoToday();
+  const today = fmtYMD(t.y, t.m, t.d);
+  switch (period) {
+    case 'today':
+      return { from: today, to: today };
+    case 'yesterday': {
+      const y = addDaysYMD(today, -1);
+      return { from: y, to: y };
+    }
+    case 'week': {
+      // Week starts Saturday.
+      const dow = new Date(Date.UTC(t.y, t.m - 1, t.d)).getUTCDay();
+      return { from: addDaysYMD(today, -((dow + 1) % 7)), to: today };
+    }
+    case 'last7':
+      return { from: addDaysYMD(today, -6), to: today };
+    case 'last30':
+      return { from: addDaysYMD(today, -29), to: today };
+    case 'month':
+      return { from: fmtYMD(t.y, t.m, 1), to: fmtYMD(t.y, t.m, lastDayOfMonth(t.y, t.m)) };
+    case 'specificMonth': {
+      if (!month) return {};
+      const [yy, mm] = month.split('-').map(Number);
+      if (!yy || !mm) return {};
+      return { from: fmtYMD(yy, mm, 1), to: fmtYMD(yy, mm, lastDayOfMonth(yy, mm)) };
+    }
+    case 'custom':
+      return from && to ? { from, to } : {};
+    default:
+      return {};
+  }
+}
+
 type View = 'pending' | 'history' | 'gateway';
 
 export const ApprovalsPage: React.FC<{
@@ -167,17 +271,34 @@ export const ApprovalsPage: React.FC<{
   const [batchBusy, setBatchBusy] = useState(false);
 
   // history filters
-  const [histStatus, setHistStatus] = useState<'ALL' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [histStatus, setHistStatus] = useState<'ALL' | 'APPROVED' | 'REJECTED' | 'REVERSED'>('ALL');
   const [histType, setHistType] = useState<string>('ALL');
   const [histDate, setHistDate] = useState('');
   const [histSearch, setHistSearch] = useState('');
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
 
-  // decision modal
-  const [modal, setModal] = useState<{ row: ApprovalRow; decision: 'APPROVED' | 'REJECTED' } | null>(null);
-  const [modalReason, setModalReason] = useState('');
-  const [modalBusy, setModalBusy] = useState(false);
-  const [modalErr, setModalErr] = useState('');
+  // detail modal — clicking a card/row AND the row approve/reject buttons
+  // all open the full detail modal FIRST (details before decision).
+  // The old tiny reason-only modal is gone; its decision section lives
+  // inside ApprovalDetailModal.
+  const [detailRow, setDetailRow] = useState<ApprovalRow | null>(null);
+  const [detailDecision, setDetailDecision] = useState<'APPROVED' | 'REJECTED' | undefined>(undefined);
+
+  // filter bar (§7.3) — server-side, sent to GET /api/approvals
+  const [fStatus, setFStatus] = useState<'ALL' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'REVERSED'>('ALL');
+  const [fDirection, setFDirection] = useState<'ALL' | 'INBOUND' | 'OUTBOUND'>('ALL');
+  const [fMethod, setFMethod] = useState<string>('ALL');
+  const [fSource, setFSource] = useState<string>('ALL');
+  const [fPeriod, setFPeriod] = useState<PeriodKey>('all');
+  const [fMonth, setFMonth] = useState('');
+  const [fFrom, setFFrom] = useState('');
+  const [fTo, setFTo] = useState('');
+
+  // employee filter (§7.5) — manager only
+  const [fEmployeeIds, setFEmployeeIds] = useState<number[]>([]);
+  const [empPickerOpen, setEmpPickerOpen] = useState(false);
+  const [requesters, setRequesters] = useState<Requester[] | null>(null);
+  const [requestersLoading, setRequestersLoading] = useState(false);
+  const [requestersErr, setRequestersErr] = useState('');
 
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -204,12 +325,46 @@ export const ApprovalsPage: React.FC<{
 
   const canDecide = user.permissions.includes('approvals.decide');
   const canSettleGateway = user.permissions.includes('payments.gateway_settle');
+  // Manager-only surfaces (correct-method, reversal, employee filter):
+  // SYSTEM_ADMIN or HOTEL_MANAGER. The server enforces the same rule.
+  const isManager = user.roleCode === 'SYSTEM_ADMIN' || user.roleCode === 'HOTEL_MANAGER';
+
+  // Server-side filter query (§7.3 + §7.5). No params = current behaviour.
+  const filterQuery = useMemo(() => {
+    const range = periodRange(fPeriod, fMonth, fFrom, fTo);
+    const p = new URLSearchParams();
+    if (fStatus !== 'ALL') p.set('status', fStatus);
+    if (fDirection !== 'ALL') p.set('direction', fDirection);
+    if (fMethod !== 'ALL') p.set('method', fMethod);
+    if (fSource !== 'ALL') p.set('source', fSource);
+    if (range.from) p.set('from', range.from);
+    if (range.to) p.set('to', range.to);
+    if (isManager && fEmployeeIds.length > 0) p.set('employee_ids', fEmployeeIds.join(','));
+    const s = p.toString();
+    return s ? `?${s}` : '';
+  }, [fStatus, fDirection, fMethod, fSource, fPeriod, fMonth, fFrom, fTo, fEmployeeIds, isManager]);
+
+  const hasActiveFilters =
+    fStatus !== 'ALL' || fDirection !== 'ALL' || fMethod !== 'ALL' || fSource !== 'ALL' ||
+    fPeriod !== 'all' || fEmployeeIds.length > 0;
+
+  const clearFilters = () => {
+    setFStatus('ALL');
+    setFDirection('ALL');
+    setFMethod('ALL');
+    setFSource('ALL');
+    setFPeriod('all');
+    setFMonth('');
+    setFFrom('');
+    setFTo('');
+    setFEmployeeIds([]);
+  };
 
   const load = async () => {
     setLoading(true);
     try {
       const [aRes, pRes] = await Promise.all([
-        apiFetch<{ approvals: ApprovalRow[] }>('/api/approvals'),
+        apiFetch<{ approvals: ApprovalRow[] }>(`/api/approvals${filterQuery}`),
         apiFetch<{ payments: PaymentRow[] }>('/api/payments')
       ]);
       setApprovals(aRes.approvals);
@@ -223,11 +378,11 @@ export const ApprovalsPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, [refreshSignal]);
+  }, [refreshSignal, filterQuery]);
 
   const pending = useMemo(() => approvals.filter((a) => a.status === 'PENDING_APPROVAL'), [approvals]);
   const decided = useMemo(
-    () => approvals.filter((a) => a.status === 'APPROVED' || a.status === 'REJECTED'),
+    () => approvals.filter((a) => a.status === 'APPROVED' || a.status === 'REJECTED' || a.status === 'REVERSED'),
     [approvals]
   );
   const pendingGatewayPayments = useMemo(
@@ -284,56 +439,34 @@ export const ApprovalsPage: React.FC<{
   const isOwn = (a: ApprovalRow) => sodOn && a.requested_by === user.id && user.roleCode !== 'SYSTEM_ADMIN';
   const isSystemAdminOwn = (a: ApprovalRow) => a.requested_by === user.id && user.roleCode === 'SYSTEM_ADMIN';
 
-  const openModal = (row: ApprovalRow, decision: 'APPROVED' | 'REJECTED') => {
-    setModal({ row, decision });
-    setModalReason('');
-    setModalErr('');
+  /** Details before decision: every entry point opens the full detail modal. */
+  const openDetail = (row: ApprovalRow, decision?: 'APPROVED' | 'REJECTED') => {
+    setDetailRow(row);
+    setDetailDecision(decision);
   };
 
-  const submitDecision = async () => {
-    if (!modal) return;
-    const { row, decision } = modal;
-    if (isOwn(row)) {
-      setModalErr(ar ? 'فصل المهام: لا يمكنك اعتماد أو رفض طلبك الشخصي — يجب أن يقرره موظف آخر مخوّل.' : 'Separation of duties: you cannot decide your own request — another authorized user must decide it.');
-      return;
+  /** Lazy-load the requesters list the first time the manager opens the picker. */
+  const openEmployeePicker = async () => {
+    setEmpPickerOpen(true);
+    if (requesters === null && !requestersLoading) {
+      setRequestersLoading(true);
+      setRequestersErr('');
+      try {
+        const res = await apiFetch<{ requesters: Requester[] } | Requester[]>('/api/approvals/requesters');
+        setRequesters(Array.isArray(res) ? res : res.requesters || []);
+      } catch (err) {
+        setRequestersErr((err as Error).message);
+      } finally {
+        setRequestersLoading(false);
+      }
     }
-    if (decision === 'REJECTED' && !modalReason.trim()) {
-      setModalErr(ar ? 'سبب الرفض إلزامي — اكتب سبباً واضحاً قبل تأكيد الرفض.' : 'A rejection reason is required before confirming.');
-      return;
-    }
-    setModalBusy(true);
-    setModalErr('');
-    try {
-      await apiFetch(`/api/approvals/${row.id}/decide`, {
-        method: 'POST',
-        idempotent: true,
-        body: JSON.stringify({ decision, reason: modalReason.trim() || (decision === 'APPROVED' ? 'Approved' : '') })
-      });
-      setMsg({
-        type: 'ok',
-        text: decision === 'APPROVED'
-          ? ar ? `تم اعتماد ${row.request_number} وتنفيذه` : `${row.request_number} approved and executed`
-          : ar ? `تم رفض ${row.request_number}` : `${row.request_number} rejected`
-      });
-      setModal(null);
-      setSelected((prev) => {
-        const next = new Set(prev);
-        next.delete(row.id);
-        return next;
-      });
-      load();
-    } catch (err) {
-      const code = (err as { code?: string }).code || '';
-      setModalErr(
-        code === 'SOD_VIOLATION'
-          ? ar ? 'فصل المهام: لا يمكنك اعتماد أو رفض طلبك الشخصي — يجب أن يقرره موظف آخر مخوّل.' : 'Separation of duties: you cannot decide your own request.'
-          : code === 'ALREADY_DECIDED'
-            ? ar ? 'تم البت في هذا الطلب مسبقاً ولا يمكن تعديله.' : 'This request was already decided.'
-            : (err as Error).message
-      );
-    } finally {
-      setModalBusy(false);
-    }
+  };
+
+  const employeeButtonLabel = (): string => {
+    if (fEmployeeIds.length === 0) return ar ? 'الموظف: الكل' : 'Employee: All';
+    const first = requesters?.find((r) => r.id === fEmployeeIds[0]);
+    const firstName = first ? first.name : ar ? `${fEmployeeIds.length} محدد` : `${fEmployeeIds.length} selected`;
+    return fEmployeeIds.length > 1 ? `${firstName} +${fEmployeeIds.length - 1}` : firstName;
   };
 
   /** Batch approve: each request is still decided individually on the server (SoD + permission per item). */
@@ -408,14 +541,7 @@ export const ApprovalsPage: React.FC<{
     });
   };
 
-  const toggleExpand = (id: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
+  const resultCount = view === 'pending' ? filteredPending.length : view === 'history' ? filteredHistory.length : pendingGatewayPayments.length;
 
   const viewTab = (v: View, label: string, count: number, icon: React.ReactNode, activeCls: string) => (
     <button
@@ -476,6 +602,106 @@ export const ApprovalsPage: React.FC<{
       {msg && (
         <div className={`p-3 rounded-xl text-xs font-semibold ${msg.type === 'ok' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-rose-50 text-rose-800 border border-rose-200'}`}>
           {msg.text}
+        </div>
+      )}
+
+      {/* ================= FILTER BAR (§7.3 + §7.5) ================= */}
+      {/* Server-side filters for the pending + history lists; the gateway
+          tab is unaffected. Compact — two rows max. */}
+      {view !== 'gateway' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-extrabold text-slate-500 flex items-center gap-1"><SlidersHorizontal className="w-3.5 h-3.5" /> {ar ? 'الحالة:' : 'Status:'}</span>
+            {([
+              { k: 'ALL', ar: 'الكل' },
+              { k: 'PENDING_APPROVAL', ar: 'معلّق' },
+              { k: 'APPROVED', ar: 'مؤكد' },
+              { k: 'REJECTED', ar: 'مرفوض' },
+              { k: 'REVERSED', ar: 'معكوس' }
+            ] as const).map((o) => (
+              <button key={o.k} onClick={() => setFStatus(o.k)} className={`px-2.5 py-1 rounded-full font-bold ${fStatus === o.k ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'border border-slate-300 dark:border-slate-700'}`}>
+                {o.ar}
+              </button>
+            ))}
+            <span className="font-extrabold text-slate-500 ms-2">{ar ? 'النوع:' : 'Type:'}</span>
+            {([
+              { k: 'ALL', ar: 'الكل' },
+              { k: 'INBOUND', ar: 'إيراد' },
+              { k: 'OUTBOUND', ar: 'مصروف' }
+            ] as const).map((o) => (
+              <button key={o.k} onClick={() => setFDirection(o.k)} className={`px-2.5 py-1 rounded-full font-bold ${fDirection === o.k ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'border border-slate-300 dark:border-slate-700'}`}>
+                {o.ar}
+              </button>
+            ))}
+            <select
+              value={fMethod}
+              onChange={(e) => setFMethod(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+              aria-label={ar ? 'طريقة الدفع' : 'Payment method'}
+            >
+              <option value="ALL">{ar ? 'طريقة الدفع: الكل' : 'Method: All'}</option>
+              {METHOD_FILTER_OPTIONS.map((m) => (
+                <option key={m.code} value={m.code}>{m.ar}</option>
+              ))}
+            </select>
+            <select
+              value={fSource}
+              onChange={(e) => setFSource(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+              aria-label={ar ? 'المصدر' : 'Source'}
+            >
+              <option value="ALL">{ar ? 'المصدر: الكل' : 'Source: All'}</option>
+              {SOURCE_FILTER_OPTIONS.map((s) => (
+                <option key={s.code} value={s.code}>{s.ar}</option>
+              ))}
+            </select>
+            {isManager ? (
+              <button onClick={openEmployeePicker} className={`px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 ${fEmployeeIds.length > 0 ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300' : 'border-slate-300 dark:border-slate-700'}`}>
+                <Users className="w-3.5 h-3.5" /> {employeeButtonLabel()}
+              </button>
+            ) : (
+              <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500 font-bold">{ar ? 'معاملاتي فقط' : 'My requests only'}</span>
+            )}
+            {hasActiveFilters && (
+              <button onClick={clearFilters} className="px-2.5 py-1 rounded-full border border-rose-200 dark:border-rose-900 text-rose-600 font-bold">
+                {ar ? 'مسح الفلاتر' : 'Clear filters'}
+              </button>
+            )}
+            <span className="ms-auto font-extrabold text-slate-500">{ar ? 'النتائج:' : 'Results:'} {resultCount}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-extrabold text-slate-500">{ar ? 'الفترة:' : 'Period:'}</span>
+            {PERIOD_OPTIONS.map((o) => (
+              <button key={o.key} onClick={() => setFPeriod(o.key)} className={`px-2.5 py-1 rounded-full font-bold ${fPeriod === o.key ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'border border-slate-300 dark:border-slate-700'}`}>
+                {o.ar}
+              </button>
+            ))}
+            {fPeriod === 'specificMonth' && (
+              <input
+                type="month"
+                value={fMonth}
+                onChange={(e) => setFMonth(e.target.value)}
+                className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                aria-label={ar ? 'اختر الشهر' : 'Choose month'}
+              />
+            )}
+            {fPeriod === 'custom' && (
+              <>
+                <label className="font-bold text-slate-500">{ar ? 'من' : 'From'}</label>
+                <input type="date" value={fFrom} onChange={(e) => setFFrom(e.target.value)} className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+                <label className="font-bold text-slate-500">{ar ? 'إلى' : 'To'}</label>
+                <input type="date" value={fTo} onChange={(e) => setFTo(e.target.value)} className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              </>
+            )}
+            {fPeriod !== 'all' && (
+              <span className="text-slate-400">
+                {(() => {
+                  const r = periodRange(fPeriod, fMonth, fFrom, fTo);
+                  return r.from ? `${r.from} ← ${r.to || ''}` : (ar ? 'اختر الفترة' : 'Choose the period');
+                })()}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -546,11 +772,15 @@ export const ApprovalsPage: React.FC<{
               const age = ageLabel(a.requested_at, lang);
               const own = isOwn(a);
               return (
-                <div key={a.id} className={`bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2.5 text-xs ${age.urgent ? 'border-rose-300 dark:border-rose-800' : 'border-slate-200 dark:border-slate-800'}`}>
+                <div
+                  key={a.id}
+                  onClick={() => openDetail(a)}
+                  className={`bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2.5 text-xs cursor-pointer ${age.urgent ? 'border-rose-300 dark:border-rose-800' : 'border-slate-200 dark:border-slate-800'}`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       {canDecide && (
-                        <input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleSelect(a.id)} className="w-4 h-4 accent-emerald-600" aria-label={a.request_number} />
+                        <input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleSelect(a.id)} onClick={(e) => e.stopPropagation()} className="w-4 h-4 accent-emerald-600" aria-label={a.request_number} />
                       )}
                       <span className="font-mono font-extrabold text-sm">{a.request_number}</span>
                       <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-bold">{typeLabel(a.operation_type, lang)}</span>
@@ -564,7 +794,7 @@ export const ApprovalsPage: React.FC<{
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                     <div className="flex items-center gap-1"><User className="w-3.5 h-3.5 text-slate-400" /><span><strong>{ar ? 'الموظف:' : 'Requester:'}</strong> {a.requester_name}</span></div>
                     <div><strong>{ar ? 'النزيل / الحجز:' : 'Guest / Booking:'}</strong> {a.guest_name_ar || a.guest_name_en || '—'} {a.booking_number ? `(${a.booking_number})` : ''}</div>
-                    <div><strong>{ar ? 'الخزنة / الطريقة:' : 'Cash box / Method:'}</strong> {a.cash_box_name_ar || '—'} {a.payment_method ? `(${METHOD_LABEL[a.payment_method] || a.payment_method})` : ''}</div>
+                    <div><strong>{ar ? 'الخزنة / الطريقة:' : 'Cash box / Method:'}</strong> {a.cash_box_name_ar || '—'} {a.payment_method ? `(${METHOD_LABEL[a.method_display || a.payment_method] || a.method_display || a.payment_method})` : ''}</div>
                     <div className="flex items-center gap-1.5">
                       <strong>{ar ? 'المستوى:' : 'Level:'}</strong>
                       <span className="flex items-center gap-1">
@@ -588,15 +818,23 @@ export const ApprovalsPage: React.FC<{
                     </div>
                   ) : canDecide ? (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      <button onClick={() => openModal(a, 'APPROVED')} className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 hover:bg-emerald-500">
+                      <button onClick={(e) => { e.stopPropagation(); openDetail(a, 'APPROVED'); }} className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 hover:bg-emerald-500">
                         <CheckCircle2 className="w-3.5 h-3.5" /> {ar ? 'اعتماد' : 'Approve'}
                       </button>
-                      <button onClick={() => openModal(a, 'REJECTED')} className="px-3.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold flex items-center gap-1 hover:bg-rose-500">
+                      <button onClick={(e) => { e.stopPropagation(); openDetail(a, 'REJECTED'); }} className="px-3.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold flex items-center gap-1 hover:bg-rose-500">
                         <XCircle className="w-3.5 h-3.5" /> {ar ? 'رفض' : 'Reject'}
+                      </button>
+                      <button onClick={(e) => { e.stopPropagation(); openDetail(a); }} className="px-3.5 py-1.5 rounded-lg border font-bold">
+                        {ar ? 'التفاصيل الكاملة' : 'Full details'}
                       </button>
                     </div>
                   ) : (
-                    <div className="text-slate-500 font-semibold">{ar ? 'ليس لديك صلاحية البت في الطلبات' : 'You do not have permission to decide requests'}</div>
+                    <div className="flex flex-wrap gap-2 pt-1 items-center">
+                      <span className="text-slate-500 font-semibold">{ar ? 'ليس لديك صلاحية البت في الطلبات' : 'You do not have permission to decide requests'}</span>
+                      <button onClick={(e) => { e.stopPropagation(); openDetail(a); }} className="px-3.5 py-1.5 rounded-lg border font-bold">
+                        {ar ? 'التفاصيل الكاملة' : 'Full details'}
+                      </button>
+                    </div>
                   )}
                 </div>
               );
@@ -622,6 +860,7 @@ export const ApprovalsPage: React.FC<{
               <option value="ALL">{ar ? 'كل الحالات' : 'All statuses'}</option>
               <option value="APPROVED">{ar ? 'معتمدة' : 'Approved'}</option>
               <option value="REJECTED">{ar ? 'مرفوضة' : 'Rejected'}</option>
+              <option value="REVERSED">{ar ? 'معكوسة' : 'Reversed'}</option>
             </select>
             <select value={histType} onChange={(e) => setHistType(e.target.value)} className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold">
               <option value="ALL">{ar ? 'كل الأنواع' : 'All types'}</option>
@@ -647,16 +886,20 @@ export const ApprovalsPage: React.FC<{
           ) : (
             filteredHistory.map((a) => {
               const approved = a.status === 'APPROVED';
-              const open = expanded.has(a.id);
+              const reversed = a.status === 'REVERSED';
               return (
-                <div key={a.id} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-xs">
+                <div
+                  key={a.id}
+                  onClick={() => openDetail(a)}
+                  className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-xs cursor-pointer"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono font-extrabold text-sm">{a.request_number}</span>
                       <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{typeLabel(a.operation_type, lang)}</span>
-                      <span className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${approved ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
-                        {approved ? <CheckCircle2 className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
-                        {approved ? (ar ? 'معتمدة' : 'Approved') : (ar ? 'مرفوضة' : 'Rejected')}
+                      <span className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${approved ? 'bg-emerald-100 text-emerald-700' : reversed ? 'bg-violet-100 text-violet-700' : 'bg-rose-100 text-rose-700'}`}>
+                        {approved ? <CheckCircle2 className="w-3 h-3" /> : reversed ? <RotateCcw className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                        {approved ? (ar ? 'معتمدة' : 'Approved') : reversed ? (ar ? 'معكوسة' : 'Reversed') : (ar ? 'مرفوضة' : 'Rejected')}
                       </span>
                     </div>
                     <div className="font-extrabold text-base">{fmtMoney(a.amount, a.currency || cur)}</div>
@@ -670,34 +913,17 @@ export const ApprovalsPage: React.FC<{
                   <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60">
                     <strong>{ar ? 'السبب:' : 'Reason:'}</strong> {a.reason}
                   </div>
-                  {!approved && a.rejection_reason && (
+                  {!approved && !reversed && a.rejection_reason && (
                     <div className="p-2 rounded bg-rose-50 text-rose-700 font-semibold">
                       {ar ? 'سبب الرفض:' : 'Rejection reason:'} {a.rejection_reason}
                     </div>
                   )}
-                  {a.decisions && a.decisions.length > 0 && (
-                    <div>
-                      <button onClick={() => toggleExpand(a.id)} className="font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1">
-                        {open ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                        {ar ? `سجل مستويات الاعتماد (${a.decisions.length})` : `Approval trail (${a.decisions.length})`}
-                      </button>
-                      {open && (
-                        <div className="mt-2 space-y-1.5 border-s-2 border-slate-200 dark:border-slate-700 ps-3">
-                          {a.decisions.map((d) => (
-                            <div key={d.id} className="flex flex-wrap gap-2 items-center text-[11px]">
-                              <span className="font-bold">{ar ? `المستوى ${d.level}` : `Level ${d.level}`}</span>
-                              <span className={`px-2 py-0.5 rounded-full font-bold ${d.decision === 'APPROVED' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
-                                {d.decision === 'APPROVED' ? (ar ? 'اعتماد' : 'Approved') : (ar ? 'رفض' : 'Rejected')}
-                              </span>
-                              <span>{d.decider_name}</span>
-                              <span className="text-slate-400">{fmtDateTime(d.decided_at)}</span>
-                              {d.reason && <span className="text-slate-500">— {d.reason}</span>}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <button
+                    onClick={(e) => { e.stopPropagation(); openDetail(a); }}
+                    className="font-bold text-indigo-600 dark:text-indigo-400"
+                  >
+                    {ar ? 'عرض التفاصيل الكاملة ←' : 'View full details →'}
+                  </button>
                 </div>
               );
             })
@@ -733,91 +959,50 @@ export const ApprovalsPage: React.FC<{
         </div>
       )}
 
-      {/* ================= DECISION MODAL ================= */}
-      {modal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => !modalBusy && setModal(null)}>
-          <div
-            className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold flex items-center gap-2">
-                {modal.decision === 'APPROVED'
-                  ? <><CheckCircle2 className="w-5 h-5 text-emerald-600" /> {ar ? 'اعتماد الطلب' : 'Approve request'}</>
-                  : <><XCircle className="w-5 h-5 text-rose-600" /> {ar ? 'رفض الطلب' : 'Reject request'}</>}
-              </h3>
-              <button onClick={() => !modalBusy && setModal(null)} className="text-slate-400 font-bold text-lg leading-none">✕</button>
-            </div>
+      {/* ================= DETAIL MODAL (§3–§7.2) ================= */}
+      {detailRow && (
+        <ApprovalDetailModal
+          lang={lang}
+          user={user}
+          currency={cur}
+          row={detailRow}
+          initialDecision={detailDecision}
+          canDecide={canDecide}
+          sodOn={sodOn}
+          onClose={() => setDetailRow(null)}
+          onDecided={(decision, num) => {
+            setMsg({
+              type: 'ok',
+              text: decision === 'APPROVED'
+                ? ar ? `تم اعتماد ${num} وتنفيذه` : `${num} approved and executed`
+                : ar ? `تم رفض ${num}` : `${num} rejected`
+            });
+            setSelected((prev) => {
+              const next = new Set(prev);
+              next.delete(detailRow.id);
+              return next;
+            });
+            setDetailRow(null);
+            load();
+          }}
+          onChanged={() => load()}
+        />
+      )}
 
-            {/* Summary */}
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs space-y-1.5">
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'رقم الطلب' : 'Request'}</span><span className="font-mono font-bold">{modal.row.request_number}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'النوع' : 'Type'}</span><span className="font-bold">{typeLabel(modal.row.operation_type, lang)}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'المبلغ' : 'Amount'}</span><span className="font-extrabold text-base text-amber-600">{fmtMoney(modal.row.amount, modal.row.currency || cur)}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'الموظف' : 'Requester'}</span><span className="font-bold">{modal.row.requester_name}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'النزيل / الحجز' : 'Guest / Booking'}</span><span>{modal.row.guest_name_ar || '—'} {modal.row.booking_number ? `(${modal.row.booking_number})` : ''}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'المستوى' : 'Level'}</span><span className="font-bold">{modal.row.current_level}/{modal.row.required_levels}</span></div>
-              <div><span className="text-slate-500">{ar ? 'السبب:' : 'Reason:'}</span> {modal.row.reason}</div>
-            </div>
-
-            {isOwn(modal.row) ? (
-              <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                {ar
-                  ? 'فصل المهام: هذا طلبك الشخصي، ولا يمكنك اعتماده أو رفضه بنفسك. يجب أن يقرره موظف آخر مخوّل، وسيتحقق الخادم من ذلك أيضاً.'
-                  : 'Separation of duties: this is your own request — you cannot approve or reject it yourself. Another authorized user must decide it; the server enforces this too.'}
-              </div>
-            ) : (
-              <div>
-                {isSystemAdminOwn(modal.row) && (
-                  <div className="mb-2 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                    {ar
-                      ? 'اعتماد ذاتي كمدير نظام — مسموح لك بقرار المالك، وسيُسجَّل في سجل التدقيق بعلامة مميزة (SELF_APPROVAL_BY_SYSTEM_ADMIN).'
-                      : 'Self-decision as System Admin — allowed by owner decision, and flagged in the audit log (SELF_APPROVAL_BY_SYSTEM_ADMIN).'}
-                  </div>
-                )}
-                <label className="text-xs font-bold block mb-1">
-                  {modal.decision === 'REJECTED'
-                    ? ar ? 'سبب الرفض (إلزامي) *' : 'Rejection reason (required) *'
-                    : ar ? 'ملاحظة (اختياري)' : 'Note (optional)'}
-                </label>
-                <textarea
-                  value={modalReason}
-                  onChange={(e) => setModalReason(e.target.value)}
-                  rows={3}
-                  placeholder={modal.decision === 'REJECTED'
-                    ? (ar ? 'اكتب سبب الرفض بوضوح — سيظهر للموظف في السجل...' : 'Write a clear rejection reason — it will appear in the history...')
-                    : (ar ? 'ملاحظة تظهر في سجل القرارات...' : 'A note for the decision history...')}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                />
-              </div>
-            )}
-
-            {modalErr && (
-              <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{modalErr}</div>
-            )}
-
-            <div className="flex gap-2 justify-end">
-              <button onClick={() => !modalBusy && setModal(null)} className="px-4 py-2 rounded-lg border text-xs font-bold">
-                {ar ? 'إلغاء' : 'Cancel'}
-              </button>
-              <button
-                onClick={submitDecision}
-                disabled={modalBusy || isOwn(modal.row)}
-                className={`px-4 py-2 rounded-lg text-white text-xs font-bold disabled:opacity-50 ${modal.decision === 'APPROVED' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-rose-600 hover:bg-rose-500'}`}
-              >
-                {modalBusy
-                  ? (ar ? 'جارٍ التنفيذ...' : 'Processing...')
-                  : modal.decision === 'APPROVED'
-                    ? (ar ? 'تأكيد الاعتماد والتنفيذ' : 'Confirm approval & execution')
-                    : (ar ? 'تأكيد الرفض' : 'Confirm rejection')}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* ================= EMPLOYEE PICKER (§7.5) ================= */}
+      {empPickerOpen && (
+        <EmployeePickerModal
+          lang={lang}
+          requesters={requesters || []}
+          loading={requestersLoading}
+          error={requestersErr}
+          appliedIds={fEmployeeIds}
+          onApply={(ids) => {
+            setFEmployeeIds(ids);
+            setEmpPickerOpen(false);
+          }}
+          onClose={() => setEmpPickerOpen(false)}
+        />
       )}
     </div>
   );

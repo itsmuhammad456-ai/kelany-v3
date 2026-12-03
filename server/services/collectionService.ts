@@ -14,15 +14,22 @@ import type { PaymentSchedule } from './reservationService.ts';
  *   (total_room_amount, booking currency) split across its nights,
  *   remainder on the last night. Half-day / services / buffet are NOT
  *   installments — they live in the booking's balance due.
- * - Approved, settled payments only (via getBookingFinancialSummary —
- *   the same source as the booking card). Pending-approval payments
- *   NEVER reduce a due. FIFO: approved net paid is allocated to the
- *   earliest unpaid installments first.
+ * - Approved, settled payments only reduce the OFFICIAL due
+ *   (getBookingFinancialSummary.balanceDue — the same source as the
+ *   booking card). Pending-approval payments NEVER reduce the official
+ *   due — BUT they DO count as paid on the guest's account (guestDue):
+ *   a recorded payment the guest already handed over must not be
+ *   collected a second time. FIFO: approved net paid is allocated to the
+ *   earliest unpaid installments first, then pending-approval money
+ *   allocates FIFO over what approved money did not cover. A row fully
+ *   covered by pending moves to `pendingRows` (manager-visible, no
+ *   reminder); a partially covered row stays with its dueToday/overdue
+ *   REDUCED to the uncovered remainder.
  * - due_today = today's installment minus approved payments not already
- *   allocated to earlier installments. Past unpaid installments =
- *   overdue. Both are capped by the booking's real balance due
- *   (discounts respected; a fully-paid booking shows 0 even if an
- *   installment looks unpaid in isolation).
+ *   allocated to earlier installments, minus pending covering it. Past
+ *   unpaid installments = overdue. Both are capped by the booking's real
+ *   GUEST due (discounts respected; a fully-paid booking shows 0 even if
+ *   an installment looks unpaid in isolation).
  * - Channel-collected stays are excluded (the channel owes, not the
  *   guest). Trusted / pay-later bookings are excluded from the
  *   receptionist rows — they become a MANAGER follow-up instead, but
@@ -129,9 +136,13 @@ export interface CollectionRow {
   overdue: number;
   /** dueToday + overdue. */
   totalDue: number;
+  /** Amount of dueToday+overdue already covered by pending-approval
+      payments (guest view — paid on the guest's account, awaiting
+      internal confirmation). 0 when nothing is pending. */
+  pendingAmount: number;
   /** Days since the earliest unpaid installment (0 = not overdue). */
   daysLate: number;
-  /** Whole-booking balance due (approved only) — the cap. */
+  /** Whole-booking balance due (approved only) — the official cap. */
   balanceDue: number;
   checkInDate: string;
   checkOutDate: string;
@@ -154,6 +165,9 @@ export interface FollowUpRow {
   currency: string;
   schedule: PaymentSchedule;
   balanceDue: number;
+  /** Amount of the balance already covered by pending-approval payments
+      (guest view — paid on the guest's account, awaiting confirmation). */
+  pendingAmount: number;
   checkInDate: string;
   checkOutDate: string;
   payLaterNote: string;
@@ -165,6 +179,12 @@ export interface CollectionsResult {
   /** Receptionist rows: remindable due-today + ALL overdue, never trusted. */
   rows: CollectionRow[];
   overdueRows: CollectionRow[];
+  /** Rows whose dueToday+overdue is FULLY covered by pending-approval
+      payments: dueToday/overdue here are the COVERED amounts and
+      pendingAmount is their sum. They are in NEITHER rows nor
+      overdueRows — no reminder, no window count — but the manager still
+      sees them (and the monitor's pendingAwaitingConfirmation). */
+  pendingRows: CollectionRow[];
   /** Trusted / pay-later bookings with a balance — manager follow-up only. */
   followUpRows: FollowUpRow[];
   monitor: {
@@ -175,6 +195,11 @@ export interface CollectionsResult {
     overdueCount: number;
     dueTodayCount: number;
     followUpCount: number;
+    /** Base-currency sum of the official due covered by pending-approval
+        payments across in-scope bookings (guest view — NOT collected). */
+    pendingAwaitingConfirmation: number;
+    /** In-scope bookings with a pending-covered amount. */
+    pendingCount: number;
     unconvertedCurrencies: string[];
   };
   frequency: CollectionFrequency;
@@ -224,13 +249,14 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
     .all(propertyId) as unknown as StayRow[];
 
   // Booking-level money, cached: approved-only summary, the same source
-  // as the booking card — pending payments never reduce a due.
-  const finCache = new Map<number, { netCollected: number; balanceDue: number }>();
+  // as the booking card — pending payments never reduce the OFFICIAL due
+  // (balanceDue), but they do reduce the GUEST due (guestDue).
+  const finCache = new Map<number, { netCollected: number; balanceDue: number; guestDue: number; pendingApprovalAmount: number; pendingCoveredDue: number }>();
   const finFor = (bookingId: number) => {
     const hit = finCache.get(bookingId);
     if (hit) return hit;
     const fin = getBookingFinancialSummary(db, bookingId);
-    const v = { netCollected: fin.netCollected, balanceDue: fin.balanceDue };
+    const v = { netCollected: fin.netCollected, balanceDue: fin.balanceDue, guestDue: fin.guestDue, pendingApprovalAmount: fin.pendingApprovalAmount, pendingCoveredDue: fin.pendingCoveredDue };
     finCache.set(bookingId, v);
     return v;
   };
@@ -263,6 +289,8 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
     dueDate: string;
     amount: number;
     covered: number;
+    /** Covered by pending-approval payments (guest view), FIFO after `covered`. */
+    pendingCovered: number;
   }
   const installmentsByStay = new Map<number, Inst[]>();
   for (const [bookingId, bookingStays] of perDayByBooking) {
@@ -275,7 +303,8 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
         stayId: s.id,
         dueDate: addDaysISO(s.check_in_date, i),
         amount,
-        covered: 0
+        covered: 0,
+        pendingCovered: 0
       }));
       installmentsByStay.set(s.id, list);
       all.push(...list);
@@ -287,9 +316,22 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       inst.covered = Math.min(inst.amount, roundMoney(remaining));
       remaining = roundMoney(remaining - inst.covered);
     }
+    // Pending-approval money allocates FIFO AFTER approved money, over the
+    // installments approved money did not cover: on the guest's account
+    // the recorded payment already counts as paid, so the receptionist
+    // must not be asked to collect the same night twice. `covered` stays
+    // approved-only (the official view); `pendingCovered` is the guest view.
+    let pendingRemaining = Math.max(0, finFor(bookingId).pendingApprovalAmount);
+    for (const inst of all) {
+      if (pendingRemaining <= 0) break;
+      const unpaid = roundMoney(Math.max(0, inst.amount - inst.covered));
+      inst.pendingCovered = Math.min(unpaid, roundMoney(pendingRemaining));
+      pendingRemaining = roundMoney(pendingRemaining - inst.pendingCovered);
+    }
   }
 
   const rows: CollectionRow[] = [];
+  const pendingRows: CollectionRow[] = [];
   const followUpRows: FollowUpRow[] = [];
   /** In-scope bookings for the monitor totals (see the PER_DAY note in
       the stays loop): every collection-cycle booking, even one with no
@@ -320,6 +362,7 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
           currency: s.currency,
           schedule,
           balanceDue,
+          pendingAmount: roundMoney(fin.pendingCoveredDue),
           checkInDate: s.check_in_date,
           checkOutDate: s.check_out_date,
           payLaterNote: s.pay_later_note || ''
@@ -330,6 +373,8 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
 
     let dueToday = 0;
     let overdue = 0;
+    let pendingToday = 0;
+    let pendingOverdue = 0;
     let earliestUnpaidDate = '';
 
     if (schedule === 'PER_DAY') {
@@ -341,11 +386,14 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       for (const inst of insts) {
         const unpaid = roundMoney(Math.max(0, inst.amount - inst.covered));
         if (unpaid <= 0.005) continue;
+        const pendingCovered = roundMoney(Math.min(unpaid, inst.pendingCovered || 0));
         if (inst.dueDate < today) {
           overdue = roundMoney(overdue + unpaid);
+          pendingOverdue = roundMoney(pendingOverdue + pendingCovered);
           if (!earliestUnpaidDate || inst.dueDate < earliestUnpaidDate) earliestUnpaidDate = inst.dueDate;
         } else if (inst.dueDate === today) {
           dueToday = roundMoney(dueToday + unpaid);
+          pendingToday = roundMoney(pendingToday + pendingCovered);
         }
       }
     } else {
@@ -353,10 +401,13 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       // checkout day with a balance still CHECKED_IN, it is overdue.
       if (s.status !== 'CHECKED_IN') continue;
       if (balanceDue <= 0.01) continue;
+      const pendingCovered = roundMoney(fin.pendingCoveredDue);
       if (s.check_out_date === today) {
         dueToday = balanceDue;
+        pendingToday = pendingCovered;
       } else if (s.check_out_date < today) {
         overdue = balanceDue;
+        pendingOverdue = pendingCovered;
         earliestUnpaidDate = s.check_out_date;
       } else {
         continue;
@@ -370,21 +421,28 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
     // booking vanish from the monitor: "remaining" lost its future
     // balance and "collected today" read 0 on a day money was collected.
     // (DEPOSIT_BALANCE stays only join on/after checkout day, so they
-    // never reach here with a balance and no due.)
+    // never reach here with a balance and no due.) The monitor's
+    // "remaining" is the GUEST due (guestDue): money already recorded as
+    // pending is not still owed by the guest.
     if (schedule === 'PER_DAY') {
-      monitorBookings.set(s.booking_id, { amount: balanceDue, currency: s.currency });
+      monitorBookings.set(s.booking_id, { amount: roundMoney(fin.guestDue), currency: s.currency });
     }
 
     if (dueToday <= 0.005 && overdue <= 0.005) continue;
 
-    // Cap by the booking's real balance due: overdue first, then today.
-    let budget = balanceDue;
-    const overdueCapped = Math.min(overdue, Math.max(0, budget));
+    // Pending-covered part of this row (guest view): it is already paid on
+    // the guest's account, so it leaves dueToday/overdue — only the
+    // UNCOVERED remainder is collectable. The cap is the guest due
+    // (guestDue), not the official balanceDue.
+    const pendingAmount = roundMoney(pendingToday + pendingOverdue);
+    const overdueUncovered = roundMoney(Math.max(0, overdue - pendingOverdue));
+    const dueTodayUncovered = roundMoney(Math.max(0, dueToday - pendingToday));
+    let budget = roundMoney(fin.guestDue);
+    const overdueCapped = Math.min(overdueUncovered, Math.max(0, budget));
     budget = roundMoney(Math.max(0, budget - overdueCapped));
-    const dueTodayCapped = Math.min(dueToday, Math.max(0, budget));
-    if (overdueCapped <= 0.005 && dueTodayCapped <= 0.005) continue;
+    const dueTodayCapped = Math.min(dueTodayUncovered, Math.max(0, budget));
 
-    rows.push({
+    const row: CollectionRow = {
       stayId: s.id,
       bookingId: s.booking_id,
       bookingNumber: s.booking_number,
@@ -397,6 +455,7 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       dueToday: roundMoney(dueTodayCapped),
       overdue: roundMoney(overdueCapped),
       totalDue: roundMoney(dueTodayCapped + overdueCapped),
+      pendingAmount,
       daysLate: earliestUnpaidDate ? Math.max(0, daysBetween(earliestUnpaidDate, today)) : 0,
       balanceDue,
       checkInDate: s.check_in_date,
@@ -407,7 +466,20 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       intervalDays,
       payLater: false,
       payLaterNote: ''
-    });
+    };
+    if (overdueCapped <= 0.005 && dueTodayCapped <= 0.005) {
+      // Fully covered by pending: no collection row, no reminder, no
+      // window count — the manager still sees it in pendingRows, with
+      // dueToday/overdue holding the COVERED amounts.
+      pendingRows.push({
+        ...row,
+        dueToday: roundMoney(pendingToday),
+        overdue: roundMoney(pendingOverdue),
+        totalDue: pendingAmount
+      });
+      continue;
+    }
+    rows.push(row);
   }
 
   // The receptionist window/list: overdue ALWAYS shows (lateness
@@ -420,17 +492,30 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
   const toBase = (items: Array<{ amount: number; currency: string }>) => sumInBaseCurrency(db, propertyId, items);
   const expectedConv = toBase(rows.map((r) => ({ amount: r.dueToday, currency: r.currency })));
   const overdueConv = toBase(rows.map((r) => ({ amount: r.overdue, currency: r.currency })));
-  // Remaining = whole balance due on every in-scope booking (collection
+  // Remaining = whole GUEST due on every in-scope booking (collection
   // rows + trusted follow-ups + PER_DAY bookings with no due today),
-  // each booking once.
+  // each booking once. A pending-covered booking owes nothing more on
+  // the guest's account, so its guestDue (not the official balanceDue)
+  // is what remains.
   const remainingBookings = new Map<number, { amount: number; currency: string }>();
   for (const [bid, v] of monitorBookings) remainingBookings.set(bid, v);
-  for (const r of rows) remainingBookings.set(r.bookingId, { amount: r.balanceDue, currency: r.currency });
+  for (const r of rows) remainingBookings.set(r.bookingId, { amount: roundMoney(finFor(r.bookingId).guestDue), currency: r.currency });
+  for (const p of pendingRows) {
+    if (!remainingBookings.has(p.bookingId)) remainingBookings.set(p.bookingId, { amount: roundMoney(finFor(p.bookingId).guestDue), currency: p.currency });
+  }
   for (const f of followUpRows) {
-    if (!remainingBookings.has(f.bookingId)) remainingBookings.set(f.bookingId, { amount: f.balanceDue, currency: f.currency });
+    if (!remainingBookings.has(f.bookingId)) remainingBookings.set(f.bookingId, { amount: roundMoney(finFor(f.bookingId).guestDue), currency: f.currency });
   }
   const remainingConv = toBase([...remainingBookings.values()]);
-  const unconverted = [...new Set([...expectedConv.unconvertedCurrencies, ...overdueConv.unconvertedCurrencies, ...remainingConv.unconvertedCurrencies])];
+  // Pending awaiting confirmation (guest view): the official due already
+  // covered by pending-approval payments on in-scope bookings, in base
+  // currency. This is NOT collected money — collectedToday stays
+  // approved-only below.
+  const pendingConv = toBase(
+    [...remainingBookings.entries()].map(([bid, v]) => ({ amount: roundMoney(finFor(bid).pendingCoveredDue), currency: v.currency }))
+  );
+  const pendingCount = [...remainingBookings.keys()].filter((bid) => finFor(bid).pendingCoveredDue > 0.01).length;
+  const unconverted = [...new Set([...expectedConv.unconvertedCurrencies, ...overdueConv.unconvertedCurrencies, ...remainingConv.unconvertedCurrencies, ...pendingConv.unconvertedCurrencies])];
 
   // Collected today: APPROVED, settled, INBOUND payments created today
   // (property timezone) on in-scope bookings. Pending never counts.
@@ -480,6 +565,7 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
     baseCurrency,
     rows: receptionRows,
     overdueRows,
+    pendingRows,
     followUpRows,
     monitor: {
       expectedToday: roundMoney(expectedConv.total),
@@ -489,6 +575,8 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
       overdueCount: overdueRows.length,
       dueTodayCount: rows.filter((r) => r.dueToday > 0.005).length,
       followUpCount: followUpRows.length,
+      pendingAwaitingConfirmation: roundMoney(pendingConv.total),
+      pendingCount,
       unconvertedCurrencies: unconverted
     },
     frequency

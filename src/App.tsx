@@ -31,6 +31,8 @@ import { SettingsPage } from './pages/SettingsPage';
 import { ChannelsPage } from './pages/ChannelsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { MyDevicesPage } from './pages/MyDevicesPage';
+import { MyBoardPage } from './pages/MyBoardPage';
+import { CheckInPage } from './pages/CheckInPage';
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 
 export default function App() {
@@ -47,7 +49,9 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
+      // 'myboard' is deliberately in the valid list with NO entry in
+      // ROUTE_PERMS below: every logged-in employee may open it.
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -304,6 +308,16 @@ export default function App() {
     }
   };
 
+  // Public QR check-in route (/check-in?token=... — no login, like
+  // the login page itself. Checked BEFORE the boot/login gate so a
+  // logged-out employee opening his reception link lands straight here.
+  const isCheckInRoute =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/$/, '') === '/check-in';
+  if (isCheckInRoute) {
+    return <CheckInPage lang={lang} setLang={setLang} />;
+  }
+
   if (booting) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white text-sm font-bold">
@@ -366,6 +380,7 @@ export default function App() {
       {activeRoute === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
+      {activeRoute === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
     </Layout>
   );

@@ -7,6 +7,7 @@ import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal } from '../OcrScanModal';
+import { confirmedCollectedOf, guestDueOf } from '../../lib/guestDue';
 import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow, type StaySummary } from './BookingCard';
 import type { ServicesSummary } from './MultiCurrencyPaymentModal';
 
@@ -142,6 +143,12 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   };
 
   const sm = data ? (BOOKING_STATUS_META[data.booking.status] || BOOKING_STATUS_META.CONFIRMED) : BOOKING_STATUS_META.CONFIRMED;
+  // Guest-account rule (see src/lib/guestDue.ts): pending counts as
+  // collected on the guest — the drawer shows the guest's remaining,
+  // never the official (approved-only) balance, in guest-facing lines.
+  const finGuestDue = data ? guestDueOf(data.financials) : 0;
+  const finPending = data ? (data.financials.pendingApprovalAmount || 0) : 0;
+  const finConfirmed = data ? confirmedCollectedOf(data.financials) : 0;
   const totalRoomSum = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + x.total_room_amount, 0) : 0;
   const totalTax = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.tax_amount || 0), 0) : 0;
   const totalSvc = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.service_charge_amount || 0), 0) : 0;
@@ -172,10 +179,15 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
           <div className="flex items-center gap-2">
             {data && (
               <>
-                {canPay && data.booking.status !== 'CANCELLED' && (
+                {canPay && data.booking.status !== 'CANCELLED' && finGuestDue > 0.01 && (
                   <button onClick={() => { const b = asBookingRow(); if (b) onOpenPayment(b); }} className="btn-xs btn-green flex items-center gap-1">
                     <CreditCard className="w-3.5 h-3.5" /> {ar ? 'دفعة' : 'Pay'}
                   </button>
+                )}
+                {canPay && data.booking.status !== 'CANCELLED' && finGuestDue <= 0.01 && finPending > 0 && (
+                  <span className="btn-xs flex items-center gap-1 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                    <Clock className="w-3.5 h-3.5" /> {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
+                  </span>
                 )}
                 {canEdit && onOpenEdit && data.booking.status !== 'CANCELLED' && (
                   <button onClick={() => { const b = asBookingRow(); if (b) onOpenEdit(b); }} className="btn-xs bg-blue-600 text-white flex items-center gap-1">
@@ -230,21 +242,30 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
             <>
               {tab === 'overview' && (
                 <div className="space-y-4">
-                  {/* Quick financial banner */}
+                  {/* Quick financial banner — three guest lines:
+                      الإجمالي / مؤكد / المتبقي على النزيل (guestDue).
+                      Pending has its own amber line below — it is money
+                      already collected, awaiting confirmation. */}
                   <div className="grid grid-cols-3 gap-3 text-center">
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                       <div className="text-[11px] text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div>
                       <div className="font-extrabold text-sm text-slate-900 dark:text-white">{fmtMoney(Math.max(data.financials.totalCharges + data.financials.plannedUnpostedRoomAmount, totalRoomSum), currency)}</div>
                     </div>
                     <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800">
-                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400">{ar ? 'المدفوع' : 'Paid'}</div>
-                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(data.financials.approvedCollected, currency)}</div>
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400">{ar ? 'مؤكد' : 'Confirmed'}</div>
+                      <div className="font-extrabold text-sm text-emerald-700 dark:text-emerald-300">{fmtMoney(finConfirmed, currency)}</div>
                     </div>
                     <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800">
                       <div className="text-[11px] text-rose-700 dark:text-rose-400">{ar ? 'المتبقي' : 'Balance Due'}</div>
-                      <div className="font-extrabold text-sm text-rose-700 dark:text-rose-300">{fmtMoney(data.financials.balanceDue, currency)}</div>
+                      <div className="font-extrabold text-sm text-rose-700 dark:text-rose-300">{fmtMoney(finGuestDue, currency)}</div>
                     </div>
                   </div>
+                  {finPending > 0 && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-700 dark:text-amber-300 font-bold flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 shrink-0" />
+                      {ar ? `معلّق — تم التحصيل، بانتظار التأكيد: ${fmtMoney(finPending, currency)}` : `Pending — collected, awaiting confirmation: ${fmtMoney(finPending, currency)}`}
+                    </div>
+                  )}
 
                   {/* Track 1 P0 — money exceptions, each its own line, only
                       when it exists (same rules as the booking card). */}
@@ -272,7 +293,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                   )}
                   {data.financials.pendingApprovalAmount > 0 && (
                     <div className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
-                      {ar ? `بانتظار موافقة: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}` : `Pending approval: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}`}
+                      {ar ? `معلّق — تم التحصيل، بانتظار التأكيد: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}` : `Pending — collected, awaiting confirmation: ${fmtMoney(data.financials.pendingApprovalAmount, currency)}`}
                     </div>
                   )}
 
@@ -528,10 +549,15 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-sm">{ar ? 'الدفعات وتوزيع العملات' : 'Payments & Currencies'}</span>
-                      {canPay && data.booking.status !== 'CANCELLED' && (
+                      {canPay && data.booking.status !== 'CANCELLED' && finGuestDue > 0.01 && (
                         <button onClick={() => { const b = asBookingRow(); if (b) onOpenPayment(b); }} className="btn-xs btn-green">
                           + {ar ? 'إضافة دفعة' : 'Add Payment'}
                         </button>
+                      )}
+                      {canPay && data.booking.status !== 'CANCELLED' && finGuestDue <= 0.01 && finPending > 0 && (
+                        <span className="btn-xs bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                          {ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}
+                        </span>
                       )}
                     </div>
                     {data.payments.length === 0 ? (

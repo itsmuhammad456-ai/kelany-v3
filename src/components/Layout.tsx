@@ -37,7 +37,8 @@ import {
   Globe,
   KeyRound,
   HandCoins,
-  Smartphone
+  Smartphone,
+  ClipboardList
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -105,7 +106,8 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   admin: Shield,
   channels: Globe,
   notifications: Bell,
-  my_devices: Smartphone
+  my_devices: Smartphone,
+  myboard: ClipboardList
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>
@@ -415,6 +417,19 @@ export const Layout: React.FC<LayoutProps> = ({
             )}
           </button>
 
+          {/* «لوحتي» — personal employee board (migration 039 track):
+              visible to EVERY logged-in employee, so it gets its own
+              top-bar button next to the bell (tabs alone would hide it
+              until first opened). No permission gate in App either. */}
+          <button
+            onClick={() => onNavigate('myboard')}
+            className="p-2 rounded-lg border border-white/25 hover:bg-white/10 relative text-white flex items-center gap-1.5"
+            title={lang === 'ar' ? 'لوحتي — مهام ورديتي وحضوري ومرتبي' : 'My Board — my shift, attendance & salary'}
+            aria-label={lang === 'ar' ? 'لوحتي' : 'My Board'}
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span className="hidden lg:inline text-xs font-bold">{lang === 'ar' ? 'لوحتي' : 'My Board'}</span>
+          </button>
 
           <div className="relative">
             <button

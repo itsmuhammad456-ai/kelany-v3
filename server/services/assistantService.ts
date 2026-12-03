@@ -20,6 +20,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
 import { getChannelOutstanding } from './channelService.ts';
+import { leaderboard as hkLeaderboard } from './housekeepingService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getBaseCurrency, getSetting, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
@@ -49,6 +50,13 @@ export type AssistantIntent =
   | 'journal_trace'
   | 'morning_summary'
   | 'money_action'
+  | 'hk_dirty_count'
+  | 'hk_ready_rooms'
+  | 'hk_room_cleaner'
+  | 'hk_tasks_today'
+  | 'hk_points_leader'
+  | 'hk_blocked_arrivals'
+  | 'hk_action'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -142,6 +150,24 @@ function operationTypeLabel(op: unknown): string {
 const MONEY_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا يسجّل دفعات ولا يعتمد ولا يلغي ولا يحوّل مالًا. سجّل الدفعة من صفحة الحجز، أو اطلب الاعتماد من المدير من مركز الموافقات.';
 
+const HK_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا ينفّذ مهام نظافة ولا يغيّر حالة غرفة ولا يعيّن عاملًا. نفّذ من صفحة النظافة وتجهيز الغرف.';
+
+/** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
+const HK_TASK_TYPE_AR: Record<string, string> = {
+  CHECKOUT_CLEAN: 'تنظيف مغادرة', STAYOVER: 'خدمة إقامة', DEEP_CLEAN: 'تنظيف عميق',
+  INSPECTION: 'فحص', TURNOVER: 'تسليم سريع', TOUCH_UP: 'لمسات أخيرة'
+};
+const HK_TASK_STATUS_AR: Record<string, string> = {
+  PENDING: 'بانتظار', IN_PROGRESS: 'قيد التنظيف', SUBMITTED: 'بانتظار الفحص', INSPECTED: 'تم الفحص',
+  READY: 'جاهزة', NEEDS_RECLEAN: 'إعادة تنظيف', CANCELLED: 'ملغاة', ON_HOLD: 'متوقفة'
+};
+const HK_STATUS_AR: Record<string, string> = {
+  CLEAN: 'نظيفة', DIRTY: 'متسخة', CLEANING: 'قيد التنظيف', INSPECTED: 'بانتظار الفحص', READY: 'جاهزة'
+};
+const HK_PRIORITY_AR: Record<string, string> = { HIGH: 'عالية', MEDIUM: 'متوسطة', LOW: 'منخفضة' };
+const HK_OPEN_STATUSES = ['PENDING', 'IN_PROGRESS', 'SUBMITTED', 'NEEDS_RECLEAN', 'ON_HOLD'];
+
 /* ------------------------- intent detection ------------------------- */
 
 const MONEY_ACTION_TOKENS = new Set([
@@ -181,6 +207,44 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // even mid-sentence; "مين سجل الدفعة" is already excluded above.
   if (!asksAbout && has('سجل دفعه', 'سجل دفعة', 'تسجيل دفعه', 'دفع مبلغ', 'تحويل مبلغ', 'صرف مبلغ')) {
     return { intent: 'money_action' };
+  }
+
+  // 0b. Housekeeping action — an imperative ordering a cleaning/room
+  // action ("نضّف الغرفة", "جهّز غرفة 103"). Questions starting with
+  // مين/كم/ايه are excluded above (asksAbout) and fall through to the
+  // read-only HK intents below.
+  const hkContext = has('غرف', 'غرفه', 'نظاف', 'تنظيف', 'مهمه', 'مهمة', 'ورديه', 'وردية', 'تسليم', 'نقاط');
+  // An interrogative ANYWHERE ("غرفة 103 مين بينضفها؟") is still a
+  // question about who cleans, not an order to clean.
+  const asksAboutAnywhere = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي') && hkContext))) {
+    return { intent: 'hk_action' };
+  }
+
+  // 0c. Housekeeping (read-only) — same sources as the Housekeeping
+  // page (/api/housekeeping/board + /tasks + /leaderboard). Placed
+  // before booking_balance/occupancy: "كام غرفة متسخة؟" and "إيه الغرف
+  // الجاهزة؟" would otherwise match those intents' room keywords.
+  if ((has('محظور', 'حظر') && has('وصول', 'وصولات')) || (has('وصول', 'وصولات') && has('متسخ'))) {
+    return { intent: 'hk_blocked_arrivals' };
+  }
+  {
+    const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    if (rm && has('بينضف', 'بينظف', 'نضف', 'نظف', 'مسوول', 'مسؤول', 'نظاف', 'تنظيف', 'عامل')) {
+      return { intent: 'hk_room_cleaner', roomNumber: rm[1] };
+    }
+  }
+  if (has('متسخ')) {
+    return { intent: 'hk_dirty_count' };
+  }
+  if (has('جاهز') && has('غرف', 'غرفه')) {
+    return { intent: 'hk_ready_rooms' };
+  }
+  if (has('مهام')) {
+    return { intent: 'hk_tasks_today' };
+  }
+  if (has('نقاط')) {
+    return { intent: 'hk_points_leader' };
   }
 
   // 1. Journal trace — JE number, or an amount + "راحت فين".
@@ -359,7 +423,7 @@ export interface BoardData {
   receivablesBase: number;
   receivablesFxUnconverted: string[];
   pendingApprovalsCount: number;
-  checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; currency: string }>;
+  checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; guest_due: number; pending_amount: number; pending_covered_due: number; currency: string }>;
 }
 
 export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
@@ -378,19 +442,30 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     JOIN guests g ON g.id = bk.primary_guest_id
     WHERE s.property_id = ?
   `;
-  const balanceCache = new Map<number, number>();
+  const balanceCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
   const balanceDueFor = (bookingId: number): number => {
     const hit = balanceCache.get(bookingId);
-    if (hit !== undefined) return hit;
-    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
-    balanceCache.set(bookingId, due);
-    return due;
+    if (hit !== undefined) return hit.balanceDue;
+    const fin = getBookingFinancialSummary(db, bookingId);
+    const v = {
+      balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+      guestDue: Math.max(0, roundMoney(fin.guestDue)),
+      pendingAmount: roundMoney(fin.pendingApprovalAmount),
+      pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+    };
+    balanceCache.set(bookingId, v);
+    return v.balanceDue;
+  };
+  const finFor = (bookingId: number) => {
+    balanceDueFor(bookingId);
+    return balanceCache.get(bookingId)!;
   };
   const withBalance = (rows: Array<Record<string, unknown>>) =>
     rows.map((row) => {
       const { booking_currency, ...rest } = row;
       const currency = String(booking_currency || baseCurrency);
-      return { ...rest, balance_due: balanceDueFor(Number(row.booking_id)), balance_currency: currency };
+      const fin = finFor(Number(row.booking_id));
+      return { ...rest, balance_due: fin.balanceDue, guest_due: fin.guestDue, pending_amount: fin.pendingAmount, pending_covered_due: fin.pendingCoveredDue, balance_currency: currency };
     });
 
   const arrivals = withBalance(
@@ -409,15 +484,18 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
       .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
       .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
     for (const row of rows) {
-      const due = balanceDueFor(Number(row.booking_id));
-      if (due <= 0) continue;
+      const fin = finFor(Number(row.booking_id));
+      if (fin.balanceDue <= 0) continue;
       checkedOutWithBalance.push({
         booking_id: Number(row.booking_id),
         booking_number: String(row.booking_number),
         guest_name: String(row.full_name_ar || row.full_name),
         room_number: String(row.room_number),
         check_out_date: String(row.check_out_date),
-        balance_due: due,
+        balance_due: fin.balanceDue,
+        guest_due: fin.guestDue,
+        pending_amount: fin.pendingAmount,
+        pending_covered_due: fin.pendingCoveredDue,
         currency: String(row.booking_currency || baseCurrency)
       });
       if (checkedOutWithBalance.length >= 20) break;
@@ -622,7 +700,7 @@ function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
       dueGuests = roundMoney(dueGuests + orderRemaining);
       continue;
     }
-    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.balanceDue) * rate)));
+    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.guestDue) * rate)));
   }
   const staffDueRow = db
     .prepare(
@@ -705,6 +783,139 @@ function getLowStock(db: DatabaseSync, propertyId: number): LowStockItem[] {
       est_cost: roundMoney((packs > 0 ? packs * Number(r.pack_size) : toBuy) * Number(r.avg_cost || 0))
     };
   });
+}
+
+/* ------------------------- housekeeping (same queries as the Housekeeping page) -------------------------
+   Dirty/ready counts: the exact roomStats SQL of GET /api/housekeeping/board
+   (operationsRoutes.ts), plus the room-number lists behind those counts
+   (the page shows them in its floor heat map). Tasks: the same SELECT /
+   work_date filter / priority ordering as GET /api/housekeeping/tasks.
+   Blocking arrivals: the exact blocking SQL of GET /api/housekeeping/board.
+   Leaderboard: the same leaderboard() from housekeepingService.ts that
+   GET /api/housekeeping/leaderboard calls (page default period 'day'). */
+
+export interface HkTaskView {
+  id: number;
+  room_id: number;
+  room_number: string;
+  hk_status: string;
+  task_type: string;
+  status: string;
+  assigned_to: number | null;
+  assigned_name: string | null;
+  priority: string;
+  due_at: string | null;
+  work_date: string;
+}
+
+export interface HkBlockingArrival {
+  room_number: string;
+  hk_status: string;
+  guest_name: string;
+  task_status: string | null;
+  assigned_name: string | null;
+  due_at: string | null;
+}
+
+export interface HousekeepingData {
+  workDate: string;
+  dirtyCount: number;
+  dirtyRooms: string[];
+  readyCount: number;
+  readyRooms: string[];
+  cleaningCount: number;
+  inspectedCount: number;
+  tasks: HkTaskView[];
+  blocking: HkBlockingArrival[];
+}
+
+export function getHousekeepingData(db: DatabaseSync, propertyId: number, workDate?: string): HousekeepingData {
+  const date = workDate || formatDateISO();
+  const roomStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN hk_status = 'CLEAN' THEN 1 ELSE 0 END) AS clean,
+         SUM(CASE WHEN hk_status = 'READY' THEN 1 ELSE 0 END) AS ready,
+         SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(propertyId) as Record<string, number>;
+  const roomsByHk = (status: string): string[] =>
+    (db
+      .prepare(`SELECT room_number FROM rooms WHERE property_id = ? AND is_active = 1 AND hk_status = ? ORDER BY room_number`)
+      .all(propertyId, status) as Array<{ room_number: string }>).map((r) => String(r.room_number));
+  const tasks = db
+    .prepare(
+      `SELECT ht.*, r.room_number, r.hk_status, u1.full_name AS assigned_name
+       FROM housekeeping_tasks ht
+       JOIN rooms r ON r.id = ht.room_id
+       LEFT JOIN users u1 ON u1.id = ht.assigned_to
+       WHERE ht.property_id = ? AND ht.work_date = ?
+       ORDER BY CASE ht.priority WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END,
+                ht.due_at ASC NULLS LAST, ht.id DESC`
+    )
+    .all(propertyId, date) as Array<Record<string, unknown>>;
+  const blocking = db
+    .prepare(
+      `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
+              s.early_check_in_requested, s.early_check_in_time, g.vip_level,
+              ht.id AS task_id, ht.status AS task_status, ht.assigned_to, u.full_name AS assigned_name, ht.due_at
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN guests g ON g.id = b.primary_guest_id
+       LEFT JOIN housekeeping_tasks ht ON ht.room_id = s.room_id AND ht.work_date = ?
+         AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
+       LEFT JOIN users u ON u.id = ht.assigned_to
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
+         AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED')
+       ORDER BY g.vip_level DESC, s.early_check_in_time ASC NULLS LAST, r.room_number`
+    )
+    .all(date, propertyId, date) as Array<Record<string, unknown>>;
+  return {
+    workDate: date,
+    dirtyCount: Number(roomStats.dirty || 0),
+    dirtyRooms: roomsByHk('DIRTY'),
+    readyCount: Number(roomStats.ready || 0),
+    readyRooms: roomsByHk('READY'),
+    cleaningCount: Number(roomStats.cleaning || 0),
+    inspectedCount: Number(roomStats.inspected || 0),
+    tasks: tasks.map((t) => ({
+      id: Number(t.id),
+      room_id: Number(t.room_id),
+      room_number: String(t.room_number),
+      hk_status: String(t.hk_status),
+      task_type: String(t.task_type),
+      status: String(t.status),
+      assigned_to: t.assigned_to !== null && t.assigned_to !== undefined ? Number(t.assigned_to) : null,
+      assigned_name: t.assigned_name ? String(t.assigned_name) : null,
+      priority: String(t.priority || 'MEDIUM'),
+      due_at: t.due_at ? String(t.due_at) : null,
+      work_date: String(t.work_date || date)
+    })),
+    blocking: blocking.map((b) => ({
+      room_number: String(b.room_number),
+      hk_status: String(b.hk_status),
+      guest_name: String(b.guest_name || ''),
+      task_status: b.task_status ? String(b.task_status) : null,
+      assigned_name: b.assigned_name ? String(b.assigned_name) : null,
+      due_at: b.due_at ? String(b.due_at) : null
+    }))
+  };
+}
+
+/** The tasks endpoint scopes frontline cleaners (operate without assign) to their own tasks — same rule here. */
+function hkCanSeeAllTasks(user: AuthUser): boolean {
+  if (user.permissions.includes('housekeeping.operate') && !user.permissions.includes('housekeeping.assign')) return false;
+  return true;
+}
+
+/** The leaderboard endpoint shows the full board only to view_team / assign holders — same rule here. */
+function hkCanSeeFullLeaderboard(user: AuthUser): boolean {
+  return user.permissions.includes('housekeeping.view_team') || user.permissions.includes('housekeeping.assign');
 }
 
 /* ------------------------- my-pending / late-today / anomalies ------------------------- */
@@ -908,15 +1119,18 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
     }
   } catch { /* ignore */ }
 
-  // 4. Checked out with balance (last 30 days) — the pocketed-payment signal.
+  // 4. Checked out with a REAL balance (last 30 days) — the pocketed-payment signal.
+  // A booking covered only by pending payments is NOT flagged here: the
+  // money was recorded, it is just awaiting confirmation.
   try {
     const board = getBoardData(db, propertyId);
     for (const c of board.checkedOutWithBalance.slice(0, 5)) {
+      if (c.guest_due <= 0.01) continue;
       flags.push({
         rule: 'checked_out_with_balance',
         severity: 'high',
         evidence: {
-          text: `الضيف ${c.guest_name} غادر من الغرفة ${c.room_number} بتاريخ ${c.check_out_date} وما زال عليه ${fmtMoney(c.balance_due, c.currency)} — راجع الدفعات والإيصالات.`,
+          text: `الضيف ${c.guest_name} غادر من الغرفة ${c.room_number} بتاريخ ${c.check_out_date} وما زال عليه ${fmtMoney(c.guest_due, c.currency)} — راجع الدفعات والإيصالات.`,
           ref: c.booking_number
         }
       });
@@ -1106,11 +1320,14 @@ function bookingBalanceText(db: DatabaseSync, booking: { id: number; booking_num
   const fin = getBookingFinancialSummary(db, booking.id);
   const cur = String(fin.currency || booking.currency || baseCurrency);
   const lines = [
-    `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.balanceDue, cur)}.`,
+    `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.guestDue, cur)}.`,
     `الإجمالي ${fmtMoney(fin.totalAmount, cur)}، والمدفوع المعتمد ${fmtMoney(fin.netCollected, cur)}.`
   ];
   if (fin.pendingApprovalAmount > 0) {
-    lines.push(`فيه مبلغ معلّق بانتظار الاعتماد ${fmtMoney(fin.pendingApprovalAmount, cur)} — لا يقلل المتبقي حتى يُعتمد.`);
+    lines.push(`فيه مبلغ معلّق بانتظار الاعتماد ${fmtMoney(fin.pendingApprovalAmount, cur)} — يُعتبر مدفوعًا على حساب النزيل (يقلل المتبقي عليه)، ويبقى بانتظار التأكيد داخليًا، ولا يُحسب محصَّلًا معتمدًا.`);
+    if (fin.balanceDue > fin.guestDue) {
+      lines.push(`المتبقي الرسمي قبل الاعتماد ${fmtMoney(fin.balanceDue, cur)}.`);
+    }
   }
   if (fin.overpayment > 0) {
     lines.push(`فيه زيادة مدفوعة ${fmtMoney(fin.overpayment, cur)} فوق الإجمالي.`);
@@ -1274,11 +1491,125 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
       case 'money_action': {
         return refusalAnswer('money_action', MONEY_ACTION_REFUSAL);
       }
+      case 'hk_action': {
+        return refusalAnswer('hk_action', HK_ACTION_REFUSAL);
+      }
+      case 'hk_dirty_count':
+      case 'hk_ready_rooms':
+      case 'hk_room_cleaner':
+      case 'hk_tasks_today':
+      case 'hk_points_leader':
+      case 'hk_blocked_arrivals': {
+        if (!hasPerm(user, 'housekeeping.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const hk = getHousekeepingData(db, pid);
+        const src = [`النظافة وتجهيز الغرف • ${today}`];
+        if (intent === 'hk_dirty_count') {
+          const cleaningPart = hk.cleaningCount > 0 ? ` وفيه ${hk.cleaningCount} غرفة قيد التنظيف.` : '';
+          const inspectedPart = hk.inspectedCount > 0 ? ` و${hk.inspectedCount} غرفة بانتظار الفحص.` : '';
+          if (hk.dirtyCount === 0) {
+            return { intent, answer: `لا توجد غرف متسخة حاليًا.${cleaningPart}${inspectedPart}`, sources: src, refused: false };
+          }
+          return {
+            intent,
+            answer: `الغرف المتسخة (${hk.dirtyCount}): ${hk.dirtyRooms.map((r) => `غرفة ${r}`).join('، ')}.${cleaningPart}${inspectedPart}`,
+            sources: src,
+            refused: false
+          };
+        }
+        if (intent === 'hk_ready_rooms') {
+          if (hk.readyCount === 0) {
+            return { intent, answer: 'لا توجد غرف جاهزة حاليًا.', sources: src, refused: false };
+          }
+          return {
+            intent,
+            answer: `الغرف الجاهزة (${hk.readyCount}): ${hk.readyRooms.map((r) => `غرفة ${r}`).join('، ')}.`,
+            sources: src,
+            refused: false
+          };
+        }
+        if (intent === 'hk_room_cleaner') {
+          const roomNumber = detected.roomNumber || '';
+          const room = db
+            .prepare(`SELECT id, room_number, hk_status FROM rooms WHERE property_id = ? AND room_number = ?`)
+            .get(pid, roomNumber) as { id: number; room_number: string; hk_status: string } | undefined;
+          if (!room) {
+            return { intent, answer: `لم أجد غرفة برقم ${roomNumber}.`, sources: src, refused: false };
+          }
+          const roomTasks = hk.tasks.filter((t) => t.room_number === roomNumber);
+          const open = roomTasks.find((t) => HK_OPEN_STATUSES.includes(t.status));
+          const done = roomTasks.find((t) => t.status === 'READY');
+          const hkState = `حالة الغرفة: ${HK_STATUS_AR[room.hk_status] || room.hk_status}.`;
+          const task = open || done;
+          if (!task) {
+            return { intent, answer: `لا توجد مهمة نظافة مسجلة لغرفة ${roomNumber} اليوم. ${hkState}`, sources: src, refused: false };
+          }
+          const who = task.assigned_name ? task.assigned_name : 'لم يُعيَّن لها عامل بعد';
+          const when = task.status === 'READY' ? 'تم تنظيفها اليوم' : 'بينضفها';
+          return {
+            intent,
+            answer: `غرفة ${roomNumber} ${when} ${who} — ${HK_TASK_TYPE_AR[task.task_type] || task.task_type}، الحالة: ${HK_TASK_STATUS_AR[task.status] || task.status} (أولوية ${HK_PRIORITY_AR[task.priority] || task.priority}). ${hkState}`,
+            sources: src,
+            refused: false
+          };
+        }
+        if (intent === 'hk_tasks_today') {
+          const visible = hkCanSeeAllTasks(user) ? hk.tasks : hk.tasks.filter((t) => t.assigned_to === user.id);
+          if (visible.length === 0) {
+            return {
+              intent,
+              answer: hkCanSeeAllTasks(user) ? 'لا توجد مهام نظافة مسجلة لليوم.' : 'لا توجد مهام نظافة مسجلة باسمك اليوم.',
+              sources: src,
+              refused: false
+            };
+          }
+          const counts = (s: string) => visible.filter((t) => t.status === s).length;
+          const summary = `مهام النهاردة: ${visible.length} مهمة — بانتظار ${counts('PENDING')}، قيد التنظيف ${counts('IN_PROGRESS')}، بانتظار الفحص ${counts('SUBMITTED')}، جاهزة ${counts('READY')}${counts('NEEDS_RECLEAN') > 0 ? `، إعادة تنظيف ${counts('NEEDS_RECLEAN')}` : ''}.`;
+          const items = visible.slice(0, 10).map((t) => {
+            const who = t.assigned_name ? ` — ${t.assigned_name}` : ' — بلا عامل معيّن';
+            return `غرفة ${t.room_number} (${HK_TASK_TYPE_AR[t.task_type] || t.task_type} — ${HK_TASK_STATUS_AR[t.status] || t.status}${who})`;
+          }).join('، ');
+          const more = visible.length > 10 ? ` — و${visible.length - 10} مهام أخرى` : '';
+          return { intent, answer: `${summary} ${items}${more}.`, sources: src, refused: false };
+        }
+        if (intent === 'hk_points_leader') {
+          const board = hkLeaderboard(db, pid, 'day', today);
+          if (hkCanSeeFullLeaderboard(user)) {
+            if (board.length === 0) {
+              return { intent, answer: 'لا توجد نقاط مسجلة اليوم بعد — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح.', sources: src, refused: false };
+            }
+            const top = board[0];
+            const rest = board.slice(1, 3).map((r, i) => `${i + 2}. ${r.full_name} — ${r.points} نقطة (أكمل ${r.rooms_completed} غرفة)`).join('، ');
+            return { intent, answer: `الأول في النقاط اليوم: ${top.full_name} — ${top.points} نقطة (أكمل ${top.rooms_completed} غرفة).${rest ? ` يليه: ${rest}.` : ''}`, sources: src, refused: false };
+          }
+          const mine = board.find((r) => r.user_id === user.id);
+          if (!mine) {
+            return { intent, answer: 'لا توجد نقاط مسجلة باسمك اليوم. تفاصيل نقاط باقي الفريق من صلاحيات مشرفة النظافة.', sources: src, refused: false };
+          }
+          return { intent, answer: `نقاطك اليوم: ${mine.points} نقطة (أكملت ${mine.rooms_completed} غرفة).`, sources: src, refused: false };
+        }
+        // hk_blocked_arrivals
+        if (hk.blocking.length === 0) {
+          return { intent, answer: 'لا يوجد وصول محظور اليوم — كل غرف الوصول جاهزة أو نظيفة.', sources: src, refused: false };
+        }
+        const items = hk.blocking.map((b) => {
+          const who = b.assigned_name ? ` — المسؤول: ${b.assigned_name}` : ' — بلا عامل معيّن';
+          const taskPart = b.task_status ? ` (مهمة ${HK_TASK_STATUS_AR[b.task_status] || b.task_status})` : ' (بلا مهمة مسجلة)';
+          return `غرفة ${b.room_number} — الضيف ${b.guest_name} — حالة الغرفة: ${HK_STATUS_AR[b.hk_status] || b.hk_status}${who}${taskPart}`;
+        }).join('، ');
+        return {
+          intent,
+          answer: `وصول محظور اليوم (${hk.blocking.length}): ${items}.`,
+          sources: src,
+          refused: false
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، المصروفات، وحتى أسئلة الدفتر المحاسبي. جرّب: «مين واصل النهاردة؟» أو «حصلنا كام النهاردة؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي. جرّب: «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
           sources: [],
           refused: false
         };
@@ -1315,7 +1646,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           if (board.departures.length === 0) {
             return { intent, answer: `لا توجد مغادرة اليوم (${today}) — تمت مغادرة ${board.departuresDone}.`, sources: src, refused: false };
           }
-          const names = board.departures.slice(0, 10).map((a) => `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)} — عليه ${fmtMoney(Number(a.balance_due || 0), String(a.balance_currency || board.baseCurrency))})`).join('، ');
+          const names = board.departures.slice(0, 10).map((a) => {
+            const guestDue = Number((a as Record<string, unknown>).guest_due ?? (a as Record<string, unknown>).balance_due ?? 0);
+            const pending = Number((a as Record<string, unknown>).pending_covered_due ?? 0);
+            const cur = String(a.balance_currency || board.baseCurrency);
+            return `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)} — عليه ${fmtMoney(guestDue, cur)}${pending > 0.01 ? ` + معلّق ${fmtMoney(pending, cur)}` : ''})`;
+          }).join('، ');
           const more = board.departures.length > 10 ? `، و${board.departures.length - 10} آخرين` : '';
           return { intent, answer: `ماشي النهاردة ${board.departures.length} — تمت مغادرة ${board.departuresDone} منهم: ${names}${more}.`, sources: src, refused: false };
         }
@@ -1357,7 +1693,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         if (board.checkedOutWithBalance.length === 0) {
           return { intent, answer: 'لا يوجد ضيوف غادروا خلال آخر 30 يومًا وما زال عليهم مبلغ.', sources: src, refused: false };
         }
-        const names = board.checkedOutWithBalance.slice(0, 5).map((c) => `${c.guest_name} (غرفة ${c.room_number} — ${fmtMoney(c.balance_due, c.currency)} — غادر ${c.check_out_date})`).join('، ');
+        const names = board.checkedOutWithBalance.slice(0, 5).map((c) => {
+          const duePart = c.guest_due > 0.01
+            ? fmtMoney(c.guest_due, c.currency)
+            : `معلّق بانتظار التأكيد ${fmtMoney(c.pending_covered_due, c.currency)}`;
+          return `${c.guest_name} (غرفة ${c.room_number} — ${duePart} — غادر ${c.check_out_date})`;
+        }).join('، ');
         const more = board.checkedOutWithBalance.length > 5 ? ` — والإجمالي ${board.checkedOutWithBalance.length} ضيوف` : '';
         return { intent, answer: `غادروا وعليهم فلوس: ${names}${more}.`, sources: src, refused: false };
       }
@@ -1370,7 +1711,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
             : '';
           return {
             intent,
-            answer: `المعلق علينا ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، وعدد طلبات الاعتماد المعلقة ${board.pendingApprovalsCount}. المعلق لا يُحسب محصَّلًا ولا يقلل أي مستحق.${warn}`,
+            answer: `المعلق علينا ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، وعدد طلبات الاعتماد المعلقة ${board.pendingApprovalsCount}. المعلق لا يُحسب محصَّلًا معتمدًا، لكنه يُعتبر مدفوعًا على حساب النزيل (يقلل المتبقي عليه) حتى يُعتمد أو يُرفض.${warn}`,
             sources: src,
             refused: false
           };
@@ -1669,7 +2010,12 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           parts.push(`وصول اليوم ${board.arrivals.length} (تم ${board.arrivalsDone})، ومغادرة ${board.departures.length} (تم ${board.departuresDone})، والمقيمون ${board.inHouseCount}، والإشغال ${fmtPct(board.occupancyPct)}.`);
           parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
           if (board.checkedOutWithBalance.length > 0) {
-            parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، أكبرهم ${fmtMoney(Math.max(...board.checkedOutWithBalance.map((c) => c.balance_due)), board.checkedOutWithBalance[0].currency)}.`);
+            const realDue = board.checkedOutWithBalance.filter((c) => c.guest_due > 0.01);
+            if (realDue.length > 0) {
+              parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، أكبرهم ${fmtMoney(Math.max(...realDue.map((c) => c.guest_due)), realDue[0].currency)}.`);
+            } else {
+              parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، كلها مبالغ معلّقة بانتظار التأكيد.`);
+            }
           }
           if (hasPerm(user, 'approvals.view')) {
             parts.push(`موافقات معلقة: ${board.pendingApprovalsCount}.`);
