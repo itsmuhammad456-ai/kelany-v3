@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -47,7 +47,7 @@ interface HomeCard {
   route: RouteKey | 'offline';
   icon: React.ComponentType<{ className?: string }>;
   tone: string;
-  perm?: string;
+  perm?: string | string[];
   titleAr: string; titleEn: string;
   value: string;
   subAr: string; subEn: string;
@@ -73,6 +73,7 @@ export const HomePage: React.FC<{
   const [fdShift, setFdShift] = useState<{ number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
   const [empCount, setEmpCount] = useState<number | null>(null);
   const [usersCount, setUsersCount] = useState<number | null>(null);
+  const [rolesCount, setRolesCount] = useState<number | null>(null);
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
   const [containersCount, setContainersCount] = useState<{ total: number; shared: number } | null>(null);
   const [channelSummary, setChannelSummary] = useState<{ openConflicts: number; receivable: { total: number } } | null>(null);
@@ -118,6 +119,9 @@ export const HomePage: React.FC<{
     apiFetch<{ users: Array<unknown> }>('/api/admin/users')
       .then((r) => setUsersCount(r.users?.length ?? null))
       .catch(() => setUsersCount(null));
+    apiFetch<{ roles: Array<unknown> }>('/api/admin/roles')
+      .then((r) => setRolesCount(r.roles?.length ?? null))
+      .catch(() => setRolesCount(null));
     // Guests count for the Guests card (endpoint caps at 100 rows).
     apiFetch<{ guests: Array<unknown> }>('/api/guests?q=')
       .then((r) => setGuestsCount(r.guests?.length ?? null))
@@ -135,7 +139,11 @@ export const HomePage: React.FC<{
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
-  const can = (perm?: string) => !perm || perms.has(perm);
+  // A card may name several equivalent permissions (new HR codes with
+  // their legacy fallback): showing needs ANY of them. The new
+  // users.view / roles.view codes only exist after migration 037, so
+  // the legacy admin.users fallback keeps the cards visible until then.
+  const can = (perm?: string | string[]) => !perm || (Array.isArray(perm) ? perm.some((p) => perms.has(p)) : perms.has(perm));
   const canHousekeeping = perms.has('housekeeping.view') || perms.has('maintenance.view');
   const canAdmin = perms.has('admin.users') || perms.has('admin.settings') || perms.has('admin.audit');
 
@@ -182,8 +190,10 @@ export const HomePage: React.FC<{
       cards: [
         { key: 'reports', route: 'reports', icon: BarChart3, tone: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/50', perm: 'reports.view', titleAr: 'التقارير', titleEn: 'Reports', value: fmtMoney(d?.netOperatingMonth || 0, cur), subAr: 'صافي تشغيل الشهر', subEn: 'Net operating / month' },
         { key: 'rooms', route: 'rooms', icon: BedDouble, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'rooms.view', titleAr: 'المباني والغرف', titleEn: 'Buildings & Rooms', value: `${d?.rooms.occupied ?? 0}/${d?.rooms.total ?? 0}`, subAr: `إشغال ${d?.occupancyRate ?? 0}٪`, subEn: `Occupancy ${d?.occupancyRate ?? 0}%` },
-        { key: 'hr', route: 'hr', icon: UserCog, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', perm: 'hr.view', titleAr: 'الموظفون', titleEn: 'Employees', value: empCount === null ? '—' : String(empCount), subAr: 'موظف', subEn: 'Employees' },
-        { key: 'admin', route: 'admin', icon: Shield, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', titleAr: 'المستخدمون', titleEn: 'Users', value: usersCount === null ? '—' : String(usersCount), subAr: 'حساب مستخدم', subEn: 'User accounts' },
+        { key: 'hr', route: 'hr', icon: UserCog, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', perm: 'hr.view', titleAr: 'الموظفون', titleEn: 'Employees', value: empCount === null ? '—' : String(empCount), subAr: 'موظف • حضور • سلف • رواتب', subEn: 'Employees • attendance • advances • payroll' },
+        { key: 'users', route: 'users', icon: Users, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: ['users.view', 'users.manage', 'admin.users'], titleAr: 'المستخدمون', titleEn: 'Users', value: usersCount === null ? '—' : String(usersCount), subAr: 'إنشاء وتعطيل وربط موظف', subEn: 'Create, deactivate & link employee' },
+        { key: 'roles', route: 'roles', icon: KeyRound, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: ['roles.view', 'roles.manage', 'admin.users'], titleAr: 'الأدوار والصلاحيات', titleEn: 'Roles & Permissions', value: rolesCount === null ? '—' : String(rolesCount), subAr: 'دور • صلاحيات • سجل تغييرات', subEn: 'Roles • permissions • change log' },
+        { key: 'admin', route: 'admin', icon: Shield, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', titleAr: 'الإدارة والأمان', titleEn: 'Admin & Security', value: usersCount === null ? '—' : String(usersCount), subAr: 'تدقيق ونسخ احتياطي', subEn: 'Audit & backups' },
         { key: 'settings', route: 'settings', icon: Settings, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', perm: 'admin.settings', titleAr: 'الإعدادات', titleEn: 'Settings', value: cur, subAr: 'العملة الأساسية', subEn: 'Base currency' },
         { key: 'ocr', route: 'ocr', icon: ScanText, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'ocr.scan', titleAr: 'الذكاء المساعد', titleEn: 'AI Assistant', value: 'OCR', subAr: 'مسح بطاقة / جواز', subEn: 'Scan ID / passport' },
         { key: 'frontdesk', route: 'frontdesk', icon: DoorOpen, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'frontdesk.operate', titleAr: 'مركز الوردية', titleEn: 'Shift Center', value: `${d?.arrivalsToday ?? 0} / ${d?.departuresToday ?? 0}`, subAr: 'وصول / مغادرة اليوم', subEn: 'Arrivals / departures' }
