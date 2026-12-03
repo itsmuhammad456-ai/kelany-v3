@@ -217,7 +217,36 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       hk_default_deadline_time: settings.hk_default_deadline_time ?? '14:00',
       hk_sla_minutes_turnover: settings.hk_sla_minutes_turnover ?? '120',
       hk_zones: settings.hk_zones ?? '[]',
-      hk_require_clean_for_checkin: settings.hk_require_clean_for_checkin ?? '1'
+      hk_require_clean_for_checkin: settings.hk_require_clean_for_checkin ?? '1',
+      // HR rules (migration 037, design §3.1) — read from hotel_settings,
+      // never hard-coded. The Settings → HR section reads/writes these.
+      hr_pay_day: settings.hr_pay_day ?? '28',
+      hr_workdays_per_month: settings.hr_workdays_per_month ?? '30',
+      hr_late_grace_minutes: settings.hr_late_grace_minutes ?? '15',
+      hr_late_deduction_mode: settings.hr_late_deduction_mode ?? 'per_minute',
+      hr_late_deduction_per_minute: settings.hr_late_deduction_per_minute ?? '0.5',
+      hr_late_deduction_per_hour: settings.hr_late_deduction_per_hour ?? '25',
+      hr_late_flat_amount: settings.hr_late_flat_amount ?? '50',
+      hr_late_max_per_day: settings.hr_late_max_per_day ?? '200',
+      hr_absence_deduction_per_day: settings.hr_absence_deduction_per_day ?? '',
+      hr_overtime_enabled: settings.hr_overtime_enabled ?? '0',
+      hr_overtime_rate_per_hour: settings.hr_overtime_rate_per_hour ?? '30',
+      hr_advance_max_months: settings.hr_advance_max_months ?? '1',
+      hr_advance_max_installments: settings.hr_advance_max_installments ?? '3',
+      hr_advance_allow_multiple: settings.hr_advance_allow_multiple ?? '0',
+      hr_qr_token_days: settings.hr_qr_token_days ?? '90',
+      hr_self_scan_enabled: settings.hr_self_scan_enabled ?? '0',
+      hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '5',
+      hr_auto_checkout_time: settings.hr_auto_checkout_time ?? '23:59',
+      hr_buffet_settle_default: settings.hr_buffet_settle_default ?? 'payroll',
+      hr_shift_start_MORNING: settings.hr_shift_start_MORNING ?? '08:00',
+      hr_shift_start_DAY: settings.hr_shift_start_DAY ?? '09:00',
+      hr_shift_start_EVENING: settings.hr_shift_start_EVENING ?? '16:00',
+      hr_shift_start_NIGHT: settings.hr_shift_start_NIGHT ?? '22:00',
+      hr_shift_end_MORNING: settings.hr_shift_end_MORNING ?? '16:00',
+      hr_shift_end_DAY: settings.hr_shift_end_DAY ?? '17:00',
+      hr_shift_end_EVENING: settings.hr_shift_end_EVENING ?? '00:00',
+      hr_shift_end_NIGHT: settings.hr_shift_end_NIGHT ?? '06:00'
     },
     taxPolicy: getTaxPolicy(db, propertyId),
     bookingPolicy: getBookingPolicy(db, propertyId),
@@ -244,7 +273,17 @@ const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'p
   'hk_points_enabled', 'hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up',
   'hk_points_blocking_bonus', 'hk_points_early_bonus', 'hk_points_early_minutes', 'hk_points_score_bonus', 'hk_points_score_threshold',
   'hk_points_fail_penalty', 'hk_points_late_penalty', 'hk_points_cover_bonus', 'hk_inspection_required', 'hk_inspection_pass_score',
-  'hk_max_rooms_per_housekeeper_per_shift', 'hk_default_deadline_time', 'hk_sla_minutes_turnover', 'hk_zones', 'hk_require_clean_for_checkin'] as const;
+  'hk_max_rooms_per_housekeeper_per_shift', 'hk_default_deadline_time', 'hk_sla_minutes_turnover', 'hk_zones', 'hk_require_clean_for_checkin',
+  // HR rules (migration 037, design §3.1) — without these, PUT /api/settings
+  // silently drops every hr_* key and the Settings → HR section is a no-op.
+  'hr_pay_day', 'hr_workdays_per_month', 'hr_late_grace_minutes', 'hr_late_deduction_mode',
+  'hr_late_deduction_per_minute', 'hr_late_deduction_per_hour', 'hr_late_flat_amount', 'hr_late_max_per_day',
+  'hr_absence_deduction_per_day', 'hr_overtime_enabled', 'hr_overtime_rate_per_hour',
+  'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple',
+  'hr_qr_token_days', 'hr_self_scan_enabled', 'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time',
+  'hr_buffet_settle_default',
+  'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
+  'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -332,6 +371,26 @@ export function updateEffectiveSettings(
   if (kv.hk_points_early_minutes !== undefined) kv.hk_points_early_minutes = String(clamp(Math.round(Number(kv.hk_points_early_minutes)), 0, 1440, 'hk_points_early_minutes'));
   if (kv.hk_points_score_threshold !== undefined) kv.hk_points_score_threshold = String(clamp(Math.round(Number(kv.hk_points_score_threshold)), 0, 100, 'hk_points_score_threshold'));
   if (kv.hk_inspection_pass_score !== undefined) kv.hk_inspection_pass_score = String(clamp(Math.round(Number(kv.hk_inspection_pass_score)), 0, 100, 'hk_inspection_pass_score'));
+  // HR rules (migration 037, design §3.1) — clamp so a typo cannot break payroll.
+  if (kv.hr_pay_day !== undefined) kv.hr_pay_day = String(clamp(Math.round(Number(kv.hr_pay_day)), 1, 28, 'hr_pay_day'));
+  if (kv.hr_workdays_per_month !== undefined) kv.hr_workdays_per_month = String(clamp(Math.round(Number(kv.hr_workdays_per_month)), 1, 31, 'hr_workdays_per_month'));
+  if (kv.hr_late_grace_minutes !== undefined) kv.hr_late_grace_minutes = String(clamp(Math.round(Number(kv.hr_late_grace_minutes)), 0, 240, 'hr_late_grace_minutes'));
+  if (kv.hr_late_deduction_mode !== undefined && !['per_minute', 'per_hour', 'flat'].includes(kv.hr_late_deduction_mode)) throw new Error('INVALID_SETTING_hr_late_deduction_mode');
+  if (kv.hr_late_deduction_per_minute !== undefined) kv.hr_late_deduction_per_minute = String(clamp(Number(kv.hr_late_deduction_per_minute), 0, 100, 'hr_late_deduction_per_minute'));
+  if (kv.hr_late_deduction_per_hour !== undefined) kv.hr_late_deduction_per_hour = String(clamp(Number(kv.hr_late_deduction_per_hour), 0, 1000, 'hr_late_deduction_per_hour'));
+  if (kv.hr_late_flat_amount !== undefined) kv.hr_late_flat_amount = String(clamp(Number(kv.hr_late_flat_amount), 0, 10000, 'hr_late_flat_amount'));
+  if (kv.hr_late_max_per_day !== undefined) kv.hr_late_max_per_day = String(clamp(Number(kv.hr_late_max_per_day), 0, 10000, 'hr_late_max_per_day'));
+  if (kv.hr_absence_deduction_per_day !== undefined && kv.hr_absence_deduction_per_day !== '') kv.hr_absence_deduction_per_day = String(clamp(Number(kv.hr_absence_deduction_per_day), 0, 100000, 'hr_absence_deduction_per_day'));
+  if (kv.hr_overtime_rate_per_hour !== undefined) kv.hr_overtime_rate_per_hour = String(clamp(Number(kv.hr_overtime_rate_per_hour), 0, 1000, 'hr_overtime_rate_per_hour'));
+  if (kv.hr_advance_max_months !== undefined) kv.hr_advance_max_months = String(clamp(Number(kv.hr_advance_max_months), 0, 12, 'hr_advance_max_months'));
+  if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(clamp(Math.round(Number(kv.hr_advance_max_installments)), 1, 12, 'hr_advance_max_installments'));
+  if (kv.hr_qr_token_days !== undefined) kv.hr_qr_token_days = String(clamp(Math.round(Number(kv.hr_qr_token_days)), 1, 365, 'hr_qr_token_days'));
+  if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(clamp(Math.round(Number(kv.hr_scan_duplicate_window_minutes)), 0, 60, 'hr_scan_duplicate_window_minutes'));
+  if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
+  if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
+  for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT']) {
+    if (kv[k] !== undefined) kv[k] = validateTime(kv[k], k);
+  }
   if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(clamp(Math.round(Number(kv.hk_max_rooms_per_housekeeper_per_shift)), 1, 100, 'hk_max_rooms'));
   if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(clamp(Math.round(Number(kv.hk_sla_minutes_turnover)), 0, 1440, 'hk_sla_minutes_turnover'));
   if (kv.hk_default_deadline_time !== undefined) kv.hk_default_deadline_time = validateTime(kv.hk_default_deadline_time, 'hk_default_deadline_time');
