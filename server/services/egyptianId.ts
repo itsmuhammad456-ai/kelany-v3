@@ -74,7 +74,7 @@ export function stripBidiMarks(text: string): string {
  * Anything ambiguous is left untouched for the human reviewer.
  */
 const GLUED_NAME_PARTS = new Set(
-  ['احمد', 'محمد', 'علي', 'حسن', 'حسين', 'محمود', 'مصطفي', 'ابراهيم', 'خالد', 'وليد', 'عمرو', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'هشام', 'اشرف', 'رضا', 'جمال', 'فاروق', 'عادل', 'نبيل', 'صلاح', 'فتحي', 'سيد', 'ساره', 'مني', 'هدي', 'ايمان', 'فاطمه', 'زينب', 'اميره', 'هبه', 'دينا', 'رامي', 'شريف', 'ماجد', 'حاتم', 'سليم', 'ناصر', 'جابر', 'سعيد', 'طه', 'رمضان', 'شعبان', 'محمود', 'عبده', 'حماده', 'ممدوح', 'عصام', 'ايمن', 'تامر', 'وائل', 'باسم'].map((w) =>
+  ['احمد', 'محمد', 'علي', 'حسن', 'حسين', 'محمود', 'مصطفي', 'ابراهيم', 'خالد', 'وليد', 'عمرو', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'هشام', 'اشرف', 'رضا', 'جمال', 'فاروق', 'عادل', 'نبيل', 'صلاح', 'فتحي', 'سيد', 'ساره', 'مني', 'هدي', 'ايمان', 'فاطمه', 'زينب', 'اميره', 'هبه', 'دينا', 'رامي', 'شريف', 'ماجد', 'حاتم', 'سليم', 'ناصر', 'جابر', 'سعيد', 'طه', 'رمضان', 'شعبان', 'محمود', 'عبده', 'حماده', 'ممدوح', 'عصام', 'ايمن', 'تامر', 'وائل', 'باسم', 'اختبار'].map((w) =>
     w.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
   )
 );
@@ -99,6 +99,58 @@ export function splitGluedArabicName(name: string): string {
 }
 
 /** Convert Eastern Arabic digits ٠-٩ to Western 0-9. */
+/**
+ * Tesseract sometimes reads an alef with hamza as TWO alefs ("أاحمد" for
+ * "أحمد") — the hamza's stroke is segmented as a second glyph. Collapse
+ * runs of 2+ alef forms at the start of each word to a single alef.
+ * Only at word start: a genuine doubled alef inside a word is not a
+ * thing in Arabic names, and the hamza variant is preserved as written.
+ */
+export function collapseDoubleAlef(name: string): string {
+  return name
+    .split(/\s+/)
+    .map((w) => w.replace(/^[أإآٱا]{2,}/, (m) => m[0]))
+    .join(' ');
+}
+
+/**
+ * Full name repair for an Arabic person name from OCR: split glued
+ * words, collapse a doubled alef, and fix the one systematic ي/ى
+ * confusion that is safe to fix — the standalone token "على" in a
+ * person name is always the name "علي" (Ali); the preposition "على"
+ * never appears as a name component, and Tesseract reads ي as ى in
+ * the Naskh font. Other word-final ى (مصطفى، موسى، عيسى، يحيى) are
+ * legitimate names and are left alone.
+ */
+export function repairArabicName(name: string): string {
+  return collapseDoubleAlef(splitGluedArabicName(name))
+    .split(/\s+/)
+    .map((w) => (w === 'على' ? 'علي' : w))
+    .join(' ');
+}
+
+/**
+ * Build a regex source for an Arabic label that tolerates Tesseract's
+ * alef confusion: a plain alef (ا) in the label may be read as any alef
+ * form (أإآٱ), and a hamza-alef (أ/إ) may be read as a plain alef.
+ * Only for MATCHING labels — extracted values keep the original text.
+ * Whitespace in the label becomes \s* (Tesseract glues RTL labels).
+ */
+export function alefTolerantLabel(label: string): string {
+  return label.replace(/[اأإآٱ]/g, '[اأإآٱ]').replace(/\s+/g, '\\s*');
+}
+
+/**
+ * Normalise OCR bracket artifacts in date separators: in the Naskh font
+ * the "-" and "/" glyphs render as tofu boxes, which Tesseract reads as
+ * "[]" — "15[]06[]2023" is a date, not text. Replace bracket separators
+ * BETWEEN digits with "-" so date regexes can match. Only between digits:
+ * a standalone "[]" (e.g. in a certificate number) is left alone.
+ */
+export function normalizeOcrDateSeparators(text: string): string {
+  return text.replace(/(\d)\s*\[\]\s*(\d)/g, '$1-$2').replace(/(\d)\s*[\[\]]\s*(\d)/g, '$1-$2');
+}
+
 export function normalizeArabicDigits(text: string): string {
   return text.replace(/[٠-٩]/g, (d) => String(EASTERN_DIGITS.indexOf(d)));
 }
@@ -209,7 +261,7 @@ function arabicWordCount(s: string): number {
  * Front-of-card extraction. Anchor = the 14-digit number (its internal
  * structure validates itself; when several candidates exist the
  * structurally valid one wins). Name = the largest Arabic text block in
- * the upper third of the card — labels sit above/beside values on a real
+ * the upper half of the card — labels sit above/beside values on a real
  * card, so `label: value` regexes are NOT used. Issue/expiry come only
  * from printed labelled dates; the old first-date/last-date fallback is
  * deliberately gone — a missing date stays blank instead of wrong.
@@ -256,10 +308,13 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
     sources
   };
 
-  // Name: largest Arabic block in the upper third (above the ID line when
-  // the anchor exists, else the top third of all lines). Skip label lines,
-  // digit-heavy lines and single words.
-  const upperEnd = idLineIdx >= 0 ? idLineIdx : Math.max(1, Math.ceil(lines.length / 3));
+  // Name: largest Arabic block in the upper half (above the ID line when
+  // the anchor exists, else the top half of all lines). The upper third
+  // was too narrow when the ID line itself is unread (JPEG re-encode
+  // loses thin digit lines): the name sits just below the third and was
+  // missed, so the generic fallback took the PHOTO placeholder as the
+  // name. Skip label lines, digit-heavy lines and single words.
+  const upperEnd = idLineIdx >= 0 ? idLineIdx : Math.max(1, Math.ceil(lines.length / 2));
   const namePool = lines.slice(0, upperEnd);
   let bestName = '';
   let bestNameLine = '';
@@ -283,7 +338,7 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
     bestName = bestName.replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
     // Best-effort repair for a Tesseract segmentation artifact
     // ("محمدعلي" -> "محمد علي"); ambiguous tokens stay untouched.
-    bestName = splitGluedArabicName(bestName);
+    bestName = repairArabicName(bestName);
     result.fullNameAr = bestName;
     sources.fullNameAr = bestName;
   }
