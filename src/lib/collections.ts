@@ -39,7 +39,15 @@ export interface CollectionRow {
   schedule: PaymentSchedule;
   dueToday: number;
   overdue: number;
+  /** Uncovered remainder ONLY — amounts already covered by a pending
+      payment are NOT in here (server contract: `rows` carry the
+      uncovered amounts). The pay button must pass this, never the
+      full due, or the guest would be charged twice. */
   totalDue: number;
+  /** Pending amount on this booking (server contract, informational):
+      money already collected from the guest, awaiting confirmation.
+      It is NOT added to totalDue. */
+  pendingAmount?: number;
   daysLate: number;
   balanceDue: number;
   checkInDate: string;
@@ -62,6 +70,8 @@ export interface FollowUpRow {
   currency: string;
   schedule: PaymentSchedule;
   balanceDue: number;
+  /** Pending amount on this trusted booking, if any (server contract). */
+  pendingAmount?: number;
   checkInDate: string;
   checkOutDate: string;
   payLaterNote: string;
@@ -80,6 +90,11 @@ export interface CollectionsToday {
   date: string;
   baseCurrency: string;
   rows: CollectionRow[];
+  /** Rows fully covered by a pending payment (server contract) — shown
+      in a separate, non-alerting "awaiting confirmation" section, never
+      in the reminder rows and never counted. Optional until the server
+      sends it. */
+  pendingRows?: CollectionRow[];
   overdueRows: CollectionRow[];
   dueTodayCount: number;
   overdueCount: number;
@@ -99,6 +114,8 @@ export interface CollectionsMonitorData {
   canSeeMonitor: boolean;
   rows: CollectionRow[];
   overdueRows: CollectionRow[];
+  /** Rows fully covered by a pending payment (server contract). */
+  pendingRows?: CollectionRow[];
   followUpRows: FollowUpRow[];
   monitor: {
     expectedToday: number;
@@ -108,6 +125,10 @@ export interface CollectionsMonitorData {
     overdueCount: number;
     dueTodayCount: number;
     followUpCount: number;
+    /** Total amount awaiting confirmation + how many rows (server
+        contract). `remaining` already excludes the pending-covered part. */
+    pendingAwaitingConfirmation?: number;
+    pendingCount?: number;
     unconvertedCurrencies: string[];
   };
   frequency: { mode: 'day' | 'shift'; times: number; raw: string };
