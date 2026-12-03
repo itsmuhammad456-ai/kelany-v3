@@ -149,6 +149,7 @@ export type DetailKind =
   | 'DISCOUNT'
   | 'REFUND'
   | 'CANCEL_FEE'
+  | 'RATE_CHANGE'
   | 'MANUAL_JOURNAL'
   | 'GENERIC';
 
@@ -570,6 +571,46 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     } else {
       setGeneric('تفاصيل الخصم غير متاحة — تُعرض بيانات الطلب فقط.');
     }
+  } else if (op === 'RATE_OVERRIDE') {
+    // Rate-override detail (migration 042): booking/guest/room, base /
+    // current / requested nightly, nightly + total difference, nights,
+    // half-day impact, reason. The half-day impact is the difference
+    // between the requested half-day total and the one stored when the
+    // request was created (0 when the request did not touch half-day).
+    detail.kind = 'RATE_CHANGE';
+    const bookingId = Number(payload.bookingId || row.booking_id || NaN);
+    const b = Number.isFinite(bookingId) ? bookingBlock(db, bookingId) : undefined;
+    const stayId = Number(payload.stayId || row.entity_id || NaN);
+    const stay = Number.isFinite(stayId)
+      ? (db.prepare(
+          `SELECT s.check_in_date, s.check_out_date, s.half_day_before, s.half_day_after, r.room_number
+           FROM stays s JOIN rooms r ON r.id = s.room_id WHERE s.id = ?`
+        ).get(stayId) as
+          | { check_in_date: string; check_out_date: string; half_day_before: number; half_day_after: number; room_number: string }
+          | undefined)
+      : undefined;
+    const nights = Number(payload.nights ?? 0) || (stay ? Math.max(0, Math.round((Date.parse(stay.check_out_date) - Date.parse(stay.check_in_date)) / 86400000)) : 0);
+    const oldRate = Number(payload.oldNightlyRate ?? 0);
+    const reqRate = Number(payload.requestedNightlyRate ?? 0);
+    const baseRate = Number(payload.baseNightlyRate ?? oldRate);
+    const halfDayOld = Number(payload.halfDayOld ?? 0);
+    const halfDayNew = Number(payload.halfDayNew ?? halfDayOld);
+    detail.rateChange = {
+      booking_number: b?.number,
+      guest_name: b?.guest_name,
+      room_number: String(payload.roomNumber || stay?.room_number || ''),
+      base_nightly_rate: baseRate,
+      old_nightly_rate: oldRate,
+      requested_nightly_rate: reqRate,
+      nightly_difference: roundMoney(reqRate - oldRate),
+      nights,
+      half_day_old: halfDayOld,
+      half_day_new: halfDayNew,
+      half_day_impact: roundMoney(halfDayNew - halfDayOld),
+      total_impact: row.amount,
+      currency: row.currency,
+      reason: row.reason
+    };
   } else if (op === 'BOOKING_CANCEL_FEE') {
     detail.kind = 'CANCEL_FEE';
     const bookingId = Number(payload.bookingId || row.booking_id || NaN);
@@ -1040,6 +1081,8 @@ const NOT_REVERSIBLE: Record<string, string> = {
     'لا يمكن عكس رسوم إلغاء — الإلغاء حرّر الغرفة وألغى مهام التنظيف المرتبطة بها؛ عكسها قد يعيد حجز غرفة أُعيد بيعها. عالجها بحجز جديد أو قيد تصحيح يدوي معتمد.',
   EXCEPTIONAL_DISCOUNT:
     'لا يمكن عكس خصم استثنائي بأمان — الخصم قيد محاسبي وسطر فواتير مرتبط بالحجز؛ عكسه يحتاج قيد تصحيح يدوي معتمد.',
+  RATE_OVERRIDE:
+    'لا يمكن عكس تجاوز سعر من هنا — تغيير السعر يُصحَّح بتغيير سعر جديد (يمرّ بنفس بوابة الاعتماد ويُسجَّل)، لا بالتراجع عن القيد.',
   FB_ORDER_DISCOUNT:
     'لا يمكن عكس خصم طلب بوفيه بأمان — الطلب نُفذ وسُحب مخزونه؛ عكسه يحتاج قيد تصحيح يدوي معتمد.',
   INVOICE_VOID: 'لا يمكن عكس إلغاء فاتورة من هنا — أعد إصدار الفاتورة بدلًا من ذلك.',
