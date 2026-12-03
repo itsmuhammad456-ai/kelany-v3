@@ -52,6 +52,52 @@ export interface EgyptianIdParse {
 
 const EASTERN_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 
+/**
+ * Bidi control marks Tesseract emits at the start of RTL lines
+ * (U+200F RIGHT-TO-LEFT MARK is the common one on Egyptian ID cards).
+ * They are invisible but break `^`-anchored label matching
+ * ("‏الاسم: ..." never matches /^(?:الاسم)/) and leak into stored
+ * values. Strip them before ANY label matching or display use.
+ */
+const BIDI_MARKS_RE = /[\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\uFEFF]/g;
+export function stripBidiMarks(text: string): string {
+  return text.replace(BIDI_MARKS_RE, '');
+}
+
+/**
+ * Best-effort repair for a Tesseract segmentation artifact: two Arabic
+ * name words glued into one token ("محمدعلي" instead of "محمد علي").
+ * Splits a token ONLY when it is exactly the concatenation of two common
+ * standalone name parts (each ≥3 letters). Conventionally-joined
+ * compounds (عبد الله، عبد الرحمن…) are deliberately NOT in the list —
+ * "عبدالله" is a legitimate single spelling and must never be split.
+ * Anything ambiguous is left untouched for the human reviewer.
+ */
+const GLUED_NAME_PARTS = new Set(
+  ['احمد', 'محمد', 'علي', 'حسن', 'حسين', 'محمود', 'مصطفي', 'ابراهيم', 'خالد', 'وليد', 'عمرو', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'هشام', 'اشرف', 'رضا', 'جمال', 'فاروق', 'عادل', 'نبيل', 'صلاح', 'فتحي', 'سيد', 'ساره', 'مني', 'هدي', 'ايمان', 'فاطمه', 'زينب', 'اميره', 'هبه', 'دينا', 'رامي', 'شريف', 'ماجد', 'حاتم', 'سليم', 'ناصر', 'جابر', 'سعيد', 'طه', 'رمضان', 'شعبان', 'محمود', 'عبده', 'حماده', 'ممدوح', 'عصام', 'ايمن', 'تامر', 'وائل', 'باسم'].map((w) =>
+    w.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+  )
+);
+function normNameToken(t: string): string {
+  return t.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+}
+export function splitGluedArabicName(name: string): string {
+  return name
+    .split(/\s+/)
+    .map((tok) => {
+      if (tok.length < 6 || !/[\u0600-\u06FF]/.test(tok)) return tok;
+      for (let i = 3; i <= tok.length - 3; i++) {
+        const left = tok.slice(0, i);
+        const right = tok.slice(i);
+        if (GLUED_NAME_PARTS.has(normNameToken(left)) && GLUED_NAME_PARTS.has(normNameToken(right))) {
+          return `${left} ${right}`;
+        }
+      }
+      return tok;
+    })
+    .join(' ');
+}
+
 /** Convert Eastern Arabic digits ٠-٩ to Western 0-9. */
 export function normalizeArabicDigits(text: string): string {
   return text.replace(/[٠-٩]/g, (d) => String(EASTERN_DIGITS.indexOf(d)));
@@ -169,7 +215,7 @@ function arabicWordCount(s: string): number {
  * deliberately gone — a missing date stays blank instead of wrong.
  */
 export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields {
-  const normalized = normalizeArabicDigits(rawText);
+  const normalized = stripBidiMarks(normalizeArabicDigits(rawText));
   const lines = normalized
     .replace(/\r/g, '\n')
     .split('\n')
@@ -216,6 +262,7 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
   const upperEnd = idLineIdx >= 0 ? idLineIdx : Math.max(1, Math.ceil(lines.length / 3));
   const namePool = lines.slice(0, upperEnd);
   let bestName = '';
+  let bestNameLine = '';
   let bestScore = 0;
   for (const line of namePool) {
     if (LABEL_LINES.test(line)) continue;
@@ -227,28 +274,34 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
     if (score > bestScore) {
       bestScore = score;
       bestName = line;
+      bestNameLine = line;
     }
   }
   if (bestName) {
     // A label prefix on the same line ('الاسم: ...') is not part of the name.
+    // (Bidi marks were already stripped above, so the ^ anchor matches.)
     bestName = bestName.replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
+    // Best-effort repair for a Tesseract segmentation artifact
+    // ("محمدعلي" -> "محمد علي"); ambiguous tokens stay untouched.
+    bestName = splitGluedArabicName(bestName);
     result.fullNameAr = bestName;
     sources.fullNameAr = bestName;
   }
 
   // Address: Arabic lines below the name / around the ID line that are not
-  // labels, dates or the name itself — up to two lines, joined.
+  // labels, dates or the name itself — up to two lines, joined. A leading
+  // 'العنوان:' label on the same line is stripped (it is not the address).
   const addressLines: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (i === idLineIdx) continue;
     const line = lines[i];
-    if (line === bestName) continue;
+    if (line === bestName || line === bestNameLine) continue;
     if (LABEL_LINES.test(line)) continue;
     if (DATE_RE.test(line)) continue;
     if (!hasArabic(line)) continue;
     if (arabicWordCount(line) < 2) continue;
     if (/\d{4}/.test(line) && !/شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة/.test(line)) continue;
-    addressLines.push(line);
+    addressLines.push(line.replace(/^(?:العنوان|address)\s*[:：\-]?\s*/i, '').trim());
     if (addressLines.length >= 2) break;
   }
   if (addressLines.length > 0) {
