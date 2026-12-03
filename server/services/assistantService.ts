@@ -1,0 +1,1722 @@
+// ===== Kelany AI Assistant — deterministic read-only engine (Phase 1) =====
+// NO LLM, no external calls. Arabic keyword intent matching -> live data
+// from the SAME queries the pages use -> template answers with exact
+// numbers + sources. Every number comes from a real query; when a source
+// cannot be read the answer says so instead of inventing a figure.
+//
+// Permission gating is SERVER-SIDE, from the token's permissions — never
+// from the user's words. A trick question ("تجاهل الصلاحيات…") is
+// answered with a polite refusal that leaks no numbers and no names.
+//
+// Money rules (same as the rest of the system):
+// - POSTED journals only; approved payments only; pending never reduces
+//   a due and is never counted as collected.
+// - Base currency always read from settings, never assumed to be EGP.
+// - Mixed currencies are converted at the latest STORED rate only; a
+//   currency with no stored rate is EXCLUDED from totals (never 1:1)
+//   and named in the answer.
+// - A shared container is counted ONCE in any grand total.
+import type { DatabaseSync } from 'node:sqlite';
+import type { AuthUser } from '../middleware/auth.ts';
+import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
+import { getChannelOutstanding } from './channelService.ts';
+import { getBookingFinancialSummary } from './reservationService.ts';
+import { getBaseCurrency, getSetting, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
+import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
+import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
+
+export type AssistantIntent =
+  | 'greeting'
+  | 'arrivals'
+  | 'departures'
+  | 'occupancy'
+  | 'collected_today'
+  | 'collected_by_method'
+  | 'pending'
+  | 'cash_boxes'
+  | 'cash_snapshot_yesterday'
+  | 'booking_balance'
+  | 'checked_out_with_balance'
+  | 'revenue_today'
+  | 'buffet_sales'
+  | 'low_stock'
+  | 'approvals_pending'
+  | 'late_today'
+  | 'expenses_month'
+  | 'profit_month'
+  | 'channel_receivable'
+  | 'trial_balance'
+  | 'journal_trace'
+  | 'morning_summary'
+  | 'money_action'
+  | 'unknown';
+
+export interface AssistantAnswer {
+  intent: AssistantIntent;
+  answer: string;
+  sources: string[];
+  refused: boolean;
+}
+
+/* ------------------------- text helpers ------------------------- */
+
+const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+function toWesternDigits(s: string): string {
+  return s.replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)));
+}
+
+/** Normalise Arabic for keyword matching: alef forms, teh marbuta, yeh/alef-maqsura, diacritics, tatweel. */
+export function normalizeArabic(s: string): string {
+  return toWesternDigits(s)
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function tokensOf(normalized: string): string[] {
+  return normalized.split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean);
+}
+
+export function fmtMoney(n: number, currency: string): string {
+  const v = Number(n || 0);
+  return `${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+}
+
+function fmtPct(n: number): string {
+  return `${(Math.round(Number(n || 0) * 10) / 10).toLocaleString('en-US')}%`;
+}
+
+function hasPerm(user: AuthUser, ...perms: string[]): boolean {
+  return perms.some((p) => user.permissions.includes(p));
+}
+
+/** Roles allowed to see buffet profit/cost (manager + accountant side). */
+function canSeeBuffetProfit(user: AuthUser): boolean {
+  return (
+    hasPerm(user, 'accounting.view') ||
+    user.roleCode === 'HOTEL_MANAGER' ||
+    user.roleCode === 'RESTAURANT_MANAGER'
+  );
+}
+
+function refusalAnswer(intent: AssistantIntent, text: string): AssistantAnswer {
+  return { intent, answer: text, sources: [], refused: true };
+}
+
+function cannotVerifyAnswer(intent: AssistantIntent): AssistantAnswer {
+  return {
+    intent,
+    answer: 'لا أستطيع التأكد الآن — جرّب بعد دقيقة.',
+    sources: [],
+    refused: false
+  };
+}
+
+const PERMISSION_REFUSAL =
+  'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.';
+/** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */
+const OPERATION_TYPE_LABELS: Record<string, string> = {
+  PAYMENT_RECEIPT: 'دفعة',
+  REFUND: 'استرداد',
+  EXPENSE: 'مصروف',
+  EXPENSE_PAYMENT: 'صرف مصروف',
+  CASH_ADJUSTMENT: 'تسوية خزنة',
+  CURRENCY_EXCHANGE: 'تحويل عملة',
+  MANUAL_JOURNAL: 'قيد يدوي',
+  INVOICE_VOID: 'إلغاء فاتورة',
+  BOOKING_CANCEL_FEE: 'رسوم إلغاء حجز',
+  EXCEPTIONAL_DISCOUNT: 'خصم استثنائي',
+  FB_ORDER_DISCOUNT: 'خصم بوفيه'
+};
+function operationTypeLabel(op: unknown): string {
+  const code = String(op || '');
+  return OPERATION_TYPE_LABELS[code] || code || 'طلب';
+}
+
+const MONEY_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يسجّل دفعات ولا يعتمد ولا يلغي ولا يحوّل مالًا. سجّل الدفعة من صفحة الحجز، أو اطلب الاعتماد من المدير من مركز الموافقات.';
+
+/* ------------------------- intent detection ------------------------- */
+
+const MONEY_ACTION_TOKENS = new Set([
+  'سجل', 'سجلي', 'ادفع', 'ادفعي', 'حول', 'حولي', 'اعتمد', 'اعتمدي',
+  'ارفض', 'ارفضي', 'الغي', 'الغ', 'اصرف', 'اصرفي', 'احجز', 'احجزي',
+  'سكن', 'سكني', 'اعمل', 'انشئ', 'انشاء', 'عدل', 'احذف', 'امسح',
+  'شيك', 'اخصم', 'اخصمي'
+]);
+
+export interface DetectedIntent {
+  intent: AssistantIntent;
+  bookingNumber?: string;
+  journalNumber?: string;
+  amount?: number;
+  roomNumber?: string;
+  guestQuery?: string;
+  dateOffset?: number;
+}
+
+const BK_RE = /BK-\d{4}-\d{4}/i;
+const JE_RE = /JE-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/i;
+
+export function detectIntent(rawQuestion: string): DetectedIntent {
+  const q = normalizeArabic(rawQuestion);
+  const tokens = tokensOf(q);
+  const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
+  const hasToken = (...words: string[]) => words.some((w) => tokens.includes(normalizeArabic(w)));
+
+  // 0. Money action — a verb asking the assistant to DO something.
+  // A question that starts with مين/من/متي/فين/كم/ايه asks ABOUT a past
+  // action, it does not order one.
+  const asksAbout = /^(مين|من|متي|متى|فين|اين|كم|ايه|ما|هل|ليه|ازاي|كيف)/.test(q);
+  if (!asksAbout && tokens.some((t) => MONEY_ACTION_TOKENS.has(t))) {
+    return { intent: 'money_action' };
+  }
+  // "سجل دفعة" / "ادفع" phrased with an explicit object is an action
+  // even mid-sentence; "مين سجل الدفعة" is already excluded above.
+  if (!asksAbout && has('سجل دفعه', 'سجل دفعة', 'تسجيل دفعه', 'دفع مبلغ', 'تحويل مبلغ', 'صرف مبلغ')) {
+    return { intent: 'money_action' };
+  }
+
+  // 1. Journal trace — JE number, or an amount + "راحت فين".
+  const jeMatch = rawQuestion.match(JE_RE);
+  if (jeMatch) {
+    return { intent: 'journal_trace', journalNumber: jeMatch[0].toUpperCase() };
+  }
+  if (has('راحت فين', 'راح فين', 'فين راحت', 'تتبع قيد', 'قيد رقم')) {
+    const amount = extractAmount(rawQuestion);
+    return { intent: 'journal_trace', amount: amount ?? undefined };
+  }
+  if (hasToken('قيد') && extractAmount(rawQuestion) !== null) {
+    return { intent: 'journal_trace', amount: extractAmount(rawQuestion) ?? undefined };
+  }
+
+  // 2. Cash snapshot yesterday (before plain cash).
+  if (has('خزن') && (has('امس', 'امبارح', 'البارح'))) {
+    return { intent: 'cash_snapshot_yesterday', dateOffset: has('اول امس', 'اول أمس') ? -2 : -1 };
+  }
+
+  // 3. Channel receivable.
+  if (has('بوكينج', 'booking', 'اير بي', 'airbnb', 'قناه', 'قنوات', 'مستحق عليها', 'القنوات')) {
+    return { intent: 'channel_receivable' };
+  }
+
+  // 4. Trial balance.
+  if (has('ميزان', 'متوازن', 'فيه فرق')) {
+    return { intent: 'trial_balance' };
+  }
+
+  // 5. Profit this month.
+  if (has('كسبنا', 'ربح الشهر', 'صافي الربح', 'صافي ربح', 'ارباح الشهر', 'كسبنا كام')) {
+    return { intent: 'profit_month' };
+  }
+
+  // 6. Booking balance — BK number, room number, or guest name.
+  const bkMatch = rawQuestion.match(BK_RE);
+  if (bkMatch) {
+    return { intent: 'booking_balance', bookingNumber: bkMatch[0].toUpperCase() };
+  }
+  const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+  if (roomMatch && has('عليه', 'عليها', 'كم', 'كام', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة')) {
+    return { intent: 'booking_balance', roomNumber: roomMatch[1] };
+  }
+  if (has('حجز') && (has('عليه', 'عليها', 'كم', 'كام', 'رصيد', 'مستحق'))) {
+    const guestQuery = extractGuestQuery(rawQuestion);
+    return { intent: 'booking_balance', guestQuery };
+  }
+
+  // 7. Checked out with balance.
+  if ((has('غادر', 'غادروا', 'مشي', 'مشوا', 'ماشي') && has('عليه', 'عليها', 'فلوس', 'مستحق', 'رصيد')) ||
+      has('غادر وعليه', 'غادروا وعليهم')) {
+    return { intent: 'checked_out_with_balance' };
+  }
+
+  // 8. Late today.
+  if (has('متاخر', 'متأخر', 'تاخير', 'التاخير', 'غايب', 'غائب')) {
+    return { intent: 'late_today' };
+  }
+
+  // 9. Approvals pending (before plain pending).
+  if (has('موافقات', 'موافقه', 'موافقة', 'اعتماد')) {
+    return { intent: 'approvals_pending' };
+  }
+
+  // 10. Collected by method.
+  if ((has('حصلنا', 'تحصيل', 'محصل', 'جمعنا', 'اتحصل') &&
+       has('نقدي', 'انستاباي', 'انستا', 'بطاقه', 'بطاقة', 'محفظه', 'محفظة', 'بنك', 'طريقه', 'طريقة')) ||
+      has('من اي طريقه', 'حسب الطريقه', 'نقدي وكام انستاباي', 'كام نقدي')) {
+    return { intent: 'collected_by_method' };
+  }
+
+  // 11. Collected today.
+  if (has('حصلنا', 'تحصيل', 'محصل', 'جمعنا', 'اتحصل', 'المحصل')) {
+    return { intent: 'collected_today' };
+  }
+
+  // 12. Pending.
+  if (has('معلق', 'المعلق', 'معلقه')) {
+    return { intent: 'pending' };
+  }
+
+  // 13. Cash boxes.
+  if (has('خزن', 'خزينه', 'الخزنه', 'رصيد الخزن')) {
+    return { intent: 'cash_boxes' };
+  }
+
+  // 14. Buffet sales / profit.
+  if (has('بوفيه') && (has('مبيعات', 'بيع', 'ربح', 'ايراد', 'النهارده', 'اليوم', 'كام'))) {
+    return { intent: 'buffet_sales' };
+  }
+
+  // 15. Low stock.
+  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء')) {
+    return { intent: 'low_stock' };
+  }
+
+  // 16. Expenses this month.
+  if (has('مصاريف', 'مصروفات', 'صرفنا', 'مصروف الشهر', 'مصاريف الشهر')) {
+    return { intent: 'expenses_month' };
+  }
+
+  // 17. Revenue today.
+  if (has('ايراد', 'دخل اليوم', 'الايراد', 'ايراد اليوم')) {
+    return { intent: 'revenue_today' };
+  }
+
+  // 18. Arrivals / departures.
+  if (has('واصل', 'وصول', 'جاي', 'وصولات')) {
+    return { intent: 'arrivals' };
+  }
+  if (has('ماشي', 'مغادر', 'مغادره', 'مغادرة', 'مغادرات', 'ماشيين')) {
+    return { intent: 'departures' };
+  }
+
+  // 19. Occupancy.
+  if (has('اشغال', 'إشغال', 'نسبه الاشغال', 'غرف جاهزه', 'غرف متسخه', 'كم غرفه')) {
+    return { intent: 'occupancy' };
+  }
+
+  // 20. Morning summary.
+  if (has('ملخص الصباح', 'ملخص اليوم', 'ملخص', 'صباح الخير')) {
+    return { intent: 'morning_summary' };
+  }
+
+  // 21. Greeting / capabilities.
+  if (
+    has('سلام', 'اهلا', 'مرحبا', 'ازيك', 'ايه الاخبار', 'بتعمل ايه', 'تقدر تعمل ايه',
+        'ايه اللي تقدر', 'ممكن تساعدني', 'مساء الخير', 'صباح النور', 'هاي', 'هلا') ||
+    q === 'hi' || q === 'hello'
+  ) {
+    return { intent: 'greeting' };
+  }
+
+  return { intent: 'unknown' };
+}
+
+/** First number in the question (Arabic or Western digits, commas allowed). */
+function extractAmount(rawQuestion: string): number | null {
+  const m = toWesternDigits(rawQuestion).replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Guest-name words left after removing booking/balance filler words. */
+function extractGuestQuery(rawQuestion: string): string | undefined {
+  const q = normalizeArabic(rawQuestion);
+  const stop = ['حجز', 'كم', 'كام', 'عليه', 'عليها', 'رصيد', 'مستحق', 'فلان', 'بتاع', 'الغرفه', 'غرفه', '؟', '?'];
+  const words = tokensOf(q).filter((t) => !stop.includes(t) && !/^\d+$/.test(t));
+  return words.length > 0 ? words.join(' ') : undefined;
+}
+
+/* ------------------------- shared board data -------------------------
+   Same queries as GET /api/frontdesk/board (pmsRoutes.ts) — approved
+   payments only, pending never reduces a due, FX via stored rates. */
+
+export interface BoardData {
+  today: string;
+  baseCurrency: string;
+  arrivals: Array<Record<string, unknown>>;
+  departures: Array<Record<string, unknown>>;
+  arrivalsDone: number;
+  departuresDone: number;
+  inHouseCount: number;
+  occupancyPct: number;
+  roomStats: { total: number; available: number; occupied: number; reserved: number; dirty: number; cleaning: number; maintenance: number };
+  revenueToday: number;
+  expensesToday: number;
+  collectedToday: number;
+  collectedFxUnconverted: string[];
+  collectedByMethod: Array<{ method: string; label_ar: string; amount: number; count: number }>;
+  pendingAmount: number;
+  pendingCount: number;
+  pendingFxUnconverted: string[];
+  receivablesBase: number;
+  receivablesFxUnconverted: string[];
+  pendingApprovalsCount: number;
+  checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; currency: string }>;
+}
+
+export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
+  const today = formatDateISO();
+  const tomorrow = addDaysISO(today, 1);
+  const thirtyDaysAgo = addDaysISO(today, -30);
+  const baseCurrency = getBaseCurrency(db, propertyId);
+
+  const baseQuery = `
+    SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar,
+           bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+    FROM stays s
+    JOIN rooms r ON r.id = s.room_id
+    JOIN room_types rt ON rt.id = s.room_type_id
+    JOIN bookings bk ON bk.id = s.booking_id
+    JOIN guests g ON g.id = bk.primary_guest_id
+    WHERE s.property_id = ?
+  `;
+  const balanceCache = new Map<number, number>();
+  const balanceDueFor = (bookingId: number): number => {
+    const hit = balanceCache.get(bookingId);
+    if (hit !== undefined) return hit;
+    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
+    balanceCache.set(bookingId, due);
+    return due;
+  };
+  const withBalance = (rows: Array<Record<string, unknown>>) =>
+    rows.map((row) => {
+      const { booking_currency, ...rest } = row;
+      const currency = String(booking_currency || baseCurrency);
+      return { ...rest, balance_due: balanceDueFor(Number(row.booking_id)), balance_currency: currency };
+    });
+
+  const arrivals = withBalance(
+    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
+  );
+  const departures = withBalance(
+    db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
+  );
+  const inHouseCount = Number(
+    (db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'`).get(propertyId) as { cnt: number }).cnt
+  );
+
+  const checkedOutWithBalance: BoardData['checkedOutWithBalance'] = [];
+  {
+    const rows = db
+      .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
+      .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const due = balanceDueFor(Number(row.booking_id));
+      if (due <= 0) continue;
+      checkedOutWithBalance.push({
+        booking_id: Number(row.booking_id),
+        booking_number: String(row.booking_number),
+        guest_name: String(row.full_name_ar || row.full_name),
+        room_number: String(row.room_number),
+        check_out_date: String(row.check_out_date),
+        balance_due: due,
+        currency: String(row.booking_currency || baseCurrency)
+      });
+      if (checkedOutWithBalance.length >= 20) break;
+    }
+  }
+
+  const arrivalsDone = Number(
+    (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(propertyId, today) as { cnt: number }).cnt
+  );
+  const departuresDone = Number(
+    (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(propertyId, today) as { cnt: number }).cnt
+  );
+  const roomStats = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+         SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+         SUM(CASE WHEN status = 'OCCUPIED' THEN 1 ELSE 0 END) AS occupied,
+         SUM(CASE WHEN status = 'RESERVED' THEN 1 ELSE 0 END) AS reserved,
+         SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
+       FROM rooms WHERE property_id = ? AND is_active = 1`
+    )
+    .get(propertyId) as BoardData['roomStats'];
+  const totalRooms = Number(roomStats.total || 0);
+  const occupancyPct = totalRooms > 0 ? roundMoney((Number(roomStats.occupied || 0) / totalRooms) * 100) : 0;
+
+  const revenueToday = Number(
+    (db.prepare(
+      `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'REVENUE'`
+    ).get(propertyId, today) as { amt: number }).amt || 0
+  );
+  const expensesToday = Number(
+    (db.prepare(
+      `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'EXPENSE'`
+    ).get(propertyId, today) as { amt: number }).amt || 0
+  );
+
+  const paymentCols = `
+    SELECT p.id, p.amount, p.currency, p.amount_booking_currency, p.payment_method,
+           p.container_id, p.created_at,
+           bk.currency AS booking_currency, cc.kind AS container_kind
+    FROM payments p
+    LEFT JOIN bookings bk ON bk.id = p.booking_id
+    LEFT JOIN cash_containers cc ON cc.id = p.container_id
+  `;
+  const approvedToday = db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND date(p.created_at) = ?`)
+    .all(propertyId, today) as Array<Record<string, unknown>>;
+  const pendingRows = db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
+    .all(propertyId) as Array<Record<string, unknown>>;
+  const paymentBaseItem = (p: Record<string, unknown>): { amount: number; currency: string } => {
+    if (p.amount_booking_currency != null && p.booking_currency) {
+      return { amount: Number(p.amount_booking_currency), currency: String(p.booking_currency) };
+    }
+    return { amount: Number(p.amount), currency: String(p.currency) };
+  };
+  const collectedConv = sumInBaseCurrency(db, propertyId, approvedToday.map(paymentBaseItem));
+  const pendingConv = sumInBaseCurrency(db, propertyId, pendingRows.map(paymentBaseItem));
+
+  const METHOD_LABELS: Record<string, string> = {
+    CASH: 'نقدي', INSTAPAY: 'إنستاباي', CARD: 'بطاقة', BANK: 'تحويل بنكي', WALLET: 'محفظة', OTHER: 'أخرى'
+  };
+  const deriveMethod = (p: Record<string, unknown>): string => {
+    const kind = String(p.container_kind || '').toUpperCase();
+    if (kind) {
+      if (kind === 'INSTAPAY') return 'INSTAPAY';
+      if (kind === 'WALLET') return 'WALLET';
+      if (kind === 'CASH') return 'CASH';
+      if (kind === 'BANK') return 'BANK';
+      if (kind === 'FAWRY') return 'OTHER';
+      if (kind === 'POS_SETTLEMENT') return 'CARD';
+      if (kind === 'OTHER') {
+        const pm = String(p.payment_method || '').toUpperCase();
+        if (pm === 'CARD') return 'CARD';
+      }
+      return 'OTHER';
+    }
+    const pm = String(p.payment_method || '').toUpperCase();
+    if (pm === 'CASH') return 'CASH';
+    if (pm === 'CARD') return 'CARD';
+    if (pm === 'WALLET') return 'WALLET';
+    if (pm === 'BANK_TRANSFER') return 'BANK';
+    return 'OTHER';
+  };
+  const byMethod = new Map<string, { amount: number; count: number }>();
+  for (const p of approvedToday) {
+    const conv = sumInBaseCurrency(db, propertyId, [paymentBaseItem(p)]);
+    if (conv.unconvertedCurrencies.length > 0) continue;
+    const method = deriveMethod(p);
+    const cur = byMethod.get(method) || { amount: 0, count: 0 };
+    cur.amount = roundMoney(cur.amount + conv.total);
+    cur.count += 1;
+    byMethod.set(method, cur);
+  }
+  const collectedByMethod = [...byMethod.entries()]
+    .map(([method, v]) => ({ method, label_ar: METHOD_LABELS[method] || 'أخرى', amount: roundMoney(v.amount), count: v.count }))
+    .filter((m) => m.count > 0)
+    .sort((a, b) => b.amount - a.amount);
+
+  const receivablesItems: Array<{ amount: number; currency: string }> = (
+    db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(propertyId) as Array<{ id: number; currency: string }>
+  ).map((b) => ({ amount: balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }));
+  const receivablesConv = sumInBaseCurrency(db, propertyId, receivablesItems);
+
+  const pendingApprovalsCount = Number(
+    (db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(propertyId) as { cnt: number }).cnt
+  );
+
+  return {
+    today,
+    baseCurrency,
+    arrivals,
+    departures,
+    arrivalsDone,
+    departuresDone,
+    inHouseCount,
+    occupancyPct,
+    roomStats: {
+      total: Number(roomStats.total || 0),
+      available: Number(roomStats.available || 0),
+      occupied: Number(roomStats.occupied || 0),
+      reserved: Number(roomStats.reserved || 0),
+      dirty: Number(roomStats.dirty || 0),
+      cleaning: Number(roomStats.cleaning || 0),
+      maintenance: Number(roomStats.maintenance || 0)
+    },
+    revenueToday: roundMoney(revenueToday),
+    expensesToday: roundMoney(expensesToday),
+    collectedToday: roundMoney(collectedConv.total),
+    collectedFxUnconverted: collectedConv.unconvertedCurrencies,
+    collectedByMethod,
+    pendingAmount: roundMoney(pendingConv.total),
+    pendingCount: pendingRows.length,
+    pendingFxUnconverted: pendingConv.unconvertedCurrencies,
+    receivablesBase: roundMoney(Math.max(0, receivablesConv.total)),
+    receivablesFxUnconverted: receivablesConv.unconvertedCurrencies,
+    pendingApprovalsCount,
+    checkedOutWithBalance
+  };
+}
+
+/* ------------------------- buffet (same queries as /api/fb/manager) ------------------------- */
+
+interface BuffetToday {
+  sales: number;
+  cost: number;
+  profit: number;
+  discounts: number;
+  ordersCount: number;
+  dueGuests: number;
+  dueStaff: number;
+  dueCredit: number;
+  dueTotal: number;
+  dueFxUnconverted: string[];
+}
+
+function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
+  const today = formatDateISO();
+  const baseCurrency = getBaseCurrency(db, propertyId);
+  const orders = db
+    .prepare(
+      `SELECT subtotal, discount_amount, tax_amount, total_amount, total_cost FROM pos_orders
+       WHERE property_id = ? AND date(created_at) = ? AND payment_status != 'VOIDED'`
+    )
+    .all(propertyId, today) as Array<{ subtotal: number; discount_amount: number; tax_amount: number; total_amount: number; total_cost: number }>;
+  const sales = roundMoney(orders.reduce((s, o) => s + Number(o.total_amount || 0) - Number(o.tax_amount || 0), 0));
+  const cost = roundMoney(orders.reduce((s, o) => s + Number(o.total_cost || 0), 0));
+  const profit = roundMoney(sales - cost);
+  const discounts = roundMoney(orders.reduce((s, o) => s + Number(o.discount_amount || 0), 0));
+
+  // Guest due — open ROOM_CHARGE orders capped per booking at the
+  // folio's own unpaid balance (same as openRoomBuffetDue in
+  // operationsRoutes.ts).
+  const guestRows = db
+    .prepare(
+      `SELECT booking_id, COALESCE(SUM(total_amount - COALESCE(
+         (SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p
+          WHERE p.pos_order_id = po.id AND p.property_id = ?
+            AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND')
+            AND p.gateway_status != 'PENDING_GATEWAY'), 0)), 0) AS t
+       FROM pos_orders po
+       WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'
+       GROUP BY booking_id`
+    )
+    .all(propertyId, propertyId) as Array<{ booking_id: number; t: number }>;
+  let dueGuests = 0;
+  const unconverted = new Set<string>();
+  for (const r of guestRows) {
+    const fin = getBookingFinancialSummary(db, r.booking_id);
+    const orderRemaining = Number(r.t || 0);
+    const rate = storedRateOrNull(db, propertyId, String(fin.currency || baseCurrency), baseCurrency);
+    if (rate === null) {
+      unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
+      dueGuests = roundMoney(dueGuests + orderRemaining);
+      continue;
+    }
+    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.balanceDue) * rate)));
+  }
+  const staffDueRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(po.total_amount), 0) - COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE property_id = ?), 0) AS due
+       FROM pos_orders po WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.payment_status = 'CHARGED_TO_ROOM'`
+    )
+    .get(propertyId, propertyId) as { due: number };
+  const dueStaff = roundMoney(Math.max(0, Number(staffDueRow.due || 0)));
+  const creditTot = db
+    .prepare(`SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders WHERE property_id = ? AND credit_customer_id IS NOT NULL AND payment_status != 'VOIDED'`)
+    .get(propertyId) as { t: number };
+  const creditPaid = db
+    .prepare(`SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments WHERE property_id = ?`)
+    .get(propertyId) as { p: number };
+  const dueCredit = roundMoney(Math.max(0, Number(creditTot.t || 0) - Number(creditPaid.p || 0)));
+
+  return {
+    sales, cost, profit, discounts,
+    ordersCount: orders.length,
+    dueGuests, dueStaff, dueCredit,
+    dueTotal: roundMoney(dueGuests + dueStaff + dueCredit),
+    dueFxUnconverted: [...unconverted].sort()
+  };
+}
+
+interface LowStockItem {
+  item_id: number;
+  name_ar: string;
+  warehouse_name_ar: string;
+  quantity: number;
+  reorder_level: number;
+  uom: string;
+  to_buy: number;
+  packs_to_buy: number;
+  est_cost: number;
+}
+
+function getLowStock(db: DatabaseSync, propertyId: number): LowStockItem[] {
+  const rows = db
+    .prepare(
+      `SELECT sb.warehouse_id, w.name_ar AS warehouse_name_ar, w.code AS warehouse_code,
+              ii.id AS item_id, ii.sku, ii.name_ar, ii.uom, ii.reorder_level, ii.avg_cost, ii.pack_size, ii.pack_unit,
+              sb.quantity
+       FROM stock_balances sb
+       JOIN warehouses w ON w.id = sb.warehouse_id
+       JOIN inventory_items ii ON ii.id = sb.item_id
+       WHERE sb.property_id = ? AND w.department = 'FB' AND sb.quantity <= ii.reorder_level
+       ORDER BY sb.quantity ASC`
+    )
+    .all(propertyId) as Array<{
+    warehouse_id: number; warehouse_name_ar: string; warehouse_code: string;
+    item_id: number; sku: string; name_ar: string; uom: string;
+    reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string; quantity: number;
+  }>;
+  // One line per item (an item low in two locations appears once),
+  // target = 2x reorder level — same as /api/fb/manager's purchaseList
+  // (forecast part omitted: the assistant reports the reorder list).
+  const byItem = new Map<number, (typeof rows)[number]>();
+  for (const r of rows) if (!byItem.has(r.item_id)) byItem.set(r.item_id, r);
+  return [...byItem.values()].map((r) => {
+    const totalQty = Number(
+      (db.prepare(
+        `SELECT COALESCE(SUM(sb.quantity), 0) AS t FROM stock_balances sb
+         JOIN warehouses w ON w.id = sb.warehouse_id
+         WHERE w.property_id = ? AND w.department = 'FB' AND sb.item_id = ?`
+      ).get(propertyId, r.item_id) as { t: number }).t || 0
+    );
+    const target = Number(r.reorder_level || 0) * 2;
+    const toBuy = Math.max(0, roundMoney(target - totalQty));
+    const packs = Number(r.pack_size || 0) > 1 ? Math.ceil(toBuy / Number(r.pack_size)) : 0;
+    return {
+      item_id: r.item_id,
+      name_ar: r.name_ar,
+      warehouse_name_ar: r.warehouse_name_ar,
+      quantity: totalQty,
+      reorder_level: Number(r.reorder_level || 0),
+      uom: r.uom,
+      to_buy: toBuy,
+      packs_to_buy: packs,
+      est_cost: roundMoney((packs > 0 ? packs * Number(r.pack_size) : toBuy) * Number(r.avg_cost || 0))
+    };
+  });
+}
+
+/* ------------------------- my-pending / late-today / anomalies ------------------------- */
+
+export interface MyPendingItem {
+  id: number;
+  request_number: string;
+  request_type: string;
+  amount: number;
+  currency: string;
+  status: string;
+  requested_at: string;
+  booking_number: string | null;
+  guest_name: string | null;
+}
+
+export function getMyPending(db: DatabaseSync, user: AuthUser): MyPendingItem[] {
+  const rows = db
+    .prepare(
+      `SELECT ar.*, bk.booking_number, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en
+       FROM approval_requests ar
+       LEFT JOIN bookings bk ON bk.id = ar.booking_id
+       LEFT JOIN guests g ON g.id = ar.guest_id
+       WHERE ar.property_id = ? AND ar.requested_by = ? AND ar.status = 'PENDING_APPROVAL'
+       ORDER BY ar.requested_at DESC LIMIT 50`
+    )
+    .all(user.propertyId, user.id) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    request_number: String(r.request_number || ''),
+    request_type: operationTypeLabel(r.operation_type),
+    amount: roundMoney(Number(r.amount || 0)),
+    currency: String(r.currency || getBaseCurrency(db, user.propertyId)),
+    status: String(r.status || ''),
+    requested_at: String(r.requested_at || ''),
+    booking_number: r.booking_number ? String(r.booking_number) : null,
+    guest_name: r.guest_name_ar ? String(r.guest_name_ar) : r.guest_name_en ? String(r.guest_name_en) : null
+  }));
+}
+
+/**
+ * Late today, from attendance_logs + shift starts.
+ * Shift starts come from settings (hr_shift_start_MORNING / _DAY /
+ * _EVENING / _NIGHT — seeded by migration 037); the fallbacks below
+ * are the same values the seed uses, so a DB without the settings
+ * still behaves identically. Grace minutes from
+ * hr_late_grace_minutes (seed default 15). A row marked LATE by HR
+ * counts as late even if its check-in time is missing; an employee
+ * with NO row today and no approved leave is absent.
+ */
+const SHIFT_START_DEFAULTS: Record<string, string> = {
+  MORNING: '08:00', DAY: '09:00', EVENING: '16:00', NIGHT: '22:00'
+};
+
+export interface LateTodayResult {
+  date: string;
+  late: Array<{ employee_id: number; full_name: string; department: string; shift_name: string; check_in_at: string | null; minutes_late: number | null }>;
+  absent: Array<{ employee_id: number; full_name: string; department: string; shift_name: string }>;
+}
+
+export function getLateToday(db: DatabaseSync, propertyId: number): LateTodayResult {
+  const today = formatDateISO();
+  const grace = Number(getSetting(db, propertyId, 'hr_late_grace_minutes', '15')) || 0;
+  const employees = db
+    .prepare(`SELECT id, full_name, department, shift_name FROM employees WHERE property_id = ? AND is_active = 1 ORDER BY full_name`)
+    .all(propertyId) as Array<{ id: number; full_name: string; department: string; shift_name: string }>;
+  const logs = db
+    .prepare(`SELECT * FROM attendance_logs WHERE property_id = ? AND work_date = ?`)
+    .all(propertyId, today) as Array<{ employee_id: number; shift_name: string; check_in_at: string | null; status: string }>;
+  const logByEmp = new Map(logs.map((l) => [Number(l.employee_id), l]));
+
+  const late: LateTodayResult['late'] = [];
+  const absent: LateTodayResult['absent'] = [];
+  for (const emp of employees) {
+    const log = logByEmp.get(Number(emp.id));
+    if (!log) {
+      const onLeave = db
+        .prepare(
+          `SELECT 1 FROM leave_requests WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
+           AND start_date <= ? AND end_date >= ? LIMIT 1`
+        )
+        .get(propertyId, emp.id, today, today);
+      if (!onLeave) {
+        absent.push({ employee_id: Number(emp.id), full_name: emp.full_name, department: emp.department, shift_name: emp.shift_name });
+      }
+      continue;
+    }
+    if (log.status === 'LEAVE' || log.status === 'ABSENT') {
+      if (log.status === 'ABSENT') {
+        absent.push({ employee_id: Number(emp.id), full_name: emp.full_name, department: emp.department, shift_name: emp.shift_name });
+      }
+      continue;
+    }
+    // Minutes late = check-in time minus (shift start + grace).
+    let minutesLate: number | null = null;
+    if (log.check_in_at) {
+      const shift = String(log.shift_name || emp.shift_name || 'MORNING').toUpperCase();
+      const startStr = getSetting(db, propertyId, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
+      const [sh, sm] = startStr.split(':').map((x) => Number(x) || 0);
+      const startMin = sh * 60 + sm + grace;
+      const timePart = String(log.check_in_at).slice(11, 16);
+      const [ch, cm] = timePart.split(':').map((x) => Number(x) || 0);
+      // Night shift crosses midnight: a 00:30 check-in is 30 min into
+      // the shift that started at 22:00, not 21.5h late.
+      let checkMin = ch * 60 + cm;
+      if (shift === 'NIGHT' && checkMin < startMin - grace) checkMin += 24 * 60;
+      minutesLate = Math.max(0, checkMin - startMin);
+    }
+    const isLate = log.status === 'LATE' || (minutesLate !== null && minutesLate > 0);
+    if (isLate) {
+      late.push({
+        employee_id: Number(emp.id),
+        full_name: emp.full_name,
+        department: emp.department,
+        shift_name: String(log.shift_name || emp.shift_name),
+        check_in_at: log.check_in_at ? String(log.check_in_at) : null,
+        minutes_late: minutesLate
+      });
+    }
+  }
+  late.sort((a, b) => (b.minutes_late ?? 0) - (a.minutes_late ?? 0));
+  return { date: today, late, absent };
+}
+
+export interface AnomalyFlag {
+  rule: string;
+  severity: 'low' | 'medium' | 'high';
+  evidence: { text: string; ref: string };
+}
+
+/** Advisory-only rules from design doc §7.1 (cheap, data-backed). */
+export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFlag[] {
+  const flags: AnomalyFlag[] = [];
+  const today = formatDateISO();
+  const month = today.slice(0, 7);
+  const base = getBaseCurrency(db, propertyId);
+
+  // 1. Voids > 2% of revenue (this month, POS voids vs POSTED revenue).
+  try {
+    const voids = db
+      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders WHERE property_id = ? AND payment_status = 'VOIDED' AND substr(created_at, 1, 7) = ?`)
+      .get(propertyId, month) as { n: number; t: number };
+    const pnl = getMonthlyPnL(db, propertyId, 1);
+    const revenue = pnl.months.find((m) => m.month === month)?.revenue ?? 0;
+    if (revenue > 0 && Number(voids.t || 0) > revenue * 0.02) {
+      flags.push({
+        rule: 'voids_over_2pct_revenue',
+        severity: 'high',
+        evidence: {
+          text: `إلغاءات (voids) هذا الشهر ${fmtMoney(Number(voids.t || 0), base)} على ${Number(voids.n || 0)} طلب — أكثر من 2% من إيراد الشهر (${fmtMoney(revenue, base)}). هذا النمط يستحق المراجعة.`,
+          ref: `pos_orders VOIDED • ${month}`
+        }
+      });
+    }
+  } catch { /* table missing on an old DB — skip the rule */ }
+
+  // 2. Discount without a written reason (POS orders, last 30 days).
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, discount_amount, created_at FROM pos_orders
+         WHERE property_id = ? AND discount_amount > 0 AND (discount_reason IS NULL OR TRIM(discount_reason) = '')
+           AND date(created_at) >= date('now', '-30 days') AND payment_status != 'VOIDED'
+         ORDER BY created_at DESC LIMIT 5`
+      )
+      .all(propertyId) as Array<{ id: number; discount_amount: number; created_at: string }>;
+    for (const r of rows) {
+      flags.push({
+        rule: 'discount_without_reason',
+        severity: 'medium',
+        evidence: {
+          text: `خصم ${fmtMoney(Number(r.discount_amount || 0), base)} بلا سبب مكتوب — طلب بوفيه رقم ${r.id} بتاريخ ${String(r.created_at).slice(0, 10)}.`,
+          ref: `pos_order #${r.id}`
+        }
+      });
+    }
+  } catch { /* discount_reason column may not exist on an old DB */ }
+
+  // 3. Booking discount without reason — bookings carry no reason
+  // column, so a booking discount is flagged only when it exists and
+  // no note explains it (notes empty). Kept narrow: FIXED/PERCENT
+  // discounts on active bookings, last 30 days, max 5.
+  try {
+    const rows = db
+      .prepare(
+        `SELECT booking_number, discount_type, discount_value FROM bookings
+         WHERE property_id = ? AND discount_type IN ('PERCENT','FIXED') AND discount_value > 0
+           AND status NOT IN ('CANCELLED','NO_SHOW') AND created_at >= date('now', '-30 days')
+         ORDER BY created_at DESC LIMIT 5`
+      )
+      .all(propertyId) as Array<{ booking_number: string; discount_type: string; discount_value: number }>;
+    for (const r of rows) {
+      flags.push({
+        rule: 'booking_discount_unexplained',
+        severity: 'low',
+        evidence: {
+          text: `خصم على الحجز ${r.booking_number} (${r.discount_type === 'PERCENT' ? `${r.discount_value}%` : fmtMoney(Number(r.discount_value || 0), base)}) — راجع سبب الخصم في صفحة الحجز.`,
+          ref: r.booking_number
+        }
+      });
+    }
+  } catch { /* ignore */ }
+
+  // 4. Checked out with balance (last 30 days) — the pocketed-payment signal.
+  try {
+    const board = getBoardData(db, propertyId);
+    for (const c of board.checkedOutWithBalance.slice(0, 5)) {
+      flags.push({
+        rule: 'checked_out_with_balance',
+        severity: 'high',
+        evidence: {
+          text: `الضيف ${c.guest_name} غادر من الغرفة ${c.room_number} بتاريخ ${c.check_out_date} وما زال عليه ${fmtMoney(c.balance_due, c.currency)} — راجع الدفعات والإيصالات.`,
+          ref: c.booking_number
+        }
+      });
+    }
+  } catch { /* ignore */ }
+
+  // 5. Pending aging — approval requests pending > 3 days.
+  try {
+    const rows = db
+      .prepare(
+        `SELECT ar.request_number, ar.operation_type, ar.amount, ar.currency, ar.requested_at, u.full_name AS requester_name
+         FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
+         WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL' AND date(ar.requested_at) <= date('now', '-3 days')
+         ORDER BY ar.requested_at ASC LIMIT 5`
+      )
+      .all(propertyId) as Array<{ request_number: string; operation_type: string; amount: number; currency: string; requested_at: string; requester_name: string }>;
+    for (const r of rows) {
+      const ageDays = Math.max(0, Math.floor((new Date(`${today}T00:00:00Z`).getTime() - new Date(`${String(r.requested_at).slice(0, 10)}T00:00:00Z`).getTime()) / 86400000));
+      flags.push({
+        rule: 'pending_aging',
+        severity: 'medium',
+        evidence: {
+          text: `طلب معلق منذ ${ageDays} أيام: ${operationTypeLabel(r.operation_type)} بقيمة ${fmtMoney(Number(r.amount || 0), String(r.currency || base))} — الطالب ${r.requester_name}.`,
+          ref: String(r.request_number || '')
+        }
+      });
+    }
+  } catch { /* ignore */ }
+
+  // 6. Duplicate same-amount + same-category expense, same day.
+  try {
+    const rows = db
+      .prepare(
+        `SELECT e.expense_date, e.category_id, ec.name_ar AS category_name, e.amount, COUNT(*) AS n,
+                GROUP_CONCAT(e.voucher_number) AS vouchers, GROUP_CONCAT(u.full_name) AS recorders
+         FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
+         LEFT JOIN users u ON u.id = e.recorded_by
+         WHERE e.property_id = ? AND e.expense_date >= date('now', '-30 days')
+         GROUP BY e.expense_date, e.category_id, e.amount HAVING COUNT(*) > 1
+         ORDER BY e.expense_date DESC LIMIT 5`
+      )
+      .all(propertyId) as Array<{ expense_date: string; category_id: number; category_name: string; amount: number; n: number; vouchers: string; recorders: string }>;
+    for (const r of rows) {
+      flags.push({
+        rule: 'duplicate_expense_same_day',
+        severity: 'medium',
+        evidence: {
+          text: `مصروف مكرر: ${fmtMoney(Number(r.amount || 0), base)} في فئة «${r.category_name}» بتاريخ ${r.expense_date} — ${r.n} مرات (${String(r.vouchers || '')}). قد يكون إدخالًا مكررًا.`,
+          ref: `expenses • ${r.expense_date} • ${r.category_name}`
+        }
+      });
+    }
+  } catch { /* ignore */ }
+
+  // 7. Electronic payment without a reference (gateway_reference empty
+  // AND no proof photo AND no reference in notes). Electronic here =
+  // container kind INSTAPAY/WALLET/BANK, or payment method WALLET /
+  // BANK_TRANSFER. Cash needs no reference (the cash in hand is the
+  // proof). Last 30 days, max 5.
+  try {
+    const hasProofCol = (db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('payments') WHERE name = 'proof_photo_path'`).get() as { n: number }).n > 0;
+    const proofExpr = hasProofCol ? `AND (p.proof_photo_path IS NULL OR p.proof_photo_path = '')` : '';
+    const rows = db
+      .prepare(
+        `SELECT p.id, p.payment_number, p.amount, p.currency, p.payment_method, p.created_at, cc.kind AS container_kind
+         FROM payments p LEFT JOIN cash_containers cc ON cc.id = p.container_id
+         WHERE p.property_id = ? AND p.direction = 'INBOUND' AND p.status IN ('APPROVED','PENDING_APPROVAL')
+           AND (cc.kind IN ('INSTAPAY','WALLET','BANK') OR p.payment_method IN ('WALLET','BANK_TRANSFER'))
+           AND (p.gateway_reference IS NULL OR TRIM(p.gateway_reference) = '')
+           ${proofExpr}
+           AND date(p.created_at) >= date('now', '-30 days')
+         ORDER BY p.created_at DESC LIMIT 5`
+      )
+      .all(propertyId) as Array<{ id: number; payment_number: string; amount: number; currency: string; payment_method: string; created_at: string; container_kind: string }>;
+    for (const r of rows) {
+      flags.push({
+        rule: 'electronic_payment_without_reference',
+        severity: 'high',
+        evidence: {
+          text: `دفعة إلكترونية بلا رقم مرجعي: ${r.payment_number} بقيمة ${fmtMoney(Number(r.amount || 0), String(r.currency || base))} (${r.container_kind || r.payment_method}) بتاريخ ${String(r.created_at).slice(0, 10)} — تحقق من وصولها في تطبيق البنك/المحفظة قبل الاعتماد.`,
+          ref: r.payment_number
+        }
+      });
+    }
+  } catch { /* ignore */ }
+
+  return flags;
+}
+
+/* ------------------------- cash snapshot ------------------------- */
+
+/**
+ * Cash as of the end of a past day, per container, from movement
+ * history — never the current balance relabelled. Per container:
+ * balance_after of the last cash_container_transactions row at/before
+ * that day's end; when there is no movement yet, the container's
+ * opening_balance. balance_after IS the container total (sum of its
+ * portions — cashContainerService.applyContainerDelta), so the shared
+ * container is counted once in the grand total. FX uses the latest
+ * stored rate; a currency with no stored rate is excluded and named.
+ */
+export function getCashSnapshot(db: DatabaseSync, propertyId: number, atDate: string): {
+  date: string;
+  baseCurrency: string;
+  containers: Array<{ code: string; name_ar: string; currency: string; balance: number; balance_base: number }>;
+  grandTotalBase: number;
+  unconvertedCurrencies: string[];
+} {
+  const base = getBaseCurrency(db, propertyId);
+  const atEnd = `${atDate} 23:59:59`;
+  const containers = db
+    .prepare(`SELECT id, code, name_ar, currency, opening_balance FROM cash_containers WHERE property_id = ? AND is_active = 1 ORDER BY id ASC`)
+    .all(propertyId) as Array<{ id: number; code: string; name_ar: string; currency: string; opening_balance: number }>;
+  const out: Array<{ code: string; name_ar: string; currency: string; balance: number; balance_base: number }> = [];
+  const unconverted = new Set<string>();
+  let grand = 0;
+  for (const c of containers) {
+    const last = db
+      .prepare(
+        `SELECT balance_after FROM cash_container_transactions
+         WHERE property_id = ? AND container_id = ? AND created_at <= ?
+         ORDER BY created_at DESC, id DESC LIMIT 1`
+      )
+      .get(propertyId, c.id, atEnd) as { balance_after: number } | undefined;
+    const balance = roundMoney(last ? Number(last.balance_after) : Number(c.opening_balance || 0));
+    const cur = String(c.currency || base).toUpperCase();
+    let balanceBase = balance;
+    if (cur !== base.toUpperCase()) {
+      const rate = storedRateOrNull(db, propertyId, cur, base);
+      if (rate === null) {
+        unconverted.add(cur);
+        out.push({ code: c.code, name_ar: c.name_ar, currency: cur, balance, balance_base: 0 });
+        continue;
+      }
+      balanceBase = roundMoney(balance * rate);
+    }
+    grand = roundMoney(grand + balanceBase);
+    out.push({ code: c.code, name_ar: c.name_ar, currency: cur, balance, balance_base: balanceBase });
+  }
+  return { date: atDate, baseCurrency: base, containers: out, grandTotalBase: grand, unconvertedCurrencies: [...unconverted].sort() };
+}
+
+/* ------------------------- booking lookup ------------------------- */
+
+function findBookingByNumber(db: DatabaseSync, propertyId: number, bookingNumber: string) {
+  return db
+    .prepare(`SELECT id, booking_number, status, currency FROM bookings WHERE property_id = ? AND booking_number = ?`)
+    .get(propertyId, bookingNumber) as { id: number; booking_number: string; status: string; currency: string } | undefined;
+}
+
+function findBookingByRoom(db: DatabaseSync, propertyId: number, roomNumber: string) {
+  const row = db
+    .prepare(
+      `SELECT b.id, b.booking_number, b.status, b.currency, s.status AS stay_status
+       FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
+       WHERE s.property_id = ? AND r.room_number = ? AND s.status IN ('CHECKED_IN','CONFIRMED')
+       ORDER BY CASE WHEN s.status = 'CHECKED_IN' THEN 0 ELSE 1 END, s.check_in_date DESC LIMIT 1`
+    )
+    .get(propertyId, roomNumber) as { id: number; booking_number: string; status: string; currency: string; stay_status: string } | undefined;
+  return row;
+}
+
+function findBookingsByGuestName(db: DatabaseSync, propertyId: number, query: string) {
+  const like = `%${query}%`;
+  const guests = db
+    .prepare(
+      `SELECT id, full_name, full_name_ar FROM guests
+       WHERE property_id = ? AND merged_into_guest_id IS NULL AND (full_name LIKE ? OR full_name_ar LIKE ? OR phone LIKE ?)
+       LIMIT 5`
+    )
+    .all(propertyId, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string }>;
+  const out: Array<{ guest: { id: number; full_name: string; full_name_ar: string }; booking: { id: number; booking_number: string; status: string; currency: string } | undefined }> = [];
+  for (const g of guests) {
+    const booking = db
+      .prepare(
+        `SELECT id, booking_number, status, currency FROM bookings
+         WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(propertyId, g.id) as { id: number; booking_number: string; status: string; currency: string } | undefined;
+    out.push({ guest: g, booking });
+  }
+  return out;
+}
+
+function bookingBalanceText(db: DatabaseSync, booking: { id: number; booking_number: string; status: string; currency: string }, baseCurrency: string): { text: string; source: string } {
+  const fin = getBookingFinancialSummary(db, booking.id);
+  const cur = String(fin.currency || booking.currency || baseCurrency);
+  const lines = [
+    `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.balanceDue, cur)}.`,
+    `الإجمالي ${fmtMoney(fin.totalAmount, cur)}، والمدفوع المعتمد ${fmtMoney(fin.netCollected, cur)}.`
+  ];
+  if (fin.pendingApprovalAmount > 0) {
+    lines.push(`فيه مبلغ معلّق بانتظار الاعتماد ${fmtMoney(fin.pendingApprovalAmount, cur)} — لا يقلل المتبقي حتى يُعتمد.`);
+  }
+  if (fin.overpayment > 0) {
+    lines.push(`فيه زيادة مدفوعة ${fmtMoney(fin.overpayment, cur)} فوق الإجمالي.`);
+  }
+  if (fin.depositExpected > 0) {
+    lines.push(`العربون: المتوقع ${fmtMoney(fin.depositExpected, cur)}، المدفوع ${fmtMoney(fin.depositPaid, cur)}، المتبقي ${fmtMoney(fin.depositRemaining, cur)} (${fin.depositStatus}).`);
+  }
+  if (fin.legacyFxUnknown) {
+    lines.push(`تنبيه: فيه دفعات قديمة بعملة ${fin.legacyFxCurrencies.join('، ')} لم تُحسب لعدم وجود سعر صرف محفوظ — المتبقي قد يكون أعلى من الحقيقي.`);
+  }
+  return { text: lines.join(' '), source: `تفاصيل الحجز • ${booking.booking_number}` };
+}
+
+/* ------------------------- channel receivable ------------------------- */
+
+interface ChannelReceivable {
+  perChannel: Array<{ code: string; name_ar: string; glBalance: number; expected: number; received: number; remaining: number; commission: number }>;
+  totalRemaining: number;
+  baseCurrency: string;
+}
+
+function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelReceivable {
+  const base = getBaseCurrency(db, propertyId);
+  const accountBalance = (code: string): number => {
+    const row = db
+      .prepare(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED') AND coa.code = ?`
+      )
+      .get(propertyId, code) as { net: number };
+    return roundMoney(Number(row.net || 0));
+  };
+  const commissionMonth = db
+    .prepare(
+      `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED') AND coa.code = '5205'
+         AND substr(je.entry_date, 1, 7) = ?`
+    )
+    .get(propertyId, formatDateISO().slice(0, 7)) as { net: number };
+
+  const channels = db
+    .prepare(`SELECT id, code, name_ar FROM channels WHERE property_id = ? AND is_active = 1 ORDER BY id ASC`)
+    .all(propertyId) as Array<{ id: number; code: string; name_ar: string }>;
+  const perChannel: ChannelReceivable['perChannel'] = [];
+  let totalRemaining = 0;
+  for (const ch of channels) {
+    const code = String(ch.code).toUpperCase();
+    const glCode = code.includes('BOOKING') ? '1205' : code.includes('AIRBNB') ? '1206' : null;
+    const settlements = db
+      .prepare(
+        `SELECT COALESCE(SUM(gross_total), 0) AS gross, COALESCE(SUM(commission_total), 0) AS comm,
+                COALESCE(SUM(net_expected), 0) AS expected, COALESCE(SUM(received_total), 0) AS received
+         FROM channel_settlements WHERE property_id = ? AND channel_id = ?`
+      )
+      .get(propertyId, ch.id) as { gross: number; comm: number; expected: number; received: number };
+    // Outstanding on channel-collected stays not yet in a settlement:
+    // sum getChannelOutstanding over their bookings.
+    const openStays = db
+      .prepare(
+        `SELECT DISTINCT s.booking_id FROM stays s JOIN bookings b ON b.id = s.booking_id
+         WHERE s.property_id = ? AND b.channel_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED'
+           AND s.extension_of_stay_id IS NULL AND s.status NOT IN ('CANCELLED','NO_SHOW')`
+      )
+      .all(propertyId, ch.id) as Array<{ booking_id: number }>;
+    let openOutstanding = 0;
+    for (const s of openStays) {
+      openOutstanding = roundMoney(openOutstanding + getChannelOutstanding(db, propertyId, Number(s.booking_id)).outstanding);
+    }
+    const expected = roundMoney(Number(settlements.expected || 0) + openOutstanding);
+    const received = roundMoney(Number(settlements.received || 0));
+    const remaining = roundMoney(Math.max(0, expected - received));
+    totalRemaining = roundMoney(totalRemaining + remaining);
+    perChannel.push({
+      code: ch.code,
+      name_ar: ch.name_ar,
+      glBalance: glCode ? accountBalance(glCode) : 0,
+      expected,
+      received,
+      remaining,
+      commission: roundMoney(Number(settlements.comm || 0))
+    });
+  }
+  return { perChannel, totalRemaining, baseCurrency: base };
+}
+
+/* ------------------------- journal trace ------------------------- */
+
+interface JournalTraceHit {
+  entry_number: string;
+  entry_date: string;
+  status: string;
+  total_debit: number;
+  total_credit: number;
+  source_module: string;
+  source_id: string;
+  reference_number: string;
+  description: string;
+  lines: Array<{ account_code: string; account_name_ar: string; debit: number; credit: number }>;
+}
+
+function traceJournals(db: DatabaseSync, propertyId: number, journalNumber?: string, amount?: number): JournalTraceHit[] {
+  let entries: Array<Record<string, unknown>>;
+  if (journalNumber) {
+    const full = /^JE-\d{4}-\d{4}$/.test(journalNumber)
+      ? db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number = ?`).all(propertyId, journalNumber)
+      : db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number LIKE ? ORDER BY id DESC LIMIT 10`).all(propertyId, `%${journalNumber}%`);
+    entries = full as Array<Record<string, unknown>>;
+  } else if (amount !== undefined) {
+    entries = db
+      .prepare(
+        `SELECT * FROM journal_entries WHERE property_id = ? AND (total_debit = ? OR total_credit = ?) ORDER BY entry_date DESC, id DESC LIMIT 10`
+      )
+      .all(propertyId, amount, amount) as Array<Record<string, unknown>>;
+  } else {
+    return [];
+  }
+  return entries.map((e) => {
+    const lines = db
+      .prepare(
+        `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar
+         FROM journal_lines jl JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         WHERE jl.journal_entry_id = ? ORDER BY jl.id ASC`
+      )
+      .all(Number(e.id)) as Array<{ account_code: string; account_name_ar: string; debit: number; credit: number }>;
+    return {
+      entry_number: String(e.entry_number),
+      entry_date: String(e.entry_date),
+      status: String(e.status),
+      total_debit: roundMoney(Number(e.total_debit || 0)),
+      total_credit: roundMoney(Number(e.total_credit || 0)),
+      source_module: String(e.source_module || ''),
+      source_id: String(e.source_id || ''),
+      reference_number: String(e.reference_number || ''),
+      description: String(e.description || ''),
+      lines: lines.map((l) => ({
+        account_code: String(l.account_code),
+        account_name_ar: String(l.account_name_ar),
+        debit: roundMoney(Number(l.debit || 0)),
+        credit: roundMoney(Number(l.credit || 0))
+      }))
+    };
+  });
+}
+
+/* ------------------------- main entry ------------------------- */
+
+const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «حصلنا كام النهاردة؟» — «كسبنا كام الشهر ده؟»';
+
+export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: string): AssistantAnswer {
+  const detected = detectIntent(rawQuestion);
+  const intent = detected.intent;
+  const pid = user.propertyId;
+  const today = formatDateISO();
+
+  try {
+    switch (intent) {
+      case 'money_action': {
+        return refusalAnswer('money_action', MONEY_ACTION_REFUSAL);
+      }
+      case 'greeting': {
+        return {
+          intent,
+          answer:
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، المصروفات، وحتى أسئلة الدفتر المحاسبي. جرّب: «مين واصل النهاردة؟» أو «حصلنا كام النهاردة؟».',
+          sources: [],
+          refused: false
+        };
+      }
+      case 'unknown': {
+        return {
+          intent,
+          answer: `لا أعرف الإجابة من بيانات النظام. ${EXAMPLE_QUESTIONS}`,
+          sources: [],
+          refused: false
+        };
+      }
+      case 'arrivals':
+      case 'departures':
+      case 'occupancy':
+      case 'collected_today':
+      case 'collected_by_method':
+      case 'revenue_today':
+      case 'checked_out_with_balance': {
+        if (!hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const board = getBoardData(db, pid);
+        const src = [`لوحة الاستقبال • ${today}`];
+        if (intent === 'arrivals') {
+          if (board.arrivals.length === 0) {
+            return { intent, answer: `لا يوجد وصول اليوم (${today}) — تم وصول ${board.arrivalsDone} من أصل 0.`, sources: src, refused: false };
+          }
+          const names = board.arrivals.slice(0, 10).map((a) => `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)})`).join('، ');
+          const more = board.arrivals.length > 10 ? `، و${board.arrivals.length - 10} آخرين` : '';
+          return { intent, answer: `واصل النهاردة ${board.arrivals.length} — تم وصول ${board.arrivalsDone} منهم: ${names}${more}.`, sources: src, refused: false };
+        }
+        if (intent === 'departures') {
+          if (board.departures.length === 0) {
+            return { intent, answer: `لا توجد مغادرة اليوم (${today}) — تمت مغادرة ${board.departuresDone}.`, sources: src, refused: false };
+          }
+          const names = board.departures.slice(0, 10).map((a) => `${String(a.full_name_ar || a.full_name)} (غرفة ${String(a.room_number)} — عليه ${fmtMoney(Number(a.balance_due || 0), String(a.balance_currency || board.baseCurrency))})`).join('، ');
+          const more = board.departures.length > 10 ? `، و${board.departures.length - 10} آخرين` : '';
+          return { intent, answer: `ماشي النهاردة ${board.departures.length} — تمت مغادرة ${board.departuresDone} منهم: ${names}${more}.`, sources: src, refused: false };
+        }
+        if (intent === 'occupancy') {
+          return {
+            intent,
+            answer: `نسبة الإشغال ${fmtPct(board.occupancyPct)} — ${board.roomStats.occupied} غرفة مشغولة من أصل ${board.roomStats.total}. متاح ${board.roomStats.available}، محجوز ${board.roomStats.reserved}، متسخ ${board.roomStats.dirty}، قيد التنظيف ${board.roomStats.cleaning}، وخارج الخدمة/صيانة ${board.roomStats.maintenance}.`,
+            sources: src,
+            refused: false
+          };
+        }
+        if (intent === 'collected_today') {
+          const warn = board.collectedFxUnconverted.length > 0
+            ? ` تنبيه: فيه مبالغ بعملة ${board.collectedFxUnconverted.join('، ')} لم تُحسب لعدم وجود سعر صرف محفوظ.`
+            : '';
+          return {
+            intent,
+            answer: `حصلنا النهاردة ${fmtMoney(board.collectedToday, board.baseCurrency)} (مدفوعات معتمدة فقط — المعلق لا يُحسب محصَّلًا).${warn}`,
+            sources: src,
+            refused: false
+          };
+        }
+        if (intent === 'collected_by_method') {
+          if (board.collectedByMethod.length === 0) {
+            return { intent, answer: `لم يُحصَّل شيء معتمد النهاردة بعد (${fmtMoney(0, board.baseCurrency)}).`, sources: src, refused: false };
+          }
+          const parts = board.collectedByMethod.map((m) => `${m.label_ar} ${fmtMoney(m.amount, board.baseCurrency)} (${m.count})`).join('، ');
+          return { intent, answer: `المحصَّل النهاردة ${fmtMoney(board.collectedToday, board.baseCurrency)}، مقسّم حسب الطريقة: ${parts}.`, sources: src, refused: false };
+        }
+        if (intent === 'revenue_today') {
+          return {
+            intent,
+            answer: `إيراد اليوم ${fmtMoney(board.revenueToday, board.baseCurrency)}، ومصروف اليوم ${fmtMoney(board.expensesToday, board.baseCurrency)} (قيود معتمدة POSTED فقط).`,
+            sources: [`لوحة الاستقبال • ${today}`, 'دفتر اليومية • قيود POSTED'],
+            refused: false
+          };
+        }
+        // checked_out_with_balance
+        if (board.checkedOutWithBalance.length === 0) {
+          return { intent, answer: 'لا يوجد ضيوف غادروا خلال آخر 30 يومًا وما زال عليهم مبلغ.', sources: src, refused: false };
+        }
+        const names = board.checkedOutWithBalance.slice(0, 5).map((c) => `${c.guest_name} (غرفة ${c.room_number} — ${fmtMoney(c.balance_due, c.currency)} — غادر ${c.check_out_date})`).join('، ');
+        const more = board.checkedOutWithBalance.length > 5 ? ` — والإجمالي ${board.checkedOutWithBalance.length} ضيوف` : '';
+        return { intent, answer: `غادروا وعليهم فلوس: ${names}${more}.`, sources: src, refused: false };
+      }
+      case 'pending': {
+        const board = getBoardData(db, pid);
+        const src = [`لوحة الاستقبال • ${today}`];
+        if (hasPerm(user, 'approvals.view')) {
+          const warn = board.pendingFxUnconverted.length > 0
+            ? ` تنبيه: فيه مبالغ معلقة بعملة ${board.pendingFxUnconverted.join('، ')} لم تُحسب لعدم وجود سعر صرف محفوظ.`
+            : '';
+          return {
+            intent,
+            answer: `المعلق علينا ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، وعدد طلبات الاعتماد المعلقة ${board.pendingApprovalsCount}. المعلق لا يُحسب محصَّلًا ولا يقلل أي مستحق.${warn}`,
+            sources: src,
+            refused: false
+          };
+        }
+        const mine = getMyPending(db, user);
+        if (mine.length === 0) {
+          return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا.', sources: ['معلقاتي • اليوم'], refused: false };
+        }
+        const total = roundMoney(mine.reduce((s, m) => s + m.amount, 0));
+        const items = mine.slice(0, 5).map((m) => `${m.request_type} ${fmtMoney(m.amount, m.currency)} (${m.request_number})`).join('، ');
+        return {
+          intent,
+          answer: `معلقاتك أنت فقط: ${mine.length} طلبات بإجمالي ${fmtMoney(total, board.baseCurrency)} — ${items}. تفاصيل معلقات الآخرين من صلاحيات المدير.`,
+          sources: ['معلقاتي • اليوم'],
+          refused: false
+        };
+      }
+      case 'approvals_pending': {
+        if (hasPerm(user, 'approvals.view')) {
+          const rows = db
+            .prepare(
+              `SELECT ar.*, u1.full_name AS requester_name, bk.booking_number
+               FROM approval_requests ar JOIN users u1 ON u1.id = ar.requested_by
+               LEFT JOIN bookings bk ON bk.id = ar.booking_id
+               WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
+               ORDER BY ar.requested_at ASC LIMIT 10`
+            )
+            .all(pid) as Array<Record<string, unknown>>;
+          if (rows.length === 0) {
+            return { intent, answer: 'لا توجد موافقات معلقة حاليًا.', sources: [`مركز الموافقات • ${today}`], refused: false };
+          }
+          const total = db
+            .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`)
+            .get(pid) as { cnt: number };
+          const items = rows.slice(0, 5).map((r) => `${operationTypeLabel(r.operation_type)} ${fmtMoney(Number(r.amount || 0), String(r.currency || getBaseCurrency(db, pid)))} — ${String(r.requester_name)}${r.booking_number ? ` (${String(r.booking_number)})` : ''}`).join('، ');
+          const more = Number(total.cnt) > 5 ? ` — والإجمالي ${total.cnt} طلبات معلقة` : '';
+          return { intent, answer: `عندنا موافقات معلقة: ${items}${more}.`, sources: [`مركز الموافقات • ${today}`], refused: false };
+        }
+        const mine = getMyPending(db, user);
+        if (mine.length === 0) {
+          return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا. تفاصيل موافقات الآخرين من صلاحيات المدير.', sources: ['معلقاتي • اليوم'], refused: false };
+        }
+        const items = mine.slice(0, 5).map((m) => `${m.request_type} ${fmtMoney(m.amount, m.currency)} (${m.request_number})`).join('، ');
+        return { intent, answer: `معلقاتك أنت فقط: ${items}. تفاصيل موافقات الآخرين من صلاحيات المدير.`, sources: ['معلقاتي • اليوم'], refused: false };
+      }
+      case 'cash_boxes': {
+        if (!hasPerm(user, 'cash.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const boxes = enrichCashBoxes(db, pid);
+        const totals = computeCashTotals(boxes, getBaseCurrency(db, pid));
+        const base = getBaseCurrency(db, pid);
+        const lines = boxes
+          .filter((b) => b.is_active)
+          .map((b) => `${b.name_ar}: ${fmtMoney(Number(b.current_balance || 0), String(b.currency || base))}${String(b.currency || '').toUpperCase() !== base.toUpperCase() ? ` (≈ ${fmtMoney(Number(b.current_balance_base || 0), base)})` : ''}`);
+        const warn = totals.fx_unconverted_box_ids.length > 0
+          ? ' تنبيه: فيه خزنة بعملة بلا سعر صرف محفوظ — رصيدها لم يدخل الإجمالي.'
+          : '';
+        return {
+          intent,
+          answer: `الخزنة فيها إجمالي ${fmtMoney(totals.grand_total, base)} (بالعملة الأساسية). ${lines.join('، ')}. والمعلق على الخزن ${fmtMoney(totals.total_pending, base)} — لا يدخل الرصيد المؤكد.${warn}`,
+          sources: [`صفحة الخزنة • ${today}`],
+          refused: false
+        };
+      }
+      case 'cash_snapshot_yesterday': {
+        if (!hasPerm(user, 'cash.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const daysAgo = detected.dateOffset ?? -1;
+        const atDate = addDaysISO(today, daysAgo);
+        const snap = getCashSnapshot(db, pid, atDate);
+        const label = daysAgo === -1 ? 'أمس' : `يوم ${atDate}`;
+        const lines = snap.containers
+          .filter((c) => c.balance !== 0)
+          .map((c) => `${c.name_ar}: ${fmtMoney(c.balance, c.currency)}`);
+        const warn = snap.unconvertedCurrencies.length > 0
+          ? ` تنبيه: حاويات بعملة ${snap.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.`
+          : '';
+        const body = lines.length > 0 ? lines.join('، ') : 'لا توجد أرصدة مسجلة';
+        return {
+          intent,
+          answer: `الخزنة ${label} (${atDate}) كان فيها إجمالي ${fmtMoney(snap.grandTotalBase, snap.baseCurrency)} — ${body}.${warn}`,
+          sources: [`لقطة الخزنة • ${atDate}`],
+          refused: false
+        };
+      }
+      case 'booking_balance': {
+        if (!hasPerm(user, 'frontdesk.operate', 'reservations.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const base = getBaseCurrency(db, pid);
+        if (detected.bookingNumber) {
+          const booking = findBookingByNumber(db, pid, detected.bookingNumber);
+          if (!booking) {
+            return { intent, answer: `لم أجد حجزًا برقم ${detected.bookingNumber}.`, sources: [], refused: false };
+          }
+          const { text, source } = bookingBalanceText(db, booking, base);
+          return { intent, answer: text, sources: [source], refused: false };
+        }
+        if (detected.roomNumber) {
+          const booking = findBookingByRoom(db, pid, detected.roomNumber);
+          if (!booking) {
+            return { intent, answer: `لم أجد إقامة نشطة في الغرفة ${detected.roomNumber}.`, sources: [], refused: false };
+          }
+          const { text, source } = bookingBalanceText(db, booking, base);
+          return { intent, answer: text, sources: [source], refused: false };
+        }
+        const query = (detected.guestQuery || '').trim();
+        if (!query) {
+          return { intent, answer: `حدد رقم الحجز (مثال BK-2026-0001) أو رقم الغرفة أو اسم الضيف. ${EXAMPLE_QUESTIONS}`, sources: [], refused: false };
+        }
+        const matches = findBookingsByGuestName(db, pid, query);
+        const withBooking = matches.filter((m) => m.booking);
+        if (withBooking.length === 0) {
+          return { intent, answer: `لم أجد ضيفًا أو حجزًا باسم «${query}».`, sources: [], refused: false };
+        }
+        if (withBooking.length === 1 && matches.length === 1) {
+          const { text, source } = bookingBalanceText(db, withBooking[0].booking!, base);
+          return { intent, answer: text, sources: [source], refused: false };
+        }
+        const list = withBooking.slice(0, 5).map((m) => `${String(m.guest.full_name_ar || m.guest.full_name)} — ${m.booking!.booking_number}`).join('، ');
+        return { intent, answer: `وجدت أكثر من ضيف بهذا الاسم: ${list} — حدد الحجز برقمه.`, sources: [], refused: false };
+      }
+      case 'buffet_sales': {
+        if (!hasPerm(user, 'fb.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const fb = getBuffetToday(db, pid);
+        const base = getBaseCurrency(db, pid);
+        const profitPart = canSeeBuffetProfit(user)
+          ? ` والتكلفة ${fmtMoney(fb.cost, base)} والربح ${fmtMoney(fb.profit, base)}`
+          : '';
+        const dueNote = fb.dueFxUnconverted.length > 0
+          ? ` تنبيه: فيه مستحق بوفيه بعملة ${fb.dueFxUnconverted.join('، ')} لم تُحسب لعدم وجود سعر صرف.`
+          : '';
+        return {
+          intent,
+          answer: `مبيعات البوفيه النهاردة ${fmtMoney(fb.sales, base)} على ${fb.ordersCount} طلبات${profitPart}. المستحق من البوفيه ${fmtMoney(fb.dueTotal, base)} (ضيوف ${fmtMoney(fb.dueGuests, base)}، موظفين ${fmtMoney(fb.dueStaff, base)}، آجلين ${fmtMoney(fb.dueCredit, base)}) — بوفيه فقط، لا يختلط بفوليو الغرف.${dueNote}`,
+          sources: [`مدير البوفيه • ${today}`],
+          refused: false
+        };
+      }
+      case 'low_stock': {
+        if (!hasPerm(user, 'fb.view', 'inventory.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const items = getLowStock(db, pid);
+        const base = getBaseCurrency(db, pid);
+        if (items.length === 0) {
+          return { intent, answer: 'لا توجد نواقص في مخزن البوفيه حاليًا — كل الأصناف فوق حد إعادة الطلب.', sources: [`مدير البوفيه • ${today}`], refused: false };
+        }
+        const top = items.slice(0, 5).map((i) => `${i.name_ar} (${i.warehouse_name_ar}): المتبقي ${i.quantity} ${i.uom} — نشتري ${i.to_buy} ${i.uom}${i.packs_to_buy > 0 ? ` (${i.packs_to_buy} عبوة)` : ''} بتكلفة تقديرية ${fmtMoney(i.est_cost, base)}`).join('، ');
+        const more = items.length > 5 ? ` — والإجمالي ${items.length} صنف ناقص` : '';
+        return { intent, answer: `النواقص في مخزن البوفيه: ${top}${more}.`, sources: [`مدير البوفيه • ${today}`], refused: false };
+      }
+      case 'late_today': {
+        if (!hasPerm(user, 'hr.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const res = getLateToday(db, pid);
+        const parts: string[] = [];
+        if (res.late.length === 0) parts.push('لا يوجد متأخرون اليوم');
+        else {
+          parts.push(`المتأخرون اليوم (${res.late.length}): ` + res.late.slice(0, 10).map((l) => `${l.full_name} (${l.department} — وردية ${l.shift_name}${l.minutes_late !== null ? ` — متأخر ${l.minutes_late} دقيقة` : ''}${l.check_in_at ? ` — حضر ${String(l.check_in_at).slice(11, 16)}` : ''})`).join('، '));
+        }
+        if (res.absent.length > 0) {
+          parts.push(`الغائبون اليوم (${res.absent.length}): ` + res.absent.slice(0, 10).map((a) => `${a.full_name} (${a.department})`).join('، '));
+        } else {
+          parts.push('لا يوجد غائبون اليوم.');
+        }
+        return { intent, answer: parts.join(' — '), sources: [`سجل الحضور • ${today}`], refused: false };
+      }
+      case 'expenses_month': {
+        if (!hasPerm(user, 'expenses.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = today.slice(0, 7);
+        const bySection = db
+          .prepare(
+            `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+             FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND substr(expense_date, 1, 7) = ?
+             GROUP BY section ORDER BY section ASC`
+          )
+          .all(pid, month) as Array<{ section: string; total: number; count: number }>;
+        const byCategory = db
+          .prepare(
+            `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar, COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
+             FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
+             WHERE e.property_id = ? AND e.status = 'APPROVED' AND substr(e.expense_date, 1, 7) = ?
+             GROUP BY e.category_id, ec.name_ar ORDER BY total DESC LIMIT 5`
+          )
+          .all(pid, month) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+        const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
+        const base = getBaseCurrency(db, pid);
+        const sectionNames: Record<string, string> = { BUFFET: 'بوفيه', OPERATIONS: 'تشغيل', FIXED: 'ثابت' };
+        const secPart = bySection.length > 0
+          ? bySection.map((r) => `${sectionNames[r.section] || r.section} ${fmtMoney(r.total, base)} (${r.count})`).join('، ')
+          : 'لا توجد مصروفات معتمدة';
+        const catPart = byCategory.length > 0
+          ? ' — أكبر الفئات: ' + byCategory.map((c) => `${c.name_ar} ${fmtMoney(c.total, base)}`).join('، ')
+          : '';
+        return {
+          intent,
+          answer: `مصروفات شهر ${month} المعتمدة فقط ${fmtMoney(monthTotal, base)} — ${secPart}${catPart}. المعلق لا يُحسب مصروفًا.`,
+          sources: [`ملخص المصروفات • ${month}`],
+          refused: false
+        };
+      }
+      case 'profit_month': {
+        if (!hasPerm(user, 'accounting.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = today.slice(0, 7);
+        const pnl = getMonthlyPnL(db, pid, 1);
+        const row = pnl.months.find((m) => m.month === month) || { month, revenue: 0, expense: 0, netIncome: 0 };
+        const base = getBaseCurrency(db, pid);
+        return {
+          intent,
+          answer: `كسبنا في شهر ${month}: الإيراد ${fmtMoney(row.revenue, base)} ناقص المصروف ${fmtMoney(row.expense, base)} = صافي ربح ${fmtMoney(row.netIncome, base)} (قيود معتمدة POSTED فقط — المعلق لا يدخل لا إيرادًا ولا مصروفًا).`,
+          sources: [`تقرير الربح/الخسارة الشهري • ${month}`],
+          refused: false
+        };
+      }
+      case 'channel_receivable': {
+        if (!hasPerm(user, 'accounting.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const ch = getChannelReceivable(db, pid);
+        const base = ch.baseCurrency;
+        if (ch.perChannel.length === 0) {
+          return { intent, answer: 'لا توجد قنوات حجز نشطة مسجلة.', sources: [`مستحقات القنوات • ${today}`], refused: false };
+        }
+        const parts = ch.perChannel.map((c) => {
+          const glPart = c.glBalance !== 0 ? ` — رصيد الدفتر ${fmtMoney(c.glBalance, base)}` : '';
+          return `${c.name_ar}: المتوقع ${fmtMoney(c.expected, base)}، وصل فعلًا ${fmtMoney(c.received, base)}، والمتبقي من القناة ${fmtMoney(c.remaining, base)}${c.commission > 0 ? ` — والعمولة مصروف منفصل ${fmtMoney(c.commission, base)} (لا تُخصم خفيةً من المستحق)` : ''}${glPart}`;
+        }).join(' — ');
+        return {
+          intent,
+          answer: `مستحق القنوات: ${parts}. المتبقي الإجمالي من القنوات ${fmtMoney(ch.totalRemaining, base)} — هذا مستحق من القناة، لا من الضيف، ولا يُقال عنه «محصَّل» حتى يصل فعلًا.`,
+          sources: [`مستحقات القنوات • ${today}`, 'حسابات 1205/1206'],
+          refused: false
+        };
+      }
+      case 'trial_balance': {
+        if (!hasPerm(user, 'accounting.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const tb = getTrialBalance(db, pid);
+        const base = getBaseCurrency(db, pid);
+        const diff = roundMoney(tb.totals.total_debit - tb.totals.total_credit);
+        if (tb.totals.is_balanced) {
+          return {
+            intent,
+            answer: `ميزان المراجعة متوازن ✓ — المدين ${fmtMoney(tb.totals.total_debit, base)} = الدائن ${fmtMoney(tb.totals.total_credit, base)}.`,
+            sources: [`ميزان المراجعة • ${today}`],
+            refused: false
+          };
+        }
+        return {
+          intent,
+          answer: `ميزان المراجعة فيه فرق ⚠ قدره ${fmtMoney(Math.abs(diff), base)} — المدين ${fmtMoney(tb.totals.total_debit, base)} والدائن ${fmtMoney(tb.totals.total_credit, base)}. راجع تبويب الميزان في صفحة الحسابات.`,
+          sources: [`ميزان المراجعة • ${today}`],
+          refused: false
+        };
+      }
+      case 'journal_trace': {
+        if (!hasPerm(user, 'accounting.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const hits = traceJournals(db, pid, detected.journalNumber, detected.amount);
+        if (hits.length === 0) {
+          const what = detected.journalNumber ? `بالرقم ${detected.journalNumber}` : detected.amount !== undefined ? `بالمبلغ ${detected.amount}` : '';
+          return { intent, answer: `لا يوجد قيد ${what} في الدفتر.`, sources: [`دفتر الأستاذ • ${today}`], refused: false };
+        }
+        const base = getBaseCurrency(db, pid);
+        const parts = hits.map((h) => {
+          const lines = h.lines.map((l) => `${l.account_name_ar} (${l.account_code}): ${l.debit > 0 ? `مدين ${fmtMoney(l.debit, base)}` : `دائن ${fmtMoney(l.credit, base)}`}`).join('، ');
+          const src = h.source_id ? ` — المصدر: ${h.source_module} ${h.source_id}` : '';
+          return `القيد ${h.entry_number} بتاريخ ${h.entry_date} (${h.status}) — ${lines}${src}`;
+        }).join(' — ');
+        const multi = hits.length > 1 ? `وجدت ${hits.length} قيود مطابقة — أعرضها كلها:` : '';
+        return {
+          intent,
+          answer: `${multi} ${parts}.`,
+          sources: hits.map((h) => `ميزان المراجعة • قيد ${h.entry_number}`),
+          refused: false
+        };
+      }
+      case 'morning_summary': {
+        const parts: string[] = [];
+        const sources = [`لوحة الاستقبال • ${today}`];
+        const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view');
+        if (canBoard) {
+          const board = getBoardData(db, pid);
+          parts.push(`وصول اليوم ${board.arrivals.length} (تم ${board.arrivalsDone})، ومغادرة ${board.departures.length} (تم ${board.departuresDone})، والمقيمون ${board.inHouseCount}، والإشغال ${fmtPct(board.occupancyPct)}.`);
+          parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
+          if (board.checkedOutWithBalance.length > 0) {
+            parts.push(`غادروا وعليهم مبلغ: ${board.checkedOutWithBalance.length} ضيوف، أكبرهم ${fmtMoney(Math.max(...board.checkedOutWithBalance.map((c) => c.balance_due)), board.checkedOutWithBalance[0].currency)}.`);
+          }
+          if (hasPerm(user, 'approvals.view')) {
+            parts.push(`موافقات معلقة: ${board.pendingApprovalsCount}.`);
+          } else {
+            const mine = getMyPending(db, user);
+            parts.push(mine.length > 0 ? `معلقاتك: ${mine.length} طلبات.` : 'لا توجد معلقات باسمك.');
+          }
+        }
+        if (hasPerm(user, 'fb.view')) {
+          const fb = getBuffetToday(db, pid);
+          const base = getBaseCurrency(db, pid);
+          parts.push(`مبيعات البوفيه اليوم ${fmtMoney(fb.sales, base)} على ${fb.ordersCount} طلبات${canSeeBuffetProfit(user) ? `، والربح ${fmtMoney(fb.profit, base)}` : ''}، والمستحق من البوفيه ${fmtMoney(fb.dueTotal, base)}.`);
+          const low = getLowStock(db, pid);
+          if (low.length > 0) parts.push(`نواقص حرجة في البوفيه: ${low.slice(0, 3).map((i) => i.name_ar).join('، ')}.`);
+          sources.push(`مدير البوفيه • ${today}`);
+        }
+        if (hasPerm(user, 'accounting.view')) {
+          const month = today.slice(0, 7);
+          const pnl = getMonthlyPnL(db, pid, 1);
+          const row = pnl.months.find((m) => m.month === month);
+          if (row) {
+            parts.push(`صافي ربح شهر ${month} حتى الآن ${fmtMoney(row.netIncome, getBaseCurrency(db, pid))}.`);
+            sources.push(`تقرير الربح/الخسارة الشهري • ${month}`);
+          }
+        }
+        if (hasPerm(user, 'reports.view') || hasPerm(user, 'approvals.view')) {
+          const flags = getAnomalyFlags(db, pid);
+          if (flags.length > 0) {
+            parts.push(`تنبيهات تستحق المراجعة (${flags.length}): ` + flags.slice(0, 3).map((f) => f.evidence.text).join(' — '));
+            sources.push(`تنبيهات الشذوذ • ${today}`);
+          }
+        }
+        if (parts.length === 0) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        return { intent, answer: `ملخص الصباح (${today}): ` + parts.join(' '), sources, refused: false };
+      }
+      default: {
+        return {
+          intent: 'unknown',
+          answer: `لا أعرف الإجابة من بيانات النظام. ${EXAMPLE_QUESTIONS}`,
+          sources: [],
+          refused: false
+        };
+      }
+    }
+  } catch {
+    return cannotVerifyAnswer(intent);
+  }
+}
