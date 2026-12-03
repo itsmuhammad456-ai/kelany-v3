@@ -75,12 +75,22 @@ export interface ScanOptions {
 
 const LOW_CONF_THRESHOLD = 75;
 
-function mkField(value: string, confidence: number, verified: boolean, source?: string): OcrFieldExtraction {
+function mkField(
+  value: string,
+  confidence: number,
+  verified: boolean,
+  source?: string,
+  /** Positive evidence the value is suspect (failed check digit, repaired
+   * name line, keyword-only classification) — forces lowConfidence even
+   * when the OCR engine was confident. Without this, fixture 08's
+   * corrupted DOB (check digit failing) read at conf 90 as trustworthy. */
+  forceLowConfidence = false
+): OcrFieldExtraction {
   const conf = Math.round(Math.max(0, Math.min(100, confidence)));
   return {
     value,
     confidence: value ? conf : 0,
-    lowConfidence: !value || conf < LOW_CONF_THRESHOLD,
+    lowConfidence: !value || conf < LOW_CONF_THRESHOLD || forceLowConfidence,
     verified: Boolean(value) && verified,
     ...(source ? { source } : {})
   };
@@ -199,22 +209,66 @@ export function parseArabicOrEnglishIdText(
   // 3. Generic key-value extraction (labelled values only). No first-date /
   // last-date fallback and no "first plausible line is the name" guess for
   // templated documents — a missing date stays blank instead of wrong.
+  //
+  // The current pipeline (PSM 11 sparse text) puts a label and its value
+  // on SEPARATE lines ("Name:" / "JOHN MICHAEL TEST"), so a same-line
+  // `label: value` regex alone misses everything on such documents.
+  // Both shapes are handled: same-line, and bare-label-then-value-on-the-
+  // next-line. A value must look like a value: the old code accepted the
+  // bare ":" after "Nationality:" as the nationality, and matched "name"
+  // inside "Surname / Given names" as the name — both are guarded now.
   const isPassportText = Boolean(mrz) || /passport|جواز\s*سفر/i.test(clean);
-  for (const line of lines) {
+  const BARE_LABEL_RE =
+    /^(?:name|full name|الاسم|nationality|الجنسية|date of birth|birth|dob|ميلاد|تاريخ الميلاد|date of issue|issue date|issue|إصدار|اصدار|تاريخ الإصدار|تاريخ الاصدار|date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|تاريخ الانتهاء|id no\.?|id number|passport no\.?|passport number|رقم الهوية|رقم الجواز|رقم)\s*[:：\-]?\s*$/i;
+  const bareLabelKind = (line: string): 'name' | 'nationality' | 'dob' | 'issue' | 'expiry' | 'id' | null => {
+    if (!BARE_LABEL_RE.test(line)) return null;
+    if (/^(?:name|full name|الاسم)/i.test(line)) return 'name';
+    if (/^(?:nationality|الجنسية)/i.test(line)) return 'nationality';
+    if (/^(?:date of birth|birth|dob|ميلاد|تاريخ الميلاد)/i.test(line)) return 'dob';
+    if (/^(?:date of issue|issue date|issue|إصدار|اصدار|تاريخ الإصدار|تاريخ الاصدار)/i.test(line)) return 'issue';
+    if (/^(?:date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|تاريخ الانتهاء)/i.test(line)) return 'expiry';
+    return 'id';
+  };
+  // The next line is a value only if it is not itself a bare label.
+  const nextValue = (idx: number): string | null => {
+    const v = lines[idx + 1];
+    if (!v || BARE_LABEL_RE.test(v)) return null;
+    return v;
+  };
+  const setNationality = (rawNat: string) => {
+    const code = rawNat.replace(/[^A-Za-z]/g, '').toUpperCase();
+    nationality = code.length === 3 && nationalityName(code) ? nationalityName(code)! : rawNat;
+    natVerified = code.length === 3 && nationalityName(code) !== null;
+  };
+  const tryDate = (raw: string): string | null => {
+    const dm = raw.match(DATE_RE);
+    if (!dm) return null;
+    const d = normalizeDate(dm[1]);
+    return isRealIsoDate(d) ? d : null;
+  };
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
     if (!fullName) {
-      const m = line.match(/(?:name|الاسم)\s*[:：\-]?\s*(.+)/i);
-      if (m && m[1].trim().length >= 3) {
+      // Anchored: an unanchored /name/ also matches "Surname / Given names".
+      const m = line.match(/^(?:full name|name|الاسم)\s*[:：\-]?\s*(.+)/i);
+      if (m && m[1].trim().length >= 3 && /[\p{L}]/u.test(m[1])) {
         fullName = m[1].replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
         fullNameSource = line;
+      } else if (bareLabelKind(line) === 'name') {
+        const v = nextValue(li);
+        if (v && v.trim().length >= 3 && /[\p{L}]/u.test(v) && !DATE_RE.test(v)) {
+          fullName = v.trim();
+          fullNameSource = line;
+        }
       }
     }
     if (!nationality) {
       const m = line.match(/(?:nationality|الجنسية)\s*[:：\-]?\s*(.+)/i);
-      if (m && m[1].trim()) {
-        const rawNat = m[1].trim();
-        const code = rawNat.replace(/[^A-Za-z]/g, '').toUpperCase();
-        nationality = code.length === 3 && nationalityName(code) ? nationalityName(code)! : rawNat;
-        natVerified = code.length === 3 && nationalityName(code) !== null;
+      if (m && /[\p{L}\p{N}]/u.test(m[1])) {
+        setNationality(m[1].trim());
+      } else if (bareLabelKind(line) === 'nationality') {
+        const v = nextValue(li);
+        if (v && /[\p{L}]/u.test(v)) setNationality(v.trim());
       }
     }
     if (!dob) {
@@ -222,6 +276,10 @@ export function parseArabicOrEnglishIdText(
       if (m) {
         const d = normalizeDate(m[1]);
         if (isRealIsoDate(d)) dob = d;
+      } else if (bareLabelKind(line) === 'dob') {
+        const v = nextValue(li);
+        const d = v ? tryDate(v) : null;
+        if (d) dob = d;
       }
     }
     if (!issueDate) {
@@ -229,6 +287,10 @@ export function parseArabicOrEnglishIdText(
       if (m) {
         const d = normalizeDate(m[1]);
         if (isRealIsoDate(d)) issueDate = d;
+      } else if (bareLabelKind(line) === 'issue') {
+        const v = nextValue(li);
+        const d = v ? tryDate(v) : null;
+        if (d) issueDate = d;
       }
     }
     if (!expiryDate) {
@@ -236,16 +298,45 @@ export function parseArabicOrEnglishIdText(
       if (m) {
         const d = normalizeDate(m[1]);
         if (isRealIsoDate(d)) expiryDate = d;
+      } else if (bareLabelKind(line) === 'expiry') {
+        const v = nextValue(li);
+        const d = v ? tryDate(v) : null;
+        if (d) expiryDate = d;
+      }
+    }
+    // Generic ID / passport number (visual zone only — MRZ and the
+    // Egyptian-ID anchor already fill idNumber when they apply).
+    if (!idNumber && !mrz && !egyptianId) {
+      const m = line.match(/(?:id no\.?|id number|passport no\.?|passport number)\s*[:：\-]?\s*([A-Z0-9][A-Z0-9 \-]{4,14})/i);
+      const cand = m ? m[1].replace(/[\s-]/g, '').toUpperCase() : null;
+      if (cand && /[0-9]/.test(cand) && !DATE_RE.test(line)) {
+        idNumber = cand;
+        idVerified = false;
+      } else if (bareLabelKind(line) === 'id') {
+        const v = nextValue(li);
+        const c2 = v ? v.replace(/[\s-]/g, '').toUpperCase() : '';
+        if (/^[A-Z0-9]{5,15}$/.test(c2) && /[0-9]/.test(c2) && !DATE_RE.test(v || '')) {
+          idNumber = c2;
+          idVerified = false;
+        }
       }
     }
   }
 
   // 4. Last-resort name heuristic for GENERIC documents only: first
   // multi-word non-numeric line. Capped confidence, never verified.
+  // Never for passports: on a passport page the "first plausible line"
+  // is a header such as "Surname / Given names", not the name. Lines
+  // containing '/' or label words are headers, never a person's name.
   let nameHeuristic = false;
-  if (!fullName && template === 'GENERIC') {
+  if (!fullName && template === 'GENERIC' && !isPassportText) {
     const candidate = lines.find(
-      (l) => l.length >= 5 && !/\d{4}/.test(l) && !/republic|identity|passport|بطاقة|جمهورية/i.test(l)
+      (l) =>
+        l.length >= 5 &&
+        !/\d{4}/.test(l) &&
+        !/\//.test(l) &&
+        !/\b(name|surname|given|passport|id)\b/i.test(l) &&
+        !/republic|identity|passport|بطاقة|جمهورية/i.test(l)
     );
     if (candidate) {
       fullName = candidate;
@@ -277,15 +368,25 @@ export function parseArabicOrEnglishIdText(
   // Names are never `verified`: no MRZ check digit and no ID structure
   // covers a name — only the reviewer can confirm it. (An earlier draft
   // marked MRZ-derived names verified; that was wrong.)
+  // Positive-suspicion flags (see mkField): a failed check digit, a
+  // failed ID structure, a name line that needed length normalisation
+  // (filler read as letters, e.g. "TAIMANK"), a document type guessed
+  // from keywords alone with no MRZ / ID anchor.
+  const nameLineIdx = mrz ? (mrz.format === 'TD1' ? 2 : 0) : -1;
+  const nameLineRepaired = Boolean(
+    mrz && mrz.repairs.some((r) => r.field === 'line-length' && r.line === nameLineIdx)
+  );
+  const idStructureFailed = Boolean(egyptianId && !egyptianId.structureOk);
+  const typeGuessed = !mrz && !egyptianId;
   const fields = {
-    fullName: mkField(fullName, nameConf, false, fullNameSource || undefined),
-    fullNameAr: mkField(fullNameAr || (hasArabic(fullName) ? fullName : ''), nameConf, false, fullNameSource || undefined),
-    idNumber: mkField(idNumber, avg, idVerified),
+    fullName: mkField(fullName, nameConf, false, fullNameSource || undefined, nameLineRepaired),
+    fullNameAr: mkField(fullNameAr || (hasArabic(fullName) ? fullName : ''), nameConf, false, fullNameSource || undefined, nameLineRepaired),
+    idNumber: mkField(idNumber, avg, idVerified, undefined, mrz?.documentNumber.checkDigitOk === false || idStructureFailed),
     nationality: mkField(nationality, avg, natVerified),
-    dateOfBirth: mkField(dob, avg, dobVerified),
+    dateOfBirth: mkField(dob, avg, dobVerified, undefined, mrz?.dateOfBirth.checkDigitOk === false || idStructureFailed),
     issueDate: mkField(issueDate, avg, false),
-    expiryDate: mkField(expiryDate, avg, Boolean(mrz && mrz.expiryDate.checkDigitOk)),
-    documentType: mkField(docType, docType === 'OTHER' ? Math.min(avg, 50) : avg, docType !== 'OTHER'),
+    expiryDate: mkField(expiryDate, avg, Boolean(mrz && mrz.expiryDate.checkDigitOk), undefined, mrz?.expiryDate.checkDigitOk === false),
+    documentType: mkField(docType, docType === 'OTHER' ? Math.min(avg, 50) : avg, !typeGuessed && docType !== 'OTHER', undefined, typeGuessed),
     gender: mkField(gender, avg, Boolean(egyptianId || (mrz && mrz.sex))),
     address: mkField(address, avg, false),
     governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk))
