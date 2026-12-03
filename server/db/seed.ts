@@ -542,7 +542,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { op: 'REFUND', min: 0, max: null, levels: 2, r1: 'FRONT_DESK_MANAGER', r2: 'ACCOUNTING_MANAGER', sod: 1 },
       { op: 'EXCEPTIONAL_DISCOUNT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'INVOICE_VOID', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
-      { op: 'RATE_OVERRIDE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
+      { op: 'RATE_OVERRIDE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'CASH_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
       { op: 'INVENTORY_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
       { op: 'BOOKING_CANCEL_FEE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },

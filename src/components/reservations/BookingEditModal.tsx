@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X, Plus, Trash2, AlertTriangle, CheckCircle2, BedDouble } from 'lucide-react';
-import type { Lang } from '../../types';
+import { X, Plus, Trash2, AlertTriangle, CheckCircle2, BedDouble, ChevronDown } from 'lucide-react';
+import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
+import { rateDiff, stayBaseRate, type PendingRateRequest } from './BookingCard';
 import type { BookingFinancialsFull, ServicesSummary } from './MultiCurrencyPaymentModal';
 
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
@@ -39,6 +40,16 @@ interface StayDraft {
   notes: string;
   guestIds: number[];
   status: string;
+  /** Frozen standard rate at booking time (042) / live catalogue fallback. */
+  baseNightlyRate?: number | null;
+  liveBaseRate?: number | null;
+  /** Rate in force when the modal opened. */
+  currentNightlyRate: number;
+  pendingRateRequest?: PendingRateRequest | null;
+  /** Explicit half-day TOTAL for the stay (reference model: half-day is
+   * an independent adjustable line, default = half the nightly rate per
+   * slot). Sent as halfDayAmountOverride; the server applies it. */
+  halfDayOverride?: { before?: number; after?: number };
 }
 
 interface EditDetail {
@@ -78,6 +89,10 @@ interface EditDetail {
     check_in_date: string;
     check_out_date: string;
     nightly_rate: number;
+    base_nightly_rate?: number | null;
+    live_base_rate?: number | null;
+    pendingRateRequest?: PendingRateRequest | null;
+    pending_rate_request?: PendingRateRequest | null;
     total_room_amount: number;
     status: string;
     adults: number;
@@ -102,7 +117,7 @@ interface EditPreview {
     depositExpected: number; depositExceedsTotal: boolean;
   };
   diff: number;
-  stays: Array<{ stayId?: number; roomId: number; roomNumber: string; nights: number; nightlyRate: number; subtotal: number; halfDayAmount: number; total: number }>;
+  stays: Array<{ stayId?: number; roomId: number; roomNumber: string; nights: number; nightlyRate: number; subtotal: number; halfDayAmount: number; total: number; baseNightlyRate?: number | null; requiresApproval?: boolean; approvalAmount?: number }>;
 }
 
 interface BookingEditModalProps {
@@ -111,6 +126,10 @@ interface BookingEditModalProps {
   baseCurrency: string;
   bookingId: number;
   bookingNumber: string;
+  /** Current session — drives the rate-override notice (system admin
+      applies immediately, everyone else requests approval) and the
+      discount-field lock. Fetched from /api/auth/me when not passed. */
+  user?: UserSession;
   ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>;
   bookingSources: Array<{ id: number; name_ar: string; name_en: string }>;
   corporateAccounts: Array<{ id: number; name: string }>;
@@ -128,10 +147,37 @@ function flagsToHalfDay(before: unknown, after: unknown): HalfDayPerStay {
   return b && a ? 'both' : b ? 'before' : a ? 'after' : 'none';
 }
 
+/** One collapsible section (closed by default): secondary options stay
+ * reachable but never crowd the receptionist's main flow. */
+const Collapsible: React.FC<{ title: string; summary?: string; children: React.ReactNode }> = ({ title, summary, children }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-xl border border-slate-200 dark:border-slate-700">
+      <button type="button" onClick={() => setOpen(o => !o)} className="w-full px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+        <span className="font-bold text-start">{title}{summary && <span className="block text-[11px] font-normal text-slate-500">{summary}</span>}</span>
+        <ChevronDown className={`w-4 h-4 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && <div className="px-3 pb-3 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">{children}</div>}
+    </div>
+  );
+};
+
 export const BookingEditModal: React.FC<BookingEditModalProps> = ({
-  open, lang, baseCurrency, bookingId, bookingNumber, ratePlans, bookingSources, corporateAccounts, groups, onClose, onSaved
+  open, lang, baseCurrency, bookingId, bookingNumber, user, ratePlans, bookingSources, corporateAccounts, groups, onClose, onSaved
 }) => {
   const ar = lang === 'ar';
+
+  // Who is editing — passed by the caller, else /api/auth/me. Until it
+  // resolves the modal shows the approval notice (safe default: the
+  // server is the real gate; the UI only warns).
+  const [meUser, setMeUser] = useState<UserSession | null>(null);
+  useEffect(() => {
+    if (!open || user) return;
+    apiFetch<{ user: UserSession }>('/api/auth/me').then(d => setMeUser(d.user)).catch(() => {});
+  }, [open, user]);
+  const effectiveUser = user || meUser;
+  const isSystemAdmin = effectiveUser?.roleCode === 'SYSTEM_ADMIN';
+  const canDiscount = !effectiveUser || effectiveUser.permissions.includes('reservations.discount');
 
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<EditDetail | null>(null);
@@ -141,6 +187,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [savedFinancials, setSavedFinancials] = useState<{ financials: BookingFinancialsFull; services?: ServicesSummary } | null>(null);
+  /** Rate-override approval created by this save (§4.2): the old rate
+      stays in force, so the modal stays open on this banner. */
+  const [rateApprovalInfo, setRateApprovalInfo] = useState<{ numbers: string[]; message: string } | null>(null);
 
   // Guest / booking fields
   const [fullName, setFullName] = useState('');
@@ -172,6 +221,8 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [stays, setStays] = useState<StayDraft[]>([]);
   const [availByStay, setAvailByStay] = useState<Record<number, RoomOption[]>>({});
   const [availLoading, setAvailLoading] = useState<Record<number, boolean>>({});
+  /** Typed "إجمالي الليالي" per stay (the two-way field). */
+  const [stayTotalInput, setStayTotalInput] = useState<Record<number, string>>({});
 
   // Original snapshot (for "reason required when dates/room/price change").
   const [original, setOriginal] = useState<string>('');
@@ -180,6 +231,8 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
     if (!open) return;
     setError('');
     setSavedFinancials(null);
+    setRateApprovalInfo(null);
+    setStayTotalInput({});
     setReason('');
     setDetail(null);
     setLoading(true);
@@ -223,7 +276,11 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           halfDay: flagsToHalfDay(s.half_day_before, s.half_day_after),
           notes: s.notes || '',
           guestIds: (s.guests || []).map(g => g.id),
-          status: s.status
+          status: s.status,
+          baseNightlyRate: s.base_nightly_rate ?? null,
+          liveBaseRate: s.live_base_rate ?? null,
+          currentNightlyRate: s.nightly_rate,
+          pendingRateRequest: s.pendingRateRequest || s.pending_rate_request || null
         }));
         setStays(drafts);
         setOriginal(JSON.stringify({
@@ -269,7 +326,11 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       const next = { ...s, ...patch };
       if (patch.roomId !== undefined) {
         const room = (availByStay[s.key] || []).find(r => r.id === patch.roomId);
-        if (room) { next.roomNumber = room.room_number; next.roomTypeName = ar ? room.room_type_name_ar : room.room_type_name_en; }
+        if (room) {
+          next.roomNumber = room.room_number; next.roomTypeName = ar ? room.room_type_name_ar : room.room_type_name_en;
+          // New room → its catalogue rate is the live base for comparison.
+          next.liveBaseRate = room.base_rate;
+        }
       }
       return next;
     }));
@@ -293,7 +354,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       checkInDate: first?.checkInDate || '', checkOutDate: first?.checkOutDate || '',
       adults: 1, children: 0, nightlyRateOverride: '', ratePlanId: ratePlanId ?? null,
       halfDay: halfDayMode === 'NONE' ? 'none' : halfDayMode === 'BEFORE' ? 'before' : halfDayMode === 'AFTER' ? 'after' : 'both',
-      notes: '', guestIds: [], status: 'CONFIRMED'
+      notes: '', guestIds: [], status: 'CONFIRMED', currentNightlyRate: 0
     }]);
   };
 
@@ -308,6 +369,59 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       if (!ok) return;
     }
     setStays(prev => prev.filter(s => s.key !== key));
+  };
+
+  // ---- Nightly ↔ total (two-way) + half-day ----
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const stayNights = (s: StayDraft) =>
+    Math.max(0, Math.round((new Date(s.checkOutDate).getTime() - new Date(s.checkInDate).getTime()) / 86400000));
+  const previewStay = (s: StayDraft) =>
+    preview?.stays.find(ps => (s.id !== undefined && ps.stayId === s.id) || ps.roomId === s.roomId);
+  /** Nightly rate in force for the stay (server preview first, then the
+   * typed override, then the rate the modal opened with). */
+  const effectiveNightly = (s: StayDraft): number => {
+    const pv = previewStay(s);
+    if (pv) return pv.nightlyRate;
+    if (s.nightlyRateOverride !== '') return Number(s.nightlyRateOverride) || 0;
+    return s.currentNightlyRate;
+  };
+  const halfDaySlotsFor = (s: StayDraft) => (s.halfDay === 'both' ? 2 : s.halfDay === 'none' ? 0 : 1);
+  const halfDayDefaultPerSlot = (s: StayDraft): number => {
+    const slots = halfDaySlotsFor(s);
+    if (slots === 0) return 0;
+    const pv = previewStay(s);
+    const total = pv?.halfDayAmount ?? detail?.stays.find(ds => ds.id === s.id)?.half_day_amount ?? round2(effectiveNightly(s) / 2) * slots;
+    return round2(total / slots);
+  };
+  /** Explicit half-day TOTAL for the stay (sum of the enabled slots),
+   * or undefined when untouched — the server then uses its default. */
+  const halfDayOverrideTotal = (s: StayDraft): number | undefined => {
+    if (!s.halfDayOverride) return undefined;
+    const slots = halfDaySlotsFor(s);
+    if (slots === 0) return undefined;
+    const def = halfDayDefaultPerSlot(s);
+    const before = s.halfDay === 'before' || s.halfDay === 'both' ? (s.halfDayOverride.before ?? def) : 0;
+    const after = s.halfDay === 'after' || s.halfDay === 'both' ? (s.halfDayOverride.after ?? def) : 0;
+    return round2(before + after);
+  };
+  const setStayNightly = (s: StayDraft, text: string) => {
+    updateStay(s.key, { nightlyRateOverride: text });
+    const v = Number(text);
+    const n = stayNights(s);
+    if (Number.isFinite(v) && v >= 0 && n > 0) setStayTotalInput(prev => ({ ...prev, [s.key]: String(round2(v * n)) }));
+  };
+  const setStayTotal = (s: StayDraft, text: string) => {
+    setStayTotalInput(prev => ({ ...prev, [s.key]: text }));
+    const total = Number(text);
+    const n = stayNights(s);
+    if (Number.isFinite(total) && total >= 0 && n > 0) updateStay(s.key, { nightlyRateOverride: String(round2(total / n)) });
+  };
+  const resetStayRate = (s: StayDraft) => {
+    updateStay(s.key, { nightlyRateOverride: '' });
+    setStayTotalInput(prev => { const next = { ...prev }; delete next[s.key]; return next; });
+  };
+  const setHalfDaySlot = (s: StayDraft, slot: 'before' | 'after', value: number) => {
+    updateStay(s.key, { halfDayOverride: { ...(s.halfDayOverride || {}), [slot]: round2(Math.max(0, value)) } });
   };
 
   /** Body shared by the live preview and the save — same shape, same math. */
@@ -330,6 +444,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         children: s.children,
         nightlyRateOverride: s.nightlyRateOverride === '' ? undefined : Number(s.nightlyRateOverride),
         ratePlanId: s.ratePlanId ?? ratePlanId ?? undefined,
+        halfDayAmountOverride: halfDayOverrideTotal(s),
         halfDayBefore: flags.before,
         halfDayAfter: flags.after
       };
@@ -370,13 +485,13 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       return stays.some((s, i) => {
         const os = o.stays[i];
         if (!os) return true;
-        return s.roomId !== os.roomId || s.checkInDate !== os.checkInDate || s.checkOutDate !== os.checkOutDate || s.halfDay !== os.halfDay || s.nightlyRateOverride !== '';
+        return s.roomId !== os.roomId || s.checkInDate !== os.checkInDate || s.checkOutDate !== os.checkOutDate || s.halfDay !== os.halfDay || s.nightlyRateOverride !== '' || s.halfDayOverride !== undefined;
       });
     } catch { return false; }
   }, [original, currency, discountType, discountValue, depositExpected, applyTax, halfDayMode, stays]);
 
   const handleSave = async () => {
-    if (savedFinancials) { onClose(); return; }
+    if (savedFinancials || rateApprovalInfo) { onClose(); return; }
     setError('');
     if (stays.length === 0) { setError(ar ? 'أضف إقامة واحدة على الأقل' : 'Add at least one stay'); return; }
     for (const s of stays) {
@@ -391,7 +506,13 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
     if (dep !== undefined && dep < 0) { setError(ar ? 'العربون لا يمكن أن يكون سالباً' : 'Deposit cannot be negative'); return; }
     setSaving(true);
     try {
-      const res = await apiFetch<{ bookingId: number; financials: BookingFinancialsFull; services: ServicesSummary }>(`/api/reservations/bookings/${bookingId}`, {
+      const res = await apiFetch<{
+        bookingId: number; financials?: BookingFinancialsFull; services?: ServicesSummary;
+        applied?: { financials?: BookingFinancialsFull; services?: ServicesSummary };
+        approvalRequired?: boolean;
+        rateApprovals?: Array<{ stayId?: number; roomNumber?: string; approvalRequestId?: number; approvalRequestNumber?: string; oldNightlyRate?: number; requestedNightlyRate?: number; baseNightlyRate?: number; amount?: number; currency?: string }>;
+        message?: string;
+      }>(`/api/reservations/bookings/${bookingId}`, {
         method: 'PATCH',
         body: JSON.stringify({
           reason: reason.trim() || undefined,
@@ -429,6 +550,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
               children: s.children,
               nightlyRateOverride: s.nightlyRateOverride === '' ? undefined : Number(s.nightlyRateOverride),
               ratePlanId: s.ratePlanId ?? ratePlanId ?? undefined,
+              halfDayAmountOverride: halfDayOverrideTotal(s),
               halfDayBefore: flags.before,
               halfDayAfter: flags.after,
               notes: s.notes || undefined,
@@ -437,7 +559,24 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           })
         })
       });
-      setSavedFinancials({ financials: res.financials, services: res.services });
+      // A rate cut by a non-system-admin does NOT change the stored
+      // rate: the server saves the other edits and returns the pending
+      // approval (§4.2). The old rate stays in force — show the request
+      // numbers and keep the modal open on this banner.
+      const fin = res.financials || res.applied?.financials;
+      if (fin) setSavedFinancials({ financials: fin, services: res.services || res.applied?.services });
+      if (res.approvalRequired) {
+        const numbers = (res.rateApprovals || []).map(a => a.approvalRequestNumber || '').filter(Boolean);
+        setRateApprovalInfo({
+          numbers,
+          message: res.message || (ar
+            ? 'تم حفظ باقي التعديلات. خفض السعر بانتظار اعتماد المدير — السعر الحالي لم يتغيّر.'
+            : 'Other edits were saved. The rate reduction awaits manager approval — the current rate is unchanged.')
+        });
+        // Clear the typed overrides so they are not re-sent by accident;
+        // the pending request now carries them.
+        setStays(prev => prev.map(s => ({ ...s, nightlyRateOverride: '', halfDayOverride: undefined })));
+      }
       onSaved();
     } catch (e: unknown) {
       setError((e as Error).message);
@@ -465,6 +604,16 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" /> <span>{error}</span>
             </div>
           )}
+          {rateApprovalInfo && (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 space-y-1">
+              <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" /> {ar ? 'طلب خفض سعر معلّق بانتظار اعتماد المدير' : 'Rate-reduction request awaiting manager approval'}</div>
+              <div>{rateApprovalInfo.message}</div>
+              {rateApprovalInfo.numbers.length > 0 && (
+                <div className="font-mono font-bold">{rateApprovalInfo.numbers.join(' • ')}</div>
+              )}
+              <div className="text-[11px]">{ar ? 'السعر القديم ما زال ساريًا وظاهرًا في الحجز — لن يتغيّر إلا بعد اعتماد المدير.' : 'The old rate is still in force and shown on the booking — it changes only after the manager approves.'}</div>
+            </div>
+          )}
           {savedFinancials && (
             <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 space-y-1">
               <div className="font-bold flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4" /> {ar ? 'تم حفظ التعديل — الحساب بعد إعادة الحساب:' : 'Saved — recalculated financials:'}</div>
@@ -481,7 +630,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
             <div className="py-12 text-center text-slate-500">{ar ? 'جاري تحميل بيانات الحجز...' : 'Loading booking...'}</div>
           ) : (
             <>
-              {/* Guest */}
+              <Collapsible title={ar ? 'بيانات النزيل' : 'Guest Details'} summary={ar ? 'الاسم والهاتف والهوية' : 'Name, phone & ID'}>
               <div className="space-y-3">
                 <div className="font-bold text-sm text-slate-800 dark:text-slate-100">{ar ? 'بيانات النزيل' : 'Guest Details'}</div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -493,8 +642,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   <div><label className="label">{ar ? 'رقم الهوية / الجواز' : 'ID / Passport No.'}</label><input value={idNumber} onChange={e => setIdNumber(e.target.value)} className="input" /></div>
                 </div>
               </div>
+              </Collapsible>
 
-              {/* Pricing & booking meta */}
+              <Collapsible title={ar ? 'الأسعار وبيانات الحجز' : 'Pricing & Booking Details'} summary={ar ? 'عملة • خصم • عربون • خطة سعر • نصف يوم • ملاحظات' : 'Currency • discount • deposit • rate plan • half-day • notes'}>
               <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <div className="font-bold text-sm text-slate-800 dark:text-slate-100">{ar ? 'الأسعار وبيانات الحجز' : 'Pricing & Booking Details'}</div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
@@ -506,15 +656,16 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   </div>
                   <div>
                     <label className="label">{ar ? 'نوع الخصم' : 'Discount Type'}</label>
-                    <select value={discountType} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input">
+                    <select value={discountType} disabled={!canDiscount} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input disabled:opacity-50">
                       <option value="NONE">{ar ? 'بدون خصم' : 'None'}</option>
                       <option value="PERCENT">{ar ? 'نسبة مئوية %' : 'Percentage %'}</option>
                       <option value="FIXED">{ar ? 'مبلغ ثابت' : 'Fixed Amount'}</option>
                     </select>
+                    {!canDiscount && <p className="text-[11px] text-amber-600 font-semibold mt-1">{ar ? 'تغيير الخصم من صلاحيات المدير.' : 'Changing the discount is manager-only.'}</p>}
                   </div>
                   <div>
                     <label className="label">{ar ? 'قيمة الخصم' : 'Discount Value'}</label>
-                    <input type="number" step="0.01" min={0} disabled={discountType === 'NONE'} value={discountValue} onChange={e => setDiscountValue(e.target.value)} className="input disabled:opacity-50" />
+                    <input type="number" step="0.01" min={0} disabled={discountType === 'NONE' || !canDiscount} value={discountValue} onChange={e => setDiscountValue(e.target.value)} className="input disabled:opacity-50" />
                   </div>
                   <div>
                     <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
@@ -574,8 +725,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   <textarea value={notes} onChange={e => setNotes(e.target.value)} className="input" rows={2} />
                 </div>
               </div>
+              </Collapsible>
 
-              {/* Payment schedule + reminder rhythm + trusted pay-later (034). */}
+              <Collapsible title={ar ? 'طريقة الدفع والتذكير' : 'Payment schedule & reminders'} summary={ar ? 'دفع كامل / عربون + باقي / يومي • تذكير التحصيل • ضيف موثوق' : 'Pay in full / deposit + balance / per day • reminders • pay later'}>
               <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs">
                 <div className="font-bold text-sm">{ar ? 'طريقة الدفع والتذكير' : 'Payment schedule & reminders'}</div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -632,6 +784,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   </div>
                 )}
               </div>
+              </Collapsible>
 
               {/* Stays editor */}
               <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -664,6 +817,20 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                             {!roomInList && s.roomId > 0 && <option value={s.roomId}>#{s.roomNumber} — {s.roomTypeName} {ar ? '(الحالية)' : '(current)'}</option>}
                             {avail.map(r => <option key={r.id} value={r.id}>#{r.room_number} — {ar ? r.room_type_name_ar : r.room_type_name_en} ({fmtMoney(r.base_rate, baseCurrency)})</option>)}
                           </select>
+                          {(() => {
+                            const room = avail.find(r => r.id === s.roomId);
+                            const { base } = stayBaseRate({ base_nightly_rate: s.baseNightlyRate ?? null, live_base_rate: s.liveBaseRate ?? null });
+                            if (!room && base == null) return null;
+                            const maxAdults = room?.max_adults;
+                            const maxChildren = room?.max_children;
+                            return (
+                              <div className="text-[11px] text-slate-500 mt-1">
+                                {ar ? 'نوع الغرفة:' : 'Room type:'} {s.roomTypeName}
+                                {base != null && (<span> • {ar ? 'السعر الأساسي:' : 'Standard rate:'} <strong className="text-slate-700 dark:text-slate-200">{fmtMoney(base, currency)}</strong></span>)}
+                                {maxAdults != null && (<span> • {ar ? `أقصى عدد: ${maxAdults + (maxChildren || 0)}` : `Max occupancy: ${maxAdults + (maxChildren || 0)}`}</span>)}
+                              </div>
+                            );
+                          })()}
                         </div>
                         <div>
                           <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الوصول' : 'Check-in'}</label>
@@ -681,9 +848,100 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                           <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الأطفال' : 'Children'}</label>
                           <input type="number" min={0} value={s.children} onChange={e => updateStay(s.key, { children: Number(e.target.value) })} className="input py-1.5" />
                         </div>
-                        <div>
-                          <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'سعر الليلة (تجاوز)' : 'Nightly Rate Override'}</label>
-                          <input type="number" step="0.01" min={0} value={s.nightlyRateOverride} onChange={e => updateStay(s.key, { nightlyRateOverride: e.target.value })} className="input py-1.5" placeholder={ar ? 'السعر الافتراضي' : 'Default rate'} />
+                        <div className="col-span-2 sm:col-span-3 space-y-2">
+                          <div className="grid grid-cols-2 gap-3">
+                            <div>
+                              <label className="text-[11px] text-slate-500 block mb-1">{ar ? `سعر الليلة (${currency})` : `Nightly rate (${currency})`}</label>
+                              <input type="number" step="0.01" min={0} value={s.nightlyRateOverride} onChange={e => setStayNightly(s, e.target.value)} className="input py-1.5" placeholder={String(effectiveNightly(s))} />
+                              <p className="text-[11px] text-slate-500 mt-1">{ar ? 'عدّل سعر الليلة ← الإجمالي يتحدث تلقائيًا' : 'Edit the nightly rate → the total updates automatically'}</p>
+                            </div>
+                            <div>
+                              <label className="text-[11px] text-slate-500 block mb-1">{ar ? `إجمالي الليالي (${currency})` : `Nights total (${currency})`}</label>
+                              <input type="number" step="0.01" min={0} value={stayTotalInput[s.key] ?? String(round2(effectiveNightly(s) * stayNights(s)))} onChange={e => setStayTotal(s, e.target.value)} className="input py-1.5" />
+                              <p className="text-[11px] text-slate-500 mt-1">{ar ? 'عدّل الإجمالي ← سعر الليلة يُعاد حسابه مباشرة' : 'Edit the total → the nightly rate is recalculated'}</p>
+                            </div>
+                          </div>
+                          {s.nightlyRateOverride !== '' && (
+                            <button type="button" onClick={() => resetStayRate(s)} className="text-[11px] text-blue-600 font-semibold cursor-pointer">
+                              {ar ? 'إعادة للسعر الحالي' : 'Reset to current rate'}
+                            </button>
+                          )}
+                          {(() => {
+                            const { base, frozen } = stayBaseRate({ base_nightly_rate: s.baseNightlyRate ?? null, live_base_rate: s.liveBaseRate ?? null });
+                            const override = s.nightlyRateOverride === '' ? null : Number(s.nightlyRateOverride);
+                            const pending = s.pendingRateRequest;
+                            return (
+                              <div className="mt-1 space-y-0.5 text-[11px] leading-snug">
+                                {base != null && (
+                                  <div className="text-slate-500">
+                                    {frozen ? (ar ? 'السعر الأساسي:' : 'Standard rate:') : (ar ? 'السعر الأساسي الحالي:' : 'Current standard rate:')}
+                                    {' '}<strong className="text-slate-700 dark:text-slate-200">{fmtMoney(base, currency)}</strong>
+                                    {s.currentNightlyRate > 0 && s.currentNightlyRate !== base && (
+                                      <span> • {ar ? 'سعر الحجز الحالي:' : 'Current booking rate:'} <strong className="text-slate-700 dark:text-slate-200">{fmtMoney(s.currentNightlyRate, currency)}</strong></span>
+                                    )}
+                                  </div>
+                                )}
+                                {pending && (
+                                  <div className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
+                                    {ar ? 'طلب خفض معلّق بانتظار الاعتماد' : 'Rate-reduction request pending approval'}
+                                    {pending.requestNumber || pending.request_number ? ` — ${pending.requestNumber || pending.request_number}` : ''}
+                                    {ar ? ' — السعر القديم سارٍ' : ' — old rate still in force'}
+                                  </div>
+                                )}
+                                {override != null && base != null && override < base && (
+                                  <div className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
+                                    {(() => { const { diff, pct } = rateDiff(base, override); return ar
+                                      ? `خفض ${fmtMoney(Math.abs(diff), currency)} /ليلة (${pct}%) عن السعر الأساسي — ${isSystemAdmin ? 'سيُطبَّق فورًا ويُسجَّل في سجل التدقيق باسمك.' : 'سيُرسل طلب اعتماد للمدير ولن يسري قبل موافقته.'}`
+                                      : `Cut of ${fmtMoney(Math.abs(diff), currency)} /night (${pct}%) below the standard rate — ${isSystemAdmin ? 'applies immediately and is recorded in the audit log.' : 'will be sent to the manager for approval and does not apply before approval.'}`; })()}
+                                  </div>
+                                )}
+                                {override != null && base != null && override > base && (
+                                  <div className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                    {ar ? 'رفع سعر — يُطبَّق فورًا ويُسجَّل في سجل التدقيق.' : 'Price increase — applies immediately and is recorded in the audit log.'}
+                                  </div>
+                                )}
+                                {override != null && base != null && override < base && !isSystemAdmin && (
+                                  <div className="text-slate-500">{ar ? 'السبب إجباري أدناه — يُرسل مع طلب الاعتماد.' : 'A reason is required below — it is sent with the approval request.'}</div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          {s.halfDay !== 'none' && (() => {
+                            const slots = halfDaySlotsFor(s);
+                            const def = halfDayDefaultPerSlot(s);
+                            const ov = s.halfDayOverride || {};
+                            const pv = previewStay(s);
+                            const defTotal = pv?.halfDayAmount ?? detail?.stays.find(ds => ds.id === s.id)?.half_day_amount ?? round2(def * slots);
+                            const curTotal = halfDayOverrideTotal(s);
+                            return (
+                              <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-900/20 p-3 space-y-2">
+                                <div className="font-bold text-amber-800 dark:text-amber-200">{ar ? 'نصف يوم (بند مستقل بسعر قابل للتعديل)' : 'Half-day (independent adjustable line)'}</div>
+                                <div className="text-[11px] text-slate-500">{ar ? `الافتراضي: نصف سعر الليلة = ${fmtMoney(def, currency)} / خانة` : `Default: half the nightly rate = ${fmtMoney(def, currency)} / slot`}</div>
+                                <div className="grid grid-cols-2 gap-3">
+                                  {(s.halfDay === 'before' || s.halfDay === 'both') && (
+                                    <div>
+                                      <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'قبل المغادرة (Before Checkout)' : 'Before checkout'}</label>
+                                      <input type="number" step="0.01" min={0} value={ov.before ?? def} onChange={e => setHalfDaySlot(s, 'before', Number(e.target.value))} className="input py-1.5" />
+                                    </div>
+                                  )}
+                                  {(s.halfDay === 'after' || s.halfDay === 'both') && (
+                                    <div>
+                                      <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'بعد المغادرة (After Checkout)' : 'After checkout'}</label>
+                                      <input type="number" step="0.01" min={0} value={ov.after ?? def} onChange={e => setHalfDaySlot(s, 'after', Number(e.target.value))} className="input py-1.5" />
+                                    </div>
+                                  )}
+                                </div>
+                                {curTotal !== undefined && curTotal < defTotal - 0.005 && (
+                                  <div className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-semibold text-[11px]">
+                                    {ar ? `أقل من الافتراضي بفرق ${fmtMoney(round2(defTotal - curTotal), currency)} — ` : `Below the default by ${fmtMoney(round2(defTotal - curTotal), currency)} — `}
+                                    {isSystemAdmin
+                                      ? (ar ? 'سيُطبَّق فورًا ويُسجَّل في التدقيق باسمك.' : 'applies immediately and is recorded under your name.')
+                                      : (ar ? 'يحتاج اعتماد المدير — السبب إجباري أدناه.' : 'needs manager approval — a reason is required below.')}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                         <div>
                           <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'نصف اليوم لهذه الإقامة' : 'Half-day for this stay'}</label>
@@ -710,6 +968,14 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Remaining + payment separation — always visible. */}
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap gap-x-4 gap-y-1 font-semibold text-xs">
+                <span>{ar ? 'المتبقي:' : 'Remaining:'} <strong className="text-rose-600">{fmtMoney(preview ? preview.new.balanceDue : (detail?.financials.balanceDue ?? 0), currency)}</strong></span>
+                <span>{ar ? 'المدفوع الحالي (المعتمد):' : 'Paid so far (approved):'} <strong>{fmtMoney(preview ? preview.new.netCollected : (detail?.financials.netCollected ?? 0), currency)}</strong></span>
+                <span>{ar ? 'العملة:' : 'Currency:'} <strong>{currency}</strong></span>
+              </div>
+              <p className="text-[11px] text-slate-500">{ar ? 'تم فصل الدفع عن نافذة الحجز. استخدم زر «دفع» من بطاقة الحجز.' : 'Payment is separate from the booking window. Use the “Pay” button on the booking card.'}</p>
 
               {/* Reason */}
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -763,6 +1029,23 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
                       <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-100"><span>{ar ? 'المستحق بعد التعديل' : 'Balance due after edit'}</span><span>{fmtMoney(preview.new.balanceDue, preview.currency)}</span></div>
                       <div className="flex items-center justify-between"><span>{ar ? 'المدفوع المعتمد (لا يتغير)' : 'Approved paid (unchanged)'}</span><span>{fmtMoney(preview.new.netCollected, preview.currency)}</span></div>
                     </div>
+                    {preview.stays.map(ps => {
+                      const draft = stays.find(s => s.id === ps.stayId || s.roomId === ps.roomId);
+                      const { base } = draft ? stayBaseRate({ base_nightly_rate: draft.baseNightlyRate ?? null, live_base_rate: draft.liveBaseRate ?? null }) : { base: ps.baseNightlyRate ?? null };
+                      const needsApproval = ps.requiresApproval === true || (base != null && ps.nightlyRate < base);
+                      if (!needsApproval) return null;
+                      const { diff } = base != null ? rateDiff(base, ps.nightlyRate) : { diff: 0 };
+                      return (
+                        <div key={ps.stayId ?? ps.roomId} className="pt-1 text-amber-700 dark:text-amber-300 font-semibold flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>
+                            {ar
+                              ? `غرفة #${ps.roomNumber}: السعر المطلوب ${fmtMoney(ps.nightlyRate, preview.currency)} أقل من الأساسي ${base != null ? fmtMoney(base, preview.currency) : '—'} بفرق ${fmtMoney(Math.abs(diff), preview.currency)} /ليلة — ${isSystemAdmin ? 'سيُطبَّق فورًا ويُسجَّل في التدقيق.' : 'يحتاج اعتماد المدير ولن يسري قبل الاعتماد.'}`
+                              : `Room #${ps.roomNumber}: requested ${fmtMoney(ps.nightlyRate, preview.currency)} is below the standard ${base != null ? fmtMoney(base, preview.currency) : '—'} by ${fmtMoney(Math.abs(diff), preview.currency)} /night — ${isSystemAdmin ? 'applies immediately and is recorded in the audit log.' : 'needs manager approval and does not apply before approval.'}`}
+                          </span>
+                        </div>
+                      );
+                    })}
                     {preview.new.depositExceedsTotal && (
                       <div className="pt-1 text-rose-600 font-semibold flex items-start gap-1.5">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -784,7 +1067,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           <div className="flex items-center gap-2">
             <button onClick={onClose} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
             <button onClick={handleSave} disabled={saving || loading || !detail} className="btn-primary text-xs">
-              {saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : savedFinancials ? (ar ? 'تم الحفظ — إغلاق' : 'Saved — Close') : (ar ? 'حفظ التعديل' : 'Save Changes')}
+              {saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : (savedFinancials || rateApprovalInfo) ? (ar ? 'تم الحفظ — إغلاق' : 'Saved — Close') : (ar ? 'حفظ التعديل' : 'Save Changes')}
             </button>
           </div>
         </div>

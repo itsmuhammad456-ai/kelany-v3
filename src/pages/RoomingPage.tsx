@@ -8,6 +8,7 @@ import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import type { BoardData, FrontDeskStay } from './frontdesk/types';
+import { RateLines, PendingRateBadge, stayPendingRate, ChannelBadge, ChannelRow, ChannelReceivableNote, type PendingRateRequest, type StaySummary, type ChannelSource } from '../components/reservations/BookingCard';
 import { MultiCurrencyPaymentModal, type BookingFinancialsFull } from '../components/reservations/MultiCurrencyPaymentModal';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
@@ -65,14 +66,24 @@ interface ArchiveStay { id: number; room_id: number; room_number: string; status
 interface ArchiveBooking {
   id: number; booking_number: string; status: string; currency?: string;
   full_name: string; full_name_ar: string; phone: string;
+  /** Booking channel (migration 028) — bk.* carries channel_id /
+      collection_mode; code/name arrive once the backend joins them. */
+  channel_id?: number | null;
+  channel_code?: string | null;
+  channel_name_ar?: string | null;
+  channel_name_en?: string | null;
+  collection_mode?: string | null;
+  external_reservation_code?: string | null;
+  source_name_ar?: string;
+  source_name_en?: string;
   stays: ArchiveStay[];
   financials?: { balanceDue: number; totalAmount: number; approvedCollected: number; pendingApprovalAmount: number; currency: string; guestDue?: number; pendingCoveredDue?: number; netCollected?: number };
   buffet?: { total: number; paid: number; remaining: number; ordersCount: number };
 }
 
 interface BookingDetail {
-  booking: { id: number; booking_number: string; status: string; currency: string; primary_guest_id: number; full_name: string; full_name_ar: string; phone: string };
-  stays: Array<ArchiveStay & { adults: number; children: number; nightly_rate: number; total_room_amount: number }>;
+  booking: { id: number; booking_number: string; status: string; currency: string; primary_guest_id: number; full_name: string; full_name_ar: string; phone: string; channel_id?: number | null; channel_code?: string | null; channel_name_ar?: string | null; channel_name_en?: string | null; collection_mode?: string | null; external_reservation_code?: string | null; source_name_ar?: string; source_name_en?: string };
+  stays: Array<ArchiveStay & { adults: number; children: number; nightly_rate: number; total_room_amount: number; base_nightly_rate?: number | null; live_base_rate?: number | null; channel_gross?: number | null; channel_commission?: number | null; channel_commission_rate?: number | null; channel_net_receivable?: number | null; collection_mode?: string | null; extension_of_stay_id?: number | null; direct_nightly_rate?: number | null; pendingRateRequest?: PendingRateRequest | null; pending_rate_request?: PendingRateRequest | null }>;
   charges: Array<{ id: number; description: string; total_amount: number; charge_type: string }>;
   payments: Array<{ id: number; amount: number; currency: string; status: string; payment_method: string }>;
   history: Array<{ id: number; action: string; details: string; created_at: string; user_name?: string }>;
@@ -83,6 +94,15 @@ interface BookingDetail {
 }
 
 interface SuiteRow { id: number; name_ar: string; blockedRooms: string[]; status: string; children: Array<{ room_id: number; room_number: string }> }
+
+/** Channel money for the room page's staying guest (mirrors the
+    /api/channels/bookings/:id/money shape used by the details drawer). */
+interface RoomChannelMoney {
+  channelName?: string; channelGross?: number; channelCommission?: number; channelNet?: number;
+  extensionTotal?: number; outstanding?: number;
+  channelStays?: Array<{ id: number }>;
+  booking?: { collection_mode?: string; channel_code?: string; channel_name_ar?: string; channel_name_en?: string };
+}
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const tomorrowISO = () => new Date(Date.now() + 86400000).toISOString().slice(0, 10);
@@ -121,6 +141,9 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   const [selectedRoomId, setSelectedRoomId] = useState<number | null>(null);
   const [detail, setDetail] = useState<BookingDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  /** Channel money for the staying guest's booking (settlement state +
+      channel name/code) — fetched only for channel bookings. */
+  const [roomChannelMoney, setRoomChannelMoney] = useState<RoomChannelMoney | null>(null);
   /** Guest-credit ledger popup (migration 041) — balance + ledger +
    *  top-up / refund forms for the staying guest. */
   const [creditModalOpen, setCreditModalOpen] = useState(false);
@@ -248,17 +271,17 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
 
   const roomPastStays = useMemo(() => {
     if (!selectedRoom) return [];
-    const rows: Array<{ guest: string; phone: string; bookingNumber: string; in: string; out: string; status: string }> = [];
+    const rows: Array<{ guest: string; phone: string; bookingNumber: string; in: string; out: string; status: string; channel: ChannelSource }> = [];
     archive.forEach((b) => b.stays.filter((s) => s.room_id === selectedRoom.id && (s.status === 'CHECKED_OUT' || s.status === 'CANCELLED' || s.status === 'NO_SHOW')).forEach((s) =>
-      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, in: s.check_in_date, out: s.check_out_date, status: s.status })));
+      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, in: s.check_in_date, out: s.check_out_date, status: s.status, channel: { channel_id: b.channel_id ?? null, channel_code: b.channel_code ?? null, source_name_ar: b.source_name_ar ?? null, source_name_en: b.source_name_en ?? null, collection_mode: b.collection_mode ?? null } })));
     return rows.sort((a, b) => (a.out < b.out ? 1 : -1));
   }, [archive, selectedRoom]);
 
   const roomUpcoming = useMemo(() => {
     if (!selectedRoom) return [];
-    const rows: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string }> = [];
+    const rows: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource }> = [];
     archive.forEach((b) => b.stays.filter((s) => s.room_id === selectedRoom.id && s.status === 'CONFIRMED' && s.check_out_date >= today).forEach((s) =>
-      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials ? guestDueOf(b.financials) : 0, currency: b.financials?.currency || b.currency || cur })));
+      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials ? guestDueOf(b.financials) : 0, currency: b.financials?.currency || b.currency || cur, channel: { channel_id: b.channel_id ?? null, channel_code: b.channel_code ?? null, source_name_ar: b.source_name_ar ?? null, source_name_en: b.source_name_en ?? null, collection_mode: b.collection_mode ?? null } })));
     return rows.sort((a, b) => (a.in > b.in ? 1 : -1));
   }, [archive, selectedRoom, today]);
 
@@ -286,6 +309,15 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
       .finally(() => setDetailLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, selectedRoomId, board]);
+
+  // Channel money for the room page (settlement state + channel name):
+  // fetched only once the detail shows a channel booking.
+  useEffect(() => {
+    if (!detail || !detail.booking.channel_id) { setRoomChannelMoney(null); return; }
+    apiFetch<RoomChannelMoney>(`/api/channels/bookings/${detail.booking.id}/money`)
+      .then(setRoomChannelMoney)
+      .catch(() => setRoomChannelMoney(null));
+  }, [detail]);
 
   const reloadAll = async () => { await load(); };
 
@@ -474,6 +506,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
                     <span className="text-[11px] text-slate-500">{b.booking_number}</span>
                     <span className="text-[11px] text-slate-500">{firstStay ? `${firstStay.check_in_date} ← ${firstStay.check_out_date}` : ''}</span>
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800">{b.status}</span>
+                    <ChannelBadge channel={b} ar={ar} />
                     {archiveGuestDue > 0 && <span className="text-[11px] font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(archiveGuestDue, archiveCur)}</span>}
                     {archiveGuestDue <= 0 && <span className="text-[11px] font-bold text-emerald-600">{ar ? 'مدفوعة' : 'Paid'}</span>}
                   </button>
@@ -497,6 +530,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           ar={ar} room={selectedRoom} status={statusOf(selectedRoom)}
           activeStay={activeStay} nextStay={nextStay}
           detail={detail} detailLoading={detailLoading}
+          channelMoney={roomChannelMoney}
           pastStays={roomPastStays} upcoming={roomUpcoming}
           bookDateIn={bookDateIn} bookDateOut={bookDateOut}
           setBookDateIn={setBookDateIn} setBookDateOut={setBookDateOut}
@@ -569,6 +603,11 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
             <div><label className="label">{ar ? 'تاريخ المغادرة الجديد' : 'New check-out date'}</label>
               <input type="date" value={extendDate} min={extendStay.check_out_date} onChange={(e) => setExtendDate(e.target.value)} className="input w-full" />
               <p className="text-[11px] text-slate-500 mt-1">{ar ? `من ${extendStay.check_out_date} إلى ${extendDate || '—'} — ${nightsBetween(extendStay.check_in_date, extendDate || extendStay.check_out_date)} ليلة إجمالاً` : `From ${extendStay.check_out_date} to ${extendDate || '—'}`}</p>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 font-semibold">
+                {ar
+                  ? `السعر المطبَّق على الليالي المضافة: ${fmtMoney(detail?.stays.find((s) => s.id === extendStay.id)?.nightly_rate ?? selectedRoom?.effective_rate ?? 0, detail?.booking.currency || baseCurrency)} /ليلة — نفس سعر الإقامة الحالي، بلا تغيير سعر.`
+                  : `Rate applied to the added nights: ${fmtMoney(detail?.stays.find((s) => s.id === extendStay.id)?.nightly_rate ?? selectedRoom?.effective_rate ?? 0, detail?.booking.currency || baseCurrency)} /night — the stay's current rate, no rate change.`}
+              </p>
             </div>
             <div className="flex gap-2">
               <button disabled={busy || !extendDate || extendDate <= extendStay.check_out_date} onClick={() => { const s = extendStay; setExtendStay(null); doExtend(s, extendDate); }} className="flex-1 px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-bold disabled:opacity-40">{ar ? 'تأكيد التمديد' : 'Confirm extension'}</button>
@@ -645,8 +684,11 @@ function RoomPageView(props: {
   ar: boolean; room: RoomRow; status: StatusKey;
   activeStay: FrontDeskStay | null; nextStay: FrontDeskStay | null | undefined;
   detail: BookingDetail | null; detailLoading: boolean;
-  pastStays: Array<{ guest: string; phone: string; bookingNumber: string; in: string; out: string; status: string }>;
-  upcoming: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string }>;
+  /** Channel money for the staying guest's booking (settlement state +
+      channel name/code) — null for direct bookings. */
+  channelMoney?: RoomChannelMoney | null;
+  pastStays: Array<{ guest: string; phone: string; bookingNumber: string; in: string; out: string; status: string; channel: ChannelSource }>;
+  upcoming: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource }>;
   bookDateIn: string; bookDateOut: string; setBookDateIn: (v: string) => void; setBookDateOut: (v: string) => void;
   baseCurrency: string; msg: string; busy: boolean;
   canPay: boolean; canFrontDesk: boolean; canHk: boolean; canBook: boolean;
@@ -661,6 +703,16 @@ function RoomPageView(props: {
   const meta = STATUS_META[status];
   const fin = detail?.financials;
   const occupied = !!activeStay;
+  // Channel of the staying guest's booking: the money endpoint's booking
+  // row carries channel_code + channel name, which the detail payload lacks.
+  const roomChannel: ChannelSource | null = detail ? {
+    ...detail.booking,
+    channel_code: props.channelMoney?.booking?.channel_code ?? detail.booking.channel_code ?? null,
+    channel_name_ar: props.channelMoney?.channelName || detail.booking.channel_name_ar || null,
+  } : null;
+  const roomChannelTotals = props.channelMoney && (props.channelMoney.channelStays?.length || 0) > 0
+    ? { gross: props.channelMoney.channelGross || 0, commission: props.channelMoney.channelCommission || 0, net: props.channelMoney.channelNet || 0, hasChannelStays: true }
+    : null;
   const btn = (label: string, icon: React.ReactNode, onClick: () => void, opts?: { gold?: boolean; disabled?: boolean; danger?: boolean }) => (
     <button onClick={onClick} disabled={opts?.disabled || props.busy}
       className={`flex items-center justify-center gap-1.5 px-2 py-2.5 rounded-xl text-[11px] font-bold border transition disabled:opacity-40 ${opts?.gold ? 'bg-[#c9a227] text-[#0d2a45] border-[#c9a227] hover:bg-[#d9b73a]' : opts?.danger ? 'bg-rose-600 text-white border-rose-600 hover:bg-rose-700' : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:border-[#c9a227]'}`}>
@@ -695,11 +747,36 @@ function RoomPageView(props: {
               <p className="text-base font-extrabold">{activeStay.full_name_ar || activeStay.full_name}</p>
               {activeStay.phone && <p className="text-xs text-slate-500 flex items-center gap-1"><Phone className="w-3.5 h-3.5" /> {activeStay.phone}</p>}
               <p className="text-xs text-slate-500">{ar ? 'الحجز' : 'Booking'}: <span className="font-bold text-slate-700 dark:text-slate-200">{activeStay.booking_number}</span></p>
+              {roomChannel && (
+                <div className="pt-1">
+                  <ChannelRow
+                    channel={roomChannel}
+                    stays={detail?.stays as unknown as StaySummary[]}
+                    currency={detail?.booking.currency || props.baseCurrency}
+                    ar={ar}
+                    directRate={room.base_rate}
+                    settlement={props.channelMoney ? { outstanding: props.channelMoney.outstanding, net: props.channelMoney.channelNet } : null}
+                  />
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'الوصول' : 'Check-in'}</div><div className="font-bold">{activeStay.check_in_date}</div></div>
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'المغادرة' : 'Check-out'}</div><div className="font-bold">{activeStay.check_out_date}</div></div>
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'الليالي' : 'Nights'}</div><div className="font-bold">{nightsBetween(activeStay.check_in_date, activeStay.check_out_date)}</div></div>
-                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'السعر الليلي' : 'Nightly rate'}</div><div className="font-bold">{fmtMoney(detail?.stays.find((s) => s.id === activeStay.id)?.nightly_rate ?? room.effective_rate, props.baseCurrency)}</div></div>
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2">
+                  <div className="text-slate-500">{ar ? 'السعر الليلي' : 'Nightly rate'}</div>
+                  {(() => {
+                    const dStay = detail?.stays.find((s) => s.id === activeStay.id);
+                    if (!dStay) return <div className="font-bold">{fmtMoney(room.effective_rate, props.baseCurrency)}</div>;
+                    return (
+                      <div className="space-y-0.5">
+                        <div className="font-bold">{fmtMoney(dStay.nightly_rate, props.baseCurrency)}</div>
+                        <RateLines stay={dStay as unknown as StaySummary} currency={detail?.booking.currency || props.baseCurrency} ar={ar} />
+                        {(() => { const p = stayPendingRate(dStay as unknown as StaySummary); return p ? <PendingRateBadge request={p} ar={ar} currency={detail?.booking.currency || props.baseCurrency} /> : null; })()}
+                      </div>
+                    );
+                  })()}
+                </div>
               </div>
               {nextStay && (
                 <div className="rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 p-2 text-xs">
@@ -733,6 +810,15 @@ function RoomPageView(props: {
                     <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'العربون' : 'Deposit'}</div><div className="font-bold">{fmtMoney(fin.depositPaid, fin.currency)} / {fmtMoney(fin.depositExpected, fin.currency)} • {fin.depositStatus}</div></div>
                   </div>
                   {fin.overpayment > 0 && <p className="text-[11px] font-bold text-emerald-600">{ar ? 'زيادة مدفوعة: ' : 'Overpayment: '}{fmtMoney(fin.overpayment, fin.currency)}{ar ? ' — تتحول لرصيد الضيف عند الاعتماد' : ' — becomes guest credit on approval'}</p>}
+                  {detail && roomChannel && (
+                    <ChannelReceivableNote
+                      channel={roomChannel}
+                      stays={detail.stays as unknown as StaySummary[]}
+                      currency={detail.booking.currency || props.baseCurrency}
+                      ar={ar}
+                      totals={roomChannelTotals}
+                    />
+                  )}
                   {detail?.guestCredit && (
                     <div className="rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 p-2 text-xs space-y-1">
                       <div className="flex items-center justify-between">
@@ -823,6 +909,7 @@ function RoomPageView(props: {
                   {props.pastStays.slice(0, 6).map((p, i) => (
                     <li key={i} className="text-xs flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800">
                       <span className="font-bold">{p.guest}</span><span className="text-slate-500">{p.in} ← {p.out}</span><span className="text-slate-500">{p.bookingNumber}</span><span className="font-bold text-slate-500">{p.status}</span>
+                      <ChannelBadge channel={p.channel} ar={ar} />
                     </li>
                   ))}
                 </ul>
@@ -834,6 +921,7 @@ function RoomPageView(props: {
                   {props.upcoming.slice(0, 6).map((u) => (
                     <li key={u.bookingId + u.in} className="text-xs flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-900">
                       <span className="font-bold">{u.guest}</span><span className="text-slate-500">{u.in} ← {u.out}</span><span className="text-slate-500">{u.bookingNumber}</span>
+                      <ChannelBadge channel={u.channel} ar={ar} />
                       {u.balance > 0 && <span className="font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(u.balance, u.currency)}</span>}
                     </li>
                   ))}

@@ -638,6 +638,12 @@ export interface StayInput {
   adults?: number;
   children?: number;
   nightlyRateOverride?: number;
+  /** Explicit half-day amounts (reference edit model): total for the
+   * stay, or per-slot (before/after checkout) amounts — per-slot wins
+   * when given. Absent = derived (half the nightly rate per slot). */
+  halfDayAmount?: number;
+  halfDayBeforeAmount?: number;
+  halfDayAfterAmount?: number;
   guestIds?: number[];
   notes?: string;
   halfDayBefore?: boolean;
@@ -648,6 +654,56 @@ export interface StayInput {
   extensionOfStayId?: number | null;
   /** Index into the same request's stays array — resolves to the created stay id (extension nights). */
   extensionOfStayIndex?: number | null;
+}
+
+/**
+ * Explicit half-day amounts (reference edit model): per-slot amounts win
+ * when given; else an explicit total splits across the selected slots
+ * (half each when both, whole amount when one); absent = derived from
+ * the nightly rate (half the nightly rate per slot). Negative amounts
+ * are refused. The caller must ignore the result for whole-suite
+ * children — the suite reconciliation overwrites their half-day.
+ */
+export function resolveExplicitHalfDayAmount(opts: {
+  nightlyRate: number;
+  percent: number;
+  before: boolean;
+  after: boolean;
+  halfDayAmount?: number;
+  halfDayBeforeAmount?: number;
+  halfDayAfterAmount?: number;
+}): number {
+  const derivedPerSlot = halfDayAmount(opts.nightlyRate, opts.percent, 1);
+  const explicit = (v: number | undefined) => v !== undefined && v !== null && Number.isFinite(Number(v));
+  if (explicit(opts.halfDayBeforeAmount) && Number(opts.halfDayBeforeAmount) < 0) {
+    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  }
+  if (explicit(opts.halfDayAfterAmount) && Number(opts.halfDayAfterAmount) < 0) {
+    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  }
+  if (explicit(opts.halfDayAmount) && Number(opts.halfDayAmount) < 0) {
+    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  }
+  const total = opts.halfDayAmount !== undefined ? roundMoney(Number(opts.halfDayAmount)) : null;
+  const beforeAmt = !opts.before
+    ? 0
+    : explicit(opts.halfDayBeforeAmount)
+      ? roundMoney(Number(opts.halfDayBeforeAmount))
+      : total !== null
+        ? opts.after
+          ? roundMoney(total / 2)
+          : total
+        : derivedPerSlot;
+  const afterAmt = !opts.after
+    ? 0
+    : explicit(opts.halfDayAfterAmount)
+      ? roundMoney(Number(opts.halfDayAfterAmount))
+      : total !== null
+        ? opts.before
+          ? roundMoney(total - beforeAmt)
+          : total
+        : derivedPerSlot;
+  return roundMoney(beforeAmt + afterAmt);
 }
 
 export function createBooking(
@@ -692,6 +748,22 @@ export function createBooking(
   // checked after pricing, once the total planned room amount is known.
   if (params.depositExpected !== undefined && params.depositExpected !== null && Number(params.depositExpected) < 0) {
     throw new ReservationError('INVALID_DEPOSIT', 'Deposit expected cannot be negative');
+  }
+
+  // Discount permission (design §5.3): `reservations.discount` exists in
+  // the seed but was never enforced — a receptionist (who lacks it) could
+  // cut the total with a booking discount. A discount at creation needs
+  // the permission; it is NOT an approval request (the role that holds
+  // the permission applies it directly).
+  if (
+    ((params.discountType && params.discountType !== 'NONE') || Number(params.discountValue || 0) > 0) &&
+    !params.user.permissions.includes('reservations.discount')
+  ) {
+    throw new ReservationError(
+      'DISCOUNT_PERMISSION_REQUIRED',
+      'تغيير الخصم من صلاحيات المدير — لا تملك صلاحية reservations.discount',
+      403
+    );
   }
 
   // Ensure no duplicate rooms with overlapping dates inside the same request payload
@@ -812,6 +884,19 @@ export function createBooking(
 
   const bookingId = Number(bkRes.lastInsertRowid);
   const createdStays: Array<Record<string, unknown>> = [];
+  // Direct rate changes by the System Admin at creation (§9 row 2):
+  // an explicit override that differs from the frozen base is applied
+  // immediately (no approval) but is NEVER silent — one audit row per
+  // stay, with the admin's name, both rates and the reason (none at
+  // creation — the booking itself is the record).
+  const directRateChanges: Array<{
+    roomNumber: string;
+    baseNightlyRate: number;
+    requestedRate: number;
+    /** Half-day-only direct change: default vs explicit amount. */
+    halfDayOld?: number;
+    halfDayNew?: number;
+  }> = [];
 
   // Whole-suite pricing is computed ONCE on the suite total (see
   // calculateWholeSuitePricing): the suite nightly price is exactly
@@ -882,8 +967,21 @@ export function createBooking(
     // Half-day amount is priced off the nightly rate and stored separately:
     // total_room_amount stays nights-only so existing pricing/journal logic
     // is untouched; the summary adds half_day_amount to the planned total.
+    // Explicit amounts (reference edit model) win over the derived
+    // default; whole-suite children ignore them — the suite
+    // reconciliation below overwrites their half-day from the suite price.
     const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
-    const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+    const stayHalfDayAmount = suitePerRoom
+      ? halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount)
+      : resolveExplicitHalfDayAmount({
+          nightlyRate: pricing.nightlyRate,
+          percent: getHalfDayPercent(db, params.propertyId),
+          before: hdBefore,
+          after: hdAfter,
+          halfDayAmount: st.halfDayAmount,
+          halfDayBeforeAmount: st.halfDayBeforeAmount,
+          halfDayAfterAmount: st.halfDayAfterAmount
+        });
 
     const stayNumber = `${bookingNumber.replace('BK', 'ST')}-${idx + 1}`;
     // Per-stay channel money snapshot (design §7.2): gross = channel nights
@@ -901,16 +999,34 @@ export function createBooking(
     const channelMoney = isChannelStay && bookingChannel
       ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, bookingChannel.commission_rate)
       : { gross: 0, commission: 0, net: 0 };
+    // Frozen standard rate (migration 042 / design §7.2): the rate the
+    // stay WOULD have had without any explicit override — channel rate
+    // for a channel stay, suite split for a whole-suite child, direct
+    // standard otherwise. The override itself never becomes the base.
+    const baseNightlyRate = suitePerRoom
+      ? suitePerRoom.nightlyRate
+      : computeStandardNightlyRate(db, params.propertyId, {
+          roomId: st.roomId,
+          ratePlanId: st.ratePlanId ?? params.ratePlanId ?? null,
+          checkInDate: st.checkInDate,
+          checkOutDate: st.checkOutDate,
+          taxExempt,
+          fxRate: params.fxRate ?? 1,
+          channelId: isChannelStay ? stayChannelId : null,
+          roomTypeId: room.room_type_id,
+          suiteId: suiteMode === 'WHOLE' ? suite?.id ?? null : null,
+          suiteMode
+        });
     const stayRes = db
       .prepare(
         `INSERT INTO stays (
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
-          check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
+          check_in_date, check_out_date, adults, children, nightly_rate, base_nightly_rate, subtotal_room,
           tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
           half_day_amount, status, notes, suite_id,
           collection_mode, extension_of_stay_id, channel_gross, channel_commission,
           channel_commission_rate, channel_net_receivable
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         params.propertyId,
@@ -925,6 +1041,7 @@ export function createBooking(
         st.adults || 1,
         st.children || 0,
         pricing.nightlyRate,
+        baseNightlyRate,
         pricing.subtotalRoom,
         pricing.taxAmount,
         pricing.serviceCharge,
@@ -944,6 +1061,26 @@ export function createBooking(
       );
 
     const stayId = Number(stayRes.lastInsertRowid);
+    // §9 row 2 at creation: a System Admin rate change (or a
+    // half-day-only change) is direct but never silent. A half-day-only
+    // change records the derived default vs the explicit amount.
+    const hasExplicitHdAtCreate =
+      st.halfDayAmount !== undefined || st.halfDayBeforeAmount !== undefined || st.halfDayAfterAmount !== undefined;
+    const defaultHdAtCreate = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+    if (
+      params.user.roleCode === 'SYSTEM_ADMIN' &&
+      !suitePerRoom &&
+      ((st.nightlyRateOverride !== undefined && roundMoney(st.nightlyRateOverride) !== roundMoney(baseNightlyRate)) ||
+        (hasExplicitHdAtCreate && roundMoney(stayHalfDayAmount) !== roundMoney(defaultHdAtCreate)))
+    ) {
+      directRateChanges.push({
+        roomNumber: room.room_number,
+        baseNightlyRate,
+        requestedRate: roundMoney(st.nightlyRateOverride ?? baseNightlyRate),
+        halfDayOld: hasExplicitHdAtCreate ? defaultHdAtCreate : undefined,
+        halfDayNew: hasExplicitHdAtCreate ? stayHalfDayAmount : undefined
+      });
+    }
     const assignedGuests = st.guestIds && st.guestIds.length > 0 ? st.guestIds : [params.primaryGuestId];
     assignedGuests.forEach((gid, gIdx) => {
       db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?)').run(
@@ -1055,6 +1192,33 @@ export function createBooking(
     after: { bookingNumber, staysCount: createdStays.length }
   });
 
+  // §9 row 2 — direct System Admin rate changes at creation, one row
+  // per stay, in the same transaction as the booking itself.
+  const bookingCurrency = params.currency || 'EGP';
+  for (const ch of directRateChanges) {
+    const hdPart =
+      ch.halfDayOld !== undefined && ch.halfDayNew !== undefined
+        ? ` ونصف اليوم من ${ch.halfDayOld} إلى ${ch.halfDayNew} ${bookingCurrency}`
+        : '';
+    const ratePart =
+      roundMoney(ch.requestedRate) !== roundMoney(ch.baseNightlyRate)
+        ? `سعر الليلة للغرفة ${ch.roomNumber} من ${ch.baseNightlyRate} إلى ${ch.requestedRate} ${bookingCurrency}`
+        : `نصف اليوم للغرفة ${ch.roomNumber}`;
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'RATE_CHANGE_BY_SYSTEM_ADMIN',
+      entityType: 'BOOKING',
+      entityId: bookingId,
+      entityLabel: bookingNumber,
+      messageAr: `غيّر مدير النظام ${ratePart}${hdPart} بلا اعتماد (تغيير مباشر مسجَّل) — عند إنشاء الحجز ${bookingNumber}`,
+      reason: 'إنشاء حجز بسعر مباشر من مدير النظام',
+      before: { nightlyRate: ch.baseNightlyRate, halfDayAmount: ch.halfDayOld ?? null, currency: bookingCurrency },
+      after: { nightlyRate: ch.requestedRate, halfDayAmount: ch.halfDayNew ?? null, currency: bookingCurrency, directBySystemAdmin: true }
+    });
+  }
+
   // Audience widened: the receptionist who works the desk sees new
   // bookings too, not only the front-desk manager.
   emitNotification(db, {
@@ -1115,6 +1279,18 @@ export type StayUpdateInput = {
   newRatePlanId?: number | null;
   halfDayBefore?: boolean;
   halfDayAfter?: boolean;
+  /** Explicit half-day TOTAL for the stay (reference edit model: the
+   * half-day is an independent adjustable line, default = half the
+   * nightly rate per slot). When set, the derived amount is NOT used.
+   * Suite children never receive it (the suite reconciles half-day at
+   * suite level); the gate 409s it there first. */
+  halfDayAmountOverride?: number;
+  /** Per-slot / total explicit half-day amounts (same meaning as on
+   * StayInput): resolved against the stay's final nightly rate inside
+   * updateStayCore. halfDayAmountOverride wins when both are set. */
+  halfDayAmount?: number;
+  halfDayBeforeAmount?: number;
+  halfDayAfterAmount?: number;
   reason?: string;
   user: AuthUser;
   /** Base→booking FX rate resolved by the route (1 = booking in base currency). */
@@ -1130,19 +1306,357 @@ type StayRow = {
   stay_number: string;
   room_id: number;
   room_number: string;
+  room_type_id: number;
   rate_plan_id: number | null;
   check_in_date: string;
   check_out_date: string;
   adults: number;
   children: number;
   nightly_rate: number;
+  /** Frozen standard nightly rate (migration 042) — NULL on pre-042 stays. */
+  base_nightly_rate?: number | null;
   total_room_amount: number;
   half_day_before: number;
   half_day_after: number;
   half_day_amount: number;
   status: string;
   tax_exempt: number;
+  /** Booking channel id (joined as booking_channel_id in updateStayCore). */
+  booking_channel_id?: number | null;
+  collection_mode?: string;
+  extension_of_stay_id?: number | null;
+  channel_commission_rate?: number;
 };
+
+/**
+ * Standard nightly rate for a stay (migration 042 / design §4.1): what
+ * calculateStayPricing would compute WITHOUT an explicit override —
+ * room/type base -> rate plan -> channel rate (channel stay) or
+ * whole-suite split (suite child) -> FX into the booking currency.
+ * This is the "السعر القياسي" the rate-override gate compares against,
+ * and the value frozen into stays.base_nightly_rate at creation.
+ */
+export function computeStandardNightlyRate(
+  db: DatabaseSync,
+  propertyId: number,
+  args: {
+    roomId: number;
+    ratePlanId?: number | null;
+    checkInDate: string;
+    checkOutDate: string;
+    taxExempt?: boolean;
+    fxRate?: number;
+    channelId?: number | null;
+    roomTypeId?: number | null;
+    suiteId?: number | null;
+    suiteMode?: string;
+  }
+): number {
+  if (args.suiteId && args.suiteMode === 'WHOLE') {
+    const sp = calculateWholeSuitePricing(
+      db,
+      propertyId,
+      args.suiteId,
+      args.checkInDate,
+      args.checkOutDate,
+      args.taxExempt ?? true,
+      args.fxRate ?? 1
+    );
+    const per = sp.perRoom.find((p) => p.roomId === args.roomId);
+    if (per) return per.nightlyRate;
+  }
+  if (args.channelId) {
+    const roomTypeId =
+      args.roomTypeId ??
+      (db.prepare('SELECT room_type_id FROM rooms WHERE id = ?').get(args.roomId) as
+        | { room_type_id: number }
+        | undefined)?.room_type_id;
+    if (roomTypeId) {
+      const chRate = getChannelNightlyRate(db, propertyId, args.channelId, roomTypeId, args.checkInDate);
+      if (chRate !== null && chRate > 0) return roundMoney(chRate);
+    }
+  }
+  return calculateStayPricing(
+    db,
+    propertyId,
+    args.roomId,
+    args.ratePlanId ?? null,
+    args.checkInDate,
+    args.checkOutDate,
+    undefined,
+    args.taxExempt ?? true,
+    args.fxRate ?? 1
+  ).nightlyRate;
+}
+
+/**
+ * Nightly rate ↔ stay total, both directions (reference edit model,
+ * old-system screenshot): the API accepts either field and derives the
+ * other consistently. Given a target TOTAL_ROOM_AMOUNT (room total
+ * incl. tax/service/city tax — the "الإجمالي" the editor shows), the
+ * nightly rate is total ÷ (nights × tax multiplier), rounded to the
+ * piastre. The multiplier is read off the standard pricing for the same
+ * room/dates (tax/service are proportional to the subtotal), so with
+ * tax off the derivation is exactly total ÷ nights. The caller must
+ * re-price from the returned nightly rate: the stored total is the
+ * recomputed one, which can differ from the typed total by rounding
+ * slack (a few piastres) — the response always returns the stored
+ * figures, never the typed ones.
+ */
+export function deriveNightlyFromTotal(
+  db: DatabaseSync,
+  propertyId: number,
+  args: {
+    roomId: number;
+    ratePlanId?: number | null;
+    checkInDate: string;
+    checkOutDate: string;
+    taxExempt?: boolean;
+    fxRate?: number;
+    targetTotalRoomAmount: number;
+  }
+): number {
+  const nights = validateDateRange(args.checkInDate, args.checkOutDate);
+  if (!(args.targetTotalRoomAmount > 0)) {
+    throw new ReservationError('INVALID_TOTAL', 'الإجمالي يجب أن يكون أكبر من صفر', 400);
+  }
+  const standard = calculateStayPricing(
+    db,
+    propertyId,
+    args.roomId,
+    args.ratePlanId ?? null,
+    args.checkInDate,
+    args.checkOutDate,
+    undefined,
+    args.taxExempt ?? true,
+    args.fxRate ?? 1
+  );
+  const standardTotal = roundMoney(standard.totalRoomAmount);
+  const standardBase = roundMoney(standard.nightlyRate * nights);
+  // Tax multiplier: total ÷ (nightly × nights) at standard pricing
+  // (1.0 when tax/service/city tax are all off).
+  const multiplier = standardBase > 0 ? standardTotal / standardBase : 1;
+  const nightly = roundMoney(args.targetTotalRoomAmount / (nights * multiplier));
+  if (!(nightly > 0)) {
+    throw new ReservationError('INVALID_TOTAL', 'الإجمالي صغير جدًا — لا ينتج سعر ليلة صالحًا', 400);
+  }
+  return nightly;
+}
+
+/**
+ * Channel badge (read-only disclosure, no money-rule change): everything
+ * the card / booking detail / room page needs to show where a booking
+ * came from — channel code + names, channel nightly vs the direct
+ * standard, collection mode, and the settlement state of channel money.
+ *
+ * - `channel` is NULL when the booking has neither a channel nor a
+ *   recorded source (old booking, source unregistered) — the UI shows
+ *   «غير محدد» instead of hiding the badge.
+ * - Direct bookings (source DIRECT / corporate / …) get code + names
+ *   from booking_sources, `isChannel: false`, collection
+ *   PROPERTY_COLLECTED (a direct booking is always collected at the
+ *   property — the bookings.collection_mode column default
+ *   'CHANNEL_COLLECTED' is a legacy trap for seed/direct rows and is
+ *   NOT trusted for non-channel bookings) and settlementStatus null.
+ * - Channel bookings get code + names + settlementMode from channels.
+ * - Settlement state is derived from the frozen channel money vs what
+ *   the settlement lines actually received (the same source as
+ *   getChannelOutstanding): RECEIVABLE (nothing received yet),
+ *   PARTIALLY_RECEIVED, RECEIVED (net fully received). It is a display
+ *   derivation — it never marks anything collected: collection still
+ *   requires a recorded payout (assertChannelCollected).
+ * - `directNightlyRate` is the CURRENT catalogue direct standard in
+ *   the booking currency (stored FX rate when foreign currency; null
+ *   when no stored rate exists — never guessed). `channelNightlyRate`
+ *   is the frozen channel rate (base_nightly_rate, nightly_rate as
+ *   fallback for pre-042 stays).
+ */
+export type ChannelSettlementStatus = 'RECEIVABLE' | 'PARTIALLY_RECEIVED' | 'RECEIVED';
+
+export interface BookingChannelBadge {
+  id: number | null;
+  code: string | null;
+  nameAr: string | null;
+  nameEn: string | null;
+  sourceCode: string | null;
+  sourceNameAr: string | null;
+  sourceNameEn: string | null;
+  isChannel: boolean;
+  collectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED';
+  settlementMode: 'MONTHLY' | 'PER_RESERVATION' | null;
+  settlementStatus: ChannelSettlementStatus | null;
+  channelGross: number;
+  channelCommission: number;
+  channelNetReceivable: number;
+  channelReceived: number;
+  channelOutstanding: number;
+  currency: string;
+}
+
+export interface StayChannelBadge {
+  channelNightlyRate: number | null;
+  directNightlyRate: number | null;
+  settlementStatus: ChannelSettlementStatus | null;
+  channelReceived: number;
+  channelOutstanding: number;
+}
+
+export function getBookingChannelBadge(
+  db: DatabaseSync,
+  propertyId: number,
+  bookingId: number
+): { channel: BookingChannelBadge | null; stays: Record<number, StayChannelBadge> } {
+  const empty = { channel: null as BookingChannelBadge | null, stays: {} as Record<number, StayChannelBadge> };
+  const booking = db
+    .prepare(
+      `SELECT bk.*, c.code AS channel_code, c.name_ar AS channel_name_ar, c.name_en AS channel_name_en,
+              c.settlement_mode AS channel_settlement_mode,
+              bs.code AS source_code, bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
+       FROM bookings bk
+       LEFT JOIN channels c ON c.id = bk.channel_id
+       LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
+       WHERE bk.id = ? AND bk.property_id = ?`
+    )
+    .get(bookingId, propertyId) as
+    | {
+        id: number;
+        channel_id: number | null;
+        booking_source_id: number | null;
+        collection_mode: string;
+        currency: string;
+        tax_exempt: number;
+        suite_mode: string;
+        channel_code: string | null;
+        channel_name_ar: string | null;
+        channel_name_en: string | null;
+        channel_settlement_mode: string | null;
+        source_code: string | null;
+        source_name_ar: string | null;
+        source_name_en: string | null;
+      }
+    | undefined;
+  if (!booking) return empty;
+
+  const stays = db.prepare('SELECT * FROM stays WHERE booking_id = ? AND property_id = ? ORDER BY id ASC').all(bookingId, propertyId) as Array<{
+    id: number;
+    room_id: number;
+    room_type_id: number;
+    rate_plan_id: number | null;
+    check_in_date: string;
+    check_out_date: string;
+    nightly_rate: number;
+    base_nightly_rate: number | null;
+    half_day_before: number;
+    half_day_after: number;
+    status: string;
+    suite_id: number | null;
+    collection_mode: string;
+    extension_of_stay_id: number | null;
+    channel_gross: number;
+    channel_commission: number;
+    channel_net_receivable: number;
+  }>;
+  const stayIds = stays.map((s) => s.id);
+  const receivedByStay = new Map<number, number>();
+  if (stayIds.length > 0) {
+    const placeholders = stayIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT stay_id, COALESCE(SUM(received), 0) AS received FROM channel_settlement_lines
+         WHERE property_id = ? AND stay_id IN (${placeholders}) GROUP BY stay_id`
+      )
+      .all(propertyId, ...stayIds) as Array<{ stay_id: number; received: number }>;
+    for (const r of rows) receivedByStay.set(r.stay_id, roundMoney(Number(r.received || 0)));
+  }
+
+  const baseCurrency = getBaseCurrency(db, propertyId);
+  const currency = String(booking.currency || baseCurrency).toUpperCase();
+  const fxRate = currency === baseCurrency ? 1 : storedRateOrNull(db, propertyId, baseCurrency, currency);
+  const isChannelBooking = booking.channel_id !== null && booking.channel_id !== undefined;
+
+  const stayBadge = (s: (typeof stays)[number]): StayChannelBadge => {
+    const isChannelStay = isChannelBooking && s.collection_mode === 'CHANNEL_COLLECTED' && !s.extension_of_stay_id;
+    const channelNightlyRate = isChannelStay ? Number(s.base_nightly_rate ?? s.nightly_rate) : null;
+    let directNightlyRate: number | null = null;
+    if (fxRate !== null) {
+      try {
+        directNightlyRate = computeStandardNightlyRate(db, propertyId, {
+          roomId: s.room_id,
+          ratePlanId: s.rate_plan_id,
+          checkInDate: s.check_in_date,
+          checkOutDate: s.check_out_date,
+          taxExempt: booking.tax_exempt === 1,
+          fxRate,
+          channelId: null,
+          roomTypeId: s.room_type_id,
+          suiteId: s.suite_id,
+          suiteMode: booking.suite_mode
+        });
+      } catch {
+        directNightlyRate = null;
+      }
+    }
+    const net = roundMoney(Number(s.channel_net_receivable || 0));
+    const received = roundMoney(receivedByStay.get(s.id) || 0);
+    const outstanding = roundMoney(Math.max(0, net - received));
+    let settlementStatus: ChannelSettlementStatus | null = null;
+    if (isChannelStay && s.status !== 'CANCELLED' && s.status !== 'NO_SHOW' && net > 0) {
+      settlementStatus = received <= 0.005 ? 'RECEIVABLE' : received < net - 0.005 ? 'PARTIALLY_RECEIVED' : 'RECEIVED';
+    }
+    return { channelNightlyRate, directNightlyRate, settlementStatus, channelReceived: received, channelOutstanding: outstanding };
+  };
+
+  const badges: Record<number, StayChannelBadge> = {};
+  for (const s of stays) badges[s.id] = stayBadge(s);
+
+  if (!isChannelBooking && (booking.booking_source_id === null || booking.booking_source_id === undefined)) {
+    // Old booking, source never recorded: explicit null, never a guess.
+    return { channel: null, stays: badges };
+  }
+
+  // Channel money aggregates over live (non-cancelled) channel stays.
+  let channelGross = 0;
+  let channelCommission = 0;
+  let channelNetReceivable = 0;
+  let channelReceived = 0;
+  let channelOutstanding = 0;
+  for (const s of stays) {
+    if (!isChannelBooking || s.collection_mode !== 'CHANNEL_COLLECTED' || s.extension_of_stay_id || s.status === 'CANCELLED' || s.status === 'NO_SHOW') continue;
+    channelGross = roundMoney(channelGross + Number(s.channel_gross || 0));
+    channelCommission = roundMoney(channelCommission + Number(s.channel_commission || 0));
+    channelNetReceivable = roundMoney(channelNetReceivable + Number(s.channel_net_receivable || 0));
+    channelReceived = roundMoney(channelReceived + badges[s.id].channelReceived);
+    channelOutstanding = roundMoney(channelOutstanding + badges[s.id].channelOutstanding);
+  }
+  let settlementStatus: ChannelSettlementStatus | null = null;
+  if (isChannelBooking && channelNetReceivable > 0) {
+    settlementStatus =
+      channelReceived <= 0.005 ? 'RECEIVABLE' : channelReceived < channelNetReceivable - 0.005 ? 'PARTIALLY_RECEIVED' : 'RECEIVED';
+  }
+
+  const channel: BookingChannelBadge = {
+    id: isChannelBooking ? booking.channel_id : null,
+    code: isChannelBooking ? booking.channel_code : booking.source_code,
+    nameAr: isChannelBooking ? booking.channel_name_ar : booking.source_name_ar,
+    nameEn: isChannelBooking ? booking.channel_name_en : booking.source_name_en,
+    sourceCode: booking.source_code,
+    sourceNameAr: booking.source_name_ar,
+    sourceNameEn: booking.source_name_en,
+    isChannel: isChannelBooking,
+    collectionMode: isChannelBooking
+      ? (booking.collection_mode === 'PROPERTY_COLLECTED' ? 'PROPERTY_COLLECTED' : 'CHANNEL_COLLECTED')
+      : 'PROPERTY_COLLECTED',
+    settlementMode: isChannelBooking ? ((booking.channel_settlement_mode as 'MONTHLY' | 'PER_RESERVATION' | null) ?? null) : null,
+    settlementStatus,
+    channelGross,
+    channelCommission,
+    channelNetReceivable,
+    channelReceived,
+    channelOutstanding,
+    currency
+  };
+  return { channel, stays: badges };
+}
 
 /**
  * Shared stay-update core: availability (effective ranges), repricing,
@@ -1214,7 +1728,7 @@ function postStayAdjustmentJournal(
 function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   const stay = db
     .prepare(
-      `SELECT s.*, b.tax_exempt, r.room_number
+      `SELECT s.*, b.tax_exempt, b.channel_id AS booking_channel_id, r.room_number
        FROM stays s
        JOIN bookings b ON b.id = s.booking_id
        JOIN rooms r ON r.id = s.room_id
@@ -1305,13 +1819,75 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     );
   }
   const hdCount = (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0);
-  let newHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+  // Explicit half-day total (reference edit model / approved rate
+  // override): the derived amount is not used. Negative amounts are
+  // refused; the suite reconciliation below is skipped for an explicit
+  // amount (a suite child never receives one — the gate 409s it).
+  // Per-slot / total explicit amounts resolve against the FINAL nightly
+  // rate (after any room / rate-plan repricing); an explicit TOTAL via
+  // halfDayAmountOverride wins when both are set.
+  const hasExplicitHalfDay =
+    params.halfDayAmount !== undefined || params.halfDayBeforeAmount !== undefined || params.halfDayAfterAmount !== undefined;
+  let newHalfDayAmount =
+    params.halfDayAmountOverride !== undefined
+      ? roundMoney(params.halfDayAmountOverride)
+      : hasExplicitHalfDay
+        ? resolveExplicitHalfDayAmount({
+            nightlyRate: pricing.nightlyRate,
+            percent: getHalfDayPercent(db, params.propertyId),
+            before: targetHdBefore,
+            after: targetHdAfter,
+            halfDayAmount: params.halfDayAmount,
+            halfDayBeforeAmount: params.halfDayBeforeAmount,
+            halfDayAfterAmount: params.halfDayAfterAmount
+          })
+        : halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+  if (newHalfDayAmount < 0) {
+    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  }
+
+  // Frozen base rate (migration 042 / design §7.2): the base moves ONLY
+  // when the stay is re-priced from a catalogue price — new room, new
+  // rate plan, or currency change (forceReprice). A mere override
+  // change (request / approval / direct admin change) NEVER touches it:
+  // the base stays the standard to compare future changes against.
+  // Whole-suite forceReprice: the base is the suite split share itself.
+  const isChannelCollectedStay =
+    Boolean(stay.booking_channel_id) &&
+    (stay as unknown as { collection_mode?: string }).collection_mode === 'CHANNEL_COLLECTED' &&
+    !(stay as unknown as { extension_of_stay_id?: number | null }).extension_of_stay_id;
+  let newBaseRate: number | null = null;
+  if (params.forceReprice || targetRoomId !== stay.room_id || targetRatePlanId !== stay.rate_plan_id) {
+    if (
+      params.forceReprice &&
+      staySuiteId &&
+      bookingSuiteMode === 'WHOLE' &&
+      (params.newRoomId === undefined || params.newRoomId === stay.room_id)
+    ) {
+      newBaseRate = pricing.nightlyRate;
+    } else {
+      newBaseRate = computeStandardNightlyRate(db, params.propertyId, {
+        roomId: targetRoomId,
+        ratePlanId: targetRatePlanId,
+        checkInDate: targetIn,
+        checkOutDate: targetOut,
+        taxExempt: stay.tax_exempt === 1,
+        fxRate: params.fxRate ?? 1,
+        channelId: isChannelCollectedStay ? stay.booking_channel_id : null,
+        roomTypeId: newRoom.room_type_id,
+        suiteId: staySuiteId ?? null,
+        suiteMode: bookingSuiteMode
+      });
+    }
+  }
 
   // Whole-suite half-day: reconcile this stay's amount against its
   // siblings so the booking total equals the suite-level half-day
   // exactly (see suiteHalfDayAmounts). Without this, a split nightly
   // rate with fractional cents drifted the total by a few piasters.
-  if (staySuiteId) {
+  // Skipped for an explicit half-day override (never sent for a suite
+  // child — the gate refuses it — so this is only a backstop).
+  if (staySuiteId && params.halfDayAmountOverride === undefined && !hasExplicitHalfDay) {
     if (bookingSuiteMode === 'WHOLE') {
       // Direct read (not getSuiteWithChildren, which throws for an
       // inactive suite): a missing/inactive suite just skips the
@@ -1363,7 +1939,8 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   db.prepare(
     `UPDATE stays
      SET room_id = ?, room_type_id = ?, rate_plan_id = ?, check_in_date = ?, check_out_date = ?,
-         adults = ?, children = ?, nightly_rate = ?, subtotal_room = ?, tax_amount = ?,
+         adults = ?, children = ?, nightly_rate = ?, base_nightly_rate = COALESCE(?, base_nightly_rate),
+         subtotal_room = ?, tax_amount = ?,
          service_charge_amount = ?, city_tax_amount = ?, total_room_amount = ?,
          half_day_before = ?, half_day_after = ?, half_day_amount = ?,
          updated_at = datetime('now')
@@ -1377,6 +1954,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     targetAdults,
     targetChildren,
     pricing.nightlyRate,
+    newBaseRate,
     pricing.subtotalRoom,
     pricing.taxAmount,
     pricing.serviceCharge,
@@ -1387,6 +1965,23 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     newHalfDayAmount,
     stay.id
   );
+
+  // Channel money (design §8): a channel-collected stay's receivable is
+  // from the CHANNEL, so its gross / commission / net follow the new
+  // room price — gross = new subtotal + new half-day, commission at the
+  // snapshotted rate (never re-read from settings: history is frozen).
+  // Property-collected and extension stays carry no channel money.
+  if (isChannelCollectedStay) {
+    const chRate =
+      (stay as unknown as { channel_commission_rate?: number }).channel_commission_rate &&
+      Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate) > 0
+        ? Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate)
+        : (getChannelById(db, params.propertyId, stay.booking_channel_id!)?.commission_rate ?? 0);
+    const money = computeChannelMoney(roundMoney(pricing.subtotalRoom + newHalfDayAmount), chRate);
+    db.prepare(
+      `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
+    ).run(money.gross, money.commission, chRate, money.net, stay.id);
+  }
 
   // If checked in and room changed, swap physical room statuses
   if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
@@ -1514,6 +2109,163 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     targetHdAfter,
     newHalfDayAmount,
     pricing
+  };
+}
+
+/**
+ * Approved rate change (design §4.2 step 5 / §5.2 #2): the ONLY executor
+ * for an approved RATE_OVERRIDE request. Called from approvalService's
+ * executeApprovedOperation, inside decideApprovalRequest's transaction —
+ * so a failure here (STAY_CLOSED / STALE_RATE / suite) leaves the
+ * request PENDING_APPROVAL with no partial application.
+ *
+ * - Re-validates fresh at execution time: the stay must still be open
+ *   and its stored nightly rate must still equal the `oldNightlyRate`
+ *   the request was created against (409 STALE_RATE otherwise).
+ * - Applies via updateStayCore (same repricing as a direct edit:
+ *   subtotal / tax / service / half-day recomputed, ADJUSTMENT folio row
+ *   + balanced journal when a ROOM charge was already posted, channel
+ *   gross/commission/net recomputed for channel-collected stays).
+ * - base_nightly_rate is NEVER touched (it stays the standard).
+ * - Writes the STAY_MODIFIED row (§9 row 6) + stay_history itself —
+ *   updateStayCore writes no audit, and the approval service's
+ *   RATE_CHANGE_APPROVED row lives on the BOOKING.
+ * - Does NOT re-check the deposit cap (§8): the deposit was agreed money.
+ */
+export function applyApprovedRateChange(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    stayId: number;
+    newRate: number;
+    expectedOldRate: number;
+    reason: string;
+    user: AuthUser;
+    approvalRequestNumber?: string;
+    /** Approved half-day change (reference edit model): explicit total
+     * plus the flags it belongs to; staleness is checked against the
+     * stored half-day amount when an expected old value is given. */
+    halfDayAmountOverride?: number;
+    halfDayBefore?: boolean;
+    halfDayAfter?: boolean;
+    expectedOldHalfDayAmount?: number;
+  }
+) {
+  const stay = db
+    .prepare(
+      `SELECT s.*, b.booking_number, b.currency, b.suite_mode AS booking_suite_mode, r.room_number
+       FROM stays s
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN rooms r ON r.id = s.room_id
+       WHERE s.id = ? AND s.property_id = ?`
+    )
+    .get(params.stayId, params.propertyId) as
+    | {
+        id: number;
+        booking_id: number;
+        stay_number: string;
+        room_number: string;
+        room_id: number;
+        check_in_date: string;
+        check_out_date: string;
+        nightly_rate: number;
+        total_room_amount: number;
+        half_day_amount: number;
+        status: string;
+        suite_id: number | null;
+        booking_number: string;
+        currency: string;
+        booking_suite_mode: string;
+      }
+    | undefined;
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT' || stay.status === 'NO_SHOW') {
+    throw new ReservationError('STAY_CLOSED', `Cannot change the rate of a stay in ${stay.status} status`, 409);
+  }
+  if (stay.booking_suite_mode === 'WHOLE' && stay.suite_id) {
+    throw new ReservationError(
+      'SUITE_RATE_CHANGE_NOT_ALLOWED',
+      'لا يمكن تغيير سعر غرفة واحدة من حجز سويت كامل — السويت وحدة واحدة وسعره سعر واحد',
+      409
+    );
+  }
+  if (roundMoney(stay.nightly_rate) !== roundMoney(params.expectedOldRate)) {
+    throw new ReservationError(
+      'STALE_RATE',
+      `سعر الليلة الحالي (${stay.nightly_rate}) تغيّر منذ إنشاء طلب الاعتماد — اطلب اعتمادًا جديدًا بالسعر الحالي`,
+      409
+    );
+  }
+  if (!(params.newRate > 0)) {
+    throw new ReservationError('INVALID_RATE', 'السعر المطلوب غير صالح', 400);
+  }
+  if (params.halfDayAmountOverride !== undefined && !(params.halfDayAmountOverride >= 0)) {
+    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  }
+  if (
+    params.expectedOldHalfDayAmount !== undefined &&
+    roundMoney(stay.half_day_amount || 0) !== roundMoney(params.expectedOldHalfDayAmount)
+  ) {
+    throw new ReservationError(
+      'STALE_RATE',
+      `مبلغ نصف اليوم الحالي (${stay.half_day_amount || 0}) تغيّر منذ إنشاء طلب الاعتماد — اطلب اعتمادًا جديدًا بالمبلغ الحالي`,
+      409
+    );
+  }
+
+  const oldTotal = roundMoney(stay.total_room_amount + (stay.half_day_amount || 0));
+  const oldHalfDayAmount = roundMoney(stay.half_day_amount || 0);
+  const res = updateStayCore(db, {
+    propertyId: params.propertyId,
+    stayId: params.stayId,
+    newNightlyRateOverride: params.newRate,
+    halfDayAmountOverride: params.halfDayAmountOverride,
+    halfDayBefore: params.halfDayBefore,
+    halfDayAfter: params.halfDayAfter,
+    reason: params.reason,
+    user: params.user
+  });
+  const newTotal = roundMoney(res.pricing.totalRoomAmount + res.newHalfDayAmount);
+
+  const msg = `تم تعديل سعر الليلة من ${stay.nightly_rate} إلى ${res.pricing.nightlyRate} ${stay.currency} (اعتماد ${params.approvalRequestNumber || 'RATE_OVERRIDE'})`;
+  writeArabicAuditLog(db, {
+    propertyId: params.propertyId,
+    userId: params.user.id,
+    username: params.user.username,
+    action: 'STAY_MODIFIED',
+    entityType: 'STAY',
+    entityId: stay.id,
+    entityLabel: stay.stay_number,
+    messageAr: msg,
+    reason: params.reason,
+    before: { room: stay.room_number, in: stay.check_in_date, out: stay.check_out_date, nightlyRate: stay.nightly_rate, halfDayAmount: oldHalfDayAmount },
+    after: { nightlyRate: res.pricing.nightlyRate, halfDayAmount: res.newHalfDayAmount, totalRoomAmount: newTotal }
+  });
+  db.prepare(
+    `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
+     VALUES (?, ?, ?, 'MODIFIED', ?, ?, ?, ?)`
+  ).run(
+    params.propertyId,
+    stay.booking_id,
+    stay.id,
+    msg,
+    JSON.stringify({ roomId: stay.room_id, checkInDate: stay.check_in_date, checkOutDate: stay.check_out_date, total: oldTotal }),
+    JSON.stringify({ roomId: stay.room_id, checkInDate: stay.check_in_date, checkOutDate: stay.check_out_date, total: newTotal }),
+    params.user.id
+  );
+
+  return {
+    stayId: stay.id,
+    bookingId: stay.booking_id,
+    bookingNumber: stay.booking_number,
+    roomNumber: stay.room_number,
+    oldNightlyRate: stay.nightly_rate,
+    newNightlyRate: res.pricing.nightlyRate,
+    oldTotalRoomAmount: oldTotal,
+    newTotalRoomAmount: newTotal,
+    halfDayAmount: res.newHalfDayAmount,
+    oldHalfDayAmount,
+    currency: stay.currency
   };
 }
 
@@ -3052,6 +3804,316 @@ export function cancelGroup(db: DatabaseSync, propertyId: number, groupId: numbe
   return { results, cancelled: results.filter((r) => r.ok).length, skipped: results.filter((r) => !r.ok).length };
 }
 
+/**
+ * Daily payment table (addendum 4 — display-only disclosure, no
+ * collection-rule change): one row per night of every live stay —
+ * date, amount due for the night, and status from the payment
+ * schedule + the actual approved / pending payments, FIFO exactly
+ * like the collection reminder (collectionService.computeCollections):
+ * approved money covers the earliest nights first, pending-approval
+ * money covers what approved money did not.
+ *
+ * - Amounts are AFTER the booking discount (the guest's real due per
+ *   night): the discount is shared across the nights in proportion to
+ *   their gross amounts, the same base the financial summary uses
+ *   (gross − cancellation fee). Services and the cancellation fee are
+ *   NOT nights — they stay out of the table (the financials carry them).
+ * - The half-day is folded into its adjacent night (before → first
+ *   night, after → last night), so the table sums to rooms + half-day.
+ * - Status is COVERAGE only: PAID = approved money covers the night;
+ *   PENDING = pending-approval money covers the rest (the guest already
+ *   handed it over, it is not collected twice); DUE = still uncovered.
+ *   `dueDate` is when the night's amount falls due per the schedule
+ *   (PER_DAY: the night itself; FULL: arrival day; DEPOSIT_BALANCE:
+ *   checkout day — the balance falls due at checkout, as in the
+ *   reminder). A future night can therefore read DUE with a future
+ *   dueDate — owed, not yet late.
+ * - Channel-collected nights are the CHANNEL's bill, never the guest's:
+ *   payer 'CHANNEL', covered only by money actually received from the
+ *   channel (settlement lines), never by guest payments. A channel
+ *   night is PAID or DUE only — channel money has no pending state.
+ *   The night's amount is the NET of the channel commission (the
+ *   channel only ever pays gross − commission: a 1500 night at 15%
+ *   is 1275 due from the channel; the 225 is the hotel's commission
+ *   expense, not an unpaid night). The table therefore sums to the
+ *   channel net receivable, never to the gross.
+ * - Guest-credit FOLIO spends count as paid (approved) / pending
+ *   (pending) — the same definition the financial summary's balanceDue
+ *   / guestDue use — so the table never contradicts the card.
+ */
+export type DailyNightStatus = 'PAID' | 'PENDING' | 'DUE';
+
+export interface DailyNightRow {
+  /** The night's date (YYYY-MM-DD). */
+  date: string;
+  /** When this night's amount falls due per the payment schedule. */
+  dueDate: string;
+  stayId: number;
+  roomNumber: string;
+  amount: number;
+  paidAmount: number;
+  pendingAmount: number;
+  dueAmount: number;
+  status: DailyNightStatus;
+  payer: 'GUEST' | 'CHANNEL';
+}
+
+export interface BookingDailySchedule {
+  schedule: PaymentSchedule;
+  currency: string;
+  nights: DailyNightRow[];
+  totals: { amount: number; paid: number; pending: number; due: number };
+}
+
+/** Split a total across N nights: equal shares, remainder on the last
+ * night. Same algorithm as collectionService.splitAcrossNights (kept
+ * local to avoid a circular import — collectionService imports this
+ * module for getBookingFinancialSummary). */
+function splitTotalAcrossNights(total: number, nights: number): number[] {
+  if (nights <= 0) return [];
+  const per = Math.floor((Math.round(total * 100) / nights) * 1) / 100;
+  const amounts = Array.from({ length: nights }, () => per);
+  const remainder = roundMoney(total - per * nights);
+  amounts[amounts.length - 1] = roundMoney(amounts[amounts.length - 1] + remainder);
+  return amounts;
+}
+
+export function buildDailySchedule(args: {
+  stays: Array<{
+    stayId: number;
+    roomNumber: string;
+    checkInDate: string;
+    checkOutDate: string;
+    totalRoomAmount: number;
+    halfDayAmount: number;
+    halfDayBefore: boolean;
+    halfDayAfter: boolean;
+    collectionMode: string;
+    extensionOfStayId?: number | null;
+    channelId?: number | null;
+    /** Snapshotted channel commission rate in PERCENT (15 = 15%). */
+    channelCommissionRate?: number;
+  }>;
+  paymentSchedule: PaymentSchedule;
+  /** Booking-level discount (financials rule) and its base (gross − cancellation fee). */
+  discountAmount: number;
+  discountBase: number;
+  currency: string;
+  /** Approved pool: net collected + approved guest-credit FOLIO spends. */
+  approvedPaid: number;
+  /** Pending pool: pending-approval payments + pending credit spends. */
+  pendingPaid: number;
+  /** Channel money actually received per stay (settlement lines). */
+  channelReceivedByStay?: Map<number, number>;
+}): BookingDailySchedule {
+  const schedule = normalizePaymentSchedule(args.paymentSchedule);
+  interface Night extends DailyNightRow {
+    gross: number;
+  }
+  const nights: Night[] = [];
+  for (const s of args.stays) {
+    const n = diffDaysISO(s.checkInDate, s.checkOutDate);
+    if (n <= 0) continue;
+    const payer: 'GUEST' | 'CHANNEL' =
+      s.collectionMode === 'CHANNEL_COLLECTED' && s.channelId && !s.extensionOfStayId ? 'CHANNEL' : 'GUEST';
+    const roomAmounts = splitTotalAcrossNights(roundMoney(Number(s.totalRoomAmount || 0)), n);
+    const hd = roundMoney(Number(s.halfDayAmount || 0));
+    // Half-day folds into its adjacent night: before → first night,
+    // after → last night (both slots on a 1-night stay land together).
+    const beforeAmt = s.halfDayBefore ? (s.halfDayAfter ? roundMoney(hd / 2) : hd) : 0;
+    const afterAmt = s.halfDayAfter ? roundMoney(hd - beforeAmt) : 0;
+    const stayNights: Night[] = [];
+    for (let i = 0; i < n; i++) {
+      const gross = roundMoney(roomAmounts[i] + (i === 0 ? beforeAmt : 0) + (i === n - 1 ? afterAmt : 0));
+      const date = addDaysISO(s.checkInDate, i);
+      const dueDate = schedule === 'PER_DAY' ? date : schedule === 'FULL' ? s.checkInDate : s.checkOutDate;
+      stayNights.push({
+        date,
+        dueDate,
+        stayId: s.stayId,
+        roomNumber: s.roomNumber,
+        amount: gross,
+        paidAmount: 0,
+        pendingAmount: 0,
+        dueAmount: gross,
+        status: 'DUE',
+        payer,
+        gross
+      });
+    }
+    // Channel nights are NET of the commission (see the header): scale
+    // the stay's nights by (1 − rate), remainder on the last night so
+    // the stay sums exactly to its net receivable.
+    const commissionRate =
+      payer === 'CHANNEL' ? Math.min(1, Math.max(0, Number(s.channelCommissionRate || 0) / 100)) : 0;
+    if (commissionRate > 0) {
+      const stayGross = roundMoney(stayNights.reduce((sum, x) => sum + x.gross, 0));
+      const stayNet = roundMoney(stayGross * (1 - commissionRate));
+      let acc = 0;
+      stayNights.forEach((x, i) => {
+        if (i === stayNights.length - 1) {
+          x.amount = roundMoney(stayNet - acc);
+          x.gross = x.amount;
+          x.dueAmount = x.amount;
+        } else {
+          x.amount = roundMoney(x.gross * (1 - commissionRate));
+          x.gross = x.amount;
+          x.dueAmount = x.amount;
+          acc = roundMoney(acc + x.amount);
+        }
+      });
+    }
+    nights.push(...stayNights);
+  }
+  // Discount shared across the nights in proportion to their gross
+  // amounts (PERCENT is exactly per-night × (1 − d%); FIXED lands the
+  // same way). Rounding is fixed on the last night so the table sums
+  // exactly to gross − the nights' share of the discount.
+  const grossTotal = roundMoney(nights.reduce((sum, x) => sum + x.gross, 0));
+  const discountForNights =
+    args.discountBase > 0 && grossTotal > 0
+      ? roundMoney(Math.min(args.discountAmount * (grossTotal / args.discountBase), grossTotal))
+      : 0;
+  const expectedTotal = roundMoney(grossTotal - discountForNights);
+  if (nights.length > 0 && discountForNights > 0) {
+    const factor = grossTotal > 0 ? 1 - discountForNights / grossTotal : 1;
+    let acc = 0;
+    nights.forEach((x, i) => {
+      if (i === nights.length - 1) {
+        x.amount = roundMoney(expectedTotal - acc);
+      } else {
+        x.amount = roundMoney(x.gross * factor);
+        acc = roundMoney(acc + x.amount);
+      }
+      x.dueAmount = x.amount;
+    });
+  }
+  // FIFO allocation, earliest night first (same order as the reminder).
+  const ordered = [...nights].sort((a, b) =>
+    a.date < b.date ? -1 : a.date > b.date ? 1 : a.stayId - b.stayId
+  );
+  let approvedPool = Math.max(0, roundMoney(args.approvedPaid));
+  for (const x of ordered) {
+    if (x.payer !== 'GUEST' || approvedPool <= 0) continue;
+    x.paidAmount = Math.min(x.amount, approvedPool);
+    approvedPool = roundMoney(approvedPool - x.paidAmount);
+  }
+  let pendingPool = Math.max(0, roundMoney(args.pendingPaid));
+  for (const x of ordered) {
+    if (x.payer !== 'GUEST' || pendingPool <= 0) continue;
+    const unpaid = roundMoney(Math.max(0, x.amount - x.paidAmount));
+    x.pendingAmount = Math.min(unpaid, pendingPool);
+    pendingPool = roundMoney(pendingPool - x.pendingAmount);
+  }
+  // Channel nights: covered only by money actually received from the
+  // channel for that stay, earliest night first.
+  const channelStayIds = [...new Set(ordered.filter((y) => y.payer === 'CHANNEL').map((y) => y.stayId))];
+  for (const stayId of channelStayIds) {
+    let pool = Math.max(0, roundMoney(args.channelReceivedByStay?.get(stayId) || 0));
+    for (const y of ordered.filter((z) => z.payer === 'CHANNEL' && z.stayId === stayId)) {
+      if (pool <= 0) break;
+      y.paidAmount = Math.min(y.amount, pool);
+      pool = roundMoney(pool - y.paidAmount);
+    }
+  }
+  for (const x of nights) {
+    x.dueAmount = roundMoney(Math.max(0, x.amount - x.paidAmount - x.pendingAmount));
+    // PAID = approved money covers the night in full. PENDING = the
+    // night is fully covered but part of the cover is still awaiting
+    // approval (the guest already handed it over — it is not
+    // collected twice). DUE = paid + pending still fall short.
+    // (A dueAmount of 0 alone does NOT mean PAID — a night covered
+    // only by pending money is PENDING, not PAID.)
+    x.status =
+      x.paidAmount >= x.amount - 0.005
+        ? 'PAID'
+        : x.paidAmount + x.pendingAmount >= x.amount - 0.005
+          ? 'PENDING'
+          : 'DUE';
+  }
+  const totals = {
+    amount: roundMoney(nights.reduce((s, x) => s + x.amount, 0)),
+    paid: roundMoney(nights.reduce((s, x) => s + x.paidAmount, 0)),
+    pending: roundMoney(nights.reduce((s, x) => s + x.pendingAmount, 0)),
+    due: roundMoney(nights.reduce((s, x) => s + x.dueAmount, 0))
+  };
+  return {
+    schedule,
+    currency: args.currency,
+    nights: nights.map(({ gross: _g, ...row }) => row),
+    totals
+  };
+}
+
+/** The daily table for a stored booking (list / detail / room page). */
+export function getBookingDailySchedule(db: DatabaseSync, propertyId: number, bookingId: number): BookingDailySchedule | null {
+  const booking = db
+    .prepare('SELECT id, currency, payment_schedule FROM bookings WHERE id = ? AND property_id = ?')
+    .get(bookingId, propertyId) as { id: number; currency: string; payment_schedule: string } | undefined;
+  if (!booking) return null;
+  const stays = db
+    .prepare(
+      `SELECT s.id, s.check_in_date, s.check_out_date, s.total_room_amount, s.half_day_amount,
+              s.half_day_before, s.half_day_after, s.collection_mode, s.extension_of_stay_id,
+              s.channel_commission_rate,
+              b.channel_id, r.room_number
+       FROM stays s
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN rooms r ON r.id = s.room_id
+       WHERE s.booking_id = ? AND s.status NOT IN ('CANCELLED','NO_SHOW')
+       ORDER BY s.check_in_date ASC, s.id ASC`
+    )
+    .all(bookingId) as Array<{
+    id: number;
+    check_in_date: string;
+    check_out_date: string;
+    total_room_amount: number;
+    half_day_amount: number;
+    half_day_before: number;
+    half_day_after: number;
+    collection_mode: string;
+    extension_of_stay_id: number | null;
+    channel_commission_rate: number | null;
+    channel_id: number | null;
+    room_number: string;
+  }>;
+  const fin = getBookingFinancialSummary(db, bookingId);
+  const channelReceivedByStay = new Map<number, number>();
+  if (stays.length > 0) {
+    const placeholders = stays.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT stay_id, COALESCE(SUM(received), 0) AS received
+         FROM channel_settlement_lines WHERE stay_id IN (${placeholders}) GROUP BY stay_id`
+      )
+      .all(...stays.map((s) => s.id)) as Array<{ stay_id: number; received: number }>;
+    for (const r of rows) channelReceivedByStay.set(r.stay_id, roundMoney(Number(r.received || 0)));
+  }
+  return buildDailySchedule({
+    stays: stays.map((s) => ({
+      stayId: s.id,
+      roomNumber: s.room_number,
+      checkInDate: s.check_in_date,
+      checkOutDate: s.check_out_date,
+      totalRoomAmount: Number(s.total_room_amount || 0),
+      halfDayAmount: Number(s.half_day_amount || 0),
+      halfDayBefore: s.half_day_before === 1,
+      halfDayAfter: s.half_day_after === 1,
+      collectionMode: s.collection_mode,
+      extensionOfStayId: s.extension_of_stay_id,
+      channelId: s.channel_id,
+      channelCommissionRate: Number(s.channel_commission_rate || 0)
+    })),
+    paymentSchedule: normalizePaymentSchedule(booking.payment_schedule),
+    discountAmount: fin.discountAmount,
+    discountBase: roundMoney(Math.max(fin.grossTotal - fin.cancellationFeeTotal, 0)),
+    currency: booking.currency,
+    approvedPaid: roundMoney(fin.netCollected + fin.creditSpendApproved),
+    pendingPaid: roundMoney(fin.pendingApprovalAmount + fin.creditSpendPending),
+    channelReceivedByStay
+  });
+}
+
 export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
   const bookingRow = db
     .prepare(
@@ -3609,7 +4671,11 @@ export function updateBooking(
           (entry.nightlyRateOverride !== undefined && entry.nightlyRateOverride !== old.nightly_rate) ||
           (entry.ratePlanId !== undefined && entry.ratePlanId !== old.rate_plan_id) ||
           (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
-          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1))
+          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1)) ||
+          // An explicit half-day amount is a price change.
+          entry.halfDayAmount !== undefined ||
+          entry.halfDayBeforeAmount !== undefined ||
+          entry.halfDayAfterAmount !== undefined
         ) {
           needsReason = true;
         }
@@ -3637,6 +4703,21 @@ export function updateBooking(
     if (!active.includes(currency)) {
       throw new ReservationError('INVALID_CURRENCY', `العملة ${currency} غير مدعومة`, 400);
     }
+  }
+
+  // Discount permission (design §5.3 — same rule as createBooking): a
+  // change to the booking discount needs `reservations.discount`. The
+  // receptionist does not hold it, so a discount edit is refused with
+  // 403 — it is NOT routed to an approval request.
+  const discountChanged =
+    (params.discountType !== undefined && params.discountType !== booking.discount_type) ||
+    (params.discountValue !== undefined && roundMoney(params.discountValue) !== roundMoney(booking.discount_value));
+  if (discountChanged && !params.user.permissions.includes('reservations.discount')) {
+    throw new ReservationError(
+      'DISCOUNT_PERMISSION_REQUIRED',
+      'تغيير الخصم من صلاحيات المدير — لا تملك صلاحية reservations.discount',
+      403
+    );
   }
   if (params.discountValue !== undefined && params.discountValue < 0) {
     throw new ReservationError('INVALID_DISCOUNT', 'قيمة الخصم لا يمكن أن تكون سالبة', 400);
@@ -3958,6 +5039,12 @@ export function updateBooking(
           (entry.children !== undefined && entry.children !== old.children) ||
           (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
           (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1)) ||
+          // An explicit half-day amount is a price change (the gate
+          // strips below-default amounts for non-admins; a raise or an
+          // equal amount flows through here).
+          entry.halfDayAmount !== undefined ||
+          entry.halfDayBeforeAmount !== undefined ||
+          entry.halfDayAfterAmount !== undefined ||
           taxChanged ||
           // Currency change: every stay must be re-priced in the new
           // currency (see currencyChanged above).
@@ -3976,6 +5063,9 @@ export function updateBooking(
           newRatePlanId: entry.ratePlanId,
           halfDayBefore: hdBefore,
           halfDayAfter: hdAfter,
+          halfDayAmount: entry.halfDayAmount,
+          halfDayBeforeAmount: entry.halfDayBeforeAmount,
+          halfDayAfterAmount: entry.halfDayAfterAmount,
           reason: params.reason,
           user: params.user,
           fxRate: params.fxRate ?? 1,
@@ -4084,8 +5174,18 @@ export function updateBooking(
           Boolean(params.taxExempt ?? booking.tax_exempt === 1),
           params.fxRate ?? 1
         );
-        const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
-        const stayHalfDayAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+        // Explicit half-day amounts (reference edit model) win over the
+        // derived default — resolved against the stay's priced nightly
+        // rate, exactly like createBooking.
+        const stayHalfDayAmount = resolveExplicitHalfDayAmount({
+          nightlyRate: pricing.nightlyRate,
+          percent: getHalfDayPercent(db, pid),
+          before: hdBefore,
+          after: hdAfter,
+          halfDayAmount: entry.halfDayAmount,
+          halfDayBeforeAmount: entry.halfDayBeforeAmount,
+          halfDayAfterAmount: entry.halfDayAfterAmount
+        });
         const stayNumber = `${booking.booking_number.replace('BK', 'ST')}-${existingStays.length + 1}`;
         // Extension nights (design §7.8): an added stay may be DIRECT
         // (channelId null, PROPERTY_COLLECTED, extension_of_stay_id set)
@@ -4099,15 +5199,28 @@ export function updateBooking(
         const newStayMoney = newStayIsChannel && newStayChannel
           ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, newStayChannel.commission_rate)
           : { gross: 0, commission: 0, net: 0 };
+        // Frozen standard rate (migration 042): same rule as createBooking
+        // (channel rate for a channel stay, direct standard otherwise —
+        // never the explicit override).
+        const newStayBaseRate = computeStandardNightlyRate(db, pid, {
+          roomId: entry.roomId,
+          ratePlanId: entry.ratePlanId ?? params.ratePlanId ?? booking.rate_plan_id,
+          checkInDate: entry.checkInDate,
+          checkOutDate: entry.checkOutDate,
+          taxExempt: Boolean(params.taxExempt ?? booking.tax_exempt === 1),
+          fxRate: params.fxRate ?? 1,
+          channelId: newStayIsChannel && newStayChannel ? newStayChannel.id : null,
+          roomTypeId: room.room_type_id
+        });
         const stayRes = db
           .prepare(
             `INSERT INTO stays (
               property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
-              check_in_date, check_out_date, adults, children, nightly_rate, subtotal_room,
+              check_in_date, check_out_date, adults, children, nightly_rate, base_nightly_rate, subtotal_room,
               tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
               half_day_amount, status, notes, collection_mode, extension_of_stay_id,
               channel_gross, channel_commission, channel_commission_rate, channel_net_receivable
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -4122,6 +5235,7 @@ export function updateBooking(
             entry.adults || 1,
             entry.children || 0,
             pricing.nightlyRate,
+            newStayBaseRate,
             pricing.subtotalRoom,
             pricing.taxAmount,
             pricing.serviceCharge,
@@ -4358,6 +5472,12 @@ export function previewBookingEdit(
     roomNumber: string;
     nights: number;
     nightlyRate: number;
+    /** Frozen standard rate (migration 042) or the live catalogue rate for pre-042 stays. */
+    baseNightlyRate: number;
+    /** True when the requested rate is below the standard — needs a RATE_OVERRIDE approval (non-admin). */
+    requiresApproval: boolean;
+    /** |Δ total incl. half-day| after the booking discount — the approval amount. */
+    approvalAmount: number;
     subtotal: number;
     halfDayAmount: number;
     total: number;
@@ -4431,7 +5551,69 @@ export function previewBookingEdit(
           params.fxRate ?? 1
         );
     const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
-    const hdAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+    // Explicit half-day amounts (reference edit model) win over the
+    // derived default — resolved against the priced nightly rate, exactly
+    // like the save; whole-suite children keep the derived amount (the
+    // suite reconciliation below overwrites it, same as the save).
+    const hdAmount = suitePerRoom
+      ? halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount)
+      : resolveExplicitHalfDayAmount({
+          nightlyRate: pricing.nightlyRate,
+          percent: getHalfDayPercent(db, pid),
+          before: hdBefore,
+          after: hdAfter,
+          halfDayAmount: entry.halfDayAmount,
+          halfDayBeforeAmount: entry.halfDayBeforeAmount,
+          halfDayAfterAmount: entry.halfDayAfterAmount
+        });
+    // Rate-override gate data (design §5.1): the standard for this stay
+    // is the frozen base when known, else the live catalogue standard.
+    // A requested rate below it needs a manager approval (non-admin);
+    // the approval amount is |Δ total incl. half-day| after the booking
+    // discount (PERCENT discounts shrink the impact; FIXED does not).
+    const previewBookingChannelId = (booking as { channel_id?: number | null }).channel_id ?? null;
+    const previewIsChannelStay =
+      Boolean(previewBookingChannelId) &&
+      (old ? (old as unknown as { collection_mode?: string }).collection_mode === 'CHANNEL_COLLECTED' : true) &&
+      !(old ? (old as unknown as { extension_of_stay_id?: number | null }).extension_of_stay_id : null);
+    const baseNightlyRate =
+      old && (old as unknown as { base_nightly_rate?: number | null }).base_nightly_rate != null
+        ? Number((old as unknown as { base_nightly_rate: number }).base_nightly_rate)
+        : computeStandardNightlyRate(db, pid, {
+            roomId,
+            ratePlanId: entry.ratePlanId !== undefined ? entry.ratePlanId : (params.ratePlanId ?? booking.rate_plan_id ?? old?.rate_plan_id ?? null),
+            checkInDate: checkIn,
+            checkOutDate: checkOut,
+            taxExempt,
+            fxRate: params.fxRate ?? 1,
+            channelId: previewIsChannelStay ? previewBookingChannelId : null,
+            roomTypeId: old?.room_type_id,
+            suiteId: previewSuiteId && (booking as { suite_mode?: string }).suite_mode === 'WHOLE' ? previewSuiteId : null,
+            suiteMode: (booking as { suite_mode?: string }).suite_mode
+          });
+    const requestedRate = entry.nightlyRateOverride;
+    // A half-day cut is a cut too: an explicit amount below the default
+    // for the TARGET nightly (the rate being asked for) needs approval
+    // even when the nightly rate itself does not move. A derived
+    // half-day at a cut rate is NOT a separate cut — it is the rate
+    // cut's own effect (hdAmount == default at the target nightly).
+    const defaultHdAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+    const halfDayCut = old !== undefined && roundMoney(hdAmount) < roundMoney(defaultHdAmount) - 0.01;
+    const requiresApproval =
+      old !== undefined &&
+      ((requestedRate !== undefined &&
+        roundMoney(requestedRate) < roundMoney(baseNightlyRate) &&
+        roundMoney(requestedRate) !== roundMoney(old.nightly_rate)) ||
+        halfDayCut);
+    const discountFactor = discountType === 'PERCENT' ? Math.max(0, 1 - Math.max(0, discountValue) / 100) : 1;
+    const approvalAmount = requiresApproval
+      ? roundMoney(
+          Math.abs(
+            roundMoney(pricing.totalRoomAmount + hdAmount) -
+              roundMoney(Number(old.total_room_amount || 0) + Number(old.half_day_amount || 0))
+          ) * discountFactor
+        )
+      : 0;
     previewHdBefores.push(hdBefore);
     previewHdAfters.push(hdAfter);
     roomsSubtotal = roundMoney(roomsSubtotal + pricing.subtotalRoom);
@@ -4446,6 +5628,9 @@ export function previewBookingEdit(
       roomNumber: room.room_number,
       nights: pricing.nights,
       nightlyRate: pricing.nightlyRate,
+      baseNightlyRate,
+      requiresApproval,
+      approvalAmount,
       subtotal: pricing.subtotalRoom,
       halfDayAmount: hdAmount,
       total: roundMoney(pricing.totalRoomAmount + hdAmount)
@@ -4492,6 +5677,63 @@ export function previewBookingEdit(
         ? roundMoney(Math.min(Math.max(0, discountValue), discountBase))
         : 0;
   const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
+  // Daily table for the PREVIEWED prices (addendum 4): the same table
+  // the booking will show once saved, recomputed live from the new
+  // nightly rates / half-day amounts. New stays (no id yet) get a
+  // synthetic negative stayId — they have no channel receipts yet.
+  const previewChannelReceived = new Map<number, number>();
+  {
+    const existingIds = stayPreviews.filter((sp) => sp.stayId !== undefined).map((sp) => sp.stayId as number);
+    if (existingIds.length > 0) {
+      const placeholders = existingIds.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT stay_id, COALESCE(SUM(received), 0) AS received
+           FROM channel_settlement_lines WHERE stay_id IN (${placeholders}) GROUP BY stay_id`
+        )
+        .all(...existingIds) as Array<{ stay_id: number; received: number }>;
+      for (const r of rows) previewChannelReceived.set(r.stay_id, roundMoney(Number(r.received || 0)));
+    }
+  }
+  const previewBookingChannelId = (booking as { channel_id?: number | null }).channel_id ?? null;
+  const previewBookingCollectionMode = (booking as { collection_mode?: string }).collection_mode ?? 'PROPERTY_COLLECTED';
+  const dailySchedule = buildDailySchedule({
+    stays: stayPreviews.map((sp, i) => {
+      const entry = targetEntries[i];
+      const old = entry.id ? staysById.get(entry.id) : undefined;
+      const oldMode = old ? (old as unknown as { collection_mode?: string }).collection_mode : undefined;
+      const oldChannel = old ? (old as unknown as { channel_id?: number | null }).channel_id : undefined;
+      const channelId = entry.channelId !== undefined ? entry.channelId : (oldChannel !== undefined ? oldChannel : previewBookingChannelId);
+      const oldCommission = old ? (old as unknown as { channel_commission_rate?: number }).channel_commission_rate : undefined;
+      const channelCommissionRate =
+        oldCommission !== undefined && oldCommission !== null
+          ? Number(oldCommission)
+          : channelId
+            ? Number(getChannelById(db, pid, channelId)?.commission_rate || 0)
+            : 0;
+      return {
+        stayId: entry.id ?? -(i + 1),
+        roomNumber: sp.roomNumber,
+        checkInDate: entry.checkInDate ?? old?.check_in_date ?? '',
+        checkOutDate: entry.checkOutDate ?? old?.check_out_date ?? '',
+        totalRoomAmount: roundMoney(sp.total - sp.halfDayAmount),
+        halfDayAmount: sp.halfDayAmount,
+        halfDayBefore: previewHdBefores[i],
+        halfDayAfter: previewHdAfters[i],
+        collectionMode: entry.collectionMode ?? oldMode ?? previewBookingCollectionMode,
+        extensionOfStayId: entry.extensionOfStayId ?? (old ? (old as unknown as { extension_of_stay_id?: number | null }).extension_of_stay_id : null),
+        channelId,
+        channelCommissionRate
+      };
+    }),
+    paymentSchedule: normalizePaymentSchedule((booking as { payment_schedule?: string }).payment_schedule),
+    discountAmount,
+    discountBase,
+    currency,
+    approvedPaid: roundMoney(oldFinancials.netCollected + oldFinancials.creditSpendApproved),
+    pendingPaid: roundMoney(oldFinancials.pendingApprovalAmount + oldFinancials.creditSpendPending),
+    channelReceivedByStay: previewChannelReceived
+  });
   const netCollected = oldFinancials.netCollected;
   const balanceDue = roundMoney(Math.max(totalAmount - netCollected, 0));
   const pendingApprovalAmount = roundMoney(oldFinancials.pendingApprovalAmount || 0);
@@ -4529,6 +5771,7 @@ export function previewBookingEdit(
       depositExceedsTotal: depositExpected > totalAmount + 0.01
     },
     diff,
-    stays: stayPreviews
+    stays: stayPreviews,
+    dailySchedule
   };
 }

@@ -10,7 +10,7 @@ import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
 import { executeAdvanceApproval, rejectAdvance } from './advanceService.ts';
 import { executeLeaveApproval, rejectLeave } from './leaveService.ts';
 import { executePayrollRunApproval, rejectRun } from './payrollRunService.ts';
-import { cancelStay, computeNewOverpaymentBase } from './reservationService.ts';
+import { applyApprovedRateChange, cancelStay, computeNewOverpaymentBase } from './reservationService.ts';
 import { createFbOrder } from './fbOrderService.ts';
 import {
   approvePendingTopUpForPayment,
@@ -125,7 +125,9 @@ export function createApprovalRequest(
       ? 'EXCHANGE_AWAITING_APPROVAL'
       : params.operationType === 'EXPENSE_PAYMENT'
         ? 'EXPENSE_AWAITING_APPROVAL'
-        : params.operationType === 'SALARY_ADVANCE'
+        : params.operationType === 'RATE_OVERRIDE'
+          ? 'RATE_OVERRIDE_AWAITING_APPROVAL'
+          : params.operationType === 'SALARY_ADVANCE'
           ? 'ADVANCE_REQUESTED'
           : params.operationType === 'PAYROLL_RUN'
             ? 'PAYROLL_AWAITING_APPROVAL'
@@ -271,7 +273,32 @@ export function decideApprovalRequest(
 
     // Arabic audit on the payment itself, so the rejection shows in the
     // booking's audit view (the APPROVAL_REQUEST row above does not).
-    if (reqRow.entity_type === 'PAYMENT') {
+    if (reqRow.operation_type === 'RATE_OVERRIDE') {
+      // §9 row 8: a refused rate cut is logged on the BOOKING so it
+      // shows in the booking's audit view with the decider's name.
+      const payload = JSON.parse(reqRow.payload_json || '{}') as Record<string, unknown>;
+      const bkId = Number(payload.bookingId || reqRow.booking_id || NaN);
+      const bk = Number.isFinite(bkId)
+        ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+            | { booking_number: string }
+            | undefined)
+        : undefined;
+      if (Number.isFinite(bkId) && bk) {
+        writeArabicAuditLog(db, {
+          propertyId: params.propertyId,
+          userId: params.user.id,
+          username: params.user.username,
+          action: 'RATE_CHANGE_REJECTED',
+          entityType: 'BOOKING',
+          entityId: bkId,
+          entityLabel: bk.booking_number,
+          messageAr: `تم رفض خفض سعر الليلة للغرفة ${String(payload.roomNumber || '')} من ${payload.oldNightlyRate ?? ''} إلى ${payload.requestedNightlyRate ?? ''} ${reqRow.currency} على الحجز ${bk.booking_number} — رفضه ${params.user.fullName || params.user.username} — السبب: ${rejectReason}`,
+          reason: rejectReason,
+          before: { nightlyRate: Number(payload.oldNightlyRate ?? 0) },
+          after: { nightlyRate: Number(payload.oldNightlyRate ?? 0), requestedNightlyRate: Number(payload.requestedNightlyRate ?? 0), approvalRequestNumber: reqRow.request_number }
+        });
+      }
+    } else if (reqRow.entity_type === 'PAYMENT') {
       const pay = db
         .prepare('SELECT payment_number FROM payments WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { payment_number: string } | undefined;
@@ -529,6 +556,38 @@ export function decideApprovalRequest(
       reason: params.reason || '',
       after: { status: 'APPROVED', amount: reqRow.amount, receiptNumber: exec.receiptNumber || null }
     });
+  } else if (reqRow.operation_type === 'RATE_OVERRIDE') {
+    // §9 row 5: the approval itself is logged on the BOOKING (the
+    // STAY_MODIFIED row for the repricing is written inside
+    // applyApprovedRateChange; this row is the manager's decision).
+    const exec = executionResult as {
+      bookingId?: number;
+      bookingNumber?: string;
+      roomNumber?: string;
+      oldNightlyRate?: number;
+      newNightlyRate?: number;
+    };
+    const bkId = exec.bookingId || reqRow.booking_id;
+    const bk = bkId
+      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+          | { booking_number: string }
+          | undefined)
+      : undefined;
+    if (bkId && bk) {
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'RATE_CHANGE_APPROVED',
+        entityType: 'BOOKING',
+        entityId: bkId,
+        entityLabel: bk.booking_number,
+        messageAr: `تم اعتماد خفض سعر الليلة للغرفة ${exec.roomNumber || ''} من ${exec.oldNightlyRate ?? ''} إلى ${exec.newNightlyRate ?? ''} ${reqRow.currency} على الحجز ${bk.booking_number} — اعتمده ${params.user.fullName || params.user.username} — السبب الأصلي: ${reqRow.reason}`,
+        reason: params.reason || '',
+        before: { nightlyRate: exec.oldNightlyRate },
+        after: { nightlyRate: exec.newNightlyRate, approvalRequestNumber: reqRow.request_number }
+      });
+    }
   } else if (reqRow.operation_type === 'EXCEPTIONAL_DISCOUNT') {
     const exec = executionResult as { bookingId?: number; discountAmount?: number };
     const bkId = exec.bookingId || reqRow.booking_id;
@@ -1185,6 +1244,46 @@ function executeApprovedOperation(
     );
 
     return { bookingId, discountAmount, journalEntryId: je.id };
+  }
+
+  if (reqRow.operation_type === 'RATE_OVERRIDE') {
+    // Rate cut approved by the manager: the ONLY place an approved
+    // override lands. applyApprovedRateChange re-validates fresh
+    // (STAY_CLOSED / STALE_RATE / suite) and reprices via updateStayCore
+    // — ADJUSTMENT folio row + balanced journal when a ROOM charge was
+    // already posted, half-day + tax recomputed, channel money
+    // recomputed for channel-collected stays. base_nightly_rate is
+    // never touched. A throw here leaves the request PENDING (the
+    // APPROVED status update below never runs).
+    const stayId = Number(payload.stayId || reqRow.entity_id);
+    const exec = applyApprovedRateChange(db, {
+      propertyId,
+      stayId,
+      newRate: Number(payload.requestedNightlyRate),
+      expectedOldRate: Number(payload.oldNightlyRate),
+      reason: String(payload.reason || reqRow.reason || ''),
+      user: approver,
+      approvalRequestNumber: reqRow.request_number,
+      halfDayAmountOverride:
+        payload.halfDayNew !== undefined && payload.halfDayNew !== null ? Number(payload.halfDayNew) : undefined,
+      halfDayBefore: typeof payload.halfDayBefore === 'boolean' ? payload.halfDayBefore : undefined,
+      halfDayAfter: typeof payload.halfDayAfter === 'boolean' ? payload.halfDayAfter : undefined,
+      expectedOldHalfDayAmount:
+        payload.halfDayOld !== undefined && payload.halfDayOld !== null ? Number(payload.halfDayOld) : undefined
+    });
+    return {
+      stayId: exec.stayId,
+      bookingId: exec.bookingId,
+      bookingNumber: exec.bookingNumber,
+      roomNumber: exec.roomNumber,
+      oldNightlyRate: exec.oldNightlyRate,
+      newNightlyRate: exec.newNightlyRate,
+      oldTotalRoomAmount: exec.oldTotalRoomAmount,
+      newTotalRoomAmount: exec.newTotalRoomAmount,
+      halfDayAmount: exec.halfDayAmount,
+      oldHalfDayAmount: exec.oldHalfDayAmount,
+      currency: exec.currency
+    };
   }
 
   if (reqRow.operation_type === 'BOOKING_CANCEL_FEE') {

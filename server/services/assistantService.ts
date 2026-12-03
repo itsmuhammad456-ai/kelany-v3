@@ -140,6 +140,7 @@ const OPERATION_TYPE_LABELS: Record<string, string> = {
   INVOICE_VOID: 'إلغاء فاتورة',
   BOOKING_CANCEL_FEE: 'رسوم إلغاء حجز',
   EXCEPTIONAL_DISCOUNT: 'خصم استثنائي',
+  RATE_OVERRIDE: 'تجاوز سعر الغرفة',
   FB_ORDER_DISCOUNT: 'خصم بوفيه'
 };
 function operationTypeLabel(op: unknown): string {

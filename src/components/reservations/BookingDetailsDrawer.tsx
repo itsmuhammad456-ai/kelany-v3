@@ -1,14 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   X, BedDouble, User, CreditCard, History, FileText, LogIn, LogOut,
-  Edit3, XCircle, Printer, Globe, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell, ScanText
+  Edit3, XCircle, Printer, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell, ScanText
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal } from '../OcrScanModal';
 import { confirmedCollectedOf, guestDueOf } from '../../lib/guestDue';
-import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow, type StaySummary } from './BookingCard';
+import { BOOKING_STATUS_META, STAY_STATUS_META, RateLines, PendingRateBadge, bookingPendingRates, ChannelBadge, ChannelRow, channelStayTotals, channelSettlementStatus, resolveChannel, type BookingRow, type StaySummary, type ChannelSource } from './BookingCard';
 import type { ServicesSummary } from './MultiCurrencyPaymentModal';
 
 interface AuditLogEntry {
@@ -45,6 +45,18 @@ interface BookingDetailPayload {
     half_day_mode?: string;
     group_code?: string;
     group_name?: string;
+    /** Booking channel (migration 028) — bk.* carries channel_id /
+        collection_mode / external_reservation_code; channel_code and
+        names come from the channel money endpoint until the backend
+        joins them on the detail payload. */
+    channel_id?: number | null;
+    channel_code?: string | null;
+    channel_name_ar?: string | null;
+    channel_name_en?: string | null;
+    collection_mode?: string | null;
+    external_reservation_code?: string | null;
+    source_name_ar?: string;
+    source_name_en?: string;
   };
   stays: Array<StaySummary & {
     discount_amount: number;
@@ -93,7 +105,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
     extensionTotal?: number; outstanding?: number;
     channelStays?: { id: number; room_number: string; check_in_date: string; check_out_date: string; nightly_rate: number; channel_gross: number; channel_commission: number; channel_net_receivable: number; status: string }[];
     extensionStays?: { id: number; room_number: string; check_in_date: string; check_out_date: string; nightly_rate: number; total_room_amount: number; half_day_amount?: number; status: string }[];
-    booking?: { collection_mode?: string };
+    booking?: { collection_mode?: string; channel_code?: string; channel_name_ar?: string; channel_name_en?: string; channel_id?: number | null; external_reservation_code?: string | null };
   } | null>(null);
 
   const perms = new Set(user.permissions);
@@ -240,8 +252,47 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
             <div className="py-12 text-center text-xs text-slate-500">{ar ? 'جاري التحميل...' : 'Loading...'}</div>
           ) : (
             <>
+              {/* Pending rate-override request: the current rate stays in
+                  force until the manager approves — the requested rate is
+                  never shown as the price. */}
+              {(() => {
+                const pending = bookingPendingRates({ ...asBookingRow()!, stays: data.stays } as BookingRow);
+                if (pending.length === 0) return null;
+                return (
+                  <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-700 dark:text-amber-300 font-bold flex flex-wrap items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                    <span>{ar ? 'يوجد طلب خفض سعر معلّق بانتظار اعتماد المدير — السعر الحالي لم يتغيّر:' : 'A rate-reduction request awaits manager approval — the current rate is unchanged:'}</span>
+                    {pending.map((p, i) => <PendingRateBadge key={i} request={p} ar={ar} currency={data.booking.currency || currency} />)}
+                  </div>
+                );
+              })()}
               {tab === 'overview' && (
                 <div className="space-y-4">
+                  {/* Channel badge row — the booking's source at a glance,
+                      with collection mode, channel-vs-direct rate and
+                      settlement state (from the channel money endpoint).
+                      The money endpoint's booking row carries channel_code
+                      + channel_name_ar, which the detail payload lacks. */}
+                  {(() => {
+                    const drawerChannel: ChannelSource = {
+                      ...data.booking,
+                      channel_code: channelMoney?.booking?.channel_code ?? data.booking.channel_code ?? null,
+                      channel_name_ar: channelMoney?.channelName || data.booking.channel_name_ar || null,
+                      channel_name_en: data.booking.channel_name_en || null,
+                    };
+                    return (
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
+                        <ChannelRow
+                          channel={drawerChannel}
+                          stays={data.stays}
+                          currency={data.booking.currency || currency}
+                          ar={ar}
+                          settlement={channelMoney ? { outstanding: channelMoney.outstanding, net: channelMoney.channelNet } : null}
+                          showExternalCode
+                        />
+                      </div>
+                    );
+                  })()}
                   {/* Quick financial banner — three guest lines:
                       الإجمالي / مؤكد / المتبقي على النزيل (guestDue).
                       Pending has its own amber line below — it is money
@@ -302,10 +353,11 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                   {channelMoney && channelMoney.channelStays && channelMoney.channelStays.length > 0 && (
                     <div className="p-4 rounded-xl border-2 border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/20 space-y-3 text-xs">
                       <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
-                        <Globe className="w-4 h-4 text-amber-500" /> {ar ? `حجز قناة — ${channelMoney.channelName || ''}` : `Channel booking — ${channelMoney.channelName || ''}`}
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold text-white ${channelMoney.booking?.collection_mode === 'CHANNEL_COLLECTED' ? 'bg-sky-500' : 'bg-emerald-500'}`}>
-                          {channelMoney.booking?.collection_mode === 'CHANNEL_COLLECTED' ? (ar ? 'تحصيل القناة' : 'Channel collects') : (ar ? 'دفع في الفندق' : 'Pay at property')}
-                        </span>
+                        <ChannelBadge channel={{ ...data.booking, channel_code: channelMoney.booking?.channel_code ?? data.booking.channel_code ?? null, channel_name_ar: channelMoney.channelName || data.booking.channel_name_ar || null }} ar={ar} />
+                        {(() => {
+                          const s = channelSettlementStatus(channelMoney.outstanding, channelMoney.channelNet);
+                          return s ? <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${s.cls}`}>{ar ? s.ar : s.en}</span> : null;
+                        })()}
                       </div>
                       <div className="space-y-1.5">
                         <div className="font-semibold text-amber-800 dark:text-amber-200">{ar ? 'ليالي القناة — يدفعها الضيف للقناة' : 'Channel nights — paid to the channel'}</div>
@@ -338,6 +390,9 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                       <div className="flex justify-between font-bold border-t border-amber-200 dark:border-amber-800 pt-2">
                         <span>{ar ? 'مستحق على القناة (لم يُستلم بعد)' : 'Outstanding receivable from channel'}</span>
                         <span className={channelMoney.outstanding ? 'text-rose-600' : 'text-emerald-600'}>{fmtMoney(channelMoney.outstanding || 0, currency)}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {ar ? `العمولة ${fmtMoney(channelMoney.channelCommission || 0, currency)} مصروف على القناة — لا تُخصم من حساب الضيف، ولا يُحسب الحجز «مُحصَّلاً» قبل وصول دفعة القناة فعليًا.` : `Commission ${fmtMoney(channelMoney.channelCommission || 0, currency)} is a channel expense — never deducted from the guest, and the booking is not “collected” until the channel payout is actually received.`}
                       </div>
                     </div>
                   )}
@@ -403,6 +458,15 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                           <div><span className="text-slate-400 block">{ar ? 'الوصول' : 'Check-in'}</span><strong>{st.check_in_date}</strong></div>
                           <div><span className="text-slate-400 block">{ar ? 'المغادرة' : 'Check-out'}</span><strong>{st.check_out_date}</strong></div>
                           <div><span className="text-slate-400 block">{ar ? 'الإجمالي' : 'Total'}</span><strong>{fmtMoney(st.total_room_amount, currency)}</strong></div>
+                        </div>
+
+                        {/* Base rate vs booking rate (§10.1) + pending badge. */}
+                        <div className="space-y-1">
+                          <RateLines stay={st} currency={data.booking.currency || currency} ar={ar} />
+                          {(() => {
+                            const p = (st as StaySummary).pendingRateRequest || (st as StaySummary).pending_rate_request;
+                            return p ? <PendingRateBadge request={p} ar={ar} currency={data.booking.currency || currency} /> : null;
+                          })()}
                         </div>
 
                         {/* Suite badge per stay */}
@@ -479,6 +543,13 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
                     <div className="font-bold text-sm">{(totalTax + totalSvc) > 0 ? (ar ? 'الأسعار والضرائب والخصومات' : 'Rates, Taxes & Discounts') : (ar ? 'الأسعار والخصومات' : 'Rates & Discounts')}</div>
                     <div className="space-y-1.5 text-slate-600 dark:text-slate-300">
+                      {/* Per-stay base vs booking rate (§10.1). */}
+                      {data.stays.filter(s => s.status !== 'CANCELLED').map(s => (
+                        <div key={s.id} className="flex flex-wrap items-center justify-between gap-2">
+                          <span>#{s.room_number} — {ar ? s.room_type_name_ar : (s.room_type_name_en || s.room_type_name_ar)}</span>
+                          <RateLines stay={s} currency={data.booking.currency || currency} ar={ar} />
+                        </div>
+                      ))}
                       <div className="flex justify-between"><span>{(totalTax + totalSvc) > 0 ? (ar ? 'إجمالي الإقامة قبل الضريبة' : 'Room Subtotal') : (ar ? 'إجمالي الإقامة' : 'Rooms Total')}</span><strong>{fmtMoney(totalSub, currency)}</strong></div>
                       {(data.financials.halfDayTotal || 0) > 0 && (
                         <div className="flex justify-between text-violet-700 dark:text-violet-300">
@@ -499,6 +570,19 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                       <div className="flex justify-between pt-2 border-t border-slate-200 dark:border-slate-700 font-bold text-sm text-slate-900 dark:text-white">
                         <span>{ar ? 'إجمالي الغرف' : 'Total Rooms'}</span><span>{fmtMoney(totalRoomSum, currency)}</span>
                       </div>
+                      {/* Channel nights inside the total: gross − commission
+                          = net receivable from the channel (never guest due). */}
+                      {(() => {
+                        const t = channelStayTotals(data.stays);
+                        const r = resolveChannel(data.booking);
+                        if (!r.isChannel || !t.hasChannelStays) return null;
+                        return (
+                          <div className="flex justify-between text-sky-700 dark:text-sky-300">
+                            <span>{ar ? `منها ليالي قناة (${r.labelAr}) — إجمالي − عمولة = صافي مستحق من القناة` : `Of which channel nights (${r.labelEn}) — gross − commission = net receivable`}</span>
+                            <strong>{fmtMoney(t.gross, currency)} − {fmtMoney(t.commission, currency)} = {fmtMoney(t.net, currency)}</strong>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 

@@ -54,6 +54,7 @@ export type NotificationType =
   | 'LEAVE_REQUESTED'
   | 'LEAVE_DECIDED'
   | 'HR_ATTENDANCE_MISSING_CHECKOUT'
+  | 'RATE_OVERRIDE_AWAITING_APPROVAL'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'
@@ -87,6 +88,7 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   SHIFT_RECEIVED: 'success',
   ADVANCE_REQUESTED: 'warning',
   ADVANCE_DECIDED: 'success',
+  RATE_OVERRIDE_AWAITING_APPROVAL: 'warning',
   PAYROLL_AWAITING_APPROVAL: 'warning',
   PAYROLL_APPROVED: 'success',
   PAYROLL_PAID: 'success',
