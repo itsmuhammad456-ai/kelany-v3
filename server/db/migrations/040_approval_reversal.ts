@@ -9,9 +9,13 @@ import type { Migration } from '../connection.ts';
  *
  * SQLite cannot ALTER a CHECK, so the four status CHECKs that must
  * accept the new `REVERSED` state are rebuilt table-by-table with the
- * migration-018 pattern (PRAGMA foreign_keys=OFF, *_new table, copy,
- * DROP, RENAME, recreate indexes). Guards make every rebuild a no-op
- * when it already ran.
+ * migration-018 pattern (*_new table, copy, DROP, RENAME, recreate
+ * indexes). The rebuilds need FK enforcement OFF — but `PRAGMA
+ * foreign_keys` is a no-op inside a transaction, and runMigrations
+ * wraps every migration in one, so this migration sets
+ * `needsForeignKeysOff` and connection.ts toggles the pragma OUTSIDE
+ * the transaction (migration 040 failed on a real DB before this:
+ * `FOREIGN KEY constraint failed` on DROP with live child rows).
  *
  * - `approval_requests`: status CHECK gains 'REVERSED' + four reversal
  *   columns (`reversed_at`, `reversed_by`, `reversal_reason`,
@@ -30,6 +34,10 @@ import type { Migration } from '../connection.ts';
 export const migration040: Migration = {
   id: '040',
   name: 'approval_reversal',
+  // Table rebuilds: FK enforcement is disabled OUTSIDE the transaction
+  // by runMigrations (see connection.ts). Do NOT toggle the pragma
+  // here — inside the transaction it is a no-op.
+  needsForeignKeysOff: true,
   up: (db) => {
     const tableSql = (name: string): string => {
       const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(name) as
@@ -42,8 +50,10 @@ export const migration040: Migration = {
       return cols.some((c) => c.name === col);
     };
 
-    db.exec('PRAGMA foreign_keys=OFF');
-    try {
+    // NOTE: no PRAGMA foreign_keys toggle here — it is a no-op inside
+    // the transaction runMigrations wraps this migration in; the
+    // pragma is toggled outside the transaction (needsForeignKeysOff).
+    {
       // ---- approval_requests ----
       if (!tableSql('approval_requests').includes("'REVERSED'") || !hasColumn('approval_requests', 'reversed_at')) {
         db.exec(`
@@ -272,8 +282,6 @@ export const migration040: Migration = {
       CREATE INDEX idx_adv_emp ON employee_advances(property_id, employee_id, status);
       `);
       }
-    } finally {
-      db.exec('PRAGMA foreign_keys=ON');
     }
   }
 };
