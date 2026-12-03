@@ -120,7 +120,7 @@ export function revokeQrToken(db: DatabaseSync, propertyId: number, employeeId: 
   // version check even if its row were somehow still readable.
   db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
   void emp;
-  return { revoked: upd.changes };
+  return { revoked: Number(upd.changes) };
 }
 
 /**
