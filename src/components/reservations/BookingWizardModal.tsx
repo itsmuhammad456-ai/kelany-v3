@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
+import { addDaysISO as wizardAddDaysISO } from '../../lib/dates';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
 
@@ -532,11 +533,6 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
   // ---- Nightly ↔ total (two-way) + half-day + per-day table ----
   const round2 = (n: number) => Math.round(n * 100) / 100;
-  const addDaysISO = (iso: string, n: number) => {
-    const dt = new Date(`${iso}T00:00:00`);
-    dt.setDate(dt.getDate() + n);
-    return dt.toISOString().slice(0, 10);
-  };
   const stayNights = (s: StayDraft) =>
     Math.max(0, Math.round((new Date(s.checkOutDate).getTime() - new Date(s.checkInDate).getTime()) / 86400000));
   /** Standard rate for the stay: server preview (no override) first,
@@ -610,7 +606,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     const maxOut = stays.map(s => s.checkOutDate).sort().reverse()[0];
     const rows: string[] = [];
     let d = minIn;
-    while (d < maxOut) { rows.push(d); d = addDaysISO(d, 1); }
+    // Guarded: a non-advancing step must never freeze the tab again.
+    while (d < maxOut && rows.length < 366) { rows.push(d); d = wizardAddDaysISO(d, 1); }
     return rows;
   })();
   const visibleDayRows = allDayDates.slice(0, 12);
