@@ -11,6 +11,7 @@ import type { BoardData, FrontDeskStay } from './frontdesk/types';
 import { MultiCurrencyPaymentModal, type BookingFinancialsFull } from '../components/reservations/MultiCurrencyPaymentModal';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
+import { confirmedCollectedOf, guestDueOf, type PendingWarning } from '../lib/guestDue';
 
 // =====================================================================
 // تسكين (Rooming) — the room-centric home of the receptionist.
@@ -64,7 +65,7 @@ interface ArchiveBooking {
   id: number; booking_number: string; status: string; currency?: string;
   full_name: string; full_name_ar: string; phone: string;
   stays: ArchiveStay[];
-  financials?: { balanceDue: number; totalAmount: number; approvedCollected: number; pendingApprovalAmount: number; currency: string };
+  financials?: { balanceDue: number; totalAmount: number; approvedCollected: number; pendingApprovalAmount: number; currency: string; guestDue?: number; pendingCoveredDue?: number; netCollected?: number };
   buffet?: { total: number; paid: number; remaining: number; ordersCount: number };
 }
 
@@ -250,7 +251,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
     if (!selectedRoom) return [];
     const rows: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string }> = [];
     archive.forEach((b) => b.stays.filter((s) => s.room_id === selectedRoom.id && s.status === 'CONFIRMED' && s.check_out_date >= today).forEach((s) =>
-      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials?.balanceDue || 0, currency: b.financials?.currency || b.currency || cur })));
+      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials ? guestDueOf(b.financials) : 0, currency: b.financials?.currency || b.currency || cur })));
     return rows.sort((a, b) => (a.in > b.in ? 1 : -1));
   }, [archive, selectedRoom, today]);
 
@@ -292,10 +293,21 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
     () => apiFetch(`/api/reservations/stays/${stay.id}/check-in`, { method: 'POST', idempotent: true, body: '{}' }),
     ar ? 'تم التسكين' : 'Checked in'
   );
-  const doCheckOut = (stay: FrontDeskStay) => act(
-    () => apiFetch(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' }),
-    ar ? 'تم تسجيل الخروج' : 'Checked out'
-  );
+  const doCheckOut = (stay: FrontDeskStay) => {
+    // Own flow (not act()): the server returns `pendingWarning` when the
+    // due was covered by pending payments only — surface it in the
+    // message instead of a plain "done".
+    setMsg(''); setBusy(true);
+    apiFetch<{ pendingWarning?: PendingWarning }>(`/api/reservations/stays/${stay.id}/check-out`, { method: 'POST', idempotent: true, body: '{}' })
+      .then(async (res) => {
+        setMsg(res?.pendingWarning
+          ? (ar ? `تم تسجيل الخروج — تنبيه: ${fmtMoney(res.pendingWarning.amount, res.pendingWarning.currency)} معلّق بانتظار التأكيد — لا يُحصَّل مرة ثانية.` : `Checked out — note: ${fmtMoney(res.pendingWarning.amount, res.pendingWarning.currency)} awaits confirmation — do not collect it again.`)
+          : (ar ? 'تم تسجيل الخروج' : 'Checked out'));
+        await reloadAll();
+      })
+      .catch((e) => setMsg((e as Error).message))
+      .finally(() => setBusy(false));
+  };
   const doExtend = (stay: FrontDeskStay, newOut: string) => act(
     () => apiFetch(`/api/reservations/stays/${stay.id}`, { method: 'PATCH', body: JSON.stringify({ checkOutDate: newOut, reason: 'تمديد من صفحة الغرفة' }) }),
     ar ? 'تم التمديد' : 'Stay extended'
@@ -347,8 +359,15 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
         {guest ? (
           <div className="mt-1.5 text-[11px] font-bold leading-tight">
             <div className="truncate">{guest.full_name_ar || guest.full_name}</div>
-            {stay?.inHouse && (guest.balance_due ?? 0) > 0 && <div className={occupied ? 'text-amber-300' : 'text-rose-600'}>{ar ? 'متبقي' : 'Due'}: {fmtMoney(guest.balance_due, guest.balance_currency || baseCurrency)}</div>}
-            {stay?.inHouse && (guest.balance_due ?? 0) <= 0 && <div className={occupied ? 'text-emerald-300' : 'text-emerald-600'}>{ar ? 'مدفوعة بالكامل' : 'Fully paid'}</div>}
+            {stay?.inHouse && (() => {
+              // Guest view: the board sends guest_due (pending counts as
+              // collected) alongside the official balance_due.
+              const gDue = guest.guest_due ?? guest.balance_due ?? 0;
+              const pend = guest.pending_amount ?? 0;
+              if (gDue > 0) return <div className={occupied ? 'text-amber-300' : 'text-rose-600'}>{ar ? 'متبقي' : 'Due'}: {fmtMoney(gDue, guest.balance_currency || baseCurrency)}</div>;
+              if (pend > 0) return <div className={occupied ? 'text-amber-300' : 'text-amber-600'}>{ar ? 'بانتظار التأكيد' : 'Awaiting confirmation'}: {fmtMoney(pend, guest.balance_currency || baseCurrency)}</div>;
+              return <div className={occupied ? 'text-emerald-300' : 'text-emerald-600'}>{ar ? 'مدفوعة بالكامل' : 'Fully paid'}</div>;
+            })()}
             {stay?.confirmed && !stay?.inHouse && <div className={occupied ? 'text-slate-200' : 'text-slate-500'}>{ar ? 'وصول' : 'Arrival'} {guest.check_in_date}</div>}
           </div>
         ) : (
@@ -378,7 +397,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           </div>
         </div>
       )}
-      {msg && view !== 'room' && <div className={`shrink-0 text-[11px] font-bold px-3 py-1.5 rounded-lg ${msg.includes('تم') || msg.includes('Checked') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>{msg}</div>}
+      {msg && view !== 'room' && <div className={`shrink-0 text-[11px] font-bold px-3 py-1.5 rounded-lg ${msg.includes('تنبيه') ? 'bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-800' : msg.includes('تم') || msg.includes('Checked') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>{msg}</div>}
 
       {/* ===== MAP VIEW ===== */}
       {view === 'map' && (
@@ -438,6 +457,8 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
               {archivePageRows.map((b) => {
                 const firstStay = b.stays[0];
                 const roomNums = [...new Set(b.stays.map((s) => s.room_number))].join('، ');
+                const archiveGuestDue = b.financials ? guestDueOf(b.financials) : 0;
+                const archiveCur = b.financials?.currency || cur;
                 return (
                   <button key={b.id} onClick={() => firstStay && openRoom(firstStay.room_id)}
                     className="w-full text-start px-3 py-2 border-b border-slate-100 dark:border-slate-800 hover:bg-amber-50/60 dark:hover:bg-slate-800 flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -446,8 +467,8 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
                     <span className="text-[11px] text-slate-500">{b.booking_number}</span>
                     <span className="text-[11px] text-slate-500">{firstStay ? `${firstStay.check_in_date} ← ${firstStay.check_out_date}` : ''}</span>
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800">{b.status}</span>
-                    {(b.financials?.balanceDue || 0) > 0 && <span className="text-[11px] font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(b.financials!.balanceDue, b.financials!.currency || cur)}</span>}
-                    {(b.financials?.balanceDue || 0) <= 0 && <span className="text-[11px] font-bold text-emerald-600">{ar ? 'مدفوعة' : 'Paid'}</span>}
+                    {archiveGuestDue > 0 && <span className="text-[11px] font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(archiveGuestDue, archiveCur)}</span>}
+                    {archiveGuestDue <= 0 && <span className="text-[11px] font-bold text-emerald-600">{ar ? 'مدفوعة' : 'Paid'}</span>}
                   </button>
                 );
               })}
@@ -477,7 +498,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           onBack={backToMap}
           onBookNow={() => setWizard({ open: true, checkIn: todayISO(), checkOut: tomorrowISO(), roomId: selectedRoom.id })}
           onBookDate={() => setWizard({ open: true, checkIn: bookDateIn, checkOut: bookDateOut, roomId: selectedRoom.id })}
-          onPay={() => detail && setPayBooking({ bookingId: detail.booking.id, bookingNumber: detail.booking.booking_number, guestId: detail.booking.primary_guest_id, stayId: activeStay?.id, balanceDue: detail.financials.balanceDue })}
+          onPay={() => detail && setPayBooking({ bookingId: detail.booking.id, bookingNumber: detail.booking.booking_number, guestId: detail.booking.primary_guest_id, stayId: activeStay?.id, balanceDue: guestDueOf(detail.financials) })}
           onBuffet={() => detail && onOpenBuffetCard?.(detail.booking.id)}
           onLaundry={() => onNavigate?.('laundry')}
           onOpenBooking={() => detail && onOpenBooking?.(detail.booking.id)}
@@ -539,9 +560,26 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
               <button onClick={() => setConfirmStay(null)}><X className="w-4 h-4" /></button>
             </div>
             <p className="font-bold">{confirmStay.stay.full_name_ar || confirmStay.stay.full_name} • {confirmStay.stay.booking_number}</p>
-            {confirmStay.kind === 'checkout' && (confirmStay.stay.balance_due || 0) > 0 && (
-              <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 font-bold flex gap-2"><AlertTriangle className="w-4 h-4 shrink-0" />{ar ? `متبقي على النزيل ${fmtMoney(confirmStay.stay.balance_due, confirmStay.stay.balance_currency || baseCurrency)} — تأكد من التحصيل قبل الخروج.` : `Guest still owes ${fmtMoney(confirmStay.stay.balance_due, confirmStay.stay.balance_currency || baseCurrency)}.`}</div>
-            )}
+            {confirmStay.kind === 'checkout' && (() => {
+              // Guest-account rule: the warning is about the GUEST's due.
+              // detail.financials is this stay's booking folio (loaded for
+              // the room page); fall back to the board balance_due when it
+              // has not loaded yet (board rows carry no pending split).
+              const fin = detail?.financials;
+              const gDue = fin ? guestDueOf(fin) : (confirmStay.stay.guest_due ?? confirmStay.stay.balance_due ?? 0);
+              const pend = fin ? (fin.pendingApprovalAmount || 0) : (confirmStay.stay.pending_amount || 0);
+              if (gDue > 0.01) {
+                return (
+                  <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 font-bold flex gap-2"><AlertTriangle className="w-4 h-4 shrink-0" />{ar ? `متبقي على النزيل ${fmtMoney(gDue, confirmStay.stay.balance_currency || baseCurrency)} — تأكد من التحصيل قبل الخروج.` : `Guest still owes ${fmtMoney(gDue, confirmStay.stay.balance_currency || baseCurrency)}.`}</div>
+                );
+              }
+              if (pend > 0) {
+                return (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-bold flex gap-2"><AlertTriangle className="w-4 h-4 shrink-0" />{ar ? `تنبيه: ${fmtMoney(pend, confirmStay.stay.balance_currency || baseCurrency)} من حساب النزيل تم تحصيلها لكنها ما زالت بانتظار التأكيد — الخروج مسموح، وسيبقى المبلغ معلّقًا حتى يعتمده المدير، ولا يُحصَّل مرة ثانية.` : `Note: ${fmtMoney(pend, confirmStay.stay.balance_currency || baseCurrency)} was collected but still awaits confirmation — check-out is allowed; the amount stays pending until a manager confirms it, and must not be collected again.`}</div>
+                );
+              }
+              return null;
+            })()}
             <div className="flex gap-2">
               <button disabled={busy} onClick={() => { const s = confirmStay; setConfirmStay(null); if (s.kind === 'checkin') doCheckIn(s.stay); else doCheckOut(s.stay); }} className="flex-1 px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-bold disabled:opacity-40">{ar ? 'تأكيد' : 'Confirm'}</button>
               <button onClick={() => setConfirmStay(null)} className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
@@ -616,7 +654,7 @@ function RoomPageView(props: {
         {room.hk_status && room.hk_status !== 'CLEAN' && <span className="text-[11px] font-bold px-2 py-1 rounded-full bg-rose-100 text-rose-700">{ar ? 'النظافة' : 'HK'}: {room.hk_status}</span>}
         <span className="text-xs text-slate-500">{ar ? room.room_type_name_ar : room.room_type_name_en} • {room.building_name_ar} — {room.floor_name_ar} • {fmtMoney(room.effective_rate, props.baseCurrency)} / {ar ? 'ليلة' : 'night'}</span>
       </div>
-      {props.msg && <div className={`shrink-0 text-[11px] font-bold px-3 py-1.5 rounded-lg ${props.msg.includes('تم') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>{props.msg}</div>}
+      {props.msg && <div className={`shrink-0 text-[11px] font-bold px-3 py-1.5 rounded-lg ${props.msg.includes('تنبيه') ? 'bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-800' : props.msg.includes('تم') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>{props.msg}</div>}
 
       {occupied && activeStay ? (
         <>
@@ -659,18 +697,18 @@ function RoomPageView(props: {
                 <>
                   <div className="text-center py-1">
                     <div className="text-[11px] text-slate-500">{ar ? 'المتبقي على النزيل' : 'Balance due'}</div>
-                    <div className={`text-2xl font-extrabold ${fin.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(fin.balanceDue, fin.currency)}</div>
+                    <div className={`text-2xl font-extrabold ${guestDueOf(fin) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(guestDueOf(fin), fin.currency)}</div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'الإجمالي' : 'Total'}</div><div className="font-bold">{fmtMoney(fin.totalAmount, fin.currency)}</div></div>
-                    <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'المدفوع (معتمد)' : 'Paid (approved)'}</div><div className="font-bold text-emerald-600">{fmtMoney(fin.approvedCollected, fin.currency)}</div></div>
-                    <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'معلّق بانتظار الاعتماد' : 'Pending approval'}</div><div className="font-bold text-amber-600">{fmtMoney(fin.pendingApprovalAmount, fin.currency)}</div></div>
+                    <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'مؤكد' : 'Confirmed'}</div><div className="font-bold text-emerald-600">{fmtMoney(confirmedCollectedOf(fin), fin.currency)}</div></div>
+                    <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'معلّق — تم التحصيل، بانتظار التأكيد' : 'Pending — collected, awaiting confirmation'}</div><div className="font-bold text-amber-600">{fmtMoney(fin.pendingApprovalAmount, fin.currency)}</div></div>
                     <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'العربون' : 'Deposit'}</div><div className="font-bold">{fmtMoney(fin.depositPaid, fin.currency)} / {fmtMoney(fin.depositExpected, fin.currency)} • {fin.depositStatus}</div></div>
                   </div>
                   {fin.overpayment > 0 && <p className="text-[11px] font-bold text-emerald-600">{ar ? 'زيادة مدفوعة: ' : 'Overpayment: '}{fmtMoney(fin.overpayment, fin.currency)}</p>}
                 </>
               ) : (
-                <p className="text-xs text-slate-500">{detailLoading ? (ar ? 'جاري تحميل الحساب...' : 'Loading folio...') : (ar ? 'المتبقي (من اللوحة): ' : 'Due (board): ') + fmtMoney(activeStay.balance_due, activeStay.balance_currency || props.baseCurrency)}</p>
+                <p className="text-xs text-slate-500">{detailLoading ? (ar ? 'جاري تحميل الحساب...' : 'Loading folio...') : (ar ? 'المتبقي (من اللوحة): ' : 'Due (board): ') + fmtMoney(activeStay.guest_due ?? activeStay.balance_due, activeStay.balance_currency || props.baseCurrency)}</p>
               )}
             </section>
 
