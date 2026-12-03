@@ -4,7 +4,9 @@ import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
-  canAttendanceView, canAttendanceManage, ATT_STATUS_AR, ATT_STATUS_CLS, LEAVE_TYPE_AR,
+  canAttendanceView, canAttendanceManage, canDecideApprovals, canCorrectAttendance,
+  normalizeTodayRow, normalizeMonthDay,
+  ATT_STATUS_AR, ATT_STATUS_CLS, LEAVE_TYPE_AR,
   type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee, fmtTime
 } from '../lib/hr';
 import {
@@ -24,6 +26,11 @@ export const HrAttendancePage: React.FC<{
   const perms = user.permissions || [];
   const canView = canAttendanceView(perms);
   const canManage = canAttendanceManage(perms);
+  // Leave decisions go through the Approvals Center (approvals.decide);
+  // manual corrections are manager/HR only — the server 403s a
+  // receptionist even though he holds hr.attendance.manage (scan).
+  const canDecide = canDecideApprovals(perms);
+  const canCorrect = canCorrectAttendance(user);
   const [subTab, setSubTab] = useState<SubTab>('today');
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [counts, setCounts] = useState<AttendanceCounts | null>(null);
@@ -43,9 +50,25 @@ export const HrAttendancePage: React.FC<{
 
   const loadToday = async () => {
     try {
-      const res = await apiFetch<{ date: string; counts: AttendanceCounts; rows: AttendanceRow[] }>('/api/hr/attendance/today');
-      setRows(res.rows || []);
-      setCounts(res.counts || null);
+      // Real shape: { date, counts: { present, late, absent, onLeave,
+      // missingCheckout }, rows: [{ employeeId, fullName, employeeCode,
+      // department, shiftName, status, checkInAt, checkOutAt,
+      // lateMinutes, missingCheckout, method }] } — camelCase rows.
+      const res = await apiFetch<{
+        date: string;
+        counts: { present?: number; late?: number; absent?: number; onLeave?: number; missingCheckout?: number };
+        rows: Array<Record<string, unknown>>;
+      }>('/api/hr/attendance/today');
+      const rows = (res.rows || []).map((r) => normalizeTodayRow(r));
+      setRows(rows);
+      setCounts({
+        present: res.counts?.present || 0,
+        late: res.counts?.late || 0,
+        absent: res.counts?.absent || 0,
+        onLeave: res.counts?.onLeave || 0,
+        notCheckedOut: res.counts?.missingCheckout || 0,
+        total: rows.length
+      });
       if (res.date) setWorkDate(res.date);
       setBlocked(false);
       setError('');
@@ -102,7 +125,10 @@ export const HrAttendancePage: React.FC<{
     const reason = approve ? '' : window.prompt(ar ? 'سبب الرفض (يظهر للموظف):' : 'Rejection reason (shown to the employee):') || '';
     if (!approve && !reason) return;
     try {
-      await apiFetch(`/api/hr/leaves/${leave.id}/decide`, { method: 'POST', idempotent: true, body: JSON.stringify({ approve, reason }) });
+      // Server body: { decision: 'APPROVED' | 'REJECTED', reason } —
+      // it decides the pending LEAVE_REQUEST approval in the Approvals
+      // Center, not on the leave row directly.
+      await apiFetch(`/api/hr/leaves/${leave.id}/decide`, { method: 'POST', idempotent: true, body: JSON.stringify({ decision: approve ? 'APPROVED' : 'REJECTED', reason }) });
       setMsg(approve ? (ar ? 'تم اعتماد الإجازة — اليوم يصبح إجازة بلا خصم.' : 'Leave approved — the day becomes LEAVE with no deduction.') : (ar ? 'تم رفض الإجازة.' : 'Leave rejected.'));
       loadLeaves();
       loadToday();
@@ -181,7 +207,7 @@ export const HrAttendancePage: React.FC<{
               {Object.keys(ATT_STATUS_AR).map((s) => <option key={s} value={s}>{ATT_STATUS_AR[s]}</option>)}
             </select>
             <button onClick={loadToday} className={btnGhost}>{ar ? 'تحديث الآن' : 'Refresh now'}</button>
-            {!canManage && <span className="text-[11px] text-slate-500">{ar ? 'التصحيح اليدوي للمدير/الموارد البشرية فقط.' : 'Manual corrections are manager/HR only.'}</span>}
+            {!canCorrect && <span className="text-[11px] text-slate-500">{ar ? 'التصحيح اليدوي للمدير/الموارد البشرية فقط.' : 'Manual corrections are manager/HR only.'}</span>}
           </div>
           <div className="flex-1 min-h-0 flex flex-col gap-1.5">
             {pageItems.length === 0 && (
@@ -207,13 +233,13 @@ export const HrAttendancePage: React.FC<{
                   <div className="text-[10px] text-slate-500">{ar ? 'خروج' : 'OUT'}</div>
                 </div>
                 <div className="shrink-0 hidden sm:block text-[11px] text-slate-500">
-                  {r.method ? (r.method === 'QR' ? 'QR' : r.method === 'FINGERPRINT' ? (ar ? 'بصمة' : 'Fingerprint') : r.method === 'MANUAL' ? (ar ? 'يدوي' : 'Manual') : r.method) : '—'}
+                  {r.method ? (r.method === 'QR' ? 'QR' : r.method === 'FINGERPRINT' ? (ar ? 'بصمة' : 'Fingerprint') : r.method === 'KIOSK_PIN' ? (ar ? 'لوحة أرقام' : 'Kiosk PIN') : r.method === 'MANUAL' ? (ar ? 'يدوي' : 'Manual') : r.method) : '—'}
                 </div>
                 <Chip cls={ATT_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>
                   {ATT_STATUS_AR[r.status] || r.status}
                   {r.status === 'LATE' && r.late_minutes ? ` ${r.late_minutes} ${ar ? 'دقيقة' : 'min'}` : ''}
                 </Chip>
-                {canManage && (
+                {canCorrect && (
                   <button onClick={() => setCorrectOpen(r)} className={btnGhost}>{ar ? 'تصحيح' : 'Correct'}</button>
                 )}
               </div>
@@ -226,7 +252,7 @@ export const HrAttendancePage: React.FC<{
         </>
       )}
 
-      {subTab === 'month' && <MonthView lang={lang} employees={employees} canManage={canManage} onCorrect={(row) => setCorrectOpen(row)} />}
+      {subTab === 'month' && <MonthView lang={lang} employees={employees} canCorrect={canCorrect} onCorrect={(row) => setCorrectOpen(row)} />}
 
       {subTab === 'leaves' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2">
@@ -247,7 +273,7 @@ export const HrAttendancePage: React.FC<{
                 <Chip cls={l.status === 'APPROVED' ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : l.status === 'REJECTED' ? 'bg-rose-100 text-rose-800 border-rose-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
                   {l.status === 'APPROVED' ? (ar ? 'معتمدة' : 'Approved') : l.status === 'REJECTED' ? (ar ? 'مرفوضة' : 'Rejected') : (ar ? 'بانتظار' : 'Pending')}
                 </Chip>
-                {canManage && l.status === 'PENDING' && (
+                {canDecide && l.status === 'PENDING' && (
                   <div className="flex gap-1 shrink-0">
                     <button onClick={() => decideLeave(l, true)} className={btnGreen}>{ar ? 'اعتماد' : 'Approve'}</button>
                     <button onClick={() => decideLeave(l, false)} className={btnDanger}>{ar ? 'رفض' : 'Reject'}</button>
@@ -260,7 +286,7 @@ export const HrAttendancePage: React.FC<{
       )}
 
       {scanOpen && (
-        <ScanModal lang={lang} employees={employees} onClose={() => setScanOpen(false)} onRecorded={() => { loadToday(); }} />
+        <ScanModal lang={lang} employees={employees} canCorrect={canCorrect} onClose={() => setScanOpen(false)} onRecorded={() => { loadToday(); }} />
       )}
       {correctOpen && (
         <CorrectionModal lang={lang} row={correctOpen} onClose={() => setCorrectOpen(null)} onDone={(m) => { setMsg(m); setCorrectOpen(null); loadToday(); }} />
@@ -273,8 +299,8 @@ export const HrAttendancePage: React.FC<{
 };
 
 // ===== Month view per employee =====
-function MonthView({ lang, employees, canManage, onCorrect }: {
-  lang: Lang; employees: Employee[]; canManage: boolean;
+function MonthView({ lang, employees, canCorrect, onCorrect }: {
+  lang: Lang; employees: Employee[]; canCorrect: boolean;
   onCorrect: (row: AttendanceRow) => void;
 }) {
   const ar = lang === 'ar';
@@ -287,16 +313,36 @@ function MonthView({ lang, employees, canManage, onCorrect }: {
     if (!empId) { setDays([]); return; }
     setLoading(true);
     setErr('');
-    apiFetch<{ days: MonthDay[] }>(`/api/hr/attendance/month?employeeId=${empId}&month=${month}`)
-      .then((r) => setDays(r.days || []))
+    // Real shape: { employee, attendance: { days: DayAttendance[],
+    // presentDays, absentDays, ... }, events: [...] } — days are
+    // camelCase and cover the WHOLE month (future days read ABSENT).
+    apiFetch<{
+      attendance?: { days?: Array<Record<string, unknown>> };
+      days?: Array<Record<string, unknown>>;
+      events?: Array<{ event_date?: string; is_correction?: number }>;
+    }>(`/api/hr/attendance/month?employeeId=${empId}&month=${month}`)
+      .then((r) => {
+        const rawDays = r.attendance?.days || r.days || [];
+        const correctedDates = new Set(
+          (r.events || []).filter((e) => e.is_correction).map((e) => String(e.event_date || '').slice(0, 10))
+        );
+        setDays(rawDays.map((d) => {
+          const m = normalizeMonthDay(d);
+          if (correctedDates.has(m.date)) m.is_correction = true;
+          return m;
+        }));
+      })
       .catch((e) => setErr(errMessage(e)))
       .finally(() => setLoading(false));
   }, [empId, month]);
   const emp = employees.find((e) => String(e.id) === empId);
-  const present = days.filter((d) => d.status === 'PRESENT' || d.status === 'LATE').length;
-  const late = days.filter((d) => d.status === 'LATE').length;
-  const absent = days.filter((d) => d.status === 'ABSENT').length;
-  const leave = days.filter((d) => d.status === 'LEAVE').length;
+  // The server fills the whole month — future days are not absences.
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const pastDays = days.filter((d) => d.date <= todayStr);
+  const present = pastDays.filter((d) => d.status === 'PRESENT' || d.status === 'LATE').length;
+  const late = pastDays.filter((d) => d.status === 'LATE').length;
+  const absent = pastDays.filter((d) => d.status === 'ABSENT').length;
+  const leave = pastDays.filter((d) => d.status === 'LEAVE').length;
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -312,20 +358,23 @@ function MonthView({ lang, employees, canManage, onCorrect }: {
       {!empId && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'اختر موظفاً وشهراً لعرض أيام الحضور.' : 'Choose an employee and a month to see attendance days.'}</div>}
       {empId && days.length > 0 && (
         <div className="grid grid-cols-7 gap-1.5 text-[11px] overflow-y-auto">
-          {days.map((d) => (
-            <div key={d.date} className={`p-2 rounded-lg border ${d.status === 'PRESENT' ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200' : d.status === 'LATE' ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200' : d.status === 'LEAVE' ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200' : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200'}`}>
+          {days.map((d) => {
+            const future = d.date > todayStr;
+            return (
+            <div key={d.date} className={`p-2 rounded-lg border ${future ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 text-slate-400' : d.status === 'PRESENT' ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200' : d.status === 'LATE' ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200' : d.status === 'LEAVE' ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200' : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200'}`}>
               <div className="font-bold">{d.date.slice(8)} <span className="text-slate-400 font-normal">{d.date.slice(0, 7)}</span></div>
-              <div className="font-bold">{d.status === 'PRESENT' ? 'حاضر' : d.status === 'LATE' ? `متأخر ${d.late_minutes || 0}د` : d.status === 'LEAVE' ? 'إجازة' : 'غائب'}</div>
+              <div className="font-bold">{future ? '—' : d.status === 'PRESENT' ? 'حاضر' : d.status === 'LATE' ? `متأخر ${d.late_minutes || 0}د` : d.status === 'LEAVE' ? 'إجازة' : 'غائب'}</div>
               <div className="text-slate-500" dir="ltr">{d.in_at ? String(d.in_at).slice(11, 16) : '—'}{d.out_at ? ` – ${String(d.out_at).slice(11, 16)}` : ''}</div>
-              <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'بصمة' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
-              {canManage && (
+              <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'بصمة' : d.method === 'KIOSK_PIN' ? 'لوحة أرقام' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
+              {canCorrect && !future && (
                 <button
                   onClick={() => onCorrect({ employee_id: emp!.id, full_name: emp!.full_name, status: d.status, in_at: d.in_at, out_at: d.out_at })}
                   className="mt-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border text-[10px] font-bold"
                 >{ar ? 'تصحيح' : 'Correct'}</button>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
       {empId && !loading && days.length === 0 && !err && (
@@ -338,16 +387,24 @@ function MonthView({ lang, employees, canManage, onCorrect }: {
 // ===== Scan popup: camera preview + token entry + manual code fallback =====
 // The popup STAYS OPEN after each successful scan (reception scans many
 // employees in a row) — the last result shows inside, the board refreshes.
-function ScanModal({ lang, employees, onClose, onRecorded }: {
-  lang: Lang; employees: Employee[]; onClose: () => void; onRecorded: () => void;
+// Manual code: the backend has NO receptionist manual check-in endpoint
+// (scan accepts only a QR token or a FINGERPRINT/KIOSK_PIN device), so
+// the manual tab records a correction event (manager/HR only, reason
+// required) — for the receptionist it explains to use QR or call a
+// manager. Backend gap, flagged for the parent: a POST
+// /api/hr/attendance/manual for the receptionist would close it.
+function ScanModal({ lang, employees, canCorrect, onClose, onRecorded }: {
+  lang: Lang; employees: Employee[]; canCorrect: boolean; onClose: () => void; onRecorded: () => void;
 }) {
   const ar = lang === 'ar';
   const [mode, setMode] = useState<'token' | 'code'>('token');
   const [token, setToken] = useState('');
   const [code, setCode] = useState('');
+  const [codeType, setCodeType] = useState<'IN' | 'OUT'>('IN');
+  const [codeReason, setCodeReason] = useState(ar ? 'تسجيل يدوي — الكاميرا/الماسح معطّل' : 'Manual entry — camera/scanner down');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [last, setLast] = useState<{ name: string; type: string; time: string; late?: boolean; lateMinutes?: number } | null>(null);
+  const [last, setLast] = useState<{ name: string; type: string; time: string; late?: boolean; lateMinutes?: number; dup?: boolean } | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
 
@@ -376,13 +433,21 @@ function ScanModal({ lang, employees, onClose, onRecorded }: {
     setBusy(true);
     setErr('');
     try {
-      const r = await apiFetch<{ event?: { event_type?: string; event_at?: string }; employee?: { full_name?: string }; eventType?: string; late?: boolean; lateMinutes?: number; time?: string }>(
+      // Real response: { event: { event_type, event_at, ... },
+      // employee: { id, fullName, employeeCode }, eventType, lateMinutes,
+      // isDuplicate } — camelCase employee, no `late` boolean.
+      const r = await apiFetch<{
+        event?: { event_type?: string; event_at?: string };
+        employee?: { fullName?: string; full_name?: string };
+        eventType?: string; lateMinutes?: number; isDuplicate?: boolean;
+      }>(
         '/api/hr/attendance/scan',
         { method: 'POST', idempotent: true, body: JSON.stringify({ token: token.trim(), deviceId: 'DESK-WEB' }) }
       );
       const type = r.eventType || r.event?.event_type || 'IN';
-      const time = r.time || r.event?.event_at || '';
-      setLast({ name: r.employee?.full_name || '', type, time: String(time).slice(11, 16), late: r.late, lateMinutes: r.lateMinutes });
+      const time = String(r.event?.event_at || '').slice(11, 16);
+      const lateMinutes = Number(r.lateMinutes || 0);
+      setLast({ name: r.employee?.fullName || r.employee?.full_name || '', type, time, late: lateMinutes > 0, lateMinutes, dup: r.isDuplicate });
       setToken('');
       onRecorded();
     } catch (e2) {
@@ -398,16 +463,22 @@ function ScanModal({ lang, employees, onClose, onRecorded }: {
       setErr(ar ? 'لم يتم العثور على موظف بهذا الكود أو الاسم.' : 'No employee found with this code or name.');
       return;
     }
+    if (!codeReason.trim()) {
+      setErr(ar ? 'سبب التسجيل اليدوي مطلوب — يُسجَّل باسمك في السجل.' : 'A reason for the manual entry is required — it is recorded under your name.');
+      return;
+    }
     setBusy(true);
     setErr('');
     try {
-      const r = await apiFetch<{ event?: { event_type?: string; event_at?: string }; employee?: { full_name?: string }; eventType?: string; late?: boolean; lateMinutes?: number; time?: string }>(
-        '/api/hr/attendance/scan',
-        { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: emp.id, method: 'MANUAL' }) }
-      );
-      const type = r.eventType || r.event?.event_type || 'IN';
-      const time = r.time || r.event?.event_at || '';
-      setLast({ name: emp.full_name, type, time: String(time).slice(11, 16), late: r.late, lateMinutes: r.lateMinutes });
+      // Manual entry = a correction event (manager/HR only): the scan
+      // endpoint rejects method MANUAL with 400, so it cannot go there.
+      const today = new Date().toISOString().slice(0, 10);
+      const now = new Date().toTimeString().slice(0, 5);
+      await apiFetch('/api/hr/attendance/correct', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ employeeId: emp.id, eventDate: today, eventType: codeType, eventAt: `${today}T${now}:00`, reason: codeReason.trim() })
+      });
+      setLast({ name: emp.full_name, type: codeType, time: now, late: false });
       setCode('');
       onRecorded();
     } catch (e2) {
@@ -439,6 +510,7 @@ function ScanModal({ lang, employees, onClose, onRecorded }: {
         <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 text-xs font-bold">
           {last.name} — {last.type === 'IN' ? (ar ? 'دخول' : 'IN') : (ar ? 'خروج' : 'OUT')} {last.time}
           {last.late ? ` • ${ar ? 'متأخر' : 'Late'} ${last.lateMinutes || 0} ${ar ? 'دقيقة' : 'min'}` : ''}
+          {last.dup ? ` • ${ar ? 'مُسجَّل من قبل داخل نافذة التكرار — لم يُنشأ حدث جديد' : 'already recorded inside the duplicate window — no new event created'}` : ''}
         </div>
       )}
       {mode === 'token' ? (
@@ -446,10 +518,22 @@ function ScanModal({ lang, employees, onClose, onRecorded }: {
           <input autoFocus value={token} onChange={(e) => setToken(e.target.value)} placeholder={ar ? 'الصق الرمز أو امسحه بالماسح…' : 'Paste or scan the token…'} className={inputCls} dir="ltr" />
           <button type="submit" disabled={busy || !token.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
         </form>
+      ) : !canCorrect ? (
+        <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">
+          {ar ? 'التسجيل اليدوي بالكود للمدير/الموارد البشرية فقط — امسح رمز QR للموظف، أو اطلب من المدير تسجيله من هنا.' : 'Manual code entry is manager/HR only — scan the employee QR code, or ask a manager to record it from here.'}
+        </div>
       ) : (
-        <form onSubmit={submitCode} className="flex gap-2">
-          <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder={ar ? 'كود الموظف (مثال: EMP-001) أو الاسم…' : 'Employee code (e.g. EMP-001) or name…'} className={inputCls} />
-          <button type="submit" disabled={busy || !code.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
+        <form onSubmit={submitCode} className="space-y-2">
+          <div className="flex gap-2">
+            <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder={ar ? 'كود الموظف (مثال: EMP-001) أو الاسم…' : 'Employee code (e.g. EMP-001) or name…'} className={inputCls} />
+            <select value={codeType} onChange={(e) => setCodeType(e.target.value as 'IN' | 'OUT')} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+              <option value="IN">{ar ? 'دخول' : 'Check-in'}</option>
+              <option value="OUT">{ar ? 'خروج' : 'Check-out'}</option>
+            </select>
+            <button type="submit" disabled={busy || !code.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
+          </div>
+          <input value={codeReason} onChange={(e) => setCodeReason(e.target.value)} placeholder={ar ? 'سبب التسجيل اليدوي (إجباري)…' : 'Reason for manual entry (required)…'} className={inputCls} />
+          <p className="text-[11px] text-slate-500">{ar ? 'يُسجَّل كحدث تصحيح يدوي باسمك — لا يمحو الحدث الأصلي.' : 'Recorded as a manual correction event under your name — it never overwrites the original.'}</p>
         </form>
       )}
       <div className="flex justify-end">
@@ -475,7 +559,9 @@ function CorrectionModal({ lang, row, onClose, onDone }: {
     if (!reason.trim()) { setErr(ar ? 'سبب التصحيح مطلوب — يُسجَّل باسمك في السجل.' : 'A correction reason is required — it is recorded under your name.'); return; }
     setBusy(true);
     try {
-      await apiFetch('/api/hr/attendance/correct', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: row.employee_id, date, eventType, time, reason: reason.trim() }) });
+      // Server body: { employeeId, eventDate, eventType, eventAt, reason,
+      // correctsEventId? } — eventAt is a timestamp, eventDate YYYY-MM-DD.
+      await apiFetch('/api/hr/attendance/correct', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: row.employee_id, eventDate: date, eventType, eventAt: `${date}T${time}:00`, reason: reason.trim() }) });
       onDone(ar ? 'تم تسجيل التصحيح — يظهر كحدث تصحيح ولا يمحو الحدث الأصلي.' : 'Correction recorded — it shows as a correction event and never overwrites the original.');
     } catch (e2) {
       setErr(errMessage(e2));
