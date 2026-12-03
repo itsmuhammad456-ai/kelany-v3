@@ -86,6 +86,20 @@ export const PERMISSIONS_SEED = [
   { code: 'housekeeping.view_team', module: 'housekeeping', name_ar: 'عرض فريق النظافة ولوحة النقاط الكاملة', name_en: 'View Housekeeping Team & Full Leaderboard' },
   { code: 'hr.view', module: 'hr', name_ar: 'عرض الموظفين والرواتب', name_en: 'View HR & Payroll' },
   { code: 'hr.manage', module: 'hr', name_ar: 'إدارة الموظفين والحضور والرواتب', name_en: 'Manage HR & Payroll' },
+  { code: 'users.view', module: 'admin', name_ar: 'عرض المستخدمين', name_en: 'View Users' },
+  { code: 'users.manage', module: 'admin', name_ar: 'إدارة المستخدمين', name_en: 'Manage Users' },
+  { code: 'roles.view', module: 'admin', name_ar: 'عرض الأدوار والصلاحيات', name_en: 'View Roles & Permissions' },
+  { code: 'roles.manage', module: 'admin', name_ar: 'إدارة الأدوار والصلاحيات', name_en: 'Manage Roles & Permissions' },
+  { code: 'hr.employees.manage', module: 'hr', name_ar: 'إدارة ملفات الموظفين', name_en: 'Manage Employee Records' },
+  { code: 'hr.attendance.manage', module: 'hr', name_ar: 'تسجيل وتصحيح الحضور', name_en: 'Record & Correct Attendance' },
+  { code: 'hr.attendance.view', module: 'hr', name_ar: 'عرض لوحة الحضور', name_en: 'View Attendance Board' },
+  { code: 'hr.advances.request', module: 'hr', name_ar: 'طلب سلفة', name_en: 'Request Salary Advance' },
+  { code: 'hr.advances.disburse', module: 'hr', name_ar: 'صرف سلفة', name_en: 'Disburse Salary Advance' },
+  { code: 'hr.payroll.prepare', module: 'hr', name_ar: 'إعداد مسير الرواتب', name_en: 'Prepare Payroll Runs' },
+  { code: 'hr.payroll.approve', module: 'hr', name_ar: 'اعتماد مسير الرواتب', name_en: 'Approve Payroll Runs' },
+  { code: 'hr.payroll.pay', module: 'hr', name_ar: 'صرف الرواتب', name_en: 'Pay Salaries' },
+  { code: 'hr.settings.manage', module: 'hr', name_ar: 'إدارة إعدادات الموارد البشرية', name_en: 'Manage HR Settings' },
+  { code: 'hr.points.manage', module: 'hr', name_ar: 'إدارة نقاط الموظفين', name_en: 'Manage Employee Points' },
   // Reports, Printing, Admin
   { code: 'reports.view', module: 'reports', name_ar: 'عرض التقارير', name_en: 'View Reports' },
   { code: 'reports.export', module: 'reports', name_ar: 'طباعة وتصدير التقارير', name_en: 'Print & Export Reports' },
@@ -114,24 +128,27 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
     'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
-    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open'
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
+    'hr.view', 'hr.attendance.manage'
   ],
   ACCOUNTING_MANAGER: [
     'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
-    'inventory.view', 'hr.view', 'reports.view', 'reports.export', 'admin.audit',
+    'inventory.view', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
     'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view'
   ],
   ACCOUNTANT: [
     'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
     'invoices.view', 'invoices.manage', 'accounting.view', 'accounting.post_manual',
-    'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view'
+    'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view',
+    'hr.view', 'hr.payroll.prepare'
   ],
   TREASURER: [
     'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
     'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record', 'shifts.view'
+    'expenses.view', 'expenses.record', 'shifts.view',
+    'hr.payroll.pay', 'hr.advances.disburse'
   ],
   STOREKEEPER: [
     'dashboard.view', 'inventory.view', 'inventory.operate', 'fb.view', 'maintenance.view', 'reports.view'
@@ -158,7 +175,10 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'rooms.view', 'maintenance.operate'
   ],
   HR_STAFF: [
-    'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export'
+    'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
+    'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view',
+    'hr.advances.request', 'hr.advances.disburse',
+    'hr.payroll.prepare', 'hr.payroll.pay', 'hr.points.manage'
   ]
 };
 
@@ -279,6 +299,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '1201', name_ar: 'ذمم النزلاء (Guest Ledger)', name_en: 'Guest Accounts Receivable', type: 'ASSET', postable: 1, role: 'GUEST_AR' },
       { code: '1202', name_ar: 'ذمم الشركات (City Ledger)', name_en: 'Corporate Receivable', type: 'ASSET', postable: 1, role: 'CORPORATE_AR' },
       { code: '1203', name_ar: 'ذمم الموظفين (بوفيه)', name_en: 'Staff Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'STAFF_AR' },
+      { code: '1207', name_ar: 'سلف الموظفين', name_en: 'Staff Advances', type: 'ASSET', postable: 1, role: 'STAFF_ADVANCES' },
       { code: '1204', name_ar: 'ذمم عملاء البوفيه الآجلين', name_en: 'Credit Customer Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'CREDIT_AR' },
       { code: '1205', name_ar: 'ذمم بوكينج دوت كوم', name_en: 'Booking.com Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_BOOKING_COM' },
       { code: '1206', name_ar: 'ذمم إير بي إن بي', name_en: 'Airbnb Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_AIRBNB' },
@@ -517,7 +538,10 @@ export function seedDatabase(db: DatabaseSync): void {
       { op: 'RATE_OVERRIDE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
       { op: 'CASH_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
       { op: 'INVENTORY_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
-      { op: 'BOOKING_CANCEL_FEE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 }
+      { op: 'BOOKING_CANCEL_FEE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
+      { op: 'SALARY_ADVANCE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'PAYROLL_RUN', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'LEAVE_REQUEST', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 }
     ];
     for (const r of rules) {
       db.prepare(`
@@ -876,6 +900,24 @@ export function seedDatabase(db: DatabaseSync): void {
     ];
     const insHk = db.prepare(`INSERT OR IGNORE INTO hotel_settings (property_id, setting_key, setting_value) VALUES (?, ?, ?)`);
     for (const [k, v] of hkDefaults) insHk.run(propertyId, k, v);
+
+    // HR defaults (migration 037 seeds these for existing DBs; the
+    // seed covers fresh DBs, where the migration runs before any
+    // property exists so its INSERT ... SELECT finds nothing).
+    const hrDefaults: Array<[string, string]> = [
+      ['hr_pay_day', '28'], ['hr_workdays_per_month', '30'], ['hr_late_grace_minutes', '15'],
+      ['hr_late_deduction_mode', 'per_minute'], ['hr_late_deduction_per_minute', '0.5'],
+      ['hr_late_deduction_per_hour', '25'], ['hr_late_flat_amount', '50'], ['hr_late_max_per_day', '200'],
+      ['hr_absence_deduction_per_day', ''], ['hr_overtime_enabled', '0'], ['hr_overtime_rate_per_hour', '30'],
+      ['hr_advance_max_months', '1'], ['hr_advance_max_installments', '3'], ['hr_advance_allow_multiple', '0'],
+      ['hr_qr_token_days', '90'], ['hr_self_scan_enabled', '0'], ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_auto_checkout_time', '23:59'], ['hr_buffet_settle_default', 'payroll'],
+      ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
+      ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],
+      ['hr_shift_start_EVENING', '16:00'], ['hr_shift_end_EVENING', '00:00'],
+      ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00']
+    ];
+    for (const [k, v] of hrDefaults) insHk.run(propertyId, k, v);
 
     // Housekeeping checklist templates (migration 029 also seeds these
     // for existing DBs; the seed covers fresh DBs).
