@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 
@@ -57,12 +57,18 @@ const TABS = [
   { id: 'fx', ar: 'العملات والصرف', en: 'Currencies & FX', icon: Coins },
   { id: 'payments', ar: 'الدفع والموافقات', en: 'Payments', icon: Wallet },
   { id: 'ops', ar: 'التشغيل', en: 'Operations', icon: Sparkles },
+  { id: 'hr', ar: 'الموارد البشرية', en: 'Human Resources', icon: UserCog },
   { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck }
 ] as const;
 
 export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user: UserSession; onNavigate?: (r: RouteKey) => void }> = ({ lang, property, refreshSignal, user, onNavigate }) => {
   const ar = lang === 'ar';
   const canEdit = user.permissions?.includes('admin.settings');
+  // HR settings are editable only with hr.settings.manage (design §3) —
+  // admin.settings is accepted too as a fallback until migration 037
+  // seeds the new code; HR staff never hold either, so they still
+  // cannot edit. Changing a setting never rewrites an APPROVED run.
+  const canHrSettings = user.permissions?.includes('hr.settings.manage') || canEdit;
   const [data, setData] = useState<EffectiveSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -99,7 +105,19 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
       booking: { deposit_percent: data.bookingPolicy.depositPercent, deposit_block_checkin: data.bookingPolicy.depositBlockCheckin, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
-      payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock }
+      payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock },
+      hr: {
+        hr_pay_day: Number(s.hr_pay_day ?? 28), hr_workdays_per_month: Number(s.hr_workdays_per_month ?? 30),
+        hr_late_grace_minutes: Number(s.hr_late_grace_minutes ?? 15), hr_late_deduction_mode: s.hr_late_deduction_mode || 'per_minute',
+        hr_late_deduction_per_minute: Number(s.hr_late_deduction_per_minute ?? 0.5), hr_late_deduction_per_hour: Number(s.hr_late_deduction_per_hour ?? 25),
+        hr_late_flat_amount: Number(s.hr_late_flat_amount ?? 50), hr_late_max_per_day: Number(s.hr_late_max_per_day ?? 200),
+        hr_absence_deduction_per_day: s.hr_absence_deduction_per_day ?? '',
+        hr_overtime_enabled: s.hr_overtime_enabled === '1', hr_overtime_rate_per_hour: Number(s.hr_overtime_rate_per_hour ?? 30),
+        hr_advance_max_months: Number(s.hr_advance_max_months ?? 1), hr_advance_max_installments: Number(s.hr_advance_max_installments ?? 3),
+        hr_advance_allow_multiple: s.hr_advance_allow_multiple === '1', hr_qr_token_days: Number(s.hr_qr_token_days ?? 90),
+        hr_self_scan_enabled: s.hr_self_scan_enabled === '1', hr_scan_duplicate_window_minutes: Number(s.hr_scan_duplicate_window_minutes ?? 5),
+        hr_auto_checkout_time: s.hr_auto_checkout_time || '23:59', hr_buffet_settle_default: s.hr_buffet_settle_default || 'payroll'
+      }
     }[section] || {};
     setForm(base);
     setModal(section);
@@ -149,6 +167,28 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         enable_separation_of_duties: form.enable_separation_of_duties ? 1 : 0,
         allow_negative_stock: form.allow_negative_stock ? 1 : 0
       });
+    } else if (modal === 'hr') {
+      // HR rules (design §3.1) — all hr_* keys, base currency, never
+      // hard-coded. Empty absence value = computed (base ÷ workdays).
+      settings.hr_pay_day = String(Math.min(28, Math.max(1, Number(form.hr_pay_day ?? 28))));
+      settings.hr_workdays_per_month = String(Number(form.hr_workdays_per_month ?? 30));
+      settings.hr_late_grace_minutes = String(Number(form.hr_late_grace_minutes ?? 15));
+      settings.hr_late_deduction_mode = String(form.hr_late_deduction_mode || 'per_minute');
+      settings.hr_late_deduction_per_minute = String(Number(form.hr_late_deduction_per_minute ?? 0.5));
+      settings.hr_late_deduction_per_hour = String(Number(form.hr_late_deduction_per_hour ?? 25));
+      settings.hr_late_flat_amount = String(Number(form.hr_late_flat_amount ?? 50));
+      settings.hr_late_max_per_day = String(Number(form.hr_late_max_per_day ?? 200));
+      settings.hr_absence_deduction_per_day = String(form.hr_absence_deduction_per_day ?? '');
+      settings.hr_overtime_enabled = form.hr_overtime_enabled ? '1' : '0';
+      settings.hr_overtime_rate_per_hour = String(Number(form.hr_overtime_rate_per_hour ?? 30));
+      settings.hr_advance_max_months = String(Number(form.hr_advance_max_months ?? 1));
+      settings.hr_advance_max_installments = String(Number(form.hr_advance_max_installments ?? 3));
+      settings.hr_advance_allow_multiple = form.hr_advance_allow_multiple ? '1' : '0';
+      settings.hr_qr_token_days = String(Number(form.hr_qr_token_days ?? 90));
+      settings.hr_self_scan_enabled = form.hr_self_scan_enabled ? '1' : '0';
+      settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 5));
+      settings.hr_auto_checkout_time = String(form.hr_auto_checkout_time || '23:59');
+      settings.hr_buffet_settle_default = String(form.hr_buffet_settle_default || 'payroll');
     } else {
       for (const [k, v] of Object.entries(form)) body[k] = v;
     }
@@ -345,6 +385,40 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         </div>
       )}
 
+      {tab === 'hr' && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="font-extrabold text-sm">{ar ? 'الموارد البشرية — قواعد الراتب والحضور والسلف' : 'Human Resources — salary, attendance & advance rules'}</h2>
+            {canHrSettings && <button onClick={() => openModal('hr')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button>}
+          </div>
+          <p className="text-[11px] text-slate-500 mb-2">
+            {ar
+              ? 'معادلة الراتب (للقراءة فقط — لا تُعدَّل من هنا، بل من الحقول أدناه): الصافي = (أساسي + بدلات + إضافي − خصم غياب − خصم تأخير) − قسط السلفة − خصم البوفيه. يوم الغياب = الأساسي ÷ عدد أيام العمل في الشهر. تغيير أي قاعدة لا يعيد كتابة مسير معتمد أبداً — المسيرات تحفظ نسخة من الإعدادات وقت إنشائها.'
+              : 'Salary formula (read-only — change it via the fields below): net = (base + allowances + overtime − absence − late) − advance installment − buffet deduction. One absent day = base ÷ workdays per month. Changing a rule never rewrites an approved run — runs freeze the settings snapshot from draft time.'}
+          </p>
+          {!canHrSettings && <p className="text-[11px] text-amber-700 mb-2">{ar ? 'التعديل بصلاحية إدارة إعدادات الموارد البشرية (hr.settings.manage) فقط.' : 'Editing needs the hr.settings.manage permission.'}</p>}
+          {row(ar ? 'يوم صرف الراتب من الشهر' : 'Pay day of month', `${Number(s.hr_pay_day ?? 28)}`)}
+          {row(ar ? 'أيام العمل في الشهر (مقسوم الراتب اليومي)' : 'Workdays per month (daily-rate divisor)', `${Number(s.hr_workdays_per_month ?? 30)}`)}
+          {row(ar ? 'فترة السماح للتأخير (دقيقة)' : 'Late grace (minutes)', `${Number(s.hr_late_grace_minutes ?? 15)}`)}
+          {row(ar ? 'طريقة خصم التأخير' : 'Late deduction mode', (s.hr_late_deduction_mode || 'per_minute') === 'per_minute' ? (ar ? 'لكل دقيقة' : 'Per minute') : (s.hr_late_deduction_mode === 'per_hour' ? (ar ? 'لكل ساعة' : 'Per hour') : (ar ? 'مبلغ ثابت لليوم' : 'Flat per day')))}
+          {row(ar ? `خصم الدقيقة المتأخرة (${data.fxPolicy.baseCurrency})` : `Late deduction per minute (${data.fxPolicy.baseCurrency})`, `${Number(s.hr_late_deduction_per_minute ?? 0.5)}`)}
+          {row(ar ? `خصم الساعة المتأخرة (${data.fxPolicy.baseCurrency})` : `Late deduction per hour (${data.fxPolicy.baseCurrency})`, `${Number(s.hr_late_deduction_per_hour ?? 25)}`)}
+          {row(ar ? `خصم التأخير الثابت لليوم (${data.fxPolicy.baseCurrency})` : `Flat late deduction per day (${data.fxPolicy.baseCurrency})`, `${Number(s.hr_late_flat_amount ?? 50)}`)}
+          {row(ar ? `أقصى خصم تأخير في اليوم (${data.fxPolicy.baseCurrency})` : `Max late deduction per day (${data.fxPolicy.baseCurrency})`, `${Number(s.hr_late_max_per_day ?? 200)}`)}
+          {row(ar ? `خصم يوم الغياب (${data.fxPolicy.baseCurrency})` : `Absence deduction per day (${data.fxPolicy.baseCurrency})`, (s.hr_absence_deduction_per_day ?? '') === '' ? (ar ? 'يُحسب: الأساسي ÷ أيام العمل' : 'Computed: base ÷ workdays') : `${Number(s.hr_absence_deduction_per_day)}`)}
+          {row(ar ? 'الإضافي (أوفر تايم)' : 'Overtime', <span className="flex items-center gap-2">{boolBadge(s.hr_overtime_enabled === '1')} {s.hr_overtime_enabled === '1' ? `${Number(s.hr_overtime_rate_per_hour ?? 30)} ${data.fxPolicy.baseCurrency}/${ar ? 'ساعة' : 'hour'}` : (ar ? 'متوقف افتراضياً' : 'Off by default')}</span>)}
+          {row(ar ? 'أقصى سلفة (× الراتب الأساسي)' : 'Max advance (× base salary)', `${Number(s.hr_advance_max_months ?? 1)}`)}
+          {row(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', `${Number(s.hr_advance_max_installments ?? 3)}`)}
+          {row(ar ? 'سلف مفتوحة متعددة للموظف' : 'Multiple open advances per employee', boolBadge(s.hr_advance_allow_multiple === '1'))}
+          {row(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', `${Number(s.hr_qr_token_days ?? 90)}`)}
+          {row(ar ? 'مسح ذاتي من هاتف الموظف' : 'Employee self-scan from phone', boolBadge(s.hr_self_scan_enabled === '1'))}
+          {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
+          {row(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', s.hr_auto_checkout_time || '23:59')}
+          {row(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (s.hr_buffet_settle_default || 'payroll') === 'payroll' ? (ar ? 'تُخصم من الراتب' : 'Deduct from salary') : (ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'))}
+          {onNavigate && <button onClick={() => onNavigate('hr')} className="btn-secondary mt-3 !text-xs">{ar ? 'فتح لوحة الموارد البشرية' : 'Open HR dashboard'}</button>}
+        </div>
+      )}
+
       {tab === 'roles' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
           <h2 className="font-extrabold text-sm mb-2">{ar ? 'الأدوار والصلاحيات' : 'Roles & permissions'}</h2>
@@ -433,6 +507,41 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {checkField(ar ? 'تسوية البطاقات عبر بوابة دفع' : 'Card gateway settlement required', '', 'require_gateway_settlement_for_card')}
                 {checkField(ar ? 'فصل المهام (لا يعتمد أحد طلب نفسه)' : 'Separation of duties', '', 'enable_separation_of_duties')}
                 {checkField(ar ? 'السماح بمخزون سالب' : 'Allow negative stock', '', 'allow_negative_stock')}
+              </>)}
+              {modal === 'hr' && (<>
+                <p className="text-[11px] text-slate-500">{ar ? 'الصافي = (أساسي + بدلات + إضافي − خصم غياب − خصم تأخير) − قسط السلفة − خصم البوفيه. تغيير القواعد لا يعيد كتابة مسير معتمد.' : 'Net = (base + allowances + overtime − absence − late) − advance installment − buffet deduction. Rule changes never rewrite an approved run.'}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'يوم صرف الراتب (1–28)' : 'Pay day (1–28)', <input type="number" min={1} max={28} className={inputCls} value={Number(form.hr_pay_day ?? 28)} onChange={(e) => set('hr_pay_day', Number(e.target.value))} />)}
+                  {field(ar ? 'أيام العمل في الشهر' : 'Workdays per month', <input type="number" min={1} max={31} className={inputCls} value={Number(form.hr_workdays_per_month ?? 30)} onChange={(e) => set('hr_workdays_per_month', Number(e.target.value))} />)}
+                  {field(ar ? 'فترة سماح التأخير (دقيقة)' : 'Late grace (minutes)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_late_grace_minutes ?? 15)} onChange={(e) => set('hr_late_grace_minutes', Number(e.target.value))} />)}
+                  {field(ar ? 'طريقة خصم التأخير' : 'Late deduction mode', (
+                    <select className={inputCls} value={String(form.hr_late_deduction_mode || 'per_minute')} onChange={(e) => set('hr_late_deduction_mode', e.target.value)}>
+                      <option value="per_minute">{ar ? 'لكل دقيقة' : 'Per minute'}</option>
+                      <option value="per_hour">{ar ? 'لكل ساعة' : 'Per hour'}</option>
+                      <option value="flat">{ar ? 'مبلغ ثابت لليوم' : 'Flat per day'}</option>
+                    </select>
+                  ))}
+                  {field(ar ? `خصم الدقيقة (${data.fxPolicy.baseCurrency})` : `Per-minute deduction (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_late_deduction_per_minute ?? 0.5)} onChange={(e) => set('hr_late_deduction_per_minute', Number(e.target.value))} />)}
+                  {field(ar ? `خصم الساعة (${data.fxPolicy.baseCurrency})` : `Per-hour deduction (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_late_deduction_per_hour ?? 25)} onChange={(e) => set('hr_late_deduction_per_hour', Number(e.target.value))} />)}
+                  {field(ar ? `خصم اليوم الثابت (${data.fxPolicy.baseCurrency})` : `Flat per-day deduction (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_late_flat_amount ?? 50)} onChange={(e) => set('hr_late_flat_amount', Number(e.target.value))} />)}
+                  {field(ar ? `أقصى خصم تأخير/يوم (${data.fxPolicy.baseCurrency})` : `Max late deduction/day (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_late_max_per_day ?? 200)} onChange={(e) => set('hr_late_max_per_day', Number(e.target.value))} />)}
+                  {field(ar ? `خصم يوم الغياب — فارغ = يُحسب (${data.fxPolicy.baseCurrency})` : `Absence deduction/day — empty = computed (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={String(form.hr_absence_deduction_per_day ?? '')} onChange={(e) => set('hr_absence_deduction_per_day', e.target.value)} placeholder={ar ? 'فارغ = الأساسي ÷ أيام العمل' : 'Empty = base ÷ workdays'} />)}
+                  {field(ar ? `أجر الساعة الإضافية (${data.fxPolicy.baseCurrency})` : `Overtime rate/hour (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_overtime_rate_per_hour ?? 30)} onChange={(e) => set('hr_overtime_rate_per_hour', Number(e.target.value))} />)}
+                  {field(ar ? 'أقصى سلفة (× الراتب)' : 'Max advance (× salary)', <input type="number" min={0} max={12} step="0.5" className={inputCls} value={Number(form.hr_advance_max_months ?? 1)} onChange={(e) => set('hr_advance_max_months', Number(e.target.value))} />)}
+                  {field(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', <input type="number" min={1} max={12} className={inputCls} value={Number(form.hr_advance_max_installments ?? 3)} onChange={(e) => set('hr_advance_max_installments', Number(e.target.value))} />)}
+                  {field(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', <input type="number" min={1} max={365} className={inputCls} value={Number(form.hr_qr_token_days ?? 90)} onChange={(e) => set('hr_qr_token_days', Number(e.target.value))} />)}
+                  {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
+                  {field(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', <input type="time" className={inputCls} value={String(form.hr_auto_checkout_time || '23:59')} onChange={(e) => set('hr_auto_checkout_time', e.target.value)} />)}
+                  {field(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (
+                    <select className={inputCls} value={String(form.hr_buffet_settle_default || 'payroll')} onChange={(e) => set('hr_buffet_settle_default', e.target.value)}>
+                      <option value="payroll">{ar ? 'تُخصم من الراتب' : 'Deduct from salary'}</option>
+                      <option value="cash">{ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'}</option>
+                    </select>
+                  ))}
+                </div>
+                {checkField(ar ? 'تفعيل الإضافي (أوفر تايم)' : 'Enable overtime', ar ? 'متوقف افتراضياً — يُدفع فقط عند التفعيل، ولساعات الخروج المسجلة فقط (لا خروج تلقائي).' : 'Off by default — paid only when enabled, and only for recorded check-outs (never auto-closed).', 'hr_overtime_enabled')}
+                {checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
+                {checkField(ar ? 'السماح بالمسح الذاتي من هاتف الموظف' : 'Allow employee self-scan from phone', ar ? 'متوقف افتراضياً — المسح عند الاستقبال أولاً.' : 'Off by default — reception-desk scanning first.', 'hr_self_scan_enabled')}
               </>)}
             </div>
             <div className="flex justify-end gap-2 mt-5">
