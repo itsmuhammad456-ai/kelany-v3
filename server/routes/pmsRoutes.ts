@@ -990,13 +990,18 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // No rawTextOverride test hook here (removed WP-1): the parser is unit
   // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
   // Engine failure is honest: 502, no DB row, uploaded file deleted.
+  // The modal sends `documentSide` and `templateId` (not `side`) — read
+  // those, with `side` as a fallback for older clients.
+  const rawSide = typeof req.body?.documentSide === 'string' ? req.body.documentSide : req.body?.side;
+  const rawTemplateId = typeof req.body?.templateId === 'string' ? req.body.templateId : undefined;
   let extraction;
   try {
     extraction = await runDocumentOcr(file.path, {
       documentType: typeof req.body?.documentType === 'string' ? req.body.documentType : undefined,
       languageHint: typeof req.body?.languageHint === 'string' ? req.body.languageHint : undefined,
       mode: req.body?.mode === 'accurate' ? 'accurate' : 'fast',
-      side: req.body?.side === 'back' ? 'back' : req.body?.side === 'front' ? 'front' : undefined
+      side: rawSide === 'back' ? 'back' : rawSide === 'front' ? 'front' : undefined,
+      templateId: rawTemplateId
     });
   } catch (err) {
     try {
@@ -1043,7 +1048,16 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       extraction.documentType,
       storedPath,
       extraction.rawText,
-      JSON.stringify(extraction.fields),
+      // extracted_json stores the fields map PLUS the template blocks
+      // (marriage / idBack) so a re-opened document still knows its
+      // template. OcrPage.openReview reads both the old flat-fields
+      // shape and this shape.
+      JSON.stringify({
+        fields: extraction.fields,
+        template: extraction.template,
+        ...(extraction.marriage ? { marriage: extraction.marriage } : {}),
+        ...(extraction.idBack ? { idBack: extraction.idBack } : {})
+      }),
       JSON.stringify({
         fullName: extraction.fields.fullName.confidence,
         idNumber: extraction.fields.idNumber.confidence,
@@ -1104,6 +1118,18 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     }
 
     const fields = correctedFields || {};
+    // The stored extraction shape (fields + template + marriage/idBack)
+    // tells us whether this is a back or marriage document even when
+    // the client does not send a template.
+    let storedTemplate = '';
+    try {
+      const stored = JSON.parse(doc.extracted_json || '{}') as { template?: string };
+      storedTemplate = stored.template || '';
+    } catch {
+      // Old rows: template unknown, fall through to the default gate.
+    }
+    const isBackDoc = storedTemplate === 'EGY_ID_BACK' || fields.template === 'EGY_ID_BACK';
+    const isMarriageDoc = storedTemplate === 'MARRIAGE_CERT' || fields.template === 'MARRIAGE_CERT';
     // G3: a '?' placeholder must never be stored in a name — the reviewer
     // may leave whatever the machine read in the field, and MRZ '?' runs
     // used to land verbatim in guests.full_name / full_name_ar.
@@ -1121,7 +1147,29 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     // when no clean Arabic name exists.
     const fullNameAr = cleanName(fields.fullNameAr);
     const idNumber = String(fields.idNumber || '').trim();
-    if (!fullName || !idNumber) {
+    if (isBackDoc) {
+      // A back scan carries no name or ID number — it supplements an
+      // existing guest (the front scan created the record). Approval
+      // requires a linked guest and at least one back field to apply.
+      // The factory number is NOT a guests column: it is preserved on
+      // the document record (corrected_json) for review/audit.
+      const linkId = linkGuestId ? Number(linkGuestId) : null;
+      const hasBackField = Boolean(
+        String(fields.factoryNumber || '').trim() || fields.expiryDate || fields.issueDate || fields.address
+      );
+      if (!linkId) {
+        throw new ReservationError(
+          'MISSING_OCR_FIELDS',
+          'Link the back scan to an existing guest before approval (scan the front first, or open it from the guest booking)'
+        );
+      }
+      if (!hasBackField) {
+        throw new ReservationError(
+          'MISSING_OCR_FIELDS',
+          'No back field was read — enter the factory number, expiry date or address before approval'
+        );
+      }
+    } else if (!fullName || !idNumber) {
       throw new ReservationError('MISSING_OCR_FIELDS', 'Full name and ID number must be verified before approval');
     }
     const spouseFullName = cleanName(fields.spouseFullName);
@@ -1207,6 +1255,68 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       }
     }
 
+    // Marriage certificate: create-or-link the wife as a second guest
+    // (dedup by her national ID). Her spouse fields point back at the
+    // husband, and the husband's record already carries her name/ID
+    // (spouse_full_name / spouse_id_number, applied above). Runs only
+    // when the wife's ID and at least one marriage anchor (date or
+    // certificate number) are present — otherwise the primary guest is
+    // still created with the spouse fields, and the wife is linked later.
+    let spouseGuestId: number | null = null;
+    if (
+      isMarriageDoc &&
+      spouseIdNumber &&
+      (String(fields.marriageDate || '').trim() || String(fields.certificateNumber || '').trim())
+    ) {
+      if (!spouseFullName) {
+        throw new ReservationError('MISSING_OCR_FIELDS', 'Wife full name is required to link the second guest');
+      }
+      const spouseNameAr = /[\u0600-\u06FF]/.test(spouseFullName) ? spouseFullName : '';
+      const spouseDob = String(fields.spouseDateOfBirth || '').trim();
+      const spouseNat = String(fields.spouseNationality || '').trim();
+      const existingSpouse = db
+        .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+        .get(pid, spouseIdNumber) as { id: number } | undefined;
+      if (existingSpouse) {
+        spouseGuestId = existingSpouse.id;
+        db.prepare(
+          `UPDATE guests SET
+             full_name = COALESCE(NULLIF(?, ''), full_name),
+             full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
+             nationality = COALESCE(NULLIF(?, ''), nationality),
+             date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
+             gender = COALESCE(NULLIF(?, ''), gender),
+             spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
+             spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
+             updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(spouseFullName, spouseNameAr, spouseNat, spouseDob, 'female', fullName, idNumber, spouseGuestId);
+      } else {
+        const sCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+        const sIns = db
+          .prepare(
+            `INSERT INTO guests (
+              property_id, guest_code, full_name, full_name_ar, document_type, id_number,
+              nationality, date_of_birth, phone, gender, address,
+              spouse_full_name, spouse_id_number, created_by
+            ) VALUES (?, ?, ?, ?, 'NATIONAL_ID', ?, ?, ?, '', 'female', '', ?, ?, ?)`
+          )
+          .run(
+            pid,
+            sCode,
+            spouseFullName,
+            spouseNameAr,
+            spouseIdNumber,
+            spouseNat,
+            spouseDob,
+            fullName,
+            idNumber,
+            req.user!.id
+          );
+        spouseGuestId = Number(sIns.lastInsertRowid);
+      }
+    }
+
     db.prepare(
       `UPDATE ocr_documents
        SET status = 'APPROVED', guest_id = ?, booking_id = COALESCE(?, booking_id),
@@ -1222,10 +1332,10 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       action: 'OCR_APPROVED',
       entityType: 'OCR_DOCUMENT',
       entityId: docId,
-      after: { guestId, idNumber, fullName }
+      after: { guestId, idNumber, fullName, ...(spouseGuestId ? { spouseGuestId } : {}) }
     });
 
-    return { status: 'APPROVED', guestId };
+    return { status: 'APPROVED', guestId, ...(spouseGuestId ? { spouseGuestId } : {}) };
   });
 
   res.json(outcome);
