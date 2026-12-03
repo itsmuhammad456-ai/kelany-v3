@@ -830,7 +830,7 @@ authRouter.get('/admin/permissions', requireAuth, requirePermission('roles.view'
 authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const where = ['property_id = ?'];
+  const where = ['rcl.property_id = ?'];
   const params: Array<string | number> = [pid];
   if (req.query.targetType) {
     where.push('target_type = ?');
