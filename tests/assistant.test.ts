@@ -210,8 +210,11 @@ test('3. Booking balance by number and by room matches booking financials', asyn
 
     const a1 = await ask(api, rec, 'حجز BK-2026-0001 كم عليه؟');
     assert.equal(a1.intent, 'booking_balance');
-    assert.ok(a1.answer.includes(money(5400)), `BK-2026-0001 answer must show 5,400: ${a1.answer}`);
+    // Pending-as-paid: the guest due is 5,400 − 2,000 pending = 3,400;
+    // the 2,000 pending is named separately, and the official 5,400 too.
+    assert.ok(a1.answer.includes(money(3400)), `BK-2026-0001 answer must show guest due 3,400: ${a1.answer}`);
     assert.ok(a1.answer.includes(money(2000)), `Answer must name the 2,000 pending separately: ${a1.answer}`);
+    assert.ok(a1.answer.includes(money(5400)), `Answer must name the official 5,400 due: ${a1.answer}`);
 
     const a2 = await ask(api, mgr, 'غرفة 201 عليها كام؟');
     assert.equal(a2.intent, 'booking_balance');
