@@ -267,7 +267,13 @@ function normaliseLine(line: string): string {
 function isCandidate(line: string): boolean {
   const n = normaliseLine(line);
   if (n.length < 28) return false;
-  if (/^[A-Z0-9<?]{28,46}$/.test(n) && (n.includes('<<') || /^[PIV][<A-Z]/.test(n))) return true;
+  // Upper bound 50, not 44: Tesseract regularly reads trailing '<'
+  // filler as letters (C/E/Q), which EXTENDS the line past 44 — a
+  // 47-char line 1 is a real MRZ with garbage filler, not noise.
+  // attemptRepair truncates the (check-digit-free) name line to the
+  // format length; the check-bearing lines are length-gated again in
+  // parseMrz, so a long line can never smuggle a bad check digit in.
+  if (/^[A-Z0-9<?]{28,50}$/.test(n) && (n.includes('<<') || /^[PIV][<A-Z]/.test(n))) return true;
   return false;
 }
 
