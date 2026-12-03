@@ -588,6 +588,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           baseCurrency={cur}
           bookingId={editBooking.id}
           bookingNumber={editBooking.booking_number}
+          user={user}
           ratePlans={meta.ratePlans}
           bookingSources={meta.bookingSources}
           corporateAccounts={meta.corporateAccounts}
