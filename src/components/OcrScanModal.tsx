@@ -127,6 +127,9 @@ export interface OcrField {
   value: string;
   confidence: number;
   lowConfidence: boolean;
+  /** Server-side verification: MRZ check digits / ID structure passed.
+   * Names are never server-verified (no check digit covers a name). */
+  verified?: boolean;
   /** WP-2/WP-3 server provenance when available. */
   source?: 'mrz' | 'visual' | 'id-derivation' | 'manual' | string;
   checkDigitOk?: boolean | null;
@@ -424,35 +427,39 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     if (v) { setStep('scanning'); setElapsed(0); }
   };
 
-  /* ---- WP-7 field states ---- */
+  /* ---- WP-7 field states ----
+   * A field is 'verified' ONLY when the machine proved it (the server's
+   * `verified` flag: MRZ check digits / Egyptian-ID structure passed),
+   * when the value is deterministically derived from a validated ID
+   * number, or when a human typed/corrected it. Confidence alone NEVER
+   * verifies a field — the old `confidence >= 85` rule marked the
+   * garbled MRZ name "AHMED MOHAMED????... TEST" as "مؤكد ✓" while the
+   * server said verified:false. A '?' placeholder in the value is an
+   * unread glyph: never verified, however confident the read looked. */
   const fieldState = (key: string): FieldState => {
     const value = (form[key] || '').trim();
     if (!value) return 'missing';
     const extractionField = scanResult?.extraction.fields?.[key]
       || (key === 'fullNameAr' ? scanResult?.extraction.fields?.fullName : undefined)
       || (key === 'fullName' ? scanResult?.extraction.fields?.fullName : undefined);
-    // Server-verified: MRZ check digit passed, or an explicit repair-free server flag.
-    if (extractionField?.checkDigitOk === true) return 'verified';
-    if (extractionField?.source === 'mrz' && !extractionField.lowConfidence) return 'verified';
+    if (value.includes('?')) return 'check';
+    // Server-verified: MRZ check digit passed / ID structure valid.
+    if (extractionField?.verified === true) return 'verified';
     // Manual entry by the receptionist counts as confirmed by a human.
     if (touched[key] && !extractionField?.value) return 'verified';
     if (touched[key] && extractionField && extractionField.value !== value) return 'verified';
     if (key === 'idNumber') {
       const derived = deriveEgyptianId(value);
       if (derived) return 'verified';
-      if (/^[A-Z]{1,2}\d{6,9}$/.test(value) && (extractionField?.confidence || 0) >= 75) return 'verified';
       return 'check';
     }
     if (key === 'dateOfBirth') {
       const derived = deriveEgyptianId(form.idNumber || '');
       if (derived && derived.dob === value) return 'verified';
       if (derived && derived.dob !== value) return 'check';
-      if ((extractionField?.confidence || 0) >= 85) return 'verified';
       return 'check';
     }
     if (key === 'nationality' && isBareCountryCode(value)) return 'check';
-    if ((extractionField?.confidence || 0) >= 85 && !extractionField?.lowConfidence) return 'verified';
-    if ((extractionField?.confidence || 0) >= 75 && !extractionField?.lowConfidence) return 'check';
     return 'check';
   };
 
