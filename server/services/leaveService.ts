@@ -1,0 +1,156 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { type AuthUser } from '../middleware/auth.ts';
+import { AccountingError } from './accountingService.ts';
+import { getEmployeeOrThrow, hrError, logHrArabic } from './hrService.ts';
+import { syncAttendanceLogs } from './attendanceService.ts';
+import { emitNotification } from './notificationService.ts';
+
+export interface LeaveRow {
+  id: number;
+  property_id: number;
+  employee_id: number;
+  leave_type: string;
+  start_date: string;
+  end_date: string;
+  reason: string;
+  status: string;
+  approved_by: number | null;
+  created_at: string;
+  approval_request_id?: number | null;
+}
+
+export function getLeaveOrThrow(db: DatabaseSync, propertyId: number, leaveId: number): LeaveRow {
+  const row = db.prepare('SELECT * FROM leave_requests WHERE id = ? AND property_id = ?').get(leaveId, propertyId) as LeaveRow | undefined;
+  if (!row) throw hrError('NOT_FOUND', 'طلب الإجازة غير موجود', 404);
+  return row;
+}
+
+/**
+ * Request — inserts the PENDING row. The route then creates the
+ * LEAVE_REQUEST approval request (entity_type LEAVE_REQUEST); the
+ * approval_request_id is stored back on the row by the route via
+ * linkLeaveApproval(). Leave has no approval_request_id column in
+ * migration 005 — the link lives on the approval request itself
+ * (entity_id = leave id), so no extra column is needed.
+ */
+export function requestLeave(
+  db: DatabaseSync,
+  propertyId: number,
+  input: { employeeId: number; leaveType: string; startDate: string; endDate: string; reason?: string },
+  requester: AuthUser
+): LeaveRow {
+  const emp = getEmployeeOrThrow(db, propertyId, input.employeeId);
+  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    throw hrError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
+  }
+  const type = String(input.leaveType || '').toUpperCase();
+  if (!['ANNUAL', 'SICK', 'UNPAID', 'EMERGENCY'].includes(type)) {
+    throw hrError('VALIDATION_ERROR', 'نوع الإجازة غير صالح (ANNUAL/SICK/UNPAID/EMERGENCY)', 400);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(input.endDate) || input.startDate > input.endDate) {
+    throw hrError('VALIDATION_ERROR', 'تواريخ الإجازة غير صالحة', 400);
+  }
+  const overlap = db
+    .prepare(
+      `SELECT id FROM leave_requests
+       WHERE property_id = ? AND employee_id = ? AND status IN ('PENDING','APPROVED')
+         AND start_date <= ? AND end_date >= ? LIMIT 1`
+    )
+    .get(propertyId, emp.id, input.endDate, input.startDate) as { id: number } | undefined;
+  if (overlap) {
+    throw hrError('LEAVE_OVERLAP', `للموظف ${emp.full_name} طلب إجازة متداخل مع هذه الفترة بالفعل`, 409);
+  }
+  const res = db
+    .prepare(
+      `INSERT INTO leave_requests (property_id, employee_id, leave_type, start_date, end_date, reason, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`
+    )
+    .run(propertyId, emp.id, type, input.startDate, input.endDate, String(input.reason || ''));
+  const id = Number(res.lastInsertRowid);
+  const leave = getLeaveOrThrow(db, propertyId, id);
+  emitNotification(db, {
+    propertyId,
+    type: 'LEAVE_REQUESTED',
+    audience: { roleCode: 'FRONT_DESK_MANAGER' },
+    titleAr: `طلب إجازة جديد — ${emp.full_name}`,
+    titleEn: `New Leave Request — ${emp.full_name}`,
+    bodyAr: `${emp.full_name} طلب إجازة ${type} من ${input.startDate} إلى ${input.endDate} — ${String(input.reason || '')}`,
+    bodyEn: `${emp.full_name} requested ${type} leave from ${input.startDate} to ${input.endDate}`,
+    linkRoute: '/approvals',
+    entityType: 'LEAVE_REQUEST',
+    entityId: id,
+    data: { leaveId: id, employeeId: emp.id, leaveType: type, startDate: input.startDate, endDate: input.endDate },
+    dedupKey: `LEAVE:${id}`
+  });
+  logHrArabic(db, {
+    propertyId, user: requester, action: 'LEAVE_REQUESTED', entityType: 'LEAVE_REQUEST', entityId: id,
+    entityLabel: emp.full_name,
+    messageAr: `طلب الموظف ${emp.full_name} إجازة ${type} من ${input.startDate} إلى ${input.endDate} — ${String(input.reason || '')}`,
+    after: { leaveType: type, startDate: input.startDate, endDate: input.endDate }
+  });
+  return leave;
+}
+
+/** Approval executor (called from approvalService): PENDING -> APPROVED + LEAVE days synced. */
+export function executeLeaveApproval(
+  db: DatabaseSync,
+  propertyId: number,
+  leaveId: number,
+  approver: AuthUser
+): { leaveId: number } {
+  const leave = getLeaveOrThrow(db, propertyId, leaveId);
+  if (leave.status === 'APPROVED') return { leaveId: leave.id };
+  if (leave.status !== 'PENDING') {
+    throw new AccountingError('INVALID_LEAVE_STATE', `طلب الإجازة ليس في حالة انتظار الاعتماد (${leave.status})`, 409);
+  }
+  const upd = db
+    .prepare(`UPDATE leave_requests SET status = 'APPROVED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'`)
+    .run(approver.id, leaveId, propertyId);
+  if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة طلب الإجازة أثناء الاعتماد', 409);
+  // Approved leave days become LEAVE in the daily summary (no IN
+  // expected, no absence deduction for paid types).
+  const startMonth = leave.start_date.slice(0, 7);
+  const endMonth = leave.end_date.slice(0, 7);
+  syncAttendanceLogs(db, propertyId, leave.employee_id, startMonth);
+  if (endMonth !== startMonth) syncAttendanceLogs(db, propertyId, leave.employee_id, endMonth);
+  const emp = getEmployeeOrThrow(db, propertyId, leave.employee_id);
+  logHrArabic(db, {
+    propertyId, user: approver, action: 'LEAVE_APPROVED', entityType: 'LEAVE_REQUEST', entityId: leave.id,
+    entityLabel: emp.full_name,
+    messageAr: `تم اعتماد إجازة ${leave.leave_type} للموظف ${emp.full_name} من ${leave.start_date} إلى ${leave.end_date}`,
+    after: { status: 'APPROVED' }
+  });
+  // Notify whoever requested the leave (the approval request's
+  // requester — leave_requests itself carries no requester column).
+  const appr = db
+    .prepare(
+      `SELECT requested_by FROM approval_requests WHERE property_id = ? AND operation_type = 'LEAVE_REQUEST' AND entity_type = 'LEAVE_REQUEST' AND entity_id = ? ORDER BY id DESC LIMIT 1`
+    )
+    .get(propertyId, String(leave.id)) as { requested_by: number } | undefined;
+  emitNotification(db, {
+    propertyId, type: 'LEAVE_DECIDED', severity: 'success',
+    audience: appr ? { userId: appr.requested_by } : { roleCode: 'HR_STAFF' },
+    titleAr: `تم اعتماد إجازة ${emp.full_name} (${leave.start_date} — ${leave.end_date})`,
+    titleEn: `Leave Approved for ${emp.full_name}`,
+    bodyAr: `تم اعتماد إجازة ${leave.leave_type} للموظف ${emp.full_name} من ${leave.start_date} إلى ${leave.end_date}.`,
+    bodyEn: `${leave.leave_type} leave approved for ${emp.full_name} from ${leave.start_date} to ${leave.end_date}.`,
+    linkRoute: '/hr/attendance', entityType: 'LEAVE_REQUEST', entityId: leave.id,
+    data: { leaveId: leave.id },
+    dedupKey: `LEAVE_DECIDED:${leave.id}`
+  });
+  return { leaveId: leave.id };
+}
+
+/** Rejection side effect (called from approvalService): PENDING -> REJECTED. */
+export function rejectLeave(db: DatabaseSync, propertyId: number, leaveId: number, reason: string, user: AuthUser): void {
+  const leave = getLeaveOrThrow(db, propertyId, leaveId);
+  if (leave.status !== 'PENDING') return;
+  db.prepare(`UPDATE leave_requests SET status = 'REJECTED' WHERE id = ? AND property_id = ? AND status = 'PENDING'`).run(leaveId, propertyId);
+  const emp = getEmployeeOrThrow(db, propertyId, leave.employee_id);
+  logHrArabic(db, {
+    propertyId, user, action: 'LEAVE_REJECTED', entityType: 'LEAVE_REQUEST', entityId: leave.id,
+    entityLabel: emp.full_name,
+    messageAr: `تم رفض إجازة ${leave.leave_type} للموظف ${emp.full_name} (${leave.start_date} — ${leave.end_date}) — السبب: ${reason}`,
+    reason, after: { status: 'REJECTED' }
+  });
+}
