@@ -105,7 +105,9 @@ export const PERMISSIONS_SEED = [
   { code: 'reports.export', module: 'reports', name_ar: 'طباعة وتصدير التقارير', name_en: 'Print & Export Reports' },
   { code: 'admin.users', module: 'admin', name_ar: 'إدارة المستخدمين والصلاحيات', name_en: 'Manage Users & RBAC' },
   { code: 'admin.settings', module: 'admin', name_ar: 'إعدادات الفندق والنسخ الاحتياطي', name_en: 'Hotel Settings & Backups' },
-  { code: 'admin.audit', module: 'admin', name_ar: 'عرض سجل التدقيق', name_en: 'View Audit Logs' }
+  { code: 'admin.audit', module: 'admin', name_ar: 'عرض سجل التدقيق', name_en: 'View Audit Logs' },
+  // Advanced notifications (migration 038): VAPID push + routing.
+  { code: 'notifications.manage', module: 'notifications', name_ar: 'إدارة إعدادات الإشعارات والتوجيه', name_en: 'Manage Notification Settings & Routing' }
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {
