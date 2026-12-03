@@ -8,7 +8,7 @@ import WebSocket from 'ws';
 import { createApp } from '../server/index.ts';
 import { closeDatabase, getDb } from '../server/db/connection.ts';
 import { setupWebSocket } from '../server/ws.ts';
-import { parseArabicOrEnglishIdText } from '../server/services/ocrService.ts';
+import { parseArabicOrEnglishIdText, shutdownOcrPool } from '../server/services/ocrService.ts';
 
 let server: http.Server;
 let baseUrl: string;
@@ -48,9 +48,10 @@ async function loginAs(username: string): Promise<string> {
   return String(res.json.token);
 }
 
-// Create a small valid PNG buffer for OCR upload testing
+// Create a small valid PNG buffer for OCR upload testing (blank white;
+// long edge 1200px so it passes the OCR minimum-size / retake check)
 function createDummyPngFile(filePath: string) {
-  const w = 120, h = 40;
+  const w = 1200, h = 400;
   const raw = Buffer.alloc((w * 4 + 1) * h, 255);
   for (let y = 0; y < h; y++) raw[y * (w * 4 + 1)] = 0;
   const crc32 = (buf: Buffer) => {
@@ -98,6 +99,7 @@ test.after(async () => {
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+  await shutdownOcrPool(); // terminate pooled Tesseract workers so the runner can exit
   closeDatabase();
   for (const suffix of ['', '-wal', '-shm']) {
     if (fs.existsSync(testDbPath + suffix)) {
@@ -429,11 +431,22 @@ test('4. OCR pipeline (Arabic/English ID & Passport MRZ), human review gate, PII
   const parsedAr = parseArabicOrEnglishIdText('بطاقة تحقيق شخصية\nالاسم: محمود سعيد علي\n29208150103321\nتاريخ الانتهاء: 2030-05-01', [88, 90], 89);
   assert.equal(parsedAr.fields.idNumber.value, '29208150103321');
   assert.equal(parsedAr.fields.dateOfBirth.value, '1992-08-15');
-  assert.equal(parsedAr.requiresHumanReview, true);
+  // requiresHumanReview is computed, not hard-coded: a clean high-confidence
+  // parse with a structurally valid ID does NOT need review on quality
+  // grounds (the workflow-level PENDING_REVIEW gate is separate).
+  assert.equal(parsedAr.requiresHumanReview, false);
+  assert.equal(parsedAr.egyptianId?.structureOk, true);
+  assert.equal(parsedAr.egyptianId?.governorateCode, '01');
+  // ...but a low-confidence word forces review.
+  const parsedArLow = parseArabicOrEnglishIdText('بطاقة تحقيق شخصية\nالاسم: محمود سعيد علي\n29208150103321', [88, 40], 89);
+  assert.equal(parsedArLow.requiresHumanReview, true);
 
   const parsedMrz = parseArabicOrEnglishIdText('P<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<<<<<<\nA123456789EGY8501025M3012315<<<<<<<<<<<<<<04', [85], 85);
   assert.equal(parsedMrz.documentType, 'PASSPORT');
   assert.equal(parsedMrz.fields.idNumber.value, 'A12345678');
+  // Hand-written MRZ check digits are wrong: flagged, never silently accepted.
+  assert.equal(parsedMrz.mrz?.allChecksOk, false);
+  assert.equal(parsedMrz.requiresHumanReview, true);
 
   // Upload image to /api/ocr/scan
   const imgPath = path.resolve('./data/test-id-sample.png');
@@ -444,6 +457,29 @@ test('4. OCR pipeline (Arabic/English ID & Passport MRZ), human review gate, PII
   assert.equal(scanRes.status, 201);
   assert.equal(scanRes.json.status, 'PENDING_REVIEW');
   const docId = Number(scanRes.json.documentId);
+
+  // WP-1 safety: rawTextOverride test hook is gone (no scan from bare text),
+  // non-image uploads are rejected, and the documents list leaks no PII
+  // (no raw_text / image_path, no image_url) to ocr.scan users.
+  const overrideRes = await api('/api/ocr/scan', {
+    method: 'POST',
+    token: recToken,
+    body: { rawTextOverride: '29208150103321' }
+  });
+  assert.equal(overrideRes.status, 400);
+  const badFd = new FormData();
+  badFd.append('image', new Blob(['not an image'], { type: 'text/plain' }), 'note.txt');
+  const badRes = await api('/api/ocr/scan', { method: 'POST', token: recToken, body: badFd });
+  assert.equal(badRes.status, 400);
+  assert.equal(badRes.json.error, 'UNSUPPORTED_FILE_TYPE');
+  const docsList = await api('/api/ocr/documents', { token: recToken });
+  assert.equal(docsList.status, 200);
+  const listed = (docsList.json.documents as Array<Record<string, unknown>>).find((d) => Number(d.id) === docId);
+  assert.ok(listed, 'scanned document should appear in the list');
+  assert.equal('raw_text' in listed, false);
+  assert.equal('extracted_json' in listed, false);
+  assert.equal('image_path' in listed, false);
+  assert.equal(listed.image_url, null);
 
   // Receptionist does NOT have ocr.view_pii or ocr.approve
   const recPii = await api(`/api/ocr/image/${docId}`, { token: recToken });
