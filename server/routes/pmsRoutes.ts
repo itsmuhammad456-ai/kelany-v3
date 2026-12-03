@@ -63,6 +63,7 @@ import { detectImageFormat } from '../services/ocrUploadValidation.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
+import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 
 const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
@@ -2142,8 +2143,11 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
     )
     .all(bookingId);
   const financials = getBookingFinancialSummary(db, bookingId);
+  // Guest credit (migration 041): the primary guest's balance, so the
+  // booking card / room page can show it next to the folio due.
+  const guestCredit = getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
 
-  res.json({ booking, stays: staysWithGuests, charges, payments, history, financials });
+  res.json({ booking, stays: staysWithGuests, charges, payments, history, financials, guestCredit });
 });
 
 pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
