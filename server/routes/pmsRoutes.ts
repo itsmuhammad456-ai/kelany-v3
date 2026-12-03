@@ -1718,9 +1718,10 @@ pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('rese
 });
 
 // Bulk check-in / check-out for a whole group — one action for all its
-// rooms. Per-stay guards (deposit block, dirty-room gate, balance block
-// on check-out) still apply per stay; the response lists what moved and
-// what failed, with the reason, per room.
+// rooms. Per-stay guards (dirty-room gate, balance block on check-out)
+// still apply per stay; the response lists what moved and what failed,
+// with the reason, per room. (Check-in is not gated on the deposit —
+// owner decision 2026-12-03.)
 pmsRouter.post('/reservations/groups/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
   const db = getDb();
   const out = bulkGroupCheckIn(db, req.user!.propertyId, Number(req.params.id), req.user!);
