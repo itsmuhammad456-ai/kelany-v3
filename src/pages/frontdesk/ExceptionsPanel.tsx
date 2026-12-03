@@ -92,21 +92,48 @@ export const ExceptionsPanel: React.FC<ExceptionsPanelProps> = ({
             </div>
           )
         ) : (
-          visible.map((c) => (
-            <div key={c.booking_id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
-              <div className="min-w-0">
-                <div className="font-bold truncate">
-                  {c.guest_name} — {ar ? 'غرفة' : 'Room'} {c.room_number}
+          visible.map((c) => {
+            // Guest-account rule: a guest whose due is covered by pending
+            // payments is NOT "unpaid" — his money was collected and only
+            // awaits confirmation (amber). Truly unpaid (guestDue > 0)
+            // stays red. The board sends snake_case (guest_due /
+            // pending_amount); camelCase is accepted as a fallback.
+            const pendingTotal = c.pending_amount ?? c.pendingAmount ?? 0;
+            const guestDue = typeof (c.guest_due ?? c.guestDue) === 'number'
+              ? Math.max(0, (c.guest_due ?? c.guestDue) as number)
+              : Math.max(0, c.balance_due - pendingTotal);
+            // What awaits confirmation is the COVERED part (what was
+            // already deducted from the guest's due), not the raw pending
+            // total — prefer pending_covered_due when the server sends it.
+            const pending = (c.pending_covered_due ?? pendingTotal) > 0
+              ? (c.pending_covered_due ?? pendingTotal)
+              : Math.max(0, c.balance_due - guestDue);
+            const pendingOnly = guestDue <= 0.01 && (c.balance_due > 0.01 || pending > 0);
+            return (
+              <div key={c.booking_id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-bold truncate">
+                    {c.guest_name} — {ar ? 'غرفة' : 'Room'} {c.room_number}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {c.booking_number} • {c.check_out_date}
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {c.booking_number} • {c.check_out_date}
+                <div className="shrink-0 flex flex-col items-end gap-0.5">
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                    pendingOnly
+                      ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                      : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                  }`}>
+                    {pendingOnly ? (ar ? 'معلّق بانتظار التأكيد' : 'Pending confirmation') : (ar ? 'غير مدفوع' : 'Unpaid')}
+                  </span>
+                  <span className={`font-extrabold ${pendingOnly ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    {fmtMoney(pendingOnly ? pending : guestDue, c.currency)}
+                  </span>
                 </div>
               </div>
-              <div className="shrink-0 font-extrabold text-rose-600 dark:text-rose-400">
-                {fmtMoney(c.balance_due, c.currency)}
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
