@@ -141,7 +141,11 @@ export const UsersPage: React.FC<{
             {ar ? 'لا يوجد مستخدمون مطابقون.' : 'No matching users.'}
           </div>
         )}
-        {pageItems.map((u) => (
+        {pageItems.map((u) => {
+          // GET /api/admin/users returns NO employee_id — the link is
+          // derived from the employees list (user_id per employee).
+          const linked = employees.find((x) => x.user_id === u.id);
+          return (
           <div key={u.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
             <span className="w-9 h-9 rounded-full bg-[#0d2a45] text-amber-400 font-black flex items-center justify-center text-sm shrink-0">
               {u.full_name.trim().charAt(0)}
@@ -154,8 +158,8 @@ export const UsersPage: React.FC<{
               </div>
               <div className="text-[11px] text-slate-500 truncate">
                 {u.department || '—'}
-                {u.employee_id || u.employee_name ? (
-                  <span className="ms-1 text-sky-700 dark:text-sky-300">• <Link2 className="w-3 h-3 inline" /> {ar ? 'مرتبط بموظف:' : 'Linked to employee:'} {u.employee_name || `#${u.employee_id}`}</span>
+                {linked ? (
+                  <span className="ms-1 text-sky-700 dark:text-sky-300">• <Link2 className="w-3 h-3 inline" /> {ar ? 'مرتبط بموظف:' : 'Linked to employee:'} {linked.full_name}</span>
                 ) : (
                   <span className="ms-1 text-slate-400">• {ar ? 'بدون موظف مرتبط' : 'No linked employee'}</span>
                 )}
@@ -179,7 +183,8 @@ export const UsersPage: React.FC<{
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
         {pageItems.length > 0 && pageItems.length < perPage && <div className="flex-1" />}
       </div>
       <div className="shrink-0">
@@ -211,7 +216,12 @@ function UserFormModal({ lang, editing, roles, employees, currentUserId, onClose
   const [department, setDepartment] = useState(editing?.department || '');
   const [email, setEmail] = useState(editing?.email || '');
   const [phone, setPhone] = useState(editing?.phone || '');
-  const [employeeId, setEmployeeId] = useState(editing?.employee_id ? String(editing.employee_id) : '');
+  // The users endpoint carries no employee link — the initial selection
+  // comes from the employees list (user_id per employee).
+  const [employeeId, setEmployeeId] = useState(() => {
+    const linked = editing ? employees.find((x) => x.user_id === editing.id) : undefined;
+    return linked ? String(linked.id) : '';
+  });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -229,9 +239,11 @@ function UserFormModal({ lang, editing, roles, employees, currentUserId, onClose
     try {
       let userId = editing?.id;
       if (editing) {
+        // PATCH accepts ONLY { isActive, roleId, password, fullName } —
+        // department/email/phone sent here would be silently dropped.
         await apiFetch(`/api/admin/users/${editing.id}`, {
           method: 'PATCH',
-          body: JSON.stringify({ fullName: fullName.trim(), roleId: Number(roleId), department: department.trim(), email: email.trim(), phone: phone.trim() })
+          body: JSON.stringify({ fullName: fullName.trim(), roleId: Number(roleId) })
         });
       } else {
         const r = await apiFetch<{ user?: { id: number }; id?: number }>(
@@ -241,11 +253,21 @@ function UserFormModal({ lang, editing, roles, employees, currentUserId, onClose
         userId = r.user?.id || r.id;
       }
       // Employee link is explicit and separate: link after the user exists.
+      // Clearing the selection on edit unlinks the previously linked
+      // employee (PUT { userId: null }).
+      const prevLinked = editing ? employees.find((x) => x.user_id === editing.id) : undefined;
       if (employeeId && userId) {
         try {
           await apiFetch(`/api/hr/employees/${employeeId}`, { method: 'PUT', body: JSON.stringify({ userId: Number(userId) }) });
         } catch (linkErr) {
           onDone((editing ? (ar ? 'تم حفظ المستخدم، لكن الربط بالموظف فشل: ' : 'User saved, but employee linking failed: ') : (ar ? 'تم إنشاء المستخدم، لكن الربط بالموظف فشل: ' : 'User created, but employee linking failed: ')) + errMessage(linkErr));
+          return;
+        }
+      } else if (editing && !employeeId && prevLinked) {
+        try {
+          await apiFetch(`/api/hr/employees/${prevLinked.id}`, { method: 'PUT', body: JSON.stringify({ userId: null }) });
+        } catch (linkErr) {
+          onDone((ar ? 'تم حفظ المستخدم، لكن فك الربط بالموظف فشل: ' : 'User saved, but unlinking the employee failed: ') + errMessage(linkErr));
           return;
         }
       }
@@ -264,7 +286,7 @@ function UserFormModal({ lang, editing, roles, employees, currentUserId, onClose
       <form onSubmit={submit} className="space-y-3">
         {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
         {editing && (
-          <p className="text-[11px] text-slate-500">{ar ? 'لا يوجد حقل كلمة مرور هنا — تغيير كلمة المرور خارج نطاق هذه الصفحة عمداً.' : 'There is no password field here — password change is deliberately out of scope for this page.'}</p>
+          <p className="text-[11px] text-slate-500">{ar ? 'لا يوجد حقل كلمة مرور هنا — تغيير كلمة المرور خارج نطاق هذه الصفحة عمداً. القسم والبريد والهاتف تُحدد عند الإنشاء ولا يقبل الخادم تعديلها هنا.' : 'There is no password field here — password change is deliberately out of scope for this page. Department, email and phone are set at creation and the server does not accept editing them here.'}</p>
         )}
         <div className="grid grid-cols-2 gap-3">
           {field(ar ? 'الاسم الكامل' : 'Full name', <input className={inputCls} value={fullName} onChange={(e) => setFullName(e.target.value)} required />)}
@@ -278,9 +300,9 @@ function UserFormModal({ lang, editing, roles, employees, currentUserId, onClose
               {roles.map((r) => <option key={r.id} value={r.id}>{ar ? r.name_ar : r.name_en} ({r.code})</option>)}
             </select>
           ))}
-          {field(ar ? 'القسم' : 'Department', <input className={inputCls} value={department} onChange={(e) => setDepartment(e.target.value)} />)}
-          {field(ar ? 'البريد' : 'Email', <input type="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} dir="ltr" />)}
-          {field(ar ? 'الهاتف' : 'Phone', <input className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />)}
+          {field(ar ? 'القسم' : 'Department', <input className={inputCls} value={department} onChange={(e) => setDepartment(e.target.value)} disabled={!!editing} />)}
+          {field(ar ? 'البريد' : 'Email', <input type="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} dir="ltr" disabled={!!editing} />)}
+          {field(ar ? 'الهاتف' : 'Phone', <input className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" disabled={!!editing} />)}
         </div>
         {field(ar ? 'ربط بموظف (اختياري — موظف واحد لكل حساب)' : 'Link to an employee (optional — one employee per account)', (
           <select className={inputCls} value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
