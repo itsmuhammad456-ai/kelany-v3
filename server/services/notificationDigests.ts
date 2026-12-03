@@ -203,9 +203,10 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   }
 
   // --- Deposit unpaid: check-in today/tomorrow, deposit not fully paid ---
-  // Check-in is blocked until the deposit is fully paid, so this is the
-  // "will block" warning. Amounts come from getBookingFinancialSummary
-  // — the same source the booking card and the check-in block use.
+  // Check-in is NOT gated on the deposit any more (owner decision
+  // 2026-12-03), so this is a collection heads-up, not a "will block"
+  // warning. Amounts come from getBookingFinancialSummary — the same
+  // source the booking card uses.
   const depBookings = db
     .prepare(
       `SELECT DISTINCT b.id, b.booking_number, b.currency
@@ -232,8 +233,8 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
         titleAr: `عربون غير مكتمل — ${unpaid.length} حجز`,
         titleEn: `Deposit unpaid — ${unpaid.length} booking(s)`,
-        bodyAr: `${unpaid.length} حجز وصوله اليوم/غداً وعربونه غير مكتمل — أكبر مبلغ متبقٍ ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — تسجيل الوصول سيتوقف حتى اكتمال العربون`,
-        bodyEn: `${unpaid.length} booking(s) arriving today/tomorrow with deposit unpaid — largest remaining ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — check-in will be blocked until the deposit is paid`,
+        bodyAr: `${unpaid.length} حجز وصوله اليوم/غداً وعربونه غير مكتمل — أكبر مبلغ متبقٍ ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — الدخول مسموح، والمبلغ مستحق ويُتابَع في التذكير`,
+        bodyEn: `${unpaid.length} booking(s) arriving today/tomorrow with deposit unpaid — largest remaining ${roundMoney(worst.remaining)} ${worst.currency} (${worst.booking_number}) — check-in is allowed; the amount is still due and tracked in the reminder`,
         linkRoute: '/reservations',
         entityType: 'DIGEST',
         entityId: today,
