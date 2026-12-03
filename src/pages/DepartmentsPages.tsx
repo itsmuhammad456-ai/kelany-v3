@@ -86,11 +86,16 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const cur = property?.currency || 'EGP';
   const [services, setServices] = useState<LaundryService[]>([]);
   const [orders, setOrders] = useState<LaundryOrder[]>([]);
-  const [bookings, setBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string }>>([]);
+  const [bookings, setBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string; financials?: { guestCredit?: { available: number; currency: string } | null } }>>([]);
   const [msg, setMsg] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [newModal, setNewModal] = useState(false);
   const [newBookingId, setNewBookingId] = useState(0);
+  /** Guest-credit billing (migration 041): when a booking is chosen
+   *  the laundry can be paid from the guest's credit instead of the
+   *  folio — the server reserves the balance at creation (409 when
+   *  the credit does not cover it). */
+  const [newBillingMode, setNewBillingMode] = useState<'ROOM_CHARGE' | 'GUEST_CREDIT'>('ROOM_CHARGE');
   const [newExpected, setNewExpected] = useState(() => new Date().toISOString().slice(0, 10));
   const [newRows, setNewRows] = useState<Array<{ serviceId: number; qty: string }>>([{ serviceId: 0, qty: '1' }]);
   const [stepModal, setStepModal] = useState<null | { order: LaundryOrder; next: string }>(null);
@@ -122,12 +127,12 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
     if (items.length === 0) return;
     setMsg('');
     try {
-      const res = await apiFetch<{ orderNumber: string; totalAmount: number }>('/api/laundry/orders', {
+      const res = await apiFetch<{ orderNumber: string; totalAmount: number; guestCredit?: { availableAfter: number } }>('/api/laundry/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
           bookingId: newBookingId || null,
-          billingMode: newBookingId ? 'ROOM_CHARGE' : 'DIRECT_PAYMENT',
+          billingMode: newBookingId ? newBillingMode : 'DIRECT_PAYMENT',
           expectedDeliveryDate: newExpected,
           items
         })
@@ -135,9 +140,11 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       setNewModal(false);
       setNewRows([{ serviceId: services[0]?.id || 0, qty: '1' }]);
       setMsg(
-        newBookingId
-          ? `${ar ? 'تم إنشاء طلب اللاندري وإضافته على حساب النزيل (فوليو) عند الإنشاء:' : 'Laundry order created and charged to the guest folio:'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
-          : `${ar ? 'تم إنشاء طلب لاندري (دفع مباشر):' : 'Laundry order created (direct payment):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
+        newBookingId && newBillingMode === 'GUEST_CREDIT'
+          ? `${ar ? 'تم إنشاء طلب اللاندري من رصيد الضيف (بانتظار اعتماد المدير):' : 'Laundry order created from guest credit (pending manager approval):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}${res.guestCredit ? ` — ${ar ? 'المتبقي في رصيده' : 'Credit left'} ${fmtMoney(res.guestCredit.availableAfter, cur)}` : ''}`
+          : newBookingId
+            ? `${ar ? 'تم إنشاء طلب اللاندري وإضافته على حساب النزيل (فوليو) عند الإنشاء:' : 'Laundry order created and charged to the guest folio:'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
+            : `${ar ? 'تم إنشاء طلب لاندري (دفع مباشر):' : 'Laundry order created (direct payment):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
       );
       load();
     } catch (err) {
@@ -339,11 +346,27 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
           <form onSubmit={createOrder} className="space-y-3">
             <label className="block">
               <span className="font-bold block mb-1">{ar ? 'الحجز / النزيل' : 'Booking / Guest'}</span>
-              <select value={newBookingId} onChange={(e) => setNewBookingId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+              <select value={newBookingId} onChange={(e) => { setNewBookingId(Number(e.target.value)); setNewBillingMode('ROOM_CHARGE'); }} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
                 <option value={0}>{ar ? 'عميل مباشر — دفع مباشر' : 'Walk-in — direct payment'}</option>
                 {bookings.map((b) => <option key={b.id} value={b.id}>{b.booking_number} — {b.full_name_ar}</option>)}
               </select>
             </label>
+            {newBookingId > 0 && (
+              <label className="block">
+                <span className="font-bold block mb-1">{ar ? 'طريقة التحصيل' : 'Billing'}</span>
+                <select value={newBillingMode} onChange={(e) => setNewBillingMode(e.target.value as 'ROOM_CHARGE' | 'GUEST_CREDIT')} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                  <option value="ROOM_CHARGE">{ar ? 'على حساب النزيل (فوليو)' : 'Guest folio (room charge)'}</option>
+                  <option value="GUEST_CREDIT">{ar ? 'من رصيد العميل' : 'From guest credit'}</option>
+                </select>
+                {newBillingMode === 'GUEST_CREDIT' && (
+                  <span className="block mt-1 text-[11px] text-emerald-600 font-bold">
+                    {ar
+                      ? `رصيد الضيف المتاح: ${fmtMoney(bookings.find((b) => b.id === newBookingId)?.financials?.guestCredit?.available ?? 0, cur)} — يُحجز فورًا عند الإنشاء، والاعتماد بانتظار المدير.`
+                      : `Guest credit available: ${fmtMoney(bookings.find((b) => b.id === newBookingId)?.financials?.guestCredit?.available ?? 0, cur)} — reserved at creation, approval pending manager.`}
+                  </span>
+                )}
+              </label>
+            )}
             <div className="space-y-2">
               <div className="font-bold">{ar ? 'الأصناف والقطع (سعر القطعة يُحسب تلقائياً من الخدمة)' : 'Items & pieces (price per piece from the service)'}</div>
               {newRows.map((row, i) => (
@@ -366,11 +389,15 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
             <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 space-y-1">
               <div className="flex justify-between"><span>{ar ? 'الإجمالي' : 'Total'}</span><b>{fmtMoney(newTotal, cur)}</b></div>
               <div className="text-slate-500 leading-relaxed">
-                {newBookingId
+                {newBookingId && newBillingMode === 'GUEST_CREDIT'
                   ? ar
-                    ? 'ستُضاف القيمة على حساب النزيل (الفوليو) فور إنشاء الطلب — القاعدة الحالية في النظام — وتظهر في بطاقة الحجز والتفاصيل والفاتورة.'
-                    : 'The amount is charged to the guest folio at creation — the current system rule — and shows on the booking card, details and invoice.'
-                  : ar ? 'دفع مباشر من العميل بدون حجز.' : 'Direct payment from the customer, no booking.'}
+                    ? 'سيُخصم المبلغ من رصيد الضيف فور الإنشاء (حجز) — قيد داخلي فقط (مدين 2304 / دائن إيراد اللاندري)، بانتظار اعتماد المدير، ولا يحرّك نقدية.'
+                    : 'The amount is spent from the guest credit at creation (reserved) — internal journal only (Dr 2304 / Cr laundry revenue), pending manager approval, moves no cash.'
+                  : newBookingId
+                    ? ar
+                      ? 'ستُضاف القيمة على حساب النزيل (الفوليو) فور إنشاء الطلب — القاعدة الحالية في النظام — وتظهر في بطاقة الحجز والتفاصيل والفاتورة.'
+                      : 'The amount is charged to the guest folio at creation — the current system rule — and shows on the booking card, details and invoice.'
+                    : ar ? 'دفع مباشر من العميل بدون حجز.' : 'Direct payment from the customer, no booking.'}
               </div>
             </div>
             <div className="flex gap-2">
@@ -437,10 +464,13 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const cur = property?.currency || 'EGP';
   const [tours, setTours] = useState<Array<{ id: number; name_ar: string; guide_name: string; capacity: number; adult_price: number; child_price: number }>>([]);
   const [bookings, setBookings] = useState<Array<{ id: number; tour_booking_number: string; tour_name_ar: string; tour_date: string; customer_name: string; adults: number; children: number; total_amount: number; commission_amount: number }>>([]);
-  const [resBookings, setResBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string }>>([]);
+  const [resBookings, setResBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string; financials?: { guestCredit?: { available: number; currency: string } | null } }>>([]);
 
   const [tourId, setTourId] = useState<number>(1);
   const [bookingId, setBookingId] = useState<string>('');
+  /** Guest-credit billing (migration 041): a tour on a booking can be
+   *  paid from the guest's credit instead of the folio. */
+  const [tourBillingMode, setTourBillingMode] = useState<'ROOM_CHARGE' | 'GUEST_CREDIT'>('ROOM_CHARGE');
   const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [containerId, setContainerId] = useState('');
   const [customerName, setCustomerName] = useState('');
@@ -480,7 +510,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     e.preventDefault();
     setMsg('');
     try {
-      const r = await apiFetch<{ tourBookingNumber: string; totalAmount: number }>('/api/tours/bookings', {
+      const r = await apiFetch<{ tourBookingNumber: string; totalAmount: number; guestCredit?: { availableAfter: number } }>('/api/tours/bookings', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -490,11 +520,15 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           customerName: customerName || 'Guest',
           adults: Number(adults),
           children: Number(children),
-          billingMode: bookingId ? 'ROOM_CHARGE' : 'DIRECT_PAYMENT',
+          billingMode: bookingId ? tourBillingMode : 'DIRECT_PAYMENT',
           containerId: bookingId ? undefined : (containerId ? Number(containerId) : undefined)
         })
       });
-      setMsg(`${lang === 'ar' ? 'تم حجز الرحلة بنجاح:' : 'Booked tour:'} ${r.tourBookingNumber}`);
+      setMsg(
+        bookingId && tourBillingMode === 'GUEST_CREDIT'
+          ? `${lang === 'ar' ? 'تم حجز الرحلة من رصيد الضيف (بانتظار اعتماد المدير):' : 'Tour booked from guest credit (pending manager approval):'} ${r.tourBookingNumber}${r.guestCredit ? ` — ${lang === 'ar' ? 'المتبقي في رصيده' : 'Credit left'} ${fmtMoney(r.guestCredit.availableAfter, cur)}` : ''}`
+          : `${lang === 'ar' ? 'تم حجز الرحلة بنجاح:' : 'Booked tour:'} ${r.tourBookingNumber}`
+      );
       load();
     } catch (err) {
       setMsg((err as Error).message);
@@ -513,10 +547,16 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
         <select value={tourId} onChange={(e) => setTourId(Number(e.target.value))} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
           {tours.map((t) => <option key={t.id} value={t.id}>{t.name_ar} ({fmtMoney(t.adult_price, cur)})</option>)}
         </select>
-        <select value={bookingId} onChange={(e) => setBookingId(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+        <select value={bookingId} onChange={(e) => { setBookingId(e.target.value); setTourBillingMode('ROOM_CHARGE'); }} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
           <option value="">{lang === 'ar' ? 'دفع مباشر' : 'Direct Pay'}</option>
           {resBookings.map((b) => <option key={b.id} value={b.id}>{b.booking_number} — {b.full_name_ar}</option>)}
         </select>
+        {bookingId && (
+          <select value={tourBillingMode} onChange={(e) => setTourBillingMode(e.target.value as 'ROOM_CHARGE' | 'GUEST_CREDIT')} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={lang === 'ar' ? 'طريقة التحصيل' : 'Billing'}>
+            <option value="ROOM_CHARGE">{lang === 'ar' ? 'على الفوليو' : 'Folio'}</option>
+            <option value="GUEST_CREDIT">{lang === 'ar' ? `من رصيد العميل (متاح ${fmtMoney(resBookings.find((b) => String(b.id) === bookingId)?.financials?.guestCredit?.available ?? 0, cur)})` : `Guest credit (available ${fmtMoney(resBookings.find((b) => String(b.id) === bookingId)?.financials?.guestCredit?.available ?? 0, cur)})`}</option>
+          </select>
+        )}
         <input type="text" value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder={lang === 'ar' ? 'اسم المشارك' : 'Participant'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
         <input type="date" value={tourDate} onChange={(e) => setTourDate(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
         <div className="flex gap-1">

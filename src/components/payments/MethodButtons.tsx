@@ -17,7 +17,7 @@ import { Banknote, Building2, Clock, CreditCard, Landmark, ReceiptText, Smartpho
 
 export interface MethodChoice {
   /** Kelany payment_method to record. */
-  method: 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR';
+  method: 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR' | 'GUEST_CREDIT';
   /** Container kind to pre-select (what tells InstaPay apart from
    *  Vodafone Cash). Null when the method has no container. */
   containerKind: string | null;
@@ -25,7 +25,7 @@ export interface MethodChoice {
 
 export type MethodOptionKey =
   | 'CASH' | 'CARD' | 'INSTAPAY' | 'VODAFONE' | 'FAWRY'
-  | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR';
+  | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR' | 'GUEST_CREDIT';
 
 export interface MethodOptionDef {
   key: MethodOptionKey;
@@ -48,7 +48,11 @@ export const METHOD_OPTIONS: MethodOptionDef[] = [
   { key: 'FAWRY', method: 'WALLET', containerKind: 'FAWRY', labelAr: 'فوري', labelEn: 'Fawry', activeCls: 'border-amber-600 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300', icon: <Landmark className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
   { key: 'BANK_TRANSFER', method: 'BANK_TRANSFER', containerKind: 'BANK', labelAr: 'تحويل بنكي', labelEn: 'Bank Transfer', activeCls: 'border-[#0d2a45] bg-slate-100 dark:bg-slate-800 text-[#0d2a45] dark:text-slate-100', icon: <Building2 className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
   { key: 'CHEQUE', method: 'CHEQUE', containerKind: 'BANK', labelAr: 'شيك', labelEn: 'Cheque', activeCls: 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200', icon: <ReceiptText className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: false },
-  { key: 'CORPORATE_AR', method: 'CORPORATE_AR', containerKind: null, labelAr: 'آجل شركات', labelEn: 'Corporate AR', activeCls: 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200', icon: <Clock className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false }
+  { key: 'CORPORATE_AR', method: 'CORPORATE_AR', containerKind: null, labelAr: 'آجل شركات', labelEn: 'Corporate AR', activeCls: 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200', icon: <Clock className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
+  // Guest credit (migration 041): no container, no reference, no
+  // photo — an internal journal only (Dr 2304 / Cr revenue). Shown
+  // only by callers that pass it in `options`.
+  { key: 'GUEST_CREDIT', method: 'GUEST_CREDIT', containerKind: null, labelAr: 'من رصيد العميل', labelEn: 'Guest credit', activeCls: 'border-[#c9a227] bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300', icon: <Wallet className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false }
 ];
 
 /** The option a recorded (method, containerKind) pair belongs to. */

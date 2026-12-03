@@ -12,6 +12,7 @@ import { MultiCurrencyPaymentModal, type BookingFinancialsFull } from '../compon
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { confirmedCollectedOf, guestDueOf, type PendingWarning } from '../lib/guestDue';
+import { GuestCreditLedgerModal } from '../components/GuestCreditLedgerModal';
 
 // =====================================================================
 // تسكين (Rooming) — the room-centric home of the receptionist.
@@ -76,6 +77,9 @@ interface BookingDetail {
   payments: Array<{ id: number; amount: number; currency: string; status: string; payment_method: string }>;
   history: Array<{ id: number; action: string; details: string; created_at: string; user_name?: string }>;
   financials: BookingFinancialsFull;
+  /** Guest credit (migration 041): the staying guest's balance —
+   *  absent when the viewer may not see this guest (server-enforced). */
+  guestCredit?: { currency: string; balance: number; available: number; pendingTopUp: number; pendingSpend: number; pendingRefund: number; reserved: number };
 }
 
 interface SuiteRow { id: number; name_ar: string; blockedRooms: string[]; status: string; children: Array<{ room_id: number; room_number: string }> }
@@ -117,6 +121,9 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   const [selectedRoomId, setSelectedRoomId] = useState<number | null>(null);
   const [detail, setDetail] = useState<BookingDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  /** Guest-credit ledger popup (migration 041) — balance + ledger +
+   *  top-up / refund forms for the staying guest. */
+  const [creditModalOpen, setCreditModalOpen] = useState(false);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | StatusKey>('ALL');
@@ -499,6 +506,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           onBookNow={() => setWizard({ open: true, checkIn: todayISO(), checkOut: tomorrowISO(), roomId: selectedRoom.id })}
           onBookDate={() => setWizard({ open: true, checkIn: bookDateIn, checkOut: bookDateOut, roomId: selectedRoom.id })}
           onPay={() => detail && setPayBooking({ bookingId: detail.booking.id, bookingNumber: detail.booking.booking_number, guestId: detail.booking.primary_guest_id, stayId: activeStay?.id, balanceDue: guestDueOf(detail.financials) })}
+          onOpenCredit={() => setCreditModalOpen(true)}
           onBuffet={() => detail && onOpenBuffetCard?.(detail.booking.id)}
           onLaundry={() => onNavigate?.('laundry')}
           onOpenBooking={() => detail && onOpenBooking?.(detail.booking.id)}
@@ -512,6 +520,23 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
       )}
 
       {/* ===== POPUPS: operations inside the room page ===== */}
+      {creditModalOpen && detail && (
+        <GuestCreditLedgerModal
+          open={creditModalOpen}
+          lang={lang}
+          guestId={detail.booking.primary_guest_id}
+          guestName={detail.booking.full_name_ar || detail.booking.full_name}
+          baseCurrency={baseCurrency}
+          canTopUp={canPay}
+          onClose={() => setCreditModalOpen(false)}
+          onChanged={() => {
+            // Refresh the folio + credit after a top-up/refund.
+            apiFetch<BookingDetail>(`/api/reservations/bookings/${detail.booking.id}`)
+              .then(setDetail)
+              .catch(() => undefined);
+          }}
+        />
+      )}
       {wizard.open && meta && (
         <BookingWizardModal
           open={wizard.open} lang={lang} baseCurrency={baseCurrency}
@@ -627,6 +652,8 @@ function RoomPageView(props: {
   canPay: boolean; canFrontDesk: boolean; canHk: boolean; canBook: boolean;
   onBack: () => void; onBookNow: () => void; onBookDate: () => void;
   onPay: () => void; onBuffet: () => void; onLaundry: () => void; onOpenBooking: () => void;
+  /** Open the guest-credit ledger popup (migration 041). */
+  onOpenCredit: () => void;
   onExtend: (stay: FrontDeskStay) => void; onCheckIn: (stay: FrontDeskStay) => void; onCheckOut: (stay: FrontDeskStay) => void;
   onRequestCleaning: () => void; onChangeStatus: () => void; onOpenRoom: (roomId: number) => void;
 }) {
@@ -705,7 +732,24 @@ function RoomPageView(props: {
                     <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'معلّق — تم التحصيل، بانتظار التأكيد' : 'Pending — collected, awaiting confirmation'}</div><div className="font-bold text-amber-600">{fmtMoney(fin.pendingApprovalAmount, fin.currency)}</div></div>
                     <div className="rounded-lg bg-white dark:bg-slate-800 p-2"><div className="text-slate-500">{ar ? 'العربون' : 'Deposit'}</div><div className="font-bold">{fmtMoney(fin.depositPaid, fin.currency)} / {fmtMoney(fin.depositExpected, fin.currency)} • {fin.depositStatus}</div></div>
                   </div>
-                  {fin.overpayment > 0 && <p className="text-[11px] font-bold text-emerald-600">{ar ? 'زيادة مدفوعة: ' : 'Overpayment: '}{fmtMoney(fin.overpayment, fin.currency)}</p>}
+                  {fin.overpayment > 0 && <p className="text-[11px] font-bold text-emerald-600">{ar ? 'زيادة مدفوعة: ' : 'Overpayment: '}{fmtMoney(fin.overpayment, fin.currency)}{ar ? ' — تتحول لرصيد الضيف عند الاعتماد' : ' — becomes guest credit on approval'}</p>}
+                  {detail?.guestCredit && (
+                    <div className="rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 p-2 text-xs space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">{ar ? 'رصيد الضيف (متاح للصرف)' : 'Guest credit (available)'}</span>
+                        <span className="font-extrabold text-emerald-600">{fmtMoney(detail.guestCredit.available, detail.guestCredit.currency)}</span>
+                      </div>
+                      {detail.guestCredit.pendingTopUp > 0 && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">{ar ? 'شحن معلّق — لا يُصرف قبل الاعتماد' : 'Pending top-up — not spendable'}</span>
+                          <span className="font-bold text-amber-600">{fmtMoney(detail.guestCredit.pendingTopUp, detail.guestCredit.currency)}</span>
+                        </div>
+                      )}
+                      <button onClick={props.onOpenCredit} className="w-full px-2 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 font-bold text-emerald-700 dark:text-emerald-300 hover:border-emerald-500">
+                        {ar ? 'سجل الحركات / شحن رصيد' : 'Ledger / top up credit'}
+                      </button>
+                    </div>
+                  )}
                 </>
               ) : (
                 <p className="text-xs text-slate-500">{detailLoading ? (ar ? 'جاري تحميل الحساب...' : 'Loading folio...') : (ar ? 'المتبقي (من اللوحة): ' : 'Due (board): ') + fmtMoney(activeStay.guest_due ?? activeStay.balance_due, activeStay.balance_currency || props.baseCurrency)}</p>
@@ -717,6 +761,7 @@ function RoomPageView(props: {
               <h3 className="font-extrabold text-sm flex items-center gap-1.5"><DoorOpen className="w-4 h-4 text-[#0d2a45]" /> {ar ? 'عمليات النزيل' : 'Guest operations'}</h3>
               <div className="grid grid-cols-2 gap-2">
                 {btn(ar ? 'تحصيل من النزيل' : 'Collect payment', <Banknote className="w-4 h-4" />, props.onPay, { gold: true, disabled: !props.canPay || !detail })}
+                {btn(ar ? 'رصيد الضيف / سجل الحركات' : 'Guest credit / ledger', <Wallet className="w-4 h-4" />, props.onOpenCredit, { disabled: !detail })}
                 {btn(ar ? 'طلب بوفيه — كارت النزيل' : 'Buffet order — guest card', <UtensilsCrossed className="w-4 h-4" />, props.onBuffet, { disabled: !detail })}
                 {btn(ar ? 'طلب لاندري' : 'Laundry order', <Shirt className="w-4 h-4" />, props.onLaundry)}
                 {btn(ar ? 'إضافة خدمة / فتح الحجز' : 'Add service / open booking', <Plus className="w-4 h-4" />, props.onOpenBooking, { disabled: !detail })}

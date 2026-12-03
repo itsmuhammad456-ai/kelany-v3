@@ -12,6 +12,7 @@ import { myBoardRouter } from './routes/myBoardRoutes.ts';
 import { hrRouter } from './routes/hrRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
+import { guestCreditRouter } from './routes/guestCreditRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
 import { expenseRouter } from './routes/expenseRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
@@ -21,6 +22,7 @@ import { assistantRouter } from './routes/assistantRoutes.ts';
 import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
+import { GuestCreditError } from './services/guestCreditService.ts';
 import { InventoryError } from './services/inventoryService.ts';
 
 export function createApp(options?: { dbPath?: string; seed?: boolean }) {
@@ -47,6 +49,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   app.use('/api', hrRouter);
   app.use('/api', pmsRouter);
   app.use('/api', financeRouter);
+  app.use('/api', guestCreditRouter);
   app.use('/api', expenseRouter);
   app.use('/api', channelRouter);
   app.use('/api', containerAdminRouter);
@@ -69,6 +72,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
       err instanceof ReservationError ||
       err instanceof ApprovalError ||
       err instanceof AccountingError ||
+      err instanceof GuestCreditError ||
       err instanceof InventoryError
     ) {
       res.status(err.statusCode).json({ error: err.code, message: err.message });

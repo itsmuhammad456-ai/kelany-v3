@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  Eye, LogIn, LogOut, CreditCard, BedDouble, Calendar, Users, Globe, Layers, Clock, UtensilsCrossed, XCircle, ChevronLeft
+  Eye, LogIn, LogOut, CreditCard, BedDouble, Calendar, Users, Globe, Layers, Clock, UtensilsCrossed, XCircle, ChevronLeft, Wallet
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
@@ -111,6 +111,9 @@ export interface BookingRow {
     overpayment?: number;
     roomTotal?: number;
     discountAmount?: number;
+    /** Guest credit of the primary guest (migration 041), in the
+        booking currency — null when unconvertible. */
+    guestCredit?: { currency: string; balance: number; available: number; pendingTopUp: number } | null;
   };
 }
 
@@ -427,7 +430,15 @@ export const BookingCard: React.FC<BookingCardProps> = ({
         {(booking.financials.overpayment || 0) > 0 && (
           <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
             <CreditCard className="w-3 h-3 shrink-0" />
-            {ar ? `مدفوع زيادة: ${fmtMoney(booking.financials.overpayment || 0, cur)}` : `Overpaid: ${fmtMoney(booking.financials.overpayment || 0, cur)}`}
+            {ar ? `مدفوع زيادة: ${fmtMoney(booking.financials.overpayment || 0, cur)} — تتحول لرصيد الضيف عند الاعتماد` : `Overpaid: ${fmtMoney(booking.financials.overpayment || 0, cur)} — becomes guest credit on approval`}
+          </div>
+        )}
+        {booking.financials.guestCredit && (booking.financials.guestCredit.available > 0 || booking.financials.guestCredit.pendingTopUp > 0) && (
+          <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+            <Wallet className="w-3 h-3 shrink-0" />
+            {ar
+              ? `رصيد الضيف: ${fmtMoney(booking.financials.guestCredit.available, booking.financials.guestCredit.currency)} متاح للصرف${booking.financials.guestCredit.pendingTopUp > 0 ? ` • شحن معلّق ${fmtMoney(booking.financials.guestCredit.pendingTopUp, booking.financials.guestCredit.currency)}` : ''}`
+              : `Guest credit: ${fmtMoney(booking.financials.guestCredit.available, booking.financials.guestCredit.currency)} available${booking.financials.guestCredit.pendingTopUp > 0 ? ` • pending top-up ${fmtMoney(booking.financials.guestCredit.pendingTopUp, booking.financials.guestCredit.currency)}` : ''}`}
           </div>
         )}
         {booking.financials.rejectedAmount > 0 && (

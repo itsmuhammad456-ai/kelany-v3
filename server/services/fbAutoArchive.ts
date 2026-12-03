@@ -50,7 +50,15 @@ export function autoArchiveFbCard(
            AND status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY'`
       )
       .get(order.id, propertyId) as { paid: number };
-    const orderPaid = roundMoney(Number(paidRow.paid || 0)) >= roundMoney(Number(order.total_amount || 0)) - 0.01;
+    // Guest credit (migration 041): an approved spend on the order
+    // settles it exactly like an approved payment.
+    const creditRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS paid FROM guest_credit_transactions
+         WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' AND status = 'APPROVED'`
+      )
+      .get(order.id, propertyId) as { paid: number };
+    const orderPaid = roundMoney(Number(paidRow.paid || 0) + Number(creditRow.paid || 0)) >= roundMoney(Number(order.total_amount || 0)) - 0.01;
     if (orderPaid || folioSettled) archivedOrderIds.push(order.id);
   }
   if (archivedOrderIds.length === 0) return { archivedOrderIds: [], cardClosed: false };

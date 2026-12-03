@@ -35,6 +35,7 @@ import {
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
+import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
@@ -516,6 +517,10 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     // inbound payments linked to this order; pending_amount = payments
     // recorded but still awaiting manager approval. Both are derived —
     // never stored — so approve/reject stays correct automatically.
+    // Guest credit (migration 041): approved/pending credit spends on
+    // the order count the same way — a spend settles the order just
+    // like a payment (its journal is Dr 2304 / Cr GUEST_AR), and a
+    // pending spend reserves the remaining at once.
     // NOTE: the customer change is never derived or returned here
     // either — it is a momentary hint inside the payment window only
     // (migration 020 dropped the change_amount column 019 added).
@@ -523,12 +528,14 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       .prepare(
         `SELECT po.*,
            COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
+             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0)
+           + COALESCE((SELECT SUM(amount) FROM guest_credit_transactions WHERE service_type = 'FB' AND service_order_id = po.id AND property_id = ? AND type = 'SPEND' AND status = 'APPROVED'), 0) AS paid_amount,
            COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
+             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0)
+           + COALESCE((SELECT SUM(amount) FROM guest_credit_transactions WHERE service_type = 'FB' AND service_order_id = po.id AND property_id = ? AND type = 'SPEND' AND status = 'PENDING_APPROVAL'), 0) AS pending_amount
          FROM pos_orders po WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
       )
-      .all(pid, pid, bk.id, pid) as Array<{
+      .all(pid, pid, pid, pid, bk.id, pid) as Array<{
         id: number;
         order_number: string;
         order_type: string;
@@ -1424,7 +1431,13 @@ opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req:
   const staffPayments = db.prepare(
     `SELECT id, amount, payment_method, created_at FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
   ).all(orderId, pid);
-  res.json({ order: { ...order, lines }, folioPayments, creditPayments, staffPayments });
+  // Guest credit (migration 041): spends on this order, so the receipt
+  // reprint counts what the guest paid from his credit too.
+  const guestCreditSpends = db.prepare(
+    `SELECT id, amount, status, created_at FROM guest_credit_transactions
+     WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' ORDER BY id ASC`
+  ).all(orderId, pid);
+  res.json({ order: { ...order, lines }, folioPayments, creditPayments, staffPayments, guestCreditSpends });
 });
 
 // ===== EXTERNAL PURCHASES (lunch from outside restaurants) =====
@@ -1542,7 +1555,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
      JOIN bookings bk ON bk.id = po.booking_id
      WHERE po.id = ? AND po.property_id = ?`
   ).get(orderId, pid) as
-    | { id: number; order_number: string; order_type: string; total_amount: number; payment_status: string; is_archived: number; booking_id: number; booking_number: string; booking_currency: string }
+    | { id: number; order_number: string; order_type: string; total_amount: number; payment_status: string; is_archived: number; booking_id: number; guest_id: number | null; booking_number: string; booking_currency: string }
     | undefined;
   if (!order) {
     return res.status(404).json({ error: { code: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' } });
@@ -1566,7 +1579,15 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
   ).get(orderId, pid) as { t: number };
-  const remaining = roundMoney(Number(order.total_amount || 0) - Number(paidRow?.t || 0) - Number(pendingRow?.t || 0));
+  // Guest credit (migration 041): approved + pending spends on this
+  // order reduce its remaining exactly like payments — a pending spend
+  // already reserved the credit, so the same order can never be paid
+  // twice (once from credit, once in cash).
+  const creditSpendRow = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
+     WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' AND status IN ('PENDING_APPROVAL', 'APPROVED')`
+  ).get(orderId, pid) as { t: number };
+  const remaining = roundMoney(Number(order.total_amount || 0) - Number(paidRow?.t || 0) - Number(pendingRow?.t || 0) - Number(creditSpendRow?.t || 0));
   if (amt > remaining) {
     throw new ReservationError(
       'PAYMENT_EXCEEDS_REMAINING',
@@ -1575,6 +1596,80 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     );
   }
   const base = getBaseCurrency(db, pid);
+  // ===== Pay from the guest's credit (migration 041) =====
+  // No cash moves: the spend is recorded (reservation holds at once)
+  // and the manager's approval posts the internal journal Dr 2304 /
+  // Cr GUEST_AR. No container, no reference, no proof photo — there
+  // is no money arriving, only the guest's own balance being used.
+  if (String((req.body as Record<string, unknown>)?.paymentMethod || '') === 'GUEST_CREDIT') {
+    if (!order.guest_id) {
+      throw new ReservationError('GUEST_CREDIT_NO_GUEST', 'هذا الطلب بلا ضيف — لا يوجد رصيد يُصرف منه', 409);
+    }
+    const out = runIdempotent(req, res, (txDb) => {
+      const tx = createSpendTx(txDb, {
+        propertyId: pid,
+        user: req.user!,
+        guestId: order.guest_id!,
+        bookingId: order.booking_id,
+        amount: amt,
+        serviceType: 'FB',
+        serviceKind: 'FOLIO',
+        serviceOrderId: orderId,
+        serviceReference: order.order_number,
+        notes: `دفع طلب بوفيه ${order.order_number} من رصيد العميل — حجز ${order.booking_number}`
+      });
+      const approval = createApprovalRequest(txDb, {
+        propertyId: pid,
+        operationType: 'GUEST_CREDIT_SPEND',
+        entityType: 'GUEST_CREDIT',
+        entityId: tx.id,
+        bookingId: order.booking_id,
+        guestId: order.guest_id!,
+        amount: amt,
+        currency: base,
+        reason: `صرف ${amt} ${base} من رصيد الضيف — طلب بوفيه ${order.order_number} (حجز ${order.booking_number})`,
+        payload: { transactionId: tx.id, serviceType: 'FB', serviceOrderId: orderId },
+        requestedBy: req.user!.id
+      });
+      txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      const bal = getGuestCreditBalance(txDb, pid, order.guest_id!);
+      writeArabicAuditLog(txDb, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'FB_ORDER_CREDIT_PAYMENT',
+        entityType: 'BOOKING',
+        entityId: order.booking_id,
+        entityLabel: order.booking_number,
+        messageAr: `تم تسجيل دفع ${amt} ${base} من رصيد العميل لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}، رصيد الضيف المتاح ${bal.available} ${base}`,
+        after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), creditAvailableAfter: bal.available, pendingApproval: true }
+      });
+      logFbOperation(txDb, {
+        propertyId: pid,
+        type: 'ORDER',
+        reference: order.order_number,
+        amount: amt,
+        descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${amt} ${base} من رصيد العميل — بانتظار اعتماد المدير`,
+        userId: req.user!.id
+      });
+      broadcastEvent(pid, 'FB_ORDER_PAID', { orderId, bookingId: order.booking_id, amount: amt, remainingAfter: roundMoney(remaining - amt), guestCredit: true });
+      return {
+        statusCode: 201,
+        body: {
+          orderId,
+          orderNumber: order.order_number,
+          amount: amt,
+          remainingAfter: roundMoney(remaining - amt),
+          pendingApproval: true,
+          guestCredit: true,
+          transactionId: tx.id,
+          approvalRequestId: approval.id,
+          creditAvailableAfter: bal.available
+        }
+      };
+    });
+    return out;
+  }
   // Buffet flow (migration 023): the payment is recorded against the
   // FB box — createPaymentRecord stores that box on the payment row,
   // and approval settlement moves the FB portion of the container.
@@ -3722,8 +3817,44 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       });
     }
 
+    // Guest credit (migration 041): billingMode GUEST_CREDIT charges
+    // the folio exactly like ROOM_CHARGE above, then records the spend
+    // against it (reservation holds at once; the manager's approval
+    // posts Dr 2304 / Cr GUEST_AR). Insufficient credit refuses the
+    // whole creation — no order without its payment.
+    let creditSpend: { transactionId: number; approvalRequestId: number } | null = null;
+    if (billingMode === 'GUEST_CREDIT') {
+      const tx = createSpendTx(db, {
+        propertyId: pid,
+        user: req.user!,
+        guestId: Number(guestId),
+        bookingId: Number(bookingId),
+        amount: totalAmount,
+        serviceType: 'LAUNDRY',
+        serviceKind: 'FOLIO',
+        serviceOrderId: oid,
+        serviceReference: orderNumber,
+        notes: `طلب لاندري ${orderNumber} من رصيد العميل — حجز ${lndBookingNumber}`
+      });
+      const approval = createApprovalRequest(db, {
+        propertyId: pid,
+        operationType: 'GUEST_CREDIT_SPEND',
+        entityType: 'GUEST_CREDIT',
+        entityId: tx.id,
+        bookingId: Number(bookingId),
+        guestId: Number(guestId),
+        amount: totalAmount,
+        currency: getBaseCurrency(db, pid),
+        reason: `صرف ${totalAmount} ${getBaseCurrency(db, pid)} من رصيد الضيف — طلب لاندري ${orderNumber} (حجز ${lndBookingNumber})`,
+        payload: { transactionId: tx.id, serviceType: 'LAUNDRY', serviceOrderId: oid },
+        requestedBy: req.user!.id
+      });
+      db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      creditSpend = { transactionId: tx.id, approvalRequestId: approval.id };
+    }
+
     broadcastEvent(pid, 'LAUNDRY_CHANGED', { orderId: oid });
-    return { statusCode: 201, body: { orderId: oid, orderNumber, totalAmount } };
+    return { statusCode: 201, body: { orderId: oid, orderNumber, totalAmount, ...(creditSpend ? { guestCredit: true, ...creditSpend, pendingApproval: true } : {}) } };
   });
 });
 
@@ -3916,7 +4047,54 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       }
     }
 
-    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, commissionAmount } };
+    // Guest credit (migration 041): billingMode GUEST_CREDIT charges
+    // the folio exactly like ROOM_CHARGE above, then records the spend
+    // against it (reservation holds at once; the manager's approval
+    // posts Dr 2304 / Cr GUEST_AR). Insufficient credit refuses the
+    // whole booking — no tour without its payment.
+    let tourCreditSpend: { transactionId: number; approvalRequestId: number } | null = null;
+    if (billingMode === 'GUEST_CREDIT') {
+      if (!bookingId) throw new Error('A booking is required for guest-credit tour booking');
+      const tourGuestId = guestId
+        ? Number(guestId)
+        : Number(
+            (
+              db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+                | { primary_guest_id: number }
+                | undefined
+            )?.primary_guest_id || 0
+          );
+      if (!tourGuestId) throw new Error('Booking has no guest to charge credit from');
+      const tx = createSpendTx(db, {
+        propertyId: pid,
+        user: req.user!,
+        guestId: tourGuestId,
+        bookingId: Number(bookingId),
+        amount: totalAmount,
+        serviceType: 'TOURS',
+        serviceKind: 'FOLIO',
+        serviceOrderId: tid,
+        serviceReference: num,
+        notes: `رحلة ${tour.name_ar} (${num}) من رصيد العميل`
+      });
+      const approval = createApprovalRequest(db, {
+        propertyId: pid,
+        operationType: 'GUEST_CREDIT_SPEND',
+        entityType: 'GUEST_CREDIT',
+        entityId: tx.id,
+        bookingId: Number(bookingId),
+        guestId: tourGuestId,
+        amount: totalAmount,
+        currency: getBaseCurrency(db, pid),
+        reason: `صرف ${totalAmount} ${getBaseCurrency(db, pid)} من رصيد الضيف — رحلة ${tour.name_ar} (${num})`,
+        payload: { transactionId: tx.id, serviceType: 'TOURS', serviceOrderId: tid },
+        requestedBy: req.user!.id
+      });
+      db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      tourCreditSpend = { transactionId: tx.id, approvalRequestId: approval.id };
+    }
+
+    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, commissionAmount, ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
   });
 });
 

@@ -318,6 +318,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '2202', name_ar: 'رسوم الخدمة المستحقة', name_en: 'Service Charge Payable', type: 'LIABILITY', postable: 1, role: 'SERVICE_PAYABLE' },
       { code: '2203', name_ar: 'ضريبة المدينة المستحقة', name_en: 'City Tax Payable', type: 'LIABILITY', postable: 1, role: 'CITY_TAX_PAYABLE' },
       { code: '2301', name_ar: 'تأمينات وعربون النزلاء', name_en: 'Guest Deposits', type: 'LIABILITY', postable: 1, role: 'GUEST_DEPOSITS' },
+      { code: '2304', name_ar: 'أرصدة ائتمانية للضيوف', name_en: 'Guest Credit Balances', type: 'LIABILITY', postable: 1, role: 'GUEST_CREDIT' },
       { code: '3000', name_ar: 'حقوق الملكية', name_en: 'Equity', type: 'EQUITY', postable: 0, role: '' },
       { code: '3101', name_ar: 'رأس المال والأرصدة الافتتاحية', name_en: 'Opening Capital', type: 'EQUITY', postable: 1, role: 'CAPITAL' },
       { code: '3201', name_ar: 'مسحوبات الأرباح', name_en: 'Owner Drawings / Profit Withdrawals', type: 'EQUITY', postable: 1, role: 'OWNER_DRAWINGS' },

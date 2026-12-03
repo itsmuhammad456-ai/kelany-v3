@@ -33,7 +33,8 @@ import {
   translateMethodFilter
 } from '../services/approvalDetailService.ts';
 import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
-import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import { computeNewOverpaymentBase, getBookingFinancialSummary } from '../services/reservationService.ts';
+import { createPendingTopUpTx, recordTopUpFromPayment, approvePendingTopUpForPayment } from '../services/guestCreditService.ts';
 import {
   applyContainerDelta,
   assertContainerCurrency,
@@ -390,6 +391,11 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     );
 
   const paymentId = Number(ins.lastInsertRowid);
+  // Guest credit top-up (migration 041): a payment flagged as a direct
+  // top-up carries no booking — its whole amount becomes the guest's
+  // credit (2304) when approved, never guest AR. The flag travels in
+  // the approval payload; the executor reads it.
+  const isCreditTopUp = b.creditTopUp === true && !bookingId;
   const approval = createApprovalRequest(db, {
     propertyId: pid,
     operationType: opType,
@@ -407,12 +413,28 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
       paymentId,
       direction,
       containerId: container ? container.id : null,
-      expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null
+      expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null,
+      ...(isCreditTopUp ? { creditTopUp: true } : {})
     },
     requestedBy: user.id
   });
 
   db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(approval.id, paymentId);
+
+  // Guest credit (migration 041): a direct top-up payment also opens
+  // a PENDING top-up row at record time, so the guest sees "شحن
+  // معلّق" and the amount is never spendable before approval.
+  if (isCreditTopUp && b.guestId) {
+    createPendingTopUpTx(db, {
+      propertyId: pid,
+      guestId: Number(b.guestId),
+      amount,
+      currency: getBaseCurrency(db, pid),
+      paymentId,
+      approvalRequestId: approval.id,
+      createdBy: user.id
+    });
+  }
 
   const base = getBaseCurrency(db, pid);
   writeArabicAuditLog(db, {
@@ -447,7 +469,12 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     exchangeRateStale: fx.exchangeRateStale,
     proofPhotoPath: proofPhotoPath || null,
     dueAfter: financials ? financials.guestDue : null,
-    overpayment: financials ? financials.overpayment : null
+    overpayment: financials ? financials.overpayment : null,
+    // Direct top-up (migration 041): the whole payment becomes the
+    // guest's credit once approved — a pending top-up is visible but
+    // never spendable until the manager approves it.
+    creditTopUp: isCreditTopUp,
+    creditTopUpPending: isCreditTopUp ? amount : 0
   };
 }
 
@@ -725,6 +752,9 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
           container_id: number | null;
           invoice_id: number | null;
           booking_id: number | null;
+          guest_id: number | null;
+          recorded_by: number;
+          journal_entry_id: number | null;
         }
       | undefined;
 
@@ -823,6 +853,53 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       after: { gatewayStatus: 'SETTLED', amount: p.amount, cashBoxId: bankBox.id, containerId: bankContainer ? bankContainer.id : null }
     });
 
+    // Guest credit (migration 041): a card payment converts its
+    // overpayment to guest credit ONLY now that the money has actually
+    // arrived — at approval it sat in Card Clearing, not in the
+    // guest's spendable balance. Reclass Dr GUEST_AR / Cr 2304.
+    let guestCreditTopUp = 0;
+    if (p.booking_id && p.guest_id) {
+      const over = computeNewOverpaymentBase(db, p.booking_id, p.amount);
+      if (over > 0) {
+        const reclassJe = postJournalEntry(db, {
+          propertyId: pid,
+          entryDate: formatDateISO(),
+          sourceModule: 'GATEWAY_SETTLEMENT',
+          sourceId: p.id,
+          referenceNumber: p.payment_number,
+          description: `زيادة دفعة بطاقة تحوّلت لرصيد الضيف — ${p.payment_number}`,
+          createdBy: req.user!.id,
+          approvedBy: req.user!.id,
+          lines: [
+            { accountId: getAccountIdByRole(db, pid, 'GUEST_AR'), debit: over, credit: 0, description: p.payment_number, partyType: 'GUEST', partyId: p.guest_id },
+            { accountId: getAccountIdByRole(db, pid, 'GUEST_CREDIT'), debit: 0, credit: over, description: `رصيد ائتماني للضيف — ${p.payment_number}`, partyType: 'GUEST', partyId: p.guest_id }
+          ]
+        });
+        recordTopUpFromPayment(db, {
+          propertyId: pid,
+          guestId: p.guest_id,
+          bookingId: p.booking_id,
+          amount: over,
+          currency: getBaseCurrency(db, pid),
+          paymentId: p.id,
+          journalEntryId: reclassJe.id,
+          recordedBy: p.recorded_by,
+          approvedBy: req.user!.id,
+          approverUsername: req.user!.username
+        });
+        guestCreditTopUp = over;
+      }
+    }
+
+    // Guest credit (migration 041): a direct top-up paid by card flips
+    // its pending row to APPROVED only now that the money has actually
+    // arrived — at approval the journal already credited 2304, but the
+    // row stayed PENDING (unspendable) while the card sat in clearing.
+    if (p.guest_id && !p.booking_id) {
+      const flipped = approvePendingTopUpForPayment(db, pid, p.id, Number(p.journal_entry_id || je.id), req.user!.id);
+      if (flipped) guestCreditTopUp = flipped.amount;
+    }
+
     if (p.invoice_id) {
       const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(p.invoice_id) as
         | { id: number; total_amount: number; paid_amount: number }
@@ -850,7 +927,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     }
 
     broadcastEvent(pid, 'PAYMENT_SETTLED', { paymentId: p.id, bookingId: p.booking_id });
-    return { body: { ok: true, gatewayStatus: 'SETTLED', journalEntryId: je.id } };
+    return { body: { ok: true, gatewayStatus: 'SETTLED', journalEntryId: je.id, guestCreditTopUp } };
   });
 });
 

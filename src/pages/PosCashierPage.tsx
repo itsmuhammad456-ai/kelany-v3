@@ -309,6 +309,10 @@ export const FbPage: React.FC<{
   const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard; order?: PosOrder }>(null);
   // Per-order pay (migration 017): pay ONE guest order now, defer the rest.
   const [orderPayModal, setOrderPayModal] = useState<null | { card: PosCard; order: PosOrder }>(null);
+  /** Guest credit of the staying guest on the order-pay card
+   *  (migration 041) — null until the booking detail answers, or when
+   *  the user may not see this guest (403 hides the option). */
+  const [orderGuestCredit, setOrderGuestCredit] = useState<null | { available: number }>(null);
   // Card pay: pay the card's BUFFET remaining (Sof-style window) — the
   // server splits it FIFO over the card's open orders.
   const [cardPayModal, setCardPayModal] = useState<null | { card: PosCard; allocations?: Array<{ orderId: number; amount: number }> | null }>(null);
@@ -587,7 +591,7 @@ export const FbPage: React.FC<{
   // call, exactly what Muhammad asked for (pay one order now, defer
   // another for later).
   const methodLabel = (m: SofPayMethod) =>
-    m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : (ar ? 'آجل' : 'Credit');
+    m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : m === 'GUEST_CREDIT' ? (ar ? 'من رصيد العميل' : 'Guest credit') : (ar ? 'آجل' : 'Credit');
   const showReceipt = (title: string, lines: Array<{ label: string; value: string }>, total: number, paid: number, change: number, remainingAfter: number) =>
     setReceipt({ title, lines, total, paid, change, remainingAfter });
   // Split tender (P1-1): one Sof window can collect several lines;
@@ -608,11 +612,15 @@ export const FbPage: React.FC<{
         folioPayments: Array<{ amount: number; status: string; direction?: string }>;
         creditPayments: Array<{ amount: number }>;
         staffPayments: Array<{ amount: number }>;
+        guestCreditSpends?: Array<{ amount: number; status: string }>;
       }>(`/api/fb/orders/${orderId}`);
       const paid =
         d.folioPayments.filter((p) => p.status === 'APPROVED').reduce((s, p) => s + (p.direction === 'REFUND' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) +
         d.creditPayments.reduce((s, p) => s + Number(p.amount || 0), 0) +
-        d.staffPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+        d.staffPayments.reduce((s, p) => s + Number(p.amount || 0), 0) +
+        // Guest-credit spends (migration 041): approved spends paid the
+        // order from the guest's balance — no cash, but the order IS paid.
+        (d.guestCreditSpends || []).filter((p) => p.status === 'APPROVED').reduce((s, p) => s + Number(p.amount || 0), 0);
       const total = Number(d.order.total_amount || 0);
       const paidShown = paid > 0 ? paid : d.order.payment_status === 'PAID_DIRECT' ? total : 0;
       showReceipt(
@@ -690,6 +698,13 @@ export const FbPage: React.FC<{
   const openOrderPay = (card: PosCard, order: PosOrder) => {
     setOrderPayModal({ card, order });
     setMsg('');
+    // Guest credit (migration 041): the staying guest's spendable
+    // balance, so the Sof window can offer "من رصيد العميل". A 403
+    // (no relation to this guest) simply hides the option.
+    setOrderGuestCredit(null);
+    apiFetch<{ guestCredit?: { available: number } }>(`/api/reservations/bookings/${card.bookingId}`)
+      .then((d) => setOrderGuestCredit(d.guestCredit ? { available: Number(d.guestCredit.available || 0) } : null))
+      .catch(() => setOrderGuestCredit(null));
   };
   const openCardPay = (card: PosCard) => {
     // P2-1: first the allocation editor (which orders this payment
@@ -711,19 +726,23 @@ export const FbPage: React.FC<{
     }
     const amt = r.amount;
     try {
-      let res: { amount: number; remainingAfter: number; pendingApproval: boolean } | undefined;
+      let res: { amount: number; remainingAfter: number; pendingApproval: boolean; creditAvailableAfter?: number } | undefined;
       for (const t of splitTenders(r)) {
-        res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean }>(
+        res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean; creditAvailableAfter?: number }>(
           `/api/fb/orders/${orderPayModal.order.id}/pay`,
           { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '' }) }
         );
       }
       if (!res) throw new Error('No payment recorded');
       beep('success');
+      const hasCreditTender = splitTenders(r).some((t) => t.method === 'GUEST_CREDIT');
+      const creditNote = hasCreditTender && res.creditAvailableAfter != null
+        ? (ar ? ` — المتبقي في رصيد العميل ${fmtMoney(res.creditAvailableAfter, cur)}` : ` — Guest credit left ${fmtMoney(res.creditAvailableAfter, cur)}`)
+        : '';
       setMsg(
         ar
-          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
-          : `Recorded ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
+          ? `تم تسجيل دفع ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) لطلب ${orderPayModal.order.order_number} — بانتظار اعتماد المدير، المتبقي على الطلب ${fmtMoney(res.remainingAfter, cur)}${creditNote}${r.change > 0 ? ` — الباقي للعميل ${fmtMoney(r.change, cur)}` : ''}`
+          : `Recorded ${fmtMoney(amt, cur)} (${splitMethodsLabel(r)}) for order ${orderPayModal.order.order_number} — pending manager approval, remaining on the order ${fmtMoney(res.remainingAfter, cur)}${creditNote}${r.change > 0 ? ` — Change to customer ${fmtMoney(r.change, cur)}` : ''}`
       );
       if (r.print) {
         showReceipt(
@@ -3503,6 +3522,8 @@ export const FbPage: React.FC<{
           }))}
           ar={ar}
           note={ar ? 'الدفعة تُسجَّل على فاتورة النزيل بانتظار اعتماد المدير — المتبقي على الطلب ينقص بعد الاعتماد. الطلبات غير المدفوعة تبقى في المتبقي ويمكن دفعها لاحقاً.' : 'The payment is recorded on the guest folio pending manager approval — the order remaining drops after approval. Unpaid orders stay in the remaining and can be paid later.'}
+          enableGuestCredit
+          guestCreditAvailable={orderGuestCredit?.available ?? 0}
           onClose={() => setOrderPayModal(null)}
           onConfirm={submitOrderPay}
         />
