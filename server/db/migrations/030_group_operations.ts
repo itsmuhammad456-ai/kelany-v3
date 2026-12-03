@@ -35,7 +35,14 @@ export const migration030: Migration = {
   up: (db) => {
     // booking_groups never had updated_at (the PATCH endpoint sets it);
     // the group master is now actively edited, so the column belongs here.
-    addColumnIfMissing(db, 'booking_groups', 'updated_at', "TEXT DEFAULT (datetime('now'))");
+    //
+    // SQLite REFUSES a non-constant default — `DEFAULT (datetime('now'))` —
+    // in ALTER TABLE ADD COLUMN when the target table already has rows
+    // ("Cannot add a column with non-constant default"). So the column is
+    // added plain and the existing groups are backfilled from created_at;
+    // fresh groups get their timestamp from the INSERT/PATCH that writes them.
+    addColumnIfMissing(db, 'booking_groups', 'updated_at', 'TEXT');
+    db.exec(`UPDATE booking_groups SET updated_at = created_at WHERE updated_at IS NULL`);
     db.exec(`
       CREATE TABLE IF NOT EXISTS group_payments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
