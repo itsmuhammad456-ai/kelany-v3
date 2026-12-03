@@ -1761,11 +1761,11 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amountBase must be greater than zero' });
     return;
   }
-  if (amountBase > summary.totalsBase.due + 0.01) {
+  if (amountBase > summary.totalsBase.guestDue + 0.01) {
     res.status(409).json({
       error: 'GROUP_PAYMENT_EXCEEDS_DUE',
-      message: `Group payment ${amountBase} ${base} exceeds the group balance due ${summary.totalsBase.due} ${base} — pay at most the due`,
-      due: summary.totalsBase.due,
+      message: `Group payment ${amountBase} ${base} exceeds the group balance due ${summary.totalsBase.guestDue} ${base} — pay at most the due`,
+      due: summary.totalsBase.guestDue,
       currency: base
     });
     return;
@@ -1787,8 +1787,10 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   const skipped: Array<{ bookingNumber: string; currency: string; reason: string }> = [];
   for (const line of summary.bookings) {
     if (remaining <= 0.005) break;
-    if (line.balanceDue <= 0.005) continue;
-    const dueConv = sumInBaseCurrency(db, pid, [{ amount: line.balanceDue, currency: line.currency }]);
+    // Guest view: a booking whose due is already covered by pending
+    // payments owes nothing more — never allocate a new payment to it.
+    if (line.guestDue <= 0.005) continue;
+    const dueConv = sumInBaseCurrency(db, pid, [{ amount: line.guestDue, currency: line.currency }]);
     if (dueConv.unconvertedCurrencies.length > 0) {
       skipped.push({ bookingNumber: line.bookingNumber, currency: line.currency, reason: 'NO_FX_RATE' });
       continue;
@@ -1801,7 +1803,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
       continue;
     }
     let allocBooking = roundMoney(allocBase * rate);
-    if (allocBooking > line.balanceDue) allocBooking = roundMoney(line.balanceDue);
+    if (allocBooking > line.guestDue) allocBooking = roundMoney(line.guestDue);
     if (allocBooking <= 0.005) continue;
     plan.push({ line, allocBase, allocBooking });
     remaining = roundMoney(remaining - allocBase);
@@ -1901,7 +1903,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
         currency: base,
         allocations,
         skipped,
-        dueAfter: after.totalsBase.due,
+        dueAfter: after.totalsBase.guestDue,
         pendingAfter: after.totalsBase.pending
       }
     };
@@ -2719,22 +2721,34 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // Balance still owed per booking, cached per booking_id so a booking
   // with several stays is summarised once. Approved payments only, via
   // the same summary the Reservations page and /dashboard use — pending
-  // payments never reduce a due balance.
-  const balanceCache = new Map<number, number>();
-  const balanceDueFor = (bookingId: number): number => {
-    const hit = balanceCache.get(bookingId);
-    if (hit !== undefined) return hit;
-    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
-    balanceCache.set(bookingId, due);
-    return due;
+  // payments never reduce the OFFICIAL due balance (balance_due). The
+  // guest view travels alongside it: guest_due (pending counts as paid
+  // on the guest's account), pending_amount (the pending total) and
+  // pending_covered_due (how much of the official due it covers), so
+  // the board can show "معلّق بانتظار التأكيد" instead of "غير مدفوع".
+  const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
+  const finFor = (bookingId: number) => {
+    const hit = finCache.get(bookingId);
+    if (hit) return hit;
+    const fin = getBookingFinancialSummary(db, bookingId);
+    const v = {
+      balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+      guestDue: Math.max(0, roundMoney(fin.guestDue)),
+      pendingAmount: roundMoney(fin.pendingApprovalAmount),
+      pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+    };
+    finCache.set(bookingId, v);
+    return v;
   };
+  const balanceDueFor = (bookingId: number): number => finFor(bookingId).balanceDue;
   // Attach balance_due (booking currency) to every stay row. The
   // booking_currency column is internal — stripped from the payload.
   const withBalance = (rows: any[]) =>
     rows.map((row) => {
       const { booking_currency, ...rest } = row as Record<string, unknown>;
       const currency = String((booking_currency as string) || baseCurrency);
-      return { ...rest, balance_due: balanceDueFor(Number((row as Record<string, unknown>).booking_id)), balance_currency: currency };
+      const fin = finFor(Number((row as Record<string, unknown>).booking_id));
+      return { ...rest, balance_due: fin.balanceDue, guest_due: fin.guestDue, pending_amount: fin.pendingAmount, pending_covered_due: fin.pendingCoveredDue, balance_currency: currency };
     });
 
   const arrivals = db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
@@ -2750,6 +2764,11 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // Checked out in the last 30 days, still owing money. Oldest
   // check-out first, max 20 — the balance filter runs in JS because the
   // due comes from getBookingFinancialSummary, not from a column.
+  // Inclusion stays on the OFFICIAL balance due: money covered only by
+  // pending payments is still unconfirmed, so the manager still needs
+  // the follow-up — but each item now also carries guest_due /
+  // pending_amount / pending_covered_due, so the UI shows "معلّق
+  // بانتظار التأكيد" instead of "غير مدفوع" when the guest owes nothing.
   const checkedOutWithBalance: Array<{
     booking_id: number;
     booking_number: string;
@@ -2757,6 +2776,9 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     room_number: string;
     check_out_date: string;
     balance_due: number;
+    guest_due: number;
+    pending_amount: number;
+    pending_covered_due: number;
     currency: string;
   }> = [];
   {
@@ -2766,15 +2788,18 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
       )
       .all(pid, thirtyDaysAgo, today) as any[];
     for (const row of checkedOutRows) {
-      const due = balanceDueFor(Number(row.booking_id));
-      if (due <= 0) continue;
+      const fin = finFor(Number(row.booking_id));
+      if (fin.balanceDue <= 0) continue;
       checkedOutWithBalance.push({
         booking_id: Number(row.booking_id),
         booking_number: row.booking_number,
         guest_name: row.full_name_ar || row.full_name,
         room_number: row.room_number,
         check_out_date: row.check_out_date,
-        balance_due: due,
+        balance_due: fin.balanceDue,
+        guest_due: fin.guestDue,
+        pending_amount: fin.pendingAmount,
+        pending_covered_due: fin.pendingCoveredDue,
         currency: String(row.booking_currency || baseCurrency)
       });
       if (checkedOutWithBalance.length >= 20) break;
@@ -2883,7 +2908,11 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 
   // Receivables: what guests still owe, base currency, booking by
   // booking with the same summary as /dashboard (reuses the per-booking
-  // balance cache built for the stay rows above).
+  // balance cache built for the stay rows above). OFFICIAL (approved-
+  // only) receivable: pending-covered money is still unconfirmed, so it
+  // stays here; the pending total is reported separately as
+  // pendingAmount/pendingCount above, and the guest view per stay is
+  // guest_due on the stay rows.
   const receivablesItems: Array<{ amount: number; currency: string }> = (
     db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>
   ).map((b) => ({ amount: balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }));
@@ -3085,6 +3114,7 @@ pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.op
     baseCurrency: result.baseCurrency,
     rows: result.rows,
     overdueRows: result.overdueRows,
+    pendingRows: result.pendingRows,
     dueTodayCount: result.monitor.dueTodayCount,
     overdueCount: result.monitor.overdueCount,
     expectedTodayBase: result.monitor.expectedToday,
@@ -3110,6 +3140,7 @@ pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.
     canSeeMonitor,
     rows: result.rows,
     overdueRows: result.overdueRows,
+    pendingRows: result.pendingRows,
     followUpRows: result.followUpRows,
     monitor: result.monitor,
     frequency: result.frequency,
