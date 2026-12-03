@@ -5,7 +5,7 @@ import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
-  canAdvancesRequest, canAdvancesDisburse, canHrView, ADV_STATUS_AR, ADV_STATUS_CLS,
+  canAdvancesRequest, canAdvancesDisburse, canHrView, isManagerRole, ADV_STATUS_AR, ADV_STATUS_CLS,
   type Advance, type AdvanceRecovery, type Employee
 } from '../lib/hr';
 import {
@@ -25,6 +25,9 @@ export const HrAdvancesPage: React.FC<{
   const canView = canHrView(perms);
   const canRequest = canAdvancesRequest(perms);
   const canDisburse = canAdvancesDisburse(perms);
+  // Cancel is manager-only on the server (hr.advances.disburse +
+  // HOTEL_MANAGER/SYSTEM_ADMIN) — disburse permission alone is not enough.
+  const canCancel = canDisburse && isManagerRole(user);
   const [advances, setAdvances] = useState<Advance[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
@@ -160,7 +163,7 @@ export const HrAdvancesPage: React.FC<{
               {canDisburse && (a.status === 'DISBURSED' || a.status === 'RECOVERING') && a.remaining > 0 && (
                 <button onClick={() => setSettle(a)} className={btnNavy}>{ar ? 'تسوية مبكرة' : 'Settle early'}</button>
               )}
-              {canDisburse && a.status === 'APPROVED' && (
+              {canCancel && a.status === 'APPROVED' && (
                 <button onClick={() => cancelAdvance(a)} className={btnDanger}>{ar ? 'إلغاء' : 'Cancel'}</button>
               )}
             </div>
@@ -381,7 +384,9 @@ function AdvanceDetailModal({ lang, currency, advance, onClose }: {
           <div className="space-y-1">
             {recoveries.map((r) => (
               <div key={r.id} className="p-2 rounded-lg border text-xs flex justify-between">
-                <span>{r.payroll_voucher || ''} {r.period_month ? `• ${r.period_month}` : ''}</span>
+                {/* Recovery rows are raw DB rows: payroll_run_id only, no
+                voucher/period — show the run id so the row is not blank. */}
+                <span>{r.payroll_voucher || (r.payroll_run_id ? `${ar ? 'مسير' : 'Run'} #${r.payroll_run_id}` : '')} {r.period_month ? `• ${r.period_month}` : ''}</span>
                 <b>{fmtMoney(r.amount, currency)}</b>
               </div>
             ))}
