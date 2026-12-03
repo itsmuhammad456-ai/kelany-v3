@@ -41,6 +41,11 @@ export default defineConfig({
         ]
       },
       workbox: {
+        // Bundle is 2.86 MB after the 027–037 tracks (OCR/Tesseract + HR +
+        // Channels + Assistant); the Workbox default precache cap is 2 MiB,
+        // which fails generateServiceWorker. 4 MiB is the standard raise;
+        // proper code-splitting (manualChunks) is a separate later track.
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
         // Never cache mutating API calls or serve stale financial data as fresh
         runtimeCaching: [
