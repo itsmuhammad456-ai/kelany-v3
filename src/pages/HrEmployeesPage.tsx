@@ -6,22 +6,13 @@ import { fmtMoney } from '../i18n';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import { PrintModal } from '../components/PrintModal';
 import {
-  canEmployeesManage, canHrView, parseAllowances, salaryHidden, moneyOrHidden,
-  EMP_STATUS_AR, type Employee, type Allowance, type MonthDay, type Advance, type PayrollLine
+  canEmployeesManage, canHrView, parseAllowances, salaryHidden, moneyOrHidden, normalizeMonthDay,
+  EMP_STATUS_AR, type Employee, type Allowance, type MonthDay, type EmployeeDetail
 } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
-
-interface EmployeeDetail {
-  employee: Employee;
-  attendance?: MonthDay[];
-  advances?: Advance[];
-  payroll?: PayrollLine[];
-  points?: { total: number; breakdown?: Record<string, number> };
-  buffet?: { balance: number; total?: number; paid?: number };
-}
 
 const DEPARTMENTS = ['الاستقبال', 'النظافة', 'المطعم والبوفيه', 'الصيانة', 'المغسلة', 'الرحلات', 'المحاسبة', 'الإدارة', 'المخزن', 'أخرى'];
 
@@ -238,6 +229,7 @@ export const HrEmployeesPage: React.FC<{
       {formOpen && (
         <EmployeeFormModal
           lang={lang} currency={cur} editing={editing} users={users} saving={saving}
+          linkedUserIds={new Set(employees.filter((x) => x.user_id && x.id !== editing?.id).map((x) => x.user_id!))}
           onClose={() => setFormOpen(false)}
           onSave={async (body) => {
             setSaving(true);
@@ -305,10 +297,10 @@ export const HrEmployeesPage: React.FC<{
 };
 
 // ===== Create / edit employee popup =====
-function EmployeeFormModal({ lang, currency, editing, users, saving, onClose, onSave }: {
+function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserIds, onClose, onSave }: {
   lang: Lang; currency: string; editing: Employee | null;
   users: Array<{ id: number; username: string; full_name: string; employee_id?: number | null }>;
-  saving: boolean; onClose: () => void;
+  saving: boolean; linkedUserIds: Set<number>; onClose: () => void;
   onSave: (body: Record<string, unknown>) => Promise<void>;
 }) {
   const ar = lang === 'ar';
@@ -325,8 +317,9 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, onClose, on
   const [effectiveFrom, setEffectiveFrom] = useState(editing?.salary_effective_from ? String(editing.salary_effective_from).slice(0, 10) : new Date().toISOString().slice(0, 10));
   const [defaultContainerId, setDefaultContainerId] = useState<number | null>(editing?.default_container_id ?? null);
   const [allowances, setAllowances] = useState<Allowance[]>(editing ? parseAllowances(editing) : []);
+  // GET /api/admin/users returns NO employee_id — the "already linked"
+  // set comes from the employees list itself (passed in as a prop).
   const [err, setErr] = useState('');
-  const linkedUserIds = new Set(users.filter((u) => u.employee_id && u.employee_id !== editing?.id).map((u) => u.id));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -432,8 +425,12 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    apiFetch<EmployeeDetail>(`/api/hr/employees/${employee.id}`)
-      .then((d) => { if (alive) { setDetail(d); setMonthDays(d.attendance || []); } })
+    // Real shape: { employee: detail } where detail IS the employee row
+    // plus { user, buffetBalance: { total, paid, remaining }, pointsTotal,
+    // openAdvances, advances, salaryHistory }. No attendance/payroll
+    // arrays — attendance comes from the month endpoint below.
+    apiFetch<{ employee: EmployeeDetail }>(`/api/hr/employees/${employee.id}`)
+      .then((d) => { if (alive) { setDetail(d.employee); loadMonth(month); } })
       .catch((e) => { if (alive) setErr(errMessage(e)); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
@@ -441,10 +438,22 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
 
   const loadMonth = async (m: string) => {
     try {
-      const r = await apiFetch<{ days: MonthDay[] }>(`/api/hr/attendance/month?employeeId=${employee.id}&month=${m}`);
-      setMonthDays(r.days || []);
+      const r = await apiFetch<{
+        attendance?: { days?: Array<Record<string, unknown>> };
+        days?: Array<Record<string, unknown>>;
+        events?: Array<{ event_date?: string; is_correction?: number }>;
+      }>(`/api/hr/attendance/month?employeeId=${employee.id}&month=${m}`);
+      const rawDays = r.attendance?.days || r.days || [];
+      const correctedDates = new Set(
+        (r.events || []).filter((e) => e.is_correction).map((e) => String(e.event_date || '').slice(0, 10))
+      );
+      setMonthDays(rawDays.map((d) => {
+        const md = normalizeMonthDay(d);
+        if (correctedDates.has(md.date)) md.is_correction = true;
+        return md;
+      }));
     } catch {
-      // keep the detail's attendance as fallback
+      // keep the previous month's days on failure
     }
   };
   useEffect(() => { if (detail) loadMonth(month); }, [month]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -464,8 +473,8 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
         <Chip cls={employee.employment_status === 'TERMINATED' ? 'bg-slate-100 text-slate-500 border-slate-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}>
           {EMP_STATUS_AR[employee.employment_status || 'ACTIVE'] || 'نشط'}
         </Chip>
-        {employee.user_id
-          ? <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold flex items-center gap-1"><Link2 className="w-3 h-3" />{ar ? 'مرتبط بحساب' : 'Linked'}: {employee.username || employee.user_name || ''}</span>
+        {employee.user_id || detail?.user
+          ? <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold flex items-center gap-1"><Link2 className="w-3 h-3" />{ar ? 'مرتبط بحساب' : 'Linked'}: {detail?.user?.username || employee.username || employee.user_name || ''}</span>
           : <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">{ar ? 'بدون حساب دخول' : 'No login account'}</span>}
         {canManage && (
           <button onClick={() => onIssueQr(employee)} className={btnGhost + ' flex items-center gap-1 ms-auto'}><QrCode className="w-3.5 h-3.5" />{ar ? 'إصدار QR' : 'Issue QR'}</button>
@@ -482,11 +491,11 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
         </div>
         <div className="rounded-lg border p-2">
           <div className="text-slate-500">{ar ? 'رصيد البوفيه' : 'Buffet balance'}</div>
-          <div className="font-black">{detail?.buffet ? fmtMoney(detail.buffet.balance, currency) : '—'}</div>
+          <div className="font-black">{detail?.buffetBalance ? fmtMoney(detail.buffetBalance.remaining, currency) : '—'}</div>
         </div>
         <div className="rounded-lg border p-2">
           <div className="text-slate-500">{ar ? 'نقاط النظافة' : 'Points'}</div>
-          <div className="font-black">{detail?.points ? detail.points.total : (employee.points_total ?? '—')}</div>
+          <div className="font-black">{detail?.pointsTotal ?? (employee.points_total ?? '—')}</div>
         </div>
       </div>
       <div className="flex gap-1.5 flex-wrap">
@@ -529,31 +538,31 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
           )}
           {tab === 'pay' && (
             <div className="space-y-1.5">
-              {(detail?.payroll || []).length === 0 && <div className="text-xs text-slate-500">{ar ? 'لا توجد رواتب مسجلة لهذا الموظف بعد.' : 'No payroll records for this employee yet.'}</div>}
-              {(detail?.payroll || []).map((p) => (
-                <div key={p.id} className="p-2 rounded-lg border text-xs flex items-center justify-between gap-2">
-                  <div><span className="font-bold">{p.period_month || ''}</span> {p.payslip_number ? <span className="font-mono text-slate-500">{p.payslip_number}</span> : ''}</div>
-                  <div className="font-black">{salaryHidden(p.net_salary) ? (ar ? 'الصافي مخفي' : 'Net hidden') : fmtMoney(p.net_salary, currency)}</div>
+              {/* The detail endpoint carries salary history, not run
+              lines — run history lives on /hr/payroll. For a caller
+              who cannot see salaries the server deletes salaryHistory. */}
+              {(detail?.salaryHistory || []).length === 0 && !salaryHidden(employee.base_salary) && <div className="text-xs text-slate-500">{ar ? 'لا يوجد سجل رواتب لهذا الموظف بعد.' : 'No salary history for this employee yet.'}</div>}
+              {salaryHidden(employee.base_salary) && <div className="text-xs text-slate-500">{ar ? 'سجل الرواتب مخفي عنك — التعديل بصلاحية إدارة الموظفين أو إعداد الرواتب.' : 'Salary history is hidden from you — editing needs employee-management or payroll-preparation permission.'}</div>}
+              {(detail?.salaryHistory || []).map((h) => (
+                <div key={h.id} className="p-2 rounded-lg border text-xs flex items-center justify-between gap-2">
+                  <div><span className="font-bold">{ar ? 'سارٍ من' : 'Effective'} {String(h.effective_from || '').slice(0, 10)}</span></div>
+                  <div className="font-black">{fmtMoney(h.base_salary, currency)}</div>
                 </div>
               ))}
+              <p className="text-[11px] text-slate-500">{ar ? 'سطور مسير الشهر (إجمالي/صافي/بوفيه/سلف) في صفحة مسير الرواتب.' : 'Monthly run lines (gross/net/buffet/advance) live on the payroll runs page.'}</p>
             </div>
           )}
           {tab === 'points' && (
             <div className="space-y-2 text-xs">
-              <div className="font-extrabold">{ar ? 'إجمالي النقاط:' : 'Total points:'} {detail?.points ? detail.points.total : (employee.points_total ?? '—')}</div>
-              {detail?.points?.breakdown && (
-                <div className="text-slate-600 dark:text-slate-300">
-                  {Object.entries(detail.points.breakdown).map(([k, v]) => `${k}: ${v > 0 ? '+' : ''}${v}`).join(' • ')}
-                </div>
-              )}
-              <p className="text-[11px] text-slate-500">{ar ? 'النقاط تقدير فقط — لا تدخل في الراتب حتى يطلب المدير ربطها بمكافأة.' : 'Points are recognition only — they do not enter salary until the manager asks to link them to a bonus.'}</p>
+              <div className="font-extrabold">{ar ? 'إجمالي النقاط:' : 'Total points:'} {detail?.pointsTotal ?? (employee.points_total ?? '—')}</div>
+              <p className="text-[11px] text-slate-500">{ar ? 'النقاط تقدير فقط — لا تدخل في الراتب حتى يطلب المدير ربطها بمكافأة. التفصيل حسب النوع في ترتيب النقاط (النظافة ← ترتيب النقاط).' : 'Points are recognition only — they do not enter salary until the manager asks to link them to a bonus. Breakdown by type is in the points ranking (Housekeeping → Points ranking).'}</p>
             </div>
           )}
           {tab === 'buffet' && (
             <div className="space-y-2 text-xs">
-              <div className="flex justify-between"><span>{ar ? 'رصيد البوفيه المستحق (على الحساب)' : 'Buffet balance due (on account)'}</span><b>{detail?.buffet ? fmtMoney(detail.buffet.balance, currency) : '—'}</b></div>
-              {detail?.buffet?.total != null && <div className="flex justify-between"><span>{ar ? 'إجمالي طلبات الموظف' : 'Total staff orders'}</span><b>{fmtMoney(detail.buffet.total, currency)}</b></div>}
-              {detail?.buffet?.paid != null && <div className="flex justify-between"><span>{ar ? 'مسدد' : 'Paid'}</span><b>{fmtMoney(detail.buffet.paid, currency)}</b></div>}
+              <div className="flex justify-between"><span>{ar ? 'رصيد البوفيه المستحق (على الحساب)' : 'Buffet balance due (on account)'}</span><b>{detail?.buffetBalance ? fmtMoney(detail.buffetBalance.remaining, currency) : '—'}</b></div>
+              {detail?.buffetBalance?.total != null && <div className="flex justify-between"><span>{ar ? 'إجمالي طلبات الموظف' : 'Total staff orders'}</span><b>{fmtMoney(detail.buffetBalance.total, currency)}</b></div>}
+              {detail?.buffetBalance?.paid != null && <div className="flex justify-between"><span>{ar ? 'مسدد' : 'Paid'}</span><b>{fmtMoney(detail.buffetBalance.paid, currency)}</b></div>}
               <p className="text-[11px] text-slate-500">{ar ? 'رصيد البوفيه يظهر هنا كسطر مستقل دائماً — يُسوَّى نقداً أو يُخصم من الراتب في مسير الشهر، ولا يُدمج أبداً داخل رقم آخر.' : 'The buffet balance always shows here as its own line — settled in cash or deducted in the monthly payroll run, never merged into another figure.'}</p>
             </div>
           )}
