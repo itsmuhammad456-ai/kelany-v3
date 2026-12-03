@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ScanText } from 'lucide-react';
+import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
@@ -81,6 +81,10 @@ interface StayDraft {
   adults: number;
   children: number;
   nightlyRateOverride?: number;
+  /** Explicit half-day TOTAL for the stay (reference model: half-day is
+   * an independent adjustable line, default = half the nightly rate per
+   * slot). Sent as halfDayAmountOverride; the server applies it. */
+  halfDayOverride?: { before?: number; after?: number };
   guestIds: number[];
 }
 
@@ -106,6 +110,21 @@ interface BookingWizardModalProps {
 
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 
+/** One collapsible section (closed by default): secondary options stay
+ * reachable but never crowd the receptionist's main flow. */
+const Collapsible: React.FC<{ title: string; summary?: string; children: React.ReactNode }> = ({ title, summary, children }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-xl border border-slate-200 dark:border-slate-700">
+      <button type="button" onClick={() => setOpen(o => !o)} className="w-full px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+        <span className="font-bold text-start">{title}{summary && <span className="block text-[11px] font-normal text-slate-500">{summary}</span>}</span>
+        <ChevronDown className={`w-4 h-4 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && <div className="px-3 pb-3 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">{children}</div>}
+    </div>
+  );
+};
+
 export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, user, onClose, onCreated
 }) => {
@@ -119,6 +138,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   }, [open, user]);
   const effectiveUser = user || meUser;
   const canScanId = !!effectiveUser?.permissions.includes('ocr.scan');
+  const canDiscount = !effectiveUser || effectiveUser.permissions.includes('reservations.discount');
+  /** System Admin applies a rate cut immediately (audited, by name);
+   * everyone else sends a pending approval request. Unknown user =
+   * non-admin (safe default; the server is the real gate). */
+  const isSystemAdmin = effectiveUser?.roleCode === 'SYSTEM_ADMIN';
   const todayStr = new Date().toISOString().slice(0, 10);
   const tomorrowStr = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
 
@@ -205,6 +229,17 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [suitePreview, setSuitePreview] = useState<PricingPreview | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  /** Booking created at the standard rate with a pending RATE_OVERRIDE
+      request (§4.4): show the APR numbers instead of closing silently. */
+  const [createdApproval, setCreatedApproval] = useState<{ bookingId: number; numbers: string[]; message: string } | null>(null);
+  /** Standard nightly rate per room, captured from the server preview
+   * while no override is typed (rate plan / channel / FX included, in
+   * the booking currency) — the reference the cut is measured against. */
+  const [standardNightly, setStandardNightly] = useState<Record<number, number>>({});
+  /** Typed "إجمالي الليالي" per room (the two-way field). */
+  const [roomTotalInput, setRoomTotalInput] = useState<Record<number, string>>({});
+  /** Reason for a rate / half-day cut (mandatory for non-admins). */
+  const [rateReason, setRateReason] = useState('');
 
   useEffect(() => {
     if (open) {
@@ -242,6 +277,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setPreviews({});
       setSuitePreview(null);
       setError('');
+      setCreatedApproval(null);
+      setStandardNightly({});
+      setRoomTotalInput({});
+      setRateReason('');
       setGroupId(initialGroupId ?? null);
       setCurrency(baseCurrency);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
@@ -266,6 +305,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           checkInDate: s.checkInDate,
           checkOutDate: s.checkOutDate,
           nightlyRateOverride: s.nightlyRateOverride,
+          halfDayAmountOverride: halfDayOverrideTotal(s),
           taxExempt: !applyTax,
           halfDayMode,
           // Quote in the booking currency — the server converts the
@@ -273,7 +313,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           currency
         })
       })
-        .then(p => setPreviews(prev => ({ ...prev, [s.roomId]: p })))
+        .then(p => {
+          setPreviews(prev => ({ ...prev, [s.roomId]: p }));
+          // No override typed: this preview IS the standard rate.
+          if (s.nightlyRateOverride === undefined) {
+            setStandardNightly(prev => (prev[s.roomId] === p.nightlyRate ? prev : { ...prev, [s.roomId]: p.nightlyRate }));
+          }
+        })
         .catch(() => {});
     });
   }, [open, stays, ratePlanId, applyTax, halfDayMode, suiteMode, suiteId, currency]);
@@ -484,15 +530,112 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const discountAmt = discountType === 'PERCENT' ? Math.round((grossTotal * discountValue) / 100 * 100) / 100 : discountType === 'FIXED' ? discountValue : 0;
   const netTotal = Math.max(0, Math.round((grossTotal - discountAmt) * 100) / 100);
 
+  // ---- Nightly ↔ total (two-way) + half-day + per-day table ----
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const addDaysISO = (iso: string, n: number) => {
+    const dt = new Date(`${iso}T00:00:00`);
+    dt.setDate(dt.getDate() + n);
+    return dt.toISOString().slice(0, 10);
+  };
+  const stayNights = (s: StayDraft) =>
+    Math.max(0, Math.round((new Date(s.checkOutDate).getTime() - new Date(s.checkInDate).getTime()) / 86400000));
+  /** Standard rate for the stay: server preview (no override) first,
+   * else the catalogue base when the booking is in base currency. */
+  const stayStandard = (s: StayDraft): number | null => {
+    if (standardNightly[s.roomId] !== undefined) return standardNightly[s.roomId];
+    if (currency === baseCurrency) {
+      const room = availRooms.find(r => r.id === s.roomId);
+      if (room) return room.base_rate;
+    }
+    return null;
+  };
+  const effectiveNightly = (s: StayDraft): number => {
+    if (s.nightlyRateOverride !== undefined) return s.nightlyRateOverride;
+    return previews[s.roomId]?.nightlyRate ?? stayStandard(s) ?? 0;
+  };
+  const stayIsCut = (s: StayDraft): boolean => {
+    if (isWholeSuite) return false;
+    const base = stayStandard(s);
+    return base != null && effectiveNightly(s) < base - 0.005;
+  };
+  const anyCut = stays.some(stayIsCut);
+  const hdSlots = halfDayMode === 'BOTH' ? 2 : halfDayMode === 'NONE' ? 0 : 1;
+  const halfDayDefaultPerSlot = (s: StayDraft): number =>
+    hdSlots > 0 ? round2((previews[s.roomId]?.halfDayAmount || 0) / hdSlots) : 0;
+  /** Explicit half-day TOTAL for the stay (sum of the enabled slots),
+   * or undefined when untouched — the server then uses its default. */
+  const halfDayOverrideTotal = (s: StayDraft): number | undefined => {
+    if (!s.halfDayOverride || hdSlots === 0 || isWholeSuite) return undefined;
+    const def = halfDayDefaultPerSlot(s);
+    const before = halfDayMode === 'BEFORE' || halfDayMode === 'BOTH' ? (s.halfDayOverride.before ?? def) : 0;
+    const after = halfDayMode === 'AFTER' || halfDayMode === 'BOTH' ? (s.halfDayOverride.after ?? def) : 0;
+    return round2(before + after);
+  };
+  const anyHalfDayCut = stays.some(s => {
+    const ov = halfDayOverrideTotal(s);
+    const defTotal = previews[s.roomId]?.halfDayAmount || 0;
+    return ov !== undefined && ov < defTotal - 0.005;
+  });
+  /** A cut of any kind needs a reason from a non-admin. */
+  const needsRateReason = anyCut || anyHalfDayCut;
+  const setNightly = (roomId: number, value: number) => {
+    const s = stays.find(x => x.roomId === roomId);
+    if (!s) return;
+    const v = round2(Math.max(0, value));
+    updateStay(roomId, { nightlyRateOverride: v });
+    setRoomTotalInput(prev => ({ ...prev, [roomId]: String(round2(v * stayNights(s))) }));
+  };
+  const setStayTotal = (roomId: number, text: string) => {
+    const s = stays.find(x => x.roomId === roomId);
+    if (!s) return;
+    setRoomTotalInput(prev => ({ ...prev, [roomId]: text }));
+    const total = Number(text);
+    const n = stayNights(s);
+    if (Number.isFinite(total) && total >= 0 && n > 0) updateStay(roomId, { nightlyRateOverride: round2(total / n) });
+  };
+  const resetStayRate = (roomId: number) => {
+    updateStay(roomId, { nightlyRateOverride: undefined });
+    setRoomTotalInput(prev => { const next = { ...prev }; delete next[roomId]; return next; });
+  };
+  const setHalfDaySlot = (roomId: number, slot: 'before' | 'after', value: number) => {
+    const s = stays.find(x => x.roomId === roomId);
+    if (!s) return;
+    updateStay(roomId, { halfDayOverride: { ...(s.halfDayOverride || {}), [slot]: round2(Math.max(0, value)) } });
+  };
+  /** Day-by-day rows: one row per night in the union of the stays'
+   * ranges; the amount is the sum of the nightly rates covering it. */
+  const allDayDates: string[] = (() => {
+    if (stays.length === 0) return [];
+    const minIn = stays.map(s => s.checkInDate).sort()[0];
+    const maxOut = stays.map(s => s.checkOutDate).sort().reverse()[0];
+    const rows: string[] = [];
+    let d = minIn;
+    while (d < maxOut) { rows.push(d); d = addDaysISO(d, 1); }
+    return rows;
+  })();
+  const visibleDayRows = allDayDates.slice(0, 12);
+  const hiddenDayCount = allDayDates.length - visibleDayRows.length;
+  const dayAmount = (date: string) =>
+    round2(stays.reduce((acc, s) => acc + (s.checkInDate <= date && date < s.checkOutDate ? effectiveNightly(s) : 0), 0));
+
   const handleConfirm = async () => {
     if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
     if (depositExpected < 0) { setError(ar ? 'العربون لا يمكن أن يكون سالباً' : 'Deposit cannot be negative'); return; }
     if (depositExpected > netTotal) { setError(ar ? `العربون (${fmtMoney(depositExpected, baseCurrency)}) لا يمكن أن يتجاوز الإجمالي (${fmtMoney(netTotal, baseCurrency)})` : `Deposit (${fmtMoney(depositExpected, baseCurrency)}) cannot exceed the total (${fmtMoney(netTotal, baseCurrency)})`); return; }
+    if (needsRateReason && !isSystemAdmin && !rateReason.trim()) {
+      setError(ar ? 'سبب خفض السعر إجباري — اكتبه أسفل سعر الليلة قبل التأكيد' : 'A reason for the rate cut is required — write it under the nightly rate before confirming');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
-      const res = await apiFetch<{ bookingId: number }>('/api/reservations/bookings', {
+      const res = await apiFetch<{
+        bookingId: number;
+        approvalRequired?: boolean;
+        rateApprovals?: Array<{ approvalRequestNumber?: string }>;
+        message?: string;
+      }>('/api/reservations/bookings', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -517,6 +660,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           payLaterNote: payLater ? payLaterNote.trim() : '',
           suiteId,
           suiteMode,
+          reason: rateReason.trim() || undefined,
           stays: stays.map(s => ({
             roomId: s.roomId,
             checkInDate: s.checkInDate,
@@ -525,10 +669,35 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             adults: s.adults,
             children: s.children,
             nightlyRateOverride: s.nightlyRateOverride,
+            halfDayAmountOverride: halfDayOverrideTotal(s),
             guestIds: s.guestIds
           }))
         })
       });
+      if (res.approvalRequired) {
+        setCreatedApproval({
+          bookingId: res.bookingId,
+          numbers: (res.rateApprovals || []).map(a => a.approvalRequestNumber || '').filter(Boolean),
+          message: res.message || (ar
+            ? 'تم إنشاء الحجز بالسعر الأساسي، وطُلب خفض السعر بانتظار اعتماد المدير.'
+            : 'The booking was created at the standard rate; a rate-reduction request awaits manager approval.')
+        });
+        return;
+      }
+      if (needsRateReason && !isSystemAdmin) {
+        // Defensive: a cut was sent but the server did not confirm an
+        // approval request (§4.4 gate lives on POST /bookings). Do not
+        // close silently — show the panel so the desk checks the
+        // Approvals Center before treating the cut rate as in force.
+        setCreatedApproval({
+          bookingId: res.bookingId,
+          numbers: [],
+          message: ar
+            ? 'تم إنشاء الحجز. لم يرد من الخادم تأكيد بأن خفض السعر أُرسل للاعتماد — راجع مركز الاعتماد وتأكد من وجود الطلب قبل اعتبار السعر المخفّض ساريًا.'
+            : 'Booking created. The server did not confirm that the rate cut was sent for approval — check the Approvals Center to confirm the request exists before treating the reduced rate as in force.'
+        });
+        return;
+      }
       onCreated(res.bookingId);
       onClose();
     } catch (e: unknown) {
@@ -550,9 +719,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[96vh] flex flex-col shadow-2xl">
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div>
             <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{ar ? 'إنشاء حجز جديد' : 'Create New Reservation'}</h3>
             <p className="text-xs text-slate-500">{ar ? 'التحقق من التوافر والأسعار يتم مباشرة عبر الخادم' : 'Availability and pricing verified live on server'}</p>
@@ -561,7 +730,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         </div>
 
         {/* 3-Step Stepper */}
-        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
+        <div className="px-5 py-2 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
           {stepsList.map((label, idx) => {
             const num = idx + 1;
             const active = step === num;
@@ -582,10 +751,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           })}
         </div>
 
-        {/* Pinned price summary — visible on every step once rooms are
-            picked, so the receptionist always sees the money while
-            choosing the guest, the discount and the deposit. */}
-        {stays.length > 0 && !datesStale && (
+        {/* Pinned price summary — visible on steps 1 and 3 once rooms are
+            picked, so the receptionist always sees the money. Hidden on
+            step 2: the body already shows the same remaining/total there,
+            and the bar costs 37px the no-scroll step-2 layout needs. */}
+        {stays.length > 0 && !datesStale && step !== 2 && (
           <div className="px-5 py-2 bg-blue-50/80 dark:bg-blue-900/20 border-b border-blue-100 dark:border-blue-900/40 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs">
             <span className="font-bold text-slate-700 dark:text-slate-200">
               {stays.length} {ar ? 'غرفة' : 'room(s)'} • {nights} {ar ? 'ليلة' : 'night(s)'}
@@ -615,8 +785,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           </div>
         )}
 
-        {/* Body */}
-        <div className="p-5 overflow-y-auto flex-1 space-y-4">
+        {/* Body — step 2 is a two-column grid on wide screens so the
+            whole step (guest + prices + payment + day schedule) fits
+            without scrolling at 1366×900 and 1920×1080; other steps
+            stay a single stacked column. */}
+        <div className={step === 2 ? 'p-3 overflow-y-auto flex-1 grid gap-2 lg:grid-cols-2 items-start' : 'p-5 overflow-y-auto flex-1 space-y-4'}>
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
@@ -807,28 +980,211 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 )}
               </div>
               <div>
-                <label className="label">{ar ? 'النزيل الرئيسي للحجز *' : 'Primary Guest *'}</label>
                 <div className="relative mb-2">
                   <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
                   <input type="text" value={guestSearch} onChange={e => searchGuests(e.target.value)} placeholder={ar ? 'ابحث بالاسم أو الهاتف أو الهوية...' : 'Search guest...'} className="input ps-9" />
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+                <div className="grid grid-cols-2 gap-2 max-h-[100px] overflow-y-auto">
                   {guests.map(g => (
                     <button key={g.id} type="button" onClick={() => setPrimaryGuestId(g.id)}
-                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : 'border-slate-200 dark:border-slate-700'}`}>
-                      <div className="font-bold">{g.full_name_ar || g.full_name}</div>
-                      <div className="text-[11px] text-slate-500">{g.guest_code} • {g.phone}</div>
+                      className={`p-2 rounded-xl border text-start cursor-pointer min-w-0 ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : 'border-slate-200 dark:border-slate-700'}`}>
+                      <div className="font-bold truncate">{g.full_name_ar || g.full_name}</div>
+                      <div className="text-[11px] text-slate-500 truncate">{g.guest_code} • {g.phone}</div>
                     </button>
                   ))}
                 </div>
               </div>
 
+            </div>
+          )}
+
+          {/* Step 2 (continued): Nightly rate & total per room — the
+              primary price controls. Everything else lives in the single
+              "خيارات إضافية" section below (nothing removed, only folded). */}
+          {step === 2 && stays.length > 0 && !datesStale && (
+            <div className="space-y-3 text-xs">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'سعر الليلة والإجمالي لكل غرفة' : 'Nightly rate & total per room'}</div>
+              {stays.map(s => {
+                const n = stayNights(s);
+                const std = stayStandard(s);
+                const eff = effectiveNightly(s);
+                const cut = stayIsCut(s);
+                const totalText = roomTotalInput[s.roomId] ?? String(round2(eff * n));
+                if (isWholeSuite) {
+                  const per = suitePreview?.perRoom?.find(pr => pr.roomId === s.roomId);
+                  return (
+                    <div key={s.roomId} className="p-3.5 rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50/50 dark:bg-violet-900/10 space-y-1">
+                      <div className="font-bold">#{s.roomNumber} — {s.roomTypeName}</div>
+                      <div className="text-slate-500">{ar ? `حصة السويت: ${fmtMoney(per?.nightlyRate ?? eff, currency)} / ليلة — سعر السويت يُحسب مرة واحدة على الإجمالي.` : `Suite share: ${fmtMoney(per?.nightlyRate ?? eff, currency)} / night — the suite is priced once on its total.`}</div>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={s.roomId} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm">#{s.roomNumber} — {s.roomTypeName}</span>
+                      <span className="text-slate-500">{n} {ar ? 'ليلة' : 'night(s)'} • {s.checkInDate} → {s.checkOutDate}</span>
+                    </div>
+                    {std != null && (
+                      <div className="text-[11px] text-slate-500">
+                        {ar ? 'السعر الأساسي:' : 'Standard rate:'} <strong className="text-slate-700 dark:text-slate-200">{fmtMoney(std, currency)}{ar ? ' /ليلة' : ' /night'}</strong>
+                        {eff !== std && (<span> • {ar ? 'سعر الحجز:' : 'Booking rate:'} <strong className="text-slate-700 dark:text-slate-200">{fmtMoney(eff, currency)}{ar ? ' /ليلة' : ' /night'}</strong></span>)}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="label">{ar ? `سعر الليلة (${currency})` : `Nightly rate (${currency})`}</label>
+                        <input type="number" step="0.01" min={0} value={eff} onChange={e => setNightly(s.roomId, Number(e.target.value))} className="input" />
+                      </div>
+                      <div>
+                        <label className="label">{ar ? `إجمالي الليالي (${currency})` : `Nights total (${currency})`}</label>
+                        <input type="number" step="0.01" min={0} value={totalText} onChange={e => setStayTotal(s.roomId, e.target.value)} className="input" />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500 flex items-center justify-between gap-2">
+                      <span>{ar ? 'عدّل سعر الليلة أو الإجمالي — الآخر يتحدث تلقائيًا' : 'Edit the nightly rate or the total — the other updates automatically'}</span>
+                      {s.nightlyRateOverride !== undefined && (
+                        <button type="button" onClick={() => resetStayRate(s.roomId)} className="text-[11px] text-blue-600 font-semibold cursor-pointer shrink-0">
+                          {ar ? 'إعادة للسعر الأساسي' : 'Reset to standard rate'}
+                        </button>
+                      )}
+                    </p>
+                    {cut && std != null && (
+                      <div className="px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
+                        {ar
+                          ? `خصم ${fmtMoney(round2(std - eff), currency)} /ليلة (${Math.round(((std - eff) / std) * 100)}%) — ${isSystemAdmin ? 'سيُطبَّق فورًا ويُسجَّل باسمك.' : 'سيُرسل طلب اعتماد للمدير.'}`
+                          : `Cut of ${fmtMoney(round2(std - eff), currency)} /night (${Math.round(((std - eff) / std) * 100)}%) — ${isSystemAdmin ? 'applies immediately and is recorded under your name.' : 'will be sent to the manager for approval.'}`}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {/* Remaining — always visible under the prices. Nothing is
+                  paid yet before creation. */}
+              <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap gap-x-4 gap-y-1 font-semibold">
+                <span>{ar ? 'المتبقي:' : 'Remaining:'} <strong className="text-rose-600">{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong></span>
+                <span>{ar ? 'المدفوع الحالي:' : 'Paid so far:'} <strong>{fmtMoney(0, currency)}</strong></span>
+                <span>{ar ? 'العملة:' : 'Currency:'} <strong>{currency}</strong></span>
+              </div>
+              {needsRateReason && !isSystemAdmin && (
+                <div>
+                  <label className="label">{ar ? 'سبب خفض السعر *' : 'Reason for the rate cut *'}</label>
+                  <input type="text" value={rateReason} onChange={e => setRateReason(e.target.value)} className="input" placeholder={ar ? 'مثال: نزيل دائم — خصم تشجيعي بموافقة شفهية من المدير' : 'e.g. Regular guest — loyalty cut agreed with the manager'} />
+                </div>
+              )}
+              {needsRateReason && isSystemAdmin && (
+                <div className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">
+                  {ar ? 'أنت مدير النظام — الخفض سيُطبَّق فورًا ويُسجَّل في سجل التدقيق باسمك.' : 'You are the System Admin — the cut applies immediately and is recorded in the audit log under your name.'}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Step 2 (continued): Payment method + day-by-day table. The
+              table is computed from the schedule (034) and updates live
+              with the nightly rate / total / nights. Pre-creation every
+              day is "مستحق" — nothing is paid yet. */}
+          {step === 2 && stays.length > 0 && !datesStale && (
+            <div className="space-y-3 text-xs">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'طريقة الدفع' : 'Payment method'}</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {([
+                  { v: 'FULL', ar: 'دفع كامل', en: 'Pay in full', hintAr: 'كل المبلغ دفعة واحدة', hintEn: 'Everything in one payment' },
+                  { v: 'DEPOSIT_BALANCE', ar: 'عربون + باقي', en: 'Deposit + balance', hintAr: 'عربون الآن والباقي عند المغادرة', hintEn: 'Deposit now, balance at checkout' },
+                  { v: 'PER_DAY', ar: 'دفع يومي', en: 'Pay per day', hintAr: 'قسط كل ليلة يُستحق كل صباح', hintEn: 'One night due each morning' }
+                ] as const).map((o) => (
+                  <button
+                    key={o.v}
+                    type="button"
+                    onClick={() => setPaymentSchedule(o.v)}
+                    className={`px-2 py-1.5 rounded-xl border text-start cursor-pointer ${paymentSchedule === o.v ? 'border-[#c9a227] bg-amber-50 dark:bg-amber-950/30 ring-1 ring-[#c9a227]/40' : 'border-slate-200 dark:border-slate-700'}`}
+                  >
+                    <div className="font-bold">{ar ? o.ar : o.en}</div>
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
+                  <input type="number" step="0.01" value={depositExpected} onChange={e => setDepositExpected(Number(e.target.value))} className="input" />
+                  {depositPercent > 0 && depositExpected === 0 && (
+                    <button type="button" onClick={() => setDepositExpected(Math.round(netTotal * depositPercent) / 100)} className="text-[11px] text-amber-600 font-semibold mt-1">
+                      {ar ? `تطبيق عربون الفندق الافتراضي (${depositPercent}%)` : `Apply hotel default deposit (${depositPercent}%)`}
+                    </button>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500 pb-1">
+                  {paymentSchedule === 'FULL' && (ar ? `يُدفع كاملًا دفعة واحدة: ${fmtMoney(netTotal, currency)}` : `Pay in full: ${fmtMoney(netTotal, currency)}`)}
+                  {paymentSchedule === 'DEPOSIT_BALANCE' && (ar ? `عربون ${fmtMoney(depositExpected, currency)} الآن + باقي ${fmtMoney(Math.max(netTotal - depositExpected, 0), currency)} عند المغادرة` : `Deposit ${fmtMoney(depositExpected, currency)} now + balance ${fmtMoney(Math.max(netTotal - depositExpected, 0), currency)} at checkout`)}
+                  {paymentSchedule === 'PER_DAY' && (ar ? 'قسط كل ليلة يُستحق كل صباح' : 'One night due each morning')}
+                </div>
+              </div>
+              <div>
+                <div className="font-bold mb-1">{ar ? 'جدول الدفع يومًا بيوم' : 'Day-by-day payment schedule'} <span className="font-normal text-[11px] text-slate-500">{ar ? '— معاينة قبل الإنشاء' : '— preview before creation'}</span></div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                  <div className="grid grid-cols-3 bg-slate-50 dark:bg-slate-800/60 px-3 py-1.5 font-bold text-slate-600 dark:text-slate-300">
+                    <span>{ar ? 'التاريخ' : 'Date'}</span>
+                    <span>{ar ? 'المبلغ' : 'Amount'}</span>
+                    <span className="text-end">{ar ? 'الحالة' : 'Status'}</span>
+                  </div>
+                  {visibleDayRows.map(d => (
+                    <div key={d} className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
+                      <span>{d}</span>
+                      <span className="font-semibold">{fmtMoney(dayAmount(d), currency)}</span>
+                      <span className="text-end"><span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-bold text-[11px]">{ar ? 'مستحق' : 'Due'}</span></span>
+                    </div>
+                  ))}
+                  {hiddenDayCount > 0 && (
+                    <div className="px-3 py-2 border-t border-slate-100 dark:border-slate-800 text-slate-500">{ar ? `و ${hiddenDayCount} ليلة أخرى — بنفس النمط` : `And ${hiddenDayCount} more nights — same pattern`}</div>
+                  )}
+                  <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40">
+                    <span>{ar ? 'إجمالي الليالي' : 'Nights total'}</span>
+                    <span className="font-bold">{fmtMoney(roomsSubtotal, currency)}</span>
+                    <span />
+                  </div>
+                  {halfDayTotal > 0 && (
+                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
+                      <span className="text-violet-600 font-semibold">{ar ? 'نصف اليوم' : 'Half-day'}</span>
+                      <span className="text-violet-600 font-semibold">{fmtMoney(halfDayTotal, currency)}</span>
+                      <span />
+                    </div>
+                  )}
+                  {(taxTotal + serviceTotal + cityTaxTotal) > 0 && (
+                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
+                      <span>{ar ? 'ضريبة وخدمة' : 'Tax & service'}</span>
+                      <span>{fmtMoney(round2(taxTotal + serviceTotal + cityTaxTotal), currency)}</span>
+                      <span />
+                    </div>
+                  )}
+                  {discountAmt > 0 && (
+                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
+                      <span className="text-emerald-600">{ar ? 'الخصم' : 'Discount'}</span>
+                      <span className="text-emerald-600">−{fmtMoney(discountAmt, currency)}</span>
+                      <span />
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 font-bold">
+                    <span>{ar ? 'الصافي' : 'Net total'}</span>
+                    <span>{fmtMoney(netTotal, currency)}</span>
+                    <span />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Step 2 (continued): ONE "خيارات إضافية" section — every
+              secondary option, folded by default. Nothing was removed:
+              companions, currency, rate plan, source, group, discount,
+              half-day detail, corporate, notes, reminders, pay-later. */}
+          {step === 2 && (
+            <Collapsible title={ar ? 'خيارات إضافية' : 'More options'} summary={ar ? 'مرافقون • عملة • خطة سعر • خصم • نصف يوم • تذكير التحصيل • ضيف موثوق' : 'Companions • currency • rate plan • discount • half-day • reminders • pay later'}>
               {stays.length > 0 && (
-                <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <div className="font-bold">{ar ? 'تعيين مرافقين لكل غرفة (اختياري)' : 'Assign room guests (optional)'}</div>
+                <div className="space-y-2">
+                  <div className="font-bold text-xs">{ar ? 'تعيين مرافقين لكل غرفة (اختياري)' : 'Assign room guests (optional)'}</div>
                   {stays.map(s => (
                     <div key={s.roomId} className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700">
-                      <div className="font-semibold mb-1.5">#{s.roomNumber} ({s.roomTypeName})</div>
+                      <div className="font-semibold mb-1.5 text-xs">#{s.roomNumber} ({s.roomTypeName})</div>
                       <div className="flex flex-wrap gap-1.5">
                         {guests.slice(0, 12).map(g => {
                           const picked = s.guestIds.includes(g.id);
@@ -844,14 +1200,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   ))}
                 </div>
               )}
-            </div>
-          )}
-
-          {/* Step 2 (continued): Pricing, Currency & Discounts */}
-          {step === 2 && (
-            <div className="space-y-4 text-xs">
-              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100 pt-2 border-t border-slate-200 dark:border-slate-800">{ar ? 'الأسعار والخصم' : 'Pricing & Discount'}</div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'العملة' : 'Currency'}</label>
                   <select value={currency} onChange={e => setCurrency(e.target.value)} className="input">
@@ -883,7 +1232,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
               {/* Channel booking: shown only when the chosen source is a channel */}
               {selectedChannel && (
-                <div className="mt-1 rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5">
+                <div className="mt-1 rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5 text-xs">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 text-white px-2 py-0.5 text-xs font-bold">🌐 {ar ? selectedChannel.name_ar : selectedChannel.name_en}</span>
                     <span className="text-xs text-amber-800 dark:text-amber-200">{ar ? `عمولة القناة ${Math.round(selectedChannel.commission_rate * 100)}% — السعر يسعر بسعر القناة (وليس السعر المباشر)` : `Channel commission ${Math.round(selectedChannel.commission_rate * 100)}% — priced at the channel rate, not the direct rate`}</span>
@@ -907,27 +1256,19 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end text-xs">
                 <div>
                   <label className="label">{ar ? 'نوع الخصم' : 'Discount Type'}</label>
-                  <select value={discountType} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input">
+                  <select value={discountType} disabled={!canDiscount} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input disabled:opacity-50">
                     <option value="NONE">{ar ? 'بدون خصم' : 'None'}</option>
                     <option value="PERCENT">{ar ? 'نسبة مئوية %' : 'Percentage %'}</option>
                     <option value="FIXED">{ar ? 'مبلغ ثابت' : 'Fixed Amount'}</option>
                   </select>
+                  {!canDiscount && <p className="text-[11px] text-amber-600 font-semibold mt-1">{ar ? 'تغيير الخصم من صلاحيات المدير.' : 'Changing the discount is manager-only.'}</p>}
                 </div>
                 <div>
                   <label className="label">{ar ? 'قيمة الخصم' : 'Discount Value'}</label>
-                  <input type="number" step="0.01" disabled={discountType === 'NONE'} value={discountValue} onChange={e => setDiscountValue(Number(e.target.value))} className="input disabled:opacity-50" />
-                </div>
-                <div>
-                  <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
-                  <input type="number" step="0.01" value={depositExpected} onChange={e => setDepositExpected(Number(e.target.value))} className="input" />
-                  {depositPercent > 0 && depositExpected === 0 && (
-                    <button type="button" onClick={() => setDepositExpected(Math.round(netTotal * depositPercent) / 100)} className="text-[11px] text-amber-600 font-semibold mt-1">
-                      {ar ? `تطبيق عربون الفندق الافتراضي (${depositPercent}%)` : `Apply hotel default deposit (${depositPercent}%)`}
-                    </button>
-                  )}
+                  <input type="number" step="0.01" disabled={discountType === 'NONE' || !canDiscount} value={discountValue} onChange={e => setDiscountValue(Number(e.target.value))} className="input disabled:opacity-50" />
                 </div>
                 {(!taxRates || taxRates.taxEnabled || taxRates.serviceEnabled) && (
                 <label className="flex items-start gap-2 pb-2 cursor-pointer">
@@ -952,7 +1293,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Half-day: independent adjustable line (reference model).
+                  Default = none unless requested; each enabled slot has
+                  its own editable amount, default = half the nightly rate. */}
+              <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-900/20 p-3 space-y-2 text-xs">
+                <div className="font-bold text-amber-800 dark:text-amber-200">{ar ? 'نصف يوم (بند مستقل بسعر قابل للتعديل)' : 'Half-day (independent adjustable line)'}</div>
                 <div>
                   <label className="label">{ar ? 'نصف اليوم' : 'Half-day'}</label>
                   <select value={halfDayMode} onChange={e => setHalfDayMode(e.target.value as typeof halfDayMode)} className="input">
@@ -967,9 +1312,43 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                       : 'Priced as a percentage of the nightly rate per hotel policy, blocks the extra day on the calendar, and shows separately on the review and invoice.'}
                   </p>
                 </div>
+                {hdSlots > 0 && !isWholeSuite && stays.map(s => {
+                  const def = halfDayDefaultPerSlot(s);
+                  const ov = s.halfDayOverride || {};
+                  const curTotal = halfDayOverrideTotal(s);
+                  const defTotal = previews[s.roomId]?.halfDayAmount || 0;
+                  return (
+                    <div key={s.roomId} className="p-2.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-white/60 dark:bg-slate-900/40 space-y-2">
+                      <div className="font-semibold">#{s.roomNumber} — {ar ? `الافتراضي: نصف سعر الليلة = ${fmtMoney(def, currency)} / خانة` : `Default: half the nightly rate = ${fmtMoney(def, currency)} / slot`}</div>
+                      <div className="grid grid-cols-2 gap-3">
+                        {(halfDayMode === 'BEFORE' || halfDayMode === 'BOTH') && (
+                          <div>
+                            <label className="label">{ar ? 'قبل المغادرة (Before Checkout)' : 'Before checkout'}</label>
+                            <input type="number" step="0.01" min={0} value={ov.before ?? def} onChange={e => setHalfDaySlot(s.roomId, 'before', Number(e.target.value))} className="input" />
+                          </div>
+                        )}
+                        {(halfDayMode === 'AFTER' || halfDayMode === 'BOTH') && (
+                          <div>
+                            <label className="label">{ar ? 'بعد المغادرة (After Checkout)' : 'After checkout'}</label>
+                            <input type="number" step="0.01" min={0} value={ov.after ?? def} onChange={e => setHalfDaySlot(s.roomId, 'after', Number(e.target.value))} className="input" />
+                          </div>
+                        )}
+                      </div>
+                      {curTotal !== undefined && curTotal < defTotal - 0.005 && (
+                        <div className="text-amber-700 dark:text-amber-300 font-semibold">
+                          {ar ? `أقل من الافتراضي بفرق ${fmtMoney(round2(defTotal - curTotal), currency)} — ` : `Below the default by ${fmtMoney(round2(defTotal - curTotal), currency)} — `}
+                          {isSystemAdmin
+                            ? (ar ? 'سيُطبَّق فورًا ويُسجَّل في التدقيق باسمك.' : 'applies immediately and is recorded in the audit log under your name.')
+                            : (ar ? 'يحتاج اعتماد المدير — السبب إجباري في قسم السعر أعلاه.' : 'needs manager approval — a reason is required in the price section above.')}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {isWholeSuite && hdSlots > 0 && <p className="text-[11px] text-slate-500">{ar ? 'حجز سويت كامل — نصف اليوم يُحسب مرة واحدة على سعر السويت.' : 'Whole-suite booking — half-day is priced once on the suite rate.'}</p>}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'حساب شركة' : 'Corporate Account'}</label>
                   <select value={corpId ?? ''} onChange={e => setCorpId(e.target.value ? Number(e.target.value) : null)} className="input">
@@ -983,70 +1362,47 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
               </div>
 
-              {/* Payment schedule + reminder rhythm + trusted pay-later
-                  (migration 034). Per-day = one night's amount due each
-                  morning, reminded by the collections window. */}
-              <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3">
-                <div className="font-bold">{ar ? 'طريقة الدفع والتذكير' : 'Payment schedule & reminders'}</div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {([
-                    { v: 'FULL', ar: 'دفع كامل', en: 'Pay in full', hintAr: 'كل المبلغ دفعة واحدة', hintEn: 'Everything in one payment' },
-                    { v: 'DEPOSIT_BALANCE', ar: 'عربون + باقي', en: 'Deposit + balance', hintAr: 'عربون الآن والباقي عند المغادرة', hintEn: 'Deposit now, balance at checkout' },
-                    { v: 'PER_DAY', ar: 'دفع يومي', en: 'Pay per day', hintAr: 'قسط كل ليلة يُستحق كل صباح', hintEn: 'One night due each morning' }
-                  ] as const).map((o) => (
-                    <button
-                      key={o.v}
-                      type="button"
-                      onClick={() => setPaymentSchedule(o.v)}
-                      className={`p-2.5 rounded-xl border text-start cursor-pointer ${paymentSchedule === o.v ? 'border-[#c9a227] bg-amber-50 dark:bg-amber-950/30 ring-1 ring-[#c9a227]/40' : 'border-slate-200 dark:border-slate-700'}`}
-                    >
-                      <div className="font-bold">{ar ? o.ar : o.en}</div>
-                      <div className="text-[11px] text-slate-500">{ar ? o.hintAr : o.hintEn}</div>
-                    </button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-                  <div>
-                    <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        min={1}
-                        max={30}
-                        value={reminderIntervalDays}
-                        onChange={e => setReminderIntervalDays(Math.min(30, Math.max(1, Number(e.target.value) || 1)))}
-                        className="input w-20"
-                      />
-                      <span className="text-slate-500">{ar ? 'يوم' : 'day(s)'}</span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      {ar ? 'مثال: كل ٣ أيام — لن يُذكَّر بهذا الحجز يومياً.' : 'E.g. every 3 days — this booking is not nagged daily.'}
-                    </p>
-                  </div>
-                  <label className="flex items-start gap-2 cursor-pointer">
-                    <input type="checkbox" checked={payLater} onChange={e => setPayLater(e.target.checked)} className="mt-0.5" />
-                    <span>
-                      <span className="font-semibold block">{ar ? 'دفع آجل / ضيف موثوق' : 'Pay later / trusted guest'}</span>
-                      <span className="text-[11px] text-slate-500 block">
-                        {ar ? 'التذكير يصبح متابعة مدير فقط — والمبلغ المستحق يبقى ظاهراً وحقيقياً في كل مكان.' : 'Reminder becomes a manager follow-up only — the balance due stays real and visible everywhere.'}
-                      </span>
-                    </span>
-                  </label>
-                </div>
-                {payLater && (
-                  <div>
-                    <label className="label">{ar ? 'من سيدفع؟ (مثال: شركة — التاريخ غير معروف)' : 'Who will pay? (e.g. a company — date unknown)'}</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end text-xs">
+                <div>
+                  <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
+                  <div className="flex items-center gap-2">
                     <input
-                      type="text"
-                      value={payLaterNote}
-                      onChange={e => setPayLaterNote(e.target.value)}
-                      className="input"
-                      placeholder={ar ? 'شركة… / جهة… — التاريخ غير معروف بعد' : 'Company… / payer… — date unknown yet'}
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={reminderIntervalDays}
+                      onChange={e => setReminderIntervalDays(Math.min(30, Math.max(1, Number(e.target.value) || 1)))}
+                      className="input w-20"
                     />
+                    <span className="text-slate-500">{ar ? 'يوم' : 'day(s)'}</span>
                   </div>
-                )}
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {ar ? 'مثال: كل ٣ أيام — لن يُذكَّر بهذا الحجز يومياً.' : 'E.g. every 3 days — this booking is not nagged daily.'}
+                  </p>
+                </div>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input type="checkbox" checked={payLater} onChange={e => setPayLater(e.target.checked)} className="mt-0.5" />
+                  <span>
+                    <span className="font-semibold block">{ar ? 'دفع آجل / ضيف موثوق' : 'Pay later / trusted guest'}</span>
+                    <span className="text-[11px] text-slate-500 block">
+                      {ar ? 'التذكير يصبح متابعة مدير فقط — والمبلغ المستحق يبقى ظاهراً وحقيقياً في كل مكان.' : 'Reminder becomes a manager follow-up only — the balance due stays real and visible everywhere.'}
+                    </span>
+                  </span>
+                </label>
               </div>
-            </div>
+              {payLater && (
+                <div className="text-xs">
+                  <label className="label">{ar ? 'من سيدفع؟ (مثال: شركة — التاريخ غير معروف)' : 'Who will pay? (e.g. a company — date unknown)'}</label>
+                  <input
+                    type="text"
+                    value={payLaterNote}
+                    onChange={e => setPayLaterNote(e.target.value)}
+                    className="input"
+                    placeholder={ar ? 'شركة… / جهة… — التاريخ غير معروف بعد' : 'Company… / payer… — date unknown yet'}
+                  />
+                </div>
+              )}
+            </Collapsible>
           )}
 
           {/* Step 3: Review & Confirm */}
@@ -1101,12 +1457,42 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                       ? p.totalRoomAmount + (p.halfDayAmount || 0)
                       : null;
                   const roomHalfDay = suitePerRoom ? 0 : (p?.halfDayAmount || 0);
+                  // Standard rate of the room (catalogue, base currency)
+                  // vs the booking rate actually charged (booking currency).
+                  const catalogBase = suitePerRoom
+                    ? (availSuites.find(su => su.id === suiteChoice?.suiteId)?.whole_rate ?? null)
+                    : (availRooms.find(r => r.id === s.roomId)?.base_rate ?? null);
+                  const actualNightly = suitePerRoom ? suitePerRoom.nightlyRate : p?.nightlyRate;
+                  const sameCurrency = currency === baseCurrency;
+                  const hdOv = halfDayOverrideTotal(s);
                   return (
                     <div key={s.roomId} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-between">
                       <div>
                         <div className="font-bold">#{s.roomNumber} — {s.roomTypeName}</div>
                         <div className="text-slate-500">{s.checkInDate} → {s.checkOutDate} • {s.adults} {ar ? 'بالغ' : 'A'}, {s.children} {ar ? 'طفل' : 'C'}</div>
                         {suitePerRoom && <div className="text-slate-400 text-[11px]">{ar ? `حصة السويت: ${fmtMoney(suitePerRoom.nightlyRate, currency)} / ليلة${applyTax ? ' + ضريبة وخدمة' : ''}` : `Suite share: ${fmtMoney(suitePerRoom.nightlyRate, currency)} / night${applyTax ? ' + tax & service' : ''}`}</div>}
+                        {!suitePerRoom && catalogBase != null && actualNightly != null && (
+                          <div className="text-[11px] mt-1 space-y-0.5">
+                            <div className="text-slate-500">
+                              {ar ? 'سعر الغرفة الأساسي:' : 'Room standard rate:'}
+                              {' '}<strong className="text-slate-700 dark:text-slate-200">{fmtMoney(catalogBase, baseCurrency)}{ar ? ' /ليلة' : ' /night'}</strong>
+                              {' • '}{ar ? 'سعر الحجز:' : 'Booking rate:'}
+                              {' '}<strong className="text-slate-700 dark:text-slate-200">{fmtMoney(actualNightly, currency)}{ar ? ' /ليلة' : ' /night'}</strong>
+                            </div>
+                            {sameCurrency && actualNightly < catalogBase && (
+                              <div className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-bold inline-block">
+                                {ar
+                                  ? `أقل من السعر الأساسي بفرق ${fmtMoney(catalogBase - actualNightly, currency)} /ليلة — سيُنشأ الحجز بالسعر الأساسي ويُرسل طلب اعتماد للمدير.`
+                                  : `Below the standard rate by ${fmtMoney(catalogBase - actualNightly, currency)} /night — the booking is created at the standard rate and an approval request goes to the manager.`}
+                              </div>
+                            )}
+                            {hdOv !== undefined && p && (
+                              <div className="text-violet-600 font-semibold">
+                                {ar ? `نصف يوم معدَّل: ${fmtMoney(hdOv, currency)} (الافتراضي: ${fmtMoney(p.halfDayAmount || 0, currency)})` : `Adjusted half-day: ${fmtMoney(hdOv, currency)} (default: ${fmtMoney(p.halfDayAmount || 0, currency)})`}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="text-end font-bold">
                         {roomTotal !== null ? fmtMoney(roomTotal, currency) : '…'}
@@ -1120,8 +1506,26 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           )}
         </div>
 
+        {/* Rate-approval notice after creating at the standard rate (§4.4). */}
+        {createdApproval && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs space-y-1.5">
+            <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" /> {ar ? 'تم إنشاء الحجز — وطلب خفض السعر بانتظار اعتماد المدير' : 'Booking created — rate-reduction request awaiting manager approval'}</div>
+            <div>{createdApproval.message}</div>
+            {createdApproval.numbers.length > 0 && <div className="font-mono font-bold">{createdApproval.numbers.join(' • ')}</div>}
+            {createdApproval.numbers.length > 0 && <div>{ar ? 'السعر الظاهر في الحجز الآن هو السعر الأساسي — لن يتغيّر إلا بعد اعتماد المدير.' : 'The booking currently shows the standard rate — it changes only after the manager approves.'}</div>}
+            <div className="flex gap-2 pt-1">
+              <button onClick={() => { const id = createdApproval.bookingId; setCreatedApproval(null); onCreated(id); onClose(); }} className="px-3 py-2 rounded-lg bg-[#0d2a45] text-white font-bold">
+                {ar ? 'تم — فتح الحجز' : 'Done — open booking'}
+              </button>
+              <button onClick={() => { setCreatedApproval(null); onClose(); }} className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold">
+                {ar ? 'إغلاق' : 'Close'}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
+        <div className="px-5 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
           <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
             {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{fmtMoney(netTotal, currency)}</span>{halfDayTotal > 0 && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}</>}
           </div>
