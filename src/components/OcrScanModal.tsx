@@ -100,6 +100,16 @@ export interface OcrConfirmedGuest {
   /** Marriage certificate only: second person. */
   spouseFullName?: string;
   spouseIdNumber?: string;
+  /** Marriage certificate only: wife guest created/linked on approval. */
+  spouseGuestId?: number;
+  spouseDateOfBirth?: string;
+  spouseNationality?: string;
+  marriageDate?: string;
+  marriagePlace?: string;
+  certificateNumber?: string;
+  registrar?: string;
+  /** ID-back only: factory number (kept on the document record). */
+  factoryNumber?: string;
 }
 
 export interface OcrExistingDoc {
@@ -142,11 +152,19 @@ export interface ScanResponse {
   requiresHumanReview: boolean;
   extraction: {
     documentType: string;
+    /** Server template: EGY_ID_FRONT / EGY_ID_BACK / PASSPORT_MRZ / PASSPORT_VISUAL / GENERIC / MARRIAGE_CERT. */
+    template?: string;
     rawText: string;
     overallConfidence: number;
     fields: Record<string, OcrField>;
     /** WP-2 repairs, when the server reports them. */
     repairs?: Array<{ field: string; position?: number; from?: string; to?: string; note?: string }>;
+    /** Server warnings (marriage sanity checks, PDF417 note, …). */
+    warnings?: string[];
+    /** Marriage certificate blocks (husband/wife/marriage), when present. */
+    marriage?: { warnings?: string[] };
+    /** ID-back blocks (printed fields), when present. */
+    idBack?: { warnings?: string[] };
   };
   duplicateGuest: { id: number; guest_code: string; full_name_ar: string; full_name?: string; id_number: string } | null;
 }
@@ -306,9 +324,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [linkChoice, setLinkChoice] = useState<'link' | 'new'>('link');
   const [rejectReason, setRejectReason] = useState('');
   const [showReject, setShowReject] = useState(false);
+  // ID-back only: the back has no name/ID, so approval needs a guest to
+  // link to. When neither a duplicate match nor a guestId prop provides
+  // one, the reviewer picks the guest by name / national ID.
+  const [backLinkSearch, setBackLinkSearch] = useState('');
+  const [backLinkResults, setBackLinkResults] = useState<Array<{ id: number; full_name: string; full_name_ar: string; id_number: string }>>([]);
+  const [backLinkGuest, setBackLinkGuest] = useState<{ id: number; full_name: string; full_name_ar: string; id_number: string } | null>(null);
+  const [backLinkBusy, setBackLinkBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [approvedGuestId, setApprovedGuestId] = useState<number | undefined>(undefined);
+  const [approvedSpouseGuestId, setApprovedSpouseGuestId] = useState<number | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const elapsedTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -322,10 +348,24 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setShowReject(false);
     setRejectReason('');
     setTouched({});
+    setBackLinkSearch('');
+    setBackLinkResults([]);
+    setBackLinkGuest(null);
     setApprovedGuestId(undefined);
+    setApprovedSpouseGuestId(undefined);
     if (existingDoc) {
       setScanResult({ documentId: existingDoc.documentId, status: 'PENDING_REVIEW', requiresHumanReview: true, extraction: existingDoc.extraction, duplicateGuest: existingDoc.duplicateGuest || null });
       setForm(buildFormFromExtraction(existingDoc.extraction));
+      // Re-opening a stored document must show its own template's
+      // sections (marriage / back), not the default front template.
+      const storedTemplate = existingDoc.extraction.template as string | undefined;
+      if (storedTemplate === 'EGY_ID_BACK' || storedTemplate === 'MARRIAGE_CERT' || storedTemplate === 'EGY_ID_FRONT') {
+        setTemplateId(storedTemplate);
+      } else if (storedTemplate === 'PASSPORT_MRZ' || storedTemplate === 'PASSPORT_VISUAL') {
+        setTemplateId('PASSPORT');
+      } else if (storedTemplate === 'GENERIC') {
+        setTemplateId('GENERIC_ID');
+      }
       setLinkChoice(existingDoc.duplicateGuest ? 'link' : 'new');
       setStep('review');
       setPreviewUrl('');
@@ -381,8 +421,15 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       gender: f.gender?.value || derived?.gender || '',
       address: f.address?.value || '',
       phone: f.phone?.value || '',
+      factoryNumber: f.factoryNumber?.value || '',
       spouseFullName: f.spouseFullName?.value || '',
-      spouseIdNumber: f.spouseIdNumber?.value || ''
+      spouseIdNumber: f.spouseIdNumber?.value || '',
+      spouseDateOfBirth: f.spouseDateOfBirth?.value || '',
+      spouseNationality: f.spouseNationality?.value || '',
+      marriageDate: f.marriageDate?.value || '',
+      marriagePlace: f.marriagePlace?.value || '',
+      certificateNumber: f.certificateNumber?.value || '',
+      registrar: f.registrar?.value || ''
     };
   }
 
@@ -495,11 +542,50 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     return '';
   };
 
+  const isIdBack = templateId === 'EGY_ID_BACK';
+  // Back link target: duplicate match, guestId prop, or the guest the
+  // reviewer picked with the back-link search box.
+  const backLinkTarget = scanResult?.duplicateGuest?.id || guestId || backLinkGuest?.id || null;
+  const searchBackLink = async () => {
+    const q = backLinkSearch.trim();
+    if (!q) return;
+    setBackLinkBusy(true);
+    try {
+      const d = await apiFetch<{ guests: Array<{ id: number; full_name: string; full_name_ar: string; id_number: string }> }>(
+        `/api/guests?q=${encodeURIComponent(q)}`
+      );
+      setBackLinkResults(d.guests || []);
+    } catch {
+      setBackLinkResults([]);
+    } finally {
+      setBackLinkBusy(false);
+    }
+  };
   const nameMissing = !(form.fullName || '').trim() && !(form.fullNameAr || '').trim();
   const idMissing = !(form.idNumber || '').trim();
   const missingRequired: string[] = [];
-  if (nameMissing) missingRequired.push(ar ? 'الاسم الكامل' : 'Full name');
-  if (idMissing) missingRequired.push(ar ? 'رقم الهوية / الجواز' : 'ID / Passport number');
+  if (isIdBack) {
+    // A back scan has no name or ID number — it supplements an existing
+    // guest. Approval needs at least one back field and a guest to link to.
+    const hasBackField = Boolean(
+      (form.factoryNumber || '').trim() || (form.expiryDate || '').trim() || (form.address || '').trim()
+    );
+    if (!hasBackField) {
+      missingRequired.push(ar ? 'حقل واحد من الظهر على الأقل (رقم المصنع / تاريخ الانتهاء / العنوان)' : 'At least one back field (factory number / expiry date / address)');
+    }
+    if (!backLinkTarget) {
+      missingRequired.push(ar ? 'ربط بملف نزيل موجود (ابحث بالاسم أو الرقم القومي)' : 'Link to an existing guest (search by name or national ID)');
+    }
+  } else {
+    if (nameMissing) missingRequired.push(ar ? 'الاسم الكامل' : 'Full name');
+    if (idMissing) missingRequired.push(ar ? 'رقم الهوية / الجواز' : 'ID / Passport number');
+    if (templateId === 'MARRIAGE_CERT') {
+      // The wife is the point of the template — her name + ID are
+      // required so the server can create/link her guest record.
+      if (!(form.spouseFullName || '').trim()) missingRequired.push(ar ? 'اسم الزوجة' : 'Wife full name');
+      if (!(form.spouseIdNumber || '').trim()) missingRequired.push(ar ? 'الرقم القومي للزوجة' : 'Wife national ID');
+    }
+  }
   const canSubmitReview = missingRequired.length === 0;
 
   const handleReview = async (decision: 'APPROVE' | 'REJECT') => {
@@ -519,18 +605,26 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         address: (form.address || '').trim(),
         phone: (form.phone || '').trim(),
         documentType: scanResult.extraction.fields?.documentType?.value || template.documentType,
+        template: scanResult.extraction.template || templateId,
+        factoryNumber: (form.factoryNumber || '').trim(),
         spouseFullName: (form.spouseFullName || '').trim(),
-        spouseIdNumber: (form.spouseIdNumber || '').trim()
+        spouseIdNumber: (form.spouseIdNumber || '').trim(),
+        spouseDateOfBirth: (form.spouseDateOfBirth || '').trim(),
+        spouseNationality: (form.spouseNationality || '').trim(),
+        marriageDate: (form.marriageDate || '').trim(),
+        marriagePlace: (form.marriagePlace || '').trim(),
+        certificateNumber: (form.certificateNumber || '').trim(),
+        registrar: (form.registrar || '').trim()
       };
-      const res = await apiFetch<{ status: string; guestId?: number }>(
+      const res = await apiFetch<{ status: string; guestId?: number; spouseGuestId?: number }>(
         `/api/ocr/documents/${scanResult.documentId}/review`,
         {
           method: 'POST',
           body: JSON.stringify({
             decision,
             correctedFields,
-            linkGuestId: decision === 'APPROVE' && linkChoice === 'link'
-              ? (scanResult.duplicateGuest?.id || guestId || null)
+            linkGuestId: decision === 'APPROVE' && (linkChoice === 'link' || isIdBack)
+              ? (scanResult.duplicateGuest?.id || guestId || backLinkGuest?.id || null)
               : null,
             bookingId: bookingId || null,
             notes: decision === 'REJECT' ? (rejectReason || 'Rejected by reviewer') : ''
@@ -556,9 +650,18 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         documentType: correctedFields.documentType,
         documentId: scanResult.documentId,
         spouseFullName: correctedFields.spouseFullName || undefined,
-        spouseIdNumber: correctedFields.spouseIdNumber || undefined
+        spouseIdNumber: correctedFields.spouseIdNumber || undefined,
+        spouseGuestId: res.spouseGuestId,
+        spouseDateOfBirth: correctedFields.spouseDateOfBirth || undefined,
+        spouseNationality: correctedFields.spouseNationality || undefined,
+        marriageDate: correctedFields.marriageDate || undefined,
+        marriagePlace: correctedFields.marriagePlace || undefined,
+        certificateNumber: correctedFields.certificateNumber || undefined,
+        registrar: correctedFields.registrar || undefined,
+        factoryNumber: correctedFields.factoryNumber || undefined
       };
       setApprovedGuestId(res.guestId);
+      setApprovedSpouseGuestId(res.spouseGuestId);
       setStep('done');
       onLinked(linked);
     } catch (err) {
@@ -817,9 +920,16 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                     <Users className="w-4 h-4 text-amber-500" />
                     {ar ? 'الشخص الثاني — الزوجة (قسيمة الزواج مستند لشخصين)' : 'Second person — wife (a marriage certificate covers two people)'}
                   </div>
+                  {(scanResult.extraction.marriage?.warnings || scanResult.extraction.warnings || []).length > 0 && (
+                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-200 font-semibold space-y-0.5">
+                      {(scanResult.extraction.marriage?.warnings || scanResult.extraction.warnings || []).map((w, i) => (
+                        <div key={i}>⚠ {w}</div>
+                      ))}
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="font-bold block mb-1">{ar ? 'اسم الزوجة' : 'Wife full name'}</label>
+                      <label className="font-bold block mb-1">{ar ? 'اسم الزوجة' : 'Wife full name'} <span className="text-rose-600">*</span></label>
                       <input
                         type="text"
                         value={form.spouseFullName || ''}
@@ -828,7 +938,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'}</label>
+                      <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'} <span className="text-rose-600">*</span></label>
                       <input
                         type="text"
                         value={form.spouseIdNumber || ''}
@@ -836,6 +946,148 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
                     </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'تاريخ ميلاد الزوجة' : 'Wife date of birth'}</label>
+                      <input
+                        type="date"
+                        value={form.spouseDateOfBirth || ''}
+                        onChange={(e) => setField('spouseDateOfBirth', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'جنسية الزوجة' : 'Wife nationality'}</label>
+                      <input
+                        type="text"
+                        value={form.spouseNationality || ''}
+                        onChange={(e) => setField('spouseNationality', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'تاريخ الزواج' : 'Marriage date'}</label>
+                      <input
+                        type="date"
+                        value={form.marriageDate || ''}
+                        onChange={(e) => setField('marriageDate', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'مكان الزواج' : 'Marriage place'}</label>
+                      <input
+                        type="text"
+                        value={form.marriagePlace || ''}
+                        onChange={(e) => setField('marriagePlace', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'رقم القسيمة' : 'Certificate number'}</label>
+                      <input
+                        type="text"
+                        value={form.certificateNumber || ''}
+                        onChange={(e) => setField('certificateNumber', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'المأذون' : 'Registrar / Ma’zoun'}</label>
+                      <input
+                        type="text"
+                        value={form.registrar || ''}
+                        onChange={(e) => setField('registrar', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-500 font-semibold">
+                    {ar
+                      ? 'عند الاعتماد يُنشأ ملف نزيل ثانٍ للزوجة (أو يُربط بملفها إن وجد) وتُسجَّل بيانات الزواج على ملف الزوج.'
+                      : 'On approval a second guest profile is created for the wife (or linked if it exists), and the marriage details are recorded on the husband’s profile.'}
+                  </div>
+                </div>
+              )}
+
+              {isIdBack && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-3">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <ScanText className="w-4 h-4 text-amber-500" />
+                    {ar ? 'بيانات الظهر — تُضاف إلى ملف النزيل الموجود' : 'Back fields — added to the existing guest profile'}
+                  </div>
+                  <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-200 font-semibold">
+                    {ar
+                      ? 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — الحقول المطبوعة فقط. راجع رقم المصنع على البطاقة نفسها قبل الاعتماد.'
+                      : 'The back barcode (PDF417) is not read in this version — printed fields only. Check the factory number against the card itself before approving.'}
+                  </div>
+                  {/* Back link: the back has no name/ID, so the reviewer
+                      picks the guest these fields belong to. */}
+                  {!(scanResult.duplicateGuest?.id || guestId) && (
+                    <div className="space-y-2">
+                      <label className="font-bold block">{ar ? 'ربط الظهر بملف نزيل — ابحث بالاسم أو الرقم القومي' : 'Link the back to a guest — search by name or national ID'}</label>
+                      {backLinkGuest ? (
+                        <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 font-semibold">
+                          <span>✓ {backLinkGuest.full_name_ar || backLinkGuest.full_name} — {backLinkGuest.id_number}</span>
+                          <button onClick={() => { setBackLinkGuest(null); setBackLinkResults([]); }} className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 cursor-pointer">
+                            {ar ? 'تغيير' : 'Change'}
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={backLinkSearch}
+                              onChange={(e) => setBackLinkSearch(e.target.value)}
+                              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); searchBackLink(); } }}
+                              placeholder={ar ? 'مثال: أحمد محمد أو 29205150102316' : 'e.g. Ahmed Mohamed or 29205150102316'}
+                              className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                            />
+                            <button onClick={searchBackLink} disabled={backLinkBusy || !backLinkSearch.trim()} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-50 cursor-pointer">
+                              {ar ? 'بحث' : 'Search'}
+                            </button>
+                          </div>
+                          {backLinkResults.length > 0 && (
+                            <div className="space-y-1">
+                              {backLinkResults.slice(0, 5).map((g) => (
+                                <button
+                                  key={g.id}
+                                  onClick={() => { setBackLinkGuest(g); setBackLinkResults([]); }}
+                                  className="w-full text-start px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-amber-400 font-semibold cursor-pointer"
+                                >
+                                  {g.full_name_ar || g.full_name} — {g.id_number}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'رقم المصنع' : 'Factory number'}</label>
+                      <input
+                        type="text"
+                        value={form.factoryNumber || ''}
+                        onChange={(e) => setField('factoryNumber', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">{ar ? 'تاريخ الانتهاء (من الظهر)' : 'Expiry date (from back)'}</label>
+                      <input
+                        type="date"
+                        value={form.expiryDate || ''}
+                        onChange={(e) => setField('expiryDate', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-500 font-semibold">
+                    {ar
+                      ? 'الظهر بلا اسم أو رقم قومي — الاعتماد يربط هذه الحقول بملف النزيل الموجود (من مسح الوجه أو من حجز النزيل).'
+                      : 'The back has no name or ID number — approval links these fields to the existing guest profile (from the front scan or the guest’s booking).'}
                   </div>
                 </div>
               )}
@@ -907,6 +1159,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   ? (ar ? `تم اعتماد المستند وربطه بملف النزيل #${approvedGuestId}` : `Document approved and linked to guest #${approvedGuestId}`)
                   : (ar ? 'تم رفض قراءة المستند' : 'Document scan rejected')}
               </div>
+              {approvedSpouseGuestId && (
+                <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
+                  {ar ? `وتم إنشاء / ربط ملف الزوجة #${approvedSpouseGuestId}` : `Wife profile created / linked as guest #${approvedSpouseGuestId}`}
+                </div>
+              )}
               <div className="text-slate-500 font-semibold flex items-center gap-1.5">
                 <User className="w-4 h-4" />
                 {approvedGuestId
