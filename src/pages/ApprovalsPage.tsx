@@ -278,7 +278,11 @@ export const ApprovalsPage: React.FC<{
       .sort((x, y) => parseTs(y.final_decision_at || y.requested_at) - parseTs(x.final_decision_at || x.requested_at));
   }, [decided, histStatus, histType, histDate, histSearch]);
 
-  const isOwn = (a: ApprovalRow) => sodOn && a.requested_by === user.id;
+  // SYSTEM_ADMIN SoD override (owner decision 2026-12-03): the System Admin
+  // may decide their own requests too — the server enforces the same rule
+  // and flags every self-decision in the audit log. All other roles keep SoD.
+  const isOwn = (a: ApprovalRow) => sodOn && a.requested_by === user.id && user.roleCode !== 'SYSTEM_ADMIN';
+  const isSystemAdminOwn = (a: ApprovalRow) => a.requested_by === user.id && user.roleCode === 'SYSTEM_ADMIN';
 
   const openModal = (row: ApprovalRow, decision: 'APPROVED' | 'REJECTED') => {
     setModal({ row, decision });
@@ -767,6 +771,14 @@ export const ApprovalsPage: React.FC<{
               </div>
             ) : (
               <div>
+                {isSystemAdminOwn(modal.row) && (
+                  <div className="mb-2 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    {ar
+                      ? 'اعتماد ذاتي كمدير نظام — مسموح لك بقرار المالك، وسيُسجَّل في سجل التدقيق بعلامة مميزة (SELF_APPROVAL_BY_SYSTEM_ADMIN).'
+                      : 'Self-decision as System Admin — allowed by owner decision, and flagged in the audit log (SELF_APPROVAL_BY_SYSTEM_ADMIN).'}
+                  </div>
+                )}
                 <label className="text-xs font-bold block mb-1">
                   {modal.decision === 'REJECTED'
                     ? ar ? 'سبب الرفض (إلزامي) *' : 'Rejection reason (required) *'
