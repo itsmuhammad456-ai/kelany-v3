@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
 
 /**
  * Settings Center — the page that makes Kelany fit ANY hotel.
@@ -58,12 +59,18 @@ const TABS = [
   { id: 'payments', ar: 'الدفع والموافقات', en: 'Payments', icon: Wallet },
   { id: 'ops', ar: 'التشغيل', en: 'Operations', icon: Sparkles },
   { id: 'hr', ar: 'الموارد البشرية', en: 'Human Resources', icon: UserCog },
-  { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck }
+  { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck },
+  { id: 'notifications', ar: 'الإشعارات', en: 'Notifications', icon: Bell }
 ] as const;
 
 export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user: UserSession; onNavigate?: (r: RouteKey) => void }> = ({ lang, property, refreshSignal, user, onNavigate }) => {
   const ar = lang === 'ar';
   const canEdit = user.permissions?.includes('admin.settings');
+  // Notifications tab: visible only to whoever holds
+  // notifications.manage (SYSTEM_ADMIN + HOTEL_MANAGER per migration
+  // 038). Both roles also hold admin.settings, so the page gate
+  // above never hides the tab from its intended audience.
+  const canManageNotifications = user.permissions?.includes('notifications.manage');
   // HR settings are editable only with hr.settings.manage (design §3) —
   // admin.settings is accepted too as a fallback until migration 037
   // seeds the new code; HR staff never hold either, so they still
@@ -277,7 +284,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       )}
 
       <div className="flex flex-wrap gap-1.5">
-        {TABS.map((t) => (
+        {TABS.filter((t) => t.id !== 'notifications' || canManageNotifications).map((t) => (
           <button key={t.id} onClick={() => setTab(t.id)} className={`px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 ${tab === t.id ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'}`}>
             <t.icon className="w-3.5 h-3.5" /> {ar ? t.ar : t.en}
           </button>
@@ -426,6 +433,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {onNavigate && <button onClick={() => onNavigate('admin')} className="btn-primary !text-xs">{ar ? 'فتح الإدارة والأمان' : 'Open Admin & Security'}</button>}
         </div>
       )}
+
+      {tab === 'notifications' && canManageNotifications && <NotificationRoutingPanel lang={lang} />}
 
       {/* ===== Edit popup modal ===== */}
       {modal && modal !== 'rule' && (
