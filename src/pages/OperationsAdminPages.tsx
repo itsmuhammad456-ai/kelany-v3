@@ -4,7 +4,7 @@ import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { PrintModal } from '../components/PrintModal';
-import { canHrView, canPayrollPrepare, canUsersView, canRolesView, RUN_STATUS_AR, type HrOverview, type PointsRow } from '../lib/hr';
+import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, RUN_STATUS_AR, type HrOverview, type PointsRow } from '../lib/hr';
 import { BlockedState, LoadError, errMessage } from '../components/HrShared';
 
 // ===== HR OVERVIEW (replaces the old one-employee payroll calculator,
@@ -33,12 +33,14 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
     try {
       const res = await apiFetch<HrOverview>('/api/hr/overview');
       setData(res);
+      // pointsTop5 rows are camelCase ({ employeeId, fullName, byType })
+      // — normalize to the shared PointsRow shape.
       if (res.pointsTop5?.length) {
-        setPoints(res.pointsTop5);
+        setPoints(res.pointsTop5.map((r) => normalizePointsRow(r)));
       } else {
         // Fallback: the HR leaderboard endpoint (design §9).
-        apiFetch<{ leaderboard: PointsRow[] }>('/api/hr/points/leaderboard?period=month')
-          .then((r) => setPoints((r.leaderboard || []).slice(0, 5)))
+        apiFetch<{ leaderboard: Array<Record<string, unknown>> }>('/api/hr/points/leaderboard?period=month')
+          .then((r) => setPoints((r.leaderboard || []).slice(0, 5).map((x) => normalizePointsRow(x))))
           .catch(() => setPoints([]));
       }
       setBlocked(false);
@@ -61,18 +63,23 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
-  const today = data?.today || {};
-  const payDay = data?.payDay?.day ?? 28;
+  // Real overview shape: today = { date, counts: { present, late,
+  // absent, onLeave, missingCheckout }, rows }; payDay is a NUMBER;
+  // currentRun carries the month run; openAdvances is an ARRAY of
+  // advance rows; leaves is an array (pending = status PENDING).
+  const today = data?.today?.counts || {};
+  const payDay = data?.payDay ?? 28;
   const now = new Date();
-  const daysLeft = data?.payDay?.daysLeft ?? (() => {
+  const daysLeft = (() => {
     const d = payDay - now.getDate();
     return d >= 0 ? d : d + new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   })();
-  const runStatus = data?.payDay?.runStatus;
-  const empCount = data?.employeesCount ?? data?.employees?.length ?? 0;
-  const openAdv = data?.openAdvances || {};
-  const pendingLeaves = data?.pendingLeaves ?? 0;
-  const pendingAdvances = data?.pendingAdvances ?? 0;
+  const runStatus = data?.currentRun?.status;
+  const empCount = data?.employees?.length ?? 0;
+  const openAdvList = data?.openAdvances || [];
+  const openAdvTotal = openAdvList.reduce((s, a) => s + Number(a.remaining || 0), 0);
+  const pendingLeaves = (data?.leaves || []).filter((l) => l.status === 'PENDING').length;
+  const pendingAdvances = openAdvList.filter((a) => a.status === 'PENDING_APPROVAL').length;
 
   const go = (r: RouteKey) => {
     if (onNavigate) onNavigate(r);
@@ -99,7 +106,7 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           [lang === 'ar' ? 'متأخر' : 'Late', today.late ?? 0, 'text-amber-600'],
           [lang === 'ar' ? 'غائب' : 'Absent', today.absent ?? 0, 'text-rose-600'],
           [lang === 'ar' ? 'إجازة' : 'On leave', today.onLeave ?? 0, 'text-sky-600'],
-          [lang === 'ar' ? 'لم يسجلوا خروجًا' : 'No check-out', today.notCheckedOut ?? 0, 'text-violet-600']
+          [lang === 'ar' ? 'لم يسجلوا خروجًا' : 'No check-out', today.missingCheckout ?? 0, 'text-violet-600']
         ] as Array<[string, number, string]>).map(([label, v, cls]) => (
           <div key={label} className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-2">
             <div className="text-[11px] font-bold text-slate-500">{label}</div>
@@ -137,7 +144,7 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-500">{lang === 'ar' ? 'سلف مفتوحة (متبقٍ)' : 'Open advances (remaining)'}</span>
-            <span className="font-black text-base text-amber-600">{fmtMoney(openAdv.total ?? 0, cur)}</span>
+            <span className="font-black text-base text-amber-600">{fmtMoney(openAdvTotal, cur)}</span>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-500">{lang === 'ar' ? 'طلبات إجازة بانتظار القرار' : 'Leave requests pending'}</span>
