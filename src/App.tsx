@@ -21,6 +21,12 @@ import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
 import { AdminPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
 import { HousekeepingPage } from './pages/HousekeepingPage';
+import { HrEmployeesPage } from './pages/HrEmployeesPage';
+import { HrAttendancePage } from './pages/HrAttendancePage';
+import { HrAdvancesPage } from './pages/HrAdvancesPage';
+import { HrPayrollPage } from './pages/HrPayrollPage';
+import { UsersPage } from './pages/UsersPage';
+import { RolesPage } from './pages/RolesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ChannelsPage } from './pages/ChannelsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
@@ -40,7 +46,7 @@ export default function App() {
       const raw = localStorage.getItem('kelany_tabs');
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
-      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'reports', 'settings', 'admin', 'channels', 'notifications'];
+      const valid: RouteKey[] = ['calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -59,12 +65,66 @@ export default function App() {
     localStorage.setItem('kelany_tabs', JSON.stringify(openTabs));
   }, [openTabs]);
 
+  // ---- Tab permission gating (audit G11 fix) ----
+  // A tab the user lacks permission for must never open to a stuck
+  // "Loading…" page: navigation refuses it, and persisted tabs are
+  // filtered to what the current user may actually open. Each new
+  // page ALSO handles its own 403 with a clear message, so a direct
+  // route can never hang either.
+  const ROUTE_PERMS: Partial<Record<RouteKey, string[]>> = {
+    reservations: ['reservations.view'],
+    calendar: ['reservations.view'],
+    channels: ['reservations.view'],
+    frontdesk: ['frontdesk.operate'],
+    shifts: ['shifts.view'],
+    rooming: ['rooms.view'],
+    rooms: ['rooms.view'],
+    guests: ['guests.view'],
+    ocr: ['ocr.scan'],
+    approvals: ['approvals.view'],
+    fb: ['fb.view'],
+    laundry: ['laundry.view'],
+    tours: ['tours.view'],
+    accounting: ['accounting.view'],
+    cash: ['cash.view'],
+    expenses: ['expenses.view'],
+    containers: ['cash.view'],
+    inventory: ['inventory.view'],
+    housekeeping: ['housekeeping.view', 'maintenance.view'],
+    hr: ['hr.view', 'hr.manage'],
+    hr_employees: ['hr.view', 'hr.manage'],
+    hr_attendance: ['hr.attendance.view', 'hr.view', 'hr.manage'],
+    hr_advances: ['hr.view', 'hr.manage'],
+    hr_payroll: ['hr.view', 'hr.manage'],
+    users: ['users.view', 'users.manage', 'admin.users'],
+    roles: ['roles.view', 'roles.manage', 'admin.users'],
+    reports: ['reports.view'],
+    settings: ['admin.settings'],
+    admin: ['admin.users', 'admin.settings', 'admin.audit']
+  };
+  const routeAllowed = (r: RouteKey, perms: string[]): boolean => {
+    if (r === 'dashboard' || r === 'notifications') return true;
+    const need = ROUTE_PERMS[r];
+    if (!need) return true;
+    return need.some((p) => perms.includes(p));
+  };
+
   const navigate = (r: RouteKey) => {
+    if (r !== 'dashboard' && user && !routeAllowed(r, user.permissions || [])) return;
     setActiveRoute(r);
     if (r !== 'dashboard') {
       setOpenTabs((tabs) => (tabs.includes(r) ? tabs : [...tabs, r]));
     }
   };
+
+  // Drop persisted tabs the current user may not open (e.g. a tab
+  // saved by a manager's session, or a role change since last login).
+  useEffect(() => {
+    if (!user) return;
+    setOpenTabs((tabs) => tabs.filter((t) => routeAllowed(t, user.permissions || [])));
+    setActiveRoute((cur) => (cur !== 'dashboard' && !routeAllowed(cur, user.permissions || [])) ? 'dashboard' : cur);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
 
   const closeTab = (r: RouteKey) => {
     setOpenTabs((tabs) => {
@@ -292,8 +352,14 @@ export default function App() {
       {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} />}
       {activeRoute === 'laundry' && <LaundryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'tours' && <ToursPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} />}
-      {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} onNavigate={navigate} />}
+      {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
+      {activeRoute === 'hr_employees' && <HrEmployeesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
+      {activeRoute === 'hr_attendance' && <HrAttendancePage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
+      {activeRoute === 'hr_advances' && <HrAdvancesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
+      {activeRoute === 'hr_payroll' && <HrPayrollPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
+      {activeRoute === 'users' && <UsersPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
+      {activeRoute === 'roles' && <RolesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
       {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
       {activeRoute === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
