@@ -123,9 +123,15 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     .all(propertyId, today) as Array<{ booking_id: number; room_number: string; booking_number: string }>;
   if (depRows.length > 0) {
     let withBalance = 0;
+    let withPendingOnly = 0;
     for (const row of depRows) {
       const fin = getBookingFinancialSummary(db, row.booking_id);
-      if (fin.balanceDue > 0.01) withBalance++;
+      // Guest view: a departure counts as "owing" only when the guest
+      // still owes real money (guestDue). A booking covered only by
+      // pending payments is counted separately — the guest is not
+      // chased for money he already handed over.
+      if (fin.guestDue > 0.01) withBalance++;
+      else if (fin.balanceDue > 0.01) withPendingOnly++;
     }
     const first = depRows[0];
     note(
@@ -139,16 +145,20 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
         titleEn: `Departures today — ${depRows.length} booking(s)`,
         bodyAr:
           withBalance > 0
-            ? `${depRows.length} مغادرة اليوم — ${withBalance} منها عليها رصيد مستحق — أول غرفة ${first.room_number}`
-            : `${depRows.length} مغادرة اليوم — أول غرفة ${first.room_number} (${first.booking_number})`,
+            ? `${depRows.length} مغادرة اليوم — ${withBalance} منها عليها رصيد مستحق${withPendingOnly > 0 ? `، و${withPendingOnly} معلّقة بانتظار التأكيد` : ''} — أول غرفة ${first.room_number}`
+            : withPendingOnly > 0
+              ? `${depRows.length} مغادرة اليوم — ${withPendingOnly} منها معلّقة بانتظار التأكيد — أول غرفة ${first.room_number}`
+              : `${depRows.length} مغادرة اليوم — أول غرفة ${first.room_number} (${first.booking_number})`,
         bodyEn:
           withBalance > 0
-            ? `${depRows.length} departure(s) today — ${withBalance} with balance due — first room ${first.room_number}`
-            : `${depRows.length} departure(s) today — first room ${first.room_number} (${first.booking_number})`,
+            ? `${depRows.length} departure(s) today — ${withBalance} with balance due${withPendingOnly > 0 ? `, ${withPendingOnly} pending confirmation` : ''} — first room ${first.room_number}`
+            : withPendingOnly > 0
+              ? `${depRows.length} departure(s) today — ${withPendingOnly} pending confirmation — first room ${first.room_number}`
+              : `${depRows.length} departure(s) today — first room ${first.room_number} (${first.booking_number})`,
         linkRoute: '/frontdesk',
         entityType: 'DIGEST',
         entityId: today,
-        data: { date: today, count: depRows.length, withBalance },
+        data: { date: today, count: depRows.length, withBalance, withPendingOnly },
         dedupKey: `DEPARTURES:${today}`,
         expiresAt
       })
