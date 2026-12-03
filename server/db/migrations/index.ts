@@ -38,6 +38,7 @@ import { migration037 } from './037_hr_roles_users_payroll.ts';
 import { migration038 } from './038_push_notifications.ts';
 import { migration039 } from './039_employee_board_geofence.ts';
 import { migration040 } from './040_approval_reversal.ts';
+import { migration041 } from './041_guest_credit.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -79,5 +80,6 @@ export const ALL_MIGRATIONS = [
   migration037,
   migration038,
   migration039,
-  migration040
+  migration040,
+  migration041
 ];
