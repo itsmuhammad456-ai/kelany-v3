@@ -8,6 +8,7 @@ import { seedDatabase } from './db/seed.ts';
 import { setupWebSocket } from './ws.ts';
 import { authRouter } from './routes/authRoutes.ts';
 import { notificationPushRouter } from './routes/notificationPushRoutes.ts';
+import { myBoardRouter } from './routes/myBoardRoutes.ts';
 import { hrRouter } from './routes/hrRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
@@ -37,6 +38,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   });
 
   app.use('/api', authRouter);
+  app.use('/api', myBoardRouter);
   app.use('/api/notifications', notificationPushRouter);
   // HR routes mount BEFORE opsRouter: both define POST /hr/employees
   // and the HR version (user linking, allowances, salary history) is
