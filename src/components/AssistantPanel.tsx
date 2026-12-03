@@ -44,10 +44,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'ملخص الصباح'];
+    return ['كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
+  return ['مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
 }
 
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang }) => {
