@@ -1,0 +1,147 @@
+// Unit tests for the deterministic MRZ parser (WP-2).
+// Vectors: the ICAO Doc 9303 worked example (TD3), plus TD1/TD2 lines
+// constructed with correct check digits, a dropped-'<' repair, an O/0
+// confusion repair, and an unrepairable digit error.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mrzCheckDigit, parseMrz, resolveDobYear } from '../server/services/mrzParser.ts';
+
+const TD3_L1 = 'P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<';
+const TD3_L2 = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10';
+
+test('MRZ check digit: ICAO worked example 520727 -> 3', () => {
+  assert.equal(mrzCheckDigit('520727'), '3');
+  assert.equal(mrzCheckDigit('L898902C3'), '6');
+  assert.equal(mrzCheckDigit('740812'), '2');
+  assert.equal(mrzCheckDigit('120415'), '9');
+  assert.equal(mrzCheckDigit('ZE184226B<<<<<'), '1');
+});
+
+test('TD3 valid: ICAO example parses every field and every check digit', () => {
+  const r = parseMrz([TD3_L1, TD3_L2]);
+  assert.ok(r, 'expected a parse result');
+  assert.equal(r.format, 'TD3');
+  assert.equal(r.documentCode, 'P<');
+  assert.equal(r.issuingState, 'UTO');
+  assert.equal(r.surname, 'ERIKSSON');
+  assert.equal(r.givenNames, 'ANNA MARIA');
+  assert.equal(r.documentNumber.value, 'L898902C3');
+  assert.equal(r.documentNumber.checkDigitOk, true);
+  assert.equal(r.nationality, 'UTO');
+  assert.equal(r.dateOfBirth.value, '1974-08-12');
+  assert.equal(r.dateOfBirth.checkDigitOk, true);
+  assert.equal(r.sex, 'F');
+  assert.equal(r.expiryDate.value, '2012-04-15');
+  assert.equal(r.expiryDate.checkDigitOk, true);
+  assert.equal(r.personalNumber, 'ZE184226B');
+  assert.equal(r.compositeOk, true);
+  assert.equal(r.allChecksOk, true);
+  assert.deepEqual(r.repairs, []);
+});
+
+test('TD3 valid: parse from raw multi-line OCR text', () => {
+  const r = parseMrz(`Some header line\n${TD3_L1}\n${TD3_L2}\nSome footer`);
+  assert.ok(r);
+  assert.equal(r.documentNumber.value, 'L898902C3');
+  assert.equal(r.allChecksOk, true);
+});
+
+test('TD3 repair: one dropped < in the personal-number filler is repaired visibly', () => {
+  const broken = TD3_L2.slice(0, 39) + TD3_L2.slice(40); // drop one '<' at index 39
+  assert.equal(broken.length, 43);
+  const r = parseMrz([TD3_L1, broken]);
+  assert.ok(r, 'expected a parse result');
+  assert.equal(r.allChecksOk, true, 'repair should restore all check digits');
+  assert.equal(r.documentNumber.value, 'L898902C3');
+  assert.equal(r.personalNumber, 'ZE184226B');
+  assert.equal(r.dateOfBirth.value, '1974-08-12');
+  assert.ok(r.repairs.length >= 1, 'repair must be recorded, never silent');
+  assert.equal(r.lines[1], TD3_L2, 'repaired line must equal the original');
+});
+
+test('TD3 repair: O/0 confusion in the date of birth is repaired visibly', () => {
+  const broken = TD3_L2.replace('740812', '74O812');
+  const r = parseMrz([TD3_L1, broken]);
+  assert.ok(r);
+  assert.equal(r.allChecksOk, true);
+  assert.equal(r.dateOfBirth.value, '1974-08-12');
+  assert.ok(r.repairs.length >= 1);
+  assert.ok(r.repairs.some((rep) => rep.from === 'O' && rep.to === '0'));
+});
+
+test('TD3 unrepairable: a wrong document-number digit is NOT silently accepted', () => {
+  const broken = TD3_L2.replace('L898902C3', 'L898902D3');
+  const r = parseMrz([TD3_L1, broken]);
+  assert.ok(r);
+  assert.equal(r.allChecksOk, false);
+  assert.equal(r.documentNumber.value, 'L898902D3', 'raw value is kept, not invented');
+  assert.equal(r.documentNumber.checkDigitOk, false);
+  assert.equal(r.compositeOk, false);
+  assert.deepEqual(r.repairs, [], 'no repair may be claimed when checks still fail');
+});
+
+test('TD3 unrepairable: wrong expiry check digit fails', () => {
+  const broken = TD3_L2.slice(0, 27) + '8' + TD3_L2.slice(28); // expiry check 9 -> 8
+  const r = parseMrz([TD3_L1, broken]);
+  assert.ok(r);
+  assert.equal(r.allChecksOk, false);
+  assert.equal(r.expiryDate.checkDigitOk, false);
+});
+
+test('TD2 valid: 2x36 synthetic lines parse with composite', () => {
+  const r = parseMrz(['I<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<', 'A123456784EGY8501020M3012316<<<<<<<6']);
+  assert.ok(r);
+  assert.equal(r.format, 'TD2');
+  assert.equal(r.documentNumber.value, 'A12345678');
+  assert.equal(r.documentNumber.checkDigitOk, true);
+  assert.equal(r.dateOfBirth.value, '1985-01-02');
+  assert.equal(r.sex, 'M');
+  assert.equal(r.expiryDate.value, '2030-12-31');
+  assert.equal(r.surname, 'MANSOUR');
+  assert.equal(r.givenNames, 'AHMED');
+  assert.equal(r.compositeOk, true);
+  assert.equal(r.allChecksOk, true);
+});
+
+test('TD1 valid: 3x30 synthetic lines parse with cross-line composite', () => {
+  const r = parseMrz([
+    'I<EGYD123456785<<<<<<<<<<<<<<<',
+    '8501020F3012316EGY<<<<<<<<<<<4',
+    'MANSOUR<<AHMED<<<<<<<<<<<<<<<<'
+  ]);
+  assert.ok(r);
+  assert.equal(r.format, 'TD1');
+  assert.equal(r.documentNumber.value, 'D12345678');
+  assert.equal(r.documentNumber.checkDigitOk, true);
+  assert.equal(r.dateOfBirth.value, '1985-01-02');
+  assert.equal(r.sex, 'F');
+  assert.equal(r.expiryDate.value, '2030-12-31');
+  assert.equal(r.surname, 'MANSOUR');
+  assert.equal(r.givenNames, 'AHMED');
+  assert.equal(r.compositeOk, true);
+  assert.equal(r.allChecksOk, true);
+});
+
+test('DOB century pivot: 20YY more than 5 years in the future -> 19YY', () => {
+  const now = new Date('2026-12-03T00:00:00Z');
+  assert.equal(resolveDobYear(31, now), 2031); // exactly 5 years ahead -> 20YY
+  assert.equal(resolveDobYear(32, now), 1932); // 6 years ahead -> 19YY
+  assert.equal(resolveDobYear(74, now), 1974);
+  assert.equal(resolveDobYear(5, now), 2005);
+});
+
+test('parseMrz returns null for non-MRZ text', () => {
+  assert.equal(parseMrz('hello world\nno mrz here'), null);
+  assert.equal(parseMrz(['short']), null);
+});
+
+test('Regression: old hand-written e2e MRZ string still extracts its values (checks fail honestly)', () => {
+  const r = parseMrz([
+    'P<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<<<<<<',
+    'A123456789EGY8501025M3012315<<<<<<<<<<<<<<04'
+  ]);
+  assert.ok(r);
+  assert.equal(r.documentNumber.value, 'A12345678');
+  assert.equal(r.allChecksOk, false, 'hand-written check digits are wrong and must be flagged');
+  assert.equal(r.surname, 'MANSOUR');
+});
