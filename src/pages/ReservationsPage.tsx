@@ -18,6 +18,7 @@ import { BookingDetailsDrawer } from '../components/reservations/BookingDetailsD
 import { BookingEditModal } from '../components/reservations/BookingEditModal';
 import { MultiCurrencyPaymentModal } from '../components/reservations/MultiCurrencyPaymentModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
+import { guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
@@ -105,6 +106,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [overrideReason, setOverrideReason] = useState('');
   const [cancelPolicyFee, setCancelPolicyFee] = useState<number | null>(null);
   const [stayInfo, setStayInfo] = useState('');
+  /** Amber warning shown after a successful check-out whose due was
+      covered by pending payments only (server `pendingWarning`). */
+  const [stayWarn, setStayWarn] = useState('');
   const isManagerRole = ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
 
   const loadBookings = useCallback(async () => {
@@ -231,6 +235,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     setCancelFee('');
     setStayErr('');
     setStayInfo('');
+    setStayWarn('');
     setCheckoutOverride(false);
     setOverrideReason('');
     setCancelPolicyFee(null);
@@ -248,18 +253,34 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     setStayBusy(true);
     setStayErr('');
     setStayInfo('');
+    setStayWarn('');
     try {
       const { stay, action } = stayModal;
       if (action === 'checkin') {
         await apiFetch(`/api/reservations/stays/${stay.id}/check-in`, { method: 'POST', idempotent: true, body: '{}' });
       } else if (action === 'checkout') {
-        await apiFetch(`/api/reservations/stays/${stay.id}/check-out`, {
+        const res = await apiFetch<{ pendingWarning?: PendingWarning }>(`/api/reservations/stays/${stay.id}/check-out`, {
           method: 'POST',
           idempotent: true,
           body: JSON.stringify({
             ...(checkoutOverride ? { forceWithBalance: true, overrideReason } : {})
           })
         });
+        // Server contract: check-out returns pendingWarning when the due
+        // was covered by pending payments only. The stay IS checked out —
+        // keep the modal open with the amber warning (same pattern as the
+        // cancel-approval flow) so the receptionist sees it, instead of
+        // closing silently.
+        if (res?.pendingWarning) {
+          const w = res.pendingWarning;
+          setStayWarn(ar
+            ? `⚠ تم تسجيل المغادرة — تنبيه: ${fmtMoney(w.amount, w.currency)} معلّق بانتظار التأكيد (${w.count} ${w.count === 1 ? 'دفعة' : 'دفعات'}). المبلغ محسوم من حساب النزيل، والتأكيد خطوة داخلية — لا يُحصَّل مرة ثانية.`
+            : `⚠ Checked out — note: ${fmtMoney(w.amount, w.currency)} awaits confirmation (${w.count} payment(s)). It is already deducted from the guest's account; confirmation is an internal step — do not collect it again.`);
+          await loadBookings();
+          setDetailsRefresh(r => r + 1);
+          setStayBusy(false);
+          return;
+        }
       } else if (action === 'cancel') {
         const isChannelCollected = Boolean((stayModal.booking as any).channel_id) && (stayModal.booking as any).collection_mode === 'CHANNEL_COLLECTED';
         const res = await apiFetch<{ ok: boolean; approvalRequired?: boolean; approvalRequestNumber?: string; policyFee?: number; requestedFee?: number; waivedAmount?: number; message?: string }>(`/api/reservations/stays/${stay.id}/cancel`, {
@@ -524,7 +545,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                         <td className="p-3">{b.stays.map(s => `#${s.room_number}`).join(', ')}</td>
                         <td className="p-3">{b.stays[0]?.check_in_date} → {b.stays[0]?.check_out_date}</td>
                         <td className="p-3 font-bold">{fmtMoney(tot, cur)}</td>
-                        <td className={`p-3 font-bold ${b.financials.balanceDue > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(b.financials.balanceDue, cur)}</td>
+                        <td className={`p-3 font-bold ${guestDueOf(b.financials) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(guestDueOf(b.financials), cur)}</td>
                         <td className="p-3"><span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span></td>
                         <td className="p-3 text-end">
                           <div className="inline-flex items-center gap-1">
@@ -585,7 +606,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           bookingId={paymentBooking.id}
           bookingNumber={paymentBooking.booking_number}
           stayId={paymentBooking.stays[0]?.id}
-          balanceDue={paymentBooking.financials.balanceDue}
+          balanceDue={guestDueOf(paymentBooking.financials)}
           containers={containers}
           canOverrideFx={user.permissions.includes('payments.fx_override')}
           onClose={() => setPaymentBooking(null)}
@@ -624,6 +645,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
             {stayErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 font-semibold">{stayErr}</div>}
 
             {stayInfo && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-700 font-semibold">{stayInfo}</div>}
+
+            {stayWarn && <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold">{stayWarn}</div>}
 
             {stayModal.action === 'cancel' && cancelPolicyFee !== null && (
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
@@ -699,14 +722,15 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
             )}
 
             {/* Track 1 P0 — check-out with a balance due is blocked on the
-                server. The modal shows the exact due; a manager may
-                override explicitly, with a reason (audit-logged). */}
-            {stayModal.action === 'checkout' && (stayModal.booking.financials.balanceDue || 0) > 0.01 && (
+                server. The modal shows the GUEST's due (guestDue — pending
+                already counts as collected); a manager may override
+                explicitly, with a reason (audit-logged). */}
+            {stayModal.action === 'checkout' && guestDueOf(stayModal.booking.financials) > 0.01 && (
               <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 space-y-2">
                 <div className="font-bold text-rose-700 dark:text-rose-300">
                   {ar
-                    ? `لا يمكن تسجيل المغادرة — يوجد رصيد مستحق ${fmtMoney(stayModal.booking.financials.balanceDue, cur)} من إجمالي ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (مدفوع ${fmtMoney(stayModal.booking.financials.approvedCollected || 0, cur)}). حصّل المبلغ أولاً.`
-                    : `Cannot check out — balance due ${fmtMoney(stayModal.booking.financials.balanceDue, cur)} of total ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (paid ${fmtMoney(stayModal.booking.financials.approvedCollected || 0, cur)}). Collect it first.`}
+                    ? `لا يمكن تسجيل المغادرة — يوجد رصيد مستحق ${fmtMoney(guestDueOf(stayModal.booking.financials), cur)} من إجمالي ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (مؤكد ${fmtMoney(stayModal.booking.financials.netCollected ?? stayModal.booking.financials.approvedCollected ?? 0, cur)}${(stayModal.booking.financials.pendingApprovalAmount || 0) > 0 ? ` + معلّق ${fmtMoney(stayModal.booking.financials.pendingApprovalAmount, cur)}` : ''}). حصّل المبلغ أولاً.`
+                    : `Cannot check out — balance due ${fmtMoney(guestDueOf(stayModal.booking.financials), cur)} of total ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} (confirmed ${fmtMoney(stayModal.booking.financials.netCollected ?? stayModal.booking.financials.approvedCollected ?? 0, cur)}${(stayModal.booking.financials.pendingApprovalAmount || 0) > 0 ? ` + pending ${fmtMoney(stayModal.booking.financials.pendingApprovalAmount, cur)}` : ''}). Collect it first.`}
                 </div>
                 {isManagerRole ? (
                   <div className="space-y-2">
@@ -729,11 +753,22 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               </div>
             )}
 
-            {stayModal.action === 'checkout' && (stayModal.booking.financials.balanceDue || 0) <= 0.01 && (
+            {stayModal.action === 'checkout' && guestDueOf(stayModal.booking.financials) <= 0.01 && (
               <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 font-semibold">
                 {ar
                   ? `لا يوجد رصيد مستحق — الإجمالي ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} مدفوع بالكامل.`
                   : `No balance due — total ${fmtMoney(stayModal.booking.financials.totalAmount ?? 0, cur)} is fully paid.`}
+              </div>
+            )}
+
+            {/* Pending-only checkout: the guest owes nothing more, but part
+                of what he paid still awaits confirmation — an amber warning
+                (not a block) listing the pending amounts before confirming. */}
+            {stayModal.action === 'checkout' && guestDueOf(stayModal.booking.financials) <= 0.01 && (stayModal.booking.financials.pendingApprovalAmount || 0) > 0 && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold">
+                {ar
+                  ? `⚠ تنبيه: ${fmtMoney(stayModal.booking.financials.pendingApprovalAmount, cur)} من حساب النزيل تم تحصيلها لكنها ما زالت بانتظار التأكيد — الخروج مسموح، وسيبقى المبلغ معلّقًا حتى يعتمده المدير، ولا يُحصَّل مرة ثانية.`
+                  : `⚠ Note: ${fmtMoney(stayModal.booking.financials.pendingApprovalAmount, cur)} of this guest's account was collected but still awaits confirmation — check-out is allowed; the amount stays pending until a manager confirms it, and must not be collected again.`}
               </div>
             )}
 
@@ -744,8 +779,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 disabled={
                   stayBusy ||
                   Boolean(stayInfo) ||
+                  Boolean(stayWarn) ||
                   (stayModal.action === 'checkout' &&
-                    (stayModal.booking.financials.balanceDue || 0) > 0.01 &&
+                    guestDueOf(stayModal.booking.financials) > 0.01 &&
                     (!checkoutOverride || !overrideReason.trim()))
                 }
                 className={`btn-primary ${stayModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : ''}`}>
@@ -789,7 +825,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               <tfoot>
                 <tr className="font-bold">
                   <td colSpan={3} className="border p-2 text-end">{ar ? 'الرصيد المستحق' : 'Balance Due'}</td>
-                  <td className="border p-2 text-end text-rose-600">{fmtMoney(printBooking.financials.balanceDue, cur)}</td>
+                  <td className="border p-2 text-end text-rose-600">{fmtMoney(guestDueOf(printBooking.financials), cur)}</td>
                 </tr>
               </tfoot>
             </table>
