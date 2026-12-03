@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import { createDatabaseBackup, getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
@@ -13,6 +14,85 @@ import { getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 
 export const authRouter = Router();
+
+// ===== HR TRACK: role/user change log + admin safety guards =====
+// Every write to roles / role_permissions / users.role_id /
+// users.is_active writes BOTH an audit_logs row (full JSON) and a
+// role_change_logs row (readable line), in the same transaction.
+
+type RoleChangeKind =
+  | 'ROLE_CREATED' | 'ROLE_UPDATED' | 'ROLE_DEACTIVATED'
+  | 'PERMISSION_GRANTED' | 'PERMISSION_REVOKED'
+  | 'USER_ROLE_CHANGED' | 'USER_CREATED' | 'USER_DEACTIVATED' | 'USER_REACTIVATED';
+
+function lastAuditId(db: DatabaseSync, propertyId: number): number | null {
+  const row = db
+    .prepare('SELECT id FROM audit_logs WHERE property_id = ? ORDER BY id DESC LIMIT 1')
+    .get(propertyId) as { id: number } | undefined;
+  return row ? Number(row.id) : null;
+}
+
+function writeRoleChangeLog(
+  db: DatabaseSync,
+  params: {
+    propertyId: number;
+    actorId: number;
+    targetType: 'ROLE' | 'USER' | 'PERMISSION';
+    targetId: number;
+    targetLabel: string;
+    changeKind: RoleChangeKind;
+    detailAr: string;
+  }
+): void {
+  db.prepare(
+    `INSERT INTO role_change_logs (property_id, actor_id, target_type, target_id, target_label, change_kind, detail_ar, audit_log_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.propertyId, params.actorId, params.targetType, params.targetId,
+    params.targetLabel, params.changeKind, params.detailAr, lastAuditId(db, params.propertyId)
+  );
+}
+
+function roleHasPermission(db: DatabaseSync, roleId: number, code: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS ok FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id
+       WHERE rp.role_id = ? AND p.code = ? LIMIT 1`
+    )
+    .get(roleId, code) as { ok: number } | undefined;
+  return Boolean(row);
+}
+
+function activeUsersWithPermission(
+  db: DatabaseSync,
+  propertyId: number,
+  code: string,
+  excludeUserId?: number
+): Array<{ id: number; username: string; full_name: string }> {
+  return db
+    .prepare(
+      `SELECT u.id, u.username, u.full_name FROM users u
+       JOIN role_permissions rp ON rp.role_id = u.role_id
+       JOIN permissions p ON p.id = rp.permission_id
+       WHERE u.property_id = ? AND u.is_active = 1 AND p.code = ? AND u.id != ?
+       GROUP BY u.id ORDER BY u.id ASC`
+    )
+    .all(propertyId, code, excludeUserId ?? -1) as Array<{ id: number; username: string; full_name: string }>;
+}
+
+/** Blockers that refuse a deactivation: open shift / pending approvals the user filed. */
+function deactivationBlockers(db: DatabaseSync, propertyId: number, targetUserId: number): string[] {
+  const blockers: string[] = [];
+  const openShifts = db
+    .prepare(`SELECT shift_number FROM fd_shifts WHERE property_id = ? AND opened_by = ? AND status = 'OPEN'`)
+    .all(propertyId, targetUserId) as Array<{ shift_number: string }>;
+  for (const s of openShifts) blockers.push(`وردية مفتوحة (${s.shift_number})`);
+  const pending = db
+    .prepare(`SELECT COUNT(*) AS c FROM approval_requests WHERE property_id = ? AND requested_by = ? AND status = 'PENDING_APPROVAL'`)
+    .get(propertyId, targetUserId) as { c: number };
+  if (Number(pending.c || 0) > 0) blockers.push(`${pending.c} طلب اعتماد معلق بانتظار البت`);
+  return blockers;
+}
 
 authRouter.post('/auth/login', (req, res) => {
   const { username, password } = req.body || {};
@@ -496,7 +576,7 @@ authRouter.get('/admin/users', requireAuth, requirePermission('admin.users'), (r
   res.json({ users, roles });
 });
 
-authRouter.post('/admin/users', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
   const { username, password, fullName, roleId, department, email, phone } = req.body || {};
   if (!username || !password || !fullName || !roleId) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'username, password, fullName, roleId are required' });
@@ -504,6 +584,18 @@ authRouter.post('/admin/users', requireAuth, requirePermission('admin.users'), (
   }
   const db = getDb();
   const pid = req.user!.propertyId;
+  const role = db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
+    | { id: number; code: string; name_ar: string }
+    | undefined;
+  if (!role) {
+    res.status(404).json({ error: 'ROLE_NOT_FOUND', message: 'الدور غير موجود' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(String(username).trim()) as { id: number } | undefined;
+  if (existing) {
+    res.status(409).json({ error: 'USERNAME_DUPLICATE', message: `اسم المستخدم ${String(username).trim()} مستخدم بالفعل` });
+    return;
+  }
   const pwdHash = hashPassword(String(password));
   const result = withTransaction(db, () => {
     const r = db
@@ -522,16 +614,71 @@ authRouter.post('/admin/users', requireAuth, requirePermission('admin.users'), (
       entityId: id,
       after: { username, fullName, roleId }
     });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId: id,
+      targetLabel: String(username).trim(), changeKind: 'USER_CREATED',
+      detailAr: `أنشأ المستخدم ${String(username).trim()} (${String(fullName)}) بدور ${role.name_ar}`
+    });
     return id;
   });
   res.status(201).json({ id: result });
 });
 
-authRouter.patch('/admin/users/:id', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const targetId = Number(req.params.id);
   const { isActive, roleId, password, fullName } = req.body || {};
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+    | { id: number; username: string; full_name: string; role_id: number; is_active: number }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'المستخدم غير موجود' });
+    return;
+  }
+  // Guards (audit §1.2.4): validate the role, refuse self-demotion,
+  // self-deactivation, deactivating the last admin, and deactivating
+  // a user with open shifts / pending approvals.
+  let newRole: { id: number; code: string; name_ar: string } | undefined;
+  if (roleId !== undefined) {
+    newRole = db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
+      | { id: number; code: string; name_ar: string }
+      | undefined;
+    if (!newRole) {
+      res.status(404).json({ error: 'ROLE_NOT_FOUND', message: 'الدور غير موجود' });
+      return;
+    }
+    if (targetId === req.user!.id && !roleHasPermission(db, newRole.id, 'admin.users')) {
+      res.status(403).json({ error: 'SELF_LOCKOUT', message: 'لا يمكنك تغيير دورك أنت إلى دور بلا صلاحية إدارة المستخدمين — ستحرم نفسك من الإدارة' });
+      return;
+    }
+    if (Number(roleId) !== target.role_id && roleHasPermission(db, target.role_id, 'roles.manage') && !roleHasPermission(db, newRole.id, 'roles.manage')) {
+      const others = activeUsersWithPermission(db, pid, 'roles.manage', targetId);
+      if (others.length === 0) {
+        res.status(403).json({ error: 'LAST_ROLES_MANAGER', message: 'لا يمكن نقل هذا المستخدم من دوره — لا يوجد مستخدم نشط آخر يملك إدارة الأدوار' });
+        return;
+      }
+    }
+  }
+  if (isActive === false && target.is_active === 1) {
+    if (targetId === req.user!.id) {
+      res.status(403).json({ error: 'SELF_DEACTIVATE', message: 'لا يمكنك تعطيل حسابك أنت' });
+      return;
+    }
+    if (roleHasPermission(db, target.role_id, 'admin.users')) {
+      const others = activeUsersWithPermission(db, pid, 'admin.users', targetId);
+      if (others.length === 0) {
+        res.status(409).json({ error: 'LAST_ADMIN', message: 'لا يمكن تعطيل آخر مدير نشط يملك إدارة المستخدمين' });
+        return;
+      }
+    }
+    const blockers = deactivationBlockers(db, pid, targetId);
+    if (blockers.length > 0) {
+      res.status(409).json({ error: 'DEACTIVATE_BLOCKED', message: `لا يمكن تعطيل المستخدم — ${blockers.join('؛ ')}`, blockers });
+      return;
+    }
+  }
+  const before = { isActive: target.is_active === 1, roleId: target.role_id, fullName: target.full_name };
   withTransaction(db, () => {
     if (isActive !== undefined) {
       db.prepare('UPDATE users SET is_active = ? WHERE id = ? AND property_id = ?').run(isActive ? 1 : 0, targetId, pid);
@@ -552,7 +699,97 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('admin.users
       action: 'USER_UPDATED',
       entityType: 'USER',
       entityId: targetId,
+      before,
       after: { isActive, roleId, fullName }
+    });
+    if (roleId !== undefined && Number(roleId) !== target.role_id) {
+      writeRoleChangeLog(db, {
+        propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
+        targetLabel: target.username, changeKind: 'USER_ROLE_CHANGED',
+        detailAr: `غيّر دور المستخدم ${target.username} إلى ${newRole!.name_ar}`
+      });
+    }
+    if (isActive !== undefined && Boolean(isActive) !== (target.is_active === 1)) {
+      writeRoleChangeLog(db, {
+        propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
+        targetLabel: target.username, changeKind: isActive ? 'USER_REACTIVATED' : 'USER_DEACTIVATED',
+        detailAr: isActive ? `أعاد تفعيل المستخدم ${target.username}` : `عطّل المستخدم ${target.username}`
+      });
+    }
+  });
+  res.json({ ok: true });
+});
+
+// Explicit deactivate / reactivate (same guards as PATCH).
+authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const targetId = Number(req.params.id);
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+    | { id: number; username: string; role_id: number; is_active: number }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'المستخدم غير موجود' });
+    return;
+  }
+  if (target.is_active === 0) {
+    res.json({ ok: true, alreadyInactive: true });
+    return;
+  }
+  if (targetId === req.user!.id) {
+    res.status(403).json({ error: 'SELF_DEACTIVATE', message: 'لا يمكنك تعطيل حسابك أنت' });
+    return;
+  }
+  if (roleHasPermission(db, target.role_id, 'admin.users')) {
+    const others = activeUsersWithPermission(db, pid, 'admin.users', targetId);
+    if (others.length === 0) {
+      res.status(409).json({ error: 'LAST_ADMIN', message: 'لا يمكن تعطيل آخر مدير نشط يملك إدارة المستخدمين' });
+      return;
+    }
+  }
+  const blockers = deactivationBlockers(db, pid, targetId);
+  if (blockers.length > 0) {
+    res.status(409).json({ error: 'DEACTIVATE_BLOCKED', message: `لا يمكن تعطيل المستخدم — ${blockers.join('؛ ')}`, blockers });
+    return;
+  }
+  withTransaction(db, () => {
+    db.prepare('UPDATE users SET is_active = 0 WHERE id = ? AND property_id = ?').run(targetId, pid);
+    writeAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'USER_UPDATED', entityType: 'USER', entityId: targetId,
+      before: { isActive: true }, after: { isActive: false }
+    });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
+      targetLabel: target.username, changeKind: 'USER_DEACTIVATED',
+      detailAr: `عطّل المستخدم ${target.username}`
+    });
+  });
+  res.json({ ok: true });
+});
+
+authRouter.post('/admin/users/:id/reactivate', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const targetId = Number(req.params.id);
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+    | { id: number; username: string; is_active: number }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'المستخدم غير موجود' });
+    return;
+  }
+  withTransaction(db, () => {
+    db.prepare('UPDATE users SET is_active = 1 WHERE id = ? AND property_id = ?').run(targetId, pid);
+    writeAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'USER_UPDATED', entityType: 'USER', entityId: targetId,
+      before: { isActive: false }, after: { isActive: true }
+    });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
+      targetLabel: target.username, changeKind: 'USER_REACTIVATED',
+      detailAr: `أعاد تفعيل المستخدم ${target.username}`
     });
   });
   res.json({ ok: true });
@@ -563,7 +800,7 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('admin.users
 // 012 backfill). From the Admin page the manager can tick permissions
 // on/off per role. Guard: nobody can remove 'admin.users' from their
 // OWN role — that would lock permission management itself away.
-authRouter.get('/admin/roles', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/roles', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
   const db = getDb();
   const roles = db.prepare('SELECT * FROM roles ORDER BY id ASC').all() as Array<{ id: number; code: string; name_ar: string; name_en: string }>;
   const permissions = db.prepare('SELECT * FROM permissions ORDER BY module, code').all();
@@ -572,10 +809,183 @@ authRouter.get('/admin/roles', requireAuth, requirePermission('admin.users'), (r
   for (const l of links) {
     (byRole[l.role_id] ||= []).push(l.permission_id);
   }
-  res.json({ roles: roles.map((r) => ({ ...r, permissionIds: byRole[r.id] || [] })), permissions });
+  const counts = db
+    .prepare('SELECT role_id, COUNT(*) AS c FROM users WHERE is_active = 1 GROUP BY role_id')
+    .all() as Array<{ role_id: number; c: number }>;
+  const memberCount: Record<number, number> = {};
+  for (const c of counts) memberCount[c.role_id] = Number(c.c);
+  res.json({ roles: roles.map((r) => ({ ...r, permissionIds: byRole[r.id] || [], memberCount: memberCount[r.id] || 0 })), permissions });
 });
 
-authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermission('admin.users'), (req: AuthedRequest, res) => {
+// Permission catalog grouped by module (for the roles matrix).
+authRouter.get('/admin/permissions', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const permissions = db.prepare('SELECT * FROM permissions ORDER BY module, code').all() as Array<{ module: string }>;
+  const grouped: Record<string, Array<unknown>> = {};
+  for (const p of permissions) (grouped[p.module] ||= []).push(p);
+  res.json({ permissions, grouped });
+});
+
+// Readable change log for the Roles page "سجل التغييرات" tab.
+authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const where = ['property_id = ?'];
+  const params: Array<string | number> = [pid];
+  if (req.query.targetType) {
+    where.push('target_type = ?');
+    params.push(String(req.query.targetType));
+  }
+  if (req.query.targetId) {
+    where.push('target_id = ?');
+    params.push(Number(req.query.targetId));
+  }
+  if (req.query.actorId) {
+    where.push('actor_id = ?');
+    params.push(Number(req.query.actorId));
+  }
+  const rows = db
+    .prepare(
+      `SELECT rcl.*, u.username AS actor_username, u.full_name AS actor_name
+       FROM role_change_logs rcl LEFT JOIN users u ON u.id = rcl.actor_id
+       WHERE ${where.join(' AND ')} ORDER BY rcl.id DESC LIMIT 200`
+    )
+    .all(...params);
+  res.json({ changes: rows });
+});
+
+authRouter.post('/admin/roles', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const { code, nameAr, nameEn, description } = req.body || {};
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]*$/.test(cleanCode)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'code must be UPPER_SNAKE (e.g. NIGHT_SHIFT_LEAD)' });
+    return;
+  }
+  if (!nameAr || !nameEn) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'nameAr and nameEn are required' });
+    return;
+  }
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const dup = db.prepare('SELECT id FROM roles WHERE code = ?').get(cleanCode) as { id: number } | undefined;
+  if (dup) {
+    res.status(409).json({ error: 'ROLE_CODE_DUPLICATE', message: `الدور ${cleanCode} موجود بالفعل` });
+    return;
+  }
+  const id = withTransaction(db, () => {
+    const r = db
+      .prepare(`INSERT INTO roles (code, name_ar, name_en, description, is_system) VALUES (?, ?, ?, ?, 0)`)
+      .run(cleanCode, String(nameAr), String(nameEn), String(description || ''));
+    const roleId = Number(r.lastInsertRowid);
+    writeAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'ROLE_CREATED', entityType: 'ROLE', entityId: roleId,
+      after: { code: cleanCode, nameAr, nameEn }
+    });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
+      targetLabel: String(nameAr), changeKind: 'ROLE_CREATED',
+      detailAr: `أنشأ الدور ${String(nameAr)} (${cleanCode})`
+    });
+    return roleId;
+  });
+  res.status(201).json({ id });
+});
+
+authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const roleId = Number(req.params.id);
+  const { code, nameAr, nameEn, description } = req.body || {};
+  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
+    | { id: number; code: string; name_ar: string; name_en: string; description: string; is_system: number }
+    | undefined;
+  if (!role) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الدور غير موجود' });
+    return;
+  }
+  let newCode = role.code;
+  if (code !== undefined && String(code).trim().toUpperCase() !== role.code) {
+    if (role.is_system === 1) {
+      res.status(403).json({ error: 'SYSTEM_ROLE_CODE_LOCKED', message: 'لا يمكن تغيير كود دور نظامي' });
+      return;
+    }
+    newCode = String(code).trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]*$/.test(newCode)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'code must be UPPER_SNAKE' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM roles WHERE code = ? AND id != ?').get(newCode, roleId) as { id: number } | undefined;
+    if (dup) {
+      res.status(409).json({ error: 'ROLE_CODE_DUPLICATE', message: `الدور ${newCode} موجود بالفعل` });
+      return;
+    }
+  }
+  const before = { code: role.code, nameAr: role.name_ar, nameEn: role.name_en, description: role.description };
+  withTransaction(db, () => {
+    db.prepare('UPDATE roles SET code = ?, name_ar = ?, name_en = ?, description = ? WHERE id = ?').run(
+      newCode,
+      nameAr !== undefined ? String(nameAr) : role.name_ar,
+      nameEn !== undefined ? String(nameEn) : role.name_en,
+      description !== undefined ? String(description) : role.description,
+      roleId
+    );
+    writeAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'ROLE_UPDATED', entityType: 'ROLE', entityId: roleId,
+      before, after: { code: newCode, nameAr, nameEn, description }
+    });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
+      targetLabel: nameAr !== undefined ? String(nameAr) : role.name_ar, changeKind: 'ROLE_UPDATED',
+      detailAr: `عدّل الدور ${role.name_ar} (${role.code})`
+    });
+  });
+  res.json({ ok: true });
+});
+
+authRouter.delete('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const roleId = Number(req.params.id);
+  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
+    | { id: number; code: string; name_ar: string; is_system: number }
+    | undefined;
+  if (!role) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الدور غير موجود' });
+    return;
+  }
+  if (role.is_system === 1) {
+    res.status(403).json({ error: 'SYSTEM_ROLE_PROTECTED', message: 'لا يمكن حذف دور نظامي' });
+    return;
+  }
+  const members = db.prepare('SELECT username, full_name FROM users WHERE role_id = ? AND is_active = 1').all(roleId) as Array<{ username: string; full_name: string }>;
+  if (members.length > 0) {
+    res.status(409).json({
+      error: 'ROLE_HAS_MEMBERS',
+      message: `لا يمكن حذف الدور — لديه ${members.length} عضو نشط: ${members.map((m) => m.full_name || m.username).join('، ')}`,
+      members
+    });
+    return;
+  }
+  withTransaction(db, () => {
+    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
+    db.prepare('DELETE FROM roles WHERE id = ?').run(roleId);
+    writeAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'ROLE_DELETED', entityType: 'ROLE', entityId: roleId,
+      before: { code: role.code, nameAr: role.name_ar }
+    });
+    writeRoleChangeLog(db, {
+      propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
+      targetLabel: role.name_ar, changeKind: 'ROLE_DEACTIVATED',
+      detailAr: `حذف الدور ${role.name_ar} (${role.code})`
+    });
+  });
+  res.json({ ok: true });
+});
+
+authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
   const db = getDb();
   const roleId = Number(req.params.roleId);
   const { permissionIds } = req.body || {};
@@ -583,7 +993,7 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'permissionIds array is required' });
     return;
   }
-  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as { id: number; code: string } | undefined;
+  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as { id: number; code: string; name_ar: string } | undefined;
   if (!role) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Role not found' });
     return;
@@ -598,6 +1008,22 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
     res.status(403).json({ error: 'SELF_LOCKOUT', message: 'لا يمكنك إزالة صلاحية إدارة المستخدمين من دورك أنت — ستحرم نفسك من إدارة الصلاحيات' });
     return;
   }
+  // Last-roles-manager guard: the system must never lose every holder
+  // of roles.manage.
+  const rolesManageId = valid.find((p) => p.code === 'roles.manage')?.id;
+  const beforeIds = (db.prepare('SELECT permission_id FROM role_permissions WHERE role_id = ?').all(roleId) as Array<{ permission_id: number }>).map((r) => r.permission_id);
+  if (rolesManageId && beforeIds.includes(rolesManageId) && !wanted.includes(rolesManageId)) {
+    const otherHolders = db
+      .prepare(`SELECT COUNT(*) AS c FROM role_permissions WHERE permission_id = ? AND role_id != ?`)
+      .get(rolesManageId, roleId) as { c: number };
+    if (Number(otherHolders.c || 0) === 0) {
+      res.status(403).json({ error: 'LAST_ROLES_MANAGER', message: 'لا يمكن إزالة إدارة الأدوار من آخر دور يملكها — سيُقفل النظام على الجميع' });
+      return;
+    }
+  }
+  const codeById = new Map(valid.map((p) => [p.id, p.code]));
+  const granted = wanted.filter((id) => !beforeIds.includes(id));
+  const revoked = beforeIds.filter((id) => !wanted.includes(id));
   withTransaction(db, () => {
     db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
     for (const pid of wanted) {
@@ -610,8 +1036,23 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
       action: 'ROLE_PERMISSIONS_UPDATED',
       entityType: 'ROLE',
       entityId: roleId,
-      after: { roleCode: role.code, permissionCount: wanted.length }
+      before: { roleCode: role.code, permissionIds: beforeIds },
+      after: { roleCode: role.code, permissionIds: wanted, granted: granted.map((id) => codeById.get(id)), revoked: revoked.map((id) => codeById.get(id)) }
     });
+    for (const id of granted) {
+      writeRoleChangeLog(db, {
+        propertyId: req.user!.propertyId, actorId: req.user!.id, targetType: 'PERMISSION', targetId: id,
+        targetLabel: role.name_ar, changeKind: 'PERMISSION_GRANTED',
+        detailAr: `أضاف صلاحية ${codeById.get(id)} لدور ${role.name_ar}`
+      });
+    }
+    for (const id of revoked) {
+      writeRoleChangeLog(db, {
+        propertyId: req.user!.propertyId, actorId: req.user!.id, targetType: 'PERMISSION', targetId: id,
+        targetLabel: role.name_ar, changeKind: 'PERMISSION_REVOKED',
+        detailAr: `أزال صلاحية ${codeById.get(id)} من دور ${role.name_ar}`
+      });
+    }
   });
   res.json({ ok: true, permissionCount: wanted.length });
 });
