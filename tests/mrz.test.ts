@@ -201,3 +201,47 @@ test('After-run regression: 47-char MRZ line 1 (filler read as letters) still pa
   assert.equal(r.documentNumber.value, 'F87654321');
   assert.equal(r.allChecksOk, true);
 });
+
+test('Follow-up regression (fixture 15): a 27-char TD3 name line whose trailing filler Tesseract dropped still parses', () => {
+  // The MRZ-crop second pass reads the name line as
+  // "P<EGYTEST<<OMAR<<KHALED<<<<" (27 chars) — the old 28-char
+  // candidate floor dropped it, so the crop pass alone had one
+  // candidate line and parseMrz returned null, and the merge gate in
+  // runDocumentOcr never ran. A name line starting with a document
+  // code (P</I</V< + 3-letter state) is a candidate from 20 chars.
+  const r = parseMrz([
+    'P<EGYTEST<<OMAR<<KHALED<<<<',
+    'A555566662EGY9308259M3401206<<<<<<<<<<<<<<Q6'
+  ]);
+  assert.ok(r, 'short name line must not kill the MRZ');
+  assert.equal(r.format, 'TD3');
+  assert.equal(r.documentNumber.value, 'A55556666');
+  assert.equal(r.givenNames, 'OMAR KHALED');
+  assert.equal(r.surname, 'TEST');
+  assert.equal(r.allChecksOk, true, 'Q at the personal check position is repaired to 0');
+});
+
+test('Follow-up regression (fixture 15): filler read as letters directly after the << separator is dropped', () => {
+  // The whole-page pass reads the name field as
+  // "TEST<<OMAR<<KHALED<<CCCCECECCCECCCEECC" — the filler letters
+  // directly follow the '<<' separator, so the old run-length rule
+  // (filler run >= 3) never fired and the garbage became a given name.
+  const r = parseMrz([
+    'P<EGYTEST<<OMAR<<KHALED<<CCCCECECCCECCCEECC',
+    'A555566662EGY9308259M3401206<<<<<<<<<<<<<<06'
+  ]);
+  assert.ok(r);
+  assert.equal(r.givenNames, 'OMAR KHALED');
+  assert.equal(r.surname, 'TEST');
+});
+
+test('Follow-up: a real short given name of only C/E/Q letters (CECE) is kept', () => {
+  // The filler-letters rule has a >= 5 floor so a real 4-letter name
+  // such as CECE is never dropped as padding.
+  const r = parseMrz([
+    'P<EGYTEST<<CECE<<<<<<<<<<<<<<<<<<<<<<<<<<<<',
+    'A555566662EGY9308259M3401206<<<<<<<<<<<<<<06'
+  ]);
+  assert.ok(r);
+  assert.equal(r.givenNames, 'CECE');
+});
