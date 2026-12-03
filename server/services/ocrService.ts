@@ -1,246 +1,449 @@
-import { createWorker } from 'tesseract.js';
+// OCR orchestration: preprocess -> pooled Tesseract -> deterministic
+// parsers (MRZ, Egyptian ID) -> honest confidences.
+// - No fabricated confidence floors: a field's confidence is the measured
+//   OCR confidence (or the source field's, for deterministically derived
+//   fields); unverified fields are marked verified:false.
+// - requiresHumanReview is COMPUTED from quality signals (low confidence,
+//   failed MRZ checks, invalid ID structure, repairs, missing required
+//   fields). The workflow-level review gate (every scan stays
+//   PENDING_REVIEW until a supervisor approves) is unchanged and lives in
+//   the route — this flag only tells the reviewer how much to trust the
+//   machine's reading.
+// - Engine failure THROWS OcrEngineError (the route maps it to 502 and
+//   stores no row). Nothing like `OCR_ENGINE_FALLBACK:` is ever stored.
 import fs from 'node:fs';
+import { parseMrz, detectMrzLines, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
+import { extractEgyptianIdFields, normalizeArabicDigits, type EgyptianIdParse } from './egyptianId.ts';
+import { preprocessImage, cropMrzBand, PreprocessError } from './ocrPreprocess.ts';
+import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
+import { pickLanguageSet, type LanguageSetId } from './ocrLanguages.ts';
+import { isSupportedImage } from './ocrUploadValidation.ts';
+import { nationalityName } from './countryCodes.ts';
+
+export { shutdownOcrPool } from './ocrWorkerPool.ts';
+export { OcrEngineError };
 
 export interface OcrFieldExtraction {
   value: string;
   confidence: number;
   lowConfidence: boolean;
+  /** Passed structural / check-digit validation (MRZ checks, ID structure). */
+  verified: boolean;
+  /** Raw OCR line this field came from, when known (review provenance). */
+  source?: string;
 }
+
+export type OcrTemplate = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT_MRZ' | 'PASSPORT_VISUAL' | 'GENERIC';
 
 export interface OcrExtractionResult {
   documentType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER';
+  template: OcrTemplate;
+  side?: 'front' | 'back';
   rawText: string;
   overallConfidence: number;
   requiresHumanReview: boolean;
   fields: {
     fullName: OcrFieldExtraction;
+    fullNameAr: OcrFieldExtraction;
     idNumber: OcrFieldExtraction;
     nationality: OcrFieldExtraction;
     dateOfBirth: OcrFieldExtraction;
     issueDate: OcrFieldExtraction;
     expiryDate: OcrFieldExtraction;
     documentType: OcrFieldExtraction;
+    gender: OcrFieldExtraction;
+    address: OcrFieldExtraction;
+    governorate: OcrFieldExtraction;
+  };
+  mrz: MrzParseResult | null;
+  egyptianId: EgyptianIdParse | null;
+  repairs: MrzRepair[];
+  warnings: string[];
+  processingMs: number;
+  languageSet: LanguageSetId;
+  engine: string;
+  preprocessingSteps: string[];
+  lowResolutionSource: boolean;
+}
+
+export interface ScanOptions {
+  documentType?: string;
+  languageHint?: string;
+  mode?: 'fast' | 'accurate';
+  side?: 'front' | 'back';
+}
+
+const LOW_CONF_THRESHOLD = 75;
+
+function mkField(value: string, confidence: number, verified: boolean, source?: string): OcrFieldExtraction {
+  const conf = Math.round(Math.max(0, Math.min(100, confidence)));
+  return {
+    value,
+    confidence: value ? conf : 0,
+    lowConfidence: !value || conf < LOW_CONF_THRESHOLD,
+    verified: Boolean(value) && verified,
+    ...(source ? { source } : {})
   };
 }
 
-function parseArabicOrEnglishIdText(rawText: string, wordConfidences: number[], avgConfidence: number): OcrExtractionResult {
-  const clean = rawText.replace(/\r/g, '\n').trim();
+const DATE_RE = /\b(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b/;
+function normalizeDate(raw: string): string {
+  const p = raw.replace(/\//g, '-').split('-');
+  if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
+  return `${p[2]}-${p[1]}-${p[0]}`;
+}
+
+function isRealIsoDate(iso: string): boolean {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return dt.getUTCFullYear() === Number(m[1]) && dt.getUTCMonth() === Number(m[2]) - 1 && dt.getUTCDate() === Number(m[3]);
+}
+
+export function parseArabicOrEnglishIdText(
+  rawText: string,
+  wordConfidences: number[],
+  avgConfidence: number,
+  opts: { side?: 'front' | 'back'; now?: Date } = {}
+): OcrExtractionResult {
+  // Normalise digits across the WHOLE text before line-splitting (the old
+  // code only normalised inside two regexes, so the key-value loop still
+  // saw Eastern Arabic digits).
+  const clean = normalizeArabicDigits(rawText.replace(/\r/g, '\n')).trim();
   const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+  const now = opts.now || new Date();
+  const avg = Math.max(0, Math.min(100, avgConfidence || 0));
+  const warnings: string[] = [];
+  const repairs: MrzRepair[] = [];
 
-  // Detect Passport MRZ (starts with P< or contains <<<)
-  const mrzLines = lines.filter((l) => /P<[A-Z]{3}/.test(l) || (l.includes('<<') && l.length >= 25));
-  const isPassport = mrzLines.length >= 1 || /passport|جواز\s*سفر/i.test(clean);
-
-  // Detect Egyptian 14-digit National ID (starts with 2 or 3)
-  const normalizedDigits = clean.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-  const egyptIdMatch = normalizedDigits.match(/\b([23]\d{13})\b/);
-  const passportNumMatch = clean.match(/\b([A-Z]{1,2}\d{6,9})\b/);
-
-  let idNumber = '';
-  let idConf = 0;
-  let dob = '';
-  let dobConf = 0;
-  let nationality = '';
-  let natConf = 0;
   let fullName = '';
-  let nameConf = 0;
+  let fullNameAr = '';
+  let fullNameSource = '';
+  let idNumber = '';
+  let idVerified = false;
+  let dob = '';
+  let dobVerified = false;
+  let nationality = '';
+  let natVerified = false;
   let issueDate = '';
-  let issueConf = 0;
   let expiryDate = '';
-  let expiryConf = 0;
+  let gender = '';
+  let address = '';
+  let governorate = '';
+  let mrz: MrzParseResult | null = null;
+  let egyptianId: EgyptianIdParse | null = null;
+  let template: OcrTemplate = 'GENERIC';
 
-  if (egyptIdMatch) {
-    idNumber = egyptIdMatch[1];
-    idConf = Math.min(95, Math.max(avgConfidence, 82));
-    // Derive DOB from Egyptian 14-digit ID: C YY MM DD ...
-    const century = idNumber[0] === '2' ? '19' : '20';
-    const yy = idNumber.slice(1, 3);
-    const mm = idNumber.slice(3, 5);
-    const dd = idNumber.slice(5, 7);
-    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-      dob = `${century}${yy}-${mm}-${dd}`;
-      dobConf = 88;
+  // 1. MRZ (authoritative when its check digits pass).
+  const mrzLines = detectMrzLines(clean);
+  if (mrzLines.length >= 2) {
+    mrz = parseMrz(mrzLines, now);
+  }
+  if (mrz) {
+    repairs.push(...mrz.repairs);
+    if (!mrz.allChecksOk) warnings.push('MRZ check digit(s) failed — verify every field manually');
+    if (mrz.repairs.length > 0) {
+      warnings.push(
+        `MRZ repaired (${mrz.repairs.map((r) => `${r.field} @${r.line}:${r.position} ${r.from}→${r.to}`).join('; ')}) — confirm before approval`
+      );
     }
-    nationality = 'Egyptian';
-    natConf = 85;
-  } else if (mrzLines.length > 0) {
-    const line1 = mrzLines.find((l) => l.startsWith('P<')) || mrzLines[0];
-    if (line1.startsWith('P<')) {
-      const natCode = line1.slice(2, 5).replace(/</g, '');
-      const namesPart = line1.slice(5).split('<<');
-      const surname = (namesPart[0] || '').replace(/</g, ' ').trim();
-      const given = (namesPart[1] || '').replace(/</g, ' ').trim();
-      fullName = `${given} ${surname}`.trim();
-      nameConf = fullName ? Math.max(70, avgConfidence) : 30;
-      nationality = natCode || 'Unknown';
-      natConf = natCode ? 80 : 30;
+    idNumber = mrz.documentNumber.value;
+    idVerified = mrz.documentNumber.checkDigitOk === true && mrz.compositeOk;
+    if (mrz.dateOfBirth.value) {
+      dob = mrz.dateOfBirth.value;
+      dobVerified = mrz.dateOfBirth.checkDigitOk === true;
     }
-    if (mrzLines[1] && mrzLines[1].length >= 28) {
-      const l2 = mrzLines[1];
-      idNumber = l2.slice(0, 9).replace(/</g, '').trim();
-      idConf = idNumber ? 82 : 35;
-      const dobRaw = l2.slice(13, 19);
-      if (/^\d{6}$/.test(dobRaw)) {
-        const y = Number(dobRaw.slice(0, 2));
-        const prefix = y > 30 ? '19' : '20';
-        dob = `${prefix}${dobRaw.slice(0, 2)}-${dobRaw.slice(2, 4)}-${dobRaw.slice(4, 6)}`;
-        dobConf = 80;
-      }
-      const expRaw = l2.slice(21, 27);
-      if (/^\d{6}$/.test(expRaw)) {
-        expiryDate = `20${expRaw.slice(0, 2)}-${expRaw.slice(2, 4)}-${expRaw.slice(4, 6)}`;
-        expiryConf = 80;
-      }
-    }
-  } else if (passportNumMatch) {
-    idNumber = passportNumMatch[1];
-    idConf = Math.max(55, avgConfidence - 5);
+    if (mrz.expiryDate.value) expiryDate = mrz.expiryDate.value;
+    if (mrz.expiryExpired) warnings.push('Passport expiry date is in the past');
+    nationality = mrz.nationalityName || mrz.nationality;
+    natVerified = mrz.nationalityName !== null;
+    if (!mrz.nationalityName && mrz.nationality) warnings.push(`Unknown MRZ nationality code ${mrz.nationality} — verify`);
+    fullName = `${mrz.givenNames} ${mrz.surname}`.trim();
+    fullNameSource = 'MRZ line 1';
+    gender = mrz.sex === 'F' ? 'female' : mrz.sex === 'M' ? 'male' : '';
+    template = 'PASSPORT_MRZ';
   }
 
-  // Fallback text key-value extraction for both Arabic and English cards
-  const dateMatches = normalizedDigits.match(/\b(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b/g) || [];
-  const normalizeDate = (raw: string) => {
-    const p = raw.replace(/\//g, '-').split('-');
-    if (p[0].length === 4) return `${p[0]}-${p[1]}-${p[2]}`;
-    return `${p[2]}-${p[1]}-${p[0]}`;
-  };
+  // 2. Egyptian national ID (front/back template). Anchor = 14-digit number.
+  const egypt = extractEgyptianIdFields(clean);
+  if (egypt.id) {
+    egyptianId = egypt.id;
+    template = opts.side === 'back' ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
+    warnings.push(...egypt.warnings);
+    if (!idNumber) {
+      idNumber = egypt.id.nationalId;
+      idVerified = egypt.id.structureOk;
+    }
+    if (!dob && egypt.dateOfBirth) {
+      dob = egypt.dateOfBirth;
+      dobVerified = egypt.id.structureOk;
+    }
+    if (!nationality) {
+      nationality = 'Egyptian';
+      natVerified = egypt.id.structureOk;
+    }
+    if (egypt.fullNameAr) {
+      fullNameAr = egypt.fullNameAr;
+      fullNameSource = egypt.sources.fullNameAr || '';
+      if (!fullName) fullName = egypt.fullNameAr;
+    }
+    if (egypt.address) address = egypt.address;
+    if (egypt.gender) gender = egypt.gender;
+    if (egypt.issueDate && !issueDate) issueDate = egypt.issueDate;
+    if (egypt.expiryDate && !expiryDate) expiryDate = egypt.expiryDate;
+    governorate = egypt.id.governorateNameEn;
+  }
 
+  // 3. Generic key-value extraction (labelled values only). No first-date /
+  // last-date fallback and no "first plausible line is the name" guess for
+  // templated documents — a missing date stays blank instead of wrong.
+  const isPassportText = Boolean(mrz) || /passport|جواز\s*سفر/i.test(clean);
   for (const line of lines) {
-    if (!fullName && /(?:name|الاسم)\s*[:：\-]?\s*(.+)/i.test(line)) {
+    if (!fullName) {
       const m = line.match(/(?:name|الاسم)\s*[:：\-]?\s*(.+)/i);
       if (m && m[1].trim().length >= 3) {
-        fullName = m[1].trim();
-        nameConf = Math.min(92, Math.max(55, avgConfidence));
+        fullName = m[1].replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
+        fullNameSource = line;
       }
     }
-    if (!nationality && /(?:nationality|الجنسية)\s*[:：\-]?\s*(.+)/i.test(line)) {
+    if (!nationality) {
       const m = line.match(/(?:nationality|الجنسية)\s*[:：\-]?\s*(.+)/i);
-      if (m) {
-        nationality = m[1].trim();
-        natConf = Math.max(60, avgConfidence);
+      if (m && m[1].trim()) {
+        const rawNat = m[1].trim();
+        const code = rawNat.replace(/[^A-Za-z]/g, '').toUpperCase();
+        nationality = code.length === 3 && nationalityName(code) ? nationalityName(code)! : rawNat;
+        natVerified = code.length === 3 && nationalityName(code) !== null;
       }
     }
-    if (!dob && /(?:birth|dob|ميلاد)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i.test(line)) {
-      const m = line.match(/(\d{2,4}[-/]\d{2}[-/]\d{2,4})/);
+    if (!dob) {
+      const m = line.match(/(?:birth|dob|ميلاد)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i);
       if (m) {
-        dob = normalizeDate(m[1]);
-        dobConf = Math.max(60, avgConfidence);
+        const d = normalizeDate(m[1]);
+        if (isRealIsoDate(d)) dob = d;
       }
     }
-    if (!issueDate && /(?:issue|إصدار|اصدار)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i.test(line)) {
-      const m = line.match(/(\d{2,4}[-/]\d{2}[-/]\d{2,4})/);
+    if (!issueDate) {
+      const m = line.match(/(?:issue|إصدار|اصدار)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i);
       if (m) {
-        issueDate = normalizeDate(m[1]);
-        issueConf = Math.max(58, avgConfidence);
+        const d = normalizeDate(m[1]);
+        if (isRealIsoDate(d)) issueDate = d;
       }
     }
-    if (!expiryDate && /(?:exp|expiry|valid|انتهاء|صالحة)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i.test(line)) {
-      const m = line.match(/(\d{2,4}[-/]\d{2}[-/]\d{2,4})/);
+    if (!expiryDate) {
+      const m = line.match(/(?:exp|expiry|valid|انتهاء|صالحة)\s*[:：\-]?\s*(\d{2,4}[-/]\d{2}[-/]\d{2,4})/i);
       if (m) {
-        expiryDate = normalizeDate(m[1]);
-        expiryConf = Math.max(58, avgConfidence);
+        const d = normalizeDate(m[1]);
+        if (isRealIsoDate(d)) expiryDate = d;
       }
     }
   }
 
-  // Heuristic if name still blank: pick first non-numeric multi-word line
-  if (!fullName) {
-    const candidate = lines.find((l) => l.length >= 5 && !/\d{4}/.test(l) && !/republic|identity|passport|بطاقة|جمهورية/i.test(l));
+  // 4. Last-resort name heuristic for GENERIC documents only: first
+  // multi-word non-numeric line. Capped confidence, never verified.
+  let nameHeuristic = false;
+  if (!fullName && template === 'GENERIC') {
+    const candidate = lines.find(
+      (l) => l.length >= 5 && !/\d{4}/.test(l) && !/republic|identity|passport|بطاقة|جمهورية/i.test(l)
+    );
     if (candidate) {
       fullName = candidate;
-      nameConf = Math.min(68, avgConfidence);
+      fullNameSource = candidate;
+      nameHeuristic = true;
     }
   }
-  if (!dob && dateMatches[0]) {
-    dob = normalizeDate(dateMatches[0]);
-    dobConf = 52;
-  }
-  if (!expiryDate && dateMatches.length > 1) {
-    expiryDate = normalizeDate(dateMatches[dateMatches.length - 1]);
-    expiryConf = 50;
-  }
 
-  const docType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER' = isPassport
+  const docType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER' = isPassportText
     ? 'PASSPORT'
-    : egyptIdMatch || /national|هوية|بطاقة|رقم قومي/i.test(clean)
-    ? 'NATIONAL_ID'
-    : 'OTHER';
+    : egyptianId || /national|هوية|بطاقة|رقم قومي/i.test(clean)
+      ? 'NATIONAL_ID'
+      : 'OTHER';
+  if (template === 'GENERIC' && docType === 'PASSPORT') template = 'PASSPORT_VISUAL';
 
-  const mkField = (val: string, conf: number): OcrFieldExtraction => ({
-    value: val,
-    confidence: Math.round(val ? conf : 0),
-    lowConfidence: !val || conf < 75
-  });
-
+  // Honest confidences: the measured OCR confidence, nothing invented.
+  // Derived fields (DOB/governorate/gender from the ID number, MRZ fields)
+  // inherit the measured confidence — their trust comes from the
+  // `verified` flag (structure / check digits), not from a higher number.
+  const nameConf = nameHeuristic ? Math.min(avg, 55) : avg;
+  // Names are never `verified`: no MRZ check digit and no ID structure
+  // covers a name — only the reviewer can confirm it. (An earlier draft
+  // marked MRZ-derived names verified; that was wrong.)
   const fields = {
-    fullName: mkField(fullName, nameConf),
-    idNumber: mkField(idNumber, idConf),
-    nationality: mkField(nationality, natConf),
-    dateOfBirth: mkField(dob, dobConf),
-    issueDate: mkField(issueDate, issueConf),
-    expiryDate: mkField(expiryDate, expiryConf),
-    documentType: mkField(docType, docType === 'OTHER' ? 50 : 88)
+    fullName: mkField(fullName, nameConf, false, fullNameSource || undefined),
+    fullNameAr: mkField(fullNameAr || (hasArabic(fullName) ? fullName : ''), nameConf, false, fullNameSource || undefined),
+    idNumber: mkField(idNumber, avg, idVerified),
+    nationality: mkField(nationality, avg, natVerified),
+    dateOfBirth: mkField(dob, avg, dobVerified),
+    issueDate: mkField(issueDate, avg, false),
+    expiryDate: mkField(expiryDate, avg, Boolean(mrz && mrz.expiryDate.checkDigitOk)),
+    documentType: mkField(docType, docType === 'OTHER' ? Math.min(avg, 50) : avg, docType !== 'OTHER'),
+    gender: mkField(gender, avg, Boolean(egyptianId || (mrz && mrz.sex))),
+    address: mkField(address, avg, false),
+    governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk))
   };
 
-  const scores = [fields.fullName.confidence, fields.idNumber.confidence, fields.nationality.confidence, fields.dateOfBirth.confidence].filter((s) => s > 0);
-  const overallConfidence = scores.length > 0 ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : Math.round(avgConfidence);
+  // Overall = mean of the four identity fields, counting a missing field
+  // as 0 (the old code dropped failed fields from the average, so a scan
+  // that found only an ID number could score ~90).
+  const overallConfidence = Math.round(
+    (fields.fullName.confidence + fields.idNumber.confidence + fields.nationality.confidence + fields.dateOfBirth.confidence) / 4
+  );
 
-  // Sensitive PII or low confidence ALWAYS requires human review before final approval
   const requiresHumanReview =
     overallConfidence < 85 ||
     fields.fullName.lowConfidence ||
     fields.idNumber.lowConfidence ||
-    wordConfidences.some((c) => c < 65);
+    wordConfidences.some((c) => c < 65) ||
+    (mrz !== null && !mrz.allChecksOk) ||
+    repairs.length > 0 ||
+    (egyptianId !== null && !egyptianId.structureOk) ||
+    !fullName ||
+    !idNumber;
 
   return {
     documentType: docType,
+    template,
+    ...(opts.side ? { side: opts.side } : {}),
     rawText: clean,
     overallConfidence,
-    requiresHumanReview: true, // Policy: ID/passport OCR always requires explicit human confirmation before creating/updating guest PII
-    fields
+    requiresHumanReview,
+    fields,
+    mrz,
+    egyptianId,
+    repairs,
+    warnings,
+    processingMs: 0,
+    languageSet: 'core',
+    engine: 'tesseract.js/6.0.1/lstm',
+    preprocessingSteps: [],
+    lowResolutionSource: false
   };
 }
 
-export async function runDocumentOcr(imagePath: string): Promise<OcrExtractionResult> {
+function hasArabic(s: string): boolean {
+  return /[\u0600-\u06FF]/.test(s);
+}
+
+function hasCjk(s: string): boolean {
+  return /[\u4E00-\u9FFF]/.test(s);
+}
+
+/**
+ * Full scan: preprocess -> pooled OCR (whole page, then an MRZ-crop second
+ * pass when a passport MRZ is present or its validation failed) -> parse.
+ * Throws OcrEngineError / PreprocessError — never returns fake text.
+ */
+export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
   }
+  const started = Date.now();
+  const mode = opts.mode === 'accurate' ? 'accurate' : 'fast';
+  const original = fs.readFileSync(imagePath);
 
-  let rawText = '';
-  let avgConfidence = 0;
-  const wordConfidences: number[] = [];
-
-  try {
-    // Try English + Arabic; if offline/missing ara traineddata, fallback cleanly to eng
-    let worker;
-    try {
-      worker = await createWorker(['eng', 'ara'], 1, { logger: () => {} });
-    } catch {
-      worker = await createWorker('eng', 1, { logger: () => {} });
-    }
-    try {
-      const result = await worker.recognize(imagePath);
-      rawText = result.data.text || '';
-      avgConfidence = result.data.confidence || 0;
-      const blocks = result.data.blocks || [];
-      for (const b of blocks) {
-        for (const p of b.paragraphs || []) {
-          for (const l of p.lines || []) {
-            for (const w of l.words || []) {
-              if (typeof w.confidence === 'number') wordConfidences.push(w.confidence);
-            }
-          }
-        }
-      }
-    } finally {
-      await worker.terminate();
-    }
-  } catch (err) {
-    rawText = `OCR_ENGINE_FALLBACK: ${(err as Error).message}`;
-    avgConfidence = 0;
+  // DoS guard (WP-1): magic bytes FIRST. A non-image must never reach
+  // sharp or the Tesseract worker thread — the baseline repro proved a
+  // .txt upload makes leptonica's pixReadStream throw inside the worker
+  // thread, uncaught, killing the whole Node process. The multer MIME
+  // filter cannot stop this: it trusts the client-supplied Content-Type.
+  if (!isSupportedImage(original)) {
+    throw new PreprocessError(
+      'UNSUPPORTED_FILE_TYPE',
+      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    );
   }
 
-  return parseArabicOrEnglishIdText(rawText, wordConfidences, avgConfidence);
-}
+  const preprocessed = await preprocessImage(original, mode);
+  const pool = getOcrPool();
 
-export { parseArabicOrEnglishIdText };
+  const firstSet = pickLanguageSet({ languageHint: opts.languageHint, mode });
+  const first = await pool.recognize(preprocessed.buffer, { languageSet: firstSet, psm: '11' });
+  let bestText = first.text;
+  let bestConf = first.confidence;
+  let bestWords = first.wordConfidences;
+  let languageSet: LanguageSetId = firstSet;
+  let mrzSecondPassRan = false;
+
+  // CJK script detection: a fast-pass text full of Han characters on a
+  // core (eng+ara) run means the wrong language set — re-run with CJK.
+  if (languageSet === 'core' && hasCjk(first.text)) {
+    const cjkSet = pickLanguageSet({ languageHint: 'chi_sim', mode });
+    const cjk = await pool.recognize(preprocessed.buffer, { languageSet: cjkSet, psm: '11' });
+    bestText = cjk.text;
+    bestConf = cjk.confidence;
+    bestWords = cjk.wordConfidences;
+    languageSet = cjkSet;
+  }
+
+  let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side });
+  parsed.languageSet = languageSet;
+
+  // MRZ-crop second pass: bottom band, PSM 6, eng only, MRZ whitelist.
+  // MRZ on a tight crop with a whitelist is far more reliable than
+  // whole-page MRZ, and it is what makes the check digits pass.
+  const looksLikePassport =
+    opts.documentType === 'PASSPORT' || parsed.documentType === 'PASSPORT' || detectMrzLines(bestText).length >= 1;
+  const mrzNeedsRetry = parsed.mrz !== null && !parsed.mrz.allChecksOk;
+  if (looksLikePassport || mrzNeedsRetry) {
+    try {
+      const band = await cropMrzBand(original);
+      const mrzRun = await pool.recognize(band, {
+        languageSet: 'core',
+        langs: ['eng'],
+        psm: '6',
+        whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
+      });
+      mrzSecondPassRan = true;
+      const mrzParsed = parseArabicOrEnglishIdText(mrzRun.text, mrzRun.wordConfidences, mrzRun.confidence, { side: opts.side });
+      if (mrzParsed.mrz && (!parsed.mrz || !parsed.mrz.allChecksOk)) {
+        // Take the MRZ fields from the crop pass; keep the visual fields
+        // (name/address) from the whole-page pass when the crop has none.
+        const merged = parseArabicOrEnglishIdText(
+          `${bestText}\n${mrzRun.text}`,
+          [...bestWords, ...mrzRun.wordConfidences],
+          Math.max(bestConf, mrzRun.confidence),
+          { side: opts.side }
+        );
+        merged.languageSet = languageSet;
+        parsed = merged;
+      }
+    } catch (err) {
+      // A failed second pass must not fail the scan — the whole-page
+      // result stands, flagged for review.
+      parsed.warnings.push(`MRZ second pass failed: ${(err as Error).message}`);
+    }
+  }
+
+  // Accurate mode: second whole-page pass at PSM 6 with the standard
+  // language set; keep whichever pass filled more fields (MRZ fields
+  // always come from the MRZ-crop pass when its checks pass).
+  if (mode === 'accurate' && languageSet !== 'core-accurate') {
+    try {
+      const accSet = pickLanguageSet({ languageHint: opts.languageHint, mode: 'accurate' });
+      const acc = await pool.recognize(preprocessed.buffer, { languageSet: accSet, psm: '6' });
+      const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side });
+      const filled = (r: OcrExtractionResult) =>
+        [r.fields.fullName, r.fields.idNumber, r.fields.nationality, r.fields.dateOfBirth, r.fields.expiryDate].filter(
+          (f) => f.value
+        ).length;
+      // Never discard a verified MRZ (all checks passing) for an
+      // unverified one, however confident the second pass looks.
+      const parsedMrzOk = parsed.mrz?.allChecksOk === true;
+      const accMrzOk = accParsed.mrz?.allChecksOk === true;
+      if ((!parsedMrzOk || accMrzOk) && (filled(accParsed) > filled(parsed) || accParsed.overallConfidence > parsed.overallConfidence + 10)) {
+        const keepMrz = parsed.mrz && parsed.mrz.allChecksOk ? parsed.mrz : accParsed.mrz;
+        accParsed.mrz = keepMrz;
+        accParsed.languageSet = accSet;
+        parsed = accParsed;
+        languageSet = accSet;
+      }
+    } catch (err) {
+      parsed.warnings.push(`Accurate-mode second pass failed: ${(err as Error).message}`);
+    }
+  }
+
+  parsed.processingMs = Date.now() - started;
+  parsed.preprocessingSteps = preprocessed.stepsApplied;
+  parsed.lowResolutionSource = preprocessed.lowResolution;
+  if (mrzSecondPassRan) parsed.preprocessingSteps.push('mrz-crop-pass');
+  return parsed;
+}
