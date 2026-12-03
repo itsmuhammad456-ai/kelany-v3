@@ -570,7 +570,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     {ar ? 'تنبيه: توجد دفعة قديمة بعملة مختلفة بلا سعر صرف مخزّن — لم تُحتسب ضمن المدفوع أعلاه، حدّث الأسعار أولاً.' : 'Warning: an old payment in another currency has no stored FX rate — it is not counted in the paid figure above; update rates first.'}
                   </div>
                 )}
-                {(financials.overpayment || 0) > 0 && finRow(ar ? 'الزيادة المدفوعة' : 'Overpayment', financials.overpayment, { color: 'text-amber-600' })}
+                {(financials.overpayment || 0) > 0 && finRow(ar ? 'الزيادة المدفوعة — تتحول لرصيد الضيف عند اعتماد الدفعة' : 'Overpayment — becomes guest credit on approval', financials.overpayment, { color: 'text-amber-600' })}
                 {services && services.items.filter(i => i.count > 0).length > 0 && (
                   <div className="pt-1 text-[11px] text-slate-500">
                     {services.items.filter(i => i.count > 0).map(i => `${ar ? i.labelAr : i.labelEn} ${i.count}`).join(' • ')}
@@ -771,6 +771,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
             <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div className="text-slate-500 text-[11px]">{ar ? 'الزيادة / الرصيد الدائن' : 'Overpayment'}</div>
               <div className={`font-bold ${overpayment > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{fmtMoney(overpayment, finCur)}</div>
+              {overpayment > 0 && (
+                <div className="text-[10px] text-amber-600 font-bold">{ar ? 'ستتحول لرصيد الضيف عند اعتماد الدفعة' : 'Becomes guest credit on approval'}</div>
+              )}
             </div>
           </div>
 
