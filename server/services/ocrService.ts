@@ -27,11 +27,12 @@ import {
   looksLikeMarriageCertificate,
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
-import { preprocessImage, cropMrzBand, PreprocessError } from './ocrPreprocess.ts';
+import { preprocessImage, cropMrzBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
 import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
-import { pickLanguageSet, type LanguageSetId } from './ocrLanguages.ts';
+import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
 import { isSupportedImage } from './ocrUploadValidation.ts';
 import { nationalityName } from './countryCodes.ts';
+import { APP_VERSION } from '../version.ts';
 
 export { shutdownOcrPool } from './ocrWorkerPool.ts';
 export { OcrEngineError };
@@ -93,6 +94,32 @@ export interface OcrExtractionResult {
   engine: string;
   preprocessingSteps: string[];
   lowResolutionSource: boolean;
+  /**
+   * Per-scan diagnostics (set by runDocumentOcr, also logged server-side
+   * and returned in the scan API response): which build ran, where the
+   * language data actually came from (+ per-file sizes), what the
+   * preprocessed image looked like (mean/stddev — a blank output is
+   * mean ~255 / stddev ~0), and how much text each pass returned.
+   * This is what turns "0% on a perfect photo" from a guess into a
+   * readable fact on the next scan from the failing machine.
+   */
+  diagnostics?: OcrScanDiagnostics;
+}
+
+/** One scan's diagnostic record — logged and returned with the result. */
+export interface OcrScanDiagnostics {
+  version: string;
+  langPathSource: 'bundled' | 'cache' | 'cdn';
+  langPath: string | null;
+  langFiles: Array<{ lang: string; size: number; ok: boolean }>;
+  preprocessed: { width: number; height: number; mean: number; stddev: number; angleCorrected: number; steps: string[] };
+  firstPassChars: number;
+  retry: 'none' | 'raw-resize';
+  retryChars: number | null;
+  rawTextLen: number;
+  fieldsFilled: number;
+  overallConfidence: number;
+  processingMs: number;
 }
 
 export interface ScanOptions {
@@ -604,18 +631,51 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   const pool = getOcrPool();
 
   const firstSet = pickLanguageSet({ languageHint: opts.languageHint, mode });
+  const setDef = LANGUAGE_SETS[firstSet];
+  const langDesc = describeLangPath(setDef.langs, setDef.tier);
   const first = await pool.recognize(preprocessed.buffer, { languageSet: firstSet, psm: '11' });
   let bestText = first.text;
   let bestConf = first.confidence;
   let bestWords = first.wordConfidences;
   let languageSet: LanguageSetId = firstSet;
   let mrzSecondPassRan = false;
+  // The buffer the passes actually read. Normally the preprocessed
+  // image; replaced by the near-original when the retry wins (below).
+  let scanBuffer = preprocessed.buffer;
+  let retry: 'none' | 'raw-resize' = 'none';
+  let retryChars: number | null = null;
+  let retryWarning: string | null = null;
+
+  // Empty-first-pass retry: if the full pipeline returns almost no
+  // text, the preprocessed image may be degenerate on this machine
+  // (a blank/white output reads as ~0 chars while the upload looks
+  // perfect). Retry once on the near-original (resize only, no
+  // greyscale/normalise/median/deskew) and keep whichever pass read
+  // more. Runs only on ~empty first passes, so normal scans cost
+  // nothing extra.
+  const firstChars = (first.text || '').replace(/\s/g, '').length;
+  if (firstChars < 20) {
+    try {
+      const rawBuf = await resizeOnlyImage(original, mode);
+      const retryRun = await pool.recognize(rawBuf, { languageSet: firstSet, psm: '11' });
+      retry = 'raw-resize';
+      retryChars = (retryRun.text || '').replace(/\s/g, '').length;
+      if (retryChars > firstChars) {
+        bestText = retryRun.text;
+        bestConf = retryRun.confidence;
+        bestWords = retryRun.wordConfidences;
+        scanBuffer = rawBuf;
+      }
+    } catch (err) {
+      retryWarning = `Raw-image retry failed: ${(err as Error).message}`;
+    }
+  }
 
   // CJK script detection: a fast-pass text full of Han characters on a
   // core (eng+ara) run means the wrong language set — re-run with CJK.
-  if (languageSet === 'core' && hasCjk(first.text)) {
+  if (languageSet === 'core' && hasCjk(bestText)) {
     const cjkSet = pickLanguageSet({ languageHint: 'chi_sim', mode });
-    const cjk = await pool.recognize(preprocessed.buffer, { languageSet: cjkSet, psm: '11' });
+    const cjk = await pool.recognize(scanBuffer, { languageSet: cjkSet, psm: '11' });
     bestText = cjk.text;
     bestConf = cjk.confidence;
     bestWords = cjk.wordConfidences;
@@ -624,6 +684,29 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
 
   let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side, templateId: opts.templateId });
   parsed.languageSet = languageSet;
+  if (retryWarning) parsed.warnings.push(retryWarning);
+  if (retry === 'raw-resize' && retryChars !== null) {
+    if (retryChars > firstChars) {
+      parsed.warnings.push(`Preprocessed image read almost nothing (${firstChars} chars) — retried on the near-original image (${retryChars} chars).`);
+      parsed.preprocessingSteps.push('retry(raw-resize)');
+    } else {
+      parsed.warnings.push(
+        `Preprocessed image read almost nothing (${firstChars} chars) — retry on the near-original also read almost nothing (${retryChars} chars); the image may be blank or unreadable.`
+      );
+    }
+  }
+  // No Arabic at all on an Egyptian ID front whose scan DID return
+  // some (Latin/digit) text means the Arabic model almost certainly
+  // did not load on this machine (a silent degradation — the worker
+  // keeps going with the remaining languages). Say so plainly instead
+  // of returning empty fields. (An entirely empty scan is covered by
+  // the retry warning above, not this one.)
+  const rawChars = (parsed.rawText || '').replace(/\s/g, '').length;
+  if (parsed.template === 'EGY_ID_FRONT' && rawChars > 0 && !/[\u0600-\u06FF]/.test(parsed.rawText || '')) {
+    parsed.warnings.push(
+      'NO_ARABIC_TEXT: the scan returned no Arabic characters — the Arabic language data may not have loaded on this machine (check the server log for "Failed loading language").'
+    );
+  }
 
   // MRZ-crop second pass: bottom band, PSM 6, eng only, MRZ whitelist.
   // MRZ on a tight crop with a whitelist is far more reliable than
@@ -674,7 +757,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (mode === 'accurate' && languageSet !== 'core-accurate') {
     try {
       const accSet = pickLanguageSet({ languageHint: opts.languageHint, mode: 'accurate' });
-      const acc = await pool.recognize(preprocessed.buffer, { languageSet: accSet, psm: '6' });
+      const acc = await pool.recognize(scanBuffer, { languageSet: accSet, psm: '6' });
       const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side, templateId: opts.templateId });
       const filled = (r: OcrExtractionResult) =>
         [r.fields.fullName, r.fields.idNumber, r.fields.nationality, r.fields.dateOfBirth, r.fields.expiryDate].filter(
@@ -700,5 +783,48 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   parsed.preprocessingSteps = preprocessed.stepsApplied;
   parsed.lowResolutionSource = preprocessed.lowResolution;
   if (mrzSecondPassRan) parsed.preprocessingSteps.push('mrz-crop-pass');
+
+  // Per-scan diagnostics: logged (one line, always) and returned with
+  // the result so the failing machine can show exactly where a scan
+  // broke — lang source + file sizes, the image the engine actually
+  // saw (mean/stddev), and how much text each pass returned.
+  const fieldsFilled = [
+    parsed.fields.fullName,
+    parsed.fields.fullNameAr,
+    parsed.fields.idNumber,
+    parsed.fields.nationality,
+    parsed.fields.dateOfBirth,
+    parsed.fields.issueDate,
+    parsed.fields.expiryDate,
+    parsed.fields.address
+  ].filter((f) => f.value).length;
+  parsed.diagnostics = {
+    version: APP_VERSION,
+    langPathSource: langDesc.source,
+    langPath: langDesc.langPath,
+    langFiles: langDesc.files,
+    preprocessed: {
+      width: preprocessed.width,
+      height: preprocessed.height,
+      mean: preprocessed.stats.mean,
+      stddev: preprocessed.stats.stddev,
+      angleCorrected: preprocessed.angleCorrected,
+      steps: preprocessed.stepsApplied
+    },
+    firstPassChars: firstChars,
+    retry,
+    retryChars,
+    rawTextLen: (parsed.rawText || '').length,
+    fieldsFilled,
+    overallConfidence: parsed.overallConfidence,
+    processingMs: parsed.processingMs
+  };
+  console.log(
+    `[ocr] scan done ${parsed.processingMs}ms version=${APP_VERSION} template=${parsed.template} ` +
+      `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
+      `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
+      `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} rawTextLen=${(parsed.rawText || '').length} ` +
+      `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
+  );
   return parsed;
 }
