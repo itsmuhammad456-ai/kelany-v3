@@ -79,7 +79,7 @@ function estimateSkewAngle(
   grey: Buffer,
   width: number,
   height: number
-): { angle: number; peakVariance: number; zeroVariance: number } {
+): { angle: number; peakVariance: number; zeroVariance: number; minAngle: number } {
   const darkness = (x: number, y: number): number => {
     if (x < 0 || x >= width || y < 0 || y >= height) return 0;
     return 255 - grey[y * width + x];
@@ -87,6 +87,8 @@ function estimateSkewAngle(
   let bestAngle = 0;
   let bestVariance = -1;
   let zeroVariance = 0;
+  let minAngle = -5;
+  let minVariance = Infinity;
   for (let deg = -5; deg <= 5; deg += 0.5) {
     const tan = Math.tan((deg * Math.PI) / 180);
     const sums: number[] = [];
@@ -104,8 +106,12 @@ function estimateSkewAngle(
       bestVariance = variance;
       bestAngle = deg;
     }
+    if (variance < minVariance) {
+      minVariance = variance;
+      minAngle = deg;
+    }
   }
-  return { angle: bestAngle, peakVariance: bestVariance, zeroVariance };
+  return { angle: bestAngle, peakVariance: bestVariance, zeroVariance, minAngle };
 }
 
 /**
@@ -115,9 +121,29 @@ function estimateSkewAngle(
  * 2.49-2.60x, a blank image peaks at 0. A 1.25x prominence requirement
  * sits far from both sides, and the absolute floor kills the no-signal
  * case outright (weakest real signal: fixture 03, peak 5.3M).
+ *
+ * PHANTOM-PEAK guard (added 2026-12-04, real-20 depth-2 track): on real
+ * phone photos the ratio/floor guards above are NOT enough. The variance
+ * curve is U-shaped — minimum at (or within 0.5 deg of) 0 deg, rising to
+ * BOTH edges — because the probe is dominated by non-text structure
+ * (wood grain, card edges, shadows, the golden guilloche), not by text
+ * lines. The argmax then lands exactly on the ±5 deg search boundary
+ * with a ratio that can exceed even a genuine skew (WA0018: 3.13x,
+ * WA0019-1105: 18.44x, vs genuine 2.49-2.60x), and rotating by that
+ * phantom ±5 deg erases ALL text (0 chars in 15/20 first passes;
+ * forcing ±5 deg on the straight Japan control also reads 0 chars).
+ * A genuine skew curve is unimodal — it rises to ONE peak and falls
+ * after it, so its MINIMUM sits at a search edge (fixture 03: min +5,
+ * fixture 04 whole-photo: min -5, straight cards: min at an edge).
+ * A phantom curve's minimum sits INTERIOR (|min| <= 0.5 deg on all 16
+ * phantom photos). So a peak is trusted only when the curve minimum is
+ * at (within one 0.5-deg step of) a search edge: |minAngle| >= 4.5.
+ * Measured on all 20 real photos: old rule deskews 16/20 (15 of them
+ * to 0 chars), new rule deskews 0/20; fixtures 03/04 still deskew.
  */
 const SKEW_MIN_PEAK_RATIO = 1.25;
 const SKEW_MIN_PEAK_VARIANCE = 10_000;
+const SKEW_MIN_EDGE_DEG = 4.5;
 
 /**
  * normalise() is applied ONLY to low-contrast images, decided from the
@@ -203,10 +229,24 @@ async function preprocessImageInner(
   // straight card blurs its text (fixture 01: name + issue/expiry lost
   // at +5 deg). A real skew peaks at ~2.5x the 0-deg variance.
   const peakIsClear =
-    skew.peakVariance > SKEW_MIN_PEAK_VARIANCE && skew.peakVariance > skew.zeroVariance * SKEW_MIN_PEAK_RATIO;
+    skew.peakVariance > SKEW_MIN_PEAK_VARIANCE &&
+    skew.peakVariance > skew.zeroVariance * SKEW_MIN_PEAK_RATIO &&
+    Math.abs(skew.minAngle) >= SKEW_MIN_EDGE_DEG;
   const angleCorrected =
     peakIsClear && Math.abs(skew.angle) > 0.5 && Math.abs(skew.angle) <= 10 ? -skew.angle : 0;
   if (angleCorrected !== 0) steps.push(`deskew(${(-angleCorrected).toFixed(1)}deg)`);
+  // Observability: when the ratio/floor guards passed but the peak was
+  // rejected as a U-shaped phantom, say so in the steps — otherwise a
+  // "0% on a perfect photo" looks identical to "no skew detected".
+  // The condition repeats the old guards exactly, so this step fires
+  // ONLY when the min-edge condition is the sole blocker.
+  else if (
+    skew.peakVariance > SKEW_MIN_PEAK_VARIANCE &&
+    skew.peakVariance > skew.zeroVariance * SKEW_MIN_PEAK_RATIO &&
+    Math.abs(skew.angle) > 0.5
+  ) {
+    steps.push('deskew-skipped(u-shaped-curve)');
+  }
   // normalise() only for low-contrast probe images (see
   // NORMALISE_MAX_STDDEV): on a healthy card it destroys text.
   const probeStddev = greyStddev(greySmall.data);
