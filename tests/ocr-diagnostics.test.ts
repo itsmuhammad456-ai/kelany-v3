@@ -24,7 +24,7 @@ import {
   describeLangPath,
   langPathForLangs
 } from '../server/services/ocrLanguages.ts';
-import { runDocumentOcr, shutdownOcrPool } from '../server/services/ocrService.ts';
+import { runDocumentOcr, shutdownOcrPool, shutdownPaddleEngine } from '../server/services/ocrService.ts';
 import { resizeOnlyImage } from '../server/services/ocrPreprocess.ts';
 import { APP_VERSION } from '../server/version.ts';
 
@@ -35,6 +35,7 @@ process.env.KELANY_TESSDATA_DIR = emptyCacheDir;
 
 test.after(async () => {
   await shutdownOcrPool();
+  await shutdownPaddleEngine();
   delete process.env.KELANY_TESSDATA_DIR;
   fs.rmSync(emptyCacheDir, { recursive: true, force: true });
 });
