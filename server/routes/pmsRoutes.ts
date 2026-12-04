@@ -40,7 +40,7 @@ import {
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
+import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, getSetting, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
 import {
   COLLECTION_FREQUENCY_OPTIONS,
   collectionFrequencyLabel,
@@ -1448,6 +1448,12 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // those, with `side` as a fallback for older clients.
   const rawSide = typeof req.body?.documentSide === 'string' ? req.body.documentSide : req.body?.side;
   const rawTemplateId = typeof req.body?.templateId === 'string' ? req.body.templateId : undefined;
+  // OCR engine: `ocr_engine` setting ('tesseract' default; 'paddle'
+  // selects PaddleOCR-ONNX). The default stays Tesseract: on the
+  // 49-image specimen set (2026-12-04 final comparison) PaddleOCR
+  // scored 73.9% field accuracy with 16 false accepts vs Tesseract's
+  // 83.9% / 5, at ~2x the single-core time — it did not win the set.
+  const engineSetting = getSetting(db, pid, 'ocr_engine', 'tesseract').trim().toLowerCase();
   let extraction;
   try {
     extraction = await runDocumentOcr(file.path, {
@@ -1455,7 +1461,8 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       languageHint: typeof req.body?.languageHint === 'string' ? req.body.languageHint : undefined,
       mode: req.body?.mode === 'accurate' ? 'accurate' : 'fast',
       side: rawSide === 'back' ? 'back' : rawSide === 'front' ? 'front' : undefined,
-      templateId: rawTemplateId
+      templateId: rawTemplateId,
+      engine: engineSetting === 'paddle' ? 'paddle' : 'tesseract'
     });
   } catch (err) {
     try {
