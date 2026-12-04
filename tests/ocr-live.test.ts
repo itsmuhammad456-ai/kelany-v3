@@ -1,14 +1,15 @@
 // Live OCR scan test with a SYNTHETIC passport MRZ fixture (WP-4/WP-9).
 // The image is generated from SVG text (no real person's document), run
-// through the full pipeline (preprocess -> pooled Tesseract -> MRZ parse),
-// and asserted against ground truth. Requires the Tesseract language data
-// (CDN on first run, then data/tessdata cache) like the existing e2e scan.
+// through the full pipeline (preprocess -> Tesseract main pass (default)
+// -> Tesseract MRZ-crop pass -> MRZ parse), and asserted against ground
+// truth. The MRZ band always uses the Tesseract pool (the Arabic rec
+// dict has no '<'), so this test also pins the MRZ routing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
-import { runDocumentOcr, shutdownOcrPool } from '../server/services/ocrService.ts';
+import { runDocumentOcr, shutdownOcrPool, shutdownPaddleEngine } from '../server/services/ocrService.ts';
 
 const TD3_L1 = 'P<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<<<<<<<<<';
 const TD3_L2 = 'A123456784EGY8501020M3012316<<<<<<<<<<<<<<06';
@@ -28,6 +29,7 @@ async function makeSyntheticMrzPng(filePath: string): Promise<void> {
 
 test.after(async () => {
   await shutdownOcrPool();
+  await shutdownPaddleEngine();
 });
 
 test('Live scan: synthetic TD3 passport MRZ reads end-to-end with all check digits passing', async () => {
