@@ -239,3 +239,46 @@ async function cropMrzBandInner(input: Buffer): Promise<Buffer> {
     .png()
     .toBuffer();
 }
+
+/**
+ * Crop the national-ID number strip (bottom 45% of the card) for the
+ * template digit reader (server/services/digitReader.ts). Same pattern
+ * as cropMrzBand: EXIF auto-orient + greyscale + normalise. The bottom
+ * 45% holds BOTH the 14-digit strip (right, ~68-80% of card height on
+ * old cards, ~88% on the synthetic fixtures) and the date-of-birth box
+ * (lower left, ~59-80%), so one crop feeds the strip reader and the
+ * DOB-box cross-check.
+ */
+export async function cropIdStripBand(input: Buffer): Promise<Buffer> {
+  if (!detectImageFormat(input)) {
+    throw new PreprocessError(
+      'UNSUPPORTED_FILE_TYPE',
+      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    );
+  }
+  try {
+    const meta = await sharp(input).metadata();
+    const w = meta.width || 0;
+    const h = meta.height || 0;
+    if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read image dimensions');
+    const bandTop = Math.floor(h * 0.55);
+    // NOTE: no .normalise() here, unlike cropMrzBand. The v9 evaluation
+    // ran on raw grey crops; normalising darkens the card's guilloche
+    // background into extra components that merge into the digit row
+    // (17 comps instead of 14 on card2). The DOB-box reader stretches
+    // contrast internally, where it is needed.
+    return sharp(input)
+      .rotate()
+      .extract({ left: 0, top: bandTop, width: w, height: h - bandTop })
+      .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
+      .greyscale()
+      .png()
+      .toBuffer();
+  } catch (err) {
+    if (err instanceof PreprocessError) throw err;
+    throw new PreprocessError(
+      'UNREADABLE_IMAGE',
+      'Could not read this image file — it may be corrupt. Please retake the photo.'
+    );
+  }
+}
