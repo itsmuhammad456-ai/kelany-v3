@@ -249,3 +249,66 @@ test('explicit empty opts {} behave identically to no opts', async () => {
   assert.deepEqual(b.stats, a.stats);
   assert.equal(b.buffer.equals(a.buffer), true, 'identical opts must give byte-identical output');
 });
+
+// --- 5. deskew phantom guard (real-20 depth-2 track) ----------------------
+// On real phone photos the skew estimator's variance curve is U-shaped
+// (minimum at ~0 deg, rising to BOTH edges) because the probe is
+// dominated by non-text structure — and the argmax lands exactly on the
+// ±5 deg search boundary with a ratio up to 18x. Rotating by that
+// phantom angle erases ALL text (0 chars in 15/20 first passes). A
+// genuine skew curve is unimodal, so its MINIMUM sits at a search edge.
+// The guard therefore trusts a peak only when the curve minimum is at
+// (within one 0.5-deg step of) an edge. Vertical stripes are the pure
+// synthetic phantom: every row crosses the same bars, so the 0-deg
+// variance is ~0 and the curve rises to both edges.
+
+async function makeVerticalStripes(width = 2000, height = 1500): Promise<Buffer> {
+  const bars: string[] = [];
+  for (let x = 0; x < width; x += 80) {
+    bars.push(`<rect x="${x}" y="0" width="30" height="${height}" fill="#111111"/>`);
+  }
+  const svg =
+    `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">` +
+    `<rect width="${width}" height="${height}" fill="#ffffff"/>` +
+    bars.join('') +
+    '</svg>';
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+test('deskew phantom (U-curve): vertical stripes are NOT deskewed, skip recorded', async () => {
+  const img = await makeVerticalStripes();
+  const res = await preprocessImage(img, 'fast');
+  assert.equal(res.angleCorrected, 0, `phantom must not rotate: ${res.stepsApplied}`);
+  assert.ok(
+    res.stepsApplied.includes('deskew-skipped(u-shaped-curve)'),
+    `expected the skip marker, got: ${res.stepsApplied}`
+  );
+  assert.ok(
+    !res.stepsApplied.some((s) => /^deskew\(/.test(s)),
+    `no deskew step may fire on a phantom: ${res.stepsApplied}`
+  );
+});
+
+test('genuine skew still deskews: fixture 03 (+3deg)', async () => {
+  const { readFileSync, existsSync } = await import('node:fs');
+  const p = '/home/hatch/workspace/ocr/fixtures/03-egypt-id-front-degraded.png';
+  if (!existsSync(p)) {
+    console.log('skip: fixture 03 missing');
+    return;
+  }
+  const res = await preprocessImage(readFileSync(p), 'fast');
+  assert.equal(res.angleCorrected, 3, `expected +3 correction, got ${res.angleCorrected}: ${res.stepsApplied}`);
+  assert.ok(res.stepsApplied.includes('deskew(-3.0deg)'), res.stepsApplied.join(','));
+});
+
+test('genuine skew still deskews: fixture 04 (-5deg, boundary peak)', async () => {
+  const { readFileSync, existsSync } = await import('node:fs');
+  const p = '/home/hatch/workspace/ocr/fixtures/04-passport-td3-degraded.png';
+  if (!existsSync(p)) {
+    console.log('skip: fixture 04 missing');
+    return;
+  }
+  const res = await preprocessImage(readFileSync(p), 'fast');
+  assert.equal(res.angleCorrected, -5, `expected -5 correction, got ${res.angleCorrected}: ${res.stepsApplied}`);
+  assert.ok(res.stepsApplied.includes('deskew(5.0deg)'), res.stepsApplied.join(','));
+});
