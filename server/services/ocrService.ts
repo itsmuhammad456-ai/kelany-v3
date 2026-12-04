@@ -19,6 +19,7 @@ import {
   stripBidiMarks,
   repairArabicName,
   alefTolerantLabel,
+  parseEgyptianNationalId,
   type EgyptianIdParse
 } from './egyptianId.ts';
 import { extractEgyptianIdBackFields, looksLikeIdBack, type EgyptianIdBackFields } from './egyptianIdBack.ts';
@@ -27,7 +28,8 @@ import {
   looksLikeMarriageCertificate,
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
-import { preprocessImage, cropMrzBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
+import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
+import { readIdStrip, digitReadConfidence } from './digitReader.ts';
 import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
 import { isSupportedImage } from './ocrUploadValidation.ts';
@@ -776,6 +778,72 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       }
     } catch (err) {
       parsed.warnings.push(`Accurate-mode second pass failed: ${(err as Error).message}`);
+    }
+  }
+
+  // Template digit-reader second pass (v9): when the front template was
+  // requested and Tesseract left the ID number empty, read the 14-digit
+  // strip with the template classifier + the DOB-box cross-check (the
+  // first 7 digits must match the printed birth date; a mismatch rejects
+  // the candidate). The candidate stays UNVERIFIED always (verified:false
+  // and requiresHumanReview, so it forces human review — never
+  // auto-accepted). Its confidence is EVIDENCE-BASED
+  // (digitReadConfidence: gate margin, MSE, agreement, DOB cross-check),
+  // never a fixed value — a weak read scores low, and when the DOB box
+  // is unreadable the confidence is capped at 45. A gate rejection is
+  // an explicit abstention — the field stays blank, never a
+  // structurally-valid-but-wrong number. The final decision also applies
+  // the unofficial mod-11 checksum as a REJECT-ONLY gate (a mismatch
+  // rejects the candidate; it never confirms or selects a number).
+  if (parsed.template === 'EGY_ID_FRONT' && !parsed.fields.idNumber.value) {
+    try {
+      const strip = await cropIdStripBand(original);
+      const digitRead = await readIdStrip(strip);
+      if (digitRead.number) {
+        const parsedId = parseEgyptianNationalId(digitRead.number);
+        if (parsedId && parsedId.structureOk) {
+          parsed.egyptianId = parsedId;
+          const conf = digitReadConfidence(digitRead);
+          const src = 'digit-template strip (v9)';
+          parsed.fields.idNumber = { value: digitRead.number, confidence: conf, lowConfidence: true, verified: false, source: src };
+          if (!parsed.fields.nationality.value) {
+            parsed.fields.nationality = { value: 'Egyptian', confidence: conf, lowConfidence: true, verified: false };
+          }
+          if (!parsed.fields.gender.value) {
+            parsed.fields.gender = { value: parsedId.gender, confidence: conf, lowConfidence: true, verified: false };
+          }
+          if (!parsed.fields.governorate.value && parsedId.governorateNameEn) {
+            parsed.fields.governorate = { value: parsedId.governorateNameEn, confidence: conf, lowConfidence: true, verified: false };
+          }
+          // DOB comes from the ID structure only when the printed DOB box
+          // was read and agreed with the number (full or partial prefix);
+          // it is still unverified — the reviewer confirms it.
+          if (!parsed.fields.dateOfBirth.value && digitRead.dobPrefix) {
+            parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
+          }
+          parsed.warnings.push(
+            `ID number read by the template digit reader (v9, mean MSE ${digitRead.meanMse.toFixed(3)}, agree ${digitRead.agree}/14, confidence ${conf}) — UNVERIFIED, confirm before approval.` +
+              (digitRead.dobPrefix
+                ? ` DOB cross-check ${digitRead.dobPrefix} matched.`
+                : ' DOB box unreadable — no cross-check.')
+          );
+          parsed.preprocessingSteps.push('digit-template-pass');
+          parsed.requiresHumanReview = true;
+          parsed.overallConfidence = Math.round(
+            (parsed.fields.fullName.confidence +
+              parsed.fields.idNumber.confidence +
+              parsed.fields.nationality.confidence +
+              parsed.fields.dateOfBirth.confidence) /
+              4
+          );
+        }
+      } else {
+        parsed.warnings.push(`Template digit reader abstained (${digitRead.gateReason}) — ID number left blank for manual entry.`);
+      }
+    } catch (err) {
+      // A failed second pass must not fail the scan — the Tesseract
+      // result stands, flagged for review.
+      parsed.warnings.push(`Digit-template second pass failed: ${(err as Error).message}`);
     }
   }
 
