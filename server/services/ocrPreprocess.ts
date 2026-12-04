@@ -6,6 +6,15 @@
 // (median 3x3) -> adaptive threshold (accurate mode) -> white 20px
 // border. Every step is switchable and the applied steps are reported
 // so the team can measure what helps.
+// preprocessMinimal() is the light alternative used to A/B each step:
+// EXIF rotate + resize + greyscale only (no normalise, no median, no
+// deskew, no threshold, no border). A step is kept only if it beats the
+// minimal variant on measured OCR output. preprocessImage() also takes
+// opt-outs ({ skipMedian, skipNormalise }) so a variant run can disable
+// one step at a time; the opt-out is recorded in stepsApplied.
+// preprocessedLooksBlank() flags a degenerate (blank/white) output so
+// the caller can fall back to the near-original instead of scanning
+// an image the pipeline erased.
 // HEIC: sharp (libvips) cannot decode HEIC without extra plugins in this
 // build, so HEIC uploads are rejected with a clear message at the route.
 import sharp from 'sharp';
@@ -29,6 +38,23 @@ export interface PreprocessResult {
    *  the scan diagnostics log this so a "0% on a perfect photo" can be
    *  traced to the image the engine actually saw, not the upload. */
   stats: { mean: number; stddev: number };
+}
+
+export interface PreprocessOptions {
+  /** Skip the median(3x3) despeckle — recorded as `median-skipped(opt-out)` in stepsApplied. */
+  skipMedian?: boolean;
+  /** Skip the contrast normalise even when the probe says the image is
+   *  low-contrast — recorded as `normalise-skipped(opt-out)` in stepsApplied. */
+  skipNormalise?: boolean;
+}
+
+/** Degenerate-output detector (pure function): the pipeline erased the
+ *  image when the final greyscale stats are (almost) flat. `stddev < 2`
+ *  is flat at any brightness; `mean > 250 && stddev < 5` is a
+ *  near-white page with only faint noise left. A healthy card photo has
+ *  stddev ~25–70, far from both thresholds. */
+export function preprocessedLooksBlank(stats: { mean: number; stddev: number }): boolean {
+  return stats.stddev < 2 || (stats.mean > 250 && stats.stddev < 5);
 }
 
 export class PreprocessError extends Error {
@@ -116,7 +142,11 @@ function greyStddev(grey: Buffer): number {
   return Math.sqrt(va / grey.length);
 }
 
-export async function preprocessImage(input: Buffer, mode: PreprocessMode = 'fast'): Promise<PreprocessResult> {
+export async function preprocessImage(
+  input: Buffer,
+  mode: PreprocessMode = 'fast',
+  opts: PreprocessOptions = {}
+): Promise<PreprocessResult> {
   // DoS guard (WP-1): magic bytes before sharp touches the buffer — a
   // non-image must never reach the decoder or Tesseract. Also converts
   // sharp's raw errors (which leak libvips internals) into typed 400s.
@@ -127,7 +157,7 @@ export async function preprocessImage(input: Buffer, mode: PreprocessMode = 'fas
     );
   }
   try {
-    return await preprocessImageInner(input, mode);
+    return await preprocessImageInner(input, mode, opts);
   } catch (err) {
     if (err instanceof PreprocessError) throw err;
     throw new PreprocessError(
@@ -137,7 +167,11 @@ export async function preprocessImage(input: Buffer, mode: PreprocessMode = 'fas
   }
 }
 
-async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'): Promise<PreprocessResult> {
+async function preprocessImageInner(
+  input: Buffer,
+  mode: PreprocessMode = 'fast',
+  opts: PreprocessOptions = {}
+): Promise<PreprocessResult> {
   const meta = await sharp(input).metadata();
   const originalWidth = meta.width || 0;
   const originalHeight = meta.height || 0;
@@ -176,7 +210,11 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
   // normalise() only for low-contrast probe images (see
   // NORMALISE_MAX_STDDEV): on a healthy card it destroys text.
   const probeStddev = greyStddev(greySmall.data);
-  const applyNormalise = probeStddev > NORMALISE_MIN_STDDEV && probeStddev < NORMALISE_MAX_STDDEV;
+  // Opt-outs (variant runs): a skipped step is recorded, never silent.
+  // Default (no opts) is unchanged: normalise by probe, median always.
+  const applyNormalise =
+    !opts.skipNormalise && probeStddev > NORMALISE_MIN_STDDEV && probeStddev < NORMALISE_MAX_STDDEV;
+  const applyMedian = !opts.skipMedian;
 
   // 2. Main pipeline.
   const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
@@ -192,12 +230,16 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
     .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
     .greyscale();
   if (applyNormalise) pipeline = pipeline.normalise();
-  pipeline = pipeline.median(3);
+  if (applyMedian) pipeline = pipeline.median(3);
   steps.push(
     'grayscale',
     `resize(long-edge<=${targetLongEdge})`,
-    ...(applyNormalise ? ['normalise'] : [`normalise-skipped(stddev=${probeStddev.toFixed(1)})`]),
-    'median(3x3)'
+    ...(applyNormalise
+      ? ['normalise']
+      : opts.skipNormalise
+        ? ['normalise-skipped(opt-out)']
+        : [`normalise-skipped(stddev=${probeStddev.toFixed(1)})`]),
+    ...(applyMedian ? ['median(3x3)'] : ['median-skipped(opt-out)'])
   );
   if (mode === 'accurate') {
     pipeline = pipeline.sharpen();
@@ -241,6 +283,35 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
     lowResolution,
     stats: { mean: Math.round(ch0.mean * 10) / 10, stddev: Math.round(ch0.stdev * 10) / 10 }
   };
+}
+
+/**
+ * Minimal variant for A/B-ing the full pipeline (see header): EXIF
+ * auto-orient + resize to the same target long edge + greyscale ONLY —
+ * no deskew, no normalise, no median, no sharpen/threshold, no border.
+ * If a step in preprocessImage() does not beat this variant on measured
+ * OCR output, the step is dropped. Same validation/error contract as
+ * preprocessImage()/resizeOnlyImage().
+ */
+export async function preprocessMinimal(input: Buffer, mode: PreprocessMode = 'fast'): Promise<Buffer> {
+  if (!detectImageFormat(input)) {
+    throw new PreprocessError(
+      'UNSUPPORTED_FILE_TYPE',
+      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    );
+  }
+  try {
+    const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+    return await sharp(input)
+      .rotate()
+      .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
+      .greyscale()
+      .png()
+      .toBuffer();
+  } catch (err) {
+    if (err instanceof PreprocessError) throw err;
+    throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read this image file — it may be corrupt. Please retake the photo.');
+  }
 }
 
 /**
