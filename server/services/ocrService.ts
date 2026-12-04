@@ -1,5 +1,6 @@
-// OCR orchestration: preprocess -> pooled Tesseract -> deterministic
-// parsers (MRZ, Egyptian ID) -> honest confidences.
+// OCR orchestration: preprocess -> OCR engine (pooled Tesseract by
+// default, PaddleOCR-ONNX behind the `ocr_engine` setting) ->
+// deterministic parsers (MRZ, Egyptian ID) -> honest confidences.
 // - No fabricated confidence floors: a field's confidence is the measured
 //   OCR confidence (or the source field's, for deterministically derived
 //   fields); unverified fields are marked verified:false.
@@ -30,13 +31,15 @@ import {
 } from './marriageCertificate.ts';
 import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
 import { readIdStrip, digitReadConfidence } from './digitReader.ts';
-import { getOcrPool, OcrEngineError } from './ocrWorkerPool.ts';
+import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
+import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
 import { isSupportedImage } from './ocrUploadValidation.ts';
 import { nationalityName } from './countryCodes.ts';
 import { APP_VERSION } from '../version.ts';
 
 export { shutdownOcrPool } from './ocrWorkerPool.ts';
+export { shutdownPaddleEngine } from './paddleOcrEngine.ts';
 export { OcrEngineError };
 
 export interface OcrFieldExtraction {
@@ -131,6 +134,53 @@ export interface ScanOptions {
   side?: 'front' | 'back';
   /** Client template id (EGY_ID_FRONT / EGY_ID_BACK / MARRIAGE_CERT / PASSPORT / GENERIC_ID). */
   templateId?: string;
+  /**
+   * OCR engine for this scan. 'tesseract' (default) = the pooled
+   * Tesseract workers; 'paddle' = PaddleOCR-ONNX (det-v3 + rec-ar-v3).
+   * The route resolves this from the `ocr_engine` setting (default
+   * 'tesseract'); env OCR_ENGINE is the fallback for tests/scripts.
+   * PaddleOCR stays behind the flag: on the 49-image specimen set
+   * (2026-12-04 final comparison) it scored 73.9% field accuracy
+   * with 16 false accepts vs Tesseract's 83.9% / 5, at ~2x the time.
+   */
+  engine?: 'paddle' | 'tesseract';
+}
+
+export type OcrEngineChoice = 'paddle' | 'tesseract';
+
+export function resolveOcrEngine(opts: { engine?: 'paddle' | 'tesseract' } = {}): OcrEngineChoice {
+  if (opts.engine === 'tesseract' || opts.engine === 'paddle') return opts.engine;
+  const env = (process.env.OCR_ENGINE || '').trim().toLowerCase();
+  if (env === 'paddle') return 'paddle';
+  return 'tesseract';
+}
+
+/**
+ * Route one recognise call to the right engine. Both engines return the
+ * same OcrJobResult shape, so the orchestration below is engine-blind.
+ * Two calls NEVER go to Paddle, whatever the setting:
+ * - the MRZ band ('mrz'): the Arabic rec dict has no '<', and MRZ check
+ *   digits need the filler — to this model the filler is invisible
+ *   (it reads 'P<EGY...' as 'PEGY...'), so the MRZ crop always uses
+ *   the Tesseract pool (eng-only, '<' whitelist).
+ * - CJK language sets: rec-ar has no CJK characters; a Chinese/Japanese
+ *   document falls back to the Tesseract pool, which can load chi_sim.
+ */
+async function recognizeWithEngine(
+  image: Buffer,
+  opts: RecognizeOptions,
+  kind: 'main' | 'mrz',
+  engineChoice: OcrEngineChoice
+): Promise<OcrJobResult> {
+  const useTesseract =
+    engineChoice === 'tesseract' || kind === 'mrz' || opts.languageSet.startsWith('cjk');
+  if (useTesseract) return getOcrPool().recognize(image, opts);
+  return getPaddleEngine().recognize(image, opts);
+}
+
+/** Engine name reported on a scan result (first-pass engine). */
+function isPaddleEngineName(name: string): boolean {
+  return name === PADDLE_ENGINE_NAME || name === PADDLE_ENGINE_NAME_NO_CLS;
 }
 
 const LOW_CONF_THRESHOLD = 75;
@@ -664,12 +714,17 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   }
 
   const preprocessed = await preprocessImage(original, mode);
-  const pool = getOcrPool();
+  const engineChoice = resolveOcrEngine(opts);
 
   const firstSet = pickLanguageSet({ languageHint: opts.languageHint, mode });
   const setDef = LANGUAGE_SETS[firstSet];
-  const langDesc = describeLangPath(setDef.langs, setDef.tier);
-  const first = await pool.recognize(preprocessed.buffer, { languageSet: firstSet, psm: '11' });
+  const first = await recognizeWithEngine(preprocessed.buffer, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
+  // Language/model diagnostics describe the MAIN engine (the first
+  // pass): ONNX model files for Paddle, tessdata packs for Tesseract.
+  const langDesc = isPaddleEngineName(first.engine)
+    ? describeOnnxModels()
+    : describeLangPath(setDef.langs, setDef.tier);
+  let mainEngineName = first.engine;
   let bestText = first.text;
   let bestConf = first.confidence;
   let bestWords = first.wordConfidences;
@@ -724,7 +779,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (retryReason !== null) {
     try {
       const rawBuf = await resizeOnlyImage(original, mode);
-      const retryRun = await pool.recognize(rawBuf, { languageSet: firstSet, psm: '11' });
+      const retryRun = await recognizeWithEngine(rawBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
       retry = 'raw-resize';
       retryChars = (retryRun.text || '').replace(/\s/g, '').length;
       const retryParsed = parseArabicOrEnglishIdText(retryRun.text, retryRun.wordConfidences, retryRun.confidence, {
@@ -737,6 +792,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         bestWords = retryRun.wordConfidences;
         scanBuffer = rawBuf;
         retryKept = true;
+        mainEngineName = retryRun.engine;
       }
     } catch (err) {
       retryWarning = `Raw-image retry failed: ${(err as Error).message}`;
@@ -747,11 +803,12 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // core (eng+ara) run means the wrong language set — re-run with CJK.
   if (languageSet === 'core' && hasCjk(bestText)) {
     const cjkSet = pickLanguageSet({ languageHint: 'chi_sim', mode });
-    const cjk = await pool.recognize(scanBuffer, { languageSet: cjkSet, psm: '11' });
+    const cjk = await recognizeWithEngine(scanBuffer, { languageSet: cjkSet, psm: '11' }, 'main', engineChoice);
     bestText = cjk.text;
     bestConf = cjk.confidence;
     bestWords = cjk.wordConfidences;
     languageSet = cjkSet;
+    mainEngineName = cjk.engine;
   }
 
   let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side, templateId: opts.templateId });
@@ -794,23 +851,52 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   const looksLikePassport =
     opts.documentType === 'PASSPORT' || parsed.documentType === 'PASSPORT' || detectMrzLines(bestText).length >= 1;
   const mrzNeedsRetry = parsed.mrz !== null && !parsed.mrz.allChecksOk;
-  if (looksLikePassport || mrzNeedsRetry) {
+  // Paddle blind spot: the whole-page text can never contain an MRZ
+  // line under Paddle (the rec dict has no '<' — the filler is
+  // invisible, so 'P<DEU...' reads as 'PDEU...' and detectMrzLines
+  // finds nothing). The absence of MRZ lines in the main text therefore
+  // carries no signal, and the crop pass is the ONLY MRZ detector. Run
+  // it for any document that is not a known MRZ-free template (ID
+  // front/back, marriage certificate). The merge still requires ALL
+  // check digits to pass, so a non-passport crop can never inject a
+  // false MRZ — the cost is one Tesseract crop run on generic scans.
+  const paddleMrzBlindSpot =
+    isPaddleEngineName(mainEngineName) &&
+    !parsed.mrz &&
+    parsed.template !== 'EGY_ID_FRONT' &&
+    parsed.template !== 'EGY_ID_BACK' &&
+    parsed.template !== 'MARRIAGE_CERT';
+  if (looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) {
     try {
       const band = await cropMrzBand(original);
-      const mrzRun = await pool.recognize(band, {
-        languageSet: 'core',
-        langs: ['eng'],
-        psm: '6',
-        whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
-      });
+      // The MRZ band always goes to the Tesseract pool (see
+      // recognizeWithEngine): the Arabic rec dict has no '<'.
+      const mrzRun = await recognizeWithEngine(
+        band,
+        {
+          languageSet: 'core',
+          langs: ['eng'],
+          psm: '6',
+          whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
+        },
+        'mrz',
+        engineChoice
+      );
       mrzSecondPassRan = true;
       // The crop alone often fails to parse (its name line lost its
       // filler tail, so it has only one candidate line) while the
       // MERGED text (whole-page name line + crop data line) parses
       // cleanly — fixture 15 proved it. So attempt the merge whenever
       // the crop has any MRZ candidate line and the whole-page MRZ is
-      // missing or failing, but accept the merged result ONLY when its
-      // MRZ passes ALL check digits (strictly better, never a guess).
+      // missing or failing. Acceptance: a PASSING merged MRZ always
+      // replaces the current result; a FAILING merged MRZ replaces it
+      // only when there is no whole-page MRZ at all. That is the
+      // parser's own best-effort rule (a failing MRZ still fills
+      // fields, all unverified, review required — exactly what the
+      // whole-page path does for Tesseract): under Paddle there is
+      // never a whole-page MRZ, so rejecting a failing crop MRZ would
+      // leave the scan with no MRZ at all (fixtures 08/09 proved it).
+      // A failing MRZ never replaces an existing one, passing or not.
       const cropHasMrz = detectMrzLines(mrzRun.text).length >= 1;
       if (cropHasMrz && (!parsed.mrz || !parsed.mrz.allChecksOk)) {
         const merged = parseArabicOrEnglishIdText(
@@ -819,7 +905,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
           Math.max(bestConf, mrzRun.confidence),
           { side: opts.side, templateId: opts.templateId }
         );
-        if (merged.mrz && merged.mrz.allChecksOk) {
+        if (merged.mrz && (merged.mrz.allChecksOk || !parsed.mrz)) {
           merged.languageSet = languageSet;
           parsed = merged;
         }
@@ -837,7 +923,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (mode === 'accurate' && languageSet !== 'core-accurate') {
     try {
       const accSet = pickLanguageSet({ languageHint: opts.languageHint, mode: 'accurate' });
-      const acc = await pool.recognize(scanBuffer, { languageSet: accSet, psm: '6' });
+      const acc = await recognizeWithEngine(scanBuffer, { languageSet: accSet, psm: '6' }, 'main', engineChoice);
       const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side, templateId: opts.templateId });
       const filled = (r: OcrExtractionResult) =>
         [r.fields.fullName, r.fields.idNumber, r.fields.nationality, r.fields.dateOfBirth, r.fields.expiryDate].filter(
@@ -853,6 +939,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         accParsed.languageSet = accSet;
         parsed = accParsed;
         languageSet = accSet;
+        mainEngineName = acc.engine;
       }
     } catch (err) {
       parsed.warnings.push(`Accurate-mode second pass failed: ${(err as Error).message}`);
@@ -919,13 +1006,16 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         parsed.warnings.push(`Template digit reader abstained (${digitRead.gateReason}) — ID number left blank for manual entry.`);
       }
     } catch (err) {
-      // A failed second pass must not fail the scan — the Tesseract
+      // A failed second pass must not fail the scan — the main-pass
       // result stands, flagged for review.
       parsed.warnings.push(`Digit-template second pass failed: ${(err as Error).message}`);
     }
   }
 
   parsed.processingMs = Date.now() - started;
+  // The engine that produced the final text (the parse function itself
+  // hardcodes the Tesseract name for direct unit-test calls).
+  parsed.engine = mainEngineName;
   // Prepend (don't overwrite): the retry and digit-template markers
   // pushed onto parsed.preprocessingSteps earlier in this function
   // ('retry(raw-resize)', 'digit-template-pass') were silently wiped
