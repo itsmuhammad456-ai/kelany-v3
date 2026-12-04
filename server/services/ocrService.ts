@@ -23,14 +23,31 @@ import {
   parseEgyptianNationalId,
   type EgyptianIdParse
 } from './egyptianId.ts';
-import { extractEgyptianIdBackFields, looksLikeIdBack, type EgyptianIdBackFields } from './egyptianIdBack.ts';
+import { extractEgyptianIdBackFields, looksLikeIdBack, type EgyptianIdBackFields, type MaritalStatusValue } from './egyptianIdBack.ts';
 import {
   extractMarriageCertificateFields,
   looksLikeMarriageCertificate,
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
 import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
-import { readIdStrip, digitReadConfidence } from './digitReader.ts';
+import { readIdStrip, digitReadConfidence, dobPrefixFromDob } from './digitReader.ts';
+import { normalizeName } from './nameDictionary.ts';
+import {
+  EGY_ID_FRONT_ZONES,
+  EGY_ID_BACK_ZONE_MAP,
+  cropZone,
+  extractNameFromZoneText,
+  extractNumberCandidates,
+  mergeNameField,
+  mergeNumberField,
+  mergeBackMaritalFields,
+  resolveNameDispute,
+  type DigitReadSummary,
+  type MergedField,
+  type NumberPrimary,
+  type ZoneEngineText,
+  type ZonePrimary
+} from './ocrZones.ts';
 import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
 import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
@@ -50,6 +67,15 @@ export interface OcrFieldExtraction {
   verified: boolean;
   /** Raw OCR line this field came from, when known (review provenance). */
   source?: string;
+  /**
+   * Focus track (dual-engine zones): the server flags the field as
+   * needing mandatory manual review. While set on the name or the
+   * national number, the modal blocks approval until the receptionist
+   * edits the field or confirms it explicitly.
+   */
+  needsReview?: boolean;
+  /** Focus track — dual-engine agreement (Paddle primary, Tesseract cross-check). */
+  engineAgreement?: 'agree' | 'disagree' | 'single';
 }
 
 export type OcrTemplate = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT_MRZ' | 'PASSPORT_VISUAL' | 'GENERIC' | 'MARRIAGE_CERT';
@@ -85,6 +111,15 @@ export interface OcrExtractionResult {
     marriagePlace: OcrFieldExtraction;
     certificateNumber: OcrFieldExtraction;
     registrar: OcrFieldExtraction;
+    /**
+     * ID back only (present only when the template is EGY_ID_BACK —
+     * the modal renders these two fields only when the extraction
+     * carries them): marital status and the husband's name from a
+     * wife's card back, merged from the dual-engine zone pass.
+     */
+    maritalStatus?: OcrFieldExtraction;
+    /** ID back only: husband's name from a wife's card back. */
+    husbandName?: OcrFieldExtraction;
   };
   mrz: MrzParseResult | null;
   egyptianId: EgyptianIdParse | null;
@@ -144,6 +179,17 @@ export interface ScanOptions {
    * with 16 false accepts vs Tesseract's 83.9% / 5, at ~2x the time.
    */
   engine?: 'paddle' | 'tesseract';
+  /**
+   * Dual-engine zone pass for Egyptian ID fronts/backs (default
+   * true): crop the measured name/number/marital/husband zones and
+   * run BOTH engines on each, merging under the zone contract
+   * (ocrZones.ts). The `ocr_engine` default stays Tesseract — the
+   * zone pass is a behaviour of the scan path, not a change of the
+   * default engine. Set false for the before/after measurement
+   * (legacy digit-reader fallback only) and for tests that pin the
+   * old behaviour.
+   */
+  dualEngineZones?: boolean;
 }
 
 export type OcrEngineChoice = 'paddle' | 'tesseract';
@@ -207,6 +253,29 @@ function mkField(
 }
 
 const DATE_RE = /\b(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b/;
+
+/**
+ * OcrFieldExtraction from a ScoredField (ID-back focus fields, 0..1
+ * confidence). The dual-engine zone pass overwrites these with its
+ * merged values; this is the single-engine whole-page fallback.
+ */
+function scoredToField(
+  value: string | null,
+  confidence01: number,
+  needsReview: boolean,
+  source?: string
+): OcrFieldExtraction {
+  const conf = Math.round(Math.max(0, Math.min(1, confidence01)) * 100);
+  return {
+    value: value ?? '',
+    confidence: value ? conf : 0,
+    lowConfidence: !value || conf < LOW_CONF_THRESHOLD || needsReview,
+    verified: false,
+    needsReview,
+    engineAgreement: 'single',
+    ...(source ? { source } : {})
+  };
+}
 function normalizeDate(raw: string): string {
   const p = raw.replace(/\//g, '-').split('-');
   const iso = p[0].length === 4 ? `${p[0]}-${p[1]}-${p[2]}` : `${p[2]}-${p[1]}-${p[0]}`;
@@ -603,7 +672,28 @@ export function parseArabicOrEnglishIdText(
     marriageDate: mkField(marriage?.marriageDate || '', avg, false, marriage?.sources.marriageDate),
     marriagePlace: mkField(marriage?.marriagePlace || '', avg, false, marriage?.sources.marriagePlace),
     certificateNumber: mkField(marriage?.certificateNumber || '', avg, false, marriage?.sources.certificateNumber),
-    registrar: mkField(marriage?.registrar || '', avg, false, marriage?.sources.registrar)
+    registrar: mkField(marriage?.registrar || '', avg, false, marriage?.sources.registrar),
+    // ID-back focus fields, present ONLY on the back template (the
+    // modal renders them only when the extraction carries them — an
+    // empty object on a front/passport scan would add two spurious
+    // fields to the review grid). The dual-engine zone pass
+    // overwrites them with its merged values when it runs.
+    ...(isIdBack
+      ? {
+          maritalStatus: scoredToField(
+            idBack?.maritalStatusDetail.value ?? null,
+            idBack?.maritalStatusDetail.confidence ?? 0,
+            idBack?.maritalStatusDetail.needsReview ?? true,
+            idBack?.sources.maritalStatus
+          ),
+          husbandName: scoredToField(
+            idBack?.husbandName.value ?? null,
+            idBack?.husbandName.confidence ?? 0,
+            idBack?.husbandName.needsReview ?? true,
+            idBack?.sources.husbandName
+          )
+        }
+      : {})
   };
 
   // Overall = mean of the four identity fields, counting a missing field
@@ -693,6 +783,341 @@ function retryFillsMoreFields(retryParsed: OcrExtractionResult, firstParsed: Ocr
   }
   return extra > 0;
 }
+// ---------------------------------------------------------------------------
+// Dual-engine zone pass (OCR focus track, 2026-12-04).
+// Egyptian ID fronts: the name zone + the number strip are read by
+// BOTH engines and merged under the zone contract (ocrZones.ts); the
+// digit reader stays primary for the number. Egyptian ID backs: the
+// marital-status + husband-name zones feed extractIdBackMaritalFields.
+// A zone failure never fails the scan — that engine's reading is
+// treated as empty and the merge degrades to single-engine /
+// main-pass values, flagged for review.
+// ---------------------------------------------------------------------------
+
+/** Raw zone readings for one front card (harness entry point). */
+export interface FrontZoneData {
+  namePaddle: ZoneEngineText;
+  nameTesseract: ZoneEngineText;
+  stripPaddle: ZoneEngineText;
+  stripTesseract: ZoneEngineText;
+  /** Digit-reader result on the strip crop (null when the read threw). */
+  digitRead: DigitReadSummary | null;
+  zoneMs: number;
+}
+
+/** Run both engines on one zone crop; a failed engine reads as empty text. */
+async function recognizeZoneWithBothEngines(
+  crop: Buffer
+): Promise<{ paddle: ZoneEngineText; tesseract: ZoneEngineText }> {
+  const [p, t] = await Promise.allSettled([
+    getPaddleEngine().recognize(crop, { languageSet: 'core', psm: '6' }),
+    getOcrPool().recognize(crop, { languageSet: 'core', psm: '6' })
+  ]);
+  return {
+    paddle:
+      p.status === 'fulfilled'
+        ? { text: p.value.text, confidence: p.value.confidence }
+        : { text: '', confidence: 0 },
+    tesseract:
+      t.status === 'fulfilled'
+        ? { text: t.value.text, confidence: t.value.confidence }
+        : { text: '', confidence: 0 }
+  };
+}
+
+/**
+ * Collect the front zone readings: name zone + number strip through
+ * both engines, and the v9 digit reader on the strip crop. Exported
+ * for the measurement harness (engines run once per image; the three
+ * merge variants are computed from the same readings).
+ */
+export async function collectFrontZoneData(original: Buffer): Promise<FrontZoneData> {
+  const t0 = Date.now();
+  const strip = await cropIdStripBand(original);
+  const nameCrop = await cropZone(original, EGY_ID_FRONT_ZONES.name);
+  const [nameEngines, stripEngines] = await Promise.all([
+    recognizeZoneWithBothEngines(nameCrop),
+    recognizeZoneWithBothEngines(strip)
+  ]);
+  let digitRead: DigitReadSummary | null = null;
+  try {
+    const r = await readIdStrip(strip);
+    digitRead = {
+      number: r.number,
+      confidence: digitReadConfidence(r),
+      dobPrefix: r.dobPrefix,
+      dobKnown: r.dobKnown,
+      meanMse: r.meanMse,
+      agree: r.agree,
+      gateReason: r.gateReason
+    };
+  } catch {
+    digitRead = null;
+  }
+  return {
+    namePaddle: nameEngines.paddle,
+    nameTesseract: nameEngines.tesseract,
+    stripPaddle: stripEngines.paddle,
+    stripTesseract: stripEngines.tesseract,
+    digitRead,
+    zoneMs: Date.now() - t0
+  };
+}
+
+/**
+ * Merge one front card's zone readings. Pure (no I/O): the harness
+ * calls it three times per image (paddle / tesseract / agree-only
+ * primaries) on the same collected data.
+ */
+export function mergeFrontZones(
+  data: FrontZoneData,
+  opts: { namePrimary?: ZonePrimary; numberPrimary?: NumberPrimary; dobPrefix?: string | null } = {}
+): { name: MergedField; number: MergedField } {
+  const name = mergeNameField(data.namePaddle, data.nameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+  const paddleNums = extractNumberCandidates(data.stripPaddle.text);
+  const tessNums = extractNumberCandidates(data.stripTesseract.text);
+  const number = mergeNumberField(
+    data.digitRead,
+    paddleNums[0] ?? null,
+    tessNums[0] ?? null,
+    { primary: opts.numberPrimary ?? 'digit-reader-paddle', dobPrefix: opts.dobPrefix ?? null }
+  );
+  return { name, number };
+}
+
+function mergedToField(m: MergedField): OcrFieldExtraction {
+  return {
+    value: m.value,
+    confidence: m.confidence,
+    lowConfidence: !m.value || m.confidence < LOW_CONF_THRESHOLD || m.needsReview,
+    verified: false,
+    source: m.source,
+    needsReview: m.needsReview,
+    engineAgreement: m.engineAgreement
+  };
+}
+
+function recomputeOverall(parsed: OcrExtractionResult): void {
+  parsed.overallConfidence = Math.round(
+    (parsed.fields.fullName.confidence +
+      parsed.fields.idNumber.confidence +
+      parsed.fields.nationality.confidence +
+      parsed.fields.dateOfBirth.confidence) /
+      4
+  );
+}
+
+/**
+ * Front zone pass (production defaults: Paddle primary for the name,
+ * digit reader primary + Paddle cross-check for the number — Tesseract
+ * never votes on the number). Overwrites fullName /
+ * fullNameAr / idNumber only when the merge produced a value; a
+ * disagreement with the whole-page reading is warned about (without
+ * ever printing the values — warnings reach logs and the API).
+ */
+async function applyFrontZonePass(original: Buffer, parsed: OcrExtractionResult): Promise<void> {
+  let data: FrontZoneData;
+  try {
+    data = await collectFrontZoneData(original);
+  } catch (err) {
+    parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
+    return;
+  }
+  const dobRaw = parsed.fields.dateOfBirth.value;
+  const dobPrefix = /^\d{4}-\d{2}-\d{2}$/.test(dobRaw) ? dobPrefixFromDob(dobRaw) : null;
+  const { name, number } = mergeFrontZones(data, { dobPrefix });
+
+  if (name.value) {
+    const prevName = parsed.fields.fullName.value || parsed.fields.fullNameAr.value;
+    // Majority tie-break (see resolveNameDispute): on a disputed zone
+    // name, when the whole-page name equals the SECONDARY engine's
+    // zone reading, that is 2-vs-1 against the primary — keep the
+    // whole-page value, still flagged for review.
+    const dispute = resolveNameDispute({
+      wholePage: prevName,
+      merged: name,
+      secondary: extractNameFromZoneText(data.nameTesseract.text)
+    });
+    if (dispute === 'whole-page') {
+      parsed.fields.fullName.needsReview = true;
+      parsed.fields.fullName.lowConfidence = true;
+      parsed.fields.fullNameAr.needsReview = true;
+      parsed.fields.fullNameAr.lowConfidence = true;
+      parsed.requiresHumanReview = true;
+      parsed.warnings.push(
+        'Zone Paddle name differs from the whole-page name, but the Tesseract zone reading agrees with the whole-page name — the whole-page name was kept; confirm it in review.'
+      );
+    } else {
+      if (prevName && normalizeName(prevName) !== normalizeName(name.value)) {
+        parsed.warnings.push('Zone name differs from the whole-page name — the zone value was kept; confirm it in review.');
+      }
+      const field = mergedToField(name);
+      parsed.fields.fullName = field;
+      parsed.fields.fullNameAr = { ...field };
+      parsed.requiresHumanReview = parsed.requiresHumanReview || name.needsReview;
+    }
+  }
+
+  if (number.value) {
+    const prevNumber = parsed.fields.idNumber.value;
+    if (prevNumber && prevNumber !== number.value) {
+      parsed.warnings.push('Zone number differs from the whole-page number — the zone value was kept; confirm it in review.');
+    }
+    parsed.fields.idNumber = mergedToField(number);
+    const parsedId = parseEgyptianNationalId(number.value);
+    if (parsedId && parsedId.structureOk) {
+      parsed.egyptianId = parsedId;
+      const conf = number.confidence;
+      if (!parsed.fields.nationality.value) {
+        parsed.fields.nationality = { value: 'Egyptian', confidence: conf, lowConfidence: true, verified: false };
+      }
+      if (!parsed.fields.gender.value) {
+        parsed.fields.gender = { value: parsedId.gender, confidence: conf, lowConfidence: true, verified: false };
+      }
+      if (!parsed.fields.governorate.value && parsedId.governorateNameEn) {
+        parsed.fields.governorate = { value: parsedId.governorateNameEn, confidence: conf, lowConfidence: true, verified: false };
+      }
+      // DOB comes from the ID structure only when the printed DOB box
+      // was read and agreed with the number (full or partial prefix);
+      // it is still unverified — the reviewer confirms it.
+      if (!parsed.fields.dateOfBirth.value && number.source === 'digit-reader' && data.digitRead?.dobPrefix) {
+        parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
+      }
+    }
+    if (number.source === 'digit-reader' && data.digitRead) {
+      parsed.warnings.push(
+        `ID number read by the template digit reader (v9, mean MSE ${data.digitRead.meanMse.toFixed(3)}, agree ${data.digitRead.agree}/14, confidence ${number.confidence}) — UNVERIFIED, confirm before approval.` +
+          (data.digitRead.dobPrefix
+            ? ' DOB cross-check matched.'
+            : ' DOB box unreadable — no cross-check.')
+      );
+    } else {
+      parsed.warnings.push(
+        'ID number from dual-engine zone agreement (digit reader abstained) — UNVERIFIED, confirm before approval.'
+      );
+    }
+    parsed.requiresHumanReview = true;
+  } else {
+    if (!data.digitRead?.number) {
+      parsed.warnings.push(
+        `Template digit reader abstained (${data.digitRead?.gateReason ?? 'no result'}) — ID number left blank for manual entry.`
+      );
+    }
+    if (number.engineAgreement === 'disagree' && parsed.fields.idNumber.value) {
+      // The engines disagreed and no zone value was taken: the
+      // whole-page number stands, flagged for review.
+      parsed.fields.idNumber = {
+        ...parsed.fields.idNumber,
+        needsReview: true,
+        engineAgreement: 'disagree',
+        lowConfidence: true
+      };
+      parsed.requiresHumanReview = true;
+    }
+  }
+
+  parsed.preprocessingSteps.push('dual-engine-zones(front)');
+  recomputeOverall(parsed);
+}
+
+/**
+ * Back zone pass: crop the marital-status + husband-name zones, run
+ * both engines on each, merge through extractIdBackMaritalFields.
+ * Overwrites the two focus fields (and the idBack ScoredFields) only
+ * when at least one engine returned zone text — otherwise the
+ * single-engine whole-page parse stands.
+ */
+async function applyBackZonePass(original: Buffer, parsed: OcrExtractionResult): Promise<void> {
+  let maritalCrop: Buffer;
+  let husbandCrop: Buffer;
+  try {
+    [maritalCrop, husbandCrop] = await Promise.all([
+      cropZone(original, EGY_ID_BACK_ZONE_MAP.maritalStatus),
+      cropZone(original, EGY_ID_BACK_ZONE_MAP.husbandName)
+    ]);
+  } catch (err) {
+    parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
+    return;
+  }
+  const [maritalEngines, husbandEngines] = await Promise.all([
+    recognizeZoneWithBothEngines(maritalCrop),
+    recognizeZoneWithBothEngines(husbandCrop)
+  ]);
+  const paddleText = [maritalEngines.paddle.text, husbandEngines.paddle.text].filter(Boolean).join('\n');
+  const tesseractText = [maritalEngines.tesseract.text, husbandEngines.tesseract.text].filter(Boolean).join('\n');
+  if (!paddleText && !tesseractText) {
+    parsed.warnings.push('Dual-engine zone pass read no text on the back zones — kept the whole-page result.');
+    return;
+  }
+  const merged = mergeBackMaritalFields(paddleText, tesseractText);
+  parsed.fields.maritalStatus = mergedToField(merged.maritalStatus);
+  parsed.fields.husbandName = mergedToField(merged.husbandName);
+  if (parsed.idBack) {
+    parsed.idBack.maritalStatusDetail = {
+      value: merged.maritalStatus.value ? (merged.maritalStatus.value as MaritalStatusValue) : null,
+      confidence: merged.maritalStatus.confidence / 100,
+      source: parsed.idBack.maritalStatusDetail.source,
+      needsReview: merged.maritalStatus.needsReview
+    };
+    parsed.idBack.husbandName = {
+      value: merged.husbandName.value || null,
+      confidence: merged.husbandName.confidence / 100,
+      source: parsed.idBack.husbandName.source,
+      needsReview: merged.husbandName.needsReview
+    };
+  }
+  parsed.requiresHumanReview = parsed.requiresHumanReview || merged.maritalStatus.needsReview || merged.husbandName.needsReview;
+  parsed.preprocessingSteps.push('dual-engine-zones(back)');
+}
+
+/**
+ * Legacy digit-reader fallback (pre-zone behaviour): when the front
+ * template was requested and the main pass left the ID number empty,
+ * read the strip with the v9 template classifier. Used only when the
+ * zone pass is disabled (opts.dualEngineZones === false) — the
+ * before/after measurement and tests that pin the old behaviour.
+ */
+async function applyLegacyDigitReaderFallback(original: Buffer, parsed: OcrExtractionResult): Promise<void> {
+  try {
+    const strip = await cropIdStripBand(original);
+    const digitRead = await readIdStrip(strip);
+    if (digitRead.number) {
+      const parsedId = parseEgyptianNationalId(digitRead.number);
+      if (parsedId && parsedId.structureOk) {
+        parsed.egyptianId = parsedId;
+        const conf = digitReadConfidence(digitRead);
+        const src = 'digit-template strip (v9)';
+        parsed.fields.idNumber = { value: digitRead.number, confidence: conf, lowConfidence: true, verified: false, source: src };
+        if (!parsed.fields.nationality.value) {
+          parsed.fields.nationality = { value: 'Egyptian', confidence: conf, lowConfidence: true, verified: false };
+        }
+        if (!parsed.fields.gender.value) {
+          parsed.fields.gender = { value: parsedId.gender, confidence: conf, lowConfidence: true, verified: false };
+        }
+        if (!parsed.fields.governorate.value && parsedId.governorateNameEn) {
+          parsed.fields.governorate = { value: parsedId.governorateNameEn, confidence: conf, lowConfidence: true, verified: false };
+        }
+        if (!parsed.fields.dateOfBirth.value && digitRead.dobPrefix) {
+          parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
+        }
+        parsed.warnings.push(
+          `ID number read by the template digit reader (v9, mean MSE ${digitRead.meanMse.toFixed(3)}, agree ${digitRead.agree}/14, confidence ${conf}) — UNVERIFIED, confirm before approval.` +
+            (digitRead.dobPrefix
+              ? ` DOB cross-check ${digitRead.dobPrefix} matched.`
+              : ' DOB box unreadable — no cross-check.')
+        );
+        parsed.preprocessingSteps.push('digit-template-pass');
+        parsed.requiresHumanReview = true;
+        recomputeOverall(parsed);
+      }
+    } else {
+      parsed.warnings.push(`Template digit reader abstained (${digitRead.gateReason}) — ID number left blank for manual entry.`);
+    }
+  } catch (err) {
+    parsed.warnings.push(`Digit-template second pass failed: ${(err as Error).message}`);
+  }
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
@@ -946,70 +1371,21 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     }
   }
 
-  // Template digit-reader second pass (v9): when the front template was
-  // requested and Tesseract left the ID number empty, read the 14-digit
-  // strip with the template classifier + the DOB-box cross-check (the
-  // first 7 digits must match the printed birth date; a mismatch rejects
-  // the candidate). The candidate stays UNVERIFIED always (verified:false
-  // and requiresHumanReview, so it forces human review — never
-  // auto-accepted). Its confidence is EVIDENCE-BASED
-  // (digitReadConfidence: gate margin, MSE, agreement, DOB cross-check),
-  // never a fixed value — a weak read scores low, and when the DOB box
-  // is unreadable the confidence is capped at 45. A gate rejection is
-  // an explicit abstention — the field stays blank, never a
-  // structurally-valid-but-wrong number. The final decision also applies
-  // the unofficial mod-11 checksum as a REJECT-ONLY gate (a mismatch
-  // rejects the candidate; it never confirms or selects a number).
-  if (parsed.template === 'EGY_ID_FRONT' && !parsed.fields.idNumber.value) {
-    try {
-      const strip = await cropIdStripBand(original);
-      const digitRead = await readIdStrip(strip);
-      if (digitRead.number) {
-        const parsedId = parseEgyptianNationalId(digitRead.number);
-        if (parsedId && parsedId.structureOk) {
-          parsed.egyptianId = parsedId;
-          const conf = digitReadConfidence(digitRead);
-          const src = 'digit-template strip (v9)';
-          parsed.fields.idNumber = { value: digitRead.number, confidence: conf, lowConfidence: true, verified: false, source: src };
-          if (!parsed.fields.nationality.value) {
-            parsed.fields.nationality = { value: 'Egyptian', confidence: conf, lowConfidence: true, verified: false };
-          }
-          if (!parsed.fields.gender.value) {
-            parsed.fields.gender = { value: parsedId.gender, confidence: conf, lowConfidence: true, verified: false };
-          }
-          if (!parsed.fields.governorate.value && parsedId.governorateNameEn) {
-            parsed.fields.governorate = { value: parsedId.governorateNameEn, confidence: conf, lowConfidence: true, verified: false };
-          }
-          // DOB comes from the ID structure only when the printed DOB box
-          // was read and agreed with the number (full or partial prefix);
-          // it is still unverified — the reviewer confirms it.
-          if (!parsed.fields.dateOfBirth.value && digitRead.dobPrefix) {
-            parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
-          }
-          parsed.warnings.push(
-            `ID number read by the template digit reader (v9, mean MSE ${digitRead.meanMse.toFixed(3)}, agree ${digitRead.agree}/14, confidence ${conf}) — UNVERIFIED, confirm before approval.` +
-              (digitRead.dobPrefix
-                ? ` DOB cross-check ${digitRead.dobPrefix} matched.`
-                : ' DOB box unreadable — no cross-check.')
-          );
-          parsed.preprocessingSteps.push('digit-template-pass');
-          parsed.requiresHumanReview = true;
-          parsed.overallConfidence = Math.round(
-            (parsed.fields.fullName.confidence +
-              parsed.fields.idNumber.confidence +
-              parsed.fields.nationality.confidence +
-              parsed.fields.dateOfBirth.confidence) /
-              4
-          );
-        }
-      } else {
-        parsed.warnings.push(`Template digit reader abstained (${digitRead.gateReason}) — ID number left blank for manual entry.`);
-      }
-    } catch (err) {
-      // A failed second pass must not fail the scan — the main-pass
-      // result stands, flagged for review.
-      parsed.warnings.push(`Digit-template second pass failed: ${(err as Error).message}`);
+  // Dual-engine zone pass (focus track): front cards get the name
+  // zone + the number strip through both engines (digit reader
+  // primary for the number); backs get the marital-status +
+  // husband-name zones. When the zone pass is disabled
+  // (opts.dualEngineZones === false — the before/after measurement
+  // and tests pinning the old behaviour), the legacy digit-reader
+  // fallback runs instead: it only fills an empty ID number.
+  if (parsed.template === 'EGY_ID_FRONT') {
+    if (opts.dualEngineZones !== false) {
+      await applyFrontZonePass(original, parsed);
+    } else if (!parsed.fields.idNumber.value) {
+      await applyLegacyDigitReaderFallback(original, parsed);
     }
+  } else if (parsed.template === 'EGY_ID_BACK' && opts.dualEngineZones !== false) {
+    await applyBackZonePass(original, parsed);
   }
 
   parsed.processingMs = Date.now() - started;
