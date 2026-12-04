@@ -1009,6 +1009,54 @@ export class PaddleOcrEngine {
     return run;
   }
 
+  /**
+   * Detection-only call: DBNet boxes in ORIGINAL image pixel
+   * coordinates (scaled back from the preprocessed working size).
+   * Used by card/document detection (cardDetect.ts) and MRZ band
+   * location (mrzBand.ts) — recognition is not run, so this is
+   * ~0.3-1s and carries no language model. Serialised through the
+   * same tail as recognize(); returns [] when no text is found
+   * (never throws for an empty result). Letterbox padding (only for
+   * very short/wide images, never card photos) would shift y by the
+   * pad amount — callers treat boxes as approximate.
+   */
+  async detectBoxes(image: Buffer): Promise<Quad[]> {
+    if (this.shuttingDown) throw new OcrEngineError('OCR_SHUTDOWN', 'OCR engine is shutting down');
+    if (this.pending >= QUEUE_MAX) {
+      throw new OcrEngineError('OCR_BUSY', 'Too many scans in progress — please retry in a moment');
+    }
+    this.pending++;
+    const run = this.tail.then(async () => {
+      try {
+        const timeoutMs = JOB_TIMEOUT_MS;
+        const job = (async (): Promise<Quad[]> => {
+          const s = await this.loadSessions();
+          const meta = await sharp(image).metadata();
+          const origW = meta.width || 0;
+          const origH = meta.height || 0;
+          if (!origW || !origH) return [];
+          const img = await this.preprocessGlobal(image);
+          const boxes = await this.detect(img, s);
+          const sx = origW / img.width;
+          const sy = origH / img.height;
+          return boxes.map(
+            (b) => b.map(([x, y]) => [Math.round(x * sx), Math.round(y * sy)]) as Quad
+          );
+        })();
+        const timer = new Promise<never>((_resolve, reject) => {
+          const t = setTimeout(() => reject(new OcrEngineError('OCR_TIMEOUT', `OCR timed out after ${timeoutMs}ms`)), timeoutMs);
+          (t as unknown as { unref?: () => void }).unref?.();
+        });
+        return await Promise.race([job, timer]);
+      } finally {
+        this.pending--;
+      }
+    });
+    // Keep the chain alive for the next job even if this one rejects.
+    this.tail = run.catch(() => undefined);
+    return run;
+  }
+
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.sessions = null;
