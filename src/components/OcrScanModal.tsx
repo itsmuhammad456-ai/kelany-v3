@@ -4,7 +4,9 @@ import {
   ShieldAlert, RotateCcw, Loader2, Trash2, User, Users
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, getStoredToken } from '../lib/api';
+import { OcrCropper } from './OcrCropper';
+import type { WarpPoint } from '../lib/perspectiveWarp';
 
 /**
  * OcrScanModal — Track 4 (OCR) WP-6 + WP-7.
@@ -212,7 +214,7 @@ function isBareCountryCode(s: string): boolean {
 /* ~0.85 via canvas — keeps weak devices and slow networks usable.    */
 /* ------------------------------------------------------------------ */
 
-export async function downscaleForOcr(file: File): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
+export async function downscaleForOcr(file: Blob): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
   const MAX = 2000;
   try {
     const bmp = await createImageBitmap(file);
@@ -309,9 +311,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   }, [open, user]);
   const effectiveUser = user || meUser;
   const canApprove = !!effectiveUser?.permissions.includes('ocr.approve');
+  const canViewPii = !!effectiveUser?.permissions.includes('ocr.view_pii');
   const canScan = effectiveUser ? effectiveUser.permissions.includes('ocr.scan') : true; // server enforces; resolved by the time a scan runs
 
-  const [step, setStep] = useState<'pick' | 'scanning' | 'review' | 'done'>('pick');
+  const [step, setStep] = useState<'pick' | 'crop' | 'scanning' | 'review' | 'done'>('pick');
   const [templateId, setTemplateId] = useState<OcrTemplateId>('EGY_ID_FRONT');
   const [languageHint, setLanguageHint] = useState<string>('auto');
   const [file, setFile] = useState<File | null>(null);
@@ -438,21 +441,27 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setFile(f);
     setPreviewUrl(f ? URL.createObjectURL(f) : '');
     setMsg('');
+    // A new image restarts the flow at the pick step (never mid-crop).
+    setStep((s) => (s === 'crop' ? 'pick' : s));
   };
 
-  const handleScan = async () => {
-    if (!file) return;
+  /** Crop step → scan. `source` is the cropped blob, or the original file when the crop was skipped.
+   * `perspective` is the 4 relative card corners — the server flattens the card before OCR. */
+  const handleScan = async (source?: Blob, perspective?: WarpPoint[]) => {
+    const image = source || file;
+    if (!image) return;
     setMsg('');
     setScanning(true);
     try {
       setScanStage(ar ? 'جارٍ تحضير الصورة (تصغير قبل الرفع)…' : 'Preparing image (downsizing before upload)…');
-      const { blob } = await downscaleForOcr(file);
+      const { blob } = await downscaleForOcr(image);
       const fd = new FormData();
       fd.append('image', blob, 'scan.jpg');
       fd.append('documentType', template.documentType);
       fd.append('templateId', template.id);
       fd.append('documentSide', template.side);
       fd.append('languageHint', languageHint === 'auto' ? template.languageHint : languageHint);
+      if (perspective) fd.append('perspective', JSON.stringify(perspective));
       if (bookingId) fd.append('bookingId', String(bookingId));
       if (guestId) fd.append('guestId', String(guestId));
       setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
@@ -462,6 +471,23 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       setScanResult(res);
       setForm(buildFormFromExtraction(res.extraction));
       setLinkChoice(res.duplicateGuest ? 'link' : 'new');
+      // Perspective mode: the stored image is the FLATTENED card, not the
+      // tilted original — show it in review when the user may view PII.
+      // (Without ocr.view_pii the local preview stays; the scan itself
+      // already used the flattened image.)
+      if (perspective && canViewPii) {
+        try {
+          const token = getStoredToken();
+          const imgRes = await fetch(`/api/ocr/image/${res.documentId}`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {}
+          });
+          if (imgRes.ok) {
+            const imgBlob = await imgRes.blob();
+            if (previewUrl) URL.revokeObjectURL(previewUrl);
+            setPreviewUrl(URL.createObjectURL(imgBlob));
+          }
+        } catch { /* keep the local preview */ }
+      }
       setStep('review');
     } catch (err) {
       setMsg((err as Error).message || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
@@ -472,6 +498,20 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
 
   const setScanning = (v: boolean) => {
     if (v) { setStep('scanning'); setElapsed(0); }
+  };
+
+  /** The cropped blob is what gets scanned — so the review step shows
+   * it, not the original wide shot. The server stores the uploaded
+   * file as-is, so the stored image and this preview share the framing. */
+  const handleCropApply = (cropped: Blob) => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setPreviewUrl(URL.createObjectURL(cropped));
+    void handleScan(cropped);
+  };
+
+  /** Perspective mode: send the ORIGINAL file + corners; the server flattens it. */
+  const handlePerspectiveApply = (corners: WarpPoint[]) => {
+    void handleScan(undefined, corners);
   };
 
   /* ---- WP-7 field states ----
@@ -686,7 +726,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               <h3 className="font-extrabold text-base truncate">
                 {step === 'review'
                   ? (ar ? 'مراجعة بيانات المستند وتأكيدها' : 'Review & confirm document data')
-                  : (ar ? 'مسح بطاقة / جواز سفر (OCR)' : 'Scan ID / Passport (OCR)')}
+                  : step === 'crop'
+                    ? (ar ? 'قصّ صورة البطاقة قبل المسح' : 'Crop the card photo before scanning')
+                    : (ar ? 'مسح بطاقة / جواز سفر (OCR)' : 'Scan ID / Passport (OCR)')}
               </h3>
               <div className="text-[11px] text-slate-500">
                 {step === 'review'
@@ -767,24 +809,37 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <div>
                   <img src={previewUrl} alt="Document preview" className="w-full max-h-64 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
                   <div className="text-[11px] text-slate-500 mt-1 font-semibold">
-                    {ar ? 'سيتم تصغير الصورة إلى حد أقصى 2000 بكسل (JPEG ‏0.85) قبل الرفع لتسريع القراءة.' : 'The image is downsized to max 2000px (JPEG 0.85) before upload for faster reading.'}
+                    {ar ? 'قبل المسح ستظهر أداة قصّ — حدّد إطار البطاقة إن كانت صغيرة وسط خلفية كبيرة، أو تخطَّ القصّ. سيتم تصغير الصورة إلى حد أقصى 2000 بكسل (JPEG ‏0.85) قبل الرفع لتسريع القراءة.' : 'Before scanning, a crop tool appears — frame the card if it is small inside a big background, or skip the crop. The image is downsized to max 2000px (JPEG 0.85) before upload for faster reading.'}
                   </div>
                 </div>
               )}
 
               <div className="flex gap-2 pt-1">
                 <button
-                  onClick={handleScan}
+                  onClick={() => setStep('crop')}
                   disabled={!file || !canScan}
                   className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold disabled:opacity-50 cursor-pointer"
                 >
-                  {ar ? 'استخراج البيانات بالـ OCR' : 'Extract via OCR'}
+                  {ar ? 'التالي: قصّ ثم استخراج البيانات' : 'Next: crop, then extract'}
                 </button>
                 <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
                   {ar ? 'إلغاء' : 'Cancel'}
                 </button>
               </div>
             </>
+          )}
+
+          {/* ============ STEP 1b: crop the card before scanning ============ */}
+          {step === 'crop' && file && previewUrl && (
+            <OcrCropper
+              file={file}
+              imageUrl={previewUrl}
+              lang={lang}
+              onApply={handleCropApply}
+              onApplyPerspective={handlePerspectiveApply}
+              onSkip={() => void handleScan()}
+              onBack={() => setStep('pick')}
+            />
           )}
 
           {/* ============ STEP 2: scanning progress ============ */}
