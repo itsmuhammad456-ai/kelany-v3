@@ -1286,6 +1286,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('spouseDateOfBirth', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('spouseDateOfBirth') && renderFieldMeta('spouseDateOfBirth', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'جنسية الزوجة' : 'Wife nationality'}</label>
@@ -1295,6 +1296,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('spouseNationality', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('spouseNationality') && renderFieldMeta('spouseNationality', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'تاريخ الزواج' : 'Marriage date'}</label>
@@ -1304,6 +1306,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('marriageDate', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('marriageDate') && renderFieldMeta('marriageDate', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'مكان الزواج' : 'Marriage place'}</label>
@@ -1313,6 +1316,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('marriagePlace', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('marriagePlace') && renderFieldMeta('marriagePlace', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'رقم القسيمة' : 'Certificate number'}</label>
@@ -1322,6 +1326,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('certificateNumber', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('certificateNumber') && renderFieldMeta('certificateNumber', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'المأذون' : 'Registrar / Ma’zoun'}</label>
@@ -1331,6 +1336,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('registrar', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('registrar') && renderFieldMeta('registrar', false, true)}
                     </div>
                   </div>
                   <div className="text-[11px] text-slate-500 font-semibold">
