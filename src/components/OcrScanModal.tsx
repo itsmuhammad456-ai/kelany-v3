@@ -27,6 +27,16 @@ import type { WarpPoint } from '../lib/perspectiveWarp';
  * `source`, `checkDigitOk`, `repaired` and a top-level `repairs[]` list.
  * This modal honours them when present and derives states heuristically
  * when absent — it never assumes the server already validates MRZ/ID.
+ *
+ * Focus track (OCR priority: name + national number at 100%): every field
+ * shows a confidence badge (90+ green / 70–89 amber / <70 red); the name
+ * (Arabic + Latin) and the national number render large at the top of
+ * review with their source (PaddleOCR primary, Tesseract cross-check)
+ * and dual-engine agreement; while either still needs manual review
+ * (server `needsReview`, engine disagreement, or confidence <70) the
+ * approve button stays disabled until the receptionist edits the field
+ * or confirms it explicitly. All new server signals are optional — an
+ * old response without them renders exactly as before.
  */
 
 export type OcrTemplateId = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT' | 'MARRIAGE_CERT' | 'GENERIC_ID';
@@ -112,6 +122,10 @@ export interface OcrConfirmedGuest {
   registrar?: string;
   /** ID-back only: factory number (kept on the document record). */
   factoryNumber?: string;
+  /** Focus track (contract fields, filled by the server later): marital
+   * status and the husband's name from the wife's card back. */
+  maritalStatus?: string;
+  husbandName?: string;
 }
 
 export interface OcrExistingDoc {
@@ -142,10 +156,23 @@ export interface OcrField {
   /** Server-side verification: MRZ check digits / ID structure passed.
    * Names are never server-verified (no check digit covers a name). */
   verified?: boolean;
-  /** WP-2/WP-3 server provenance when available. */
-  source?: 'mrz' | 'visual' | 'id-derivation' | 'manual' | string;
+  /** WP-2/WP-3 server provenance when available. Focus track adds the
+   * engine sources: 'paddle' is the PRIMARY source for name + national
+   * number (the user's old system used both engines and Paddle was best
+   * on name/card), 'tesseract' is the cross-check, 'dual-agree' means
+   * both engines produced the same value, 'digit-reader' is the
+   * digit-strip reader, 'dictionary' is the Egyptian-name dictionary. */
+  source?: 'mrz' | 'visual' | 'id-derivation' | 'manual' | 'tesseract' | 'paddle' | 'dual-agree' | 'digit-reader' | 'dictionary' | string;
   checkDigitOk?: boolean | null;
   repaired?: boolean;
+  /** Focus track: the server flags the field as needing mandatory manual
+   * review (low confidence / engine disagreement / dictionary miss).
+   * While set on the name or the national number, approval is BLOCKED
+   * until the receptionist edits the field or confirms it explicitly. */
+  needsReview?: boolean;
+  /** Focus track — dual-engine agreement (Paddle primary, Tesseract
+   * cross-check). Absent on old responses: the modal renders as before. */
+  engineAgreement?: 'agree' | 'disagree' | 'single';
 }
 
 export interface ScanResponse {
@@ -295,7 +322,60 @@ const SOURCE_LABEL: Record<string, { ar: string; en: string }> = {
   visual: { ar: 'المصدر: المنطقة المرئية', en: 'Source: visual zone' },
   'id-derivation': { ar: 'المصدر: مشتق من الرقم القومي', en: 'Source: derived from national ID' },
   manual: { ar: 'المصدر: إدخال يدوي', en: 'Source: manual entry' },
-  server: { ar: 'المصدر: قراءة الخادم', en: 'Source: server OCR' }
+  server: { ar: 'المصدر: قراءة الخادم', en: 'Source: server OCR' },
+  /* Focus track — Paddle is the PRIMARY source for name + number, Tesseract
+   * is the cross-check (the user's old system: both engines, Paddle best). */
+  paddle: { ar: 'المصدر: PaddleOCR (المصدر الأساسي)', en: 'Source: PaddleOCR (primary)' },
+  tesseract: { ar: 'المصدر: Tesseract (تحقق متقاطع)', en: 'Source: Tesseract (cross-check)' },
+  'dual-agree': { ar: 'المصدر: المحركان متفقان (PaddleOCR + Tesseract)', en: 'Source: both engines agree (PaddleOCR + Tesseract)' },
+  'digit-reader': { ar: 'المصدر: قارئ الأرقام', en: 'Source: digit reader' },
+  dictionary: { ar: 'المصدر: قاموس الأسماء', en: 'Source: name dictionary' }
+};
+
+/* ------------------------------------------------------------------ */
+/* Focus track — per-field confidence bands, calibrated to the user's  */
+/* old system (90% on name + card): 90+ high (green), 70–89 medium    */
+/* (amber), <70 low (red → mandatory manual review for name/number).  */
+/* Every helper below is defensive: when the server sends no          */
+/* confidence / source / needsReview / engineAgreement (old response) */
+/* the modal renders exactly as before — no badge, no block, no crash.*/
+/* ------------------------------------------------------------------ */
+
+export type ConfidenceLevel = 'high' | 'medium' | 'low';
+
+export function confidenceLevel(conf: number | undefined | null): ConfidenceLevel | null {
+  if (conf === undefined || conf === null || Number.isNaN(conf)) return null;
+  const c = Math.max(0, Math.min(100, Math.round(conf)));
+  if (c >= 90) return 'high';
+  if (c >= 70) return 'medium';
+  return 'low';
+}
+
+const CONFIDENCE_META: Record<ConfidenceLevel, { labelAr: string; labelEn: string; badge: string }> = {
+  high: {
+    labelAr: 'ثقة عالية', labelEn: 'High confidence',
+    badge: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+  },
+  medium: {
+    labelAr: 'ثقة متوسطة', labelEn: 'Medium confidence',
+    badge: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+  },
+  low: {
+    labelAr: 'ثقة منخفضة', labelEn: 'Low confidence',
+    badge: 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300'
+  }
+};
+
+/** Focus track — the two fields the user wants at 100%: name + national
+ * ID. They render large at the top of review and gate approval. */
+const PRIORITY_KEYS = ['fullNameAr', 'fullName', 'idNumber'];
+
+/** Focus track — contract fields the server may send later (marital
+ * status, husband's name from the wife's card back). Rendered in the
+ * review grid ONLY when the extraction actually carries them. */
+const EXTRA_REVIEW_FIELDS: Record<'maritalStatus' | 'husbandName', ReviewFieldDef> = {
+  maritalStatus: { key: 'maritalStatus', labelAr: 'الحالة الاجتماعية', labelEn: 'Marital status' },
+  husbandName: { key: 'husbandName', labelAr: 'اسم الزوج (من ظهر البطاقة)', labelEn: "Husband's name (from card back)" }
 };
 
 export const OcrScanModal: React.FC<OcrScanModalProps> = ({
@@ -324,6 +404,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
   const [form, setForm] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
+  /** Focus track — per-field explicit manual confirmation ("I checked it
+   * against the card — the value is correct"). Set by the confirm button
+   * on a field that needs mandatory review; cleared on every new scan. */
+  const [confirmedFields, setConfirmedFields] = useState<Record<string, boolean>>({});
   const [linkChoice, setLinkChoice] = useState<'link' | 'new'>('link');
   const [rejectReason, setRejectReason] = useState('');
   const [showReject, setShowReject] = useState(false);
@@ -351,6 +435,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setShowReject(false);
     setRejectReason('');
     setTouched({});
+    setConfirmedFields({});
     setBackLinkSearch('');
     setBackLinkResults([]);
     setBackLinkGuest(null);
@@ -432,7 +517,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       marriageDate: f.marriageDate?.value || '',
       marriagePlace: f.marriagePlace?.value || '',
       certificateNumber: f.certificateNumber?.value || '',
-      registrar: f.registrar?.value || ''
+      registrar: f.registrar?.value || '',
+      maritalStatus: f.maritalStatus?.value || '',
+      husbandName: f.husbandName?.value || ''
     };
   }
 
@@ -470,6 +557,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       const res = await apiFetch<ScanResponse>('/api/ocr/scan', { method: 'POST', body: fd });
       setScanResult(res);
       setForm(buildFormFromExtraction(res.extraction));
+      setConfirmedFields({});
       setLinkChoice(res.duplicateGuest ? 'link' : 'new');
       // Perspective mode: the stored image is the FLATTENED card, not the
       // tilted original — show it in review when the user may view PII.
@@ -582,6 +670,148 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     return '';
   };
 
+  /* ---- Focus track — per-field confidence + mandatory manual review ----
+   * All defensive: every optional server signal (confidence / source /
+   * needsReview / engineAgreement) may be absent on old responses. */
+  /** Extraction record for a form key. fullNameAr/fullName share the
+   * server's `fullName` field (plus fullNameAr/fullNameLat when sent). */
+  const extractionFieldFor = (key: string): OcrField | undefined => {
+    const f = scanResult?.extraction.fields || {};
+    if (f[key]) return f[key];
+    if (key === 'fullNameAr') return f.fullNameAr || f.fullName;
+    if (key === 'fullName') return f.fullNameLat || f.fullName;
+    return undefined;
+  };
+  /** Numeric confidence clamped to 0–100, or null when the server sent none. */
+  const fieldConfidence = (key: string): number | null => {
+    const c = extractionFieldFor(key)?.confidence;
+    return typeof c === 'number' && !Number.isNaN(c) ? Math.max(0, Math.min(100, Math.round(c))) : null;
+  };
+  /** Visible confidence badge: "الثقة 92%" — green ≥90, amber 70–89,
+   * red <70. Renders nothing when the server sent no confidence. */
+  const confBadge = (key: string) => {
+    const conf = fieldConfidence(key);
+    if (conf === null) return null;
+    const level = confidenceLevel(conf);
+    if (!level) return null;
+    const cm = CONFIDENCE_META[level];
+    return (
+      <span title={ar ? cm.labelAr : cm.labelEn} className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${cm.badge}`}>
+        {ar ? `الثقة ${conf}%` : `Conf. ${conf}%`}
+      </span>
+    );
+  };
+  /** Dual-engine agreement line (Paddle primary, Tesseract cross-check). */
+  const agreementText = (key: string): { text: string; tone: 'agree' | 'disagree' | 'single' } | null => {
+    const agreement = extractionFieldFor(key)?.engineAgreement;
+    if (!agreement) return null;
+    if (agreement === 'agree') {
+      return { text: ar ? '✓ المحركان متفقان (Paddle أساسي + Tesseract تحقق)' : '✓ Engines agree (Paddle primary + Tesseract check)', tone: 'agree' };
+    }
+    if (agreement === 'disagree') {
+      return { text: ar ? '⚠ المحركان مختلفان — يُراجع يدوياً' : '⚠ Engines disagree — review manually', tone: 'disagree' };
+    }
+    return { text: ar ? 'محرك واحد فقط' : 'Single engine only', tone: 'single' };
+  };
+  /** Provenance line under a field: source + engine agreement (+ the
+   * review note for main-grid fields). `withBadge` prepends the
+   * confidence badge — used where the field has no label-row badge. */
+  const renderFieldMeta = (key: string, withNote: boolean, withBadge = false) => {
+    const ef = extractionFieldFor(key);
+    const src = SOURCE_LABEL[fieldSource(key)] || SOURCE_LABEL.server;
+    const note = withNote ? fieldNote(key) : '';
+    const agreement = agreementText(key);
+    // No provenance at all and no note: render nothing (old responses
+    // without per-field source stay exactly as they were).
+    if (!ef?.source && !agreement && !note && fieldConfidence(key) === null) return null;
+    return (
+      <div className="text-[10px] text-slate-500 mt-0.5 font-semibold flex flex-wrap items-center gap-1">
+        {withBadge && confBadge(key)}
+        <span>
+          {ar ? src.ar : src.en}
+          {agreement && (
+            <span className={agreement.tone === 'agree' ? ' text-emerald-700 dark:text-emerald-300' : agreement.tone === 'disagree' ? ' text-rose-700 dark:text-rose-300' : ''}>
+              {' • '}{agreement.text}
+            </span>
+          )}
+          {note ? ` • ${note}` : ''}
+        </span>
+      </div>
+    );
+  };
+  /** Does this field need mandatory manual review? The server's explicit
+   * flag wins; otherwise a machine-verified field (MRZ check digits / ID
+   * structure) is trusted, while engine disagreement, the server's
+   * low-confidence flag, or confidence <70 all require a human. */
+  const fieldNeedsManualReview = (key: string): boolean => {
+    const ef = extractionFieldFor(key);
+    if (!ef) return false;
+    if (ef.needsReview === true) return true;
+    if (ef.verified === true) return false;
+    if (ef.lowConfidence === true) return true;
+    if (ef.engineAgreement === 'disagree') return true;
+    const c = fieldConfidence(key);
+    return c !== null && c < 70;
+  };
+  /** Resolved when the receptionist explicitly confirmed the field, or
+   * edited it to a different value (an edit IS a manual review). */
+  const fieldReviewResolved = (key: string): boolean => {
+    if (confirmedFields[key]) return true;
+    if (!touched[key]) return false;
+    return (form[key] || '').trim() !== (extractionFieldFor(key)?.value || '').trim();
+  };
+  /** The gate: only non-empty priority fields can block (an empty name or
+   * number is already owned by the missing-required rule). */
+  const fieldBlocked = (key: string): boolean => {
+    if (!(form[key] || '').trim()) return false;
+    return fieldNeedsManualReview(key) && !fieldReviewResolved(key);
+  };
+  /** One review-grid field: state badge + confidence badge + editable
+   * input + provenance line. Used for the main grid and for the
+   * contract fields (maritalStatus / husbandName) when present. */
+  const renderReviewField = (def: ReviewFieldDef) => {
+    const state = fieldState(def.key);
+    const meta = STATE_META[state];
+    return (
+      <div key={def.key} className={def.key === 'address' ? 'sm:col-span-2' : ''}>
+        <div className="flex justify-between items-center mb-1 gap-2">
+          <label className="font-bold">
+            {ar ? def.labelAr : def.labelEn}
+            {def.required && <span className="text-rose-600"> *</span>}
+          </label>
+          <span className="flex items-center gap-1">
+            {confBadge(def.key)}
+            <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${meta.badge}`}>
+              {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
+              {ar ? meta.labelAr : meta.labelEn}
+            </span>
+          </span>
+        </div>
+        {def.key === 'gender' ? (
+          <select
+            value={form.gender || ''}
+            onChange={(e) => setField('gender', e.target.value)}
+            className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
+          >
+            <option value="">{ar ? '— غير محدد —' : '— unspecified —'}</option>
+            <option value="male">{ar ? 'ذكر' : 'Male'}</option>
+            <option value="female">{ar ? 'أنثى' : 'Female'}</option>
+          </select>
+        ) : (
+          <input
+            type={def.inputType || 'text'}
+            value={form[def.key] || ''}
+            onChange={(e) => setField(def.key, e.target.value)}
+            dir={def.key === 'fullNameAr' ? 'rtl' : undefined}
+            placeholder={state === 'missing' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
+            className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
+          />
+        )}
+        {renderFieldMeta(def.key, true)}
+      </div>
+    );
+  };
+
   const isIdBack = templateId === 'EGY_ID_BACK';
   // Back link target: duplicate match, guestId prop, or the guest the
   // reviewer picked with the back-link search box.
@@ -626,10 +856,22 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       if (!(form.spouseIdNumber || '').trim()) missingRequired.push(ar ? 'الرقم القومي للزوجة' : 'Wife national ID');
     }
   }
-  const canSubmitReview = missingRequired.length === 0;
+  /* Focus track — mandatory manual-review gate: approval is BLOCKED
+   * while the name or the national number still needs review and the
+   * receptionist has neither edited it nor confirmed it explicitly. */
+  const blockedPriority = PRIORITY_KEYS.filter((k) => fieldBlocked(k));
+  const blockedPriorityLabels = blockedPriority.map((k) => {
+    const def = REVIEW_FIELDS.find((d) => d.key === k);
+    return def ? (ar ? def.labelAr : def.labelEn) : k;
+  });
+  const canSubmitReview = missingRequired.length === 0 && blockedPriority.length === 0;
 
   const handleReview = async (decision: 'APPROVE' | 'REJECT') => {
     if (!scanResult) return;
+    // Focus track: never approve while a priority field still needs
+    // mandatory manual review (the button is disabled too — this is the
+    // second lock, so no path approves an unreviewed name/number).
+    if (decision === 'APPROVE' && !canSubmitReview) return;
     setMsg('');
     setBusy(true);
     try {
@@ -654,7 +896,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         marriageDate: (form.marriageDate || '').trim(),
         marriagePlace: (form.marriagePlace || '').trim(),
         certificateNumber: (form.certificateNumber || '').trim(),
-        registrar: (form.registrar || '').trim()
+        registrar: (form.registrar || '').trim(),
+        maritalStatus: (form.maritalStatus || '').trim(),
+        husbandName: (form.husbandName || '').trim()
       };
       const res = await apiFetch<{ status: string; guestId?: number; spouseGuestId?: number }>(
         `/api/ocr/documents/${scanResult.documentId}/review`,
@@ -698,7 +942,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         marriagePlace: correctedFields.marriagePlace || undefined,
         certificateNumber: correctedFields.certificateNumber || undefined,
         registrar: correctedFields.registrar || undefined,
-        factoryNumber: correctedFields.factoryNumber || undefined
+        factoryNumber: correctedFields.factoryNumber || undefined,
+        maritalStatus: correctedFields.maritalStatus || undefined,
+        husbandName: correctedFields.husbandName || undefined
       };
       setApprovedGuestId(res.guestId);
       setApprovedSpouseGuestId(res.spouseGuestId);
@@ -866,8 +1112,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <ShieldAlert className="w-4 h-4 shrink-0" />
                 <span>
                   {ar
-                    ? 'سياسة الأمان: بيانات OCR لا تُعتمد تلقائياً. راجع كل حقل — الأخضر مؤكد، الكهرماني يحتاج تأكيداً، الرمادي ناقص ويجب كتابته.'
-                    : 'Security policy: OCR data is never auto-approved. Review every field — green is verified, amber needs checking, grey is missing and must be typed.'}
+                    ? 'سياسة الأمان: بيانات OCR لا تُعتمد تلقائياً. راجع كل حقل — الأخضر مؤكد، الكهرماني يحتاج تأكيداً، الرمادي ناقص ويجب كتابته. الاسم والرقم القومي لا يُعتمدان عند انخفاض الثقة أو اختلاف المحركين إلا بعد مراجعة يدوية.'
+                    : 'Security policy: OCR data is never auto-approved. Review every field — green is verified, amber needs checking, grey is missing and must be typed. Name & national ID cannot be approved on low confidence or engine disagreement until manually reviewed.'}
                 </span>
               </div>
 
@@ -881,6 +1127,73 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <span className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
                   {ar ? 'بانتظار المراجعة' : 'Pending review'}
                 </span>
+              </div>
+
+              {/* Focus track — priority fields first, large: name + national ID.
+                  PaddleOCR is the primary source, Tesseract the cross-check. */}
+              <div className="rounded-xl border-2 border-amber-400 dark:border-amber-600 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-3">
+                <div className="font-extrabold flex items-center gap-1.5 text-sm">
+                  <User className="w-4 h-4 text-amber-500" />
+                  {ar ? 'البيانات الأساسية — الاسم والرقم القومي (أعلى أولوية)' : 'Key data — full name & national ID (top priority)'}
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 font-semibold">
+                  {ar
+                    ? 'المصدر الأساسي للاسم والرقم هو PaddleOCR، وTesseract تحقق متقاطع — عند اختلاف المحركين أو انخفاض الثقة تُراجع القيمة يدوياً قبل الاعتماد.'
+                    : 'PaddleOCR is the primary source for name & number, Tesseract is the cross-check — when the engines disagree or confidence is low, the value must be reviewed manually before approval.'}
+                </div>
+                {PRIORITY_KEYS.map((key) => {
+                  const def = REVIEW_FIELDS.find((d) => d.key === key)!;
+                  const state = fieldState(key);
+                  const meta = STATE_META[state];
+                  const needs = fieldNeedsManualReview(key);
+                  const resolved = fieldReviewResolved(key);
+                  const blocked = fieldBlocked(key);
+                  return (
+                    <div key={key}>
+                      <div className="flex flex-wrap justify-between items-center mb-1 gap-2">
+                        <label className="font-extrabold text-sm">
+                          {ar ? def.labelAr : def.labelEn}
+                          <span className="text-rose-600"> *</span>
+                        </label>
+                        <span className="flex items-center gap-1">
+                          {confBadge(key)}
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${meta.badge}`}>
+                            {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
+                            {ar ? meta.labelAr : meta.labelEn}
+                          </span>
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={form[key] || ''}
+                        onChange={(e) => setField(key, e.target.value)}
+                        dir={key === 'fullNameAr' ? 'rtl' : undefined}
+                        placeholder={state === 'missing' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
+                        className={`w-full px-3 py-2 rounded-lg border text-sm font-bold ${blocked ? 'border-rose-400 bg-rose-50/60 dark:bg-rose-950/20' : meta.ring}`}
+                      />
+                      {renderFieldMeta(key, true)}
+                      {needs && !resolved && (
+                        <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-300 text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold">
+                            {ar ? '⚠ مراجعة يدوية إلزامية — قارن القيمة بالبطاقة نفسها قبل الاعتماد.' : '⚠ Mandatory manual review — compare the value against the card itself before approving.'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmedFields((prev) => ({ ...prev, [key]: true }))}
+                            className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-extrabold cursor-pointer"
+                          >
+                            {ar ? '✓ راجعتها يدوياً — القيمة صحيحة' : '✓ I checked it manually — value is correct'}
+                          </button>
+                        </div>
+                      )}
+                      {needs && resolved && (
+                        <div className="mt-1 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                          ✓ {ar ? 'تمت المراجعة اليدوية' : 'Manually reviewed'}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {repairs.length > 0 && (
@@ -923,50 +1236,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {REVIEW_FIELDS.map((def) => {
-                  const state = fieldState(def.key);
-                  const meta = STATE_META[state];
-                  const src = SOURCE_LABEL[fieldSource(def.key)] || SOURCE_LABEL.server;
-                  const note = fieldNote(def.key);
-                  return (
-                    <div key={def.key} className={def.key === 'address' ? 'sm:col-span-2' : ''}>
-                      <div className="flex justify-between items-center mb-1 gap-2">
-                        <label className="font-bold">
-                          {ar ? def.labelAr : def.labelEn}
-                          {def.required && <span className="text-rose-600"> *</span>}
-                        </label>
-                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${meta.badge}`}>
-                          {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
-                          {ar ? meta.labelAr : meta.labelEn}
-                        </span>
-                      </div>
-                      {def.key === 'gender' ? (
-                        <select
-                          value={form.gender || ''}
-                          onChange={(e) => setField('gender', e.target.value)}
-                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
-                        >
-                          <option value="">{ar ? '— غير محدد —' : '— unspecified —'}</option>
-                          <option value="male">{ar ? 'ذكر' : 'Male'}</option>
-                          <option value="female">{ar ? 'أنثى' : 'Female'}</option>
-                        </select>
-                      ) : (
-                        <input
-                          type={def.inputType || 'text'}
-                          value={form[def.key] || ''}
-                          onChange={(e) => setField(def.key, e.target.value)}
-                          dir={def.key === 'fullNameAr' ? 'rtl' : undefined}
-                          placeholder={state === 'missing' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
-                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${meta.ring}`}
-                        />
-                      )}
-                      <div className="text-[10px] text-slate-500 mt-0.5 font-semibold">
-                        {ar ? src.ar : src.en}
-                        {note ? ` • ${note}` : ''}
-                      </div>
-                    </div>
-                  );
-                })}
+                {REVIEW_FIELDS.filter((d) => !PRIORITY_KEYS.includes(d.key)).map((def) => renderReviewField(def))}
+                {/* Focus track — contract fields the server may send later:
+                    shown only when the extraction actually carries them. */}
+                {(['maritalStatus', 'husbandName'] as const)
+                  .filter((key) => Boolean(scanResult?.extraction.fields?.[key]))
+                  .map((key) => renderReviewField(EXTRA_REVIEW_FIELDS[key]))}
               </div>
 
               {isMarriage && (
@@ -991,6 +1266,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('spouseFullName', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('spouseFullName') && renderFieldMeta('spouseFullName', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'} <span className="text-rose-600">*</span></label>
@@ -1000,6 +1276,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('spouseIdNumber', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('spouseIdNumber') && renderFieldMeta('spouseIdNumber', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'تاريخ ميلاد الزوجة' : 'Wife date of birth'}</label>
@@ -1128,6 +1405,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('factoryNumber', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {extractionFieldFor('factoryNumber') && renderFieldMeta('factoryNumber', false, true)}
                     </div>
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'تاريخ الانتهاء (من الظهر)' : 'Expiry date (from back)'}</label>
@@ -1148,8 +1426,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               )}
 
               {!canSubmitReview && (
-                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
-                  {ar ? `لا يمكن الاعتماد قبل إكمال الحقول المطلوبة: ${missingRequired.join('، ')}` : `Cannot approve until required fields are complete: ${missingRequired.join(', ')}`}
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold space-y-1">
+                  {missingRequired.length > 0 && (
+                    <div>{ar ? `لا يمكن الاعتماد قبل إكمال الحقول المطلوبة: ${missingRequired.join('، ')}` : `Cannot approve until required fields are complete: ${missingRequired.join(', ')}`}</div>
+                  )}
+                  {blockedPriority.length > 0 && (
+                    <div>
+                      {ar
+                        ? `مراجعة يدوية إلزامية قبل الاعتماد: ${blockedPriorityLabels.join('، ')} — حرّر الحقل أو اضغط «راجعتها يدوياً» بعد مقارنته بالبطاقة نفسها.`
+                        : `Mandatory manual review before approval: ${blockedPriorityLabels.join(', ')} — edit the field or press “I checked it manually” after comparing it against the card itself.`}
+                    </div>
+                  )}
                 </div>
               )}
 
