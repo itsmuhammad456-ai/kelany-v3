@@ -112,10 +112,34 @@ export class OcrWorkerPool {
     if (!slot.worker) {
       if (!langPath) {
         console.warn(`[ocr] language data for ${languageSet} not fully cached locally — using CDN default langPath`);
+      } else {
+        console.log(`[ocr] starting worker for ${languageSet} (${langs.join('+')}) langPath=${langPath} gzip=false cache=none`);
       }
       // gzip:true only matches the CDN (which serves .traineddata.gz).
       // Local cache files are plain .traineddata — gzip must be false
       // there, or the worker dies with ENOENT on <lang>.traineddata.gz.
+      //
+      // cacheMethod:'none' whenever a local langPath is set: the
+      // bundled/cache dir IS the source of truth, and tesseract.js
+      // checks its on-disk cache FIRST — a stale/corrupt cached pack
+      // would silently override the good local files and the scan
+      // would return garbage/empty text with no error (proven
+      // 2026-12-04: a truncated cached ara.traineddata makes the
+      // worker drop Arabic entirely and keep going). The CDN case
+      // keeps the default cache (it avoids re-downloading).
+      //
+      // The logger used to be a no-op, which swallowed the worker's
+      // own load messages. It now logs every status change, so a
+      // language that fails to load is visible in the server log.
+      let lastStatus = '';
+      const workerLogger = (m: { status?: string; progress?: number; message?: string }) => {
+        const status = String(m.status || m.message || '');
+        if (!status) return;
+        if (status !== lastStatus) {
+          lastStatus = status;
+          console.log(`[ocr worker] ${status} ${Math.round((m.progress || 0) * 100)}%`);
+        }
+      };
       const createWithTimeout = new Promise<never>((_resolve, reject) => {
         const t = setTimeout(
           () => reject(new OcrEngineError('OCR_ENGINE_FAILED', 'Timed out starting OCR worker (language data load)')),
@@ -125,10 +149,11 @@ export class OcrWorkerPool {
       });
       slot.worker = await Promise.race([
         createWorker(langs.join('+'), 1, {
-          logger: () => {},
+          logger: workerLogger,
           ...(langPath ? { langPath } : {}),
           cachePath: `kelany-ocr-v1-${LANGUAGE_SETS[languageSet].tier}`,
-          gzip: !langPath
+          gzip: !langPath,
+          ...(langPath ? { cacheMethod: 'none' } : {})
         }),
         createWithTimeout
       ]);
