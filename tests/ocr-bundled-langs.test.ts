@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { bundledTessdataDir, langPathForLangs, langPathForSet } from '../server/services/ocrLanguages.ts';
-import { runDocumentOcr, shutdownOcrPool } from '../server/services/ocrService.ts';
+import { runDocumentOcr, shutdownOcrPool, shutdownPaddleEngine } from '../server/services/ocrService.ts';
 
 const TD3_L1 = 'P<EGYMANSOUR<<AHMED<<<<<<<<<<<<<<<<<<<<<<<<<';
 const TD3_L2 = 'A123456784EGY8501020M3012316<<<<<<<<<<<<<<06';
@@ -22,6 +22,7 @@ process.env.KELANY_TESSDATA_DIR = emptyCacheDir;
 
 test.after(async () => {
   await shutdownOcrPool();
+  await shutdownPaddleEngine();
   delete process.env.KELANY_TESSDATA_DIR;
   fs.rmSync(emptyCacheDir, { recursive: true, force: true });
 });
