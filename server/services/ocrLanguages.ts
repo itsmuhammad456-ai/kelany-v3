@@ -36,6 +36,19 @@ export function tessdataDir(tier: 'fast' | 'standard' = 'fast'): string {
 }
 
 /**
+ * Exact on-disk sizes (bytes) of the repo-bundled fast language packs.
+ * A size mismatch means the file on disk is NOT the shipped pack
+ * (corrupt / truncated / replaced) — the bundled dir is then treated as
+ * incomplete and the scan falls back to the cache/CDN instead of running
+ * Tesseract on a corrupt model. A corrupt model fails SILENTLY: the
+ * worker loads what it can (or nothing) and returns garbage/empty text
+ * with no error, which is exactly the "0% confidence, all fields empty"
+ * symptom seen on a perfect photo (2026-12-04). Sizes are the pinned
+ * tessdata_fast packs shipped in server/assets/tessdata/fast/.
+ */
+export const BUNDLED_FAST_SIZES: Record<string, number> = { eng: 4113088, ara: 1432056 };
+
+/**
  * Repo-bundled language data: server/assets/tessdata/<tier>/, shipped in
  * git (fast eng+ara only, ~5.5 MB). Resolved relative to this module file,
  * never to the working directory, so it works from any cwd and on a fresh
@@ -157,14 +170,75 @@ export function langPathForSet(setId: LanguageSetId): string | undefined {
 /** langPath for an arbitrary language list (e.g. the eng-only MRZ pass). */
 export function langPathForLangs(langs: string[], tier: 'fast' | 'standard' = 'fast'): string | undefined {
   // 1. Bundled with the repo (fast eng+ara) — works on a fresh pull with
-  //    an empty data/tessdata/ and no network at all.
+  //    an empty data/tessdata/ and no network at all. Bundled files are
+  //    checked by EXACT size: a corrupt pack must never be used (see
+  //    BUNDLED_FAST_SIZES) — a size mismatch logs loudly and falls
+  //    through to the cache/CDN instead of silently degrading the scan.
   // 2. On-disk cache (data/tessdata/<tier>/, possibly downloaded on demand).
-  for (const dir of [bundledTessdataDir(tier), tessdataDir(tier)]) {
+  const bundledDir = bundledTessdataDir(tier);
+  for (const dir of [bundledDir, tessdataDir(tier)]) {
+    const isBundled = dir === bundledDir;
     const complete = langs.every((lang) => {
       const f = path.join(dir, `${lang}.traineddata`);
-      return fs.existsSync(f) && fs.statSync(f).size > 100_000;
+      if (!fs.existsSync(f)) return false;
+      const size = fs.statSync(f).size;
+      if (isBundled && tier === 'fast' && BUNDLED_FAST_SIZES[lang] !== undefined) {
+        if (size !== BUNDLED_FAST_SIZES[lang]) {
+          console.warn(
+            `[ocr] bundled language file ${lang}.traineddata has unexpected size ${size} (expected ${BUNDLED_FAST_SIZES[lang]}) — ignoring bundled dir, falling back to cache/CDN`
+          );
+          return false;
+        }
+        return true;
+      }
+      return size > 100_000;
     });
     if (complete) return dir;
   }
   return undefined;
+}
+
+export interface LangPathFileInfo {
+  lang: string;
+  size: number;
+  /** true when the file exists and passes the size check for its source. */
+  ok: boolean;
+}
+
+export interface LangPathDescription {
+  /** Where the worker will load language data from. */
+  source: 'bundled' | 'cache' | 'cdn';
+  /** Resolved langPath (null when falling back to the tesseract.js CDN). */
+  langPath: string | null;
+  files: LangPathFileInfo[];
+}
+
+/**
+ * Where a scan's language data will come from, with per-file sizes —
+ * the diagnostic the server log prints on every scan, so a machine
+ * whose bundled packs are missing/corrupt (or whose worker falls back
+ * to the CDN) is visible instead of guessed.
+ */
+export function describeLangPath(langs: string[], tier: 'fast' | 'standard' = 'fast'): LangPathDescription {
+  const resolved = langPathForLangs(langs, tier);
+  if (!resolved) {
+    return {
+      source: 'cdn',
+      langPath: null,
+      files: langs.map((lang) => ({ lang, size: 0, ok: false }))
+    };
+  }
+  const isBundled = resolved === bundledTessdataDir(tier);
+  return {
+    source: isBundled ? 'bundled' : 'cache',
+    langPath: resolved,
+    files: langs.map((lang) => {
+      const f = path.join(resolved, `${lang}.traineddata`);
+      const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
+      const ok =
+        size > 100_000 &&
+        (!isBundled || tier !== 'fast' || BUNDLED_FAST_SIZES[lang] === undefined || size === BUNDLED_FAST_SIZES[lang]);
+      return { lang, size, ok };
+    })
+  };
 }
