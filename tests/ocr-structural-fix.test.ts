@@ -24,13 +24,19 @@ import {
 } from '../server/services/ocrService.ts';
 
 // ICAO Doc 9303 worked example (TD3) — all check digits pass.
-const TD3_L1 = 'P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<';
-const TD3_L2 = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10';
+// UTO (fictional, from the ICAO example) replaced with DEU: no check
+// digit covers the nationality code (or the issuing state), so the
+// checks still pass — and DEU is a real dictionary code, so the
+// "stays unflagged" test below is a genuinely fully-trusted case.
+// (An unknown code like UTO is now flagged by the nationality rule;
+// see tests/ocr-flags-all.test.ts.)
+const TD3_L1 = 'P<DEUERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<';
+const TD3_L2 = 'L898902C36DEU7408122F1204159ZE184226B<<<<<10';
 const TD3_BROKEN_NUM = TD3_L2.replace('L898902C3', 'L898902D3');
 
-const VISUAL_AGREEING = ['Surname', 'ERIKSSON', 'Given names', 'ANNA MARIA', 'Nationality', 'UTOPIAN'].join('\n');
-const VISUAL_DISAGREEING = ['Surname', 'SMITH', 'Given names', 'JOHN DOE', 'Nationality', 'UTOPIAN'].join('\n');
-const VISUAL_NONE = ['PASSPORT', 'Nationality', 'UTOPIAN'].join('\n');
+const VISUAL_AGREEING = ['Surname', 'ERIKSSON', 'Given names', 'ANNA MARIA', 'Nationality', 'German'].join('\n');
+const VISUAL_DISAGREEING = ['Surname', 'SMITH', 'Given names', 'JOHN DOE', 'Nationality', 'German'].join('\n');
+const VISUAL_NONE = ['PASSPORT', 'Nationality', 'German'].join('\n');
 
 const parse = (text: string, conf = 95) =>
   parseArabicOrEnglishIdText(text, [conf, conf, conf], conf, {});
