@@ -59,6 +59,7 @@ export type ZoneFieldSource =
   | 'paddle'
   | 'dual-agree'
   | 'digit-reader'
+  | 'digit-ladder'
   | 'dictionary'
   | 'manual';
 
@@ -550,7 +551,7 @@ export function mergeNumberField(
   reader: DigitReadSummary | null,
   paddleNum: string | null,
   tessNum: string | null,
-  opts: { primary?: NumberPrimary; dobPrefix?: string | null } = {}
+  opts: { primary?: NumberPrimary; dobPrefix?: string | null; ladderNum?: string | null } = {}
 ): MergedField {
   const primary = opts.primary ?? 'digit-reader-paddle';
   const pNum = validEngineNumber(paddleNum, opts.dobPrefix);
@@ -589,7 +590,25 @@ export function mergeNumberField(
   // Reader abstained (or an engines-only variant): the engines decide.
   if (primary === 'digit-reader-only') return empty;
   if (primary === 'digit-reader-paddle') {
-    // Paddle only. Tesseract alone is never taken for the number.
+    // Port track (2026-12-04): the Tesseract digit ladder sits between
+    // the reader and Paddle. A ladder number is taken ONLY when it is
+    // structurally valid AND passes the DOB cross-check veto
+    // (validEngineNumber enforces both) — at conf 50 with a DOB prefix,
+    // 45 without one (mirroring the reader's no-DOB cap), always
+    // needsReview. This changes the old "Tesseract never votes on the
+    // number" rule for the ladder only: the ladder's number is proven
+    // by structure, not by a raw strip reading.
+    const lNum = validEngineNumber(opts.ladderNum ?? null, opts.dobPrefix);
+    if (lNum) {
+      return {
+        value: lNum,
+        confidence: opts.dobPrefix ? 50 : 45,
+        source: 'digit-ladder',
+        needsReview: true,
+        engineAgreement: pNum === lNum ? 'agree' : pNum ? 'disagree' : 'single'
+      };
+    }
+    // Paddle only. A raw Tesseract strip reading is never taken for the number.
     if (pNum) {
       return { value: pNum, confidence: 50, source: 'paddle', needsReview: true, engineAgreement: 'single' };
     }
