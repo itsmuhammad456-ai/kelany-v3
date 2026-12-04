@@ -40,7 +40,7 @@ import {
   updateBooking,
   updateStayDatesOrRoom
 } from '../services/reservationService.ts';
-import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
+import { ACTIVE_CURRENCIES, getBaseCurrency, getExchangeRate, getFxStaleHours, getHalfDayPercent, getSetting, halfDayAmount, sumInBaseCurrency, getStoredRate, storedRateOrNull } from '../services/fxService.ts';
 import {
   COLLECTION_FREQUENCY_OPTIONS,
   collectionFrequencyLabel,
@@ -65,6 +65,7 @@ import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { runDocumentOcr, OcrEngineError } from '../services/ocrService.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
+import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
@@ -1413,6 +1414,33 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     return;
   }
 
+  // Perspective correction (crop feature): the client sends the original
+  // photo + 4 relative corner points in `perspective`. The server warps
+  // the card quad to a straight rectangle IN PLACE — the stored file is
+  // the flattened card, so the review image and the OCR engine both see
+  // straight text. A bad quad is a 400 (client validates first); an
+  // unexpected warp failure falls back to the original photo so the scan
+  // is never blocked by the correction step.
+  const rawPerspective = req.body?.perspective;
+  if (typeof rawPerspective === 'string' && rawPerspective.trim()) {
+    try {
+      const warped = await applyPerspectiveToFile(file.path, JSON.parse(rawPerspective));
+      console.log(`[ocr] perspective warp applied: ${warped.width}x${warped.height}`);
+    } catch (err) {
+      if (err instanceof PerspectiveError) {
+        try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+        res.status(400).json({ error: err.code, message: err.message });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+        res.status(400).json({ error: 'INVALID_PERSPECTIVE', message: 'perspective: could not parse the corner points' });
+        return;
+      }
+      console.error('[ocr] perspective warp failed, scanning the original photo:', err);
+    }
+  }
+
   // No rawTextOverride test hook here (removed WP-1): the parser is unit
   // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
   // Engine failure is honest: 502, no DB row, uploaded file deleted.
@@ -1420,6 +1448,12 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // those, with `side` as a fallback for older clients.
   const rawSide = typeof req.body?.documentSide === 'string' ? req.body.documentSide : req.body?.side;
   const rawTemplateId = typeof req.body?.templateId === 'string' ? req.body.templateId : undefined;
+  // OCR engine: `ocr_engine` setting ('tesseract' default; 'paddle'
+  // selects PaddleOCR-ONNX). The default stays Tesseract: on the
+  // 49-image specimen set (2026-12-04 final comparison) PaddleOCR
+  // scored 73.9% field accuracy with 16 false accepts vs Tesseract's
+  // 83.9% / 5, at ~2x the single-core time — it did not win the set.
+  const engineSetting = getSetting(db, pid, 'ocr_engine', 'tesseract').trim().toLowerCase();
   let extraction;
   try {
     extraction = await runDocumentOcr(file.path, {
@@ -1427,7 +1461,8 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       languageHint: typeof req.body?.languageHint === 'string' ? req.body.languageHint : undefined,
       mode: req.body?.mode === 'accurate' ? 'accurate' : 'fast',
       side: rawSide === 'back' ? 'back' : rawSide === 'front' ? 'front' : undefined,
-      templateId: rawTemplateId
+      templateId: rawTemplateId,
+      engine: engineSetting === 'paddle' ? 'paddle' : 'tesseract'
     });
   } catch (err) {
     try {
@@ -1512,7 +1547,12 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     status: 'PENDING_REVIEW',
     requiresHumanReview: extraction.requiresHumanReview,
     extraction,
-    duplicateGuest
+    duplicateGuest,
+    // Per-scan diagnostics (build version, language-data source +
+    // sizes, preprocessed-image stats, per-pass text lengths) — the
+    // receptionist can paste this when a scan reads 0% so the failure
+    // is diagnosed from facts, not guessed.
+    diagnostics: extraction.diagnostics ?? null
   });
 });
 

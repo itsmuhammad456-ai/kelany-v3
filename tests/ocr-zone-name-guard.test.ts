@@ -1,0 +1,43 @@
+// Zone-name guard (depth-2 merge, 2026-12-04): the template-class track
+// showed the front zone pass overwriting a CORRECT whole-page name with
+// a TRUNCATED zone name on cut-off cards (front name 1/1/4/0 → 0/1/5/0
+// once fronts were classified and the zone pass started running). The
+// guard lets a zone name replace the whole-page name only when it
+// agrees with it. All names below are hand-written synthetic values —
+// never real personal data.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { zoneNameMayReplaceWholePage } from '../server/services/ocrService.ts';
+
+test('guard: identical zone and whole-page names may replace (no-op)', () => {
+  assert.equal(zoneNameMayReplaceWholePage('محمد أحمد علي', 'محمد أحمد علي'), true);
+});
+
+test('guard: zone name containing every whole-page token may replace (fuller read)', () => {
+  assert.equal(zoneNameMayReplaceWholePage('محمد أحمد علي حسن', 'محمد أحمد علي'), true);
+});
+
+test('guard: truncated zone name must NOT replace a longer whole-page name (the regression)', () => {
+  // Cut-off card: the zone crop lost the last token(s) while the
+  // whole-page reading got the full name right.
+  assert.equal(zoneNameMayReplaceWholePage('محمد أحمد', 'محمد أحمد علي'), false);
+  assert.equal(zoneNameMayReplaceWholePage('محمد', 'محمد أحمد علي'), false);
+});
+
+test('guard: same-length but different zone name must NOT replace', () => {
+  assert.equal(zoneNameMayReplaceWholePage('علي حسن إبراهيم', 'محمد أحمد علي'), false);
+});
+
+test('guard: longer zone name missing whole-page tokens must NOT replace', () => {
+  assert.equal(zoneNameMayReplaceWholePage('علي حسن إبراهيم سعيد', 'محمد أحمد علي'), false);
+});
+
+test('guard: empty whole-page name — zone stands (nothing to protect)', () => {
+  assert.equal(zoneNameMayReplaceWholePage('محمد أحمد علي', ''), true);
+});
+
+test('guard: Latin names follow the same rule', () => {
+  assert.equal(zoneNameMayReplaceWholePage('JOHN SMITH', 'JOHN MICHAEL SMITH'), false);
+  assert.equal(zoneNameMayReplaceWholePage('JOHN MICHAEL SMITH', 'JOHN MICHAEL SMITH'), true);
+  assert.equal(zoneNameMayReplaceWholePage('JOHN MICHAEL SMITH JR', 'JOHN MICHAEL SMITH'), true);
+});

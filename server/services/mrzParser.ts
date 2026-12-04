@@ -278,9 +278,14 @@ function isCandidate(line: string): boolean {
   // filler Tesseract dropped (the MRZ-crop pass reads "P<EGYTEST<<OMAR<<
   // KHALED<<<<" as 27 chars) is unambiguously an MRZ name line when it
   // starts with a document code (P</I</V< + 3-letter issuing state), so
-  // those are accepted from 20 chars. A short non-code line is still
-  // rejected — the 28-char floor stands for everything else.
-  const minLen = /^[PIV]<[A-Z]{3}/.test(n) ? 20 : 28;
+  // those are accepted from 20 chars. The same holds for a TD1 name
+  // line ("TEST<<MARIA<<<<<<<<<" — 21 chars): it has no document code,
+  // but a 20+ char line of letters and '<' that contains '<<' is an MRZ
+  // name line and nothing else — '<<' does not occur in document text
+  // outside an MRZ. A short non-code line is still rejected — the
+  // 28-char floor stands for everything else.
+  const isNameLine = /^[A-Z<]{20,}$/.test(n) && n.includes('<<');
+  const minLen = /^[PIV]<[A-Z]{3}/.test(n) || isNameLine ? 20 : 28;
   if (n.length < minLen) return false;
   // Upper bound 50, not 44: Tesseract regularly reads trailing '<'
   // filler as letters (C/E/Q), which EXTENDS the line past 44 — a
@@ -333,7 +338,14 @@ function attemptRepair(lines: string[], format: MrzFormat, now: Date): RawParse 
   // 1. Length normalisation. The NAME line carries no check digits
   // (TD3/TD2 line 1, TD1 line 3), so it is padded/truncated freely —
   // real OCR often drops trailing '<' fillers there. Check-bearing lines
-  // are padded on the right / stripped of trailing '<' only within ±2.
+  // are padded on the right / stripped of trailing '<' only within ±2,
+  // EXCEPT TD1 lines 1-2: their trailing optional-data fillers may be
+  // dropped wholesale (line 1 read as 22 chars, line 2 as 25), and the
+  // missing tail is optional data only when every checked field
+  // position is present (line 1 >= 15 chars for the doc check at 14,
+  // line 2 >= 18 for the nationality field) — pad those freely too.
+  // Padding is '<' (filler) in the optional-data region, so it can
+  // never fabricate a passing check.
   const nameLineIdx = format === 'TD1' ? 2 : 0;
   const padded = working.map((l, idx) => {
     if (idx === nameLineIdx) {
@@ -344,6 +356,9 @@ function attemptRepair(lines: string[], format: MrzFormat, now: Date): RawParse 
         return t.slice(0, len);
       }
       return l;
+    }
+    if (format === 'TD1' && ((idx === 0 && l.length >= 15) || (idx === 1 && l.length >= 18)) && l.length < len) {
+      return l + '<'.repeat(len - l.length);
     }
     if (l.length < len && len - l.length <= 2) return l + '<'.repeat(len - l.length);
     if (l.length > len && l.length - len <= 2) {
@@ -508,10 +523,17 @@ export function parseMrz(input: string[] | string, now = new Date()): MrzParseRe
   const rawLines = Array.isArray(input) ? input : detectMrzLines(input);
   // Same floor as isCandidate: a TD3 name line whose trailing '<' filler
   // Tesseract dropped (27 chars) is a candidate when it starts with a
-  // document code (P</I</V< + 3-letter issuing state); other lines need 28.
+  // document code (P</I</V< + 3-letter issuing state); a TD1 name line
+  // ("TEST<<MARIA<<<<<<<<<", 21 chars) is a candidate when it is
+  // letters-and-filler containing '<<'; other lines need 28.
   const candidates = rawLines
     .map(normaliseLine)
-    .filter((l) => (/^[PIV]<[A-Z]{3}/.test(l) ? l.length >= 20 : l.length >= 28));
+    .filter(
+      (l) =>
+        /^[PIV]<[A-Z]{3}/.test(l) || (/^[A-Z<]{20,}$/.test(l) && l.includes('<<'))
+          ? l.length >= 20
+          : l.length >= 28
+    );
   if (candidates.length < 2) return null;
 
   // Group consecutive candidates; try every 2-line and 3-line window.
@@ -535,8 +557,24 @@ export function parseMrz(input: string[] | string, now = new Date()): MrzParseRe
     const len = a.format === 'TD3' ? 44 : a.format === 'TD2' ? 36 : 30;
     // Length gate applies only to check-bearing lines (TD3/TD2 line 2;
     // TD1 lines 1-2). The name line is padded freely in attemptRepair.
+    // TD1 exception: a line whose trailing optional-data '<' fillers
+    // were dropped is still usable when every checked field position is
+    // present — line 1 needs its doc check digit at 14 (>= 15 chars),
+    // line 2 needs its nationality field ending at 18 (>= 18 chars).
+    // The missing tail is optional data only; attemptRepair pads it
+    // with '<', which can never fabricate a passing check (the
+    // composite is computed over the padded fillers and fails when
+    // real optional data was dropped).
     const checkLines = a.format === 'TD1' ? [a.lines[0], a.lines[1]] : [a.lines[1]];
-    if (checkLines.some((l) => !l || Math.abs(l.length - len) > 2)) continue;
+    const lineOk = (l: string | undefined, idx: number) => {
+      if (!l) return false;
+      if (a.format === 'TD1') {
+        const min = idx === 0 ? 15 : 18;
+        return l.length >= min && l.length <= len + 2;
+      }
+      return Math.abs(l.length - len) <= 2;
+    };
+    if (checkLines.some((l, i) => !lineOk(l, i))) continue;
     const repaired = attemptRepair(a.lines, a.format, now);
     if (!repaired) continue;
     if (repaired.result.allChecksOk) return repaired.result; // first full pass wins

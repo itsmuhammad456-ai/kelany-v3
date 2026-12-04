@@ -1,0 +1,403 @@
+// Unit tests for the zone-directed OCR module (server/services/ocrZones.ts).
+// Pure merge / extraction logic — no OCR engines run here (live engine
+// tests live in tests/ocr-dual-engine.test.ts). All person names are
+// invented TEST data. Note the dictionary (591 names) does NOT contain
+// "اختبار", so a fixture name ending in اختبار always comes back with
+// needsReview=true even on dual-engine agreement — that is the specified
+// strict behaviour, asserted below.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import sharp from 'sharp';
+import {
+  EGY_ID_FRONT_ZONES,
+  EGY_ID_FRONT_STRIP_ZONE,
+  cropZone,
+  extractNameFromZoneText,
+  extractNumberCandidates,
+  mergeNameField,
+  mergeNumberField,
+  mergeBackMaritalFields,
+  resolveNameDispute,
+  type DigitReadSummary,
+  type ZoneEngineText
+} from '../server/services/ocrZones.ts';
+
+const PADDLE = (text: string, confidence = 92): ZoneEngineText => ({ text, confidence });
+const TESS = (text: string, confidence = 88): ZoneEngineText => ({ text, confidence });
+const READER = (number: string | null, confidence = 75): DigitReadSummary => ({
+  number,
+  confidence,
+  dobPrefix: number ? number.slice(0, 7) : null,
+  dobKnown: number ? 7 : 0,
+  meanMse: 0.05,
+  agree: 14,
+  gateReason: number ? '' : 'no 14-digit row found'
+});
+
+// The fixture-01 ID (synthetic test data, from the truth JSON).
+const FIXTURE_ID = '29205150102316';
+
+// A second structurally valid synthetic number, distinct from FIXTURE_ID
+// (never a real person's number) — the "different valid number" the
+// merge tests below disagree against.
+const OTHER_ID = '29902030100010';
+
+test('zones: name zone is inside the card and excludes the photo box', () => {
+  const z = EGY_ID_FRONT_ZONES.name;
+  assert.ok(z.x >= 0.33, 'photo box (x < 0.33) must be outside the name zone');
+  assert.ok(z.x + z.width <= 1 && z.y + z.height <= 1);
+  assert.ok(z.y < 0.26, 'zone must start above the fixture name line (y 0.26)');
+  assert.ok(z.y + z.height >= 0.45, 'zone must cover the real-card rest-of-name line (y ~0.43)');
+  assert.ok(EGY_ID_FRONT_STRIP_ZONE.y === 0.55, 'strip zone documents the cropIdStripBand bounds');
+});
+
+test('cropZone: crops the name zone (no upscaling, like the other OCR crops)', async () => {
+  const src = await sharp({
+    create: { width: 1600, height: 1000, channels: 3, background: { r: 250, g: 248, b: 240 } }
+  })
+    .png()
+    .toBuffer();
+  // Zone is 0.64 x 0.30 of 1600x1000 = 1024x300; withoutEnlargement
+  // keeps it at native size (a larger source is resized to width 1600).
+  const out = await cropZone(src, EGY_ID_FRONT_ZONES.name);
+  const meta = await sharp(out).metadata();
+  assert.equal(meta.width, 1024);
+  assert.equal(meta.height, 300);
+
+  const big = await sharp({
+    create: { width: 3200, height: 2000, channels: 3, background: { r: 250, g: 248, b: 240 } }
+  })
+    .png()
+    .toBuffer();
+  const outBig = await cropZone(big, EGY_ID_FRONT_ZONES.name);
+  const metaBig = await sharp(outBig).metadata();
+  assert.equal(metaBig.width, 1600);
+  assert.ok((metaBig.height ?? 0) > 400 && (metaBig.height ?? 0) < 500, `height ${metaBig.height}`);
+});
+
+test('extractNameFromZoneText: Paddle-style fully glued name is split on dictionary words', () => {
+  // Live regression (fixture 01): Paddle returns the name with all
+  // spaces dropped, plus a stray one-letter 'ع' line. Both must be
+  // handled — the glue split, the fragment never prepended.
+  const text = ['الاسم', 'ع', 'أحمدمحمدعلياختبار', 'تاريخالميلاد', '1992-05-15'].join('\n');
+  assert.equal(extractNameFromZoneText(text), 'أحمد محمد علي اختبار');
+});
+
+test('extractNameFromZoneText: Tesseract-style partial glue is repaired', () => {
+  assert.equal(extractNameFromZoneText('الاسم\nاحمد محمد علىاختبار'), 'احمد محمد علي اختبار');
+});
+
+test('splitGluedNameWords: multi-way glues split, real single names stay whole', async () => {
+  const { splitGluedNameWords } = await import('../server/services/nameDictionary.ts');
+  assert.deepEqual(splitGluedNameWords('احمدمحمدعلياختبار'), ['أحمد', 'محمد', 'علي', 'اختبار']);
+  assert.deepEqual(splitGluedNameWords('محمدعلي'), ['محمد', 'علي']);
+  assert.deepEqual(splitGluedNameWords('السيدالاحمر'), ['السيد', 'الاحمر']);
+  for (const single of ['عبدالله', 'ابراهيم', 'حسني', 'علياء', 'عبدالمنعم', 'عابدين', 'بدوى', 'عبدالعزيز']) {
+    assert.deepEqual(splitGluedNameWords(single), [single], `${single} must never split`);
+  }
+});
+
+test('extractNameFromZoneText: fixture-style single line with label', () => {
+  assert.equal(extractNameFromZoneText('الاسم\nأحمد محمد علي حسن'), 'أحمد محمد علي حسن');
+  assert.equal(extractNameFromZoneText('الاسم: أحمد محمد علي حسن'), 'أحمد محمد علي حسن');
+});
+
+test('extractNameFromZoneText: real-card two lines (first name + rest) join', () => {
+  // Invented test names in the first+rest layout of the old card.
+  assert.equal(extractNameFromZoneText('أحمد\nمحمد علي حسن'), 'أحمد محمد علي حسن');
+  assert.equal(extractNameFromZoneText('الاسم الاول\nأحمد\nباقي الاسم\nمحمد علي حسن'), 'أحمد محمد علي حسن');
+});
+
+test('extractNameFromZoneText: "الاسم الاول" label never leaks "الاول" as a name', () => {
+  assert.equal(extractNameFromZoneText('الاسم الاول\nمحمود'), 'محمود');
+  assert.equal(extractNameFromZoneText('الاسم الاول'), '');
+});
+
+test('extractNameFromZoneText: DOB label/value and address lines are filtered', () => {
+  const text = [
+    'الاسم',
+    'أحمد محمد علي حسن',
+    'تاريخ الميلاد',
+    '1992-05-15',
+    'العنوان',
+    '١٢ شارع الاختبار، حي التجربة، القاهرة'
+  ].join('\n');
+  assert.equal(extractNameFromZoneText(text), 'أحمد محمد علي حسن');
+});
+
+test('extractNameFromZoneText: labels and digits only -> empty', () => {
+  assert.equal(extractNameFromZoneText('الاسم\nتاريخ الميلاد\n1992-05-15'), '');
+});
+
+test('extractNumberCandidates: Western + Eastern digits, structure-valid first', () => {
+  assert.deepEqual(extractNumberCandidates(`foo\n${FIXTURE_ID}\nbar`), [FIXTURE_ID]);
+  assert.deepEqual(extractNumberCandidates('٢٩٢٠٥١٥٠١٠٢٣١٦'), [FIXTURE_ID]);
+  // Same-line fragments join to one candidate.
+  assert.deepEqual(extractNumberCandidates('2920 5150 1023 16'), [FIXTURE_ID]);
+  // A structurally-invalid 14-digit run is returned only when nothing valid exists.
+  assert.deepEqual(extractNumberCandidates('29999999999999'), ['29999999999999']);
+  assert.deepEqual(extractNumberCandidates('no digits here'), []);
+});
+
+test('mergeNameField: agreement -> dual-agree, high confidence, no review', () => {
+  const m = mergeNameField(PADDLE('الاسم\nأحمد محمد علي حسن'), TESS('الاسم\nأحمد محمد علي حسن'));
+  assert.equal(m.value, 'أحمد محمد علي حسن');
+  assert.equal(m.source, 'dual-agree');
+  assert.equal(m.engineAgreement, 'agree');
+  assert.ok(m.confidence >= 90 && m.confidence <= 98, `conf ${m.confidence}`);
+  assert.equal(m.needsReview, false);
+});
+
+test('mergeNameField: agreement on a dictionary-miss name still needs review', () => {
+  // "اختبار" is not a dictionary word: both engines agree, but the
+  // dictionary cannot vouch for the name, so review stays on. The
+  // value is the RAW engine reading (hamza kept) — the dictionary's
+  // normalised spelling is used for matching only, never imposed on
+  // the displayed value when no correction was applied.
+  const m = mergeNameField(PADDLE('أحمد محمد علي اختبار'), TESS('أحمد محمد علي اختبار'));
+  assert.equal(m.value, 'أحمد محمد علي اختبار');
+  assert.equal(m.engineAgreement, 'agree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNameField: two plausible real names disagreeing -> Paddle kept, review, never flipped', () => {
+  // حسن vs حسين: both are real dictionary names. The dictionary
+  // cannot resolve this; only the disagreement routes it to review.
+  const m = mergeNameField(PADDLE('حسن محمد علي'), TESS('حسين محمد علي'));
+  assert.equal(m.value, 'حسن محمد علي', 'primary value kept, never replaced by the secondary');
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+  assert.ok(m.confidence < 60, `conf ${m.confidence} (halved)`);
+});
+
+test('mergeNameField: agree-only returns empty on disagreement', () => {
+  const m = mergeNameField(PADDLE('حسن محمد علي'), TESS('حسين محمد علي'), { primary: 'agree-only' });
+  assert.equal(m.value, '');
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNameField: tesseract-primary mirror (measurement variant)', () => {
+  const m = mergeNameField(PADDLE('حسن محمد علي'), TESS('حسين محمد علي'), { primary: 'tesseract' });
+  assert.equal(m.value, 'حسين محمد علي');
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNameField: primary silent, secondary read -> secondary at 0.7x, review', () => {
+  const m = mergeNameField(PADDLE('الاسم'), TESS('أحمد محمد علي حسن'));
+  assert.equal(m.value, 'أحمد محمد علي حسن');
+  // Exact dictionary match: the source is 'dictionary' (the name was
+  // validated against the dictionary), not the raw engine name.
+  assert.equal(m.source, 'dictionary');
+  assert.equal(m.engineAgreement, 'single');
+  assert.equal(m.needsReview, true);
+  assert.ok(m.confidence < 70, `conf ${m.confidence}`);
+});
+
+test('mergeNameField: both silent -> empty, review', () => {
+  const m = mergeNameField(PADDLE(''), TESS(''));
+  assert.equal(m.value, '');
+  assert.equal(m.confidence, 0);
+  assert.equal(m.needsReview, true);
+  assert.equal(m.engineAgreement, 'single');
+});
+
+test('mergeNameField: dictionary near-miss is corrected before the cross-check', () => {
+  // على (with alef maksura) is Tesseract's ي/ى confusion for علي.
+  const m = mergeNameField(PADDLE('أحمد محمد على حسن'), TESS('أحمد محمد علي حسن'));
+  assert.equal(m.value, 'أحمد محمد علي حسن');
+  assert.equal(m.engineAgreement, 'agree');
+});
+
+test('mergeNameField: single-word result is always flagged (a line was missed)', () => {
+  const m = mergeNameField(PADDLE('أحمد'), TESS('أحمد'));
+  assert.equal(m.value, 'أحمد');
+  assert.equal(m.needsReview, true);
+  assert.ok(m.confidence <= 65, `conf ${m.confidence}`);
+});
+
+test('mergeNumberField: reader primary, engines agree -> digit-reader, agree', () => {
+  const m = mergeNumberField(READER(FIXTURE_ID), FIXTURE_ID, FIXTURE_ID);
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.source, 'digit-reader');
+  assert.equal(m.engineAgreement, 'agree');
+  assert.equal(m.confidence, 75);
+  assert.equal(m.needsReview, true, 'reader values always need review (confidence caps at 80)');
+});
+
+test('mergeNumberField: reader primary, engine reads a different valid number -> disagree, reader kept', () => {
+  const other = OTHER_ID; // structurally valid synthetic-style number
+  const m = mergeNumberField(READER(FIXTURE_ID), other, null);
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: reader abstains, engines agree -> candidate, never auto-accepted (digit-reader measurement variant)', () => {
+  const m = mergeNumberField(READER(null), FIXTURE_ID, FIXTURE_ID, { primary: 'digit-reader' });
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.source, 'dual-agree');
+  assert.equal(m.confidence, 60);
+  assert.equal(m.engineAgreement, 'agree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: reader abstains, engines disagree -> no value taken (digit-reader measurement variant)', () => {
+  const other = OTHER_ID;
+  const m = mergeNumberField(READER(null), FIXTURE_ID, other, { primary: 'digit-reader' });
+  assert.equal(m.value, '');
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: digit-reader-paddle (production default) — reader abstains, Paddle valid + Tesseract different -> Paddle candidate', () => {
+  const other = OTHER_ID;
+  const m = mergeNumberField(READER(null), FIXTURE_ID, other);
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.source, 'paddle');
+  assert.equal(m.confidence, 50);
+  assert.equal(m.engineAgreement, 'single');
+  assert.equal(m.needsReview, true, 'engine fallback is never auto-accepted');
+});
+
+test('mergeNumberField: digit-reader-paddle — reader abstains, Tesseract only -> empty (Tesseract never votes on the number)', () => {
+  const m = mergeNumberField(READER(null), null, FIXTURE_ID);
+  assert.equal(m.value, '');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: digit-reader-paddle — reader present, Tesseract disagrees but Paddle silent -> reader kept, agreement single (not disagree)', () => {
+  const other = OTHER_ID;
+  const m = mergeNumberField(READER(FIXTURE_ID), null, other);
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.source, 'digit-reader');
+  assert.equal(m.engineAgreement, 'single', 'a Tesseract fragment is not a disagreement');
+});
+
+test('mergeNumberField: digit-reader-only — reader abstains -> empty even when both engines agree', () => {
+  const m = mergeNumberField(READER(null), FIXTURE_ID, FIXTURE_ID, { primary: 'digit-reader-only' });
+  assert.equal(m.value, '');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: paddle variant never returns a Tesseract number', () => {
+  const m = mergeNumberField(READER(null), null, FIXTURE_ID, { primary: 'paddle' });
+  assert.equal(m.value, '');
+});
+
+test('mergeNumberField: tesseract variant never returns a Paddle number', () => {
+  const m = mergeNumberField(READER(null), FIXTURE_ID, null, { primary: 'tesseract' });
+  assert.equal(m.value, '');
+});
+
+test('mergeNumberField: reader abstains, engines disagree, paddle-primary -> paddle value', () => {
+  const other = OTHER_ID;
+  const m = mergeNumberField(READER(null), FIXTURE_ID, other, { primary: 'paddle' });
+  assert.equal(m.value, FIXTURE_ID);
+  assert.equal(m.source, 'paddle');
+  assert.equal(m.confidence, 45);
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: agree-only with a single engine reading -> empty', () => {
+  const m = mergeNumberField(READER(null), FIXTURE_ID, null, { primary: 'agree-only' });
+  assert.equal(m.value, '');
+  assert.equal(m.engineAgreement, 'single');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: DOB cross-check vetoes an engine candidate', () => {
+  // The candidate's first 7 digits (2920515) do not match the known DOB prefix.
+  const m = mergeNumberField(READER(null), FIXTURE_ID, FIXTURE_ID, { dobPrefix: '2990101' });
+  assert.equal(m.value, '');
+  assert.equal(m.needsReview, true);
+});
+
+test('mergeNumberField: structurally-invalid engine numbers are ignored', () => {
+  const m = mergeNumberField(READER(null), '29999999999999', '29999999999999');
+  assert.equal(m.value, '');
+  assert.equal(m.needsReview, true);
+});
+
+test('resolveNameDispute: agreement is not a dispute -> zone stands', () => {
+  const merged = mergeNameField(PADDLE('خالد أحمد محمود اختبار'), TESS('خالد أحمد محمود اختبار'));
+  assert.equal(merged.engineAgreement, 'agree');
+  assert.equal(
+    resolveNameDispute({ wholePage: 'خالد أحمد محمود اختبار', merged, secondary: 'خالد أحمد محمود اختبار' }),
+    'zone'
+  );
+});
+
+test('resolveNameDispute: whole-page equals secondary -> whole-page (2-vs-1 against the primary)', () => {
+  const merged = mergeNameField(PADDLE('خالد أحمد محمود خطأ'), TESS('خالد أحمد محمود اختبار'));
+  assert.equal(merged.engineAgreement, 'disagree');
+  assert.equal(
+    resolveNameDispute({ wholePage: 'خالد أحمد محمود اختبار', merged, secondary: 'خالد أحمد محمود اختبار' }),
+    'whole-page'
+  );
+});
+
+test('resolveNameDispute: whole-page differs from secondary -> zone primary stands', () => {
+  const merged = mergeNameField(PADDLE('خالد أحمد محمود اختبار'), TESS('خالد أحمد محمود خطأ'));
+  assert.equal(merged.engineAgreement, 'disagree');
+  assert.equal(
+    resolveNameDispute({ wholePage: 'خالد أحمد محمود آخر', merged, secondary: 'خالد أحمد محمود خطأ' }),
+    'zone'
+  );
+});
+
+test('resolveNameDispute: one-word secondary agreement is not evidence -> zone stands', () => {
+  const merged = mergeNameField(PADDLE('خالد أحمد محمود خطأ'), TESS('خالد'));
+  assert.equal(merged.engineAgreement, 'disagree');
+  assert.equal(
+    resolveNameDispute({ wholePage: 'خالد أحمد محمود اختبار', merged, secondary: 'خالد' }),
+    'zone'
+  );
+});
+
+test('resolveNameDispute: empty whole-page or secondary -> zone stands', () => {
+  const merged = mergeNameField(PADDLE('خالد أحمد محمود خطأ'), TESS('خالد أحمد محمود اختبار'));
+  assert.equal(resolveNameDispute({ wholePage: '', merged, secondary: 'خالد أحمد محمود اختبار' }), 'zone');
+  assert.equal(resolveNameDispute({ wholePage: 'خالد أحمد محمود اختبار', merged, secondary: '' }), 'zone');
+});
+
+test('mergeBackMaritalFields: dual-agree on متزوجة + husband name', () => {
+  const wife = ['الحالة الاجتماعية: متزوجة', 'اسم الزوج: احمد محمد علي حسن'].join('\n');
+  const m = mergeBackMaritalFields(wife, wife);
+  assert.equal(m.maritalStatus.value, 'متزوجة');
+  assert.equal(m.maritalStatus.engineAgreement, 'agree');
+  assert.equal(m.maritalStatus.source, 'dual-agree');
+  assert.equal(m.husbandName.value, 'احمد محمد علي حسن');
+  assert.equal(m.husbandName.engineAgreement, 'agree');
+});
+
+test('mergeBackMaritalFields: disagreement keeps Paddle at half confidence, review', () => {
+  const p = ['الحالة الاجتماعية: متزوجة', 'اسم الزوج: احمد محمد علي حسن'].join('\n');
+  const t = ['الحالة الاجتماعية: متزوجة', 'اسم الزوج: حسين محمد علي حسن'].join('\n');
+  const m = mergeBackMaritalFields(p, t);
+  assert.equal(m.husbandName.value, 'احمد محمد علي حسن');
+  assert.equal(m.husbandName.engineAgreement, 'disagree');
+  assert.equal(m.husbandName.needsReview, true);
+  assert.ok(m.husbandName.confidence <= 50, `conf ${m.husbandName.confidence}`);
+});
+
+test('mergeBackMaritalFields: agreed absence (أعزب) is agree, no review', () => {
+  const single = 'الحالة الاجتماعية: أعزب';
+  const m = mergeBackMaritalFields(single, single);
+  assert.equal(m.maritalStatus.value, 'أعزب');
+  assert.equal(m.husbandName.value, '');
+  assert.equal(m.husbandName.engineAgreement, 'agree');
+  assert.equal(m.husbandName.needsReview, false);
+});
+
+test('cropZone: tiny image still crops (bounds clamped to >=1px)', async () => {
+  const empty = await sharp({
+    create: { width: 10, height: 10, channels: 3, background: { r: 255, g: 255, b: 255 } }
+  })
+    .png()
+    .toBuffer();
+  const out = await cropZone(empty, EGY_ID_FRONT_ZONES.name);
+  const meta = await sharp(out).metadata();
+  assert.ok((meta.width ?? 0) <= 1600);
+});

@@ -245,3 +245,43 @@ test('Follow-up: a real short given name of only C/E/Q letters (CECE) is kept', 
   assert.ok(r);
   assert.equal(r.givenNames, 'CECE');
 });
+
+test('PaddleOCR follow-up (fixture 09, TD1): a short TD1 name line + filler-truncated line 1 still parse best-effort', () => {
+  // Under Paddle the whole-page text has no '<', so the MRZ comes only
+  // from the Tesseract MRZ-crop pass, which reads the TD1 lines as:
+  // line 1 "P<DEUT123456787<<<<<<" (22 chars — trailing optional-data
+  // fillers dropped), line 2 "8506302F3006298DEU<<<<<<<<<<<Q" (30),
+  // name line "TEST<<MARIA<<<<<<<<<" (21 chars — below the old 28-char
+  // candidate floor). The parse must return the best-effort result
+  // (failing composite — the trailing 'Q' is a misread '0') with the
+  // CORRECT fields, all unverified, so the reviewer sees them flagged.
+  // The whole-page Paddle text also contributes the header line
+  // "PERSONALAUSWEIS I IDENTITY CARD" (a false candidate, as in the
+  // Tesseract run) — the correct window must win on checks passed.
+  const r = parseMrz([
+    'PERSONALAUSWEIS I IDENTITY CARD',
+    'P<DEUT123456787<<<<<<',
+    '8506302F3006298DEU<<<<<<<<<<<Q',
+    'TEST<<MARIA<<<<<<<<<'
+  ]);
+  assert.ok(r, 'TD1 with a short name line must not return null');
+  assert.equal(r.format, 'TD1');
+  assert.equal(r.documentNumber.value, 'T12345678');
+  assert.equal(r.dateOfBirth.value, '1985-06-30');
+  assert.equal(r.expiryDate.value, '2030-06-29');
+  assert.equal(r.surname, 'TEST');
+  assert.equal(r.givenNames, 'MARIA');
+  assert.equal(r.nationality, 'DEU');
+  // The trailing 'Q' is a misread '0' — the confusion repair (Q→0)
+  // makes the composite pass too, so this MRZ is fully verified.
+  assert.equal(r.allChecksOk, true);
+  assert.equal(r.documentNumber.checkDigitOk, true);
+  assert.equal(r.dateOfBirth.checkDigitOk, true);
+});
+
+test('PaddleOCR follow-up: a short all-letters line WITHOUT << is still not an MRZ candidate', () => {
+  // The name-line carve-out requires '<<' — a short plain line must
+  // never become a candidate, or any two long lines would parse as MRZ.
+  assert.equal(parseMrz('NATIONAL IDENTITY CARD\nTEST DOCUMENT'), null);
+  assert.equal(parseMrz(['TESTMARIA', '8506302F3006298DEU<<<<<<<<<<<Q']), null);
+});
