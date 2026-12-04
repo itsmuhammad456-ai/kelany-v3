@@ -31,9 +31,10 @@ import {
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
 import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, preprocessMinimal, preprocessedLooksBlank, PreprocessError } from './ocrPreprocess.ts';
-import { detectAndFlatten } from './cardDetect.ts';
+import { detectAndFlatten, type DetectedQuad } from './cardDetect.ts';
+import { cropUnwarpedStrip, pickBetterDigitRead } from './unwarpedStrip.ts';
 import { locateMrzBand } from './mrzBand.ts';
-import { readIdStrip, digitReadConfidence, dobPrefixFromDob } from './digitReader.ts';
+import { readIdStrip, digitReadConfidence, dobPrefixFromDob, type DigitReadResult } from './digitReader.ts';
 import { normalizeName } from './nameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
@@ -53,9 +54,10 @@ import {
 } from './ocrZones.ts';
 import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
 import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
+import { extractTemplateSignals, mergeTemplateSignals, scoreTemplate } from './templateClassify.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
 import { isSupportedImage } from './ocrUploadValidation.ts';
-import { nationalityName } from './countryCodes.ts';
+import { COUNTRY_CODES, nationalityName, nationalityNameAr } from './countryCodes.ts';
 import { APP_VERSION } from '../version.ts';
 
 export { shutdownOcrPool } from './ocrWorkerPool.ts';
@@ -86,6 +88,15 @@ export type OcrTemplate = 'EGY_ID_FRONT' | 'EGY_ID_BACK' | 'PASSPORT_MRZ' | 'PAS
 export interface OcrExtractionResult {
   documentType: 'NATIONAL_ID' | 'PASSPORT' | 'OTHER';
   template: OcrTemplate;
+  /**
+   * How the template was decided (depth-2 track 3): 'text-anchor' when a
+   * text anchor fired (14-digit ID, MRZ, back/marriage markers, client
+   * templateId/side), 'score' when the text-only parse was GENERIC and
+   * the score-based classifier (templateClassify.ts) upgraded it from
+   * pooled weak signals. 'score' templates are layout evidence only —
+   * every field they unlock stays review-gated.
+   */
+  templateClassification?: { method: 'text-anchor' | 'score'; template: OcrTemplate; reasons: string[] };
   side?: 'front' | 'back';
   rawText: string;
   overallConfidence: number;
@@ -176,6 +187,26 @@ export interface OcrScanDiagnostics {
   cardDetect: { applied: boolean; quads: number; quadAreaFrac: number | null; multiCard: boolean };
   /** MRZ band method: 'det' (detected strip) or 'geometric' (bottom 35%); null when the MRZ pass never ran. */
   mrzBandMethod: 'det' | 'geometric' | null;
+  /**
+   * Digit-strip comparison (depth-2 track, 2026-12-04): which strip the
+   * chosen digit-reader result came from, and both strips' evidence
+   * (metrics only — mean MSE, top-1/beam agreement, abstention reason;
+   * no numbers). Null when the front zone pass never ran (non-front
+   * templates) or the legacy fallback ran instead.
+   */
+  digitStrip?: {
+    source: 'flattened' | 'unwarped';
+    flat: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string };
+    unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
+  };
+  /**
+   * Score-based template classification (depth-2 track 3): how the
+   * template was decided and, when a Paddle classification pass ran,
+   * how long it took (ms). Absent on old callers that build the
+   * diagnostics object themselves.
+   */
+  templateClassification?: { method: 'text-anchor' | 'score'; template: OcrTemplate; reasons: string[] };
+  templateClassMs?: number | null;
   /** The preprocessed image the engine actually saw looked blank (mean/stddev degenerate) — a preprocessing-erasure signal. */
   preprocessedBlank: boolean;
   rawTextLen: number;
@@ -249,6 +280,33 @@ async function recognizeWithEngine(
 /** Engine name reported on a scan result (first-pass engine). */
 function isPaddleEngineName(name: string): boolean {
   return name === PADDLE_ENGINE_NAME || name === PADDLE_ENGINE_NAME_NO_CLS;
+}
+
+/**
+ * Template-classification pass (depth-2 track 3): one Paddle det+rec
+ * run over the WHOLE photo (resized to a 1600px long edge), returning
+ * its text for the signal pool. The whole photo — not the flattened
+ * card — because the detected quad is a text fragment that often
+ * excludes the header (measured: the flattened crop misses the header
+ * on fronts whose whole-photo Paddle text reads it). The flattened
+ * card's own text is already in the pool via bestText/passTexts.
+ * Paddle is used regardless of the ocr_engine setting (like cardDetect
+ * already does): its rec-ar model reads Arabic headers and Latin MRZ
+ * labels in a single pass. Never throws for a bad image — callers
+ * catch and keep GENERIC.
+ */
+async function classifyPhotoText(photo: Buffer): Promise<string> {
+  const meta = await sharp(photo).metadata();
+  const longEdge = Math.max(meta.width || 0, meta.height || 0);
+  let img = photo;
+  if (longEdge > 1600) {
+    img = await sharp(photo)
+      .resize({ width: 1600, height: 1600, fit: 'inside', kernel: 'lanczos3' })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+  }
+  const res = await getPaddleEngine().recognize(img, { languageSet: 'core', psm: '11' });
+  return res.text || '';
 }
 
 const LOW_CONF_THRESHOLD = 75;
@@ -356,11 +414,90 @@ export function mrzNameAgreesWithVisual(mrz: MrzParseResult, cleanText: string):
   return givens.some((g) => hasWord(g));
 }
 
+/**
+ * Nationality visual cross-check (flags-all track 2026-12-04): does
+ * the VISIBLE page text corroborate the MRZ nationality code? The
+ * code carries NO check digit — neither its own field check nor the
+ * MRZ composite covers it (TD3 composite = doc number + DOB + expiry
+ * + optional data; TD1/TD2 the same shape) — so a misread code that
+ * lands on another valid code used to read as verified=true from a
+ * mere dictionary hit, at the page-average confidence. Corroboration
+ * = the 3-letter code, the English nationality name, or the Arabic
+ * name appears in the visual text with the MRZ lines removed first
+ * (same removal as mrzNameAgreesWithVisual — otherwise the MRZ line
+ * itself would "agree" with itself). Lenient by design: it only
+ * clears the flag, it never proves the value.
+ */
+export function mrzNationalityAgreesWithVisual(mrz: MrzParseResult, cleanText: string): boolean {
+  const code = (mrz.nationality || '').toUpperCase().replace(/[^A-Z]/g, '');
+  if (code.length !== 3) return false;
+  const mrzLines = new Set(detectMrzLines(cleanText));
+  const visual = cleanText
+    .split('\n')
+    .filter((l) => !mrzLines.has(l.trim()))
+    .join('\n');
+  const visualUpper = visual.toUpperCase();
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\b${escapeRe(code)}\\b`).test(visualUpper)) return true;
+  const enName = mrz.nationalityName;
+  if (enName && new RegExp(`\\b${escapeRe(enName.toUpperCase())}\\b`).test(visualUpper)) return true;
+  // Arabic has no \b word boundary in JS regexes: a substring match
+  // on the normalised visual text (the name is long enough that a
+  // coincidental substring is unlikely, and this only CLEARS a flag).
+  const arName = nationalityNameAr(code);
+  if (arName && normalizeName(visual).includes(normalizeName(arName))) return true;
+  return false;
+}
+
+/**
+ * Known-nationality check (flags-all track 2026-12-04): is this
+ * value a nationality name the dictionary knows (English or Arabic)?
+ * A label-read nationality is a single OCR word — "Nationoltite"
+ * (a misread of the label "Nationalité") came back at conf 80 with
+ * no flag on the real-20 set because it inherited the page-average
+ * confidence. An unknown word is not proof of a misread, but it is
+ * exactly the "unconfirmed value" the reviewer must see flagged.
+ * A bare 3-letter code is never a known name (codes are mapped to
+ * names by setNationality, so a surviving code is unknown by
+ * construction) — the modal already renders bare codes as "check".
+ */
+const KNOWN_NATIONALITY_NAMES: ReadonlySet<string> = new Set(
+  Object.values(COUNTRY_CODES).flatMap((n) => [n.en.toLowerCase(), normalizeName(n.ar)])
+);
+
+export function isKnownNationalityName(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  if (/[A-Za-z]/.test(v)) {
+    const latin = v.replace(/[^\p{L} ]/gu, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (KNOWN_NATIONALITY_NAMES.has(latin)) return true;
+  }
+  if (/[\u0600-\u06FF]/.test(v)) {
+    const arabic = normalizeName(v.replace(/[^\u0600-\u06FF ]/g, '').replace(/\s+/g, ' ').trim());
+    if (KNOWN_NATIONALITY_NAMES.has(arabic)) return true;
+  }
+  return false;
+}
+
 export function parseArabicOrEnglishIdText(
   rawText: string,
   wordConfidences: number[],
   avgConfidence: number,
-  opts: { side?: 'front' | 'back'; now?: Date; templateId?: string } = {}
+  opts: {
+    side?: 'front' | 'back';
+    now?: Date;
+    templateId?: string;
+    /**
+     * Score-based template hint (depth-2 track 3, from templateClassify
+     * via runDocumentOcr). Consulted ONLY when the text-only parse
+     * would otherwise stay GENERIC: it must never override a text
+     * anchor (14-digit ID, MRZ, back/marriage markers, client
+     * templateId/side). Lets the front positional block and the back
+     * parser run on a template the anchors could not read.
+     */
+    classifiedTemplate?: OcrTemplate;
+    classificationReasons?: string[];
+  } = {}
 ): OcrExtractionResult {
   // Normalise digits across the WHOLE text before line-splitting (the old
   // code only normalised inside two regexes, so the key-value loop still
@@ -369,6 +506,21 @@ export function parseArabicOrEnglishIdText(
   // matching ("الاسم: ..." never matched) — see G4.
   const clean = stripBidiMarks(normalizeArabicDigits(rawText.replace(/\r/g, '\n'))).trim();
   const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+  // Score-based hint guard (depth-2 track 3): the hint may only upgrade
+  // a GENERIC text-only parse — it must never override a text anchor
+  // (MRZ lines, back/marriage markers, the passport word). The 14-digit
+  // run is DELIBERATELY not an anchor here: an ID back prints the same
+  // national number at its top, so a 14-digit run cannot arbitrate
+  // front-vs-back — the scorer's back-exclusive precedence arbitrates
+  // instead. (In the pipeline the call-site guard already passes the
+  // hint only when the text-only parse is GENERIC; this is defence in
+  // depth for direct callers.)
+  const anchorPresent =
+    detectMrzLines(clean).length >= 2 ||
+    looksLikeIdBack(clean) ||
+    looksLikeMarriageCertificate(clean) ||
+    /passport|جواز\s*سفر/i.test(clean);
+  const hint = anchorPresent ? undefined : opts.classifiedTemplate;
   const now = opts.now || new Date();
   const avg = Math.max(0, Math.min(100, avgConfidence || 0));
   const warnings: string[] = [];
@@ -383,6 +535,11 @@ export function parseArabicOrEnglishIdText(
   let dobVerified = false;
   let nationality = '';
   let natVerified = false;
+  /** Where the nationality value came from — the flag rules below
+   * treat each source differently (an MRZ code has no check digit, a
+   * label word has no cross-check, the Egyptian default follows from
+   * a structurally validated national ID). */
+  let natSource: '' | 'mrz' | 'egyptian-default' | 'label' | 'marriage' = '';
   let issueDate = '';
   let expiryDate = '';
   let gender = '';
@@ -401,8 +558,16 @@ export function parseArabicOrEnglishIdText(
   // at all, but the MRZ detector could mistake the PDF417 label line
   // for an MRZ candidate. Both templates skip the MRZ + front steps
   // entirely and use their own parsers.
-  const isMarriage = opts.templateId === 'MARRIAGE_CERT' || looksLikeMarriageCertificate(clean);
-  const isIdBack = !isMarriage && (opts.side === 'back' || opts.templateId === 'EGY_ID_BACK' || looksLikeIdBack(clean));
+  const isMarriage =
+    opts.templateId === 'MARRIAGE_CERT' ||
+    hint === 'MARRIAGE_CERT' ||
+    looksLikeMarriageCertificate(clean);
+  const isIdBack =
+    !isMarriage &&
+    (opts.side === 'back' ||
+      opts.templateId === 'EGY_ID_BACK' ||
+      hint === 'EGY_ID_BACK' ||
+      looksLikeIdBack(clean));
   if (isMarriage) {
     marriage = extractMarriageCertificateFields(clean);
     template = 'MARRIAGE_CERT';
@@ -416,6 +581,7 @@ export function parseArabicOrEnglishIdText(
     dobVerified = Boolean(marriage.husband.id?.structureOk);
     nationality = marriage.husband.nationality;
     natVerified = Boolean(marriage.husband.id?.structureOk);
+    natSource = 'marriage';
     gender = marriage.husband.gender;
   }
   if (isIdBack) {
@@ -449,7 +615,13 @@ export function parseArabicOrEnglishIdText(
     if (mrz.expiryDate.value) expiryDate = mrz.expiryDate.value;
     if (mrz.expiryExpired) warnings.push('Passport expiry date is in the past');
     nationality = mrz.nationalityName || mrz.nationality;
-    natVerified = mrz.nationalityName !== null;
+    // The MRZ nationality code carries NO check digit (neither its
+    // field check nor the composite covers it — see
+    // mrzNationalityAgreesWithVisual), so a dictionary hit is not
+    // verification: verified stays false and the flag block below
+    // requires visual corroboration. An unknown code still warns.
+    natVerified = false;
+    natSource = 'mrz';
     if (!mrz.nationalityName && mrz.nationality) warnings.push(`Unknown MRZ nationality code ${mrz.nationality} — verify`);
     fullName = `${mrz.givenNames} ${mrz.surname}`.trim();
     fullNameSource = 'MRZ line 1';
@@ -475,6 +647,11 @@ export function parseArabicOrEnglishIdText(
     if (!nationality) {
       nationality = 'Egyptian';
       natVerified = egypt.id.structureOk;
+      // Definitional, not read: a genuine Egyptian national ID (its
+      // 14-digit number structurally valid) is Egyptian by
+      // construction. The structure check is the evidence, so
+      // verified stands here — unlike the MRZ code or a label word.
+      natSource = 'egyptian-default';
     }
     if (egypt.gender) gender = egypt.gender;
     governorate = egypt.id.governorateNameEn;
@@ -486,7 +663,7 @@ export function parseArabicOrEnglishIdText(
   // reviewer still confirms every field. Without this, a front scan
   // with an unread ID fell through to the generic fallback, which took
   // the PHOTO placeholder as the name.
-  if (egypt && (egypt.id || opts.templateId === 'EGY_ID_FRONT' || opts.side === 'front')) {
+  if (egypt && (egypt.id || opts.templateId === 'EGY_ID_FRONT' || opts.side === 'front' || hint === 'EGY_ID_FRONT')) {
     if (egypt.fullNameAr) {
       fullNameAr = egypt.fullNameAr;
       fullNameSource = egypt.sources.fullNameAr || '';
@@ -495,7 +672,13 @@ export function parseArabicOrEnglishIdText(
     if (egypt.address) address = egypt.address;
     if (egypt.issueDate && !issueDate) issueDate = egypt.issueDate;
     if (egypt.expiryDate && !expiryDate) expiryDate = egypt.expiryDate;
-    template = opts.side === 'back' ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
+    // A score-based front hint must never clobber a parsed MRZ: when
+    // the MRZ branch already set PASSPORT_MRZ, the passport template
+    // stands (the hint only ever fires when no MRZ was read, so this
+    // is defence in depth, not a live path).
+    if (template !== 'PASSPORT_MRZ' || !hint) {
+      template = opts.side === 'back' ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
+    }
   }
 
   // 3. Generic key-value extraction (labelled values only). No first-date /
@@ -509,7 +692,11 @@ export function parseArabicOrEnglishIdText(
   // next-line. A value must look like a value: the old code accepted the
   // bare ":" after "Nationality:" as the nationality, and matched "name"
   // inside "Surname / Given names" as the name — both are guarded now.
-  const isPassportText = Boolean(mrz) || /passport|جواز\s*سفر/i.test(clean);
+  const isPassportText =
+    Boolean(mrz) ||
+    hint === 'PASSPORT_VISUAL' ||
+    hint === 'PASSPORT_MRZ' ||
+    /passport|جواز\s*سفر/i.test(clean);
   const BARE_LABEL_RE = new RegExp(
     `^(?:name|full name|${alefTolerantLabel('الاسم')}|nationality|${alefTolerantLabel('الجنسية')}|date of birth|birth|dob|ميلاد|${alefTolerantLabel('تاريخ الميلاد')}|date of issue|issue date|issue|إصدار|اصدار|${alefTolerantLabel('تاريخ الإصدار')}|${alefTolerantLabel('تاريخ الاصدار')}|date of expiry|expiry date|expiry|valid until|انتهاء|صالحة|${alefTolerantLabel('تاريخ الانتهاء')}|id no\\.?|id number|passport no\\.?|passport number|رقم الهوية|رقم الجواز|رقم)\\s*[:：\\-]?\\s*$`,
     'i'
@@ -554,7 +741,13 @@ export function parseArabicOrEnglishIdText(
   const setNationality = (rawNat: string) => {
     const code = rawNat.replace(/[^A-Za-z]/g, '').toUpperCase();
     nationality = code.length === 3 && nationalityName(code) ? nationalityName(code)! : rawNat;
-    natVerified = code.length === 3 && nationalityName(code) !== null;
+    // A label-read code is still just a label read: a dictionary hit
+    // does not verify it (a misread code landing on another valid
+    // code is indistinguishable from a correct one). verified stays
+    // false; the flag block below checks the value against the known
+    // nationality names instead.
+    natVerified = false;
+    natSource = 'label';
   };
   const tryDate = (raw: string): string | null => {
     const dm = raw.match(DATE_RE);
@@ -691,6 +884,10 @@ export function parseArabicOrEnglishIdText(
           ? 'NATIONAL_ID'
           : 'OTHER';
   if (template === 'GENERIC' && docType === 'PASSPORT') template = 'PASSPORT_VISUAL';
+  // Score-based passport hint: the scorer only returns PASSPORT_VISUAL
+  // (never PASSPORT_MRZ — no MRZ was parsed), and only when the
+  // text-only parse stayed GENERIC.
+  if (template === 'GENERIC' && hint === 'PASSPORT_VISUAL') template = 'PASSPORT_VISUAL';
 
   // Honest confidences: the measured OCR confidence, nothing invented.
   // Derived fields (DOB/governorate/gender from the ID number, MRZ fields)
@@ -709,6 +906,10 @@ export function parseArabicOrEnglishIdText(
     mrz && mrz.repairs.some((r) => r.field === 'line-length' && r.line === nameLineIdx)
   );
   const idStructureFailed = Boolean(egyptianId && !egyptianId.structureOk);
+  /** The wife's ID on a marriage certificate, when present but
+   * structurally invalid, impeaches her derived fields exactly as a
+   * failed husband ID impeaches his (see idStructureFailed above). */
+  const wifeStructureFailed = Boolean(marriage?.wife.id && !marriage.wife.id.structureOk);
   const typeGuessed = !mrz && !egyptianId;
   const fields = {
     fullName: mkField(fullName, nameConf, false, fullNameSource || undefined, nameLineRepaired),
@@ -719,13 +920,19 @@ export function parseArabicOrEnglishIdText(
     issueDate: mkField(issueDate, avg, false),
     expiryDate: mkField(expiryDate, avg, Boolean(mrz && mrz.expiryDate.checkDigitOk), undefined, mrz?.expiryDate.checkDigitOk === false),
     documentType: mkField(docType, docType === 'OTHER' ? Math.min(avg, 50) : avg, !typeGuessed && docType !== 'OTHER', undefined, typeGuessed),
-    gender: mkField(gender, avg, Boolean(egyptianId || (mrz && mrz.sex))),
+    // Gender is verified ONLY from a structurally valid Egyptian ID
+    // number (the gender digit is part of that validated structure).
+    // The MRZ sex character carries NO check digit (it sits outside
+    // every field check and the composite), so an MRZ-derived sex is
+    // never verified — the modal shows it as "check", not "verified".
+    // A failed ID structure impeaches the derived gender too.
+    gender: mkField(gender, avg, Boolean(egyptianId?.structureOk), undefined, idStructureFailed),
     address: mkField(address, avg, false),
-    governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk)),
+    governorate: mkField(governorate, avg, Boolean(egyptianId?.structureOk), undefined, idStructureFailed),
     factoryNumber: mkField(idBack?.factoryNumber || '', avg, false, idBack?.sources.factoryNumber),
     spouseFullName: mkField(marriage?.wife.fullName || '', avg, false, marriage?.sources['wife.fullName']),
-    spouseIdNumber: mkField(marriage?.wife.idNumber || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.idNumber']),
-    spouseDateOfBirth: mkField(marriage?.wife.dateOfBirth || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.dateOfBirth']),
+    spouseIdNumber: mkField(marriage?.wife.idNumber || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.idNumber'], wifeStructureFailed),
+    spouseDateOfBirth: mkField(marriage?.wife.dateOfBirth || '', avg, Boolean(marriage?.wife.id?.structureOk), marriage?.sources['wife.dateOfBirth'], wifeStructureFailed),
     spouseNationality: mkField(marriage?.wife.nationality || '', avg, false, marriage?.sources['wife.nationality']),
     marriageDate: mkField(marriage?.marriageDate || '', avg, false, marriage?.sources.marriageDate),
     marriagePlace: mkField(marriage?.marriagePlace || '', avg, false, marriage?.sources.marriagePlace),
@@ -792,6 +999,89 @@ export function parseArabicOrEnglishIdText(
     }
   }
 
+  // Nationality review flags (flags-all track 2026-12-04). The
+  // baseline real-20 run reproduced the run-2 leak: a garbage
+  // nationality ("Nationoltite", a misread of the label
+  // "Nationalité") came back at conf 80 with NO flag, because every
+  // nationality source inherited the page-average confidence and the
+  // MRZ path additionally marked it verified=true from a mere
+  // dictionary hit — the modal then showed the green "verified"
+  // badge while the MRZ checks had failed. Rules by source:
+  // - MRZ: never verified (no check digit covers the code); flagged
+  //   unless the code is known AND the visual text corroborates it.
+  // - Label: never verified; flagged unless the value is a known
+  //   nationality name (English or Arabic).
+  // - Egyptian default / marriage: the value follows from a
+  //   structurally validated national ID — verified stands, no flag.
+  if (fields.nationality.value) {
+    // (natSource is assigned inside the label-loop closure as well
+    // as in plain blocks; read it through a widened copy so TS does
+    // not narrow the 'label' branch away.)
+    const natSrc: string = natSource;
+    if (natSrc === 'mrz') {
+      fields.nationality.verified = false;
+      const codeKnown = Boolean(mrz && mrz.nationalityName);
+      const corroborated = mrz ? mrzNationalityAgreesWithVisual(mrz, clean) : false;
+      if (!codeKnown || !corroborated) {
+        fields.nationality.needsReview = true;
+        fields.nationality.lowConfidence = true;
+      }
+    } else if (natSrc === 'label') {
+      fields.nationality.verified = false;
+      if (!isKnownNationalityName(fields.nationality.value)) {
+        fields.nationality.needsReview = true;
+        fields.nationality.lowConfidence = true;
+      }
+    }
+  }
+
+  // Address review flag (depth-2 merge, 2026-12-04): a free-text Arabic
+  // address has NO deterministic validation — no gazetteer/lexicon, no
+  // check digit, no per-word confidence in the pipeline — and the
+  // flags-all track reproduced two wrong addresses at page-average
+  // confidence 86/89 passing UNFLAGGED, with no signal to tell them
+  // from correct ones. A machine-read address is therefore never
+  // auto-trusted: any non-empty address is flagged for the reviewer to
+  // confirm. Address is not a priority field, so the flag shows the
+  // "check" badge and flips requiresHumanReview (via the extension
+  // below) but does not block approval by itself. Per-word confidence
+  // plumbing (the real fix) is still the next blocker.
+  if (fields.address.value) {
+    fields.address.needsReview = true;
+    fields.address.lowConfidence = true;
+  }
+
+  // Impossible-value consistency flags (flags-all track 2026-12-04):
+  // a date that cannot be true is evidence the VALUE is wrong (or
+  // the label pairing is wrong), however confident the read looked.
+  // An expiry date in the past is NOT flagged — it is valid data
+  // about an expired document, and the "expiry in the past" warning
+  // already covers it.
+  const flagField = (f: OcrFieldExtraction) => {
+    f.needsReview = true;
+    f.lowConfidence = true;
+  };
+  if (fields.dateOfBirth.value) {
+    const dobMs = Date.parse(`${fields.dateOfBirth.value}T00:00:00Z`);
+    const ageYears = Number.isFinite(dobMs) ? (now.getTime() - dobMs) / (365.25 * 24 * 3600 * 1000) : NaN;
+    if (!Number.isFinite(ageYears) || ageYears < 0 || ageYears > 120) flagField(fields.dateOfBirth);
+  }
+  if (fields.issueDate.value) {
+    const issueMs = Date.parse(`${fields.issueDate.value}T00:00:00Z`);
+    if (Number.isFinite(issueMs) && issueMs > now.getTime() + 24 * 3600 * 1000) flagField(fields.issueDate);
+  }
+  if (fields.issueDate.value && fields.expiryDate.value && fields.expiryDate.value <= fields.issueDate.value) {
+    flagField(fields.issueDate);
+    flagField(fields.expiryDate);
+  }
+
+  // Factory number format (flags-all track 2026-12-04): the back
+  // parser stores digits only, and the fixture truth is exactly 7
+  // digits — a shorter/longer reading is certainly a misread.
+  if (fields.factoryNumber.value && !/^\d{7}$/.test(fields.factoryNumber.value)) {
+    flagField(fields.factoryNumber);
+  }
+
   // Overall = mean of the four identity fields, counting a missing field
   // as 0 (the old code dropped failed fields from the average, so a scan
   // that found only an ID number could score ~90).
@@ -808,11 +1098,75 @@ export function parseArabicOrEnglishIdText(
     repairs.length > 0 ||
     (egyptianId !== null && !egyptianId.structureOk) ||
     !fullName ||
-    !idNumber;
+    !idNumber ||
+    // Flags-all track 2026-12-04: ANY non-empty field the machine
+    // flagged (needsReview or lowConfidence) means the reviewer must
+    // look — previously only the name/number could flip this signal,
+    // so a scan whose only problem was an uncorroborated nationality
+    // reported requiresHumanReview=false. Empty fields are excluded:
+    // an absent value is already "missing", not a suspect value —
+    // and so is a documentType of 'OTHER', which is the parser's
+    // placeholder for "no type determined" (a marriage certificate
+    // parses as template MARRIAGE_CERT with documentType OTHER
+    // because the type taxonomy has no certificate value), not a
+    // read value. (The workflow-level PENDING_REVIEW gate is
+    // separate and unchanged.)
+    Object.entries(fields).some(
+      ([k, f]) =>
+        Boolean(f.value) &&
+        (f.needsReview === true || f.lowConfidence === true) &&
+        !(k === 'documentType' && f.value === 'OTHER'),
+    );
+
+  // Fallback (depth-2 track 3): a strong text anchor suppresses the
+  // classification hint, but if the anchor's parser fails the scan ends
+  // GENERIC with the hint discarded — live: a French passport whose MRZ
+  // lines were detected but did not parse, so the hint (PASSPORT_VISUAL,
+  // scored from pooled Paddle+Tesseract text) was lost in the MRZ-merge
+  // and accurate-mode re-parses. Apply the hint when nothing else
+  // produced a template; it can never override a real anchor result,
+  // because those set template !== 'GENERIC'.
+  const fallbackApplied =
+    template === 'GENERIC' &&
+    Boolean(opts.classifiedTemplate) &&
+    opts.classifiedTemplate !== 'GENERIC';
+  if (fallbackApplied) {
+    template = opts.classifiedTemplate as OcrTemplate;
+  }
+
+  // Score-based classification record (depth-2 track 3): the hint counts
+  // as applied only when it produced the final template AND no strong
+  // text anchor fired (MRZ, 14-digit ID, back/marriage markers,
+  // passport word) — otherwise the anchor, not the score, decided. The
+  // fallback above is the exception: the anchor fired but did not parse,
+  // so the score decided after all.
+  const strongAnchor =
+    Boolean(mrz) ||
+    Boolean(egyptianId) ||
+    looksLikeIdBack(clean) ||
+    looksLikeMarriageCertificate(clean) ||
+    /passport|جواز\s*سفر/i.test(clean);
+  const hintApplied =
+    Boolean(opts.classifiedTemplate) &&
+    opts.classifiedTemplate !== 'GENERIC' &&
+    template === opts.classifiedTemplate &&
+    (!strongAnchor || fallbackApplied);
+  if (hintApplied) {
+    warnings.push(
+      fallbackApplied
+        ? `Template identified from layout signals (${(opts.classificationReasons || []).join(', ') || 'no details'}) — the text anchor was read but did not parse, so the classified template was used as a fallback; confirm the document type in review.`
+        : `Template identified from layout signals (${(opts.classificationReasons || []).join(', ') || 'no details'}) — no ID/MRZ anchor was read; confirm the document type in review.`
+    );
+  }
+  const templateClassification: { method: 'text-anchor' | 'score'; template: OcrTemplate; reasons: string[] } =
+    hintApplied
+      ? { method: 'score', template, reasons: opts.classificationReasons || [] }
+      : { method: 'text-anchor', template, reasons: [] };
 
   return {
     documentType: docType,
     template,
+    templateClassification,
     ...(opts.side ? { side: opts.side } : {}),
     rawText: clean,
     overallConfidence,
@@ -898,6 +1252,18 @@ export interface FrontZoneData {
   stripTesseract: ZoneEngineText;
   /** Digit-reader result on the strip crop (null when the read threw). */
   digitRead: DigitReadSummary | null;
+  /**
+   * Depth-2 track (2026-12-04): the digit reader runs on BOTH the
+   * flattened strip and the unwarped strip (cropped from the original
+   * photo, no perspective warp); `digitRead` is the picked winner
+   * (see pickBetterDigitRead) and `digitStripSource` names it. The
+   * two per-strip summaries are kept for diagnostics / measurement.
+   */
+  digitReadFlat: DigitReadSummary | null;
+  digitReadUnwarped: DigitReadSummary | null;
+  /** True when an unwarped strip was supplied (false = the flattened strip ran alone). */
+  digitReadUnwarpedAttempted: boolean;
+  digitStripSource: 'flattened' | 'unwarped';
   zoneMs: number;
 }
 
@@ -926,8 +1292,18 @@ async function recognizeZoneWithBothEngines(
  * both engines, and the v9 digit reader on the strip crop. Exported
  * for the measurement harness (engines run once per image; the three
  * merge variants are computed from the same readings).
+ *
+ * Depth-2 track (2026-12-04): when `opts.unwarpedStrip` is provided
+ * (the strip cropped from the ORIGINAL photo, no perspective warp),
+ * the digit reader runs on it too and the better of the two reads wins
+ * (pickBetterDigitRead — a passing read beats an abstention; both
+ * passing, the lower mean MSE wins). The flattened strip stays the
+ * fallback: a failed unwarped read never changes the result.
  */
-export async function collectFrontZoneData(original: Buffer): Promise<FrontZoneData> {
+export async function collectFrontZoneData(
+  original: Buffer,
+  opts: { unwarpedStrip?: Buffer | null } = {}
+): Promise<FrontZoneData> {
   const t0 = Date.now();
   const strip = await cropIdStripBand(original);
   const nameCrop = await cropZone(original, EGY_ID_FRONT_ZONES.name);
@@ -935,28 +1311,70 @@ export async function collectFrontZoneData(original: Buffer): Promise<FrontZoneD
     recognizeZoneWithBothEngines(nameCrop),
     recognizeZoneWithBothEngines(strip)
   ]);
-  let digitRead: DigitReadSummary | null = null;
+  const summarize = (r: DigitReadResult): DigitReadSummary => ({
+    number: r.number,
+    confidence: digitReadConfidence(r),
+    dobPrefix: r.dobPrefix,
+    dobKnown: r.dobKnown,
+    meanMse: r.meanMse,
+    agree: r.agree,
+    gateReason: r.gateReason
+  });
+  let digitReadFlat: DigitReadSummary | null = null;
   try {
-    const r = await readIdStrip(strip);
-    digitRead = {
-      number: r.number,
-      confidence: digitReadConfidence(r),
-      dobPrefix: r.dobPrefix,
-      dobKnown: r.dobKnown,
-      meanMse: r.meanMse,
-      agree: r.agree,
-      gateReason: r.gateReason
-    };
+    digitReadFlat = summarize(await readIdStrip(strip));
   } catch {
-    digitRead = null;
+    digitReadFlat = null;
   }
+  let digitReadUnwarped: DigitReadSummary | null = null;
+  const unwarpedAttempted = Boolean(opts.unwarpedStrip);
+  if (opts.unwarpedStrip) {
+    try {
+      digitReadUnwarped = summarize(await readIdStrip(opts.unwarpedStrip));
+    } catch {
+      digitReadUnwarped = null;
+    }
+  }
+  const picked = pickBetterDigitRead(digitReadFlat, digitReadUnwarped);
   return {
     namePaddle: nameEngines.paddle,
     nameTesseract: nameEngines.tesseract,
     stripPaddle: stripEngines.paddle,
     stripTesseract: stripEngines.tesseract,
-    digitRead,
+    digitRead: picked.read,
+    digitReadFlat,
+    digitReadUnwarped,
+    digitReadUnwarpedAttempted: unwarpedAttempted,
+    digitStripSource: picked.source,
     zoneMs: Date.now() - t0
+  };
+}
+
+/** Per-strip digit evidence for diagnostics (metrics only — no numbers). */
+export function digitStripReadEvidence(s: DigitReadSummary | null): {
+  hasNumber: boolean;
+  meanMse: number;
+  agree: number;
+  gateReason: string;
+} {
+  return {
+    hasNumber: s !== null && s.number !== null,
+    meanMse: s?.meanMse ?? 0,
+    agree: s?.agree ?? 0,
+    gateReason: s?.gateReason ?? 'no result'
+  };
+}
+
+/** Digit-strip comparison evidence for one FrontZoneData (metrics only — no numbers). */
+export function digitStripEvidence(data: FrontZoneData): {
+  source: 'flattened' | 'unwarped';
+  flat: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string };
+  unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
+} {
+  return {
+    source: data.digitStripSource,
+    flat: digitStripReadEvidence(data.digitReadFlat),
+    unwarped: data.digitReadUnwarpedAttempted ? digitStripReadEvidence(data.digitReadUnwarped) : null
   };
 }
 
@@ -1004,6 +1422,42 @@ function recomputeOverall(parsed: OcrExtractionResult): void {
 }
 
 /**
+ * Zone-name guard (depth-2 merge, 2026-12-04): may a zone name replace
+ * the whole-page name? Only when it agrees with it — same normalised
+ * value, or it contains every whole-page token (the zone read is the
+ * fuller one). A shorter or disagreeing zone name never overwrites:
+ * on cut-off cards the zone crop is truncated and both engines garble
+ * it, while the whole-page reading was correct. Pure — unit-tested in
+ * tests/ocr-zone-name-guard.test.ts.
+ *
+ * Tokenisation covers both scripts: normalizeName is Arabic-only (it
+ * strips Latin letters, so two different Latin names would both
+ * normalise to '' and "agree"), so Latin tokens are normalised
+ * separately (lowercased, letters only).
+ */
+function zoneGuardTokens(name: string): string[] {
+  const arabic = normalizeName(name)
+    .split(/\s+/)
+    .filter(Boolean);
+  const latin = name
+    .toLowerCase()
+    .replace(/[^a-z ]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  return [...arabic, ...latin];
+}
+
+export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: string): boolean {
+  const zoneTokens = zoneGuardTokens(zoneName);
+  const wholeTokens = zoneGuardTokens(wholePageName);
+  if (wholeTokens.length === 0) return true;
+  if (zoneTokens.join(' ') === wholeTokens.join(' ')) return true;
+  return wholeTokens.every((t) => zoneTokens.includes(t));
+}
+
+/**
  * Front zone pass (production defaults: Paddle primary for the name,
  * digit reader primary + Paddle cross-check for the number — Tesseract
  * never votes on the number). Overwrites fullName /
@@ -1011,13 +1465,25 @@ function recomputeOverall(parsed: OcrExtractionResult): void {
  * disagreement with the whole-page reading is warned about (without
  * ever printing the values — warnings reach logs and the API).
  */
-async function applyFrontZonePass(original: Buffer, parsed: OcrExtractionResult): Promise<void> {
+/**
+ * Front zone pass: dual-engine zone readings + the v9 template digit
+ * reader on the number strip, merged into the parsed fields.
+ * Depth-2 track (2026-12-04): when `unwarpedStrip` is provided, the
+ * digit reader runs on it too and the better read wins (the flattened
+ * strip stays the fallback). Returns the collected zone data (for the
+ * digit-strip diagnostics) or null when the zone pass failed.
+ */
+async function applyFrontZonePass(
+  original: Buffer,
+  parsed: OcrExtractionResult,
+  unwarpedStrip: Buffer | null = null
+): Promise<FrontZoneData | null> {
   let data: FrontZoneData;
   try {
-    data = await collectFrontZoneData(original);
+    data = await collectFrontZoneData(original, { unwarpedStrip });
   } catch (err) {
     parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
-    return;
+    return null;
   }
   const dobRaw = parsed.fields.dateOfBirth.value;
   const dobPrefix = /^\d{4}-\d{2}-\d{2}$/.test(dobRaw) ? dobPrefixFromDob(dobRaw) : null;
@@ -1025,32 +1491,55 @@ async function applyFrontZonePass(original: Buffer, parsed: OcrExtractionResult)
 
   if (name.value) {
     const prevName = parsed.fields.fullName.value || parsed.fields.fullNameAr.value;
-    // Majority tie-break (see resolveNameDispute): on a disputed zone
-    // name, when the whole-page name equals the SECONDARY engine's
-    // zone reading, that is 2-vs-1 against the primary — keep the
-    // whole-page value, still flagged for review.
-    const dispute = resolveNameDispute({
-      wholePage: prevName,
-      merged: name,
-      secondary: extractNameFromZoneText(data.nameTesseract.text)
-    });
-    if (dispute === 'whole-page') {
+    // Zone-name guard (depth-2 merge, 2026-12-04): the template-class
+    // track showed the zone pass overwriting a CORRECT whole-page name
+    // with a TRUNCATED zone name on cut-off cards (front name
+    // 1/1/4/0 → 0/1/5/0 once fronts were classified and the zone pass
+    // started running). A zone name may replace the whole-page name
+    // only when it agrees with it (same normalised value, or it
+    // contains every whole-page token — i.e. the zone read is the
+    // fuller one). A shorter or disagreeing zone name never
+    // overwrites: the whole-page value is kept and flagged for review.
+    // A wrong-but-flagged name is reviewable; a wrong auto-accepted
+    // truncation is not.
+    const zoneAgreesWithWholePage = zoneNameMayReplaceWholePage(name.value, prevName ?? '');
+    if (prevName && !zoneAgreesWithWholePage) {
       parsed.fields.fullName.needsReview = true;
       parsed.fields.fullName.lowConfidence = true;
       parsed.fields.fullNameAr.needsReview = true;
       parsed.fields.fullNameAr.lowConfidence = true;
       parsed.requiresHumanReview = true;
       parsed.warnings.push(
-        'Zone Paddle name differs from the whole-page name, but the Tesseract zone reading agrees with the whole-page name — the whole-page name was kept; confirm it in review.'
+        'Zone name is shorter than or disagrees with the whole-page name — the whole-page name was kept; confirm it in review.'
       );
     } else {
-      if (prevName && normalizeName(prevName) !== normalizeName(name.value)) {
-        parsed.warnings.push('Zone name differs from the whole-page name — the zone value was kept; confirm it in review.');
+      // Majority tie-break (see resolveNameDispute): on a disputed zone
+      // name, when the whole-page name equals the SECONDARY engine's
+      // zone reading, that is 2-vs-1 against the primary — keep the
+      // whole-page value, still flagged for review.
+      const dispute = resolveNameDispute({
+        wholePage: prevName,
+        merged: name,
+        secondary: extractNameFromZoneText(data.nameTesseract.text)
+      });
+      if (dispute === 'whole-page') {
+        parsed.fields.fullName.needsReview = true;
+        parsed.fields.fullName.lowConfidence = true;
+        parsed.fields.fullNameAr.needsReview = true;
+        parsed.fields.fullNameAr.lowConfidence = true;
+        parsed.requiresHumanReview = true;
+        parsed.warnings.push(
+          'Zone Paddle name differs from the whole-page name, but the Tesseract zone reading agrees with the whole-page name — the whole-page name was kept; confirm it in review.'
+        );
+      } else {
+        if (prevName && normalizeName(prevName) !== normalizeName(name.value)) {
+          parsed.warnings.push('Zone name differs from the whole-page name — the zone value was kept; confirm it in review.');
+        }
+        const field = mergedToField(name);
+        parsed.fields.fullName = field;
+        parsed.fields.fullNameAr = { ...field };
+        parsed.requiresHumanReview = parsed.requiresHumanReview || name.needsReview;
       }
-      const field = mergedToField(name);
-      parsed.fields.fullName = field;
-      parsed.fields.fullNameAr = { ...field };
-      parsed.requiresHumanReview = parsed.requiresHumanReview || name.needsReview;
     }
   }
 
@@ -1114,6 +1603,7 @@ async function applyFrontZonePass(original: Buffer, parsed: OcrExtractionResult)
 
   parsed.preprocessingSteps.push('dual-engine-zones(front)');
   recomputeOverall(parsed);
+  return data;
 }
 
 /**
@@ -1173,15 +1663,54 @@ async function applyBackZonePass(original: Buffer, parsed: OcrExtractionResult):
  * zone pass is disabled (opts.dualEngineZones === false) — the
  * before/after measurement and tests that pin the old behaviour.
  */
-async function applyLegacyDigitReaderFallback(original: Buffer, parsed: OcrExtractionResult): Promise<void> {
+/**
+ * Legacy digit-reader fallback (non-front templates): the v9 reader on
+ * the number strip. Depth-2 track (2026-12-04): when `unwarpedStrip`
+ * is provided, the reader runs on it too and the better read wins
+ * (the flattened strip stays the fallback). Returns the digit-strip
+ * evidence for the diagnostics, or null when the pass never ran. All
+ * acceptance gates (MSE 0.10, mod-11 reject-only checksum, structure,
+ * DOB cross-check) are unchanged — a number that passes them is still
+ * UNVERIFIED and flagged for reception review.
+ */
+async function applyLegacyDigitReaderFallback(
+  original: Buffer,
+  parsed: OcrExtractionResult,
+  unwarpedStrip: Buffer | null = null
+): Promise<ReturnType<typeof digitStripEvidence> | null> {
   try {
     const strip = await cropIdStripBand(original);
-    const digitRead = await readIdStrip(strip);
-    if (digitRead.number) {
+    const summarize = (r: DigitReadResult): DigitReadSummary => ({
+      number: r.number,
+      confidence: digitReadConfidence(r),
+      dobPrefix: r.dobPrefix,
+      dobKnown: r.dobKnown,
+      meanMse: r.meanMse,
+      agree: r.agree,
+      gateReason: r.gateReason
+    });
+    const flat = summarize(await readIdStrip(strip));
+    let unwarped: DigitReadSummary | null = null;
+    const unwarpedAttempted = Boolean(unwarpedStrip);
+    if (unwarpedStrip) {
+      try {
+        unwarped = summarize(await readIdStrip(unwarpedStrip));
+      } catch {
+        unwarped = null;
+      }
+    }
+    const picked = pickBetterDigitRead(flat, unwarped);
+    const evidence = {
+      source: picked.source,
+      flat: digitStripReadEvidence(flat),
+      unwarped: unwarpedAttempted ? digitStripReadEvidence(unwarped) : null
+    };
+    const digitRead = picked.read;
+    if (digitRead && digitRead.number) {
       const parsedId = parseEgyptianNationalId(digitRead.number);
       if (parsedId && parsedId.structureOk) {
         parsed.egyptianId = parsedId;
-        const conf = digitReadConfidence(digitRead);
+        const conf = digitRead.confidence;
         const src = 'digit-template strip (v9)';
         parsed.fields.idNumber = { value: digitRead.number, confidence: conf, lowConfidence: true, verified: false, source: src };
         if (!parsed.fields.nationality.value) {
@@ -1207,10 +1736,12 @@ async function applyLegacyDigitReaderFallback(original: Buffer, parsed: OcrExtra
         recomputeOverall(parsed);
       }
     } else {
-      parsed.warnings.push(`Template digit reader abstained (${digitRead.gateReason}) — ID number left blank for manual entry.`);
+      parsed.warnings.push(`Template digit reader abstained (${flat.gateReason}) — ID number left blank for manual entry.`);
     }
+    return evidence;
   } catch (err) {
     parsed.warnings.push(`Digit-template second pass failed: ${(err as Error).message}`);
+    return null;
   }
 }
 
@@ -1221,6 +1752,17 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   const started = Date.now();
   const mode = opts.mode === 'accurate' ? 'accurate' : 'fast';
   let original: Buffer = fs.readFileSync(imagePath);
+  // Keep the FULL photo for the template-classification pass (below):
+  // `original` is reassigned to the flattened card by cardDetect, and
+  // the flattened quad is often a text fragment that excludes the
+  // header — the header evidence for classification lives in the
+  // whole photo. `fullPhoto` is a reference to the same buffer, never
+  // mutated (reassignment does not mutate).
+  const fullPhoto: Buffer = original;
+  // Every whole-page text the pipeline produces, for the classifier's
+  // signal pool (first pass + retry candidates + CJK re-run). Free
+  // evidence — these recognitions already ran.
+  const passTexts: string[] = [];
 
   // DoS guard (WP-1): magic bytes FIRST. A non-image must never reach
   // sharp or the Tesseract worker thread — the baseline repro proved a
@@ -1250,6 +1792,18 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let cardDetectInfo = { applied: false, quads: 0, quadAreaFrac: null as number | null, multiCard: false };
   const cardSteps: string[] = ['card-detect:none'];
   const preScanWarnings: string[] = [];
+  // Depth-2 track (2026-12-04): the strip the digit reader needs is
+  // cropped from the ORIGINAL photo, so keep it before the flatten
+  // reassignment below. Geometry for the inverse map: the quad the
+  // warp used, the flattened size before upscale, and the upscaled
+  // size (the strip rect is defined in upscaled card coords).
+  const photoBeforeFlatten = original;
+  let unwarpedStripBuf: Buffer | null = null;
+  let detectedQuad: DetectedQuad | null = null;
+  let flatW0 = 0;
+  let flatH0 = 0;
+  let upW = 0;
+  let upH = 0;
   try {
     const detected = await detectAndFlatten(original);
     cardDetectInfo = {
@@ -1276,6 +1830,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
       const flatMeta = await sharp(flatBuf).metadata();
       const flatLongEdge = Math.max(flatMeta.width || 0, flatMeta.height || 0);
+      flatW0 = flatMeta.width || 0;
+      flatH0 = flatMeta.height || 0;
+      detectedQuad = detected.quad;
       cardSteps[0] = 'card-detect:flattened';
       if (flatLongEdge > 0 && flatLongEdge < targetLongEdge) {
         flatBuf = await sharp(flatBuf)
@@ -1284,6 +1841,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
           .toBuffer();
         cardSteps.push('card-upscaled');
       }
+      const upMeta = await sharp(flatBuf).metadata();
+      upW = upMeta.width || 0;
+      upH = upMeta.height || 0;
       original = flatBuf;
       if (detected.quads.length > 1) {
         preScanWarnings.push(
@@ -1296,12 +1856,28 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     console.log(`[ocr] card detection failed, using whole photo: ${(err as Error).message}`);
   }
 
+  // Depth-2 track: crop the number strip from the ORIGINAL photo (no
+  // perspective warp) — the warped strip blurs glyphs past the digit
+  // reader's MSE gate on tilted photos. Best-effort: any failure here
+  // leaves the flattened strip as the only read (the incumbent
+  // behaviour); the front zone pass records whether a strip was
+  // attempted in the diagnostics, never a number.
+  if (cardDetectInfo.applied && detectedQuad) {
+    try {
+      unwarpedStripBuf = await cropUnwarpedStrip(photoBeforeFlatten, detectedQuad.quad, flatW0, flatH0, upW, upH);
+    } catch (err) {
+      console.log(`[ocr] unwarped strip crop failed, flattened strip only: ${(err as Error).message}`);
+      unwarpedStripBuf = null;
+    }
+  }
+
   const preprocessed = await preprocessImage(original, mode);
   const engineChoice = resolveOcrEngine(opts);
 
   const firstSet = pickLanguageSet({ languageHint: opts.languageHint, mode });
   const setDef = LANGUAGE_SETS[firstSet];
   const first = await recognizeWithEngine(preprocessed.buffer, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
+  passTexts.push(first.text || '');
   // Language/model diagnostics describe the MAIN engine (the first
   // pass): ONNX model files for Paddle, tessdata packs for Tesseract.
   const langDesc = isPaddleEngineName(first.engine)
@@ -1314,6 +1890,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let languageSet: LanguageSetId = firstSet;
   let mrzSecondPassRan = false;
   let mrzBandMethod: 'det' | 'geometric' | null = null;
+  // Digit-strip comparison evidence (depth-2 track): set by the front
+  // zone pass or the legacy fallback; null when neither ran.
+  let digitStrip: ReturnType<typeof digitStripEvidence> | null = null;
   // The buffer the passes actually read. Normally the preprocessed
   // image; replaced by the near-original when the retry wins (below).
   let scanBuffer = preprocessed.buffer;
@@ -1391,6 +1970,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     try {
       const candBuf = await cand.build();
       const candRun = await recognizeWithEngine(candBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
+      passTexts.push(candRun.text || '');
       if (cand.name === 'raw-resize') retry = 'raw-resize';
       retryVariants.push(cand.name);
       const candChars = (candRun.text || '').replace(/\s/g, '').length;
@@ -1420,6 +2000,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (languageSet === 'core' && hasCjk(bestText)) {
     const cjkSet = pickLanguageSet({ languageHint: 'chi_sim', mode });
     const cjk = await recognizeWithEngine(scanBuffer, { languageSet: cjkSet, psm: '11' }, 'main', engineChoice);
+    passTexts.push(cjk.text || '');
     bestText = cjk.text;
     bestConf = cjk.confidence;
     bestWords = cjk.wordConfidences;
@@ -1429,6 +2010,43 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
 
   let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side, templateId: opts.templateId });
   parsed.languageSet = languageSet;
+  // Score-based template classification (depth-2 track 3): when the
+  // text-only anchors found nothing (GENERIC), pool the weak signals
+  // from every whole-page text already produced plus ONE Paddle
+  // recognition pass on the whole photo, and re-parse with the scored
+  // template as a hint. The Paddle pass runs ONLY for GENERIC scans
+  // (~2-5s single-core; 10s worst case on the largest photo) and never
+  // throws — a failure keeps GENERIC. The hint is threaded into the
+  // MRZ-merge and accurate-mode re-parses below so they cannot drop it.
+  let classifiedHint: OcrTemplate | undefined;
+  let templateClassMs: number | null = null;
+  if (parsed.template === 'GENERIC') {
+    try {
+      const classT0 = Date.now();
+      const paddleText = await classifyPhotoText(fullPhoto);
+      const pooled = mergeTemplateSignals(
+        extractTemplateSignals(bestText),
+        ...passTexts.map((t) => extractTemplateSignals(t)),
+        extractTemplateSignals(paddleText)
+      );
+      const scored = scoreTemplate(pooled);
+      templateClassMs = Date.now() - classT0;
+      if (scored.template !== 'GENERIC') {
+        classifiedHint = scored.template as OcrTemplate;
+        const reParsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, {
+          side: opts.side,
+          templateId: opts.templateId,
+          classifiedTemplate: classifiedHint,
+          classificationReasons: scored.reasons
+        });
+        reParsed.languageSet = languageSet;
+        parsed = reParsed;
+        parsed.preprocessingSteps.push(`template-class(score:${scored.template})`);
+      }
+    } catch (err) {
+      console.log(`[ocr] template classification pass failed, kept GENERIC: ${(err as Error).message}`);
+    }
+  }
   if (retryWarning) parsed.warnings.push(retryWarning);
   if (retry === 'raw-resize' && retryChars !== null && retryReason !== null) {
     if (retryKept) {
@@ -1534,7 +2152,12 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
           `${bestText}\n${mrzRun.text}`,
           [...bestWords, ...mrzRun.wordConfidences],
           Math.max(bestConf, mrzRun.confidence),
-          { side: opts.side, templateId: opts.templateId }
+          {
+            side: opts.side,
+            templateId: opts.templateId,
+            classifiedTemplate: classifiedHint,
+            classificationReasons: parsed.templateClassification?.method === 'score' ? parsed.templateClassification.reasons : undefined
+          }
         );
         if (merged.mrz && (merged.mrz.allChecksOk || !parsed.mrz)) {
           merged.languageSet = languageSet;
@@ -1555,7 +2178,12 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     try {
       const accSet = pickLanguageSet({ languageHint: opts.languageHint, mode: 'accurate' });
       const acc = await recognizeWithEngine(scanBuffer, { languageSet: accSet, psm: '6' }, 'main', engineChoice);
-      const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, { side: opts.side, templateId: opts.templateId });
+      const accParsed = parseArabicOrEnglishIdText(acc.text, acc.wordConfidences, acc.confidence, {
+        side: opts.side,
+        templateId: opts.templateId,
+        classifiedTemplate: classifiedHint,
+        classificationReasons: parsed.templateClassification?.method === 'score' ? parsed.templateClassification.reasons : undefined
+      });
       const filled = (r: OcrExtractionResult) =>
         [r.fields.fullName, r.fields.idNumber, r.fields.nationality, r.fields.dateOfBirth, r.fields.expiryDate].filter(
           (f) => f.value
@@ -1586,9 +2214,10 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // fallback runs instead: it only fills an empty ID number.
   if (parsed.template === 'EGY_ID_FRONT') {
     if (opts.dualEngineZones !== false) {
-      await applyFrontZonePass(original, parsed);
+      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf);
+      if (zoneData) digitStrip = digitStripEvidence(zoneData);
     } else if (!parsed.fields.idNumber.value) {
-      await applyLegacyDigitReaderFallback(original, parsed);
+      digitStrip = await applyLegacyDigitReaderFallback(original, parsed, unwarpedStripBuf);
     }
   } else if (parsed.template === 'EGY_ID_BACK' && opts.dualEngineZones !== false) {
     await applyBackZonePass(original, parsed);
@@ -1645,6 +2274,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     retryWinner,
     cardDetect: cardDetectInfo,
     mrzBandMethod,
+    digitStrip: digitStrip ?? undefined,
+    templateClassification: parsed.templateClassification,
+    templateClassMs,
     preprocessedBlank: preprocessedLooksBlank(preprocessed.stats),
     rawTextLen: (parsed.rawText || '').length,
     fieldsFilled,
@@ -1653,9 +2285,11 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   };
   console.log(
     `[ocr] scan done ${parsed.processingMs}ms version=${APP_VERSION} template=${parsed.template} ` +
+      `class=${parsed.templateClassification?.method ?? 'n/a'}:${parsed.templateClassification?.template ?? parsed.template} ` +
       `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
       `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
       `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} ` +
+      `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'})` : 'n/a'} ` +
       `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
       `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
   );
