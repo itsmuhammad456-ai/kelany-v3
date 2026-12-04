@@ -609,6 +609,40 @@ function hasCjk(s: string): boolean {
  * pass when a passport MRZ is present or its validation failed) -> parse.
  * Throws OcrEngineError / PreprocessError — never returns fake text.
  */
+
+/** Fields compared by the retry keep-rule (the 8 diagnostic fields). */
+const RETRY_COMPARE_FIELDS = [
+  'fullName',
+  'fullNameAr',
+  'idNumber',
+  'nationality',
+  'dateOfBirth',
+  'issueDate',
+  'expiryDate',
+  'address'
+] as const;
+
+/**
+ * Retry keep-rule: the retry parse is kept ONLY when it strictly ADDS
+ * fields without dropping any the first pass filled (a strict superset
+ * on the 8 diagnostic fields). Char count and mean confidence must NOT
+ * decide this: fixture 11's retry read MORE chars at HIGHER confidence
+ * (83 vs 56) yet got FEWER fields right (4/6 vs 5/6) — a shared field's
+ * value changed for the worse while staying filled. Even this rule
+ * cannot catch a value changing inside a still-filled field, which is
+ * why the trigger (see runDocumentOcr) is deliberately narrow.
+ * Measured 2026-12-04 on all 15 fixtures + 2 real cards.
+ */
+function retryFillsMoreFields(retryParsed: OcrExtractionResult, firstParsed: OcrExtractionResult): boolean {
+  let extra = 0;
+  for (const k of RETRY_COMPARE_FIELDS) {
+    const retryFilled = Boolean(retryParsed.fields[k].value);
+    const firstFilled = Boolean(firstParsed.fields[k].value);
+    if (firstFilled && !retryFilled) return false;
+    if (retryFilled && !firstFilled) extra++;
+  }
+  return extra > 0;
+}
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
@@ -647,26 +681,62 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let retry: 'none' | 'raw-resize' = 'none';
   let retryChars: number | null = null;
   let retryWarning: string | null = null;
+  let retryKept = false;
+  let retryReason: string | null = null;
 
-  // Empty-first-pass retry: if the full pipeline returns almost no
-  // text, the preprocessed image may be degenerate on this machine
-  // (a blank/white output reads as ~0 chars while the upload looks
-  // perfect). Retry once on the near-original (resize only, no
-  // greyscale/normalise/median/deskew) and keep whichever pass read
-  // more. Runs only on ~empty first passes, so normal scans cost
-  // nothing extra.
+  // Quality-based retry (was: empty-first-pass only, firstChars < 20).
+  // The old char-count trigger never fired on a "read as garbage" card
+  // (163 chars of garbage sails past <20), so a poor first pass was
+  // returned as-is — and in the 10 cases where it did fire it rescued
+  // nothing. The trigger is now quality: almost no text, low overall
+  // confidence, or the name unread on a template that has one. The name
+  // is the one field no later pass can rescue (the digit reader rescues
+  // the ID/DOB, the MRZ pass rescues passport fields). ID backs are
+  // excluded from the confidence rule: their overall confidence is
+  // structurally 0 (no name/ID/DOB on a back), so it carries no signal.
+  // The retry is KEPT only under the strict-superset rule (see
+  // retryFillsMoreFields) — never on char count or confidence, which
+  // fixture 11 proved untrustworthy. Measured 2026-12-04 on all 15
+  // fixtures + 2 real cards: the trigger fires on the rescuable case
+  // (real card 2: name EMPTY -> filled by the retry) and on no
+  // corrupting case; the known misses (degraded fixture 03's expiry,
+  // passports 06/12) are covered downstream by the MRZ pass or stay
+  // for the reviewer.
   const firstChars = (first.text || '').replace(/\s/g, '').length;
-  if (firstChars < 20) {
+  const firstParsed = parseArabicOrEnglishIdText(first.text, first.wordConfidences, first.confidence, {
+    side: opts.side,
+    templateId: opts.templateId
+  });
+  const NAME_EXPECTING: OcrTemplate[] = ['EGY_ID_FRONT', 'GENERIC', 'MARRIAGE_CERT'];
+  const nameMissing =
+    NAME_EXPECTING.includes(firstParsed.template) &&
+    !firstParsed.fields.fullName.value &&
+    !firstParsed.fields.fullNameAr.value;
+  const poorConfidence = firstParsed.template !== 'EGY_ID_BACK' && firstParsed.overallConfidence < 50;
+  retryReason =
+    firstChars < 20
+      ? `almost no text (${firstChars} chars)`
+      : poorConfidence
+        ? `low overall confidence (${firstParsed.overallConfidence})`
+        : nameMissing
+          ? 'name unread'
+          : null;
+  if (retryReason !== null) {
     try {
       const rawBuf = await resizeOnlyImage(original, mode);
       const retryRun = await pool.recognize(rawBuf, { languageSet: firstSet, psm: '11' });
       retry = 'raw-resize';
       retryChars = (retryRun.text || '').replace(/\s/g, '').length;
-      if (retryChars > firstChars) {
+      const retryParsed = parseArabicOrEnglishIdText(retryRun.text, retryRun.wordConfidences, retryRun.confidence, {
+        side: opts.side,
+        templateId: opts.templateId
+      });
+      if (retryFillsMoreFields(retryParsed, firstParsed)) {
         bestText = retryRun.text;
         bestConf = retryRun.confidence;
         bestWords = retryRun.wordConfidences;
         scanBuffer = rawBuf;
+        retryKept = true;
       }
     } catch (err) {
       retryWarning = `Raw-image retry failed: ${(err as Error).message}`;
@@ -687,13 +757,21 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let parsed = parseArabicOrEnglishIdText(bestText, bestWords, bestConf, { side: opts.side, templateId: opts.templateId });
   parsed.languageSet = languageSet;
   if (retryWarning) parsed.warnings.push(retryWarning);
-  if (retry === 'raw-resize' && retryChars !== null) {
-    if (retryChars > firstChars) {
-      parsed.warnings.push(`Preprocessed image read almost nothing (${firstChars} chars) — retried on the near-original image (${retryChars} chars).`);
+  if (retry === 'raw-resize' && retryChars !== null && retryReason !== null) {
+    if (retryKept) {
+      parsed.warnings.push(
+        `First pass was poor quality (${retryReason}) — retried on the near-original image, which filled more fields; kept the retry.`
+      );
       parsed.preprocessingSteps.push('retry(raw-resize)');
-    } else {
+    } else if (firstChars < 20 && retryChars < 20) {
+      // Degenerate case, wording pinned by tests/ocr-diagnostics.test.ts:
+      // both passes read almost nothing, so the image may be blank.
       parsed.warnings.push(
         `Preprocessed image read almost nothing (${firstChars} chars) — retry on the near-original also read almost nothing (${retryChars} chars); the image may be blank or unreadable.`
+      );
+    } else {
+      parsed.warnings.push(
+        `First pass was poor quality (${retryReason}) — retry on the near-original filled no additional fields; kept the first pass.`
       );
     }
   }
@@ -848,7 +926,12 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   }
 
   parsed.processingMs = Date.now() - started;
-  parsed.preprocessingSteps = preprocessed.stepsApplied;
+  // Prepend (don't overwrite): the retry and digit-template markers
+  // pushed onto parsed.preprocessingSteps earlier in this function
+  // ('retry(raw-resize)', 'digit-template-pass') were silently wiped
+  // by the plain assignment here — the steps list never showed them.
+  // Found 2026-12-04 while verifying the quality-based retry.
+  parsed.preprocessingSteps = [...preprocessed.stepsApplied, ...parsed.preprocessingSteps];
   parsed.lowResolutionSource = preprocessed.lowResolution;
   if (mrzSecondPassRan) parsed.preprocessingSteps.push('mrz-crop-pass');
 
