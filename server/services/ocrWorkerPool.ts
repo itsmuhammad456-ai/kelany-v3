@@ -30,7 +30,7 @@ export interface RecognizeOptions {
   languageSet: LanguageSetId;
   /** Override the set's languages (e.g. eng-only for the MRZ crop pass). */
   langs?: string[];
-  psm?: '4' | '6' | '11' | '13';
+  psm?: '4' | '6' | '7' | '8' | '11' | '13';
   whitelist?: string;
   timeoutMs?: number;
 }
