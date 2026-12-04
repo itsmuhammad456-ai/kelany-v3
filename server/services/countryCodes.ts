@@ -23,6 +23,19 @@ export const COUNTRY_CODES: Record<string, { en: string; ar: string }> = {
   TUR: { en: 'Turkish', ar: 'تركي' },
   RUS: { en: 'Russian', ar: 'روسي' },
   UKR: { en: 'Ukrainian', ar: 'أوكراني' },
+  BLR: { en: 'Belarusian', ar: 'بيلاروسي' },
+  MDA: { en: 'Moldovan', ar: 'مولدوفي' },
+  GEO: { en: 'Georgian', ar: 'جورجي' },
+  ARM: { en: 'Armenian', ar: 'أرميني' },
+  AZE: { en: 'Azerbaijani', ar: 'أذربيجاني' },
+  CZE: { en: 'Czech', ar: 'تشيكي' },
+  SVK: { en: 'Slovak', ar: 'سلوفاكي' },
+  HRV: { en: 'Croatian', ar: 'كرواتي' },
+  SRB: { en: 'Serbian', ar: 'صربي' },
+  BIH: { en: 'Bosnian', ar: 'بوسني' },
+  MNE: { en: 'Montenegrin', ar: 'مونتينيغري' },
+  ALB: { en: 'Albanian', ar: 'ألباني' },
+  MKD: { en: 'Macedonian', ar: 'مقدوني' },
   DEU: { en: 'German', ar: 'ألماني' },
   FRA: { en: 'French', ar: 'فرنسي' },
   GBR: { en: 'British', ar: 'بريطاني' },
@@ -68,4 +81,10 @@ export const COUNTRY_CODES: Record<string, { en: string; ar: string }> = {
 export function nationalityName(code: string): string | null {
   const hit = COUNTRY_CODES[code.toUpperCase()];
   return hit ? hit.en : null;
+}
+
+/** Arabic nationality name for a 3-letter code (null when unknown). */
+export function nationalityNameAr(code: string): string | null {
+  const hit = COUNTRY_CODES[code.toUpperCase()];
+  return hit ? hit.ar : null;
 }
