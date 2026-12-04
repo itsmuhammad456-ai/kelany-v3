@@ -1,0 +1,397 @@
+// Egyptian-name dictionary correction for the OCR name field (Kelany v3).
+//
+// The name on an Egyptian national ID card is the highest-priority OCR field
+// (with the 14-digit national number). OCR engines — PaddleOCR (primary for
+// names in the old system) and Tesseract (cross-check) — both make the same
+// class of near-miss errors on Arabic script: dot confusion (ب/ت/ث/ن/ي),
+// shape confusion (س/ش، ص/ض، ج/ح/خ ...) and hamza/alef variants. This module
+// corrects ONLY those near misses, using a dictionary of common Egyptian
+// given + family names (server/assets/egyptian-names.json — generic public
+// names, no real person's data).
+//
+// STRICT RULE (garbage prevention): a badly garbled string is NEVER "fixed"
+// into a different real name. Correction happens only when the closest
+// dictionary entry is a small weighted edit distance away AND uniquely
+// better than every other entry. Anything else comes back unchanged with
+// needsReview: true — a wrong auto-accepted name (e.g. سارة read as سازة
+// and accepted) is worse than an empty field waiting for a human.
+//
+// The module is engine-agnostic: it corrects OCR text from either engine.
+// It is intentionally standalone — ocrService.ts is NOT touched; integration
+// (dual-engine cross-validation + review modal) is a later track.
+
+import fs from 'node:fs';
+
+export interface NameCorrection {
+  /** Canonical dictionary spelling (joined for multi-word names). */
+  corrected: string;
+  /** 0..1 — 1 = exact dictionary match. */
+  confidence: number;
+  /** Weighted edit distance from the OCR text (0.5 per dot/shape confusion). */
+  distance: number;
+}
+
+export interface CorrectedNameField {
+  value: string;
+  confidence: number;
+  source: 'dictionary' | 'ocr';
+  needsReview: boolean;
+}
+
+export interface DictionaryStats {
+  male: number;
+  female: number;
+  family: number;
+  total: number;
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary loading (lazy, cached; degrades to empty on missing/corrupt file)
+// ---------------------------------------------------------------------------
+
+interface RawDictionary {
+  male: string[];
+  female: string[];
+  family: string[];
+}
+
+const DICTIONARY_PATH = new URL('../assets/egyptian-names.json', import.meta.url);
+
+let cachedRaw: RawDictionary | null = null;
+let cachedIndex: Array<{ norm: string; canonical: string }> | null = null;
+
+function loadRawDictionary(): RawDictionary {
+  if (cachedRaw) return cachedRaw;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DICTIONARY_PATH, 'utf8')) as RawDictionary;
+    cachedRaw = {
+      male: Array.isArray(parsed.male) ? parsed.male : [],
+      female: Array.isArray(parsed.female) ? parsed.female : [],
+      family: Array.isArray(parsed.family) ? parsed.family : []
+    };
+  } catch {
+    cachedRaw = { male: [], female: [], family: [] };
+  }
+  return cachedRaw;
+}
+
+/** Normalized lookup index, deduplicated by normalized form (first spelling wins). */
+function dictionaryIndex(): Array<{ norm: string; canonical: string }> {
+  if (cachedIndex) return cachedIndex;
+  const raw = loadRawDictionary();
+  const seen = new Set<string>();
+  const index: Array<{ norm: string; canonical: string }> = [];
+  for (const name of [...raw.male, ...raw.female, ...raw.family]) {
+    const norm = normalizeName(name);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    index.push({ norm, canonical: name.trim() });
+  }
+  cachedIndex = index;
+  return index;
+}
+
+export function getDictionaryStats(): DictionaryStats {
+  const raw = loadRawDictionary();
+  const male = new Set(raw.male).size;
+  const female = new Set(raw.female).size;
+  const family = new Set(raw.family).size;
+  return { male, female, family, total: dictionaryIndex().length };
+}
+
+// ---------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------
+
+const DIACRITICS = /[\u064B-\u0652\u0670\u0640]/g;
+
+/**
+ * Normalize Arabic text for name matching:
+ * strip diacritics + tatweel, unify alef forms (أإآٱ -> ا), teh marbuta
+ * (ة -> ه), alef maksura (ى -> ي), waw/hamza (ؤ -> و) and yeh/hamza (ئ -> ي),
+ * drop anything that is not an Arabic letter or space, collapse whitespace.
+ * The canonical dictionary spelling (with أ/ة/ى) is what gets returned —
+ * normalization is for matching only.
+ */
+export function normalizeName(text: string): string {
+  return text
+    .replace(DIACRITICS, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[^\u0621-\u064A\u066E\u066F\u0671-\u06D3 ]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Weighted edit distance — confusable-letter substitutions cost half
+// ---------------------------------------------------------------------------
+
+/** Letter groups OCR engines (Paddle + Tesseract) routinely confuse. */
+const CONFUSION_GROUPS: string[][] = [
+  ['ب', 'ت', 'ث', 'ن', 'ي'],
+  ['ج', 'ح', 'خ'],
+  ['د', 'ذ'],
+  ['ر', 'ز'],
+  ['س', 'ش'],
+  ['ص', 'ض'],
+  ['ط', 'ظ'],
+  ['ع', 'غ'],
+  ['ف', 'ق'],
+  ['ك', 'ک'],
+  ['ه', 'ة']
+];
+
+function substitutionCost(a: string, b: string): number {
+  if (a === b) return 0;
+  for (const group of CONFUSION_GROUPS) {
+    if (group.includes(a) && group.includes(b)) return 0.5;
+  }
+  return 1;
+}
+
+/** Levenshtein with 0.5-cost confusable substitutions; insert/delete cost 1. */
+export function weightedEditDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array<number>(n + 1);
+  let cur = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + substitutionCost(a[i - 1], b[j - 1])
+      );
+    }
+    [prev, cur] = [cur, prev];
+  }
+  return Math.round(prev[n] * 2) / 2;
+}
+
+/** Largest weighted distance still correctable for a word of this length. */
+function maxCorrectableDistance(wordLength: number): number {
+  if (wordLength <= 2) return 0.5; // one dot confusion at most
+  if (wordLength <= 4) return 1; // e.g. سازة -> سارة (1 substitution)
+  if (wordLength <= 6) return 1.5;
+  return 2;
+}
+
+function round2(x: number): number {
+  return Math.round(x * 100) / 100;
+}
+
+function clamp01(x: number): number {
+  return Math.max(0, Math.min(1, x));
+}
+
+// ---------------------------------------------------------------------------
+// Single-word lookup
+// ---------------------------------------------------------------------------
+
+interface WordMatch {
+  canonical: string;
+  distance: number;
+  /** 1 = exact dictionary match. */
+  confidence: number;
+}
+
+/**
+ * Best dictionary match for ONE normalized word, or null when there is none
+ * close enough or when two different names tie (ambiguous — never guess).
+ * Tries the word as-is and with a leading "ال" stripped (cards write both
+ * حسن and الحسن); the better of the two wins.
+ */
+/** Two spellings of the same name modulo a leading "ال" (سيد/السيد، عزيز/العزيز). */
+function sameNameModuloAl(a: string, b: string): boolean {
+  const strip = (s: string) => (s.startsWith('ال') ? s.slice(2) : s);
+  return strip(a) === strip(b);
+}
+
+function matchWord(word: string): WordMatch | null {
+  const index = dictionaryIndex();
+  if (index.length === 0 || word.length < 2) return null;
+  const variants = [word];
+  if (word.startsWith('ال') && word.length > 4) variants.push(word.slice(2));
+
+  let best: { norm: string; canonical: string; distance: number } | null = null;
+  let secondDistance = Infinity;
+  for (const variant of variants) {
+    const allowed = maxCorrectableDistance(variant.length);
+    for (const entry of index) {
+      // Cheap length pre-filter: even pure insertions/deletions bound the distance.
+      if (Math.abs(entry.norm.length - variant.length) > allowed) continue;
+      const d = weightedEditDistance(variant, entry.norm);
+      if (d > allowed) continue;
+      if (!best || d < best.distance) {
+        // Demote the old best to second place — unless it is the same name
+        // modulo "ال" (e.g. عزيز vs العزيز both matching at distance 0).
+        if (best && !sameNameModuloAl(best.norm, entry.norm)) {
+          secondDistance = Math.min(secondDistance, best.distance);
+        }
+        best = { norm: entry.norm, canonical: entry.canonical, distance: d };
+      } else if (d < secondDistance && !sameNameModuloAl(entry.norm, best.norm)) {
+        secondDistance = d;
+      }
+    }
+  }
+  if (!best) return null;
+  // Ambiguity guard: if another DIFFERENT name is (near-)equally close, refuse.
+  if (secondDistance - best.distance < 0.5) return null;
+  return {
+    canonical: best.canonical,
+    distance: best.distance,
+    confidence: round2(clamp01(1 - best.distance / (word.length + 2)))
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Closest dictionary name for OCR text (one word, or a multi-word full name
+ * corrected word by word). Returns null when the text is too far from every
+ * dictionary entry or ambiguous between two names — the caller must then
+ * send the field to manual review instead of guessing.
+ */
+export function findClosestDictionaryName(ocrText: string): NameCorrection | null {
+  const normalized = normalizeName(ocrText);
+  if (!normalized) return null;
+  const words = normalized.split(' ');
+  const correctedWords: string[] = [];
+  let totalDistance = 0;
+  let minConfidence = 1;
+  for (const word of words) {
+    const match = matchWord(word);
+    if (!match) return null;
+    correctedWords.push(match.canonical);
+    totalDistance += match.distance;
+    minConfidence = Math.min(minConfidence, match.confidence);
+  }
+  const totalLength = words.reduce((sum, w) => sum + w.length, 0);
+  return {
+    corrected: correctedWords.join(' '),
+    confidence:
+      totalDistance === 0 ? 1 : round2(clamp01(Math.min(minConfidence, 1 - totalDistance / (totalLength + 2)))),
+    distance: Math.round(totalDistance * 2) / 2
+  };
+}
+
+/**
+ * Is this text a plausible Egyptian name? Every word must be an exact
+ * dictionary word or within the small correctable distance of exactly one
+ * dictionary word; 1–5 words; no digits or Latin letters mixed in.
+ */
+export function isPlausibleName(text: string): boolean {
+  if (typeof text !== 'string') return false;
+  if (/[0-9٠-٩A-Za-z]/.test(text)) return false;
+  const normalized = normalizeName(text);
+  if (!normalized) return false;
+  const words = normalized.split(' ');
+  if (words.length < 1 || words.length > 5) return false;
+  return words.every((word) => word.length >= 2 && matchWord(word) !== null);
+}
+
+/**
+ * Greedy multi-way split of a glued name token using the dictionary.
+ *
+ * OCR engines (Paddle especially) sometimes return a whole name with
+ * the spaces dropped ("احمدمحمدعلياختبار"). The front parser's
+ * repairArabicName only splits a TWO-way glue; this peels off the
+ * LONGEST dictionary word that is a prefix, repeatedly, until nothing
+ * peels. Guards, all deliberate:
+ * - a token that IS a dictionary word is never split (عبدالله،
+ *   ابراهيم، علياء stay whole);
+ * - a peel is allowed only when the remainder is empty or >= 3
+ *   letters, so a real name is never stranded as a 1-2 letter tail
+ *   (حسني is not split into حسن + ي, علياء is not split into علي + اء);
+ * - the final remainder is kept as-is (it may be a real word the
+ *   dictionary does not contain, e.g. اختبار).
+ * Returns [token] unchanged when nothing splits.
+ */
+export function splitGluedNameWords(token: string): string[] {
+  const normalized = normalizeName(token);
+  if (!normalized || normalized.includes(' ')) return [token];
+  const index = dictionaryIndex();
+  const norms = new Set(index.map((e) => e.norm));
+  if (norms.has(normalized)) return [token];
+  const pieces: string[] = [];
+  let rest = normalized;
+  while (rest.length >= 3) {
+    let best: { norm: string; canonical: string } | null = null;
+    for (const entry of index) {
+      if (entry.norm.length < 3 || entry.norm.length >= rest.length) continue;
+      if (!rest.startsWith(entry.norm)) continue;
+      if (rest.length - entry.norm.length < 3) continue;
+      if (!best || entry.norm.length > best.norm.length) best = entry;
+    }
+    if (!best) break;
+    pieces.push(best.canonical);
+    rest = rest.slice(best.norm.length);
+  }
+  if (rest) pieces.push(rest);
+  return pieces.length > 1 ? pieces : [token];
+}
+
+/**
+ * Correct one OCR name field.
+ *
+ * - Every word exact/near in the dictionary -> corrected canonical value,
+ *   source 'dictionary', needsReview false unless confidence < 0.8 or the
+ *   OCR engine itself was unsure (< 0.5).
+ * - Any word unresolvable, ambiguous, or only weakly matched
+ *   (correction confidence < 0.8) -> the ORIGINAL OCR text back,
+ *   source 'ocr', needsReview true. The value is never replaced by a
+ *   different real name on a weak match.
+ * - Empty input -> empty value, needsReview true.
+ */
+export function correctNameField(ocrText: string, ocrConfidence: number): CorrectedNameField {
+  const conf = typeof ocrConfidence === 'number' && Number.isFinite(ocrConfidence)
+    ? clamp01(ocrConfidence)
+    : 0;
+  const normalized = normalizeName(ocrText ?? '');
+  if (!normalized) {
+    return { value: '', confidence: 0, source: 'ocr', needsReview: true };
+  }
+  const words = normalized.split(' ');
+  const correctedWords: string[] = [];
+  let minWordConfidence = 1;
+  let anyCorrection = false;
+  for (const word of words) {
+    const match = matchWord(word);
+    if (!match) {
+      // Strict rule: do not guess — return the original text for review.
+      return { value: normalized, confidence: conf, source: 'ocr', needsReview: true };
+    }
+    correctedWords.push(match.canonical);
+    if (match.distance > 0) anyCorrection = true;
+    minWordConfidence = Math.min(minWordConfidence, match.confidence);
+  }
+  const exact = !anyCorrection;
+  // Distance-based trust (how close the text is to a real name) and OCR
+  // confidence are separate gates. A WEAK distance match is never presented
+  // as a correction — original text back for review (e.g. هبهبه is 1.5 edits
+  // from بهية, but that guess must never reach the record). A STRONG
+  // distance match with a unsure engine is still shown corrected, but
+  // flagged for review so a human confirms it.
+  if (minWordConfidence < 0.8) {
+    return { value: normalized, confidence: conf, source: 'ocr', needsReview: true };
+  }
+  const confidence = exact
+    ? round2(Math.max(conf, 0.95))
+    : round2(clamp01(Math.min(conf, minWordConfidence)));
+  return {
+    value: correctedWords.join(' '),
+    confidence,
+    source: 'dictionary',
+    needsReview: confidence < 0.8 || conf < 0.5
+  };
+}
