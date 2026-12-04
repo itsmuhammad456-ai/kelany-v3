@@ -13,6 +13,7 @@
 // - Engine failure THROWS OcrEngineError (the route maps it to 502 and
 //   stores no row). Nothing like `OCR_ENGINE_FALLBACK:` is ever stored.
 import fs from 'node:fs';
+import sharp from 'sharp';
 import { parseMrz, detectMrzLines, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
 import {
   extractEgyptianIdFields,
@@ -29,7 +30,9 @@ import {
   looksLikeMarriageCertificate,
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
-import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, PreprocessError } from './ocrPreprocess.ts';
+import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, preprocessMinimal, preprocessedLooksBlank, PreprocessError } from './ocrPreprocess.ts';
+import { detectAndFlatten } from './cardDetect.ts';
+import { locateMrzBand } from './mrzBand.ts';
 import { readIdStrip, digitReadConfidence, dobPrefixFromDob } from './digitReader.ts';
 import { normalizeName } from './nameDictionary.ts';
 import {
@@ -156,6 +159,25 @@ export interface OcrScanDiagnostics {
   firstPassChars: number;
   retry: 'none' | 'raw-resize';
   retryChars: number | null;
+  /**
+   * Preprocessing variant race (structural fix 2026-12-04): which
+   * retry candidates ran, in order, and which one (if any) won under
+   * the strict-superset rule. `retry` keeps its legacy meaning (the
+   * raw-resize retry ran) so the pinned diagnostics tests hold.
+   */
+  retryVariants: string[];
+  retryWinner: 'first' | 'raw-resize' | 'minimal';
+  /**
+   * Card detection (structural fix 2026-12-04): whether the document
+   * rectangle was found and flattened before the pipeline ran, how
+   * many documents were detected, and the largest quad's share of the
+   * frame (null when no quad was found).
+   */
+  cardDetect: { applied: boolean; quads: number; quadAreaFrac: number | null; multiCard: boolean };
+  /** MRZ band method: 'det' (detected strip) or 'geometric' (bottom 35%); null when the MRZ pass never ran. */
+  mrzBandMethod: 'det' | 'geometric' | null;
+  /** The preprocessed image the engine actually saw looked blank (mean/stddev degenerate) — a preprocessing-erasure signal. */
+  preprocessedBlank: boolean;
   rawTextLen: number;
   fieldsFilled: number;
   overallConfidence: number;
@@ -296,6 +318,42 @@ function isRealIsoDate(iso: string): boolean {
   if (!m) return false;
   const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   return dt.getUTCFullYear() === Number(m[1]) && dt.getUTCMonth() === Number(m[2]) - 1 && dt.getUTCDate() === Number(m[3]);
+}
+
+/**
+ * Passport visual-name cross-check (structural fix 2026-12-04): does
+ * the MRZ name agree with the VISIBLE page text? The MRZ name line
+ * carries no check digit, so a misread name passes every MRZ check —
+ * on the real-20 set 9/11 passport names were wrong and UNFLAGGED.
+ * Agreement = the MRZ surname AND at least one given-name token
+ * appear as whole words in the text with the MRZ lines removed
+ * (via detectMrzLines — otherwise the MRZ line itself would "agree"
+ * with itself). The visual text is the whole page text, not a
+ * label-parsed name: passport visual zones are "Surname / Given
+ * names" headers, not "Name:" values, so the generic label loop never
+ * captured them. Token presence (not exact string equality) is the
+ * signal: OCR may split or merge words, and transliteration differs
+ * from the printed form. A false agreement is still possible, which
+ * is why the trust rule ALSO requires all MRZ checks to pass and
+ * confidence >= 90.
+ */
+export function mrzNameAgreesWithVisual(mrz: MrzParseResult, cleanText: string): boolean {
+  const surname = (mrz.surname || '').toUpperCase().replace(/[^A-Z]/g, '');
+  const givens = (mrz.givenNames || '')
+    .toUpperCase()
+    .split(/[^A-Z]+/)
+    .filter((w) => w.length >= 2);
+  if (!surname || givens.length === 0) return false;
+  const mrzLines = new Set(detectMrzLines(cleanText));
+  const visual = cleanText
+    .split('\n')
+    .filter((l) => !mrzLines.has(l.trim()))
+    .join('\n')
+    .toUpperCase();
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasWord = (w: string) => new RegExp(`\\b${escapeRe(w)}\\b`).test(visual);
+  if (!hasWord(surname)) return false;
+  return givens.some((g) => hasWord(g));
 }
 
 export function parseArabicOrEnglishIdText(
@@ -695,6 +753,44 @@ export function parseArabicOrEnglishIdText(
         }
       : {})
   };
+
+  // Passport review flags (structural fix 2026-12-04): on the real-20
+  // set 9/11 passport names were WRONG and UNFLAGGED — the MRZ name
+  // line carries no check digit, so a misread name passes every MRZ
+  // check. A passport name or MRZ number is therefore trusted ONLY
+  // when the MRZ checks all pass AND the visual page text agrees with
+  // the MRZ name (surname + at least one given-name token, MRZ lines
+  // removed first) AND the OCR confidence is >= 90. Otherwise the
+  // field is flagged needsReview + lowConfidence, which engages
+  // requiresHumanReview (below) and the modal's approval block. A
+  // wrong unflagged name is worse than an empty field. The MRZ number
+  // has its own rule below (its own check digit is its validation).
+  if (docType === 'PASSPORT' && fullName) {
+    const mrzOk = Boolean(mrz?.allChecksOk);
+    const visualAgrees = mrz ? mrzNameAgreesWithVisual(mrz, clean) : false;
+    if (!(mrzOk && visualAgrees && nameConf >= 90)) {
+      fields.fullName.needsReview = true;
+      fields.fullName.lowConfidence = true;
+      fields.fullNameAr.needsReview = true;
+      fields.fullNameAr.lowConfidence = true;
+    }
+  }
+  if (mrz && idNumber) {
+    // The number is trusted on ITS OWN check digit alone — a failing
+    // DOB/expiry check must not impeach a number whose own check digit
+    // passes (pinned by the fixture-08 test: the DOB digit was
+    // corrupted, its check failed, but B11223344's own check passed and
+    // the number stays trusted). The composite/all-checks failure still
+    // forces requiresHumanReview for the scan as a whole, so the human
+    // looks — the number field itself is just not marked suspect.
+    // No confidence threshold either: a passing check digit is a
+    // mathematical validation, stronger than the engine's self-reported
+    // confidence (the fixture-08 test runs at avg 85).
+    if (mrz.documentNumber.checkDigitOk !== true) {
+      fields.idNumber.needsReview = true;
+      fields.idNumber.lowConfidence = true;
+    }
+  }
 
   // Overall = mean of the four identity fields, counting a missing field
   // as 0 (the old code dropped failed fields from the average, so a scan
@@ -1124,7 +1220,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   }
   const started = Date.now();
   const mode = opts.mode === 'accurate' ? 'accurate' : 'fast';
-  const original = fs.readFileSync(imagePath);
+  let original: Buffer = fs.readFileSync(imagePath);
 
   // DoS guard (WP-1): magic bytes FIRST. A non-image must never reach
   // sharp or the Tesseract worker thread — the baseline repro proved a
@@ -1136,6 +1232,68 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       'UNSUPPORTED_FILE_TYPE',
       'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
     );
+  }
+
+  // Structural fix 2026-12-04 (real-20 test): the zones were measured
+  // on frame-filling cards, but real phone photos hold a small tilted
+  // card in a big frame — the zones then read the header/address as
+  // the name (Egyptian-front name 0/8). Detect the document rectangle
+  // and flatten it FIRST; every later pass (preprocess, zones, MRZ,
+  // strip) then works on the flattened card. In-memory only: the
+  // stored upload is NOT overwritten (the manual-perspective route
+  // already overwrites the file when the client supplies corners).
+  // Detection failure never fails the scan — the whole photo is used
+  // exactly as before. Multi-card photos scan the LARGEST document
+  // and warn about the rest (the user rescans the others separately);
+  // scanning every card in one request would need a multi-result
+  // response the route does not have.
+  let cardDetectInfo = { applied: false, quads: 0, quadAreaFrac: null as number | null, multiCard: false };
+  const cardSteps: string[] = ['card-detect:none'];
+  const preScanWarnings: string[] = [];
+  try {
+    const detected = await detectAndFlatten(original);
+    cardDetectInfo = {
+      applied: detected.applied,
+      quads: detected.quads.length,
+      quadAreaFrac: detected.quad ? detected.quad.areaFrac : null,
+      multiCard: detected.quads.length > 1
+    };
+    if (detected.applied) {
+      let flatBuf = detected.buffer;
+      // Upscale small crops to the pipeline's working resolution: a
+      // flattened crop is only the document's pixels inside the photo
+      // (225–765px long edge on the real-20 set), and preprocessImage
+      // refuses anything under MIN_LONG_EDGE=800 — 14/20 real scans
+      // 400ed on this before any OCR ran. The floor is about the
+      // UPLOAD's quality (the original photo passes it); the crop must
+      // be enlarged to be read — Tesseract reads ~30px x-height best,
+      // and the pipeline never enlarges (withoutEnlargement), so
+      // enlarge here with lanczos3. Upscaling adds no information, it
+      // only presents the existing pixels at a readable size. The
+      // upscale runs BEFORE `original` is reassigned, so a failure
+      // here falls back to the whole photo (catch below), never to a
+      // small crop that preprocess would reject.
+      const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+      const flatMeta = await sharp(flatBuf).metadata();
+      const flatLongEdge = Math.max(flatMeta.width || 0, flatMeta.height || 0);
+      cardSteps[0] = 'card-detect:flattened';
+      if (flatLongEdge > 0 && flatLongEdge < targetLongEdge) {
+        flatBuf = await sharp(flatBuf)
+          .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
+          .jpeg({ quality: 90 })
+          .toBuffer();
+        cardSteps.push('card-upscaled');
+      }
+      original = flatBuf;
+      if (detected.quads.length > 1) {
+        preScanWarnings.push(
+          `Detected ${detected.quads.length} documents in this photo — scanned the largest; rescan the others separately.`
+        );
+      }
+    }
+  } catch (err) {
+    cardSteps[0] = 'card-detect:error';
+    console.log(`[ocr] card detection failed, using whole photo: ${(err as Error).message}`);
   }
 
   const preprocessed = await preprocessImage(original, mode);
@@ -1155,6 +1313,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let bestWords = first.wordConfidences;
   let languageSet: LanguageSetId = firstSet;
   let mrzSecondPassRan = false;
+  let mrzBandMethod: 'det' | 'geometric' | null = null;
   // The buffer the passes actually read. Normally the preprocessed
   // image; replaced by the near-original when the retry wins (below).
   let scanBuffer = preprocessed.buffer;
@@ -1201,26 +1360,58 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         : nameMissing
           ? 'name unread'
           : null;
-  if (retryReason !== null) {
+  // Preprocessing variant race (structural fix 2026-12-04): the first
+  // pass can be ERASED by preprocessing (0 chars on several real
+  // photos — the near-original retry is what rescued the text).
+  // normalise and median are only kept when they measurably help, so
+  // race the candidates in order [raw-resize, minimal-grey] while the
+  // current best is weak; each is kept only under the strict-superset
+  // rule (retryFillsMoreFields) — never on char count or confidence.
+  // `retry` keeps its legacy meaning (the raw-resize retry ran) so the
+  // pinned diagnostics tests hold; retryVariants/retryWinner record
+  // the race. The minimal variant is EXIF rotate + resize + greyscale
+  // only — no median, no normalise.
+  let bestParsed = firstParsed;
+  let retryWinner: 'first' | 'raw-resize' | 'minimal' = 'first';
+  const retryVariants: string[] = [];
+  const weaknessOf = (p: OcrExtractionResult, chars: number): string | null =>
+    chars < 20
+      ? `almost no text (${chars} chars)`
+      : p.template !== 'EGY_ID_BACK' && p.overallConfidence < 50
+        ? `low overall confidence (${p.overallConfidence})`
+        : NAME_EXPECTING.includes(p.template) && !p.fields.fullName.value && !p.fields.fullNameAr.value
+          ? 'name unread'
+          : null;
+  let currentReason = retryReason;
+  for (const cand of [
+    { name: 'raw-resize' as const, build: () => resizeOnlyImage(original, mode) },
+    { name: 'minimal' as const, build: () => preprocessMinimal(original, mode) }
+  ]) {
+    if (currentReason === null) break;
     try {
-      const rawBuf = await resizeOnlyImage(original, mode);
-      const retryRun = await recognizeWithEngine(rawBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
-      retry = 'raw-resize';
-      retryChars = (retryRun.text || '').replace(/\s/g, '').length;
-      const retryParsed = parseArabicOrEnglishIdText(retryRun.text, retryRun.wordConfidences, retryRun.confidence, {
+      const candBuf = await cand.build();
+      const candRun = await recognizeWithEngine(candBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
+      if (cand.name === 'raw-resize') retry = 'raw-resize';
+      retryVariants.push(cand.name);
+      const candChars = (candRun.text || '').replace(/\s/g, '').length;
+      if (retryChars === null) retryChars = candChars;
+      const candParsed = parseArabicOrEnglishIdText(candRun.text, candRun.wordConfidences, candRun.confidence, {
         side: opts.side,
         templateId: opts.templateId
       });
-      if (retryFillsMoreFields(retryParsed, firstParsed)) {
-        bestText = retryRun.text;
-        bestConf = retryRun.confidence;
-        bestWords = retryRun.wordConfidences;
-        scanBuffer = rawBuf;
+      if (retryFillsMoreFields(candParsed, bestParsed)) {
+        bestText = candRun.text;
+        bestConf = candRun.confidence;
+        bestWords = candRun.wordConfidences;
+        bestParsed = candParsed;
+        scanBuffer = candBuf;
         retryKept = true;
-        mainEngineName = retryRun.engine;
+        retryWinner = cand.name;
+        mainEngineName = candRun.engine;
       }
+      currentReason = weaknessOf(bestParsed, (bestText || '').replace(/\s/g, '').length);
     } catch (err) {
-      retryWarning = `Raw-image retry failed: ${(err as Error).message}`;
+      retryWarning = `${cand.name} retry failed: ${(err as Error).message}`;
     }
   }
 
@@ -1242,9 +1433,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (retry === 'raw-resize' && retryChars !== null && retryReason !== null) {
     if (retryKept) {
       parsed.warnings.push(
-        `First pass was poor quality (${retryReason}) — retried on the near-original image, which filled more fields; kept the retry.`
+        `First pass was poor quality (${retryReason}) — retried on the ${retryWinner === 'minimal' ? 'minimal greyscale' : 'near-original'} image, which filled more fields; kept the retry.`
       );
-      parsed.preprocessingSteps.push('retry(raw-resize)');
+      parsed.preprocessingSteps.push(`retry(${retryWinner})`);
     } else if (firstChars < 20 && retryChars < 20) {
       // Degenerate case, wording pinned by tests/ocr-diagnostics.test.ts:
       // both passes read almost nothing, so the image may be blank.
@@ -1293,7 +1484,22 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     parsed.template !== 'MARRIAGE_CERT';
   if (looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) {
     try {
-      const band = await cropMrzBand(original);
+      // MRZ band detection (structural fix 2026-12-04): on tilted
+      // phone photos the MRZ strip was found in 1/11 only — the
+      // geometric bottom-35% band misses a tilted strip. Detect the
+      // strip from the text boxes first; locateMrzBand falls back to
+      // the geometric band internally and never throws. The input is
+      // the flattened card (or the whole photo when no card was
+      // detected), so the band coordinates are in the right frame.
+      let band: Buffer;
+      try {
+        const located = await locateMrzBand(original);
+        band = located.crop;
+        mrzBandMethod = located.method;
+      } catch {
+        band = await cropMrzBand(original);
+        mrzBandMethod = 'geometric';
+      }
       // The MRZ band always goes to the Tesseract pool (see
       // recognizeWithEngine): the Arabic rec dict has no '<'.
       const mrzRun = await recognizeWithEngine(
@@ -1388,6 +1594,10 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     await applyBackZonePass(original, parsed);
   }
 
+  // Pre-scan warnings (e.g. multi-card) are pushed LAST: the MRZ merge
+  // and the accurate-mode pass can replace `parsed` with a fresh parse,
+  // which would silently drop warnings pushed earlier.
+  if (preScanWarnings.length) parsed.warnings.push(...preScanWarnings);
   parsed.processingMs = Date.now() - started;
   // The engine that produced the final text (the parse function itself
   // hardcodes the Tesseract name for direct unit-test calls).
@@ -1397,7 +1607,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // ('retry(raw-resize)', 'digit-template-pass') were silently wiped
   // by the plain assignment here — the steps list never showed them.
   // Found 2026-12-04 while verifying the quality-based retry.
-  parsed.preprocessingSteps = [...preprocessed.stepsApplied, ...parsed.preprocessingSteps];
+  parsed.preprocessingSteps = [...cardSteps, ...preprocessed.stepsApplied, ...parsed.preprocessingSteps];
   parsed.lowResolutionSource = preprocessed.lowResolution;
   if (mrzSecondPassRan) parsed.preprocessingSteps.push('mrz-crop-pass');
 
@@ -1431,6 +1641,11 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     firstPassChars: firstChars,
     retry,
     retryChars,
+    retryVariants,
+    retryWinner,
+    cardDetect: cardDetectInfo,
+    mrzBandMethod,
+    preprocessedBlank: preprocessedLooksBlank(preprocessed.stats),
     rawTextLen: (parsed.rawText || '').length,
     fieldsFilled,
     overallConfidence: parsed.overallConfidence,
@@ -1440,7 +1655,8 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     `[ocr] scan done ${parsed.processingMs}ms version=${APP_VERSION} template=${parsed.template} ` +
       `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
       `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
-      `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} rawTextLen=${(parsed.rawText || '').length} ` +
+      `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} ` +
+      `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
       `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
   );
   return parsed;
