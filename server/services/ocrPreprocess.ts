@@ -1,9 +1,11 @@
 // Image preprocessing for OCR (sharp-based, server-side only).
-// Pipeline: auto-orient (EXIF) -> deskew -> resize (long edge 1600 fast /
+// Pipeline: auto-orient (EXIF) -> deskew (guarded: only on a clear
+// variance peak, see estimateSkewAngle) -> resize (long edge 1600 fast /
 // 2400 accurate, Lanczos, never upscale a low-res source) -> grayscale ->
-// contrast normalise -> despeckle (median 3x3) -> adaptive threshold
-// (accurate mode) -> white 20px border. Every step is switchable and the
-// applied steps are reported so the team can measure what helps.
+// contrast normalise (LOW-CONTRAST images only, see below) -> despeckle
+// (median 3x3) -> adaptive threshold (accurate mode) -> white 20px
+// border. Every step is switchable and the applied steps are reported
+// so the team can measure what helps.
 // HEIC: sharp (libvips) cannot decode HEIC without extra plugins in this
 // build, so HEIC uploads are rejected with a clear message at the route.
 import sharp from 'sharp';
@@ -39,14 +41,26 @@ export class PreprocessError extends Error {
 
 export const MIN_LONG_EDGE = 800;
 
-/** Estimate text-line skew (degrees, + = lines slope down to the right). */
-function estimateSkewAngle(grey: Buffer, width: number, height: number): number {
+/** Estimate text-line skew (degrees, + = lines slope down to the right).
+ * Returns the full evidence, not just the argmax: the caller must decide
+ * whether the peak is real (see the guard in preprocessImageInner).
+ * On a straight card the curve peaks sharply at 0 deg (ratio 1.00); on a
+ * genuinely skewed card the peak is ~2.5x the 0-deg variance (fixture 03
+ * +3 deg: 2.49, fixture 04 -5 deg: 2.60); on a blank / no-signal image
+ * every variance is 0 and the argmax is arbitrary (00-blank.png peaked
+ * at -5 deg, which used to produce a phantom 5 deg correction). */
+function estimateSkewAngle(
+  grey: Buffer,
+  width: number,
+  height: number
+): { angle: number; peakVariance: number; zeroVariance: number } {
   const darkness = (x: number, y: number): number => {
     if (x < 0 || x >= width || y < 0 || y >= height) return 0;
     return 255 - grey[y * width + x];
   };
   let bestAngle = 0;
   let bestVariance = -1;
+  let zeroVariance = 0;
   for (let deg = -5; deg <= 5; deg += 0.5) {
     const tan = Math.tan((deg * Math.PI) / 180);
     const sums: number[] = [];
@@ -59,12 +73,47 @@ function estimateSkewAngle(grey: Buffer, width: number, height: number): number 
     }
     const mean = sums.reduce((a, b) => a + b, 0) / sums.length;
     const variance = sums.reduce((a, b) => a + (b - mean) * (b - mean), 0) / sums.length;
+    if (deg === 0) zeroVariance = variance;
     if (variance > bestVariance) {
       bestVariance = variance;
       bestAngle = deg;
     }
   }
-  return bestAngle;
+  return { angle: bestAngle, peakVariance: bestVariance, zeroVariance };
+}
+
+/**
+ * Skew guard, calibrated 2026-12-04 on the variance curves of fixtures
+ * 00-06, 13 + the two real cards (see ~/workspace/ocr/skew-curve-probe.mjs):
+ * a straight card peaks at 0 deg (peak/zero = 1.00), a real skew peaks at
+ * 2.49-2.60x, a blank image peaks at 0. A 1.25x prominence requirement
+ * sits far from both sides, and the absolute floor kills the no-signal
+ * case outright (weakest real signal: fixture 03, peak 5.3M).
+ */
+const SKEW_MIN_PEAK_RATIO = 1.25;
+const SKEW_MIN_PEAK_VARIANCE = 10_000;
+
+/**
+ * normalise() is applied ONLY to low-contrast images, decided from the
+ * stddev of the same 600 px grey probe used for the deskew estimate.
+ * Calibrated 2026-12-04 (probe stddev): washed-out photos that NEED the
+ * stretch are 19-22 (fixtures 03, 04 — greyscale alone collapses fixture
+ * 03 from 6/6 fields to 3/6, normalise restores 5/6); healthy cards are
+ * 30-77 (nearest healthy: real card 2 at 30.2). On a healthy card the
+ * golden guilloche background gets stretched into noise and text is
+ * destroyed (real card 2: conf 53 -> 45, garbage chars 134 -> 169).
+ * The >5 floor keeps a near-blank image from having its noise amplified.
+ */
+const NORMALISE_MAX_STDDEV = 25;
+const NORMALISE_MIN_STDDEV = 5;
+
+function greyStddev(grey: Buffer): number {
+  let mean = 0;
+  for (let i = 0; i < grey.length; i++) mean += grey[i];
+  mean /= grey.length;
+  let va = 0;
+  for (let i = 0; i < grey.length; i++) va += (grey[i] - mean) * (grey[i] - mean);
+  return Math.sqrt(va / grey.length);
 }
 
 export async function preprocessImage(input: Buffer, mode: PreprocessMode = 'fast'): Promise<PreprocessResult> {
@@ -105,7 +154,8 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
   const steps: string[] = [];
   const lowResolution = longEdge < 1200;
 
-  // 1. Auto-orient + downscale a grey copy for the deskew estimate.
+  // 1. Auto-orient + downscale a grey copy for the deskew estimate and
+  // the contrast check (one probe image serves both decisions).
   const greySmall = await sharp(input)
     .rotate()
     .resize({ width: 600, withoutEnlargement: true })
@@ -113,8 +163,20 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
     .raw()
     .toBuffer({ resolveWithObject: true });
   const skew = estimateSkewAngle(greySmall.data, greySmall.info.width, greySmall.info.height);
-  const angleCorrected = Math.abs(skew) > 0.5 && Math.abs(skew) <= 10 ? -skew : 0;
+  // Correct ONLY on a clear peak: a straight card's argmax is 0 deg
+  // (ratio 1.00) and a blank image's argmax is noise (peak 0) — both
+  // used to produce phantom corrections up to 5 deg, and rotating a
+  // straight card blurs its text (fixture 01: name + issue/expiry lost
+  // at +5 deg). A real skew peaks at ~2.5x the 0-deg variance.
+  const peakIsClear =
+    skew.peakVariance > SKEW_MIN_PEAK_VARIANCE && skew.peakVariance > skew.zeroVariance * SKEW_MIN_PEAK_RATIO;
+  const angleCorrected =
+    peakIsClear && Math.abs(skew.angle) > 0.5 && Math.abs(skew.angle) <= 10 ? -skew.angle : 0;
   if (angleCorrected !== 0) steps.push(`deskew(${(-angleCorrected).toFixed(1)}deg)`);
+  // normalise() only for low-contrast probe images (see
+  // NORMALISE_MAX_STDDEV): on a healthy card it destroys text.
+  const probeStddev = greyStddev(greySmall.data);
+  const applyNormalise = probeStddev > NORMALISE_MIN_STDDEV && probeStddev < NORMALISE_MAX_STDDEV;
 
   // 2. Main pipeline.
   const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
@@ -128,10 +190,15 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
   if (angleCorrected !== 0) pipeline = pipeline.rotate(angleCorrected, { background: '#ffffff' });
   pipeline = pipeline
     .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
-    .greyscale()
-    .normalise()
-    .median(3);
-  steps.push('grayscale', `resize(long-edge<=${targetLongEdge})`, 'normalise', 'median(3x3)');
+    .greyscale();
+  if (applyNormalise) pipeline = pipeline.normalise();
+  pipeline = pipeline.median(3);
+  steps.push(
+    'grayscale',
+    `resize(long-edge<=${targetLongEdge})`,
+    ...(applyNormalise ? ['normalise'] : [`normalise-skipped(stddev=${probeStddev.toFixed(1)})`]),
+    'median(3x3)'
+  );
   if (mode === 'accurate') {
     pipeline = pipeline.sharpen();
     steps.push('sharpen');
