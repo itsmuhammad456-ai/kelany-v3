@@ -32,6 +32,21 @@ import sharp from 'sharp';
 import { EGYPT_GOVERNORATES, parseEgyptianNationalId } from './egyptianId.ts';
 
 export const DIGIT_READER_VERSION = 'template-v9';
+
+/**
+ * MSE abstention gate (v9). Ablation 2026-12-04 (9 images: 3 synthetic
+ * fixtures + 2 real cards x 3 crops): outcomes are IDENTICAL at every
+ * threshold 0.08–0.20 — the MSE gate is not the binding constraint.
+ * The marginal real card (mean MSE 0.0978–0.1002) is blocked by agree
+ * (11/14) and the unofficial mod-11 checksum, not by MSE, and no MSE
+ * gate up to 0.20 rescues it: with the (wrong) DOB prefix its candidate
+ * is 3 digits off; without a prefix its best candidate is 1 digit off
+ * and only the checksum rejects it. Raising the gate would remove a
+ * safety layer for zero measured gain. Keep 0.10; revisit only with
+ * evidence from raw full-res photos (the screenshot-derived crops used
+ * here are ~4.5x upscales, not production input).
+ */
+export const DIGIT_GATE_MSE = 0.1;
 const BANK_PATH = new URL('../assets/digit-templates/bank-v5.json', import.meta.url);
 const GLYPH_W = 20;
 const GLYPH_H = 28;
@@ -905,6 +920,14 @@ export interface CandidateRecord {
   meanMargin: number;
   checksumOk: boolean;
   variant: BinarizeVariant;
+  /**
+   * Per-digit confidence, 0..1, one per position (see evaluateCandidate):
+   * the margin between the chosen digit's best template MSE and the best
+   * OTHER digit's MSE, divided by 0.05 and clamped. 1 = no competitor
+   * within 0.05; 0 = the beam overruled top-1 or the margin is nil.
+   * Absolute match quality is the record's meanMse, not this value.
+   */
+  digitConfidences?: number[];
 }
 
 export function evaluateCandidate(choices: GlyphChoices, cands: Array<{ num: string; totalMse: number }>, variant: BinarizeVariant): CandidateRecord | null {
@@ -927,6 +950,33 @@ export function evaluateCandidate(choices: GlyphChoices, cands: Array<{ num: str
     const vals = [...byDigit.values()].sort((a, b) => a - b);
     margins.push(vals.length > 1 ? vals[1] - vals[0] : 0);
   }
+  // Per-digit confidence for the BEAM's chosen digit (which may differ
+  // from top-1): margin between the chosen digit's best MSE and the best
+  // other distinct digit's MSE, / 0.05, clamped to [0, 1]. A beam
+  // overrule (chosen digit not top-1) yields a negative margin -> 0.
+  // No competitor at all in the top-5 (all five are the chosen digit)
+  // counts as fully confident on the margin axis.
+  const digitConfidences: number[] = [];
+  for (let i = 0; i < 14; i++) {
+    const byDigit = new Map<string, number>();
+    for (const { digit, mse } of choices[i]) {
+      const wd = normWesternDigit(digit);
+      const prev = byDigit.get(wd);
+      if (prev === undefined || mse < prev) byDigit.set(wd, mse);
+    }
+    const chosenMse = byDigit.get(num[i]);
+    if (chosenMse === undefined) {
+      digitConfidences.push(0);
+      continue;
+    }
+    let otherMse = Infinity;
+    for (const [d, m] of byDigit) {
+      if (d !== num[i] && m < otherMse) otherMse = m;
+    }
+    if (!Number.isFinite(otherMse)) otherMse = chosenMse + 0.05;
+    const conf = (otherMse - chosenMse) / 0.05;
+    digitConfidences.push(conf < 0 ? 0 : conf > 1 ? 1 : conf);
+  }
   return {
     num,
     meanMse,
@@ -935,13 +985,14 @@ export function evaluateCandidate(choices: GlyphChoices, cands: Array<{ num: str
     minMargin: Math.min(...margins),
     meanMargin: margins.reduce((a, b) => a + b, 0) / margins.length,
     checksumOk: unofficialChecksumOk(num),
-    variant
+    variant,
+    digitConfidences
   };
 }
 
-/** Confidence gate (v9): mean MSE <= 0.10, min margin >= 0.002, agree >= 12/14. */
+/** Confidence gate (v9): mean MSE <= DIGIT_GATE_MSE, min margin >= 0.002, agree >= 12/14. */
 export function gateFailReason(rec: CandidateRecord): string {
-  if (rec.meanMse > 0.1) return `mean_mse ${rec.meanMse.toFixed(4)} > 0.10`;
+  if (rec.meanMse > DIGIT_GATE_MSE) return `mean_mse ${rec.meanMse.toFixed(4)} > ${DIGIT_GATE_MSE.toFixed(2)}`;
   if (rec.minMargin < 0.002) return `min_margin ${rec.minMargin.toFixed(4)} < 0.002`;
   if (rec.agree < 12) return `top1/beam agree ${rec.agree}/14 < 12`;
   return '';
@@ -1320,6 +1371,8 @@ export interface DigitReadResult {
   attempts: number;
   skewDeg: number;
   ms: number;
+  /** Per-digit confidence 0..1 (14 values) when a candidate exists, else null. */
+  digitConfidences: number[] | null;
 }
 
 /**
@@ -1362,7 +1415,7 @@ export function decideDigitCandidate(
 export function digitReadConfidence(r: DigitReadResult): number {
   if (!r.number) return 0;
   const agreeTerm = 30 * (r.agree / 14);
-  const mseTerm = 30 * Math.max(0, (0.1 - r.meanMse) / 0.1);
+  const mseTerm = 30 * Math.max(0, (DIGIT_GATE_MSE - r.meanMse) / DIGIT_GATE_MSE);
   const marginTerm = 15 * Math.min(r.minMargin, 0.05) / 0.05;
   const dobTerm = r.dobKnown === 7 ? 15 : r.dobKnown >= 4 ? 7 : 0;
   const cap = !r.dobPrefix ? 45 : r.dobKnown === 7 ? 80 : 65;
@@ -1403,7 +1456,8 @@ export async function readIdStrip(stripBuffer: Buffer): Promise<DigitReadResult>
     gateReason,
     attempts: search.attempts,
     skewDeg: search.skewDeg,
-    ms: Date.now() - t0
+    ms: Date.now() - t0,
+    digitConfidences: rec ? rec.digitConfidences ?? null : null
   };
 }
 
