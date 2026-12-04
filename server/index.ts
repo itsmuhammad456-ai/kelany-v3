@@ -24,6 +24,8 @@ import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
 import { GuestCreditError } from './services/guestCreditService.ts';
 import { InventoryError } from './services/inventoryService.ts';
+import { APP_VERSION } from './version.ts';
+import { describeLangPath } from './services/ocrLanguages.ts';
 
 export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   const db = initDatabase(options?.dbPath);
@@ -36,7 +38,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'Kelany Hotel Management System', time: new Date().toISOString() });
+    res.json({ status: 'ok', service: 'Kelany Hotel Management System', version: APP_VERSION, time: new Date().toISOString() });
   });
 
   app.use('/api', authRouter);
@@ -94,6 +96,14 @@ if (isMainModule) {
   const server = http.createServer(app);
   setupWebSocket(server);
   server.listen(port, () => {
-    console.log(`[Kelany HMS] Server running on http://localhost:${port}`);
+    console.log(`[Kelany HMS] Server running on http://localhost:${port} (version ${APP_VERSION})`);
+    // OCR fingerprint at startup: proves which build is running AND
+    // whether the bundled language packs are present and intact — the
+    // two facts needed when a scan reads 0% on some machine.
+    const coreLangs = describeLangPath(['eng', 'ara'], 'fast');
+    console.log(
+      `[Kelany HMS] OCR langs: ${coreLangs.source} ${coreLangs.langPath ?? '(CDN default)'} ` +
+        `[${coreLangs.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(', ')}]`
+    );
   });
 }
