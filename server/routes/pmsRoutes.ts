@@ -65,6 +65,7 @@ import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { runDocumentOcr, OcrEngineError } from '../services/ocrService.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
+import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
@@ -1413,6 +1414,33 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     return;
   }
 
+  // Perspective correction (crop feature): the client sends the original
+  // photo + 4 relative corner points in `perspective`. The server warps
+  // the card quad to a straight rectangle IN PLACE — the stored file is
+  // the flattened card, so the review image and the OCR engine both see
+  // straight text. A bad quad is a 400 (client validates first); an
+  // unexpected warp failure falls back to the original photo so the scan
+  // is never blocked by the correction step.
+  const rawPerspective = req.body?.perspective;
+  if (typeof rawPerspective === 'string' && rawPerspective.trim()) {
+    try {
+      const warped = await applyPerspectiveToFile(file.path, JSON.parse(rawPerspective));
+      console.log(`[ocr] perspective warp applied: ${warped.width}x${warped.height}`);
+    } catch (err) {
+      if (err instanceof PerspectiveError) {
+        try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+        res.status(400).json({ error: err.code, message: err.message });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+        res.status(400).json({ error: 'INVALID_PERSPECTIVE', message: 'perspective: could not parse the corner points' });
+        return;
+      }
+      console.error('[ocr] perspective warp failed, scanning the original photo:', err);
+    }
+  }
+
   // No rawTextOverride test hook here (removed WP-1): the parser is unit
   // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
   // Engine failure is honest: 502, no DB row, uploaded file deleted.
@@ -1512,7 +1540,12 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     status: 'PENDING_REVIEW',
     requiresHumanReview: extraction.requiresHumanReview,
     extraction,
-    duplicateGuest
+    duplicateGuest,
+    // Per-scan diagnostics (build version, language-data source +
+    // sizes, preprocessed-image stats, per-pass text lengths) — the
+    // receptionist can paste this when a scan reads 0% so the failure
+    // is diagnosed from facts, not guessed.
+    diagnostics: extraction.diagnostics ?? null
   });
 });
 
