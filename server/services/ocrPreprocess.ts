@@ -21,6 +21,12 @@ export interface PreprocessResult {
   angleCorrected: number;
   /** Source long edge < 1200 px: upscaling cannot invent detail — retake. */
   lowResolution: boolean;
+  /** Greyscale stats of the final image (0–255). A healthy card photo
+   *  has mean ~150–230 and stddev ~25–70; a blank/degenerate output
+   *  (mean ~255, stddev ~0) means preprocessing destroyed the image —
+   *  the scan diagnostics log this so a "0% on a perfect photo" can be
+   *  traced to the image the engine actually saw, not the upload. */
+  stats: { mean: number; stddev: number };
 }
 
 export class PreprocessError extends Error {
@@ -154,6 +160,8 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
     .toBuffer();
   steps.push('border(20px)');
   const finalMeta = await sharp(out).metadata();
+  const { channels } = await sharp(out).stats();
+  const ch0 = channels[0] || { mean: 0, stdev: 0 };
 
   return {
     buffer: out,
@@ -163,8 +171,38 @@ async function preprocessImageInner(input: Buffer, mode: PreprocessMode = 'fast'
     originalHeight,
     stepsApplied: steps,
     angleCorrected,
-    lowResolution
+    lowResolution,
+    stats: { mean: Math.round(ch0.mean * 10) / 10, stddev: Math.round(ch0.stdev * 10) / 10 }
   };
+}
+
+/**
+ * Fallback image for the empty-first-pass retry (ocrService): EXIF
+ * auto-orient + resize to the same target long edge, NOTHING else — no
+ * greyscale, no normalise, no median, no deskew. If the full pipeline
+ * ever produces a degenerate image on some machine (a blank/white
+ * output reads as ~0 chars), the retry scans the near-original instead
+ * of returning a 0% result. Cheap (runs only when the first pass
+ * returns almost no text) and strictly additive.
+ */
+export async function resizeOnlyImage(input: Buffer, mode: PreprocessMode = 'fast'): Promise<Buffer> {
+  if (!detectImageFormat(input)) {
+    throw new PreprocessError(
+      'UNSUPPORTED_FILE_TYPE',
+      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    );
+  }
+  try {
+    const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+    return await sharp(input)
+      .rotate()
+      .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
+      .png()
+      .toBuffer();
+  } catch (err) {
+    if (err instanceof PreprocessError) throw err;
+    throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read this image file — it may be corrupt. Please retake the photo.');
+  }
 }
 
 /** Crop the MRZ band (bottom 25% of the image) for a tight second pass. */
