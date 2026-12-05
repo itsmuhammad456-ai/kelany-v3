@@ -3634,8 +3634,176 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
 
 // ===== LAUNDRY =====
 opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {
-  const services = getDb().prepare('SELECT * FROM laundry_services WHERE property_id = ?').all(req.user!.propertyId);
+  const services = getDb()
+    .prepare(
+      `SELECT s.*,
+              (SELECT COUNT(*) FROM laundry_order_items WHERE laundry_service_id = s.id) AS orders_count
+       FROM laundry_services s WHERE s.property_id = ? ORDER BY s.id`
+    )
+    .all(req.user!.propertyId);
   res.json({ services });
+});
+
+// Laundry price list (GAP item 3 — V1 prices tab): create / edit /
+// delete services. A price change only affects NEW orders — existing
+// orders keep the unit_price snapshotted in laundry_order_items at
+// creation, so no folio charge or journal is ever rewritten. Delete is
+// refused while any order references the service (409), so order
+// history never dangles. Price management uses the existing
+// laundry.operate permission (laundry staff / receptionist / manager /
+// admin) — no new permission, no migration.
+function nextLaundryServiceCode(db: ReturnType<typeof getDb>, propertyId: number): string {
+  const rows = db
+    .prepare(`SELECT code FROM laundry_services WHERE property_id = ? AND code LIKE 'LND-CUSTOM-%'`)
+    .all(propertyId) as Array<{ code: string }>;
+  let mx = 0;
+  for (const r of rows) {
+    const n = Number(r.code.slice('LND-CUSTOM-'.length));
+    if (Number.isFinite(n)) mx = Math.max(mx, n);
+  }
+  return `LND-CUSTOM-${mx + 1}`;
+}
+
+function validLaundryMoney(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db): { statusCode?: number; body: { ok?: boolean; serviceId?: number; code?: string; error?: string; message?: string } } => {
+    const pid = req.user!.propertyId;
+    const { code, nameAr, nameEn, price, costEstimate } = req.body || {};
+    const name_ar = typeof nameAr === 'string' ? nameAr.trim() : '';
+    if (!name_ar) throw new Error('Service name (Arabic) is required');
+    if (!validLaundryMoney(price)) throw new Error('Price must be a number >= 0');
+    const cost_estimate = costEstimate === undefined ? 0 : costEstimate;
+    if (!validLaundryMoney(cost_estimate)) throw new Error('Cost estimate must be a number >= 0');
+    const finalCode =
+      typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : nextLaundryServiceCode(db, pid);
+    if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new Error('Service code must be letters, digits and dashes only');
+    const dup = db.prepare('SELECT id FROM laundry_services WHERE property_id = ? AND code = ?').get(pid, finalCode);
+    if (dup) {
+      return { statusCode: 409, body: { error: 'DUPLICATE_CODE', message: `Laundry service code already exists: ${finalCode}` } };
+    }
+    const ins = db
+      .prepare(
+        'INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(pid, finalCode, name_ar, typeof nameEn === 'string' ? nameEn.trim() : '', price, cost_estimate);
+    const serviceId = Number(ins.lastInsertRowid);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'LAUNDRY_SERVICE_CREATED',
+      entityType: 'LAUNDRY_SERVICE',
+      entityId: serviceId,
+      entityLabel: finalCode,
+      messageAr: `تمت إضافة خدمة لاندري «${name_ar}» (${finalCode}) بسعر ${price}`,
+      after: { code: finalCode, name_ar, price, cost_estimate }
+    });
+    return { statusCode: 201, body: { ok: true, serviceId, code: finalCode } };
+  });
+});
+
+opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+    | { id: number; code: string; name_ar: string; name_en: string; price: number; cost_estimate: number }
+    | undefined;
+  if (!svc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    return;
+  }
+  // The code is the stable key printed on old orders — immutable.
+  const { nameAr, nameEn, price, costEstimate } = req.body || {};
+  const updates: string[] = [];
+  const vals: Array<string | number> = [];
+  const after: Record<string, unknown> = {};
+  if (nameAr !== undefined) {
+    const v = typeof nameAr === 'string' ? nameAr.trim() : '';
+    if (!v) {
+      res.status(400).json({ error: 'INVALID_NAME', message: 'Service name (Arabic) is required' });
+      return;
+    }
+    updates.push('name_ar = ?');
+    vals.push(v);
+    after.name_ar = v;
+  }
+  if (nameEn !== undefined) {
+    updates.push('name_en = ?');
+    vals.push(String(nameEn));
+    after.name_en = String(nameEn);
+  }
+  if (price !== undefined) {
+    if (!validLaundryMoney(price)) {
+      res.status(400).json({ error: 'INVALID_PRICE', message: 'Price must be a number >= 0' });
+      return;
+    }
+    updates.push('price = ?');
+    vals.push(price);
+    after.price = price;
+  }
+  if (costEstimate !== undefined) {
+    if (!validLaundryMoney(costEstimate)) {
+      res.status(400).json({ error: 'INVALID_COST', message: 'Cost estimate must be a number >= 0' });
+      return;
+    }
+    updates.push('cost_estimate = ?');
+    vals.push(costEstimate);
+    after.cost_estimate = costEstimate;
+  }
+  if (updates.length === 0) {
+    res.status(400).json({ error: 'NO_CHANGES', message: 'Nothing to update' });
+    return;
+  }
+  db.prepare(`UPDATE laundry_services SET ${updates.join(', ')} WHERE id = ?`).run(...vals, svc.id);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'LAUNDRY_SERVICE_UPDATED',
+    entityType: 'LAUNDRY_SERVICE',
+    entityId: svc.id,
+    entityLabel: svc.code,
+    messageAr: `تم تعديل خدمة اللاندري «${svc.name_ar}» (${svc.code}) — السعر الجديد ${after.price ?? svc.price} (يسري على الطلبات الجديدة فقط)`,
+    before: { name_ar: svc.name_ar, name_en: svc.name_en, price: svc.price, cost_estimate: svc.cost_estimate },
+    after
+  });
+  res.json({ ok: true });
+});
+
+opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+    | { id: number; code: string; name_ar: string; price: number }
+    | undefined;
+  if (!svc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    return;
+  }
+  const used = db.prepare('SELECT COUNT(*) AS n FROM laundry_order_items WHERE laundry_service_id = ?').get(svc.id) as { n: number };
+  if (used.n > 0) {
+    res.status(409).json({
+      error: 'LAUNDRY_SERVICE_IN_USE',
+      message: `Service ${svc.code} is used in ${used.n} order(s) and cannot be deleted — edit its name or price instead`
+    });
+    return;
+  }
+  db.prepare('DELETE FROM laundry_services WHERE id = ?').run(svc.id);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'LAUNDRY_SERVICE_DELETED',
+    entityType: 'LAUNDRY_SERVICE',
+    entityId: svc.id,
+    entityLabel: svc.code,
+    messageAr: `تم حذف خدمة اللاندري «${svc.name_ar}» (${svc.code})`,
+    before: { code: svc.code, name_ar: svc.name_ar, price: svc.price }
+  });
+  res.json({ ok: true });
 });
 
 opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {

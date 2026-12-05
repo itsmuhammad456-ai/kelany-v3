@@ -60,14 +60,24 @@ export { FbPage } from './PosCashierPage';
 const LAUNDRY_STATUS_AR: Record<string, string> = {
   RECEIVED: 'تم الاستلام',
   PROCESSING: 'قيد الغسيل',
-  READY: 'جاهز للتسليم',
+  READY: 'عاد للاستقبال — جاهز',
   DELIVERED: 'تم التسليم',
   CANCELLED: 'ملغي'
 };
+// V1 four-step flow, mapped onto the v3 stage codes: the order is
+// received from a live booking, sent to housekeeping (washing),
+// returns to reception ready, then handed over + collected.
+const LAUNDRY_STAGE_SUB: Record<string, string> = {
+  RECEIVED: 'استلام من حجز جارٍ',
+  PROCESSING: 'أُرسل للهوس كيپنج',
+  READY: 'عاد للاستقبال',
+  DELIVERED: 'تم التسليم والتحصيل'
+};
 const LAUNDRY_NEXT: Record<string, string> = { RECEIVED: 'PROCESSING', PROCESSING: 'READY', READY: 'DELIVERED' };
 const LAUNDRY_STEPS = ['RECEIVED', 'PROCESSING', 'READY', 'DELIVERED'];
+const KANBAN_PER_COL = 3;
 
-type LaundryService = { id: number; name_ar: string; name_en: string; price: number };
+type LaundryService = { id: number; code: string; name_ar: string; name_en: string; price: number; cost_estimate: number; orders_count?: number };
 type LaundryItem = { laundry_service_id: number; item_description: string; quantity: number; unit_price: number; line_total: number };
 type LaundryOrder = {
   id: number; order_number: string; booking_id: number | null; booking_number?: string; room_number?: string;
@@ -89,6 +99,26 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const [bookings, setBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string; financials?: { guestCredit?: { available: number; currency: string } | null } }>>([]);
   const [msg, setMsg] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  // GAP item 3 (V1): tabs (orders / prices), Kanban board per stage,
+  // priority filters + sorting. Overdue = expected date passed while
+  // the order is still in the pipeline (not delivered/cancelled).
+  const [tab, setTab] = useState<'ORDERS' | 'PRICES'>('ORDERS');
+  const [view, setView] = useState<'LIST' | 'KANBAN'>('LIST');
+  const [sortBy, setSortBy] = useState<'NEWEST' | 'EXPECTED' | 'AMOUNT' | 'OVERDUE_FIRST'>('NEWEST');
+  const [overdueOnly, setOverdueOnly] = useState(false);
+  const [kanbanPages, setKanbanPages] = useState<Record<string, number>>({});
+  const [priceModal, setPriceModal] = useState<null | { mode: 'ADD' } | { mode: 'EDIT'; service: LaundryService }>(null);
+  const [priceDelete, setPriceDelete] = useState<null | LaundryService>(null);
+  const [priceNameAr, setPriceNameAr] = useState('');
+  const [priceNameEn, setPriceNameEn] = useState('');
+  const [priceValue, setPriceValue] = useState('');
+  const [priceCost, setPriceCost] = useState('');
+  const todayStr = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  const isOverdue = (o: LaundryOrder) =>
+    o.status !== 'DELIVERED' && o.status !== 'CANCELLED' && o.expected_delivery_date < todayStr;
   const [newModal, setNewModal] = useState(false);
   const [newBookingId, setNewBookingId] = useState(0);
   /** Guest-credit billing (migration 041): when a booking is chosen
@@ -165,11 +195,74 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
     }
   };
 
+  const saveService = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const price = Number(priceValue);
+    const cost = priceCost === '' ? 0 : Number(priceCost);
+    if (!priceNameAr.trim() || !(price >= 0)) return;
+    setMsg('');
+    try {
+      if (priceModal?.mode === 'EDIT') {
+        await apiFetch(`/api/laundry/services/${priceModal.service.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ nameAr: priceNameAr.trim(), nameEn: priceNameEn.trim(), price, costEstimate: cost })
+        });
+        setMsg(`${ar ? 'تم تعديل سعر الخدمة — يسري على الطلبات الجديدة فقط، والطلبات القديمة تحتفظ بسعرها:' : 'Service price updated — applies to new orders only, old orders keep their price:'} ${priceNameAr.trim()}`);
+      } else {
+        const res = await apiFetch<{ code: string }>('/api/laundry/services', {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify({ nameAr: priceNameAr.trim(), nameEn: priceNameEn.trim(), price, costEstimate: cost })
+        });
+        setMsg(`${ar ? 'تمت إضافة خدمة اللاندري:' : 'Laundry service added:'} ${priceNameAr.trim()} (${res.code})`);
+      }
+      setPriceModal(null);
+      load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+
+  const deleteService = async (svc: LaundryService) => {
+    setMsg('');
+    try {
+      await apiFetch(`/api/laundry/services/${svc.id}`, { method: 'DELETE' });
+      setMsg(`${ar ? 'تم حذف خدمة اللاندري:' : 'Laundry service deleted:'} ${svc.name_ar}`);
+      setPriceDelete(null);
+      load();
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
+  };
+
+  const openPriceAdd = () => {
+    setPriceNameAr('');
+    setPriceNameEn('');
+    setPriceValue('');
+    setPriceCost('');
+    setPriceModal({ mode: 'ADD' });
+  };
+
+  const openPriceEdit = (svc: LaundryService) => {
+    setPriceNameAr(svc.name_ar);
+    setPriceNameEn(svc.name_en);
+    setPriceValue(String(svc.price));
+    setPriceCost(String(svc.cost_estimate ?? 0));
+    setPriceModal({ mode: 'EDIT', service: svc });
+  };
+
   const filtered = statusFilter === 'ALL' ? orders : orders.filter((o) => o.status === statusFilter);
+  const visible = overdueOnly ? filtered.filter(isOverdue) : filtered;
+  const sorted = [...visible].sort((a, b) => {
+    if (sortBy === 'EXPECTED') return a.expected_delivery_date.localeCompare(b.expected_delivery_date) || b.id - a.id;
+    if (sortBy === 'AMOUNT') return b.total_amount - a.total_amount;
+    if (sortBy === 'OVERDUE_FIRST') return Number(isOverdue(b)) - Number(isOverdue(a)) || a.expected_delivery_date.localeCompare(b.expected_delivery_date);
+    return b.id - a.id;
+  });
 
   // Group by booking/guest — one block per guest with its totals.
   const groups = new Map<string, { key: string; title: string; sub: string; orders: LaundryOrder[] }>();
-  for (const o of filtered) {
+  for (const o of sorted) {
     const key = o.booking_id ? `bk:${o.booking_id}` : 'direct';
     if (!groups.has(key)) {
       groups.set(key, {
@@ -208,30 +301,164 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
           <Shirt className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'إدارة اللاندري' : 'Laundry Operations'}</h2>
         </div>
-        <button onClick={() => setNewModal(true)} className="px-3 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-1">
-          <Plus className="w-4 h-4" /> {ar ? 'تسجيل طلب لاندري' : 'New Laundry Order'}
-        </button>
+        {tab === 'ORDERS' ? (
+          <button onClick={() => setNewModal(true)} className="px-3 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-1">
+            <Plus className="w-4 h-4" /> {ar ? 'تسجيل طلب لاندري' : 'New Laundry Order'}
+          </button>
+        ) : (
+          <button onClick={openPriceAdd} className="px-3 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-1">
+            <Plus className="w-4 h-4" /> {ar ? 'إضافة خدمة' : 'Add Service'}
+          </button>
+        )}
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">{msg}</div>}
 
-      <div className="flex gap-2 overflow-x-auto pb-1 text-xs font-bold">
-        {['ALL', ...LAUNDRY_STEPS, 'CANCELLED'].map((st) => (
-          <button
-            key={st}
-            onClick={() => setStatusFilter(st)}
-            className={`shrink-0 px-3 py-1.5 rounded-full border ${statusFilter === st ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
-          >
-            {st === 'ALL' ? (ar ? 'الكل' : 'All') : LAUNDRY_STATUS_AR[st]} ({st === 'ALL' ? orders.length : orders.filter((o) => o.status === st).length})
-          </button>
-        ))}
+      {/* Tabs: orders pipeline / price list */}
+      <div className="flex gap-2 text-xs font-bold">
+        <button
+          onClick={() => setTab('ORDERS')}
+          className={`px-3 py-1.5 rounded-full border ${tab === 'ORDERS' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+        >
+          {ar ? 'الطلبات' : 'Orders'} ({orders.length})
+        </button>
+        <button
+          onClick={() => setTab('PRICES')}
+          className={`px-3 py-1.5 rounded-full border ${tab === 'PRICES' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+        >
+          {ar ? 'الأسعار' : 'Prices'} ({services.length})
+        </button>
       </div>
 
-      {groups.size === 0 && (
+      {tab === 'ORDERS' && (
+      <>
+      <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+        <div className="flex gap-2 overflow-x-auto pb-1">
+          {['ALL', ...LAUNDRY_STEPS, 'CANCELLED'].map((st) => (
+            <button
+              key={st}
+              onClick={() => setStatusFilter(st)}
+              className={`shrink-0 px-3 py-1.5 rounded-full border ${statusFilter === st ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {st === 'ALL' ? (ar ? 'الكل' : 'All') : LAUNDRY_STATUS_AR[st]} ({st === 'ALL' ? orders.length : orders.filter((o) => o.status === st).length})
+            </button>
+          ))}
+        </div>
+        <div className="ms-auto flex items-center gap-2">
+          <div className="flex rounded-lg border overflow-hidden">
+            <button
+              onClick={() => setView('LIST')}
+              className={`px-2.5 py-1.5 ${view === 'LIST' ? 'bg-amber-500 text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'قائمة' : 'List'}
+            </button>
+            <button
+              onClick={() => setView('KANBAN')}
+              className={`px-2.5 py-1.5 ${view === 'KANBAN' ? 'bg-amber-500 text-slate-950' : 'bg-white dark:bg-slate-900'}`}
+            >
+              {ar ? 'لوحة المراحل' : 'Kanban'}
+            </button>
+          </div>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+            className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800"
+            title={ar ? 'ترتيب' : 'Sort'}
+          >
+            <option value="NEWEST">{ar ? 'الأحدث' : 'Newest'}</option>
+            <option value="EXPECTED">{ar ? 'الأقرب للتسليم' : 'Earliest delivery'}</option>
+            <option value="AMOUNT">{ar ? 'الأكبر مبلغًا' : 'Largest amount'}</option>
+            <option value="OVERDUE_FIRST">{ar ? 'المتأخر أولًا' : 'Overdue first'}</option>
+          </select>
+          <button
+            onClick={() => setOverdueOnly((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-lg border ${overdueOnly ? 'bg-red-600 text-white border-red-600' : 'bg-white dark:bg-slate-900 text-red-600'}`}
+          >
+            {ar ? 'المتأخر فقط' : 'Overdue only'} ({orders.filter(isOverdue).length})
+          </button>
+        </div>
+      </div>
+      </>
+      )}
+
+      {tab === 'ORDERS' && (
+      <>
+      {sorted.length === 0 && (
         <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">
           {ar ? 'لا توجد طلبات لاندري مطابقة' : 'No matching laundry orders'}
         </div>
       )}
 
+      {view === 'KANBAN' ? (
+        <div className="flex-1 min-h-0 grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {LAUNDRY_STEPS.map((st) => {
+            const colOrders = sorted.filter((o) => o.status === st);
+            const totalPages = Math.max(1, Math.ceil(colOrders.length / KANBAN_PER_COL));
+            const colPage = Math.min(kanbanPages[st] || 1, totalPages);
+            const pageOrders = colOrders.slice((colPage - 1) * KANBAN_PER_COL, colPage * KANBAN_PER_COL);
+            return (
+              <div key={st} className="bg-slate-50 dark:bg-slate-800/50 rounded-xl border p-2.5 flex flex-col gap-2 min-h-0">
+                <div className="flex items-start justify-between gap-1">
+                  <div>
+                    <div className="font-extrabold text-[13px]">{LAUNDRY_STATUS_AR[st]}</div>
+                    <div className="text-[11px] text-slate-500">{LAUNDRY_STAGE_SUB[st]}</div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-extrabold">{colOrders.length}</span>
+                </div>
+                {pageOrders.map((o) => {
+                  const next = LAUNDRY_NEXT[o.status];
+                  const pieces = o.items.reduce((a, it) => a + it.quantity, 0);
+                  return (
+                    <div key={o.id} className="bg-white dark:bg-slate-900 rounded-xl border p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-extrabold">{o.order_number}</span>
+                        <span className="font-extrabold">{fmtMoney(o.total_amount, cur)}</span>
+                      </div>
+                      <div className="text-slate-500">
+                        {o.booking_id ? `${o.booking_number || ''} — ${o.guest_name_ar || ''}` : ar ? 'عميل مباشر' : 'Walk-in'}
+                        {o.room_number ? ` • ${ar ? 'غرفة' : 'Room'} ${o.room_number}` : ''}
+                      </div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span>{ar ? 'القطع:' : 'Pieces:'} {pieces}</span>
+                        <span className={isOverdue(o) ? 'text-red-600 font-extrabold' : 'text-slate-500'}>
+                          {isOverdue(o) ? (ar ? 'متأخر — ' : 'Overdue — ') : ''}{ar ? 'التسليم:' : 'Due:'} {o.expected_delivery_date}
+                        </span>
+                      </div>
+                      {next && (
+                        <button
+                          onClick={() => setStepModal({ order: o, next })}
+                          className="w-full px-2 py-1.5 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" /> {ar ? `نقل إلى: ${LAUNDRY_STATUS_AR[next]}` : `Move to: ${LAUNDRY_STATUS_AR[next]}`}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {colOrders.length === 0 && <div className="text-slate-400 text-center py-3">{ar ? 'لا طلبات' : 'No orders'}</div>}
+                {totalPages > 1 && (
+                  <div className="mt-auto flex items-center justify-between text-[11px] font-bold">
+                    <button
+                      disabled={colPage <= 1}
+                      onClick={() => setKanbanPages((p) => ({ ...p, [st]: colPage - 1 }))}
+                      className="px-2 py-1 rounded-lg border disabled:opacity-40"
+                    >
+                      ‹
+                    </button>
+                    <span>{colPage} / {totalPages}</span>
+                    <button
+                      disabled={colPage >= totalPages}
+                      onClick={() => setKanbanPages((p) => ({ ...p, [st]: colPage + 1 }))}
+                      className="px-2 py-1 rounded-lg border disabled:opacity-40"
+                    >
+                      ›
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
       <div className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto lg:overflow-hidden flex flex-col gap-3">
       {pageGroups.map((g) => {
         const pieces = g.orders.reduce((s, o) => s + o.items.reduce((a, it) => a + it.quantity, 0), 0);
@@ -261,6 +488,11 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
                       <span className="ms-2 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
                         {LAUNDRY_STATUS_AR[o.status] || o.status}
                       </span>
+                      {isOverdue(o) && (
+                        <span className="ms-2 px-2 py-0.5 rounded-full bg-red-600 text-white font-bold">
+                          {ar ? 'متأخر' : 'Overdue'}
+                        </span>
+                      )}
                       <span className="ms-2 font-normal text-slate-500">
                         {o.billing_mode === 'ROOM_CHARGE'
                           ? ar ? '• على حساب النزيل (أُضيف للفوليو عند الإنشاء)' : '• Room charge (posted to folio at creation)'
@@ -339,6 +571,58 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
 
       <Pagination page={laundryPager.page} totalPages={laundryPager.totalPages} onPage={laundryPager.setPage} total={groupList.length} perPage={laundryPerPage} lang={lang} />
       </div>
+      )}
+      </>
+      )}
+
+      {tab === 'PRICES' && (
+      <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden flex flex-col gap-3">
+        <p className="text-[11px] text-slate-500 leading-relaxed">
+          {ar
+            ? 'أسعار القطعة لكل خدمة — تغيير السعر يسري على الطلبات الجديدة فقط، والطلبات القديمة تحتفظ بالسعر الذي أُنشئت به. لا يمكن حذف خدمة مستخدمة في طلبات سابقة.'
+            : 'Per-piece price per service — a price change applies to new orders only; old orders keep the price they were created with. A service used in past orders cannot be deleted.'}
+        </p>
+        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-800">
+              <tr>
+                <th className="p-2.5 text-start">{ar ? 'الكود' : 'Code'}</th>
+                <th className="p-2.5 text-start">{ar ? 'الخدمة' : 'Service'}</th>
+                <th className="p-2.5 text-end">{ar ? 'السعر / قطعة' : 'Price / piece'}</th>
+                <th className="p-2.5 text-end">{ar ? 'التكلفة التقديرية' : 'Est. cost'}</th>
+                <th className="p-2.5 text-center">{ar ? 'مستخدم في' : 'Used in'}</th>
+                <th className="p-2.5 text-center">{ar ? 'إجراءات' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {services.map((s) => (
+                <tr key={s.id}>
+                  <td className="p-2.5 font-mono font-bold">{s.code}</td>
+                  <td className="p-2.5 font-semibold">
+                    {s.name_ar}
+                    <span className="block text-slate-500 font-normal">{s.name_en}</span>
+                  </td>
+                  <td className="p-2.5 text-end font-bold">{fmtMoney(s.price, cur)}</td>
+                  <td className="p-2.5 text-end">{fmtMoney(s.cost_estimate ?? 0, cur)}</td>
+                  <td className="p-2.5 text-center">{s.orders_count ?? 0} {ar ? 'طلب' : 'orders'}</td>
+                  <td className="p-2.5 text-center whitespace-nowrap">
+                    <button onClick={() => openPriceEdit(s)} className="px-2 py-1 rounded-lg border font-bold">{ar ? 'تعديل' : 'Edit'}</button>{' '}
+                    <button
+                      onClick={() => setPriceDelete(s)}
+                      disabled={(s.orders_count ?? 0) > 0}
+                      title={(s.orders_count ?? 0) > 0 ? (ar ? 'خدمة مستخدمة في طلبات — لا يمكن حذفها' : 'Used in orders — cannot be deleted') : ''}
+                      className="px-2 py-1 rounded-lg border font-bold text-red-600 disabled:opacity-40"
+                    >
+                      {ar ? 'حذف' : 'Delete'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      )}
 
       {/* New laundry order — popup modal, multiple service rows */}
       {newModal && (
@@ -448,6 +732,60 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
               {ar ? 'تأكيد الإلغاء' : 'Confirm Cancel'}
             </button>
             <button onClick={() => setCancelModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
+          </div>
+        </PopupModal>
+      )}
+
+      {/* Add / edit laundry service price — popup modal */}
+      {priceModal && (
+        <PopupModal
+          title={priceModal.mode === 'EDIT' ? `${ar ? 'تعديل خدمة:' : 'Edit service:'} ${priceModal.service.name_ar}` : ar ? 'إضافة خدمة لاندري' : 'Add Laundry Service'}
+          onClose={() => setPriceModal(null)}
+        >
+          <form onSubmit={saveService} className="space-y-3">
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'الاسم (عربي)' : 'Name (Arabic)'} *</span>
+              <input value={priceNameAr} onChange={(e) => setPriceNameAr(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" required />
+            </label>
+            <label className="block">
+              <span className="font-bold block mb-1">{ar ? 'الاسم (إنجليزي)' : 'Name (English)'}</span>
+              <input value={priceNameEn} onChange={(e) => setPriceNameEn(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" />
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="font-bold block mb-1">{ar ? 'السعر / قطعة' : 'Price / piece'} *</span>
+                <input type="number" min="0" step="0.01" value={priceValue} onChange={(e) => setPriceValue(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" required />
+              </label>
+              <label className="block">
+                <span className="font-bold block mb-1">{ar ? 'التكلفة التقديرية' : 'Est. cost'}</span>
+                <input type="number" min="0" step="0.01" value={priceCost} onChange={(e) => setPriceCost(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800" />
+              </label>
+            </div>
+            <p className="text-slate-500 leading-relaxed">
+              {ar
+                ? 'تغيير السعر يسري على الطلبات الجديدة فقط — الطلبات القديمة تحتفظ بسعر القطعة الذي أُنشئت به، فلا يتغير أي فوليو أو قيد.'
+                : 'A price change applies to new orders only — old orders keep the per-piece price they were created with, so no folio or journal changes.'}
+            </p>
+            <div className="flex gap-2">
+              <button className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'حفظ' : 'Save'}</button>
+              <button type="button" onClick={() => setPriceModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+            </div>
+          </form>
+        </PopupModal>
+      )}
+
+      {/* Confirm delete laundry service */}
+      {priceDelete && (
+        <PopupModal title={ar ? 'حذف خدمة اللاندري' : 'Delete Laundry Service'} onClose={() => setPriceDelete(null)}>
+          <div>{priceDelete.name_ar} ({priceDelete.code}) — {fmtMoney(priceDelete.price, cur)}</div>
+          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+            {ar ? 'سيتم حذف الخدمة نهائيًا من قائمة الأسعار. الخدمات المستخدمة في طلبات سابقة محمية ولا تصل إلى هنا أصلًا.' : 'The service will be removed from the price list permanently. Services used in past orders are protected and never reach this step.'}
+          </p>
+          <div className="flex gap-2">
+            <button onClick={() => deleteService(priceDelete)} className="flex-1 py-2 rounded-lg bg-red-600 text-white font-bold">
+              {ar ? 'تأكيد الحذف' : 'Confirm Delete'}
+            </button>
+            <button onClick={() => setPriceDelete(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
           </div>
         </PopupModal>
       )}
