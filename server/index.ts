@@ -13,6 +13,7 @@ import { hrRouter } from './routes/hrRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
 import { guestCreditRouter } from './routes/guestCreditRoutes.ts';
+import { profitDistributionRouter } from './routes/profitDistributionRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
 import { expenseRouter } from './routes/expenseRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
@@ -23,6 +24,7 @@ import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
 import { GuestCreditError } from './services/guestCreditService.ts';
+import { ProfitDistributionError } from './services/profitDistributionService.ts';
 import { InventoryError } from './services/inventoryService.ts';
 import { APP_VERSION } from './version.ts';
 import { describeLangPath } from './services/ocrLanguages.ts';
@@ -52,6 +54,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   app.use('/api', pmsRouter);
   app.use('/api', financeRouter);
   app.use('/api', guestCreditRouter);
+  app.use('/api', profitDistributionRouter);
   app.use('/api', expenseRouter);
   app.use('/api', channelRouter);
   app.use('/api', containerAdminRouter);
@@ -75,6 +78,7 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
       err instanceof ApprovalError ||
       err instanceof AccountingError ||
       err instanceof GuestCreditError ||
+      err instanceof ProfitDistributionError ||
       err instanceof InventoryError
     ) {
       res.status(err.statusCode).json({ error: err.code, message: err.message });

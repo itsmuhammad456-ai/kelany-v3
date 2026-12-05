@@ -38,7 +38,8 @@ import {
   KeyRound,
   HandCoins,
   Smartphone,
-  ClipboardList
+  ClipboardList,
+  PieChart
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -85,6 +86,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   guests: Users,
   ocr: ScanText,
   approvals: CheckCircle2,
+  profit_distribution: PieChart,
   fb: UtensilsCrossed,
   laundry: Shirt,
   tours: Compass,

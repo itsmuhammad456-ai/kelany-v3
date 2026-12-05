@@ -3365,6 +3365,24 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
     const why = String(reason || '').trim();
     if (!who) throw new AccountingError('VALIDATION_ERROR', 'اسم المستلم (المالك) مطلوب لسحب الأرباح');
     if (why.length < 3) throw new AccountingError('REASON_REQUIRED', 'سبب سحب الأرباح مطلوب (3 أحرف على الأقل)');
+    // Migration 043 (§10.2): a REGISTERED partner must never withdraw
+    // through the old 3201 path (no approval, no cap) — that would
+    // bypass every control of the profit-distribution scheme. Match
+    // is by name (Arabic or English, case-insensitive); the 3201 path
+    // stays open only for a non-partner owner.
+    const partnerMatch = db
+      .prepare(
+        `SELECT id, name_ar FROM partners
+         WHERE property_id = ? AND (LOWER(TRIM(name_ar)) = LOWER(TRIM(?)) OR (name_en <> '' AND LOWER(TRIM(name_en)) = LOWER(TRIM(?)))) LIMIT 1`
+      )
+      .get(pid, who, who) as { id: number; name_ar: string } | undefined;
+    if (partnerMatch) {
+      throw new AccountingError(
+        'USE_PARTNER_WITHDRAWAL',
+        `«${partnerMatch.name_ar}» شريك مسجَّل في مخطط توزيع الأرباح — سحب الشريك يتم من صفحة «توزيع الأرباح» فقط (مستحق معتمد + اعتماد مدير)، وليس من مسار سحب الأرباح المباشر`,
+        409
+      );
+    }
     const drawingsId = getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
     const je = postJournalEntry(db, {
       propertyId: pid,

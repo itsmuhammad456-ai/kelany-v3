@@ -13,6 +13,7 @@ import { RoomsPage } from './pages/RoomsPage';
 import { GuestsPage } from './pages/GuestsPage';
 import { OcrPage } from './pages/OcrPage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
+import { ProfitDistributionPage } from './pages/ProfitDistributionPage';
 import { AccountingPage } from './pages/AccountingPage';
 import { CashPage } from './pages/CashPage';
 import { ExpensesPage } from './pages/ExpensesPage';
@@ -51,7 +52,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -87,6 +88,7 @@ export default function App() {
     guests: ['guests.view'],
     ocr: ['ocr.scan'],
     approvals: ['approvals.view'],
+    profit_distribution: ['profit_distribution.manage'],
     fb: ['fb.view'],
     laundry: ['laundry.view'],
     tours: ['tours.view'],
@@ -359,6 +361,7 @@ export default function App() {
       {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={refreshSignal} />}

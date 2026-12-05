@@ -79,6 +79,18 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
   const [data, setData] = useState<EffectiveSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Partners & profit shares (migration 043): managed from the finance
+  // tab; the distribution page itself also manages them. The share sum
+  // is enforced at distribution creation, not here, so the first
+  // partner can always be added.
+  const canManagePartners = user.permissions?.includes('profit_distribution.manage');
+  const [partners, setPartners] = useState<Array<{ id: number; name_ar: string; name_en: string | null; share_percent: number; is_active: number }>>([]);
+  const loadPartners = () => {
+    apiFetch<{ partners: Array<{ id: number; name_ar: string; name_en: string | null; share_percent: number; is_active: number }> }>('/api/profit-distributions/partners')
+      .then((r) => setPartners(r.partners || []))
+      .catch(() => setPartners([]));
+  };
+  useEffect(() => { if (canManagePartners) loadPartners(); }, [refreshSignal]);
   const [tab, setTab] = useState<string>('hotel');
   const [modal, setModal] = useState<string | null>(null);
   const [form, setForm] = useState<Record<string, unknown>>({});
@@ -361,6 +373,25 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           <p className="text-[11px] text-slate-500 mb-1">{ar ? 'المصروفات بالعملة الأساسية فقط، وتُعتمد كسند صرف في مركز الموافقات. الحدان اختياريان — 0 تعني بدون حد. والسبب المكتوب لعدم وجود إيصال مطلوب دائمًا عند عدم إرفاق إيصال.' : 'Expenses are in base currency only and are confirmed as payment vouchers in the Approvals Center. Both limits are optional — 0 means no limit. The written no-receipt reason is always required when no receipt is attached.'}</p>
           {row(ar ? 'حد الإيصال الإجباري' : 'Receipt threshold', Number(s.expense_receipt_threshold ?? 0) > 0 ? `${Number(s.expense_receipt_threshold).toLocaleString('en-US')} ${data.fxPolicy.baseCurrency}` : (ar ? 'بدون حد' : 'No limit'))}
           {row(ar ? 'حد مصروف الريسبشن الواحد' : 'Receptionist expense cap', Number(s.expense_receptionist_cap ?? 0) > 0 ? `${Number(s.expense_receptionist_cap).toLocaleString('en-US')} ${data.fxPolicy.baseCurrency}` : (ar ? 'بدون حد' : 'No limit'))}
+          <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'الشركاء ونسب الأرباح' : 'Partners & profit shares'}</h3>
+          <p className="text-[11px] text-slate-500 mb-1">{ar ? 'نسب توزيع الأرباح — مجموع نسب الشركاء النشطين يجب أن يكون 100% تمامًا قبل أي توزيع. تغيير نسبة لا يغيّر توزيعات سابقة (تُحفظ لقطة النسبة في كل توزيع).' : 'Profit distribution shares — active partners’ shares must add to exactly 100% before any distribution. Changing a share never rewrites a past distribution (each one keeps its snapshot).'}</p>
+          <div className="space-y-2">
+            {partners.length === 0 && <p className="text-xs text-slate-500">{ar ? 'لا يوجد شركاء بعد — أضف الشركاء ونسبهم هنا أو من صفحة توزيع الأرباح.' : 'No partners yet — add partners and their shares here or from the Profit Distribution page.'}</p>}
+            {partners.map((pt) => (
+              <div key={pt.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold">{ar ? pt.name_ar : (pt.name_en || pt.name_ar)} {pt.is_active ? '' : (ar ? ' — متوقف' : ' — inactive')}</div>
+                  <div className="text-slate-500">{ar ? `النسبة: ${pt.share_percent}%` : `Share: ${pt.share_percent}%`}</div>
+                </div>
+                {canManagePartners && <button onClick={() => { setForm({ partnerId: pt.id, name_ar: pt.name_ar, name_en: pt.name_en || '', share_percent: pt.share_percent, is_active: pt.is_active === 1 }); setModal('partner'); }} className="btn-secondary !py-1 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button>}
+              </div>
+            ))}
+            <div className="text-xs font-bold">
+              {ar ? `المجموع النشط: ${partners.filter((p) => p.is_active === 1).reduce((s, p) => s + Number(p.share_percent || 0), 0).toFixed(2)}%` : `Active total: ${partners.filter((p) => p.is_active === 1).reduce((s, p) => s + Number(p.share_percent || 0), 0).toFixed(2)}%`}
+              {Math.abs(partners.filter((p) => p.is_active === 1).reduce((s, p) => s + Number(p.share_percent || 0), 0) - 100) > 0.001 && <span className="text-rose-600"> {ar ? '— ليس 100%، لا يمكن توزيع الأرباح حتى يُصحَّح.' : '— not 100%, profit distribution is blocked until fixed.'}</span>}
+            </div>
+            {canManagePartners && <button onClick={() => { setForm({ partnerId: 0, name_ar: '', name_en: '', share_percent: 0, is_active: true }); setModal('partner'); }} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'إضافة شريك' : 'Add partner'}</button>}
+          </div>
         </div>
       )}
 
@@ -631,6 +662,38 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
             <div className="flex justify-end gap-2 mt-5">
               <button onClick={() => setModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button onClick={() => saveRule(Number(form.ruleId), { min_amount: Number(form.min_amount ?? 0), required_levels: Number(form.required_levels ?? 1), approver_role_code: String(form.approver_role_code ?? ''), is_active: form.is_active ? 1 : 0 })} disabled={saving} className="btn-primary">{ar ? 'حفظ القاعدة' : 'Save rule'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== Partner popup (migration 043) ===== */}
+      {modal === 'partner' && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setModal(null)}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3"><h3 className="font-extrabold">{Number(form.partnerId) > 0 ? (ar ? 'تعديل شريك' : 'Edit partner') : (ar ? 'إضافة شريك' : 'Add partner')}</h3><button onClick={() => setModal(null)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button></div>
+            <div className="space-y-3">
+              {field(ar ? 'اسم الشريك (عربي)' : 'Partner name (Arabic)', <input className={inputCls} value={String(form.name_ar ?? '')} onChange={(e) => set('name_ar', e.target.value)} />)}
+              {field(ar ? 'اسم الشريك (إنجليزي)' : 'Partner name (English)', <input className={inputCls} value={String(form.name_en ?? '')} onChange={(e) => set('name_en', e.target.value)} />)}
+              {field(ar ? 'نسبة الأرباح %' : 'Profit share %', <input type="number" min={0} max={100} step={0.01} className={inputCls} value={Number(form.share_percent ?? 0)} onChange={(e) => set('share_percent', Number(e.target.value))} />)}
+              {checkField(ar ? 'شريك نشط' : 'Active partner', ar ? 'الشريك المتوقف لا يدخل في مجموع النسب ولا في التوزيعات الجديدة.' : 'An inactive partner is excluded from the share sum and from new distributions.', 'is_active')}
+            </div>
+            <div className="flex justify-end gap-2 mt-5">
+              <button onClick={() => setModal(null)} className="btn-secondary">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    const body = { name_ar: String(form.name_ar || '').trim(), name_en: String(form.name_en || '').trim() || null, share_percent: Number(form.share_percent ?? 0), is_active: form.is_active ? 1 : 0 };
+                    if (Number(form.partnerId) > 0) await apiFetch(`/api/profit-distributions/partners/${Number(form.partnerId)}`, { method: 'PUT', body: JSON.stringify(body) });
+                    else await apiFetch('/api/profit-distributions/partners', { method: 'POST', body: JSON.stringify(body) });
+                    setModal(null);
+                    loadPartners();
+                  } catch (e) { setError((e as Error).message); } finally { setSaving(false); }
+                }}
+                disabled={saving || !String(form.name_ar || '').trim()}
+                className="btn-primary"
+              >{ar ? 'حفظ الشريك' : 'Save partner'}</button>
             </div>
           </div>
         </div>

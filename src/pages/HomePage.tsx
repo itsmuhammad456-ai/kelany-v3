@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -77,6 +77,7 @@ export const HomePage: React.FC<{
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
   const [containersCount, setContainersCount] = useState<{ total: number; shared: number } | null>(null);
   const [channelSummary, setChannelSummary] = useState<{ openConflicts: number; receivable: { total: number } } | null>(null);
+  const [partnerPayable, setPartnerPayable] = useState<number | null>(null);
   const [offlineOpen, setOfflineOpen] = useState(false);
   // Live unread count for the Notifications card (shared store).
   const { unreadCount } = useNotifications();
@@ -130,6 +131,10 @@ export const HomePage: React.FC<{
     apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')
       .then((r) => setContainersCount({ total: r.containers?.length ?? 0, shared: (r.containers || []).filter((c) => c.is_shared === 1).length }))
       .catch(() => setContainersCount(null));
+    // Partner payable (2305) for the Profit Distribution card.
+    apiFetch<{ overview: { payable2305: number } }>('/api/profit-distributions/overview')
+      .then((r) => setPartnerPayable(Number(r.overview?.payable2305 || 0)))
+      .catch(() => setPartnerPayable(null));
     // Channels summary for the Channels card (open conflicts + unreceived channel money).
     apiFetch<{ openConflicts: number; receivable: { total: number } }>('/api/channels/summary')
       .then((r) => setChannelSummary(r))
@@ -173,6 +178,7 @@ export const HomePage: React.FC<{
         { key: 'expenses', route: 'expenses', icon: Receipt, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'المصروفات', titleEn: 'Expenses', value: fmtMoney(d?.expensesMonth || 0, cur), subAr: 'مصروفات الشهر', subEn: 'Expenses this month' },
         { key: 'containers', route: 'containers', icon: Boxes, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: 'cash.view', titleAr: 'إدارة الحاويات', titleEn: 'Containers Management', value: containersCount === null ? '—' : String(containersCount.total), subAr: containersCount ? `حاوية • ${containersCount.shared} مشتركة` : 'إدارة وربط الحاويات', subEn: containersCount ? `${containersCount.total} containers • ${containersCount.shared} shared` : 'Manage & link containers' },
         { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
+        { key: 'profit_distribution', route: 'profit_distribution', icon: PieChart, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'profit_distribution.manage', titleAr: 'توزيع الأرباح', titleEn: 'Profit Distribution', value: partnerPayable === null ? '—' : fmtMoney(partnerPayable, cur), subAr: 'مستحقات شركاء (2305)', subEn: 'Partner payables (2305)' },
         { key: 'shifts', route: 'shifts', icon: Clock3, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'shifts.view', titleAr: 'الورديات', titleEn: 'Shifts', value: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount}` : fdShift.status === 'CLOSED' ? '!' : '✓') : '—', subAr: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.name === 'MORNING' ? 'صباحية' : fdShift.name === 'EVENING' ? 'مسائية' : 'ليلية'} مفتوحة • ${fdShift.pendingCount} معلّقة • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'وردية مغلقة بانتظار الاستلام' : 'آخر وردية مُستلَمة') : 'لا توجد وردية', subEn: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount} pending • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'Closed shift awaiting receive' : 'Last shift received') : 'No shift' },
         { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: 'قيمة المخزون', subEn: 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]

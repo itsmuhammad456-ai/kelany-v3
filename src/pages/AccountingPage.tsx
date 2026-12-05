@@ -722,6 +722,15 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               tone="due"
               onClick={() => openReport('ar')}
             />
+            <OwnerCard
+              testId="owner-partner-payable"
+              label={ar ? 'مستحقات الشركاء' : 'Partner payables'}
+              sub={ar ? 'أرباح موزّعة لم تُسحب بعد (2305)' : 'Distributed profit not yet withdrawn (2305)'}
+              value={tb ? fmtMoney(tb.accounts.find((a) => a.code === '2305')?.credit_balance ?? 0, cur) : '…'}
+              hint={ar ? 'توزيع الأرباح' : 'Profit distribution'}
+              tone="due"
+              onClick={() => setTab('tb')}
+            />
           </div>
           <button
             type="button"

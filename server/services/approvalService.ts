@@ -20,6 +20,12 @@ import {
   markGuestCreditRejected,
   recordTopUpFromPayment
 } from './guestCreditService.ts';
+import {
+  executePartnerWithdrawalApproval,
+  executeProfitDistributionApproval,
+  rejectDistribution,
+  rejectWithdrawal
+} from './profitDistributionService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -133,7 +139,11 @@ export function createApprovalRequest(
             ? 'PAYROLL_AWAITING_APPROVAL'
             : params.operationType === 'LEAVE_REQUEST'
               ? 'LEAVE_REQUESTED'
-              : 'APPROVAL_PENDING';
+              : params.operationType === 'PROFIT_DISTRIBUTION'
+                ? 'PROFIT_DISTRIBUTION_AWAITING_APPROVAL'
+                : params.operationType === 'PARTNER_WITHDRAWAL'
+                  ? 'PARTNER_WITHDRAWAL_AWAITING_APPROVAL'
+                  : 'APPROVAL_PENDING';
   emitNotification(db, {
     propertyId: params.propertyId,
     type: pendingType,
@@ -412,6 +422,41 @@ export function decideApprovalRequest(
         messageAr: `تم رفض ${reqRow.operation_type === 'GUEST_CREDIT_REFUND' ? 'طلب استرداد' : 'صرف'} ${reqRow.amount} ${reqRow.currency} من رصيد الضيف — السبب: ${rejectReason} — الرصيد المحجوز تحرّر ولم يتحرك مال`,
         reason: rejectReason,
         after: { status: 'REJECTED', amount: reqRow.amount, operationType: reqRow.operation_type }
+      });
+    } else if (reqRow.entity_type === 'PROFIT_DISTRIBUTION') {
+      const dist = db
+        .prepare('SELECT distribution_number FROM profit_distributions WHERE id = ?')
+        .get(Number(reqRow.entity_id)) as { distribution_number: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'PROFIT_DISTRIBUTION_REJECTED',
+        entityType: 'PROFIT_DISTRIBUTION',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: dist?.distribution_number || '',
+        messageAr: `تم رفض توزيع الأرباح ${dist?.distribution_number || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — السبب: ${rejectReason} — لم يتحرك مال ويمكن إعادة إنشائه من جديد`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
+      });
+    } else if (reqRow.entity_type === 'PARTNER_WITHDRAWAL') {
+      const w = db
+        .prepare(
+          `SELECT w.withdrawal_number, p.name_ar AS partner_name FROM partner_withdrawals w
+           JOIN partners p ON p.id = w.partner_id WHERE w.id = ?`
+        )
+        .get(Number(reqRow.entity_id)) as { withdrawal_number: string; partner_name: string } | undefined;
+      writeArabicAuditLog(db, {
+        propertyId: params.propertyId,
+        userId: params.user.id,
+        username: params.user.username,
+        action: 'PARTNER_WITHDRAWAL_REJECTED',
+        entityType: 'PARTNER_WITHDRAWAL',
+        entityId: Number(reqRow.entity_id),
+        entityLabel: w?.withdrawal_number || '',
+        messageAr: `تم رفض سحب الأرباح ${w?.withdrawal_number || ''} للشريك ${w?.partner_name || ''} بقيمة ${reqRow.amount} ${reqRow.currency} — السبب: ${rejectReason} — الرصيد المحجوز تحرّر ولم يتحرك مال`,
+        reason: rejectReason,
+        after: { status: 'REJECTED', amount: reqRow.amount }
       });
     }
 
@@ -723,6 +768,34 @@ export function decideApprovalRequest(
       reason: params.reason || '',
       after: { status: 'APPROVED', amount: exec.amount ?? reqRow.amount, journalEntryId: exec.journalEntryId }
     });
+  } else if (reqRow.operation_type === 'PROFIT_DISTRIBUTION') {
+    const exec = executionResult as { distributionNumber?: string; journalNumber?: string; totalDistributed?: number };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'PROFIT_DISTRIBUTION_APPROVED',
+      entityType: 'PROFIT_DISTRIBUTION',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: exec.distributionNumber || '',
+      messageAr: `تم اعتماد توزيع الأرباح ${exec.distributionNumber || ''} بقيمة ${exec.totalDistributed ?? reqRow.amount} ${reqRow.currency} — قيد التوزيع ${exec.journalNumber || ''} (مدين 3102 / دائن 2305)`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: exec.totalDistributed ?? reqRow.amount, journalNumber: exec.journalNumber }
+    });
+  } else if (reqRow.operation_type === 'PARTNER_WITHDRAWAL') {
+    const exec = executionResult as { withdrawalNumber?: string; journalNumber?: string; amount?: number };
+    writeArabicAuditLog(db, {
+      propertyId: params.propertyId,
+      userId: params.user.id,
+      username: params.user.username,
+      action: 'PARTNER_WITHDRAWAL_APPROVED',
+      entityType: 'PARTNER_WITHDRAWAL',
+      entityId: Number(reqRow.entity_id),
+      entityLabel: exec.withdrawalNumber || '',
+      messageAr: `تم اعتماد سحب الأرباح ${exec.withdrawalNumber || ''} بقيمة ${exec.amount ?? reqRow.amount} ${reqRow.currency} نقدًا — قيد ${exec.journalNumber || ''} (مدين 2305 / دائن الحاوية)`,
+      reason: params.reason || '',
+      after: { status: 'APPROVED', amount: exec.amount ?? reqRow.amount, journalNumber: exec.journalNumber }
+    });
   }
   // Note: no CURRENCY_EXCHANGE audit branch here — executeApprovedOperation
   // already writes the (richer) CURRENCY_EXCHANGE_APPROVED row with guest,
@@ -791,6 +864,14 @@ function handleRejectionSideEffects(
     // Guest credit (migration 041): rejection releases the reservation
     // — the spend/refund never posted, so there is nothing to reverse.
     markGuestCreditRejected(db, Number(reqRow.entity_id), reason, user.id);
+  } else if (reqRow.entity_type === 'PROFIT_DISTRIBUTION') {
+    // Profit distribution (migration 043): no journal exists — the
+    // row just stays REJECTED with the reason; it can be re-created.
+    rejectDistribution(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
+  } else if (reqRow.entity_type === 'PARTNER_WITHDRAWAL') {
+    // Partner withdrawal (migration 043): rejection releases the
+    // reservation (computed balance) — no money ever moved.
+    rejectWithdrawal(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
   } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
     rejectLeave(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   }
@@ -1200,6 +1281,30 @@ function executeApprovedOperation(
     const tx = getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
     const exec = executeRefundApproval(db, propertyId, tx, approver);
     return { transactionId: exec.transactionId, journalEntryId: exec.journalEntryId, guestId: tx.guest_id, amount: tx.amount };
+  }
+
+  // Profit distribution (migration 043): approval IS the posting
+  // moment — the executor re-validates the period, the base and both
+  // caps fresh, then posts Dr 3102 / Cr 2305 in the same transaction
+  // as the request's APPROVED flip (payroll pattern).
+  if (reqRow.operation_type === 'PROFIT_DISTRIBUTION') {
+    const exec = executeProfitDistributionApproval(db, {
+      propertyId,
+      distributionId: Number(reqRow.entity_id),
+      approver,
+      requestedBy: reqRow.requested_by
+    });
+    return { distributionId: exec.distributionId, distributionNumber: exec.distributionNumber, journalEntryId: exec.journalEntryId, journalNumber: exec.journalNumber, totalDistributed: exec.totalDistributed };
+  }
+
+  if (reqRow.operation_type === 'PARTNER_WITHDRAWAL') {
+    const exec = executePartnerWithdrawalApproval(db, {
+      propertyId,
+      withdrawalId: Number(reqRow.entity_id),
+      approver,
+      requestedBy: reqRow.requested_by
+    });
+    return { withdrawalId: exec.withdrawalId, withdrawalNumber: exec.withdrawalNumber, journalEntryId: exec.journalEntryId, journalNumber: exec.journalNumber, amount: exec.amount };
   }
 
   if (reqRow.operation_type === 'EXCEPTIONAL_DISCOUNT') {
