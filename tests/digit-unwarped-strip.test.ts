@@ -99,6 +99,7 @@ function summary(partial: Partial<DigitReadSummary>): DigitReadSummary {
     confidence: 0,
     dobPrefix: null,
     dobKnown: 0,
+    dobMismatch: false,
     meanMse: 0,
     agree: 0,
     gateReason: '',

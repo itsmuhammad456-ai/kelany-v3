@@ -81,6 +81,19 @@ const GLUED_NAME_PARTS = new Set(
 function normNameToken(t: string): string {
   return t.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
 }
+
+/** Drop a leading token of `line` that duplicates `edgeTok` (normalized):
+ * the best name line sometimes already starts with the first name
+ * ('محمد' above + 'محمد حسين محمد' best -> 'محمد حسين محمد',
+ * not 'محمد محمد حسين محمد'). Shared by the whole-page parser and
+ * the zone extractor, which compose names the same way. */
+export function dropLeadingDuplicateToken(line: string, edgeTok: string): string {
+  const toks = line.split(/\s+/).filter(Boolean);
+  if (toks.length > 1 && normNameToken(toks[0]) === normNameToken(edgeTok)) {
+    return toks.slice(1).join(' ');
+  }
+  return line;
+}
 export function splitGluedArabicName(name: string): string {
   return name
     .split(/\s+/)
@@ -241,6 +254,44 @@ export interface EgyptianIdFrontFields {
 
 const LABEL_LINES = /جمهوري|بطاقة|الرقم القومي|رقم قومي|شخصية|وزارة|الداخلية/i;
 const ADDRESS_KEYWORDS = /شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|عمارة|شقة|طريق|ميدان|مركز|بلد/i;
+/** Lenient Arabic comparison: hamza variants -> ا, ة -> ه, strip diacritics
+ *  and tatweel. OCR drops or varies hamzas ("اسوان" vs "أسوان"), so
+ *  governorate matching must not depend on the exact hamza. */
+function looseAr(s: string): string {
+  return s.replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/[ً-ٰٟـ]/g, '');
+}
+/** Address marker words that never occur in a person's name (directional /
+ *  district words on the card's address lines: "مركز نجع حمادي", "قرية النخيل شرق",
+ *  "الكرنك الجديدة", "معصرة سمالوط"). Matched as whole words in loose form,
+ *  so "المغرب" does not trip the "غرب" marker. */
+const ADDRESS_MARKER_WORDS = new Set(['اول', 'غرب', 'شرق', 'الجديده', 'القديمه', 'معصره']);
+/** Arabic governorate names from the EGYPT_GOVERNORATES allow-list, in loose
+ *  form. An address line on a card usually names its governorate bare
+ *  ("أول قنا -قنا", "مركز نجع حمادي -قنا") with no street keyword, so
+ *  the keyword list alone let the whole-page parser pick the address as
+ *  the name (real-20 WA0013/WA0003/WA0016, 2026-12-05). No governorate
+ *  name is a person's name, so matching one is safe. */
+const GOVERNORATE_AR_LOOSE = Object.values(EGYPT_GOVERNORATES).map((g) => looseAr(g.ar));
+/** True when a printed line is an address line, never a name line. Shared
+ *  by the whole-page parser and the zone extractor (both must agree, so
+ *  the zone-name guard can trust the whole-page name). */
+export function isAddressLine(line: string): boolean {
+  if (ADDRESS_KEYWORDS.test(line)) return true;
+  const loose = looseAr(line);
+  if (loose.split(/\s+/).some((w) => ADDRESS_MARKER_WORDS.has(w))) return true;
+  return GOVERNORATE_AR_LOOSE.some((g) => g !== '' && loose.includes(g));
+}
+/** Strip a name-label prefix ("الاسم:", "الاسم الاول", "باقي الاسم") and
+ *  return the remainder, or null when the line is only a label with no
+ *  value ("الاسم الاول" alone leaves "الاول" — a label fragment, not a
+ *  name word). Lines without a label prefix are returned unchanged. */
+export function stripNameLabel(line: string): string | null {
+  const m = line.match(/^(?:الاسم(?:\s+الاول)?|باقي\s+الاسم|name)\s*[:：\-]?\s*(.*)$/i);
+  if (!m) return line;
+  const rest = m[1].trim();
+  if (!rest || /^(?:الأول|الاول)$/.test(rest)) return null;
+  return rest;
+}
 const DATE_RE = /(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})/;
 
 function normalizeDate(raw: string): string {
@@ -323,15 +374,24 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
   // loses thin digit lines): the name sits just below the third and was
   // missed, so the generic fallback took the PHOTO placeholder as the
   // name. Skip label lines, digit-heavy lines and single words.
+  // Two-line composition (2026-12-05, mirrors extractNameFromZoneText):
+  // on a real card the first name is usually its own short line above
+  // the rest-of-name line, so the best line is joined with the short
+  // line above it and a continuation line below it. The whole-page
+  // single-line picker systematically returned the address fragment or
+  // the rest-of-name only on the real-20 fronts (WA0012/WA0013/WA0002),
+  // because the first-name line is one word and never entered the pool.
   const upperEnd = idLineIdx >= 0 ? idLineIdx : Math.max(1, Math.ceil(lines.length / 2));
   const namePool = lines.slice(0, upperEnd);
+  const isNameCandidate = (line: string): boolean =>
+    !LABEL_LINES.test(line) && !isAddressLine(line) && !/\d/.test(line);
   let bestName = '';
   let bestNameLine = '';
+  let bestIdx = -1;
   let bestScore = 0;
-  for (const line of namePool) {
-    if (LABEL_LINES.test(line)) continue;
-    if (ADDRESS_KEYWORDS.test(line)) continue; // address lines, not the name
-    if (/\d/.test(line)) continue;
+  for (let i = 0; i < namePool.length; i++) {
+    const line = namePool[i];
+    if (!isNameCandidate(line)) continue;
     const words = arabicWordCount(line);
     if (words < 2) continue;
     const score = words * 10 + line.length;
@@ -339,17 +399,62 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
       bestScore = score;
       bestName = line;
       bestNameLine = line;
+      bestIdx = i;
     }
   }
+  // Raw lines that became part of the name (best + joined neighbours) —
+  // the address pass below must skip them, not collect them as address.
+  const nameLineSet = new Set<string>();
   if (bestName) {
     // A label prefix on the same line ('الاسم: ...') is not part of the name.
     // (Bidi marks were already stripped above, so the ^ anchor matches.)
-    bestName = bestName.replace(/^(?:الاسم|name)\s*[:：\-]?\s*/i, '').trim();
-    // Best-effort repair for a Tesseract segmentation artifact
-    // ("محمدعلي" -> "محمد علي"); ambiguous tokens stay untouched.
-    bestName = repairArabicName(bestName);
-    result.fullNameAr = bestName;
-    sources.fullNameAr = bestName;
+    const stripped = stripNameLabel(bestName);
+    if (stripped) {
+      bestName = stripped;
+      nameLineSet.add(bestNameLine);
+      const joinWords = (l: string): string[] =>
+        l.split(/\s+/).filter((w) => /[\u0600-\u06FF]{3,}/.test(w));
+      // Prepend: short line directly above the best line (the first name).
+      if (bestIdx > 0) {
+        const above = namePool[bestIdx - 1];
+        if (isNameCandidate(above)) {
+          const aboveVal = stripNameLabel(above);
+          if (aboveVal) {
+            const aw = joinWords(aboveVal);
+            if (aw.length >= 1 && aw.length <= 2 && aw.every((w) => w.length >= 3)) {
+              const aboveToks = aboveVal.split(/\s+/).filter(Boolean);
+              const edgeTok = aboveToks[aboveToks.length - 1];
+              bestName = `${aboveVal} ${edgeTok ? dropLeadingDuplicateToken(bestName, edgeTok) : bestName}`;
+              nameLineSet.add(above);
+            }
+          }
+        }
+      }
+      // Append: continuation line directly below, when the name is short.
+      if (bestIdx + 1 < namePool.length && arabicWordCount(bestName) < 4) {
+        const below = namePool[bestIdx + 1];
+        if (isNameCandidate(below)) {
+          const belowVal = stripNameLabel(below);
+          if (belowVal) {
+            const bw = joinWords(belowVal);
+            if (bw.length >= 2 && bw.every((w) => w.length >= 3)) {
+              const bestToks = bestName.split(/\s+/).filter(Boolean);
+              const lastTok = bestToks[bestToks.length - 1];
+              const belowClean = lastTok ? dropLeadingDuplicateToken(belowVal, lastTok) : belowVal;
+              if (belowClean) {
+                bestName = `${bestName} ${belowClean}`;
+                nameLineSet.add(below);
+              }
+            }
+          }
+        }
+      }
+      // Best-effort repair for a Tesseract segmentation artifact
+      // ("محمدعلي" -> "محمد علي"); ambiguous tokens stay untouched.
+      bestName = repairArabicName(bestName);
+      result.fullNameAr = bestName;
+      sources.fullNameAr = bestName;
+    }
   }
 
   // Address: Arabic lines below the name / around the ID line that are not
@@ -359,6 +464,7 @@ export function extractEgyptianIdFields(rawText: string): EgyptianIdFrontFields 
   for (let i = 0; i < lines.length; i++) {
     if (i === idLineIdx) continue;
     const line = lines[i];
+    if (nameLineSet.has(line)) continue;
     if (line === bestName || line === bestNameLine) continue;
     if (LABEL_LINES.test(line)) continue;
     if (DATE_RE.test(line)) continue;

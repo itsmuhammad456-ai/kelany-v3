@@ -21,7 +21,8 @@ import {
   collectFrontZoneData,
   mergeFrontZones,
   shutdownOcrPool,
-  shutdownPaddleEngine
+  shutdownPaddleEngine,
+  type FrontZoneData
 } from '../server/services/ocrService.ts';
 import { normalizeName } from '../server/services/nameDictionary.ts';
 
@@ -117,4 +118,58 @@ test('live passport: zone pass does not run on non-ID templates', async () => {
   assert.ok(!res.preprocessingSteps.includes('dual-engine-zones(front)'));
   assert.ok(!res.preprocessingSteps.includes('dual-engine-zones(back)'));
   assert.equal('maritalStatus' in res.fields, false, 'back-only fields must not leak onto passports');
+});
+
+test('Name track 2026-12-05: multi-card top band is preferred when it is the fuller reading', () => {
+  // Real-20 WA0003 shape: the standard zone lands on the top card's
+  // address, so its name is a disputed rest-only fragment; the top band
+  // reads card 1's full name, which contains every standard token plus
+  // the first name. The top-band name must win (still flagged). A merely
+  // disputed standard name is NOT enough on its own — the top band must
+  // be the fuller reading (WA0013 regression guard).
+  const data = {
+    namePaddle: { text: 'سعيد علي حسن', confidence: 95 },
+    nameTesseract: { text: 'ققق ززز', confidence: 40 },
+    topNamePaddle: { text: 'محمود سعيد علي حسن', confidence: 95 },
+    topNameTesseract: { text: 'ققق ززز', confidence: 40 },
+    stripPaddle: { text: '', confidence: 0 },
+    stripTesseract: { text: '', confidence: 0 },
+    digitRead: null,
+    digitReadFlat: null,
+    digitReadUnwarped: null,
+    digitReadUnwarpedAttempted: false,
+    digitStripSource: 'flattened',
+    digitLadder: null,
+    digitLadderAttempted: false,
+    lazyNid: null,
+    lazyNidAttempted: false,
+    zoneMs: 1
+  } as unknown as FrontZoneData;
+  const { name } = mergeFrontZones(data, { dobPrefix: null });
+  assert.equal(normalizeName(name.value), normalizeName('محمود سعيد علي حسن'));
+  assert.equal(name.needsReview, true, 'a disputed top-band name stays flagged');
+});
+
+test('Name track 2026-12-05: top band never overrides an agreed standard name', () => {
+  const data = {
+    namePaddle: { text: 'أحمد محمد علي حسن', confidence: 95 },
+    nameTesseract: { text: 'أحمد محمد علي حسن', confidence: 90 },
+    topNamePaddle: { text: 'محمود سعيد علي حسن', confidence: 95 },
+    topNameTesseract: { text: 'ققق ززز', confidence: 40 },
+    stripPaddle: { text: '', confidence: 0 },
+    stripTesseract: { text: '', confidence: 0 },
+    digitRead: null,
+    digitReadFlat: null,
+    digitReadUnwarped: null,
+    digitReadUnwarpedAttempted: false,
+    digitStripSource: 'flattened',
+    digitLadder: null,
+    digitLadderAttempted: false,
+    lazyNid: null,
+    lazyNidAttempted: false,
+    zoneMs: 1
+  } as unknown as FrontZoneData;
+  const { name } = mergeFrontZones(data, { dobPrefix: null });
+  assert.equal(normalizeName(name.value), normalizeName('أحمد محمد علي حسن'));
+  assert.equal(name.engineAgreement, 'agree');
 });

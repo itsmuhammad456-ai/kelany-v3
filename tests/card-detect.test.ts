@@ -177,26 +177,76 @@ test('never throws: garbage input returns [] / original image', async () => {
   await assert.rejects(flattenQuad(Buffer.from('not an image'), [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]));
 });
 
-test('frame-filling dark card: partial quad is detected but NOT flattened (extent guard)', async () => {
+test('frame-filling dark card: union quad covers the card but is NOT flattened (extent guard)', async () => {
   // Regression (structural fix, 2026-12-04): fixture 24 is a dark
-  // frame-filling Egyptian ID front. Its text fragments into per-line
+  // frame-filling Egyptian ID front. Its text fragmented into per-line
   // clusters (line spacing > the 50px clustering gap), so the only
-  // valid quad is the RIGHT THIRD of the card (area ~0.34) — and
+  // valid quad was the RIGHT THIRD of the card (area ~0.34) — and
   // flattening it truncated the name (the ocr-dual-engine "live front
   // dark" test failed with a partial name). The text extent there is
   // 0.86 of the frame, so the extent guard must refuse the warp: the
   // zones were measured for frame-filling cards, and the whole-photo
-  // path reads this fixture fine. Detection itself is unchanged (the
-  // partial quad is still reported); only the flatten is refused.
+  // path reads this fixture fine.
+  // Card-detection fix (2026-12-05): the union quad now covers the
+  // whole card (area ~1.0, clamped to the frame) instead of the
+  // partial third — detection is fixed, but the flatten is STILL
+  // refused by the extent guard, which is the correct outcome for a
+  // frame-filling card.
   const fs = await import('node:fs');
   const dark = fs.readFileSync(
     path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', '24-egypt-id-front-p7-dark.png')
   );
   const quads = await detectDocumentQuads(dark);
-  assert.ok(quads.length >= 1, 'the partial quad is still detected');
-  assert.ok(quads[0].areaFrac < 0.6, `partial quad areaFrac ${quads[0].areaFrac}`);
+  assert.ok(quads.length >= 1, 'the union quad is detected');
+  assert.ok(quads[0].areaFrac > 0.6, `union quad covers the card, areaFrac ${quads[0].areaFrac}`);
   const flat = await detectAndFlatten(dark);
-  assert.equal(flat.applied, false, 'a partial quad on a frame-filling card must not be flattened');
+  assert.equal(flat.applied, false, 'a frame-filling card must not be flattened');
   assert.deepEqual(flat.buffer, dark);
-  assert.deepEqual(flat.quads, [], 'guard reports no quads — the whole photo was scanned, not the largest');
+  // The union quad is frame-filling (area 1.0 >= 0.92), so the
+  // frame-filling branch reports it with applied=false — the flatten
+  // is still refused, which is the behaviour this test pins.
+  assert.ok(flat.quads.length >= 1, 'the frame-filling quad is reported, not flattened');
+});
+
+test('fragmented single card: widely spaced lines still yield one union quad covering the card', async () => {
+  // Card-detection fix (2026-12-05): on real phone photos the card's
+  // text lines are spaced wider than the clustering gap, so each line
+  // becomes its own 1-box cluster (below MIN_BOX_COUNT) and NO
+  // cluster quad exists at all — the old code returned [] and scanned
+  // the whole photo with zones landing on the header. The union of
+  // all kept boxes is the card itself here.
+  const img = await renderScene(1200, 900, [
+    { cx: 600, cy: 450, w: 760, h: 560, angle: -8, lines: LINES.slice(0, 4), lineGap: 120 }
+  ]);
+  const quads = await detectDocumentQuads(img);
+  assert.ok(quads.length >= 1, `expected a union quad, got ${quads.length}`);
+  const q = quads[0];
+  // The union hull covers the text span (~0.29 of the frame: the 4
+  // lines span most of the card) — an order of magnitude above the
+  // ~0.05 one-line fragment the old code returned, and it is the only
+  // quad (no cluster quad exists when every line is its own cluster).
+  assert.ok(q.areaFrac > 0.25, `union quad must cover the card text, areaFrac ${q.areaFrac}`);
+  assert.ok(q.boxCount >= 3, `boxCount ${q.boxCount}`);
+  const flat = await detectAndFlatten(img);
+  assert.equal(flat.applied, true);
+  const meta = await sharp(flat.buffer).metadata();
+  const ratio = (meta.width || 0) / (meta.height || 1);
+  // Card ratio is 760/560 = 1.357; the flattened output should be close.
+  assert.ok(Math.abs(ratio - 1.357) < 0.3, `flattened ratio ${ratio.toFixed(2)}`);
+});
+
+test('union quad does not merge two cards at different tilts into one document', async () => {
+  // The two-card scene from the test above has the cards far apart
+  // (union aspect ~3.4 > MAX_ASPECT), so the union is rejected and
+  // the two cluster quads stand — the multi-card behaviour is
+  // unchanged by the union fix.
+  const img = await renderScene(1600, 900, [
+    { cx: 400, cy: 450, w: 700, h: 440, angle: 10, lines: LINES, fontSize: 30 },
+    { cx: 1200, cy: 450, w: 700, h: 440, angle: -8, lines: LINES, fontSize: 30 }
+  ]);
+  const quads: DetectedQuad[] = await detectDocumentQuads(img);
+  assert.equal(quads.length, 2, `expected 2 quads, got ${quads.length}`);
+  for (const q of quads) {
+    assert.ok(q.areaFrac < 0.6, `no merged mega-quad, areaFrac ${q.areaFrac}`);
+  }
 });

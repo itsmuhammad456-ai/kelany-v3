@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import {
   DIGIT_GATE_MSE,
+  decideDigitCandidate,
   gateFailReason,
   readIdStrip,
   type CandidateRecord
@@ -71,6 +72,26 @@ test('gate still blocks on margin / agree even when MSE is fine', () => {
   // The marginal real card's shape: MSE under the gate but agree 11/14
   // must still abstain — this is what actually blocks it, not MSE.
   assert.match(gateFailReason(okRecord({ meanMse: 0.0978, agree: 11 })), /agree/);
+});
+
+// Unconstrained-fallback margin (number-strip track, 2026-12-05): the
+// fallback retry in readIdStrip judges its candidate with a relaxed
+// min-margin floor (0.0005) because the unofficial checksum, not the
+// margin, arbitrates the near-tie. The DEFAULT floor stays 0.002 —
+// the relaxation is scoped to the fallback only, never the constrained
+// path. Measured on WA0012: unconstrained candidate margin 0.0009,
+// correct, checksum passes; WA0003/WA0002 still fail MSE + checksum.
+test('gateFailReason minMargin option: 0.0009 fails at default 0.002, passes at 0.0005', () => {
+  assert.match(gateFailReason(okRecord({ minMargin: 0.0009 })), /min_margin 0\.0009 < 0\.002/);
+  assert.equal(gateFailReason(okRecord({ minMargin: 0.0009 }), 0.0005), '');
+  assert.match(gateFailReason(okRecord({ minMargin: 0.0004 }), 0.0005), /min_margin/);
+});
+
+test('decideDigitCandidate minMargin option: fallback floor admits 0.0009, default rejects', () => {
+  const rec = okRecord({ minMargin: 0.0009 });
+  assert.equal(decideDigitCandidate(rec, null).number, null);
+  assert.match(decideDigitCandidate(rec, null).gateReason, /min_margin/);
+  assert.equal(decideDigitCandidate(rec, null, { minMargin: 0.0005 }).number, '29205150102316');
 });
 
 test('per-digit confidence: 14 values in [0,1], high on clean fixtures', async () => {

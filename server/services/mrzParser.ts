@@ -582,3 +582,267 @@ export function parseMrz(input: string[] | string, now = new Date()): MrzParseRe
   }
   return best ? best.result : null;
 }
+
+// ---------------------------------------------------------------------------
+// Anchor-based MRZ parsing (track 3, 2026-12-04).
+//
+// The strict parser above needs two near-complete candidate lines, so a
+// left-truncated row 2 (the holder photo covers the passport number) or
+// a row 2 the candidate filter rejected never parses at all — on the
+// real-20 set MRZ was detected in only 2/10 passports. This parser
+// finds row 2 by its STRUCTURE (country + DOB + expiry anchor) at ANY
+// offset in ANY OCR line, reconstructs the two 44-char lines, and
+// delegates every check digit to the same tryParse above — no second
+// check-digit implementation. A truncated number is recovered from the
+// printed page ONLY when the ICAO check digit proves exactly one
+// candidate (an ambiguous recovery returns nothing — a wrong-but-
+// plausible number is worse than an empty field).
+// TD3 only: TD2/TD1 passports are rare in this hotel's clientele and
+// the strict parser already handles them when fully read.
+// ---------------------------------------------------------------------------
+
+/** Row-2 anchor: country(3) + DOB(6) + dob-check + sex + expiry(6) + exp-check. */
+const ROW2_ANCHOR = /([A-Z]{3})((?:[0-9OISBZD]){6})([0-9A-Z])([A-Z])((?:[0-9OISBZD]){6})([0-9A-Z])/;
+
+/** OCR-B confusions inside NUMBER/DATE fields only (names stay letters). */
+const ANCHOR_NUM_FIXES: Record<string, string> = { O: '0', I: '1', S: '5', B: '8', Z: '2', D: '0' };
+
+function anchorFixDigits(s: string): string {
+  return s.replace(/[OISBZD]/g, (c) => ANCHOR_NUM_FIXES[c] ?? c);
+}
+
+/** OCR misreads of a DIGIT as a letter -> the digits it could really be. */
+const ANCHOR_LETTER_DIGITS: Record<string, string> = {
+  O: '0', D: '0', Q: '0',
+  I: '1', L: '1',
+  Z: '2',
+  E: '3',
+  A: '4',
+  S: '358',
+  G: '6', C: '6',
+  T: '7', J: '7',
+  B: '8', R: '8'
+};
+
+/** Printed-line digit runs (6-9 chars) that could be a passport number. */
+function anchorPrintedNumberRuns(lines: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of lines) {
+    if (!raw || raw.includes('<')) continue; // MRZ line — not a printed-number source
+    const upper = raw.toUpperCase();
+    for (const run of upper.match(/[A-Z0-9]{6,10}/g) ?? []) {
+      if (run.length < 6 || run.length > 9) continue;
+      if ([...run].some((ch) => !/[0-9]/.test(ch) && !(ch in ANCHOR_LETTER_DIGITS))) continue;
+      if (!seen.has(run)) {
+        seen.add(run);
+        out.push(run);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Recover a left-truncated MRZ number from printed lines. The MRZ suffix
+ * (`visible`) is authoritative — printed lines only supply the HIDDEN
+ * LEADING chars. Returns the number only when EXACTLY ONE candidate
+ * passes the ICAO check digit (V2 returned the first passing candidate,
+ * but the ICAO example itself collides: 'L898902C3' and '1898902C3'
+ * share check digit 6 — an ambiguous recovery returns nothing).
+ */
+function anchorRecoverNumber(visible: string, check: string, printed: string[]): string | null {
+  if (!check || !/^[0-9]$/.test(check) || visible.length < 2) return null;
+  const found: string[] = [];
+  for (const run of printed) {
+    if (run.length <= visible.length) continue;
+    const tail = run.slice(run.length - visible.length);
+    let mism = 0;
+    for (let i = 0; i < tail.length; i++) {
+      const rc = tail[i];
+      const vc = visible[i];
+      const plausible = /[0-9]/.test(rc) ? rc : (ANCHOR_LETTER_DIGITS[rc] ?? '') + rc;
+      if (!plausible.includes(vc)) mism++;
+    }
+    if (mism > 1) continue;
+    const lead = run.slice(0, run.length - visible.length);
+    const opts: string[][] = [...lead].map((ch) =>
+      /[0-9]/.test(ch) ? [ch] : [...new Set((ANCHOR_LETTER_DIGITS[ch] ?? '') + ch)]
+    );
+    let total = 1;
+    for (const o of opts) {
+      total *= o.length;
+      if (total > 2000) break;
+    }
+    if (total > 2000) continue;
+    // Bounded enumeration over the leading chars' plausible digits.
+    const combos: string[] = [''];
+    for (const o of opts) {
+      const next: string[] = [];
+      for (const prefix of combos) for (const c of o) next.push(prefix + c);
+      combos.length = 0;
+      combos.push(...next);
+    }
+    for (const combo of combos) {
+      const cand = combo + visible;
+      if (mrzCheckDigit(cand) === check) found.push(cand);
+    }
+    if (found.length > 1) return null; // ambiguous — never guess
+  }
+  return found.length === 1 ? found[0] : null;
+}
+
+/**
+ * Name field of a (possibly truncated) TD3 row 1: strip the P</country
+ * prefix when present, then drop a country-code fragment (<= 3 chars,
+ * a suffix of the country) left by a cut left edge — V2's rule.
+ */
+function anchorNameField(row1: string | null, country: string): string {
+  if (!row1) return '';
+  let s = row1.slice(0, 44);
+  if (s.slice(0, 6).includes(country)) s = s.slice(s.indexOf(country) + 3);
+  else if (s.startsWith('P<')) s = s.slice(2);
+  else if (s.startsWith('P')) s = s.slice(1);
+  s = s.replace(/^<+/, '');
+  const first = s.split(/<+/)[0] ?? '';
+  if (first && first.length <= 3 && country.endsWith(first)) {
+    s = s.slice(first.length).replace(/^<+/, '');
+  }
+  return s;
+}
+
+/** How many ICAO check digits pass (document + DOB + expiry + composite). */
+export function mrzCheckScore(m: MrzParseResult): number {
+  return (
+    (m.documentNumber.checkDigitOk === true ? 1 : 0) +
+    (m.dateOfBirth.checkDigitOk === true ? 1 : 0) +
+    (m.expiryDate.checkDigitOk === true ? 1 : 0) +
+    (m.compositeOk ? 1 : 0)
+  );
+}
+
+/**
+ * Anchor-based TD3 parse over raw OCR lines (not candidates): find row 2
+ * by its country+DOB+expiry structure at ANY offset, recover a truncated
+ * number from the printed page only when the ICAO check digit proves
+ * exactly one candidate, reconstruct the two 44-char lines, and let the
+ * strict tryParse above verify every check digit. Returns null when no
+ * anchor exists. Repairs record the truncation/recovery visibly.
+ */
+export function parseMrzAnchored(lines: string[], now = new Date()): MrzParseResult | null {
+  const normalised = lines.map((l) => normaliseLine(l));
+  // 1. Row-2 anchor in a single line, else in two adjacent lines (a row 2
+  // split across two OCR lines).
+  let anchorLine = -1;
+  let anchorSecondLine = -1;
+  let anchor: RegExpExecArray | null = null;
+  let anchorRaw = '';
+  for (let i = 0; i < normalised.length; i++) {
+    const m = ROW2_ANCHOR.exec(normalised[i]);
+    if (m) {
+      anchorLine = i;
+      anchor = m;
+      anchorRaw = normalised[i];
+      break;
+    }
+  }
+  if (!anchor) {
+    for (let i = 0; i + 1 < normalised.length; i++) {
+      const joined = normalised[i] + normalised[i + 1];
+      const m = ROW2_ANCHOR.exec(joined);
+      if (m) {
+        anchorLine = i;
+        anchorSecondLine = i + 1;
+        anchor = m;
+        anchorRaw = joined;
+        break;
+      }
+    }
+  }
+  if (!anchor) return null;
+  const country = anchor[1];
+  const dob = anchorFixDigits(anchor[2]);
+  const dobChk = anchorFixDigits(anchor[3]);
+  const sex = anchor[4];
+  const exp = anchorFixDigits(anchor[5]);
+  const expChk = anchorFixDigits(anchor[6]);
+  const preRaw = anchorRaw.slice(0, anchor.index);
+  const post = anchorRaw.slice(anchor.index + anchor[0].length);
+  // 2. Number field: text before the anchor; its last char is the check
+  // digit. A complete field is proven by its own check digit; a
+  // truncated field is recovered from the printed page (unique proof
+  // only — see anchorRecoverNumber).
+  let numberField = '';
+  let numberChk = '';
+  let recovered = false;
+  if (preRaw.length >= 2) {
+    const rawField = preRaw.slice(0, -1).replace(/^P/, '');
+    const fixedField = anchorFixDigits(rawField);
+    numberChk = anchorFixDigits(preRaw.slice(-1));
+    const num9 = (rawField + '<'.repeat(9)).slice(0, 9);
+    const fixed9 = (fixedField + '<'.repeat(9)).slice(0, 9);
+    if (mrzCheckDigit(num9) === numberChk) numberField = num9;
+    else if (mrzCheckDigit(fixed9) === numberChk) numberField = fixed9;
+    if (!numberField) {
+      const visible = rawField.replace(/</g, '');
+      const fixedVisible = fixedField.replace(/</g, '');
+      const printed = anchorPrintedNumberRuns(lines);
+      const rec =
+        anchorRecoverNumber(visible, numberChk, printed) ??
+        (fixedVisible !== visible ? anchorRecoverNumber(fixedVisible, numberChk, printed) : null);
+      if (rec) {
+        numberField = (rec + '<'.repeat(9)).slice(0, 9);
+        recovered = true;
+      }
+    }
+  }
+  // 3. Tail after the anchor: personal number (14) + its check + composite.
+  // Any of them may be missing on a right-truncated line — '<' keeps the
+  // positions honest and the composite check then fails, as it should.
+  const personal = (post.slice(0, 14) + '<'.repeat(14)).slice(0, 14);
+  const personalChk = post[14] ?? '<';
+  const composite = post[15] ?? '<';
+  // 4. Name row: nearest '<<' line to the anchor row, preferring above.
+  let nameRaw: string | null = null;
+  let bestD = Infinity;
+  for (let i = 0; i < normalised.length; i++) {
+    if (i === anchorLine || i === anchorSecondLine) continue;
+    const c = normalised[i];
+    if (!c.includes('<<') || !/[A-Z]{2,}<</.test(c)) continue;
+    if (ROW2_ANCHOR.test(c)) continue; // another row-2-like line, not a name
+    const d = i < anchorLine ? anchorLine - i : i - anchorLine + 0.5;
+    if (d < bestD) {
+      bestD = d;
+      nameRaw = c;
+    }
+  }
+  // 5. Reconstruct the two 44-char lines and let tryParse verify them.
+  const row2 = (
+    (numberField || '<'.repeat(9)) +
+    (numberChk || '<') +
+    country + dob + dobChk + sex + exp + expChk +
+    personal + personalChk + composite
+  ).slice(0, 44);
+  const row1 = ('P<' + country + anchorNameField(nameRaw, country)).slice(0, 44).padEnd(44, '<');
+  const parsed = tryParse([row1, row2], 'TD3', now);
+  if (!parsed) return null;
+  parsed.result.repairs = [
+    {
+      field: 'mrz-anchor',
+      position: anchor.index,
+      line: anchorLine,
+      from: `row2 truncated (${anchorRaw.length} chars)`,
+      to: 'reconstructed 44-char row2'
+    }
+  ];
+  if (recovered) {
+    parsed.result.repairs.push({
+      field: 'documentNumber',
+      position: -1,
+      line: anchorLine,
+      from: 'truncated number field',
+      to: 'recovered from printed page (check-digit proven)'
+    });
+  }
+  return parsed.result;
+}

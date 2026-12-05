@@ -25,8 +25,13 @@
 //   passport — an MRZ-like line (25+ [A-Z0-9<] chars), the word
 //   PASSPORT/PASSEPORT, Surname/Given-names labels.
 // - Front fallback (no exclusive signal exists for a front whose number
-//   is unread): Arabic-heavy text (≥30 Arabic chars, ≤25 Latin chars,
-//   ≥75% Arabic share, ≥3 lines) corroborated by a header word
+//   is unread): Arabic-heavy text (≥30 Arabic chars, ≤25 Latin chars in
+//   the cleanest substantial Arabic reading (≥30 Arabic chars) — the
+//   pooled Latin sum is NOT used, it accumulates Tesseract's
+//   Arabic-as-Latin misreads across passes; the Arabic share is the
+//   cleanest substantial reading's share (0.98–1.00 on real fronts),
+//   NOT the pooled share (real fronts pooled 0.66–0.75); ≥3 lines)
+//   corroborated by a header word
 //   (بطاقة / جمهورية), an address keyword, a 14-digit run, or ≥2
 //   multi-word Arabic lines. On the real-20 union texts this fires on
 //   6/6 fronts and on no passport (Sudanese passports carry too much
@@ -52,6 +57,32 @@ export interface TemplateSignals {
   lines: number;
   arabicChars: number;
   latinChars: number;
+  /**
+   * Latin chars of the pooled text with the MOST Arabic chars (the
+   * best Arabic reading). Card-detection track (2026-12-05): the
+   * front fallback's Latin cap must use THIS, not the pooled Latin
+   * sum — Tesseract misreads Arabic as Latin gibberish (31–43 Latin
+   * chars on one real front's first pass, while Paddle on the same
+   * photo reads 0–1), and pooling sums that noise across every pass
+   * (first + retries + Paddle), so a better-reading pipeline vetoes
+   * its own fronts at the cap. Measured on the real fronts: the
+   * CLEANEST substantial Arabic reading (≥30 Arabic chars) carries
+   * 0–1 Latin chars, while a genuinely Latin-heavy document stays
+   * Latin-heavy in every substantial reading — so the cap reads the
+   * MINIMUM Latin load among the substantial readings (Infinity when
+   * no pooled text reads ≥30 Arabic chars, which can only veto).
+   */
+  bestArLatin: number;
+  /**
+   * Best Arabic share among the substantial readings (≥30 Arabic
+   * chars): max of arabic/(arabic+latin). Same root cause as
+   * bestArLatin — the pooled share sums Tesseract's Latin misreads
+   * across passes (real fronts pooled 0.66–0.75 and vetoed
+   * themselves at the 0.75 floor, while their cleanest reading
+   * shares 0.98–1.00). A genuinely Latin-heavy document stays
+   * Latin-heavy in its cleanest substantial reading.
+   */
+  bestArShare: number;
   /** Lines with >=2 Arabic words, no digits, not a label/header line. */
   arabicLinesMultiword: number;
   hdrJumhuriya: boolean;
@@ -82,6 +113,8 @@ export function emptyTemplateSignals(): TemplateSignals {
     lines: 0,
     arabicChars: 0,
     latinChars: 0,
+    bestArLatin: 0,
+    bestArShare: 0,
     arabicLinesMultiword: 0,
     hdrJumhuriya: false,
     hdrBitaqa: false,
@@ -123,6 +156,10 @@ export function extractTemplateSignals(rawText: string): TemplateSignals {
     out.chars = t.replace(/\s/g, '').length;
     out.arabicChars = (t.match(/[\u0600-\u06FF]/g) || []).length;
     out.latinChars = (t.match(/[A-Za-z]/g) || []).length;
+    // A single text is its own best Arabic reading.
+    out.bestArLatin = out.latinChars;
+    out.bestArShare =
+      out.arabicChars + out.latinChars > 0 ? out.arabicChars / (out.arabicChars + out.latinChars) : 0;
     for (const line of lines) {
       const arabicWords = line.match(ARABIC_WORD_RE) || [];
       if (arabicWords.length >= 2 && !/\d/.test(line) && !LABEL_LINE_RE.test(line)) {
@@ -169,6 +206,29 @@ export function extractTemplateSignals(rawText: string): TemplateSignals {
 /** Pool signals across several texts (OR booleans, sum counts, max runs). */
 export function mergeTemplateSignals(...list: TemplateSignals[]): TemplateSignals {
   const out = emptyTemplateSignals();
+  // The best Arabic reading (most Arabic chars) carries the Latin cap:
+  // its Latin load is the document's real Latin load, not the sum of
+  // every pass's Tesseract misreads. Measured: a Tesseract retry can
+  // read MORE Arabic than Paddle (and proportionally more Latin
+  // misreads), so "most Arabic" still vetoes real fronts — the cap
+  // reads the MINIMUM Latin load among the substantial readings
+  // (≥30 Arabic chars). A genuinely Latin-heavy document stays
+  // Latin-heavy in every substantial reading; a front's cleanest
+  // reading carries 0–1 Latin chars. The same selection drives the
+  // Arabic-share guard: the MAXIMUM share among the substantial
+  // readings (a front's cleanest reading shares 0.98–1.00; the pooled
+  // share sums the same misreads and vetoed real fronts at 0.66–0.75).
+  let bestArLatin = Number.POSITIVE_INFINITY;
+  let bestArShare = 0;
+  for (const s of list) {
+    if (s.arabicChars >= 30) {
+      if (s.latinChars < bestArLatin) bestArLatin = s.latinChars;
+      const share = s.arabicChars / (s.arabicChars + s.latinChars);
+      if (share > bestArShare) bestArShare = share;
+    }
+  }
+  out.bestArLatin = bestArLatin;
+  out.bestArShare = bestArShare;
   for (const s of list) {
     out.chars += s.chars;
     out.lines += s.lines;
@@ -240,13 +300,12 @@ export function scoreTemplate(s: TemplateSignals): TemplateScore {
   }
   const totalLatin = s.latinChars;
   const totalArabic = s.arabicChars;
-  const arabicShare = totalArabic + totalLatin > 0 ? totalArabic / (totalArabic + totalLatin) : 0;
-  // Latin cap is 25, not 10: a real front carries 11-12 Latin chars from
-  // the card serial (AB1234567-style) plus dates, while a Latin-heavy
-  // passport carries 100+; the 75% Arabic-share rule is the real guard
-  // (live: two fronts with 11-12 Latin chars fell through at cap 10).
+  // Card-detection track (2026-12-05): the Arabic-share guard reads
+  // bestArShare (the cleanest substantial reading's share), NOT the
+  // pooled share — the pooled share sums Tesseract's Latin misreads
+  // across passes and vetoed real fronts at 0.66–0.75.
   const arabicHeavy =
-    totalArabic >= 30 && totalLatin <= 25 && arabicShare >= 0.75 && s.lines >= 3;
+    totalArabic >= 30 && s.bestArLatin <= 25 && s.bestArShare >= 0.75 && s.lines >= 3;
   const frontReasons: string[] = [];
   if (s.hdrBitaqa) frontReasons.push('bitaqa');
   if (s.hdrJumhuriya) frontReasons.push('jumhuriya');

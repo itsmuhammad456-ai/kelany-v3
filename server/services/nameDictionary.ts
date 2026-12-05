@@ -245,6 +245,22 @@ function matchWord(word: string): WordMatch | null {
   if (!best) return null;
   // Ambiguity guard: if another DIFFERENT name is (near-)equally close, refuse.
   if (secondDistance - best.distance < 0.5) return null;
+  // Nisba / terminal-letter guard (2026-12-05): a real derived form must
+  // never be "corrected" to its base. حسني is a different name from حسن,
+  // عبده from عبد, بدري from بدر — the printed form is the truth, and
+  // distance 1 (a single trailing ي/ه) is exactly how a derived form
+  // differs from its base (a dictionary correction to the base made even
+  // a correct engine reading wrong). When the word is the canonical + a
+  // terminal ي/ه (with or without a leading ال), keep the word as-is
+  // (exact, distance 0).
+  // Theoretical counter-risk (an engine ADDING a terminal ي to a base
+  // name) is not observed in the measured errors — deletion/garbling is
+  // the dominant mode — and the value still passes the engine-agreement
+  // merge before it can be auto-confirmed.
+  const derivedForms = [word, word.startsWith('ال') ? word.slice(2) : ''];
+  if (derivedForms.some((v) => v && (v === best.norm + 'ي' || v === best.norm + 'ه'))) {
+    return { canonical: word, distance: 0, confidence: 1 };
+  }
   return {
     canonical: best.canonical,
     distance: best.distance,

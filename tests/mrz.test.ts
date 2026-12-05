@@ -4,7 +4,7 @@
 // confusion repair, and an unrepairable digit error.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mrzCheckDigit, parseMrz, resolveDobYear } from '../server/services/mrzParser.ts';
+import { mrzCheckDigit, parseMrz, parseMrzAnchored, mrzCheckScore, resolveDobYear } from '../server/services/mrzParser.ts';
 
 const TD3_L1 = 'P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<';
 const TD3_L2 = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10';
@@ -284,4 +284,70 @@ test('PaddleOCR follow-up: a short all-letters line WITHOUT << is still not an M
   // never become a candidate, or any two long lines would parse as MRZ.
   assert.equal(parseMrz('NATIONAL IDENTITY CARD\nTEST DOCUMENT'), null);
   assert.equal(parseMrz(['TESTMARIA', '8506302F3006298DEU<<<<<<<<<<<Q']), null);
+});
+
+test('Anchor-based: left-truncated row 2 recovers its number from the printed page (check-digit proven)', () => {
+  // Real-20 failure mode: the holder photo covers the first 4 chars of
+  // row 2 ('A123'), so the strict parser never sees two candidate
+  // lines. The anchor finds row 2 by structure; the printed
+  // 'Passport No. A12345678' supplies the hidden leading chars, and
+  // the ICAO check digit proves the recovery is unique.
+  const r = parseMrzAnchored([
+    'PASSPORT',
+    'Surname TEST',
+    'Passport No. A12345678',
+    'P<EGYTEST<<AHMED<<MOHAMED<<<<<<<<<<<<<<<<<<<',
+    '456784EGY9003222M3205105<<<<<<<<<<<<<<04'
+  ]);
+  assert.ok(r, 'anchor should find the truncated row 2');
+  assert.equal(r.format, 'TD3');
+  assert.equal(r.documentNumber.value, 'A12345678');
+  assert.equal(r.documentNumber.checkDigitOk, true);
+  assert.equal(r.dateOfBirth.value, '1990-03-22');
+  assert.equal(r.dateOfBirth.checkDigitOk, true);
+  assert.equal(r.expiryDate.value, '2032-05-10');
+  assert.equal(r.surname, 'TEST');
+  assert.equal(r.givenNames, 'AHMED MOHAMED');
+  assert.equal(r.allChecksOk, true, 'reconstructed row 2 passes every check digit');
+  assert.ok(r.repairs.some((rep) => rep.field === 'mrz-anchor'), 'truncation must be recorded');
+  assert.ok(r.repairs.some((rep) => rep.field === 'documentNumber'), 'recovery must be recorded');
+});
+
+test('Anchor-based: ambiguous check-digit recovery returns no number (never guesses)', () => {
+  // ICAO example: 'L898902C3' and '1898902C3' share check digit 6, so
+  // a truncated row 2 cannot prove which one is real — the number
+  // stays empty while the check-proven dates still parse.
+  const r = parseMrzAnchored([
+    'P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<',
+    '02C36UTO7408122F1204159ZE184226B<<<<<10',
+    'Passport No. L898902C3'
+  ]);
+  assert.ok(r, 'anchor still parses the dates');
+  assert.equal(r.documentNumber.value, '', 'ambiguous number stays empty');
+  assert.equal(r.documentNumber.checkDigitOk, false);
+  assert.equal(r.dateOfBirth.value, '1974-08-12');
+  assert.equal(r.dateOfBirth.checkDigitOk, true);
+  assert.equal(r.expiryDate.value, '2012-04-15');
+  assert.equal(r.surname, 'ERIKSSON');
+  assert.equal(r.givenNames, 'ANNA MARIA');
+  assert.equal(r.allChecksOk, false, 'unproven number + failed composite stay flagged');
+});
+
+test('Anchor-based: a lone truncated row 2 (name line lost) still parses its dates', () => {
+  const r = parseMrzAnchored(['456784EGY9003222M3205105<<<<<<<<<<<<<<04']);
+  assert.ok(r);
+  assert.equal(r.documentNumber.value, '', 'no printed source, no recovery — number stays empty');
+  assert.equal(r.dateOfBirth.value, '1990-03-22');
+  assert.equal(r.expiryDate.value, '2032-05-10');
+  assert.equal(r.surname, '', 'no name row — no name is invented');
+  assert.equal(r.allChecksOk, false);
+});
+
+test('mrzCheckScore counts passing check digits', () => {
+  const full = parseMrz([TD3_L1, TD3_L2]);
+  assert.ok(full);
+  assert.equal(mrzCheckScore(full), 4);
+  const broken = parseMrz([TD3_L1, 'L898902C36UTO7408122F1204158ZE184226B<<<<<10']);
+  assert.ok(broken);
+  assert.ok(mrzCheckScore(broken) < 4, 'a failing expiry check lowers the score');
 });

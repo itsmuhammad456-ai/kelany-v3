@@ -14,7 +14,7 @@
 //   stores no row). Nothing like `OCR_ENGINE_FALLBACK:` is ever stored.
 import fs from 'node:fs';
 import sharp from 'sharp';
-import { parseMrz, detectMrzLines, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
+import { parseMrz, detectMrzLines, parseMrzAnchored, mrzCheckScore, type MrzParseResult, type MrzRepair } from './mrzParser.ts';
 import {
   extractEgyptianIdFields,
   normalizeArabicDigits,
@@ -34,10 +34,12 @@ import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, preproc
 import { detectAndFlatten, type DetectedQuad } from './cardDetect.ts';
 import { cropUnwarpedStrip, pickBetterDigitRead } from './unwarpedStrip.ts';
 import { locateMrzBand } from './mrzBand.ts';
-import { readIdStrip, digitReadConfidence, dobPrefixFromDob, type DigitReadResult } from './digitReader.ts';
+import { imageSharpnessScore, type ImageSharpness } from './imageSharpness.ts';
+import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, type DigitReadResult } from './digitReader.ts';
 import { normalizeName } from './nameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
+  EGY_ID_FRONT_TOP_NAME_ZONE,
   EGY_ID_BACK_ZONE_MAP,
   cropZone,
   extractNameFromZoneText,
@@ -53,6 +55,8 @@ import {
   type ZonePrimary
 } from './ocrZones.ts';
 import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
+import { runDigitLadder, cropBottomStripOriginal, digitLadderEvidence, runLazyNidPath, lazyNidEvidence, type DigitLadderResult, type LazyNidResult } from './digitLadder.ts';
+import { unionMergeTexts } from './unionMerge.ts';
 import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
 import { extractTemplateSignals, mergeTemplateSignals, scoreTemplate } from './templateClassify.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
@@ -188,6 +192,12 @@ export interface OcrScanDiagnostics {
   /** MRZ band method: 'det' (detected strip) or 'geometric' (bottom 35%); null when the MRZ pass never ran. */
   mrzBandMethod: 'det' | 'geometric' | null;
   /**
+   * Image sharpness (track 3, 2026-12-04): Laplacian variance of the
+   * original photo (V2's image_sharpness_score, threshold 25). A
+   * diagnostic hint only — a soft photo is NEVER a scan failure.
+   */
+  sharpness?: ImageSharpness;
+  /**
    * Digit-strip comparison (depth-2 track, 2026-12-04): which strip the
    * chosen digit-reader result came from, and both strips' evidence
    * (metrics only — mean MSE, top-1/beam agreement, abstention reason;
@@ -198,7 +208,18 @@ export interface OcrScanDiagnostics {
     source: 'flattened' | 'unwarped';
     flat: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string };
     unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
+    /** Port track (2026-12-04): Tesseract digit ladder evidence (metrics only — never a number). */
+    ladder: { attempted: boolean; found: boolean; bestLen: number; attempts: number; multiscale1xRan: boolean; ms: number };
+    /** Card-detection track (2026-12-05): lazy NID path evidence (metrics only — never a number). */
+    lazy: { attempted: boolean; found: boolean; bestLen: number; attempts: number; stripsAttempted: number; stripFound: string | null; ms: number };
   };
+  /**
+   * Union merge (port track, 2026-12-04): lines merged across the tried
+   * preprocessing variants, near-duplicates dropped, variants that
+   * contributed, and the fields the union parse filled (empty in the
+   * winner parse). Absent when only one variant ran.
+   */
+  union?: { lines: number; dropped: number; variants: number; filledFields: string[] };
   /**
    * Score-based template classification (depth-2 track 3): how the
    * template was decided and, when a Paddle classification pass ran,
@@ -598,6 +619,21 @@ export function parseArabicOrEnglishIdText(
   if (mrzLines.length >= 2) {
     mrz = parseMrz(mrzLines, now);
   }
+  // 1b. Anchor-based MRZ fallback (track 3, 2026-12-04): the strict
+  // parser above needs two near-complete candidate lines, so a
+  // left-truncated row 2 (holder photo over the number) or a row 2
+  // the candidate filter rejected never parses — on the real-20 set
+  // MRZ was detected in only 2/10 passports. The anchor parser
+  // finds row 2 by structure at ANY offset and recovers a truncated
+  // number only when the ICAO check digit proves exactly one
+  // candidate. It never overrides a strict parse whose checks all
+  // pass; acceptance is by strictly more passing check digits.
+  if ((!mrz || !mrz.allChecksOk) && !isMarriage && !isIdBack) {
+    const anchored = parseMrzAnchored(lines, now);
+    if (anchored && (!mrz || mrzCheckScore(anchored) > mrzCheckScore(mrz))) {
+      mrz = anchored;
+    }
+  }
   if (mrz) {
     repairs.push(...mrz.repairs);
     if (!mrz.allChecksOk) warnings.push('MRZ check digit(s) failed — verify every field manually');
@@ -982,7 +1018,17 @@ export function parseArabicOrEnglishIdText(
       fields.fullNameAr.lowConfidence = true;
     }
   }
-  if (mrz && idNumber) {
+  // (merge fix 2026-12-04: the `&& idNumber` guard used to sit on this
+  // block, so a failing MRZ whose number came back EMPTY was never
+  // flagged — the anchor parser can replace a strict parse with one
+  // whose number field is unrecoverable (truncated, no printed-page
+  // proof), leaving idNumber '' and needsReview undefined. An MRZ
+  // whose document-number check did not pass is suspect whether or
+  // not a number value survived: flag it either way. An empty field
+  // is already lowConfidence from mkField; needsReview is the part
+  // that was missing. Pinned by the structural-fix test 'failing MRZ
+  // flags both the name and the number'.)
+  if (mrz) {
     // The number is trusted on ITS OWN check digit alone — a failing
     // DOB/expiry check must not impeach a number whose own check digit
     // passes (pinned by the fixture-08 test: the DOB digit was
@@ -1248,6 +1294,15 @@ function retryFillsMoreFields(retryParsed: OcrExtractionResult, firstParsed: Ocr
 export interface FrontZoneData {
   namePaddle: ZoneEngineText;
   nameTesseract: ZoneEngineText;
+  /**
+   * Name-track (2026-12-05): top-card name band readings, present only
+   * when more than one document quad was detected (multiCard). The
+   * standard name zone lands on the top card's address on a multi-card
+   * union image, so the top band is the only zone that can read card
+   * 1's name. Null when the top band was not run (single card).
+   */
+  topNamePaddle: ZoneEngineText | null;
+  topNameTesseract: ZoneEngineText | null;
   stripPaddle: ZoneEngineText;
   stripTesseract: ZoneEngineText;
   /** Digit-reader result on the strip crop (null when the read threw). */
@@ -1264,6 +1319,24 @@ export interface FrontZoneData {
   /** True when an unwarped strip was supplied (false = the flattened strip ran alone). */
   digitReadUnwarpedAttempted: boolean;
   digitStripSource: 'flattened' | 'unwarped';
+  /**
+   * Port track (2026-12-04): the Tesseract digit ladder on the bottom
+   * strip of the ORIGINAL photo (V2's NID band). Runs only when the
+   * digit reader abstained (the merge ignores it otherwise).
+   */
+  digitLadder: DigitLadderResult | null;
+  /** True when the ladder ran (false = reader already had a number, or no strip). */
+  digitLadderAttempted: boolean;
+  /**
+   * Card-detection track (2026-12-05): the lazy NID path on the
+   * ORIGINAL photo (extent-bottom strip + V2 photo bands). Runs only
+   * when the digit reader AND the ladder both abstained; its number
+   * flows through the same merge gates as the ladder's (structure +
+   * DOB veto, always needsReview).
+   */
+  lazyNid: LazyNidResult | null;
+  /** True when the lazy path ran (false = reader or ladder already had a number, or no photo). */
+  lazyNidAttempted: boolean;
   zoneMs: number;
 }
 
@@ -1302,20 +1375,35 @@ async function recognizeZoneWithBothEngines(
  */
 export async function collectFrontZoneData(
   original: Buffer,
-  opts: { unwarpedStrip?: Buffer | null } = {}
+  opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null; lazyPhoto?: Buffer | null; multiCard?: boolean } = {}
 ): Promise<FrontZoneData> {
   const t0 = Date.now();
   const strip = await cropIdStripBand(original);
   const nameCrop = await cropZone(original, EGY_ID_FRONT_ZONES.name);
-  const [nameEngines, stripEngines] = await Promise.all([
+  // Name-track (2026-12-05): on a multi-card photo also crop the top
+  // card's name band — the standard zone lands on the address there.
+  // Runs in parallel with the other recognitions; null on single cards.
+  // Gated on BOTH quads.length > 1 AND the flattened image being
+  // PORTRAIT: quads.length > 1 alone is true for single cards too (the
+  // union plus fragment clusters — WA0013 has 3 quads for 1 card), and
+  // the top band then read header garbage that overrode the correct
+  // standard zone name. Two stacked cards make a portrait union; one
+  // card (85.6x54mm, aspect 1.58) always flattens landscape.
+  const flatMeta = await sharp(original).metadata();
+  const isPortraitUnion = (flatMeta.height || 0) > (flatMeta.width || 0);
+  const topNameCrop =
+    opts.multiCard && isPortraitUnion ? await cropZone(original, EGY_ID_FRONT_TOP_NAME_ZONE) : null;
+  const [nameEngines, stripEngines, topNameEngines] = await Promise.all([
     recognizeZoneWithBothEngines(nameCrop),
-    recognizeZoneWithBothEngines(strip)
+    recognizeZoneWithBothEngines(strip),
+    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop) : Promise.resolve(null)
   ]);
   const summarize = (r: DigitReadResult): DigitReadSummary => ({
     number: r.number,
     confidence: digitReadConfidence(r),
     dobPrefix: r.dobPrefix,
     dobKnown: r.dobKnown,
+    dobMismatch: r.dobMismatch,
     meanMse: r.meanMse,
     agree: r.agree,
     gateReason: r.gateReason
@@ -1336,9 +1424,42 @@ export async function collectFrontZoneData(
     }
   }
   const picked = pickBetterDigitRead(digitReadFlat, digitReadUnwarped);
+  // Port track (2026-12-04): the Tesseract digit ladder runs ONLY when
+  // the digit reader abstained — the merge ignores a ladder number
+  // whenever the reader has one, so running it then would only cost
+  // time (up to 8 sequential recognitions). A failed ladder reads as
+  // null and never changes the result.
+  let digitLadder: DigitLadderResult | null = null;
+  const ladderBuf = opts.ladderStrip ?? null;
+  const ladderAttempted = Boolean(ladderBuf) && !picked.read?.number;
+  if (ladderAttempted && ladderBuf) {
+    try {
+      digitLadder = await runDigitLadder(ladderBuf, opts.ladderStrip1x ?? null);
+    } catch {
+      digitLadder = null;
+    }
+  }
+  // Card-detection track (2026-12-05): the lazy NID path runs ONLY
+  // when the reader AND the ladder both abstained — its strips are
+  // detection-independent (extent band + V2 photo bands on the
+  // original photo), so it can rescue the number when the quad was a
+  // fragment or detection failed outright. A failed lazy path reads
+  // as null and never changes the result.
+  let lazyNid: LazyNidResult | null = null;
+  const lazyPhoto = opts.lazyPhoto ?? null;
+  const lazyNidAttempted = Boolean(lazyPhoto) && !picked.read?.number && !digitLadder?.number;
+  if (lazyNidAttempted && lazyPhoto) {
+    try {
+      lazyNid = await runLazyNidPath(lazyPhoto);
+    } catch {
+      lazyNid = null;
+    }
+  }
   return {
     namePaddle: nameEngines.paddle,
     nameTesseract: nameEngines.tesseract,
+    topNamePaddle: topNameEngines ? topNameEngines.paddle : null,
+    topNameTesseract: topNameEngines ? topNameEngines.tesseract : null,
     stripPaddle: stripEngines.paddle,
     stripTesseract: stripEngines.tesseract,
     digitRead: picked.read,
@@ -1346,6 +1467,10 @@ export async function collectFrontZoneData(
     digitReadUnwarped,
     digitReadUnwarpedAttempted: unwarpedAttempted,
     digitStripSource: picked.source,
+    digitLadder,
+    digitLadderAttempted: ladderAttempted,
+    lazyNid,
+    lazyNidAttempted,
     zoneMs: Date.now() - t0
   };
 }
@@ -1370,12 +1495,55 @@ export function digitStripEvidence(data: FrontZoneData): {
   source: 'flattened' | 'unwarped';
   flat: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string };
   unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
+  ladder: ReturnType<typeof digitLadderEvidence>;
+  lazy: ReturnType<typeof lazyNidEvidence>;
 } {
   return {
     source: data.digitStripSource,
     flat: digitStripReadEvidence(data.digitReadFlat),
-    unwarped: data.digitReadUnwarpedAttempted ? digitStripReadEvidence(data.digitReadUnwarped) : null
+    unwarped: data.digitReadUnwarpedAttempted ? digitStripReadEvidence(data.digitReadUnwarped) : null,
+    ladder: digitLadderEvidence(data.digitLadder),
+    lazy: lazyNidEvidence(data.lazyNid)
   };
+}
+
+/**
+ * Union fill (port track, 2026-12-04): copy fields from the union
+ * parse into the winner parse ONLY where the winner left a field
+ * empty, and only when both parses agree on the template. A filled
+ * field keeps the union value's confidence capped at 50 and is always
+ * flagged needsReview + lowConfidence — the union text mixes variants,
+ * so a filled value is a lead for the reviewer, never an accepted
+ * fact. Returns the filled field names (for the warning). Pure —
+ * unit-tested in tests/union-merge.test.ts.
+ */
+export function fillEmptyFieldsFromUnion(
+  parsed: OcrExtractionResult,
+  unionParsed: OcrExtractionResult
+): string[] {
+  if (unionParsed.template !== parsed.template) return [];
+  const filled: string[] = [];
+  const keys = Object.keys(parsed.fields) as Array<keyof typeof parsed.fields>;
+  for (const key of keys) {
+    const target = parsed.fields[key];
+    const source = unionParsed.fields[key];
+    if (!target || !source) continue;
+    if (target.value || !source.value) continue;
+    parsed.fields[key] = {
+      ...source,
+      confidence: Math.min(source.confidence, 50),
+      lowConfidence: true,
+      verified: false,
+      needsReview: true
+    };
+    filled.push(key);
+  }
+  if (filled.includes('idNumber')) {
+    const id = parseEgyptianNationalId(parsed.fields.idNumber.value);
+    if (id && id.structureOk) parsed.egyptianId = id;
+  }
+  if (filled.length > 0) parsed.requiresHumanReview = true;
+  return filled;
 }
 
 /**
@@ -1387,14 +1555,47 @@ export function mergeFrontZones(
   data: FrontZoneData,
   opts: { namePrimary?: ZonePrimary; numberPrimary?: NumberPrimary; dobPrefix?: string | null } = {}
 ): { name: MergedField; number: MergedField } {
-  const name = mergeNameField(data.namePaddle, data.nameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+  let name = mergeNameField(data.namePaddle, data.nameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+  // Name-track (2026-12-05): multi-card top band. The standard zone
+  // lands on the top card's address on a multi-card union image, so
+  // its name is empty or a disputed rest-only fragment. When the top
+  // band (card 1's own name lines) produced a merged name, prefer it
+  // only when the standard name is empty or a strict subset of the
+  // top-band name (the top band read the fuller name). A merely
+  // DISPUTED standard name is NOT enough — the top band can itself
+  // read header garbage, and preferring it over a correct-but-disputed
+  // standard name regressed WA0013. The top-band merge carries its own
+  // needsReview/confidence — a disputed top-band name stays flagged;
+  // it never silently overrides an agreed standard name.
+  if (data.topNamePaddle && data.topNameTesseract) {
+    const topName = mergeNameField(data.topNamePaddle, data.topNameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+    if (topName.value) {
+      const standardTokens = normalizeName(name.value).split(/\s+/).filter(Boolean);
+      const topTokens = normalizeName(topName.value).split(/\s+/).filter(Boolean);
+      const topIsFuller =
+        topTokens.length > standardTokens.length &&
+        standardTokens.every((t) => topTokens.includes(t));
+      if (!name.value || topIsFuller) {
+        name = topName;
+      }
+    }
+  }
   const paddleNums = extractNumberCandidates(data.stripPaddle.text);
   const tessNums = extractNumberCandidates(data.stripTesseract.text);
   const number = mergeNumberField(
     data.digitRead,
     paddleNums[0] ?? null,
     tessNums[0] ?? null,
-    { primary: opts.numberPrimary ?? 'digit-reader-paddle', dobPrefix: opts.dobPrefix ?? null }
+    {
+      primary: opts.numberPrimary ?? 'digit-reader-paddle',
+      dobPrefix: opts.dobPrefix ?? null,
+      // Card-detection track (2026-12-05): the lazy NID number sits
+      // behind the ladder's in the same merge slot — same gates
+      // (structure + DOB veto inside mergeNumberField), always
+      // needsReview. The ladder is tried first; the lazy number only
+      // counts when the ladder abstained.
+      ladderNum: data.digitLadder?.number ?? data.lazyNid?.number ?? null
+    }
   );
   return { name, number };
 }
@@ -1453,8 +1654,30 @@ export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: str
   const zoneTokens = zoneGuardTokens(zoneName);
   const wholeTokens = zoneGuardTokens(wholePageName);
   if (wholeTokens.length === 0) return true;
+  // Garbage gate (name track, 2026-12-05): a whole-page name that mixes
+  // scripts (Arabic + Latin in one string — a real printed name is one
+  // script) or carries symbols that never occur in a printed name is OCR
+  // garbage, not a name. It has no evidential value, so it must not
+  // block the zone: a whole-page reading like "aw! LAS محمد علي حسن"
+  // (Latin fragments mixed into the Arabic name) once blocked the
+  // correct dual-agree zone name. A single-script name (Arabic or Latin)
+  // is NOT garbage — it is still protected by the token rule below.
+  if (isGarbageNameText(wholePageName)) return true;
   if (zoneTokens.join(' ') === wholeTokens.join(' ')) return true;
   return wholeTokens.every((t) => zoneTokens.includes(t));
+}
+
+/**
+ * True when a name string is OCR garbage, not a name: mixed scripts
+ * (Arabic + Latin) or symbols that never occur in a printed name
+ * (hyphen/apostrophe/period/comma are NOT in the set — they are
+ * legitimate in Latin names or OCR noise).
+ */
+function isGarbageNameText(name: string): boolean {
+  const hasArabic = /[\u0600-\u06FF]/.test(name);
+  const hasLatin = /[A-Za-z]/.test(name);
+  if (hasArabic && hasLatin) return true;
+  return /[|!?"«»+_=\\/<>{}[\]@#$%^&*~`]/.test(name);
 }
 
 /**
@@ -1476,11 +1699,15 @@ export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: str
 async function applyFrontZonePass(
   original: Buffer,
   parsed: OcrExtractionResult,
-  unwarpedStrip: Buffer | null = null
+  unwarpedStrip: Buffer | null = null,
+  ladderStrip: Buffer | null = null,
+  ladderStrip1x: Buffer | null = null,
+  lazyPhoto: Buffer | null = null,
+  multiCard = false
 ): Promise<FrontZoneData | null> {
   let data: FrontZoneData;
   try {
-    data = await collectFrontZoneData(original, { unwarpedStrip });
+    data = await collectFrontZoneData(original, { unwarpedStrip, ladderStrip, ladderStrip1x, lazyPhoto, multiCard });
   } catch (err) {
     parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
     return null;
@@ -1491,6 +1718,15 @@ async function applyFrontZonePass(
 
   if (name.value) {
     const prevName = parsed.fields.fullName.value || parsed.fields.fullNameAr.value;
+    // Card-detection track (2026-12-05): whether the whole-page name
+    // was already flagged. A zone name that merely agrees with it must
+    // NOT unflag it (see the adopt branch below).
+    const prevNameFlagged = Boolean(
+      parsed.fields.fullName.needsReview ||
+        parsed.fields.fullName.lowConfidence ||
+        parsed.fields.fullNameAr?.needsReview ||
+        parsed.fields.fullNameAr?.lowConfidence
+    );
     // Zone-name guard (depth-2 merge, 2026-12-04): the template-class
     // track showed the zone pass overwriting a CORRECT whole-page name
     // with a TRUNCATED zone name on cut-off cards (front name
@@ -1536,9 +1772,25 @@ async function applyFrontZonePass(
           parsed.warnings.push('Zone name differs from the whole-page name — the zone value was kept; confirm it in review.');
         }
         const field = mergedToField(name);
+        // Card-detection track (2026-12-05): a zone name that agrees
+        // with an ALREADY-FLAGGED whole-page name must not unflag it.
+        // Both readings look at the same pixels, so agreement is not
+        // independent confirmation — internet ex1 proved it: both zone
+        // engines read the same wrong name, the dual-agree merge
+        // cleared the flag, and the card went from wrong-flagged
+        // (GENERIC, zone pass never ran) to wrong-UNFLAGGED once the
+        // classification fix let the zone pass run. Preserve the
+        // whole-page flag; a correct zone name stays correct
+        // (flagged), a wrong one stays flagged for review. The deeper
+        // dual-agree hole (a wrong name both engines agree on with no
+        // flagged whole-page value to preserve) is a later track.
+        if (prevNameFlagged) {
+          field.needsReview = true;
+          field.lowConfidence = true;
+        }
         parsed.fields.fullName = field;
         parsed.fields.fullNameAr = { ...field };
-        parsed.requiresHumanReview = parsed.requiresHumanReview || name.needsReview;
+        parsed.requiresHumanReview = parsed.requiresHumanReview || field.needsReview === true;
       }
     }
   }
@@ -1564,17 +1816,33 @@ async function applyFrontZonePass(
       }
       // DOB comes from the ID structure only when the printed DOB box
       // was read and agreed with the number (full or partial prefix);
-      // it is still unverified — the reviewer confirms it.
-      if (!parsed.fields.dateOfBirth.value && number.source === 'digit-reader' && data.digitRead?.dobPrefix) {
+      // it is still unverified — the reviewer confirms it. A
+      // dobMismatch number (unconstrained fallback) never fills the
+      // DOB: the box and the number disagree, so the DOB stays blank
+      // for the reviewer instead of taking a disputed value.
+      if (!parsed.fields.dateOfBirth.value && number.source === 'digit-reader' && data.digitRead?.dobPrefix && !data.digitRead.dobMismatch) {
         parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
       }
     }
     if (number.source === 'digit-reader' && data.digitRead) {
       parsed.warnings.push(
         `ID number read by the template digit reader (v9, mean MSE ${data.digitRead.meanMse.toFixed(3)}, agree ${data.digitRead.agree}/14, confidence ${number.confidence}) — UNVERIFIED, confirm before approval.` +
-          (data.digitRead.dobPrefix
-            ? ' DOB cross-check matched.'
-            : ' DOB box unreadable — no cross-check.')
+          (data.digitRead.dobMismatch
+            ? ' DOB box DISAGREES with the number — the printed birth-date reading may be wrong; verify the number against the card.'
+            : data.digitRead.dobPrefix
+              ? ' DOB cross-check matched.'
+              : ' DOB box unreadable — no cross-check.')
+      );
+    } else if (number.source === 'digit-ladder' && data.digitLadder?.number) {
+      parsed.warnings.push(
+        `ID number read by the Tesseract digit ladder (${data.digitLadder.attempts.length} rungs, longest digit run ${data.digitLadder.bestLen}) — UNVERIFIED, confirm before approval.`
+      );
+    } else if (number.source === 'digit-ladder' && data.lazyNid?.number) {
+      // Card-detection track (2026-12-05): the number came from the
+      // lazy NID path (detection-independent strips on the original
+      // photo) — same merge gates as the ladder, always needsReview.
+      parsed.warnings.push(
+        `ID number read by the lazy NID strip path (${data.lazyNid.stripFound ?? 'unknown strip'}, longest digit run ${data.lazyNid.bestLen}) — UNVERIFIED, confirm before approval.`
       );
     } else {
       parsed.warnings.push(
@@ -1685,6 +1953,7 @@ async function applyLegacyDigitReaderFallback(
       confidence: digitReadConfidence(r),
       dobPrefix: r.dobPrefix,
       dobKnown: r.dobKnown,
+      dobMismatch: r.dobMismatch,
       meanMse: r.meanMse,
       agree: r.agree,
       gateReason: r.gateReason
@@ -1703,7 +1972,11 @@ async function applyLegacyDigitReaderFallback(
     const evidence = {
       source: picked.source,
       flat: digitStripReadEvidence(flat),
-      unwarped: unwarpedAttempted ? digitStripReadEvidence(unwarped) : null
+      unwarped: unwarpedAttempted ? digitStripReadEvidence(unwarped) : null,
+      // Legacy fallback path: the ladder never runs here (it lives in
+      // the zone pass), so its evidence is "not attempted".
+      ladder: digitLadderEvidence(null),
+      lazy: lazyNidEvidence(null)
     };
     const digitRead = picked.read;
     if (digitRead && digitRead.number) {
@@ -1763,6 +2036,8 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // signal pool (first pass + retry candidates + CJK re-run). Free
   // evidence — these recognitions already ran.
   const passTexts: string[] = [];
+  /** Whole-page confidence per passTexts entry (parallel array). */
+  const passConfs: number[] = [];
 
   // DoS guard (WP-1): magic bytes FIRST. A non-image must never reach
   // sharp or the Tesseract worker thread — the baseline repro proved a
@@ -1774,6 +2049,19 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       'UNSUPPORTED_FILE_TYPE',
       'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
     );
+  }
+
+  // Sharpness diagnostic (track 3): Laplacian variance of the original
+  // photo. Never blocks the scan — a soft photo only earns a
+  // 'retake the photo' hint in the response (warning push near the end
+  // of this function). Computed once, up front, on the unflattened
+  // original (flattening would resample it). A diagnostic failure is
+  // never a scan failure.
+  let sharpness: ImageSharpness | null = null;
+  try {
+    sharpness = await imageSharpnessScore(original);
+  } catch {
+    sharpness = null;
   }
 
   // Structural fix 2026-12-04 (real-20 test): the zones were measured
@@ -1871,6 +2159,22 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     }
   }
 
+  // Port track (2026-12-04): the digit ladder reads the bottom strip of
+  // the ORIGINAL photo (V2's NID band, y 0.70–1.00 — independent of
+  // quad/template). Cropped here like the unwarped strip, best-effort:
+  // any failure skips the ladder (the incumbent behaviour). The 1x
+  // strip is the same crop at native resolution (multi-scale pass).
+  let ladderStripBuf: Buffer | null = null;
+  let ladderStrip1xBuf: Buffer | null = null;
+  try {
+    ladderStripBuf = await cropBottomStripOriginal(photoBeforeFlatten);
+    ladderStrip1xBuf = await cropBottomStripOriginal(photoBeforeFlatten, null);
+  } catch (err) {
+    console.log(`[ocr] ladder strip crop failed, ladder skipped: ${(err as Error).message}`);
+    ladderStripBuf = null;
+    ladderStrip1xBuf = null;
+  }
+
   const preprocessed = await preprocessImage(original, mode);
   const engineChoice = resolveOcrEngine(opts);
 
@@ -1878,6 +2182,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   const setDef = LANGUAGE_SETS[firstSet];
   const first = await recognizeWithEngine(preprocessed.buffer, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
   passTexts.push(first.text || '');
+  passConfs.push(first.confidence || 0);
   // Language/model diagnostics describe the MAIN engine (the first
   // pass): ONNX model files for Paddle, tessdata packs for Tesseract.
   const langDesc = isPaddleEngineName(first.engine)
@@ -1971,6 +2276,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       const candBuf = await cand.build();
       const candRun = await recognizeWithEngine(candBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
       passTexts.push(candRun.text || '');
+      passConfs.push(candRun.confidence || 0);
       if (cand.name === 'raw-resize') retry = 'raw-resize';
       retryVariants.push(cand.name);
       const candChars = (candRun.text || '').replace(/\s/g, '').length;
@@ -2001,6 +2307,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     const cjkSet = pickLanguageSet({ languageHint: 'chi_sim', mode });
     const cjk = await recognizeWithEngine(scanBuffer, { languageSet: cjkSet, psm: '11' }, 'main', engineChoice);
     passTexts.push(cjk.text || '');
+    passConfs.push(cjk.confidence || 0);
     bestText = cjk.text;
     bestConf = cjk.confidence;
     bestWords = cjk.wordConfidences;
@@ -2100,7 +2407,14 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     parsed.template !== 'EGY_ID_FRONT' &&
     parsed.template !== 'EGY_ID_BACK' &&
     parsed.template !== 'MARRIAGE_CERT';
-  if (looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) {
+  // ROI gate (track 3): the MRZ band crop + second OCR pass is the
+  // expensive ROI — run it only when the page has NOT already proven
+  // its MRZ at high confidence (all checks passing AND page_conf >=
+  // 90). A literal "page_conf < 0.90" gate would also skip the pass
+  // when a confident page simply never read its MRZ (the Paddle
+  // blind spot), so the gate is "already proven", not "low conf".
+  const mrzAlreadyProven = parsed.mrz?.allChecksOk === true && parsed.overallConfidence >= 90;
+  if ((looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) && !mrzAlreadyProven) {
     try {
       // MRZ band detection (structural fix 2026-12-04): on tilted
       // phone photos the MRZ strip was found in 1/11 only — the
@@ -2205,6 +2519,38 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     }
   }
 
+  // Union merge (port track, 2026-12-04): the retry race tried several
+  // whole-page variants — merge their LINES (fuzzy dedup, highest
+  // confidence wins) and parse the union text. The union parse only
+  // FILLS fields the winner left empty (never overwrites) on the same
+  // template; every filled field is review-flagged. This recovers the
+  // case no single variant read everything (name in one, number in
+  // another) without ever discarding the winner's values.
+  let unionFilledFields: string[] = [];
+  let unionDiagnostics: { lines: number; dropped: number; variants: number } | null = null;
+  if (passTexts.length > 1) {
+    try {
+      const union = unionMergeTexts(passTexts.map((t, i) => ({ text: t, confidence: passConfs[i] ?? 0 })));
+      unionDiagnostics = { lines: union.lines.length, dropped: union.droppedDuplicates, variants: union.variantsUsed };
+      if (union.text && union.text !== bestText) {
+        const unionParsed = parseArabicOrEnglishIdText(union.text, bestWords, bestConf, {
+          side: opts.side,
+          templateId: opts.templateId,
+          classifiedTemplate: classifiedHint,
+          classificationReasons: parsed.templateClassification?.method === 'score' ? parsed.templateClassification.reasons : undefined
+        });
+        unionFilledFields = fillEmptyFieldsFromUnion(parsed, unionParsed);
+        if (unionFilledFields.length > 0) {
+          parsed.warnings.push(
+            `Union of the tried preprocessing variants filled ${unionFilledFields.length} empty field(s) (${unionFilledFields.join(', ')}) — confirm in review.`
+          );
+        }
+      }
+    } catch (err) {
+      console.log(`[ocr] union merge failed, kept the winner parse: ${(err as Error).message}`);
+    }
+  }
+
   // Dual-engine zone pass (focus track): front cards get the name
   // zone + the number strip through both engines (digit reader
   // primary for the number); backs get the marital-status +
@@ -2214,19 +2560,66 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // fallback runs instead: it only fills an empty ID number.
   if (parsed.template === 'EGY_ID_FRONT') {
     if (opts.dualEngineZones !== false) {
-      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf);
+      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf, photoBeforeFlatten, cardDetectInfo.multiCard);
       if (zoneData) digitStrip = digitStripEvidence(zoneData);
     } else if (!parsed.fields.idNumber.value) {
       digitStrip = await applyLegacyDigitReaderFallback(original, parsed, unwarpedStripBuf);
     }
   } else if (parsed.template === 'EGY_ID_BACK' && opts.dualEngineZones !== false) {
     await applyBackZonePass(original, parsed);
+  } else if (parsed.template === 'GENERIC' && !parsed.fields.idNumber.value) {
+    // Card-detection track (2026-12-05): GENERIC cards never get the
+    // front zone pass, so the digit reader and the ladder never run
+    // for them — the number strip path is dead (internet-8 baseline:
+    // 2/3 HF cards GENERIC, digitStrip null). Run the lazy NID path
+    // on the original photo as a last resort. Same gates as the
+    // ladder: structure + DOB veto, always needsReview, never
+    // auto-accepted. Passports and other templates are excluded: the
+    // lazy path hunts an Egyptian national number, which must never
+    // fill a passport document-number field.
+    try {
+      const lazy = await runLazyNidPath(photoBeforeFlatten);
+      const lazyEvidence = lazyNidEvidence(lazy);
+      digitStrip = {
+        source: 'flattened',
+        flat: { hasNumber: false, meanMse: 0, agree: 0, gateReason: 'no front zone pass (GENERIC)' },
+        unwarped: null,
+        ladder: digitLadderEvidence(null),
+        lazy: lazyEvidence
+      };
+      if (lazy.number) {
+        const dobRaw = parsed.fields.dateOfBirth.value;
+        const dobPrefix = /^\d{4}-\d{2}-\d{2}$/.test(dobRaw) ? dobPrefixFromDob(dobRaw) : null;
+        const parsedId = parseEgyptianNationalId(lazy.number);
+        const vetoed = dobPrefix ? !dobPrefixMatches(dobPrefix, lazy.number) : false;
+        if (parsedId && parsedId.structureOk && !vetoed) {
+          parsed.egyptianId = parsedId;
+          parsed.fields.idNumber = { value: lazy.number, confidence: dobPrefix ? 50 : 45, lowConfidence: true, verified: false, source: 'lazy-nid-strip' };
+          parsed.warnings.push(
+            `ID number read by the lazy NID strip path (${lazy.stripFound ?? 'unknown strip'}, longest digit run ${lazy.bestLen}) — UNVERIFIED, confirm before approval.`
+          );
+          parsed.requiresHumanReview = true;
+          recomputeOverall(parsed);
+        }
+      }
+    } catch (err) {
+      console.log(`[ocr] lazy NID path failed on GENERIC card: ${(err as Error).message}`);
+    }
   }
 
   // Pre-scan warnings (e.g. multi-card) are pushed LAST: the MRZ merge
   // and the accurate-mode pass can replace `parsed` with a fresh parse,
   // which would silently drop warnings pushed earlier.
   if (preScanWarnings.length) parsed.warnings.push(...preScanWarnings);
+
+  // Sharpness hint (track 3): diagnostic only — never a failure, never
+  // a block. The receptionist sees it in the modal's warnings and can
+  // retake the photo when the fields came back thin.
+  if (sharpness?.ok && sharpness.tooSoft) {
+    parsed.warnings.push(
+      `الصورة غير حادة (حدة Laplacian ${sharpness.laplacianVar}، الحد 25) — أعد التصوير بإضاءة أفضل وثبّت الهاتف إن أمكن؛ الحقول قد تكون ناقصة.`
+    );
+  }
   parsed.processingMs = Date.now() - started;
   // The engine that produced the final text (the parse function itself
   // hardcodes the Tesseract name for direct unit-test calls).
@@ -2274,7 +2667,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     retryWinner,
     cardDetect: cardDetectInfo,
     mrzBandMethod,
+    sharpness: sharpness ?? undefined,
     digitStrip: digitStrip ?? undefined,
+    union: unionDiagnostics ? { ...unionDiagnostics, filledFields: unionFilledFields } : undefined,
     templateClassification: parsed.templateClassification,
     templateClassMs,
     preprocessedBlank: preprocessedLooksBlank(preprocessed.stats),
@@ -2288,8 +2683,9 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       `class=${parsed.templateClassification?.method ?? 'n/a'}:${parsed.templateClassification?.template ?? parsed.template} ` +
       `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
       `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
-      `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} ` +
-      `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'})` : 'n/a'} ` +
+      `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} sharp=${sharpness ? `${sharpness.laplacianVar}${sharpness.tooSoft ? '/soft' : ''}` : 'n/a'} ` +
+      `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'},ladder:${digitStrip.ladder.attempted ? (digitStrip.ladder.found ? 'read' : `best${digitStrip.ladder.bestLen}`) : 'n/a'},lazy:${digitStrip.lazy.attempted ? (digitStrip.lazy.found ? 'read' : `best${digitStrip.lazy.bestLen}`) : 'n/a'})` : 'n/a'} ` +
+      `union=${unionDiagnostics ? `${unionDiagnostics.lines}lines/${unionDiagnostics.dropped}dup/${unionDiagnostics.variants}var filled:${unionFilledFields.length}` : 'n/a'} ` +
       `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
       `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
   );
