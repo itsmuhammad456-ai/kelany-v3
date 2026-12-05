@@ -1058,14 +1058,27 @@ export function searchStripGrey(grey: GreyImage, dobPrefix: string | null, bank?
   };
   best = searchOne(work);
   // Phase 2 (bounded fallback, NOT a blind sweep): only when the cheap
-  // path found nothing confident-and-checksum-passing. A tilted photo's
-  // close calls flip with a small rotation — v9's correct card1 read
-  // came from -3° (angle-0 adaptive reads its last digit as 1, not 2).
-  // Each rotation re-runs the same cheap-first variants with early exit.
+  // path found nothing confident-and-checksum-passing. The deskew
+  // estimate can be wrong by ~10deg on strips whose dominant lines are
+  // card edges, not the digit row (WA0002: the estimator returns -5deg,
+  // sending the search to +5deg, while the row is level at -3..-8deg
+  // raw — and the old relative +/-3deg rotations could never reach
+  // it). So phase 2 sweeps ABSOLUTE rotations of the raw strip,
+  // outward from 0deg in 1.5deg steps. The step is 1.5deg, not 2deg,
+  // because the synthetic tilted fixture's winning window is that
+  // narrow (its unwarped strip reads only at +1.5deg: at 0deg the
+  // record is wrong, at +2deg no row is found at all); real-card
+  // windows are wider (WA0002 -8..-3, WA0016 -5..+2, WA0013 -3..+9).
+  // Angles already covered by phase 1 (the deskewed angle) are
+  // skipped. Early exit on confident+checksum.
   const needsPhase2 = !best || !isConfident(best) || !best.checksumOk;
   if (needsPhase2) {
-    for (const angle of [-3, 3, -1.5, 1.5]) {
-      const rotated = rotateGrey(work, angle);
+    const tried = new Set<number>();
+    tried.add(Math.round(-skew * 2) / 2);
+    for (const angle of [0, -1.5, 1.5, -3, 3, -4.5, 4.5, -6, 6, -7.5, 7.5, -9, 9]) {
+      if (tried.has(angle)) continue;
+      tried.add(angle);
+      const rotated = rotateGrey(grey, angle);
       const rec = searchOne(rotated);
       if (rec && (!best || rec.meanMse < best.meanMse)) best = rec;
       const cur = best;
