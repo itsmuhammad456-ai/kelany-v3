@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Users, Plus, GitMerge, MessageSquarePlus, ScanText } from 'lucide-react';
+import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
+import { StayDocumentsModal } from '../components/StayDocumentsModal';
 
 interface GuestRow {
   id: number;
@@ -44,6 +45,8 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrGuestId, setOcrGuestId] = useState<number | null>(null);
   const canScanId = user.permissions.includes('ocr.scan');
+  // Stay documents print ("طباعة وثيقة النزيل") — single-guest reprint.
+  const [docsGuestId, setDocsGuestId] = useState<number | null>(null);
 
   const handleOcrLinked = (g: OcrConfirmedGuest) => {
     load();
@@ -193,6 +196,12 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                     <ScanText className="w-3.5 h-3.5" /> {lang === 'ar' ? 'مسح بطاقة' : 'Scan ID'}
                   </button>
                 )}
+                <button
+                  onClick={() => setDocsGuestId(selected.guest.id)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" /> {lang === 'ar' ? 'طباعة الوثيقة' : 'Print document'}
+                </button>
                 <button onClick={() => setSelected(null)} className="px-2 py-1 rounded border">✕</button>
               </div>
             </div>
@@ -248,6 +257,16 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           guestId={ocrGuestId}
           onClose={() => { setOcrOpen(false); setOcrGuestId(null); }}
           onLinked={handleOcrLinked}
+        />
+      )}
+
+      {/* Single-guest document print (reprint from the guest panel). */}
+      {docsGuestId != null && (
+        <StayDocumentsModal
+          open={true}
+          lang={lang}
+          guestId={docsGuestId}
+          onClose={() => setDocsGuestId(null)}
         />
       )}
     </div>

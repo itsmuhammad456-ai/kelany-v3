@@ -8,6 +8,7 @@ import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { PrintModal } from '../components/PrintModal';
+import { StayDocumentsModal } from '../components/StayDocumentsModal';
 import type { BoardData } from './frontdesk/types';
 import { TodayBoard } from '../components/reservations/TodayBoard';
 import {
@@ -84,6 +85,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [paymentBooking, setPaymentBooking] = useState<BookingRow | null>(null);
   const [editBooking, setEditBooking] = useState<BookingRow | null>(null);
   const [printBooking, setPrintBooking] = useState<BookingRow | null>(null);
+  // Stay guest documents ("طباعة وثائق النزلاء") — per-stay print sheet.
+  const [stayDocsBooking, setStayDocsBooking] = useState<BookingRow | null>(null);
 
   const [stayModal, setStayModal] = useState<{
     booking: BookingRow;
@@ -515,6 +518,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   onOpenPayment={(bk) => setPaymentBooking(bk)}
                   onOpenEdit={(bk) => setEditBooking(bk)}
                   onPrint={(bk) => setPrintBooking(bk)}
+                  onPrintStayDocuments={(bk) => setStayDocsBooking(bk)}
                   onOpenBuffet={(bk) => { onOpenBuffetCard?.(bk.id); }}
                 />
               ))}
@@ -553,6 +557,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                             <button onClick={() => setPaymentBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-emerald-600"><CreditCard className="w-3.5 h-3.5" /></button>
                             <button onClick={() => setEditBooking(b)} title={ar ? 'تعديل الحجز' : 'Edit Booking'} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-blue-600"><Edit3 className="w-3.5 h-3.5" /></button>
                             <button onClick={() => setPrintBooking(b)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Printer className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setStayDocsBooking(b)} title={ar ? 'طباعة وثائق النزلاء' : 'Print guest documents'} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-blue-600"><Printer className="w-3.5 h-3.5" /></button>
                           </div>
                         </td>
                       </tr>
@@ -578,6 +583,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         onOpenPayment={(bk) => setPaymentBooking(bk)}
         onOpenEdit={(bk) => setEditBooking(bk)}
         onPrint={(bk) => setPrintBooking(bk)}
+        onPrintStayDocuments={(bk) => setStayDocsBooking(bk)}
       />
 
       {/* Booking Edit Modal */}
@@ -824,6 +830,17 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
             </table>
           </div>
         </PrintModal>
+      )}
+
+      {/* Stay guest documents — per-stay print sheet (V2 "طباعة وثائق النزلاء"). */}
+      {stayDocsBooking && (
+        <StayDocumentsModal
+          open={true}
+          lang={lang}
+          property={property}
+          bookingId={stayDocsBooking.id}
+          onClose={() => setStayDocsBooking(null)}
+        />
       )}
     </div>
   );

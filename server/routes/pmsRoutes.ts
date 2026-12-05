@@ -2673,6 +2673,141 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   res.json({ booking, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
 });
 
+// ===== STAY DOCUMENTS (print "طباعة وثائق النزلاء") =====
+// Per-stay guest documents for the print sheet (V2 parity, improved):
+// all guests of a booking, numbered, with their saved ID images.
+// Read-only; no migration. PII rule mirrors GET /api/ocr/documents:
+// image URLs are returned only to ocr.view_pii holders; everyone else
+// still sees whether a document exists (hasFrontDoc/hasBackDoc).
+
+/** Front/back slot of an ocr_documents row, from its stored template
+ * (extracted_json.template). MARRIAGE_CERT is a certificate, not a card
+ * face, so it never fills a slot. Rows without a stored template
+ * default to the front slot (best effort — the back slot is never
+ * guessed). */
+function classifyOcrDocSide(doc: { document_type: string; extracted_json?: string | null }): 'front' | 'back' | null {
+  let template = '';
+  try {
+    template = String(JSON.parse(doc.extracted_json || '{}').template || '');
+  } catch {
+    template = '';
+  }
+  if (template === 'EGY_ID_BACK') return 'back';
+  if (template === 'MARRIAGE_CERT') return null;
+  return 'front';
+}
+
+interface StayDocGuestEntry {
+  id: number; guest_code: string; full_name: string; full_name_ar: string;
+  document_type: string | null; id_number: string | null; nationality: string | null;
+  date_of_birth: string | null; gender: string | null; phone: string | null;
+  email: string | null; address: string | null; vip_level: number | null;
+  spouse_full_name: string | null; is_primary: number;
+  hasFrontDoc: boolean; hasBackDoc: boolean;
+  frontImageUrl: string | null; backImageUrl: string | null;
+}
+
+/** One guest of a stay, with the front/back slots of their latest
+ * APPROVED ID documents. Only APPROVED documents are printed — a
+ * pending-review scan is not confirmed data and never appears here. */
+function stayDocGuestEntry(
+  db: ReturnType<typeof getDb>,
+  pid: number,
+  guest: Record<string, unknown>,
+  isPrimary: number,
+  canViewPii: boolean
+): StayDocGuestEntry {
+  const docs = db.prepare(
+    `SELECT id, document_type, extracted_json FROM ocr_documents
+     WHERE guest_id = ? AND property_id = ? AND status = 'APPROVED' ORDER BY created_at DESC`
+  ).all(Number(guest.id), pid) as Array<{ id: number; document_type: string; extracted_json: string }>;
+  let front: { id: number } | null = null;
+  let back: { id: number } | null = null;
+  for (const d of docs) {
+    const side = classifyOcrDocSide(d);
+    if (side === 'front' && !front) front = d;
+    if (side === 'back' && !back) back = d;
+  }
+  return {
+    id: guest.id as number,
+    guest_code: guest.guest_code as string,
+    full_name: guest.full_name as string,
+    full_name_ar: guest.full_name_ar as string,
+    document_type: (guest.document_type as string | null) ?? null,
+    id_number: (guest.id_number as string | null) ?? null,
+    nationality: (guest.nationality as string | null) ?? null,
+    date_of_birth: (guest.date_of_birth as string | null) ?? null,
+    gender: (guest.gender as string | null) ?? null,
+    phone: (guest.phone as string | null) ?? null,
+    email: (guest.email as string | null) ?? null,
+    address: (guest.address as string | null) ?? null,
+    vip_level: (guest.vip_level as number | null) ?? null,
+    spouse_full_name: (guest.spouse_full_name as string | null) ?? null,
+    is_primary: isPrimary,
+    hasFrontDoc: !!front,
+    hasBackDoc: !!back,
+    frontImageUrl: front && canViewPii ? `/api/ocr/image/${front.id}` : null,
+    backImageUrl: back && canViewPii ? `/api/ocr/image/${back.id}` : null,
+  };
+}
+
+pmsRouter.get('/reservations/bookings/:id/stay-documents', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const bookingId = Number(req.params.id);
+  const booking = db.prepare('SELECT id, booking_number, status, notes FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+    | { id: number; booking_number: string; status: string; notes: string }
+    | undefined;
+  if (!booking) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    return;
+  }
+  const stays = db.prepare(
+    `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
+     WHERE s.booking_id = ? AND s.property_id = ? ORDER BY s.check_in_date ASC`
+  ).all(bookingId, pid) as Array<Record<string, unknown>>;
+  const canViewPii = req.user!.permissions.includes('ocr.view_pii');
+  const staysOut = stays.map((s) => {
+    const guests = db.prepare(
+      `SELECT g.*, sg.is_primary FROM stay_guests sg JOIN guests g ON g.id = sg.guest_id
+       WHERE sg.stay_id = ? AND g.property_id = ? ORDER BY sg.is_primary DESC, g.id ASC`
+    ).all(Number(s.id), pid) as Array<Record<string, unknown>>;
+    return { ...s, guests: guests.map((g) => stayDocGuestEntry(db, pid, g, Number(g.is_primary || 0), canViewPii)) };
+  });
+  res.json({ booking, stays: staysOut, canViewPii });
+});
+
+pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const gid = Number(req.params.id);
+  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid) as Record<string, unknown> | undefined;
+  if (!guest) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    return;
+  }
+  const stays = db.prepare(
+    `SELECT s.*, r.room_number, bk.booking_number FROM stays s
+     JOIN stay_guests sg ON sg.stay_id = s.id
+     JOIN rooms r ON r.id = s.room_id
+     JOIN bookings bk ON bk.id = s.booking_id
+     WHERE sg.guest_id = ? AND s.property_id = ? ORDER BY s.check_in_date DESC`
+  ).all(gid, pid) as Array<Record<string, unknown>>;
+  const canViewPii = req.user!.permissions.includes('ocr.view_pii');
+  // Per-guest sheet: each stay section shows only this guest.
+  const staysOut = stays.map((s) => ({ ...s, guests: [stayDocGuestEntry(db, pid, guest, 1, canViewPii)] }));
+  res.json({
+    guest: {
+      id: guest.id,
+      guest_code: guest.guest_code,
+      full_name: guest.full_name,
+      full_name_ar: guest.full_name_ar,
+    },
+    stays: staysOut,
+    canViewPii,
+  });
+});
+
 pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const bookingId = Number(req.params.id);
