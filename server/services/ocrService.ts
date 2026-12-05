@@ -36,7 +36,12 @@ import { cropUnwarpedStrip, pickBetterDigitRead } from './unwarpedStrip.ts';
 import { locateMrzBand } from './mrzBand.ts';
 import { imageSharpnessScore, type ImageSharpness } from './imageSharpness.ts';
 import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, type DigitReadResult } from './digitReader.ts';
-import { normalizeName } from './nameDictionary.ts';
+import {
+  compoundPartsOf,
+  isExactDictionaryWord,
+  normalizeName,
+  splitGluedNameWords
+} from './nameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
   EGY_ID_FRONT_TOP_NAME_ZONE,
@@ -1639,7 +1644,20 @@ function recomputeOverall(parsed: OcrExtractionResult): void {
 function zoneGuardTokens(name: string): string[] {
   const arabic = normalizeName(name)
     .split(/\s+/)
-    .filter(Boolean);
+    .filter(Boolean)
+    .flatMap((t) => {
+      // A joined compound counts as its parts (نورالدين == نور + الدين):
+      // a joined zone name must not be rejected against a split
+      // whole-page name, or vice versa.
+      const parts = compoundPartsOf(t);
+      if (parts) return parts.map((p) => normalizeName(p));
+      // A glued token counts as the words it is made of (اميراحمد ==
+      // امير + احمد): the engines glue two name words into one token,
+      // and a glued whole-page token must not block a zone name that
+      // has both words separately. A token that IS a dictionary word
+      // is never split; an unsplittable token comes back unchanged.
+      return splitGluedNameWords(t).map((w) => normalizeName(w));
+    });
   const latin = name
     .toLowerCase()
     .replace(/[^a-z ]/g, '')
@@ -1664,7 +1682,26 @@ export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: str
   // is NOT garbage — it is still protected by the token rule below.
   if (isGarbageNameText(wholePageName)) return true;
   if (zoneTokens.join(' ') === wholeTokens.join(' ')) return true;
-  return wholeTokens.every((t) => zoneTokens.includes(t));
+  // Containment, with the same one-letter-extension relation the merge's
+  // first-token composition uses: a whole-page token is covered when a
+  // zone token equals it, or is exactly one leading letter longer and
+  // BOTH are real dictionary words (a dropped initial letter, e.g.
+  // whole-page "حمد" covered by zone "محمد"). Without this the guard
+  // would reject a composed zone name the merge produced legitimately.
+  // The result is still flagged for review by the merge, so this is not
+  // an auto-accept — it only stops the guard from discarding a
+  // composition that follows the same evidence rule.
+  const covers = (whole: string): boolean => {
+    if (zoneTokens.includes(whole)) return true;
+    return zoneTokens.some(
+      (z) =>
+        z.length === whole.length + 1 &&
+        z.endsWith(whole) &&
+        isExactDictionaryWord(z) &&
+        isExactDictionaryWord(whole)
+    );
+  };
+  return wholeTokens.every(covers);
 }
 
 /**

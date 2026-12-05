@@ -269,6 +269,88 @@ function matchWord(word: string): WordMatch | null {
 }
 
 // ---------------------------------------------------------------------------
+// Compound given names (joined form) — e.g. نورالدين، شمسالدين، عبدالله.
+// ---------------------------------------------------------------------------
+// Egyptian compound names are printed on the card either joined or split
+// (نورالدين vs نور الدين); the two engines disagree on the split, and
+// neither form is wrong. This map lists the standard closed family of
+// عبد- / الدين- compounds (the عبد- family was already stored joined in
+// the dictionary; the الدين- family was added alongside it — a principled
+// dictionary completion, not a card-specific entry), keyed by the
+// NORMALISED joined form, with the canonical joined spelling and the
+// split parts. Used by:
+//  - the merge's compound-join step (join a split pair only when a raw
+//    engine text contains the joined token, allowing a correctable
+//    misread — so a split reading never silently becomes a joined one),
+//  - the zone-replacement guard's token comparison (a joined token counts
+//    as its parts, so a joined zone name is not rejected against a split
+//    whole-page name).
+// ---------------------------------------------------------------------------
+
+const COMPOUND_NAME_PARTS_RAW: Record<string, string[]> = {
+  // الدين family
+  نورالدين: ['نور', 'الدين'],
+  شمسالدين: ['شمس', 'الدين'],
+  عزالدين: ['عز', 'الدين'],
+  جمالالدين: ['جمال', 'الدين'],
+  صلاحالدين: ['صلاح', 'الدين'],
+  فخرالدين: ['فخر', 'الدين'],
+  بدرالدين: ['بدر', 'الدين'],
+  نجمالدين: ['نجم', 'الدين'],
+  سيفالدين: ['سيف', 'الدين'],
+  تاجالدين: ['تاج', 'الدين'],
+  علاءالدين: ['علاء', 'الدين'],
+  كمالالدين: ['كمال', 'الدين'],
+  جلالالدين: ['جلال', 'الدين'],
+  بهاءالدين: ['بهاء', 'الدين'],
+  ضياءالدين: ['ضياء', 'الدين'],
+  حسامالدين: ['حسام', 'الدين'],
+  عمادالدين: ['عماد', 'الدين'],
+  زينالدين: ['زين', 'الدين'],
+  شرفالدين: ['شرف', 'الدين'],
+  // عبد family (already stored joined in the dictionary)
+  عبدالله: ['عبد', 'الله'],
+  عبدالرحمن: ['عبد', 'الرحمن'],
+  عبدالعزيز: ['عبد', 'العزيز'],
+  عبدالقادر: ['عبد', 'القادر']
+};
+
+/** Normalised joined form -> { canonical joined spelling, split parts }. */
+const COMPOUND_NAME_PARTS = new Map<string, { canonical: string; parts: string[] }>();
+for (const [joined, parts] of Object.entries(COMPOUND_NAME_PARTS_RAW)) {
+  COMPOUND_NAME_PARTS.set(normalizeName(joined), { canonical: joined, parts });
+}
+
+/** The split parts of a joined compound name token, or null when the token is not a known compound. */
+export function compoundPartsOf(token: string): string[] | null {
+  const entry = COMPOUND_NAME_PARTS.get(normalizeName(token));
+  return entry ? entry.parts : null;
+}
+
+/** True when the token is a known joined compound name (نورالدين، عبدالله …). */
+export function isCompoundJoinedName(token: string): boolean {
+  return COMPOUND_NAME_PARTS.has(normalizeName(token));
+}
+
+/** Canonical joined spelling of a compound (normalised joined form -> canonical), or null. */
+export function compoundCanonicalOf(normalizedJoined: string): string | null {
+  return COMPOUND_NAME_PARTS.get(normalizedJoined)?.canonical ?? null;
+}
+
+/**
+ * True when the word matches a dictionary entry exactly (distance 0 after
+ * normalisation). Used by the cross-engine composition rule: both candidate
+ * first tokens must be REAL names, so a letter-drop that happens to form
+ * another real name is distinguished from garbage. The dictionary index is
+ * deduplicated by normalised form, so an exact match is never ambiguous.
+ */
+export function isExactDictionaryWord(word: string): boolean {
+  const norm = normalizeName(word);
+  if (!norm) return false;
+  return matchWord(norm)?.distance === 0;
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
