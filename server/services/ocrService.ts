@@ -35,7 +35,7 @@ import { detectAndFlatten, type DetectedQuad } from './cardDetect.ts';
 import { cropUnwarpedStrip, pickBetterDigitRead } from './unwarpedStrip.ts';
 import { locateMrzBand } from './mrzBand.ts';
 import { imageSharpnessScore, type ImageSharpness } from './imageSharpness.ts';
-import { readIdStrip, digitReadConfidence, dobPrefixFromDob, type DigitReadResult } from './digitReader.ts';
+import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, type DigitReadResult } from './digitReader.ts';
 import { normalizeName } from './nameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
@@ -54,7 +54,7 @@ import {
   type ZonePrimary
 } from './ocrZones.ts';
 import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
-import { runDigitLadder, cropBottomStripOriginal, digitLadderEvidence, type DigitLadderResult } from './digitLadder.ts';
+import { runDigitLadder, cropBottomStripOriginal, digitLadderEvidence, runLazyNidPath, lazyNidEvidence, type DigitLadderResult, type LazyNidResult } from './digitLadder.ts';
 import { unionMergeTexts } from './unionMerge.ts';
 import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
 import { extractTemplateSignals, mergeTemplateSignals, scoreTemplate } from './templateClassify.ts';
@@ -209,6 +209,8 @@ export interface OcrScanDiagnostics {
     unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
     /** Port track (2026-12-04): Tesseract digit ladder evidence (metrics only — never a number). */
     ladder: { attempted: boolean; found: boolean; bestLen: number; attempts: number; multiscale1xRan: boolean; ms: number };
+    /** Card-detection track (2026-12-05): lazy NID path evidence (metrics only — never a number). */
+    lazy: { attempted: boolean; found: boolean; bestLen: number; attempts: number; stripsAttempted: number; stripFound: string | null; ms: number };
   };
   /**
    * Union merge (port track, 2026-12-04): lines merged across the tried
@@ -1315,6 +1317,16 @@ export interface FrontZoneData {
   digitLadder: DigitLadderResult | null;
   /** True when the ladder ran (false = reader already had a number, or no strip). */
   digitLadderAttempted: boolean;
+  /**
+   * Card-detection track (2026-12-05): the lazy NID path on the
+   * ORIGINAL photo (extent-bottom strip + V2 photo bands). Runs only
+   * when the digit reader AND the ladder both abstained; its number
+   * flows through the same merge gates as the ladder's (structure +
+   * DOB veto, always needsReview).
+   */
+  lazyNid: LazyNidResult | null;
+  /** True when the lazy path ran (false = reader or ladder already had a number, or no photo). */
+  lazyNidAttempted: boolean;
   zoneMs: number;
 }
 
@@ -1353,7 +1365,7 @@ async function recognizeZoneWithBothEngines(
  */
 export async function collectFrontZoneData(
   original: Buffer,
-  opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null } = {}
+  opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null; lazyPhoto?: Buffer | null } = {}
 ): Promise<FrontZoneData> {
   const t0 = Date.now();
   const strip = await cropIdStripBand(original);
@@ -1402,6 +1414,22 @@ export async function collectFrontZoneData(
       digitLadder = null;
     }
   }
+  // Card-detection track (2026-12-05): the lazy NID path runs ONLY
+  // when the reader AND the ladder both abstained — its strips are
+  // detection-independent (extent band + V2 photo bands on the
+  // original photo), so it can rescue the number when the quad was a
+  // fragment or detection failed outright. A failed lazy path reads
+  // as null and never changes the result.
+  let lazyNid: LazyNidResult | null = null;
+  const lazyPhoto = opts.lazyPhoto ?? null;
+  const lazyNidAttempted = Boolean(lazyPhoto) && !picked.read?.number && !digitLadder?.number;
+  if (lazyNidAttempted && lazyPhoto) {
+    try {
+      lazyNid = await runLazyNidPath(lazyPhoto);
+    } catch {
+      lazyNid = null;
+    }
+  }
   return {
     namePaddle: nameEngines.paddle,
     nameTesseract: nameEngines.tesseract,
@@ -1414,6 +1442,8 @@ export async function collectFrontZoneData(
     digitStripSource: picked.source,
     digitLadder,
     digitLadderAttempted: ladderAttempted,
+    lazyNid,
+    lazyNidAttempted,
     zoneMs: Date.now() - t0
   };
 }
@@ -1439,12 +1469,14 @@ export function digitStripEvidence(data: FrontZoneData): {
   flat: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string };
   unwarped: { hasNumber: boolean; meanMse: number; agree: number; gateReason: string } | null;
   ladder: ReturnType<typeof digitLadderEvidence>;
+  lazy: ReturnType<typeof lazyNidEvidence>;
 } {
   return {
     source: data.digitStripSource,
     flat: digitStripReadEvidence(data.digitReadFlat),
     unwarped: data.digitReadUnwarpedAttempted ? digitStripReadEvidence(data.digitReadUnwarped) : null,
-    ladder: digitLadderEvidence(data.digitLadder)
+    ladder: digitLadderEvidence(data.digitLadder),
+    lazy: lazyNidEvidence(data.lazyNid)
   };
 }
 
@@ -1506,7 +1538,12 @@ export function mergeFrontZones(
     {
       primary: opts.numberPrimary ?? 'digit-reader-paddle',
       dobPrefix: opts.dobPrefix ?? null,
-      ladderNum: data.digitLadder?.number ?? null
+      // Card-detection track (2026-12-05): the lazy NID number sits
+      // behind the ladder's in the same merge slot — same gates
+      // (structure + DOB veto inside mergeNumberField), always
+      // needsReview. The ladder is tried first; the lazy number only
+      // counts when the ladder abstained.
+      ladderNum: data.digitLadder?.number ?? data.lazyNid?.number ?? null
     }
   );
   return { name, number };
@@ -1591,11 +1628,12 @@ async function applyFrontZonePass(
   parsed: OcrExtractionResult,
   unwarpedStrip: Buffer | null = null,
   ladderStrip: Buffer | null = null,
-  ladderStrip1x: Buffer | null = null
+  ladderStrip1x: Buffer | null = null,
+  lazyPhoto: Buffer | null = null
 ): Promise<FrontZoneData | null> {
   let data: FrontZoneData;
   try {
-    data = await collectFrontZoneData(original, { unwarpedStrip, ladderStrip, ladderStrip1x });
+    data = await collectFrontZoneData(original, { unwarpedStrip, ladderStrip, ladderStrip1x, lazyPhoto });
   } catch (err) {
     parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
     return null;
@@ -1606,6 +1644,15 @@ async function applyFrontZonePass(
 
   if (name.value) {
     const prevName = parsed.fields.fullName.value || parsed.fields.fullNameAr.value;
+    // Card-detection track (2026-12-05): whether the whole-page name
+    // was already flagged. A zone name that merely agrees with it must
+    // NOT unflag it (see the adopt branch below).
+    const prevNameFlagged = Boolean(
+      parsed.fields.fullName.needsReview ||
+        parsed.fields.fullName.lowConfidence ||
+        parsed.fields.fullNameAr?.needsReview ||
+        parsed.fields.fullNameAr?.lowConfidence
+    );
     // Zone-name guard (depth-2 merge, 2026-12-04): the template-class
     // track showed the zone pass overwriting a CORRECT whole-page name
     // with a TRUNCATED zone name on cut-off cards (front name
@@ -1651,9 +1698,25 @@ async function applyFrontZonePass(
           parsed.warnings.push('Zone name differs from the whole-page name — the zone value was kept; confirm it in review.');
         }
         const field = mergedToField(name);
+        // Card-detection track (2026-12-05): a zone name that agrees
+        // with an ALREADY-FLAGGED whole-page name must not unflag it.
+        // Both readings look at the same pixels, so agreement is not
+        // independent confirmation — internet ex1 proved it: both zone
+        // engines read the same wrong name, the dual-agree merge
+        // cleared the flag, and the card went from wrong-flagged
+        // (GENERIC, zone pass never ran) to wrong-UNFLAGGED once the
+        // classification fix let the zone pass run. Preserve the
+        // whole-page flag; a correct zone name stays correct
+        // (flagged), a wrong one stays flagged for review. The deeper
+        // dual-agree hole (a wrong name both engines agree on with no
+        // flagged whole-page value to preserve) is a later track.
+        if (prevNameFlagged) {
+          field.needsReview = true;
+          field.lowConfidence = true;
+        }
         parsed.fields.fullName = field;
         parsed.fields.fullNameAr = { ...field };
-        parsed.requiresHumanReview = parsed.requiresHumanReview || name.needsReview;
+        parsed.requiresHumanReview = parsed.requiresHumanReview || field.needsReview === true;
       }
     }
   }
@@ -1691,9 +1754,16 @@ async function applyFrontZonePass(
             ? ' DOB cross-check matched.'
             : ' DOB box unreadable — no cross-check.')
       );
-    } else if (number.source === 'digit-ladder' && data.digitLadder) {
+    } else if (number.source === 'digit-ladder' && data.digitLadder?.number) {
       parsed.warnings.push(
         `ID number read by the Tesseract digit ladder (${data.digitLadder.attempts.length} rungs, longest digit run ${data.digitLadder.bestLen}) — UNVERIFIED, confirm before approval.`
+      );
+    } else if (number.source === 'digit-ladder' && data.lazyNid?.number) {
+      // Card-detection track (2026-12-05): the number came from the
+      // lazy NID path (detection-independent strips on the original
+      // photo) — same merge gates as the ladder, always needsReview.
+      parsed.warnings.push(
+        `ID number read by the lazy NID strip path (${data.lazyNid.stripFound ?? 'unknown strip'}, longest digit run ${data.lazyNid.bestLen}) — UNVERIFIED, confirm before approval.`
       );
     } else {
       parsed.warnings.push(
@@ -1825,7 +1895,8 @@ async function applyLegacyDigitReaderFallback(
       unwarped: unwarpedAttempted ? digitStripReadEvidence(unwarped) : null,
       // Legacy fallback path: the ladder never runs here (it lives in
       // the zone pass), so its evidence is "not attempted".
-      ladder: digitLadderEvidence(null)
+      ladder: digitLadderEvidence(null),
+      lazy: lazyNidEvidence(null)
     };
     const digitRead = picked.read;
     if (digitRead && digitRead.number) {
@@ -2409,13 +2480,51 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // fallback runs instead: it only fills an empty ID number.
   if (parsed.template === 'EGY_ID_FRONT') {
     if (opts.dualEngineZones !== false) {
-      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf);
+      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf, photoBeforeFlatten);
       if (zoneData) digitStrip = digitStripEvidence(zoneData);
     } else if (!parsed.fields.idNumber.value) {
       digitStrip = await applyLegacyDigitReaderFallback(original, parsed, unwarpedStripBuf);
     }
   } else if (parsed.template === 'EGY_ID_BACK' && opts.dualEngineZones !== false) {
     await applyBackZonePass(original, parsed);
+  } else if (parsed.template === 'GENERIC' && !parsed.fields.idNumber.value) {
+    // Card-detection track (2026-12-05): GENERIC cards never get the
+    // front zone pass, so the digit reader and the ladder never run
+    // for them — the number strip path is dead (internet-8 baseline:
+    // 2/3 HF cards GENERIC, digitStrip null). Run the lazy NID path
+    // on the original photo as a last resort. Same gates as the
+    // ladder: structure + DOB veto, always needsReview, never
+    // auto-accepted. Passports and other templates are excluded: the
+    // lazy path hunts an Egyptian national number, which must never
+    // fill a passport document-number field.
+    try {
+      const lazy = await runLazyNidPath(photoBeforeFlatten);
+      const lazyEvidence = lazyNidEvidence(lazy);
+      digitStrip = {
+        source: 'flattened',
+        flat: { hasNumber: false, meanMse: 0, agree: 0, gateReason: 'no front zone pass (GENERIC)' },
+        unwarped: null,
+        ladder: digitLadderEvidence(null),
+        lazy: lazyEvidence
+      };
+      if (lazy.number) {
+        const dobRaw = parsed.fields.dateOfBirth.value;
+        const dobPrefix = /^\d{4}-\d{2}-\d{2}$/.test(dobRaw) ? dobPrefixFromDob(dobRaw) : null;
+        const parsedId = parseEgyptianNationalId(lazy.number);
+        const vetoed = dobPrefix ? !dobPrefixMatches(dobPrefix, lazy.number) : false;
+        if (parsedId && parsedId.structureOk && !vetoed) {
+          parsed.egyptianId = parsedId;
+          parsed.fields.idNumber = { value: lazy.number, confidence: dobPrefix ? 50 : 45, lowConfidence: true, verified: false, source: 'lazy-nid-strip' };
+          parsed.warnings.push(
+            `ID number read by the lazy NID strip path (${lazy.stripFound ?? 'unknown strip'}, longest digit run ${lazy.bestLen}) — UNVERIFIED, confirm before approval.`
+          );
+          parsed.requiresHumanReview = true;
+          recomputeOverall(parsed);
+        }
+      }
+    } catch (err) {
+      console.log(`[ocr] lazy NID path failed on GENERIC card: ${(err as Error).message}`);
+    }
   }
 
   // Pre-scan warnings (e.g. multi-card) are pushed LAST: the MRZ merge
@@ -2495,7 +2604,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
       `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
       `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} sharp=${sharpness ? `${sharpness.laplacianVar}${sharpness.tooSoft ? '/soft' : ''}` : 'n/a'} ` +
-      `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'},ladder:${digitStrip.ladder.attempted ? (digitStrip.ladder.found ? 'read' : `best${digitStrip.ladder.bestLen}`) : 'n/a'})` : 'n/a'} ` +
+      `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'},ladder:${digitStrip.ladder.attempted ? (digitStrip.ladder.found ? 'read' : `best${digitStrip.ladder.bestLen}`) : 'n/a'},lazy:${digitStrip.lazy.attempted ? (digitStrip.lazy.found ? 'read' : `best${digitStrip.lazy.bestLen}`) : 'n/a'})` : 'n/a'} ` +
       `union=${unionDiagnostics ? `${unionDiagnostics.lines}lines/${unionDiagnostics.dropped}dup/${unionDiagnostics.variants}var filled:${unionFilledFields.length}` : 'n/a'} ` +
       `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
       `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
