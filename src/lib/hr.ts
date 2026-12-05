@@ -443,6 +443,130 @@ export const MONTH_AR = (m: string): string => {
   return `${names[Number(mo)] || mo} ${y}`;
 };
 
+// ---- Team matrix / risks / bulk approvals / month close (GAP item 2) ----
+// Codes: P حاضر / L متأخر / A غائب / V إجازة مدفوعة / U إجازة بدون
+// أجر / F يوم مستقبلي (ليس غيابًا). No "rest day" code: v3 has no
+// weekly-off calendar yet, and the matrix must not invent one.
+export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F';
+export interface MatrixCell {
+  date: string;
+  code: MatrixCellCode;
+  status: string;
+  lateMinutes: number;
+  missingCheckout: boolean;
+  autoCheckout: boolean;
+}
+export interface MatrixRow {
+  employeeId: number;
+  fullName: string;
+  employeeCode: string;
+  department: string;
+  shiftName: string;
+  days: MatrixCell[];
+  presentDays: number;
+  lateDays: number;
+  absentDays: number;
+  paidLeaveDays: number;
+  unpaidLeaveDays: number;
+  lateMinutesTotal: number;
+  overtimeHoursTotal: number;
+}
+export interface TeamMatrix {
+  periodMonth: string;
+  daysInMonth: number;
+  today: string;
+  employees: MatrixRow[];
+  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number }>;
+}
+export const MATRIX_CELL_AR: Record<MatrixCellCode, string> = {
+  P: 'حاضر',
+  L: 'متأخر',
+  A: 'غائب',
+  V: 'إجازة مدفوعة',
+  U: 'إجازة بدون أجر',
+  F: 'يوم قادم'
+};
+export const MATRIX_CELL_CLS: Record<MatrixCellCode, string> = {
+  P: 'bg-emerald-100 text-emerald-800',
+  L: 'bg-amber-100 text-amber-800',
+  A: 'bg-rose-100 text-rose-800',
+  V: 'bg-sky-100 text-sky-800',
+  U: 'bg-orange-100 text-orange-800',
+  F: 'bg-slate-50 text-slate-300'
+};
+export interface RiskItem {
+  kind: string;
+  severity: 'high' | 'warning' | 'info';
+  employeeId?: number;
+  fullName?: string;
+  employeeCode?: string;
+  date?: string;
+  dates?: string[];
+  count: number;
+  detailAr: string;
+}
+export const RISK_KIND_AR: Record<string, string> = {
+  REPEATED_ABSENCE: 'غياب متكرر',
+  REPEATED_LATE: 'تأخير متكرر',
+  MISSING_CHECKOUT: 'بلا خروج',
+  NO_REGISTRATION_DAY: 'يوم بلا تسجيل',
+  ABSENT_TODAY: 'غائب اليوم',
+  PENDING_LEAVES: 'إجازات معلقة',
+  UNPAID_LEAVE: 'إجازة بدون أجر'
+};
+export const RISK_SEVERITY_CLS: Record<string, string> = {
+  high: 'bg-rose-100 text-rose-800 border-rose-200',
+  warning: 'bg-amber-100 text-amber-800 border-amber-200',
+  info: 'bg-sky-100 text-sky-800 border-sky-200'
+};
+export interface PendingHrApproval {
+  id: number;
+  requestNumber: string;
+  operationType: string;
+  entityType: string;
+  entityId: string;
+  amount: number | null;
+  currency: string;
+  reason: string;
+  requestedAt: string;
+  requestedBy: number;
+  requesterName: string;
+  summaryAr: string;
+}
+export interface MonthReview {
+  periodMonth: string;
+  run: {
+    id: number;
+    voucherNumber: string;
+    status: string;
+    grossTotal: number | null;
+    netTotal: number | null;
+    employeeCount: number;
+    paidAt: string | null;
+  } | null;
+  activeEmployees: number;
+  glBalances: Array<{ code: string; nameAr: string; debitBalance: number; creditBalance: number }>;
+  trialBalance: { totalDebit: number; totalCredit: number; balanced: boolean };
+  attendance: { present: number; late: number; absent: number; leave: number };
+  blockers: Array<{ code: string; messageAr: string }>;
+  warnings: string[];
+  canClose: boolean;
+  close: {
+    id: number;
+    period_month: string;
+    status: 'CLOSED' | 'REOPENED';
+    run_id: number | null;
+    gross_total: number;
+    net_total: number;
+    employee_count: number;
+    closed_by: number | null;
+    closed_at: string | null;
+    reopened_by: number | null;
+    reopened_at: string | null;
+    reopen_reason: string;
+  } | null;
+}
+
 export const fmtTime = (iso?: string | null): string => {
   if (!iso) return '—';
   const s = String(iso);

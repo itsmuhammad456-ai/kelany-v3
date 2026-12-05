@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getEmployeeOrThrow, hrError, logHrArabic } from './hrService.ts';
+import { assertMonthOpen } from './monthCloseService.ts';
 import { syncAttendanceLogs } from './attendanceService.ts';
 import { emitNotification } from './notificationService.ts';
 
@@ -102,6 +103,12 @@ export function executeLeaveApproval(
   if (leave.status === 'APPROVED') return { leaveId: leave.id };
   if (leave.status !== 'PENDING') {
     throw new AccountingError('INVALID_LEAVE_STATE', `طلب الإجازة ليس في حالة انتظار الاعتماد (${leave.status})`, 409);
+  }
+  // Approving a leave rewrites the month's attendance — a closed
+  // month (migration 044) never takes it: reopen it first.
+  assertMonthOpen(db, propertyId, leave.start_date.slice(0, 7));
+  if (leave.end_date.slice(0, 7) !== leave.start_date.slice(0, 7)) {
+    assertMonthOpen(db, propertyId, leave.end_date.slice(0, 7));
   }
   const upd = db
     .prepare(`UPDATE leave_requests SET status = 'APPROVED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'`)

@@ -7,7 +7,9 @@ import {
   canAttendanceView, canAttendanceManage, canDecideApprovals, canCorrectAttendance,
   normalizeTodayRow, normalizeMonthDay,
   ATT_STATUS_AR, ATT_STATUS_CLS, LEAVE_TYPE_AR,
-  type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee, fmtTime
+  MATRIX_CELL_AR, MATRIX_CELL_CLS, RISK_KIND_AR, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
+  type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee,
+  type TeamMatrix, type RiskItem, type PendingHrApproval, fmtTime
 } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
@@ -15,7 +17,7 @@ import {
 } from '../components/HrShared';
 import { fetchGeofenceAttempts, pick, friendlyErrorMessage } from '../lib/board';
 
-type SubTab = 'today' | 'month' | 'leaves' | 'geofence';
+type SubTab = 'today' | 'month' | 'leaves' | 'geofence' | 'matrix' | 'risks' | 'bulk';
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -170,8 +172,15 @@ export const HrAttendancePage: React.FC<{
       <div className="flex gap-1.5 shrink-0 flex-wrap">
         {([
           ['today', ar ? 'حضور اليوم' : 'Today'],
+          ['matrix', ar ? 'المصفوفة اليومية' : 'Team matrix'],
+          ['risks', ar ? 'قائمة المخاطر' : 'Risk list'],
           ['month', ar ? 'شهر موظف' : 'Employee month'],
           ['leaves', ar ? `الإجازات${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}` : `Leaves${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}`],
+          // Bulk HR approval (GAP item 2): the manager decides every
+          // pending payroll run / advance / leave in one action — each
+          // item still goes through the Approvals Center rules (SoD,
+          // role) and reports its own result.
+          ...(canDecide ? [['bulk', ar ? 'اعتماد جماعي' : 'Bulk approval'] as [SubTab, string]] : []),
           // Geofence attempts (migration 039 track) — manager/HR only:
           // every check-in/out refused for being outside the hotel
           // radius, so a fake "I was at the hotel" claim is checkable.
@@ -256,6 +265,12 @@ export const HrAttendancePage: React.FC<{
           </div>
         </>
       )}
+
+      {subTab === 'matrix' && <TeamMatrixView lang={lang} />}
+
+      {subTab === 'risks' && <RisksView lang={lang} />}
+
+      {subTab === 'bulk' && <BulkApprovalView lang={lang} />}
 
       {subTab === 'month' && <MonthView lang={lang} employees={employees} canCorrect={canCorrect} onCorrect={(row) => setCorrectOpen(row)} />}
 
@@ -733,5 +748,296 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
         </div>
       </form>
     </ModalShell>
+  );
+}
+
+// ===== Team month matrix (GAP item 2) =====
+// One screen, whole team: rows = employees, columns = days. Cells
+// are the same statuses as the per-employee month view (same event
+// log, same computation — no second source of truth). Compact cells
+// so a 31-day month fits 1366px without horizontal scrolling;
+// employee rows are paginated so the page never scrolls either.
+// Letters: P حاضر / L متأخر / A غائب / V إجازة مدفوعة / U إجازة
+// بدون أجر / · يوم قادم (ليس غيابًا).
+function TeamMatrixView({ lang }: { lang: Lang }) {
+  const ar = lang === 'ar';
+  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [matrix, setMatrix] = useState<TeamMatrix | null>(null);
+  const [dept, setDept] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
+  const load = async (m: string) => {
+    setLoading(true);
+    setErr('');
+    try {
+      const res = await apiFetch<TeamMatrix>(`/api/hr/attendance/matrix?month=${m}`);
+      setMatrix(res);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(month); }, [month]);
+  const rows = useMemo(() => {
+    if (!matrix) return [];
+    return dept ? matrix.employees.filter((r) => r.department === dept) : matrix.employees;
+  }, [matrix, dept, month]);
+  const departments = useMemo(() => [...new Set((matrix?.employees || []).map((r) => r.department).filter(Boolean) as string[])], [matrix]);
+  const perPage = useViewportPerPage(12, 9, 6);
+  const { page, setPage, totalPages } = usePagination(rows.length, perPage, `${month}|${dept}`);
+  const pageItems = paginate(rows, page, perPage);
+  const days = matrix ? Array.from({ length: matrix.daysInMonth }, (_, i) => i + 1) : [];
+  const cols = `minmax(140px, 1.5fr) repeat(${days.length}, minmax(20px, 1fr)) repeat(4, 30px)`;
+  const cellTitle = (r: { fullName: string }, c: { date: string; code: string; lateMinutes: number; missingCheckout: boolean }) =>
+    `${r.fullName} — ${c.date} — ${MATRIX_CELL_AR[c.code as keyof typeof MATRIX_CELL_AR] || c.code}${c.lateMinutes ? ` — ${ar ? 'تأخير' : 'late'} ${c.lateMinutes} ${ar ? 'دقيقة' : 'min'}` : ''}${c.missingCheckout ? ` — ${ar ? 'لم يسجل خروجًا' : 'no check-out'}` : ''}`;
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
+        <select value={dept} onChange={(e) => setDept(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+          <option value="">{ar ? 'كل الأقسام' : 'All departments'}</option>
+          {departments.map((d) => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <span className="text-[11px] text-slate-500">{ar ? 'المصفوفة عرض تشغيلي فوق نفس سجل الحضور — أرقامها تطابق «شهر موظف» تمامًا. لا يوجد يوم راحة في النظام بعد (لا تقويم راحة أسبوعي) فلا يُخترع.' : 'The matrix is an operational view over the same attendance log — its numbers match the per-employee month view exactly. There is no weekly-off calendar yet, so no rest day is invented.'}</span>
+        <button onClick={() => load(month)} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+      {err && <div className="text-xs text-rose-600">{err}</div>}
+      {!loading && !err && matrix && (
+        <>
+          <div className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-1.5 shrink-0">
+            <div className="grid items-center text-center text-[10px] font-bold" style={{ gridTemplateColumns: cols }}>
+              <div className="text-start text-xs">{ar ? 'الموظف' : 'Employee'}</div>
+              {days.map((d) => <div key={d} className={d > 28 ? 'text-slate-400' : ''}>{d}</div>)}
+              <div className="text-emerald-700" title={ar ? 'حاضر' : 'Present'}>ح</div>
+              <div className="text-amber-700" title={ar ? 'متأخر' : 'Late'}>م</div>
+              <div className="text-rose-700" title={ar ? 'غائب' : 'Absent'}>غ</div>
+              <div className="text-sky-700" title={ar ? 'إجازة' : 'Leave'}>إ</div>
+            </div>
+            {pageItems.map((r) => (
+              <div key={r.employeeId} className="grid items-center text-center border-t border-slate-100 dark:border-slate-800" style={{ gridTemplateColumns: cols }}>
+                <div className="text-start text-xs font-extrabold truncate py-1" title={`${r.fullName} (${r.employeeCode}) — ${r.department || ''}`}>
+                  {r.fullName} <span className="font-mono font-normal text-slate-400 text-[10px]">{r.employeeCode}</span>
+                </div>
+                {r.days.map((c) => (
+                  <div key={c.date} title={cellTitle(r, c)} className={`mx-px my-0.5 h-5 leading-5 rounded text-[10px] font-black ${MATRIX_CELL_CLS[c.code]}${c.missingCheckout ? ' ring-1 ring-violet-500' : ''}`}>
+                    {c.code === 'F' ? '·' : c.code}
+                  </div>
+                ))}
+                <div className="text-[11px] font-black text-emerald-700">{r.presentDays}</div>
+                <div className="text-[11px] font-black text-amber-700">{r.lateDays}</div>
+                <div className="text-[11px] font-black text-rose-700">{r.absentDays}</div>
+                <div className="text-[11px] font-black text-sky-700">{r.paidLeaveDays + r.unpaidLeaveDays}</div>
+              </div>
+            ))}
+            <div className="grid items-center text-center text-[10px] font-bold border-t border-slate-200 dark:border-slate-700 pt-1" style={{ gridTemplateColumns: cols }}>
+              <div className="text-start text-xs">{ar ? 'حاضرون في اليوم' : 'Present per day'}</div>
+              {matrix.dayTotals.map((t) => <div key={t.date} className="text-emerald-700">{t.present + t.late}</div>)}
+              <div className="text-emerald-700">{matrix.employees.reduce((s, r) => s + r.presentDays, 0)}</div>
+              <div className="text-amber-700">{matrix.employees.reduce((s, r) => s + r.lateDays, 0)}</div>
+              <div className="text-rose-700">{matrix.employees.reduce((s, r) => s + r.absentDays, 0)}</div>
+              <div className="text-sky-700">{matrix.employees.reduce((s, r) => s + r.paidLeaveDays + r.unpaidLeaveDays, 0)}</div>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2 shrink-0 text-[11px] font-bold text-slate-500">
+            {(['P', 'L', 'A', 'V', 'U'] as const).map((c) => (
+              <span key={c} className="flex items-center gap-1"><span className={`inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ${MATRIX_CELL_CLS[c]}`}>{c}</span> {MATRIX_CELL_AR[c]}</span>
+            ))}
+            <span className="flex items-center gap-1"><span className="inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ring-1 ring-violet-500 bg-white">·</span> {ar ? 'حلقة بنفسجية = لم يسجل خروجًا' : 'violet ring = no check-out'}</span>
+          </div>
+          <div className="shrink-0">
+            <Pagination page={page} totalPages={totalPages} onPage={setPage} total={rows.length} perPage={perPage} lang={lang} />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ===== Risk list (GAP item 2) =====
+// Live from the same matrix + leave/approval tables — no stored
+// rows to go stale. Ordered high → warning → info.
+function RisksView({ lang }: { lang: Lang }) {
+  const ar = lang === 'ar';
+  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [items, setItems] = useState<RiskItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
+  const load = async (m: string) => {
+    setLoading(true);
+    setErr('');
+    try {
+      const res = await apiFetch<{ items: RiskItem[] }>(`/api/hr/attendance/risks?month=${m}`);
+      setItems(res.items || []);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(month); }, [month]);
+  const perPage = useViewportPerPage(8, 6, 5);
+  const { page, setPage, totalPages } = usePagination(items.length, perPage, month);
+  const pageItems = paginate(items, page, perPage);
+  const high = items.filter((i) => i.severity === 'high').length;
+  const warn = items.filter((i) => i.severity === 'warning').length;
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
+        <span className="text-xs font-bold text-slate-500">
+          {ar ? `مخاطر ${MONTH_AR(month)}: ` : `Risks for ${MONTH_AR(month)}: `}
+          <span className="text-rose-600">{high} {ar ? 'عالية' : 'high'}</span>
+          {' • '}
+          <span className="text-amber-600">{warn} {ar ? 'تحذير' : 'warning'}</span>
+          {' • '}
+          <span className="text-sky-600">{items.length - high - warn} {ar ? 'معلومة' : 'info'}</span>
+        </span>
+        <span className="text-[11px] text-slate-500">{ar ? 'غياب متكرر = 3 أيام فأكثر في الشهر، تأخير متكرر = 3 مرات فأكثر. «يوم بلا تسجيل» يعني أن الفندق كله لم يسجل فيه أحد — تحقق من جهاز المسح.' : 'Repeated absence = 3+ days in the month, repeated lateness = 3+ times. A "day with no registration" means nobody in the whole hotel clocked in that day — check the scanner.'}</span>
+        <button onClick={() => load(month)} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+      {err && <div className="text-xs text-rose-600">{err}</div>}
+      {!loading && !err && pageItems.length === 0 && (
+        <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">
+          {ar ? 'لا توجد مخاطر هذا الشهر — لا غياب متكرر ولا تأخير متكرر ولا أيام بلا تسجيل.' : 'No risks this month — no repeated absence, no repeated lateness, no days without registration.'}
+        </div>
+      )}
+      <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+        {pageItems.map((it, i) => (
+          <div key={i} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900">
+            <Chip cls={RISK_SEVERITY_CLS[it.severity] || 'bg-slate-100 text-slate-600 border-slate-200'}>
+              {it.severity === 'high' ? (ar ? 'عالية' : 'High') : it.severity === 'warning' ? (ar ? 'تحذير' : 'Warning') : (ar ? 'معلومة' : 'Info')}
+            </Chip>
+            <span className="text-xs font-extrabold shrink-0">{RISK_KIND_AR[it.kind] || it.kind}</span>
+            <span className="text-xs flex-1 min-w-0">{it.detailAr}</span>
+            {it.employeeCode && <span className="text-[11px] font-mono text-slate-500 shrink-0">{it.employeeCode}</span>}
+          </div>
+        ))}
+        {pageItems.length > 0 && pageItems.length < perPage && <div className="flex-1" />}
+      </div>
+      {items.length > 0 && (
+        <div className="shrink-0">
+          <Pagination page={page} totalPages={totalPages} onPage={setPage} total={items.length} perPage={perPage} lang={lang} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ===== Bulk HR approval (GAP item 2 — اعتماد جماعي) =====
+function BulkApprovalView({ lang }: { lang: Lang }) {
+  const ar = lang === 'ar';
+  const [items, setItems] = useState<PendingHrApproval[]>([]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [results, setResults] = useState<Array<{ approvalId: number; requestNumber: string | null; ok: boolean; error?: string; message?: string }> | null>(null);
+  const load = async () => {
+    setLoading(true);
+    setErr('');
+    try {
+      const res = await apiFetch<{ approvals: PendingHrApproval[] }>('/api/hr/approvals/pending');
+      setItems(res.approvals || []);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, []);
+  const toggle = (id: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const toggleAll = () => {
+    setSelected(selected.size === items.length ? new Set() : new Set(items.map((i) => i.id)));
+  };
+  const decide = async (decision: 'APPROVED' | 'REJECTED') => {
+    let reason = '';
+    if (decision === 'REJECTED') {
+      reason = window.prompt(ar ? 'سبب الرفض الجماعي (يظهر في سجل كل طلب):' : 'Bulk rejection reason (shown on every request):') || '';
+      if (!reason) return;
+    }
+    if (selected.size === 0) return;
+    setBusy(true);
+    setMsg('');
+    setResults(null);
+    try {
+      const r = await apiFetch<{ results: Array<{ approvalId: number; requestNumber: string | null; ok: boolean; error?: string; message?: string }>; decided: number; failed: number }>(
+        '/api/hr/approvals/bulk-decide',
+        { method: 'POST', idempotent: true, body: JSON.stringify({ approvalIds: [...selected], decision, reason }) }
+      );
+      setResults(r.results || []);
+      setMsg(decision === 'APPROVED'
+        ? (ar ? `تم اعتماد ${r.decided} — فشل ${r.failed} (كل فشل بسبب قاعدة: فصل واجبات أو صلاحية — راجع التفاصيل أدناه).` : `Approved ${r.decided} — ${r.failed} failed (each failure is a rule: SoD or role — see details below).`)
+        : (ar ? `تم رفض ${r.decided} — فشل ${r.failed}.` : `Rejected ${r.decided} — ${r.failed} failed.`));
+      setSelected(new Set());
+      load();
+    } catch (e) {
+      setMsg(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const opAr: Record<string, string> = { PAYROLL_RUN: ar ? 'مسير رواتب' : 'Payroll run', SALARY_ADVANCE: ar ? 'سلفة' : 'Advance', LEAVE_REQUEST: ar ? 'إجازة' : 'Leave' };
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <span className="text-xs font-bold text-slate-500">
+          {ar ? 'كل طلبات الاعتماد المعلقة للموارد البشرية (مسير رواتب / سلفة / إجازة) — حدّد واعتمد أو ارفض دفعة واحدة. فصل الواجبات والصلاحيات يُطبَّقان على كل طلب على حدة؛ طلبك أنت لا يعتمده غيرك (إلا مسؤول النظام).' : 'Every pending HR approval (payroll run / advance / leave) — select and approve or reject in one go. SoD and role rules still apply per request; your own request is never approved by you (except System Admin).'}
+        </span>
+        <button onClick={load} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">{msg}</div>}
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+      {err && <div className="text-xs text-rose-600">{err}</div>}
+      {!loading && !err && items.length === 0 && !results && (
+        <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">
+          {ar ? 'لا توجد طلبات اعتماد معلقة للموارد البشرية.' : 'No pending HR approvals.'}
+        </div>
+      )}
+      {results && results.filter((r) => !r.ok).length > 0 && (
+        <div className="shrink-0 p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold space-y-0.5">
+          {results.filter((r) => !r.ok).map((r) => (
+            <div key={r.approvalId}>#{r.approvalId} — {r.error}: {r.message}</div>
+          ))}
+        </div>
+      )}
+      {items.length > 0 && (
+        <>
+          <div className="flex items-center gap-2 shrink-0">
+            <label className="flex items-center gap-1.5 text-xs font-bold cursor-pointer">
+              <input type="checkbox" checked={selected.size === items.length && items.length > 0} onChange={toggleAll} />
+              {ar ? `تحديد الكل (${items.length})` : `Select all (${items.length})`}
+            </label>
+            <span className="text-xs text-slate-500">{ar ? `محدد: ${selected.size}` : `Selected: ${selected.size}`}</span>
+            <div className="flex gap-1.5 ms-auto">
+              <button disabled={busy || selected.size === 0} onClick={() => decide('APPROVED')} className={btnGreen}>{busy ? '…' : ar ? 'اعتماد المحدد' : 'Approve selected'}</button>
+              <button disabled={busy || selected.size === 0} onClick={() => decide('REJECTED')} className={btnDanger}>{busy ? '…' : ar ? 'رفض المحدد' : 'Reject selected'}</button>
+            </div>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+            {items.map((it) => (
+              <label key={it.id} className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer ${selected.has(it.id) ? 'bg-amber-50 dark:bg-amber-900/20 border-amber-300' : 'bg-white dark:bg-slate-900'}`}>
+                <input type="checkbox" checked={selected.has(it.id)} onChange={() => toggle(it.id)} />
+                <span className="text-xs font-extrabold shrink-0">{opAr[it.operationType] || it.operationType}</span>
+                <span className="text-xs flex-1 min-w-0 truncate">{it.summaryAr}</span>
+                <span className="text-xs font-black shrink-0">{moneyOrHidden(it.amount, it.currency)}</span>
+                <span className="text-[11px] text-slate-500 shrink-0">{it.requesterName}</span>
+                <span className="text-[11px] font-mono text-slate-500 shrink-0">{it.requestNumber}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
   );
 }

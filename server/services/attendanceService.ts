@@ -15,6 +15,7 @@ import {
   type HrSettings
 } from './hrService.ts';
 import { markTokenUsed, verifyQrToken } from './qrService.ts';
+import { assertMonthOpen } from './monthCloseService.ts';
 import { emitNotification } from './notificationService.ts';
 
 function attError(code: string, message: string, statusCode = 400): AccountingError {
@@ -560,6 +561,9 @@ export function correctAttendance(
     throw attError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.eventDate)) throw attError('VALIDATION_ERROR', 'eventDate must be YYYY-MM-DD', 400);
+  // A closed month (migration 044) never takes corrections: reopen
+  // it first (manager, reason required, audited).
+  assertMonthOpen(db, propertyId, input.eventDate.slice(0, 7));
   if (input.eventType !== 'IN' && input.eventType !== 'OUT') throw attError('VALIDATION_ERROR', 'eventType must be IN or OUT', 400);
   const at = new Date(input.eventAt);
   if (!Number.isFinite(at.getTime())) throw attError('VALIDATION_ERROR', 'eventAt is not a valid timestamp', 400);

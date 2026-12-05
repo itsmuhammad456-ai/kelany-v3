@@ -1,0 +1,279 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  cairoToday,
+  daysInMonth,
+  getHrSettings,
+  isValidPeriodMonth,
+  monthEnd,
+  monthStart
+} from './hrService.ts';
+import { computeMonthAttendance, getApprovedLeaveDays, type DayAttendance } from './attendanceService.ts';
+
+// ---------- team month matrix (GAP item 2) ----------
+// Operational view OVER the existing QR/attendance data (migration
+// 037) — the matrix reads the same event log computeMonthAttendance
+// reads, so the numbers here and on the per-employee month view can
+// never disagree. No weekly-off calendar exists in v3 yet, so there
+// is no "rest day" cell: a day is present / late / absent / leave
+// (paid V / unpaid U) / future. Rest days arrive with a schedule
+// track; the matrix must not invent them.
+
+export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F';
+
+export interface MatrixCell {
+  date: string;
+  code: MatrixCellCode;
+  status: string;
+  lateMinutes: number;
+  missingCheckout: boolean;
+  autoCheckout: boolean;
+}
+
+export interface MatrixRow {
+  employeeId: number;
+  fullName: string;
+  employeeCode: string;
+  department: string;
+  shiftName: string;
+  days: MatrixCell[];
+  presentDays: number;
+  lateDays: number;
+  absentDays: number;
+  paidLeaveDays: number;
+  unpaidLeaveDays: number;
+  lateMinutesTotal: number;
+  overtimeHoursTotal: number;
+}
+
+export interface TeamMonthMatrix {
+  periodMonth: string;
+  daysInMonth: number;
+  today: string;
+  employees: MatrixRow[];
+  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number }>;
+}
+
+export function teamMonthMatrix(
+  db: DatabaseSync,
+  propertyId: number,
+  periodMonth: string
+): TeamMonthMatrix {
+  if (!isValidPeriodMonth(periodMonth)) {
+    throw new Error('periodMonth must be YYYY-MM');
+  }
+  const settings = getHrSettings(db, propertyId);
+  const today = cairoToday();
+  const totalDays = daysInMonth(periodMonth);
+  const start = monthStart(periodMonth);
+  const end = monthEnd(periodMonth);
+  const employees = db
+    .prepare(
+      `SELECT id, full_name, employee_code, department, shift_name FROM employees
+       WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY full_name`
+    )
+    .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
+
+  const rows: MatrixRow[] = employees.map((emp) => {
+    const att = computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+    const { unpaid } = getApprovedLeaveDays(db, propertyId, emp.id, start, end);
+    const days: MatrixCell[] = att.days.map((d: DayAttendance) => {
+      if (d.date > today) {
+        return { date: d.date, code: 'F' as const, status: 'FUTURE', lateMinutes: 0, missingCheckout: false, autoCheckout: false };
+      }
+      let code: MatrixCellCode;
+      if (d.status === 'LATE') code = 'L';
+      else if (d.status === 'PRESENT') code = 'P';
+      else if (d.status === 'LEAVE') code = unpaid.has(d.date) ? 'U' : 'V';
+      else code = 'A';
+      return {
+        date: d.date,
+        code,
+        status: d.status,
+        lateMinutes: d.lateMinutes,
+        missingCheckout: d.missingCheckout,
+        autoCheckout: d.autoCheckout
+      };
+    });
+    // Totals count PAST days only — future days are not absences.
+    const past = days.filter((d) => d.code !== 'F');
+    return {
+      employeeId: emp.id,
+      fullName: emp.full_name,
+      employeeCode: emp.employee_code,
+      department: emp.department,
+      shiftName: emp.shift_name,
+      days,
+      presentDays: past.filter((d) => d.code === 'P' || d.code === 'L').length,
+      lateDays: past.filter((d) => d.code === 'L').length,
+      absentDays: past.filter((d) => d.code === 'A').length,
+      paidLeaveDays: past.filter((d) => d.code === 'V').length,
+      unpaidLeaveDays: past.filter((d) => d.code === 'U').length,
+      lateMinutesTotal: past.reduce((s, d) => s + d.lateMinutes, 0),
+      overtimeHoursTotal: att.overtimeHoursTotal
+    };
+  });
+
+  const dayTotals: TeamMonthMatrix['dayTotals'] = [];
+  for (let d = 1; d <= totalDays; d++) {
+    const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
+    const cells = rows.map((r) => r.days[d - 1]);
+    dayTotals.push({
+      date,
+      present: cells.filter((c) => c.code === 'P').length,
+      late: cells.filter((c) => c.code === 'L').length,
+      absent: cells.filter((c) => c.code === 'A').length,
+      leave: cells.filter((c) => c.code === 'V' || c.code === 'U').length
+    });
+  }
+  return { periodMonth, daysInMonth: totalDays, today, employees: rows, dayTotals };
+}
+
+// ---------- risk list (GAP item 2) ----------
+// Computed live from the same matrix + the leave/approval tables —
+// no stored risk rows to go stale. Thresholds are the V1 "متابعة
+// جماعية ذكية" rules as the gap analysis describes them: repeated
+// absence / repeated lateness / days with no registration at all.
+
+export const RISK_ABSENT_THRESHOLD = 3;
+export const RISK_LATE_THRESHOLD = 3;
+
+export type RiskSeverity = 'high' | 'warning' | 'info';
+export type RiskKind =
+  | 'REPEATED_ABSENCE'
+  | 'REPEATED_LATE'
+  | 'MISSING_CHECKOUT'
+  | 'NO_REGISTRATION_DAY'
+  | 'ABSENT_TODAY'
+  | 'PENDING_LEAVES'
+  | 'UNPAID_LEAVE';
+
+export interface RiskItem {
+  kind: RiskKind;
+  severity: RiskSeverity;
+  employeeId?: number;
+  fullName?: string;
+  employeeCode?: string;
+  date?: string;
+  dates?: string[];
+  count: number;
+  detailAr: string;
+}
+
+export function attendanceRisks(
+  db: DatabaseSync,
+  propertyId: number,
+  periodMonth: string
+): { periodMonth: string; items: RiskItem[] } {
+  const matrix = teamMonthMatrix(db, propertyId, periodMonth);
+  const items: RiskItem[] = [];
+  const today = matrix.today;
+  const isCurrentMonth = periodMonth === today.slice(0, 7);
+
+  for (const row of matrix.employees) {
+    if (row.absentDays >= RISK_ABSENT_THRESHOLD) {
+      items.push({
+        kind: 'REPEATED_ABSENCE',
+        severity: row.absentDays >= 5 ? 'high' : 'warning',
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        employeeCode: row.employeeCode,
+        count: row.absentDays,
+        detailAr: `غائب ${row.absentDays} ${row.absentDays === 1 ? 'يوم' : 'أيام'} في ${periodMonth} — راجع الحضور قبل مسير الشهر`
+      });
+    }
+    if (row.lateDays >= RISK_LATE_THRESHOLD) {
+      items.push({
+        kind: 'REPEATED_LATE',
+        severity: row.lateDays >= 5 ? 'high' : 'warning',
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        employeeCode: row.employeeCode,
+        count: row.lateDays,
+        detailAr: `متأخر ${row.lateDays} ${row.lateDays === 1 ? 'مرة' : 'مرات'} في ${periodMonth} — إجمالي ${row.lateMinutesTotal} دقيقة`
+      });
+    }
+    const missing = row.days.filter((d) => d.code !== 'F' && d.missingCheckout).length;
+    if (missing > 0) {
+      items.push({
+        kind: 'MISSING_CHECKOUT',
+        severity: 'warning',
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        employeeCode: row.employeeCode,
+        count: missing,
+        detailAr: `لم يسجل خروجًا في ${missing} ${missing === 1 ? 'يوم' : 'أيام'} — ${missing === 1 ? 'يُغلق تلقائيًا بنهاية الوردية إن لم يُصحَّح' : 'تُغلق تلقائيًا بنهاية الوردية إن لم تُصحَّح'}`
+      });
+    }
+    if (row.unpaidLeaveDays > 0) {
+      items.push({
+        kind: 'UNPAID_LEAVE',
+        severity: 'info',
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        employeeCode: row.employeeCode,
+        count: row.unpaidLeaveDays,
+        detailAr: `إجازة بدون أجر ${row.unpaidLeaveDays} ${row.unpaidLeaveDays === 1 ? 'يوم' : 'أيام'} في ${periodMonth} — تُخصم من الراتب (الأساسي ÷ 30 لليوم)`
+      });
+    }
+  }
+
+  // Days with NO registration at all (team-wide): nobody clocked in —
+  // the scanner was down, a holiday, or the desk forgot. Past days
+  // only; future days are not risks.
+  const noRegDates: string[] = [];
+  for (let d = 1; d <= matrix.daysInMonth; d++) {
+    const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
+    if (date > today) break;
+    const anyIn = db
+      .prepare(
+        `SELECT 1 FROM attendance_events WHERE property_id = ? AND event_date = ? AND event_type = 'IN' LIMIT 1`
+      )
+      .get(propertyId, date) as { 1: number } | undefined;
+    if (!anyIn) noRegDates.push(date);
+  }
+  if (noRegDates.length > 0) {
+    items.push({
+      kind: 'NO_REGISTRATION_DAY',
+      severity: 'warning',
+      count: noRegDates.length,
+      dates: noRegDates,
+      detailAr: `${noRegDates.length} ${noRegDates.length === 1 ? 'يوم' : 'أيام'} بلا أي تسجيل حضور في الفندق كله (${noRegDates.slice(0, 5).join('، ')}${noRegDates.length > 5 ? '…' : ''}) — تحقق من جهاز المسح أو أنه يوم عطلة`
+    });
+  }
+
+  // Absent today (current month only): one summary item, names inside.
+  if (isCurrentMonth) {
+    const absentToday = matrix.employees.filter(
+      (r) => r.days.find((d) => d.date === today)?.code === 'A'
+    );
+    if (absentToday.length > 0) {
+      items.push({
+        kind: 'ABSENT_TODAY',
+        severity: 'warning',
+        date: today,
+        count: absentToday.length,
+        detailAr: `غائب اليوم (${today}): ${absentToday.map((r) => r.fullName).join('، ')}`
+      });
+    }
+  }
+
+  // Leave requests still awaiting a decision for this month.
+  const pendingLeaves = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM leave_requests
+       WHERE property_id = ? AND status = 'PENDING' AND start_date <= ? AND end_date >= ?`
+    )
+    .get(propertyId, monthEnd(periodMonth), monthStart(periodMonth)) as { c: number };
+  if (Number(pendingLeaves.c || 0) > 0) {
+    items.push({
+      kind: 'PENDING_LEAVES',
+      severity: 'info',
+      count: Number(pendingLeaves.c),
+      detailAr: `${pendingLeaves.c} ${Number(pendingLeaves.c) === 1 ? 'طلب إجازة' : 'طلبات إجازة'} معلقة تتداخل مع ${periodMonth} — غير المعتمد يبقى غيابًا في المسير`
+    });
+  }
+
+  const severityRank: Record<RiskSeverity, number> = { high: 0, warning: 1, info: 2 };
+  items.sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || b.count - a.count);
+  return { periodMonth, items };
+}

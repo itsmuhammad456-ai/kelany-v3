@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Calculator, Plus, Eye, Printer, RefreshCw, Send, Banknote, Undo2, ChevronDown, ChevronLeft } from 'lucide-react';
+import { Calculator, Plus, Eye, Printer, RefreshCw, Send, Banknote, Undo2, ChevronDown, ChevronLeft, Lock, LockOpen } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -7,7 +7,7 @@ import { usePagination, paginate, useViewportPerPage, Pagination } from '../comp
 import { PrintModal } from '../components/PrintModal';
 import {
   canPayrollPrepare, canPayrollPay, canHrView, isManagerRole, salaryHidden, moneyOrHidden,
-  RUN_STATUS_AR, RUN_STATUS_CLS, MONTH_AR, type PayrollRun, type PayrollLine
+  RUN_STATUS_AR, RUN_STATUS_CLS, MONTH_AR, type PayrollRun, type PayrollLine, type MonthReview
 } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
@@ -33,6 +33,7 @@ export const HrPayrollPage: React.FC<{
   const [msg, setMsg] = useState('');
   const [selected, setSelected] = useState<PayrollRun | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [closeOpen, setCloseOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -79,11 +80,18 @@ export const HrPayrollPage: React.FC<{
           <h2 className="text-lg font-extrabold">{ar ? 'مسير الرواتب' : 'Payroll Runs'}</h2>
           <span className="text-xs text-slate-500">{runs.length} {ar ? 'مسير' : 'runs'}</span>
         </div>
-        {canPrepare && (
-          <button onClick={() => setCreateOpen(true)} className={btnGold + ' flex items-center gap-1'}>
-            <Plus className="w-3.5 h-3.5" /> {ar ? 'إنشاء مسير شهر' : 'Create month run'}
-          </button>
-        )}
+        <div className="flex gap-1.5">
+          {canPrepare && isManagerRole(user) && (
+            <button onClick={() => setCloseOpen(true)} className={btnNavy + ' flex items-center gap-1'}>
+              <Lock className="w-3.5 h-3.5" /> {ar ? 'مراجعة رصيد وإغلاق الشهر' : 'Balance review & month close'}
+            </button>
+          )}
+          {canPrepare && (
+            <button onClick={() => setCreateOpen(true)} className={btnGold + ' flex items-center gap-1'}>
+              <Plus className="w-3.5 h-3.5" /> {ar ? 'إنشاء مسير شهر' : 'Create month run'}
+            </button>
+          )}
+        </div>
       </div>
       {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">{msg}</div>}
       {!canPrepare && !canPay && (
@@ -136,6 +144,13 @@ export const HrPayrollPage: React.FC<{
         <CreateRunModal
           lang={lang} onClose={() => setCreateOpen(false)}
           onDone={(m, run) => { setMsg(m); setCreateOpen(false); load(); if (run) setSelected(run); }}
+        />
+      )}
+
+      {closeOpen && (
+        <MonthCloseModal
+          lang={lang} currency={cur} onClose={() => setCloseOpen(false)}
+          onDone={(m) => { setMsg(m); setCloseOpen(false); load(); }}
         />
       )}
     </div>
@@ -603,5 +618,148 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
       </div>
       )}
     </PrintModal>
+  );
+}
+
+// ===== Balance review + month close (GAP item 2, migration 044) =====
+// The review is the evidence shown BEFORE the lock: run state +
+// GL balances (2302/1207/1203) + trial balance + the blockers that
+// must be empty first. Close locks the month: no new run, no
+// recompute, no correction, no leave approval inside it — only a
+// manager reopen (reason required, audited) unlocks it again.
+function MonthCloseModal({ lang, currency, onClose, onDone }: {
+  lang: Lang; currency: string; onClose: () => void; onDone: (m: string) => void;
+}) {
+  const ar = lang === 'ar';
+  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [review, setReview] = useState<MonthReview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notes, setNotes] = useState('');
+  const [reopenReason, setReopenReason] = useState('');
+  const load = async (m: string) => {
+    setLoading(true);
+    setErr('');
+    try {
+      const res = await apiFetch<{ review: MonthReview }>(`/api/hr/payroll/month-review?month=${m}`);
+      setReview(res.review);
+    } catch (e) {
+      setErr(errMessage(e));
+      setReview(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(month); }, [month]);
+  const close = async () => {
+    setBusy(true);
+    setErr('');
+    try {
+      await apiFetch('/api/hr/payroll/month-close', { method: 'POST', idempotent: true, body: JSON.stringify({ periodMonth: month, notes: notes.trim() }) });
+      onDone(ar ? `تم إغلاق شهر ${MONTH_AR(month)} — لن يقبل أي تعديل حتى إعادة الفتح.` : `Month ${MONTH_AR(month)} closed — no changes accepted until reopened.`);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const reopen = async () => {
+    if (!reopenReason.trim()) { setErr(ar ? 'سبب إعادة الفتح مطلوب — يُسجَّل في التدقيق.' : 'A reopen reason is required — it is audit-logged.'); return; }
+    setBusy(true);
+    setErr('');
+    try {
+      await apiFetch('/api/hr/payroll/month-reopen', { method: 'POST', idempotent: true, body: JSON.stringify({ periodMonth: month, reason: reopenReason.trim() }) });
+      onDone(ar ? `تمت إعادة فتح شهر ${MONTH_AR(month)} — يمكن التعديل من جديد.` : `Month ${MONTH_AR(month)} reopened — changes are possible again.`);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const isClosed = review?.close?.status === 'CLOSED';
+  return (
+    <ModalShell title={`${ar ? 'مراجعة رصيد وإغلاق الشهر — ' : 'Balance review & month close — '}${MONTH_AR(month)}`} onClose={onClose}>
+      <div className="space-y-3">
+        <div className="flex items-center gap-2">
+          <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className={inputCls + ' w-40'} />
+          <button onClick={() => load(month)} className={btnGhost}>{ar ? 'تحديث المراجعة' : 'Refresh review'}</button>
+          {isClosed && <Chip cls="bg-rose-100 text-rose-800 border-rose-200">{ar ? `مغلق منذ ${String(review?.close?.closed_at || '').slice(0, 10)}` : `Closed since ${String(review?.close?.closed_at || '').slice(0, 10)}`}</Chip>}
+          {review?.close?.status === 'REOPENED' && <Chip cls="bg-amber-100 text-amber-800 border-amber-200">{ar ? 'أُعيد فتحه من قبل' : 'Reopened before'}</Chip>}
+        </div>
+        {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
+        {loading && <div className="text-xs text-slate-500">{ar ? 'جاري تحميل المراجعة…' : 'Loading review…'}</div>}
+        {review && (
+          <>
+            <div className="rounded-xl border px-3 py-2 text-xs space-y-1">
+              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'مسير الشهر' : 'Month run'}</span><span className="font-bold">{review.run ? `${review.run.voucherNumber} — ${RUN_STATUS_AR[review.run.status] || review.run.status}` : (ar ? 'لا يوجد مسير' : 'No run')}</span></div>
+              {review.run && (
+                <>
+                  <div className="flex justify-between"><span className="text-slate-500">{ar ? 'إجمالي / صافي' : 'Gross / net'}</span><span className="font-bold">{moneyOrHidden(review.run.grossTotal, currency)} / {moneyOrHidden(review.run.netTotal, currency)}</span></div>
+                  <div className="flex justify-between"><span className="text-slate-500">{ar ? 'موظفون' : 'Employees'}</span><span className="font-bold">{review.run.employeeCount}</span></div>
+                </>
+              )}
+              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'موظفون نشطون' : 'Active employees'}</span><span className="font-bold">{review.activeEmployees}</span></div>
+              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'حضور الشهر (حاضر / متأخر / غائب / إجازة)' : 'Month attendance (present / late / absent / leave)'}</span><span className="font-bold" dir="ltr">{review.attendance.present} / {review.attendance.late} / {review.attendance.absent} / {review.attendance.leave}</span></div>
+            </div>
+            <div className="rounded-xl border px-3 py-2 text-xs space-y-1">
+              <div className="font-extrabold text-[11px] text-slate-500">{ar ? 'أرصدة الحسابات بعد الصرف (يجب أن تكون صفرًا)' : 'Account balances after payment (must be zero)'}</div>
+              {review.glBalances.map((b) => (
+                <div key={b.code} className="flex justify-between">
+                  <span className="text-slate-500">{b.code} — {b.nameAr}</span>
+                  <span className={`font-bold ${b.debitBalance > 0 || b.creditBalance > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                    {b.debitBalance > 0 ? `${ar ? 'مدين' : 'Dr'} ${fmtMoney(b.debitBalance, currency)}` : b.creditBalance > 0 ? `${ar ? 'دائن' : 'Cr'} ${fmtMoney(b.creditBalance, currency)}` : '0'}
+                  </span>
+                </div>
+              ))}
+              <div className="flex justify-between border-t pt-1">
+                <span className="text-slate-500">{ar ? 'ميزان المراجعة' : 'Trial balance'}</span>
+                <span className={`font-black ${review.trialBalance.balanced ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {fmtMoney(review.trialBalance.totalDebit, currency)} = {fmtMoney(review.trialBalance.totalCredit, currency)} {review.trialBalance.balanced ? '✓' : '⚠'}
+                </span>
+              </div>
+            </div>
+            {review.warnings.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold space-y-0.5">
+                {review.warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
+              </div>
+            )}
+            {review.blockers.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold space-y-0.5">
+                <div className="font-extrabold">{ar ? 'لا يمكن الإغلاق قبل معالجة:' : 'Cannot close before fixing:'}</div>
+                {review.blockers.map((b) => <div key={b.code}>• {b.messageAr}</div>)}
+              </div>
+            )}
+            {review.blockers.length === 0 && !isClosed && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">
+                {ar ? 'المراجعة نظيفة — المسير مصروف، وميزان المراجعة متوازن، ولا معلقات. الإغلاق يقفل الشهر ضد أي تعديل.' : 'Review is clean — the run is paid, the trial balance is balanced, nothing is pending. Closing locks the month against any change.'}
+              </div>
+            )}
+            {!isClosed && (
+              <>
+                {field(ar ? 'ملاحظة الإغلاق (اختياري)' : 'Close note (optional)', <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} />)}
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={onClose} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
+                  <button disabled={busy || !review.canClose} onClick={close} className={btnNavy + ' flex items-center gap-1'}>
+                    <Lock className="w-3.5 h-3.5" />{busy ? '…' : ar ? 'إغلاق الشهر' : 'Close month'}
+                  </button>
+                </div>
+              </>
+            )}
+            {isClosed && (
+              <>
+                {field(ar ? 'سبب إعادة الفتح (إجباري — يُسجَّل في التدقيق)' : 'Reopen reason (required — audit-logged)', <textarea rows={2} className={inputCls} value={reopenReason} onChange={(e) => setReopenReason(e.target.value)} />)}
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={onClose} className={btnGhost}>{ar ? 'إغلاق' : 'Close'}</button>
+                  <button disabled={busy} onClick={reopen} className={btnDanger + ' flex items-center gap-1'}>
+                    <LockOpen className="w-3.5 h-3.5" />{busy ? '…' : ar ? 'إعادة فتح الشهر' : 'Reopen month'}
+                  </button>
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </ModalShell>
   );
 }
