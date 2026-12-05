@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { cropBottomStripOriginal, runDigitLadder, digitLadderEvidence } from '../server/services/digitLadder.ts';
+import { cropBottomStripOriginal, runDigitLadder, digitLadderEvidence, runLazyNidPath, cropPhotoNidBand, cropExtentBottomStrip, detectTextExtent, lazyNidEvidence } from '../server/services/digitLadder.ts';
 import { mergeNumberField, type DigitReadSummary } from '../server/services/ocrZones.ts';
 
 // Synthetic test number (fixture-01 truth): 1992-05-15, Cairo (01).
@@ -155,4 +155,86 @@ test('mergeNumberField: reader number beats the ladder (ladder never overrides t
   const m = mergeNumberField(reader, null, null, { ladderNum: FIXTURE_ID });
   assert.equal(m.value, OTHER_VALID_ID);
   assert.equal(m.source, 'digit-reader');
+});
+
+// ---------------------------------------------------------------------------
+// Lazy NID path (card-detection track, 2026-12-05): detection-independent
+// strips on the original photo — extent-bottom band + V2 photo bands.
+// ---------------------------------------------------------------------------
+
+test('cropPhotoNidBand: V2 band y68-95/x05 geometry', async () => {
+  const card = await syntheticCardWithNumber(FIXTURE_ID);
+  const band = await cropPhotoNidBand(card, 0.68, 0.95, 0.05);
+  const meta = await sharp(band).metadata();
+  assert.equal(meta.width, 1140); // 1200 - 60
+  assert.equal(meta.height, 216); // 800 * 0.27
+  assert.equal(meta.channels, 1);
+});
+
+test('runLazyNidPath: frame-filling card finds the number (extent strip)', async () => {
+  const card = await syntheticCardWithNumber(FIXTURE_ID);
+  const res = await runLazyNidPath(card);
+  assert.equal(res.number, FIXTURE_ID);
+  assert.equal(res.bestLen, 14);
+  assert.equal(res.stripFound, 'extent-bottom');
+  assert.ok(res.stripsAttempted >= 1);
+});
+
+test('runLazyNidPath: small card in a big frame finds the number where the photo-bottom strip cannot', async () => {
+  // The card occupies the upper half of a portrait photo; the
+  // incumbent photo-bottom strip (y70-100% of the PHOTO) is pure
+  // background there, so the ladder on it finds nothing. The lazy
+  // path's extent-bottom strip targets the card's own text span.
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1600">` +
+    `<rect width="1200" height="1600" fill="#5b6470"/>` +
+    `<rect x="100" y="200" width="1000" height="700" fill="white"/>` +
+    `<text x="160" y="330" font-family="sans-serif" font-size="64" fill="black">TEST NAME</text>` +
+    `<text x="160" y="430" font-family="sans-serif" font-size="48" fill="black">SOME ADDRESS LINE</text>` +
+    `<text x="160" y="820" font-family="monospace" font-size="72" fill="black" letter-spacing="6">${FIXTURE_ID}</text>` +
+    `</svg>`;
+  const photo = await sharp(Buffer.from(svg)).png().toBuffer();
+  // Sanity: the incumbent strip really is background here.
+  const incumbent = await runDigitLadder(await cropBottomStripOriginal(photo));
+  assert.equal(incumbent.number, null);
+  assert.ok(incumbent.bestLen < 6, `incumbent bestLen ${incumbent.bestLen}`);
+  const res = await runLazyNidPath(photo);
+  assert.equal(res.number, FIXTURE_ID);
+  assert.equal(res.stripFound, 'extent-bottom');
+});
+
+test('runLazyNidPath: blank photo returns null, bestLen 0', async () => {
+  const card = await blankCard();
+  const res = await runLazyNidPath(card);
+  assert.equal(res.number, null);
+  assert.equal(res.bestLen, 0);
+  assert.equal(res.stripFound, null);
+  assert.ok(res.stripsAttempted >= 1);
+});
+
+test('detectTextExtent + cropExtentBottomStrip: extent covers the card text', async () => {
+  const card = await syntheticCardWithNumber(FIXTURE_ID);
+  const ext = await detectTextExtent(card);
+  assert.ok(ext !== null, 'extent detected');
+  assert.ok(ext!.extent.x1 - ext!.extent.x0 > 0.5, 'extent spans the card width');
+  assert.ok(ext!.extent.y1 - ext!.extent.y0 > 0.4, 'extent spans the card height');
+  const strip = await cropExtentBottomStrip(card, ext!.extent, ext!.angleDeg);
+  const meta = await sharp(strip).metadata();
+  assert.ok((meta.width || 0) > 500, 'strip is wide');
+  assert.ok((meta.height || 0) > 50, 'strip is tall enough for the number row');
+});
+
+test('lazyNidEvidence: metrics only, never a number', () => {
+  assert.deepEqual(lazyNidEvidence(null), {
+    attempted: false,
+    found: false,
+    bestLen: 0,
+    attempts: 0,
+    stripsAttempted: 0,
+    stripFound: null,
+    ms: 0
+  });
+  const ev = lazyNidEvidence({ number: FIXTURE_ID, bestLen: 14, attempts: [{ psm: '7', langs: 'eng', digitLen: 14, ms: 1 }], stripsAttempted: 1, stripFound: 'extent-bottom', ms: 5 });
+  assert.equal(ev.found, true);
+  assert.ok(!JSON.stringify(ev).includes(FIXTURE_ID), 'evidence must never contain the number');
 });
