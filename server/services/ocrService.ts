@@ -1379,6 +1379,7 @@ export async function collectFrontZoneData(
     confidence: digitReadConfidence(r),
     dobPrefix: r.dobPrefix,
     dobKnown: r.dobKnown,
+    dobMismatch: r.dobMismatch,
     meanMse: r.meanMse,
     agree: r.agree,
     gateReason: r.gateReason
@@ -1742,17 +1743,22 @@ async function applyFrontZonePass(
       }
       // DOB comes from the ID structure only when the printed DOB box
       // was read and agreed with the number (full or partial prefix);
-      // it is still unverified — the reviewer confirms it.
-      if (!parsed.fields.dateOfBirth.value && number.source === 'digit-reader' && data.digitRead?.dobPrefix) {
+      // it is still unverified — the reviewer confirms it. A
+      // dobMismatch number (unconstrained fallback) never fills the
+      // DOB: the box and the number disagree, so the DOB stays blank
+      // for the reviewer instead of taking a disputed value.
+      if (!parsed.fields.dateOfBirth.value && number.source === 'digit-reader' && data.digitRead?.dobPrefix && !data.digitRead.dobMismatch) {
         parsed.fields.dateOfBirth = { value: parsedId.dateOfBirth, confidence: conf, lowConfidence: true, verified: false, source: 'DOB box cross-check' };
       }
     }
     if (number.source === 'digit-reader' && data.digitRead) {
       parsed.warnings.push(
         `ID number read by the template digit reader (v9, mean MSE ${data.digitRead.meanMse.toFixed(3)}, agree ${data.digitRead.agree}/14, confidence ${number.confidence}) — UNVERIFIED, confirm before approval.` +
-          (data.digitRead.dobPrefix
-            ? ' DOB cross-check matched.'
-            : ' DOB box unreadable — no cross-check.')
+          (data.digitRead.dobMismatch
+            ? ' DOB box DISAGREES with the number — the printed birth-date reading may be wrong; verify the number against the card.'
+            : data.digitRead.dobPrefix
+              ? ' DOB cross-check matched.'
+              : ' DOB box unreadable — no cross-check.')
       );
     } else if (number.source === 'digit-ladder' && data.digitLadder?.number) {
       parsed.warnings.push(
@@ -1874,6 +1880,7 @@ async function applyLegacyDigitReaderFallback(
       confidence: digitReadConfidence(r),
       dobPrefix: r.dobPrefix,
       dobKnown: r.dobKnown,
+      dobMismatch: r.dobMismatch,
       meanMse: r.meanMse,
       agree: r.agree,
       gateReason: r.gateReason

@@ -290,6 +290,23 @@ function longestEdgeAngleDeg(box: Quad): number {
 }
 
 /**
+ * Fold a hull longest-edge angle into [-45, 45] (number-strip track,
+ * 2026-12-05): the hull's longest edge can be near-vertical when the
+ * hull is tall or frame-filling — a degenerate case, not a text-line
+ * direction. That angle (e.g. 87°) makes the extent strip crop fail
+ * ("bad extract area") and kills the lazy path's best strip. Text
+ * lines are horizontal, so the near-vertical edge is the short
+ * direction; folding by ±90° recovers the line tilt (87.1° -> -2.9°).
+ * Measured on the 6 fronts: un-breaks the extent strip for
+ * WA0003/WA0016, no change elsewhere (|angle| <= 45).
+ */
+export function foldTextAngleDeg(angleDeg: number): number {
+  if (angleDeg > 45) return angleDeg - 90;
+  if (angleDeg < -45) return angleDeg + 90;
+  return angleDeg;
+}
+
+/**
  * The DBNet text extent on the original photo (AABB of the kept
  * boxes, relative 0..1) plus the text hull's tilt angle. The number
  * row is the card's last text, so the extent's bottom band is where
@@ -339,7 +356,7 @@ export async function detectTextExtent(photo: Buffer): Promise<{
   let angleDeg = 0;
   if (hull.length >= 3) {
     const { box } = minAreaRect(hull);
-    angleDeg = longestEdgeAngleDeg(box);
+    angleDeg = foldTextAngleDeg(longestEdgeAngleDeg(box));
   }
   return {
     extent: { x0: minX / w, y0: minY / h, x1: maxX / w, y1: maxY / h },

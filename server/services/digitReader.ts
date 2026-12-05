@@ -991,9 +991,9 @@ export function evaluateCandidate(choices: GlyphChoices, cands: Array<{ num: str
 }
 
 /** Confidence gate (v9): mean MSE <= DIGIT_GATE_MSE, min margin >= 0.002, agree >= 12/14. */
-export function gateFailReason(rec: CandidateRecord): string {
+export function gateFailReason(rec: CandidateRecord, minMargin = 0.002): string {
   if (rec.meanMse > DIGIT_GATE_MSE) return `mean_mse ${rec.meanMse.toFixed(4)} > ${DIGIT_GATE_MSE.toFixed(2)}`;
-  if (rec.minMargin < 0.002) return `min_margin ${rec.minMargin.toFixed(4)} < 0.002`;
+  if (rec.minMargin < minMargin) return `min_margin ${rec.minMargin.toFixed(4)} < ${minMargin}`;
   if (rec.agree < 12) return `top1/beam agree ${rec.agree}/14 < 12`;
   return '';
 }
@@ -1367,6 +1367,12 @@ export interface DigitReadResult {
   dob: string | null;
   dobPrefix: string | null;
   dobKnown: number;
+  /**
+   * True when the number came from the unconstrained fallback (the DOB
+   * prefix poisoned the beam) and contradicts the DOB box reading — the
+   * reviewer must verify it against the card. Always false otherwise.
+   */
+  dobMismatch: boolean;
   gateReason: string;
   attempts: number;
   skewDeg: number;
@@ -1387,10 +1393,11 @@ export interface DigitReadResult {
  */
 export function decideDigitCandidate(
   rec: CandidateRecord | null,
-  dobPrefix: string | null
+  dobPrefix: string | null,
+  opts: { minMargin?: number } = {}
 ): { number: string | null; gateReason: string } {
   if (!rec) return { number: null, gateReason: 'no 14-digit row found' };
-  const gateReason = gateFailReason(rec);
+  const gateReason = gateFailReason(rec, opts.minMargin ?? 0.002);
   if (gateReason) return { number: null, gateReason };
   if (!rec.checksumOk) {
     return { number: null, gateReason: 'candidate failed unofficial mod-11 checksum (reject-only gate)' };
@@ -1440,10 +1447,39 @@ export async function readIdStrip(stripBuffer: Buffer): Promise<DigitReadResult>
   const dob = readDobBoxGrey(grey, bank);
   const dobPrefix = dob ? dob.prefix : null;
   const search = searchStripGrey(grey, dobPrefix, bank);
-  const rec = search.record;
-  const decided = decideDigitCandidate(rec, dobPrefix);
-  const number = decided.number;
-  const gateReason = decided.gateReason;
+  let rec = search.record;
+  let decided = decideDigitCandidate(rec, dobPrefix);
+  let number = decided.number;
+  let gateReason = decided.gateReason;
+  let dobMismatch = false;
+  let attempts = search.attempts;
+  // Unconstrained fallback (number-strip track, 2026-12-05): the DOB
+  // prefix can be WRONG (the DOB box reader misreads a slot), and a
+  // wrong prefix poisons the beam — it forces a wrong digit and the
+  // constrained candidate then fails the gates (WA0012: exactly 1 digit
+  // off at position 6, the true digit rank 1 with lower MSE, but the
+  // prefix vetoed it; the constrained candidate fails the checksum).
+  // When the constrained candidate failed AND a prefix existed, retry
+  // the beam unconstrained: the candidate must still pass every gate
+  // (MSE, agree, checksum, structure) — the only relaxation is the
+  // min-margin floor (0.0005 instead of 0.002), because the checksum,
+  // not the margin, arbitrates the near-tie (the wrong candidate fails
+  // the checksum; the true one passes it). The result is flagged
+  // dobMismatch so the reviewer sees the conflict with the printed
+  // birth date. Measured on the 6 fronts: fixes WA0012, no false
+  // accept on WA0003/WA0002 (they still fail MSE + checksum
+  // unconstrained), controls unchanged.
+  if (!number && dobPrefix) {
+    const retry = searchStripGrey(grey, null, bank);
+    attempts += retry.attempts;
+    const retryDecided = decideDigitCandidate(retry.record, null, { minMargin: 0.0005 });
+    if (retryDecided.number) {
+      rec = retry.record;
+      number = retryDecided.number;
+      gateReason = '';
+      dobMismatch = !dobPrefixMatches(dobPrefix, number);
+    }
+  }
   return {
     number,
     meanMse: rec ? rec.meanMse : 0,
@@ -1453,8 +1489,9 @@ export async function readIdStrip(stripBuffer: Buffer): Promise<DigitReadResult>
     dob: dob ? dob.dob : null,
     dobPrefix,
     dobKnown: dob ? dob.known : 0,
+    dobMismatch,
     gateReason,
-    attempts: search.attempts,
+    attempts,
     skewDeg: search.skewDeg,
     ms: Date.now() - t0,
     digitConfidences: rec ? rec.digitConfidences ?? null : null

@@ -127,6 +127,7 @@ test('digitReadConfidence: evidence-based, DOB-capped, 0 on abstention', () => {
     dob: '1990-05-17',
     dobPrefix: '2900517',
     dobKnown: 7,
+    dobMismatch: false,
     gateReason: '',
     attempts: 6,
     skewDeg: 0,

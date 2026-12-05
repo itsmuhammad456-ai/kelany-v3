@@ -485,6 +485,12 @@ export interface DigitReadSummary {
   confidence: number;
   dobPrefix: string | null;
   dobKnown: number;
+  /**
+   * True when the number came from the reader's unconstrained fallback
+   * and contradicts the DOB box reading — the reviewer must verify it
+   * against the card (number-strip track, 2026-12-05).
+   */
+  dobMismatch: boolean;
   /** Mean template MSE of the chosen candidate (warning provenance). */
   meanMse: number;
   /** Top-1/beam agreement out of 14. */

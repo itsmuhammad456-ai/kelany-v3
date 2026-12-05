@@ -29,6 +29,7 @@ const READER = (number: string | null, confidence = 75): DigitReadSummary => ({
   confidence,
   dobPrefix: number ? number.slice(0, 7) : null,
   dobKnown: number ? 7 : 0,
+  dobMismatch: false,
   meanMse: 0.05,
   agree: 14,
   gateReason: number ? '' : 'no 14-digit row found'

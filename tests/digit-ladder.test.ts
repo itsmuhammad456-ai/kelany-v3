@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { cropBottomStripOriginal, runDigitLadder, digitLadderEvidence, runLazyNidPath, cropPhotoNidBand, cropExtentBottomStrip, detectTextExtent, lazyNidEvidence } from '../server/services/digitLadder.ts';
+import { cropBottomStripOriginal, runDigitLadder, digitLadderEvidence, runLazyNidPath, cropPhotoNidBand, cropExtentBottomStrip, detectTextExtent, foldTextAngleDeg, lazyNidEvidence } from '../server/services/digitLadder.ts';
 import { mergeNumberField, type DigitReadSummary } from '../server/services/ocrZones.ts';
 
 // Synthetic test number (fixture-01 truth): 1992-05-15, Cairo (01).
@@ -142,12 +142,12 @@ test('mergeNumberField: ladder number failing structure is never taken', () => {
   assert.equal(m.value, '');
 });
 
-test('mergeNumberField: reader number beats the ladder (ladder never overrides the reader)', () => {
-  const reader: DigitReadSummary = {
+test('mergeNumberField: reader number beats the ladder (ladder never overrides the reader)', () => {  const reader: DigitReadSummary = {
     number: OTHER_VALID_ID,
     confidence: 75,
     dobPrefix: OTHER_VALID_ID.slice(0, 7),
     dobKnown: 7,
+    dobMismatch: false,
     meanMse: 0.05,
     agree: 14,
     gateReason: ''
@@ -155,6 +155,26 @@ test('mergeNumberField: reader number beats the ladder (ladder never overrides t
   const m = mergeNumberField(reader, null, null, { ladderNum: FIXTURE_ID });
   assert.equal(m.value, OTHER_VALID_ID);
   assert.equal(m.source, 'digit-reader');
+});
+
+// ---------------------------------------------------------------------------
+// Extent angle fold (number-strip track, 2026-12-05): the text hull's
+// longest edge can be near-vertical on tall/frame-filling hulls — a
+// degenerate case, not a text-line direction. Folding into [-45, 45]
+// un-breaks the extent strip crop for WA0003 (87.1°) and WA0016
+// (86.5°); small angles are untouched.
+// ---------------------------------------------------------------------------
+
+test('foldTextAngleDeg: near-vertical hull angles fold to the line tilt, small angles unchanged', () => {
+  const approx = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+  approx(foldTextAngleDeg(87.1), -2.9);
+  approx(foldTextAngleDeg(86.5), -3.5);
+  approx(foldTextAngleDeg(-87), 3);
+  assert.equal(foldTextAngleDeg(45), 45);
+  assert.equal(foldTextAngleDeg(-45), -45);
+  assert.equal(foldTextAngleDeg(0), 0);
+  assert.equal(foldTextAngleDeg(30), 30);
+  assert.equal(foldTextAngleDeg(-7.2), -7.2);
 });
 
 // ---------------------------------------------------------------------------
