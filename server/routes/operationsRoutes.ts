@@ -4,6 +4,7 @@ import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
+import { buildReportCsv, getReportsData, parseReportRange, REPORT_TABS, ReportRangeError, type ReportTab } from '../services/reportsService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
@@ -5348,87 +5349,52 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
 });
 
 // ===== REPORTS CENTER & EXCEL EXPORT =====
+// Professional reports (comparison program item 1): 9 V1-style tabs
+// (no electricity tab), ready-made period presets, one CSV per tab,
+// print. READ-ONLY — every figure comes from the same live sources
+// the GL page uses (see server/services/reportsService.ts).
 opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const startDate = String(req.query.startDate || formatDateISO().slice(0, 7) + '-01');
-  const endDate = String(req.query.endDate || formatDateISO());
+  let range;
+  try {
+    range = parseReportRange(req.query as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof ReportRangeError) {
+      return res.status(400).json({ error: 'INVALID_RANGE', message: e.message });
+    }
+    throw e;
+  }
+  const data = getReportsData(db, pid, range);
+  // Full original statements object (same functions, same range) so the
+  // old shape stays exactly backward compatible.
+  const statements = getFinancialStatements(db, pid, range.startDate, range.endDate);
 
-  const totalRooms = (db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(pid) as { cnt: number }).cnt || 1;
-  const roomRevRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_room_amount), 0) AS total_rev, COUNT(*) AS stays_count,
-              COALESCE(AVG(nightly_rate), 0) AS avg_adr
-       FROM stays WHERE property_id = ? AND status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
-         AND check_in_date <= ? AND check_out_date >= ?`
-    )
-    .get(pid, endDate, startDate) as { total_rev: number; stays_count: number; avg_adr: number };
-
-  const bookingsBySource = db
-    .prepare(
-      `SELECT COALESCE(bs.name_ar, 'غير محدد') AS source_name, COUNT(bk.id) AS count
-       FROM bookings bk LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
-       WHERE bk.property_id = ? GROUP BY bs.id`
-    )
-    .all(pid);
-
-  const approvalStats = db
-    .prepare(
-      `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total_amount,
-              COALESCE(AVG((julianday(final_decision_at) - julianday(requested_at)) * 24), 0) AS avg_hours
-       FROM approval_requests WHERE property_id = ? GROUP BY status`
-    )
-    .all(pid);
-
-  const rejections = db
-    .prepare(
-      `SELECT request_number, operation_type, amount, rejection_reason, final_decision_at
-       FROM approval_requests WHERE property_id = ? AND status = 'REJECTED' ORDER BY id DESC LIMIT 20`
-    )
-    .all(pid);
-
-  const fbSummary = db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED'`
-    )
-    .get(pid) as { orders_count: number; total_sales: number; total_cost: number };
-
-  const laundrySummary = db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as { orders_count: number; total_sales: number; total_cost: number };
-
-  const toursSummary = db
-    .prepare(
-      `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
-              COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
-              COALESCE(SUM(commission_amount), 0) AS total_commission
-       FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as { bookings_count: number; participants: number; total_sales: number; total_cost: number; total_commission: number };
-
-  const trialBalance = getTrialBalance(db, pid, startDate, endDate);
-  const statements = getFinancialStatements(db, pid, startDate, endDate);
-
+  // Backward-compatible top-level shape (same keys as before) + new sections.
   res.json({
-    period: { startDate, endDate },
-    hotelKpis: {
-      totalRooms,
-      staysCount: roomRevRow.stays_count,
-      adr: roundMoney(roomRevRow.avg_adr),
-      revPar: roundMoney(roomRevRow.total_rev / totalRooms),
-      totalRoomRevenue: roundMoney(roomRevRow.total_rev)
-    },
-    bookingsBySource,
-    approvalStats,
-    rejections,
-    fbSummary,
-    laundrySummary,
-    toursSummary,
-    trialBalance,
+    period: data.period,
+    today: data.today,
+    hotelKpis: data.hotelKpis,
+    revenueByRoom: data.revenueByRoom,
+    roomPerformance: data.roomPerformance,
+    occupancyDaily: data.occupancyDaily,
+    financial: data.financial,
+    expenses: data.expenses,
+    payments: data.payments,
+    transfers: data.transfers,
+    cashBoxes: data.cashBoxes,
+    roomStatus: data.roomStatus,
+    staff: data.staff,
+    fbSummary: data.fbSummary,
+    laundrySummary: data.laundrySummary,
+    toursSummary: data.toursSummary,
+    fbRange: data.fbRange,
+    laundryRange: data.laundryRange,
+    toursRange: data.toursRange,
+    bookingsBySource: data.bookingsBySource,
+    approvalStats: data.approvalStats,
+    rejections: data.rejections,
+    trialBalance: data.financial.trialBalance,
     statements
   });
 });
@@ -5457,3 +5423,27 @@ opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
   res.setHeader('Content-Disposition', 'attachment; filename="kelany-hms-report.xlsx"');
   res.send(buf);
 });
+
+// One CSV per report tab. Same range rules as /reports/summary.
+opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.export'), (req: AuthedRequest, res) => {
+  const tab = String(req.params.tab || '');
+  if (!(REPORT_TABS as string[]).includes(tab)) {
+    return res.status(400).json({ error: 'UNKNOWN_TAB', message: `tab must be one of: ${REPORT_TABS.join(', ')}` });
+  }
+  let range;
+  try {
+    range = parseReportRange(req.query as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof ReportRangeError) {
+      return res.status(400).json({ error: 'INVALID_RANGE', message: e.message });
+    }
+    throw e;
+  }
+  const data = getReportsData(getDb(), req.user!.propertyId, range);
+  const csv = buildReportCsv(tab as ReportTab, data);
+  const fileName = `kelany-report-${tab}-${range.startDate}_${range.endDate}.csv`;
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+  res.send(csv);
+});
+
