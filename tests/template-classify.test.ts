@@ -242,3 +242,64 @@ test('parse without hint: GENERIC text stays GENERIC with text-anchor method', (
   assert.equal(r.template, 'GENERIC');
   assert.equal(r.templateClassification?.method, 'text-anchor');
 });
+
+test('signals: pooled Tesseract Latin noise does not veto a front (bestArLatin cap)', () => {
+  // Card-detection track (2026-12-05): Tesseract misreads Arabic as
+  // Latin gibberish on a real front (31 Latin chars on the first pass
+  // while Paddle reads 1) — pooling sums that noise across passes, so
+  // the pooled Latin (33) breaks the cap of 25 even though the card's
+  // best Arabic reading is clean. The cap must read bestArLatin.
+  const paddleLike = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'شارع سعد زغلول', 'أول أسوان'].join('\n')
+  );
+  const tessNoisy = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'شارع سعد زغلول', 'ABX QWERTY ZXCVBNM', 'ASDFGHJKL POIUY'].join('\n')
+  );
+  const pooled = mergeTemplateSignals(paddleLike, tessNoisy);
+  assert.ok(pooled.latinChars > 25, `pooled Latin ${pooled.latinChars} must exceed the old cap`);
+  assert.equal(pooled.bestArLatin, paddleLike.latinChars);
+  assert.equal(scoreTemplate(pooled).template, 'EGY_ID_FRONT');
+});
+
+test('signals: Latin-heavy best Arabic reading still stays GENERIC', () => {
+  // The best Arabic reading itself carries 40 Latin chars (a genuinely
+  // Latin-heavy document) — the cap must still veto it. The Latin is
+  // split over two lines so no single line looks like an MRZ line.
+  const heavy = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'شارع سعد زغلول', 'ABCDEFGHIJKLMNOPQRST', 'UVWXYZABCDEFGHIJKLMN'].join('\n')
+  );
+  const light = extractTemplateSignals('محمد أحمد\nشارع النيل');
+  const pooled = mergeTemplateSignals(heavy, light);
+  assert.ok(pooled.bestArLatin > 25, `bestArLatin ${pooled.bestArLatin} must exceed the cap`);
+  assert.equal(scoreTemplate(pooled).template, 'GENERIC');
+});
+
+test('signals: pooled share below 0.75 does not veto a front (bestArShare)', () => {
+  // Card-detection track (2026-12-05): real fronts pooled share 0.66–0.75
+  // (Tesseract Latin misreads summed across passes) while their cleanest
+  // reading shares 0.98–1.00. The share guard must read bestArShare.
+  const paddleLike = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'شارع سعد زغلول', 'أول أسوان'].join('\n')
+  );
+  const noisy1 = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'ABX QWERTY ZXCVBNM ASDF', 'POIUY LKJHGFDSAZXCV'].join('\n')
+  );
+  const noisy2 = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'QWERTY ASDFGH ZXCVBN', 'POIUYTREWQ LKJHGFDS'].join('\n')
+  );
+  const pooled = mergeTemplateSignals(paddleLike, noisy1, noisy2);
+  const share = pooled.arabicChars / (pooled.arabicChars + pooled.latinChars);
+  assert.ok(share < 0.75, `pooled share ${share.toFixed(2)} must be below the old floor`);
+  assert.ok(pooled.bestArShare >= 0.98, `bestArShare ${pooled.bestArShare.toFixed(2)} must be near 1.00`);
+  assert.equal(scoreTemplate(pooled).template, 'EGY_ID_FRONT');
+});
+
+test('signals: Latin-heavy best Arabic reading still stays GENERIC (bestArShare)', () => {
+  // Every substantial reading is ~50% Latin (share 0.50 < 0.75).
+  const heavy = extractTemplateSignals(
+    ['جمهورية مصر العربية', 'بطاقة تحقيق شخصية', 'محمد حسين محمد', 'ABX QWERTY ZXCVBNM ASDF', 'POIUY LKJHGFDSAZXCVBN'].join('\n')
+  );
+  assert.ok(heavy.arabicChars >= 30, `Arabic ${heavy.arabicChars} must be substantial`);
+  assert.ok(heavy.bestArShare < 0.75, `bestArShare ${heavy.bestArShare.toFixed(2)} must be below the floor`);
+  assert.equal(scoreTemplate(heavy).template, 'GENERIC');
+});
