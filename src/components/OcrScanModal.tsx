@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X, ScanText, Upload, Camera, CheckCircle2, AlertTriangle, CircleDashed,
-  ShieldAlert, RotateCcw, Loader2, Trash2, User, Users
+  ShieldAlert, RotateCcw, Loader2, Trash2, User, Users, Printer
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { OcrCropper } from './OcrCropper';
+import { StayDocumentsModal } from './StayDocumentsModal';
 import type { WarpPoint } from '../lib/perspectiveWarp';
 
 /**
@@ -422,6 +423,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [approvedGuestId, setApprovedGuestId] = useState<number | undefined>(undefined);
   const [approvedSpouseGuestId, setApprovedSpouseGuestId] = useState<number | undefined>(undefined);
+  // Stay documents print from the done step (single-guest reprint).
+  const [docsGuestId, setDocsGuestId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const elapsedTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1518,13 +1521,30 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   ? (ar ? 'تمت تعبئة بيانات النزيل من القيم المؤكدة فقط — وليس من نص OCR الخام.' : 'Guest data was filled from confirmed values only — never from raw OCR text.')
                   : (ar ? 'يمكن حذف المستند المرفوض من قائمة مستندات OCR.' : 'The rejected document can be deleted from the OCR documents list.')}
               </div>
-              <button onClick={onClose} className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
-                {ar ? 'إغلاق' : 'Close'}
-              </button>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                {approvedGuestId && (
+                  <button onClick={() => setDocsGuestId(approvedGuestId)} className="px-4 py-2 rounded-lg bg-[#0d2a45] text-white font-bold flex items-center gap-1.5 cursor-pointer">
+                    <Printer className="w-4 h-4" /> {ar ? 'طباعة الوثيقة' : 'Print document'}
+                  </button>
+                )}
+                <button onClick={onClose} className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
+                  {ar ? 'إغلاق' : 'Close'}
+                </button>
+              </div>
             </div>
           )}
         </div>
       </div>
+
+      {/* Single-guest document print from the done step. */}
+      {docsGuestId != null && (
+        <StayDocumentsModal
+          open={true}
+          lang={lang}
+          guestId={docsGuestId}
+          onClose={() => setDocsGuestId(null)}
+        />
+      )}
     </div>
   );
 };

@@ -84,12 +84,14 @@ interface BookingDetailsDrawerProps {
   onStayAction: (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => void;
   onOpenPayment: (booking: BookingRow) => void;
   onPrint: (booking: BookingRow) => void;
+  /** Print the stay's guest documents (per-stay sheet). Optional. */
+  onPrintStayDocuments?: (booking: BookingRow) => void;
   onOpenEdit?: (booking: BookingRow) => void;
   refreshKey?: number;
 }
 
 export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
-  bookingId, lang, currency, user, onClose, onStayAction, onOpenPayment, onPrint, onOpenEdit, refreshKey
+  bookingId, lang, currency, user, onClose, onStayAction, onOpenPayment, onPrint, onPrintStayDocuments, onOpenEdit, refreshKey
 }) => {
   const ar = lang === 'ar';
   const [data, setData] = useState<BookingDetailPayload | null>(null);
@@ -214,6 +216,11 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                 <button onClick={() => { const b = asBookingRow(); if (b) onPrint(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
                   <Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}
                 </button>
+                {onPrintStayDocuments && perms.has('guests.view') && (
+                  <button onClick={() => { const b = asBookingRow(); if (b) onPrintStayDocuments(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                    <Printer className="w-3.5 h-3.5" /> {ar ? 'وثائق النزلاء' : 'Guest documents'}
+                  </button>
+                )}
               </>
             )}
             <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">

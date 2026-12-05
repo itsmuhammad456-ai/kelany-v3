@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Eye, LogIn, LogOut, CreditCard, BedDouble, Calendar, Users, Globe, Layers, Clock, UtensilsCrossed, XCircle, ChevronLeft, ChevronDown, Wallet, Home, HelpCircle
+  Eye, LogIn, LogOut, CreditCard, BedDouble, Calendar, Users, Globe, Layers, Clock, UtensilsCrossed, XCircle, ChevronLeft, ChevronDown, Wallet, Home, HelpCircle, Printer
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
@@ -742,6 +742,9 @@ interface BookingCardProps {
   onStayAction: (b: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => void;
   onOpenPayment: (b: BookingRow) => void;
   onPrint: (b: BookingRow) => void;
+  /** Print the stay's guest documents (per-stay sheet, V2 "طباعة وثائق
+      النزلاء"). Optional — when absent no button is shown. */
+  onPrintStayDocuments?: (b: BookingRow) => void;
   /** Full booking edit (guest, pricing, stays, half-day). Optional — when absent only stay edit is offered. */
   onOpenEdit?: (b: BookingRow) => void;
   /** Open this booking's buffet card (buffet page). */
@@ -775,7 +778,7 @@ interface BookingCardProps {
  *   (h-full + flex column), so the wall reads as a calm table.
  */
 export const BookingCard: React.FC<BookingCardProps> = ({
-  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onOpenEdit, onOpenBuffet
+  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onPrintStayDocuments, onOpenEdit, onOpenBuffet
 }) => {
   const ar = lang === 'ar';
   const perms = new Set(user.permissions);
@@ -1138,6 +1141,15 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             <Eye className="w-4 h-4" />
           </button>
         ) : null}
+        {/* Stay documents (V2 "طباعة وثائق النزلاء") — one compact icon
+            button on the card itself; the footer stays one row. Read-only
+            on guests.view. */}
+        {onPrintStayDocuments && perms.has('guests.view') && (
+          <button onClick={() => onPrintStayDocuments(booking)} title={ar ? 'طباعة وثائق النزلاء' : 'Print guest documents'}
+            className="h-9 w-9 shrink-0 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 hover:border-blue-300 dark:hover:border-blue-700 flex items-center justify-center transition-colors cursor-pointer">
+            <Printer className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </div>
   );
