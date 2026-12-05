@@ -12,6 +12,11 @@
 //   detectBoxes -> drop tiny/noise boxes -> gap-cluster boxes into
 //   documents -> per cluster: convexHull -> minAreaRect -> expand by a
 //   ~10% margin -> clamp to the frame -> validate -> sort by area desc.
+//   PLUS a union quad from ALL kept boxes (2026-12-05 fix): the
+//   per-cluster quads fragment one card when its lines are spaced
+//   wider than the clustering gap, so the union — the card's own text
+//   span — is prepended when it is a document shape and strictly
+//   bigger than the largest cluster quad.
 //
 // Coordinate convention: detectBoxes returns boxes in ORIGINAL pixel
 // coordinates (decodeToRgb does NOT apply EXIF rotation, and neither do
@@ -65,6 +70,18 @@ const MIN_QUAD_AREA_FRAC = 0.03;
 /** Aspect-ratio window (long/short side) a document quad must fit. */
 const MIN_ASPECT = 1.15;
 const MAX_ASPECT = 2.2;
+/**
+ * Aspect floor for the UNION quad only (see below). Passport text
+ * regions can be nearly square (real-20 WA0008: union aspect 1.08,
+ * WA0004-back: 1.13) while a text-block cluster below 1.15 is usually
+ * a fragment, so the union gets the wider floor.
+ */
+const UNION_MIN_ASPECT = 1.0;
+/** The union quad must beat the largest cluster quad by this factor
+ *  to replace it — when a cluster already covers the card the union
+ *  is the same hull, and prepending a duplicate would double-count
+ *  the document in the multi-card warning. */
+const UNION_BEAT_FACTOR = 1.15;
 /** A cluster needs at least this many text boxes to be a document. */
 const MIN_BOX_COUNT = 3;
 /** detectAndFlatten skips the warp when the quad already covers this
@@ -269,7 +286,64 @@ async function detectDocumentQuadsInternal(image: Buffer): Promise<{ quads: Dete
         boxCount: idxs.length
       });
     }
-    return { quads: out.sort((a, b) => b.areaFrac - a.areaFrac), extentFrac };
+    // Union quad (card-detection fix, 2026-12-05): the per-cluster
+    // quads above fragment ONE card whenever its text lines are
+    // spaced wider than the clustering gap — on the 20 real guest
+    // photos the largest cluster quad covers only 5–12% of the frame
+    // while the card's own text spans 30–45% (the number row sits in
+    // a different cluster, or in a 1–2 box group below MIN_BOX_COUNT,
+    // so the flattened "card" never contains it). The union of ALL
+    // kept boxes approximates the physical card: its text spans the
+    // card almost edge to edge (header at the top, number row at the
+    // bottom), so hull + the same 10% margin lands on the card, not
+    // on a text block. It is prepended only when it is a real
+    // document shape (aspect window, wider floor than clusters) and
+    // strictly bigger than the largest cluster quad — when a cluster
+    // already covers the card the union is the same hull and must not
+    // double-count. Two genuinely separate cards keep their cluster
+    // quads: their union is far too wide (aspect > 2.2) and is
+    // rejected here, so the multi-card behaviour is unchanged.
+    const sortedClusters = out.sort((a, b) => b.areaFrac - a.areaFrac);
+    if (kept.length >= MIN_BOX_COUNT) {
+      const allPts: Point[] = [];
+      let unionBoxesArea = 0;
+      for (const b of kept) {
+        allPts.push(...b);
+        unionBoxesArea += polyArea(b);
+      }
+      const uhull = convexHull(allPts);
+      if (uhull.length >= 3) {
+        const { box: ubox, shortSide: ushort } = minAreaRect(uhull);
+        if (ushort > 0) {
+          const uexpanded = expandRect(ubox, EXPAND_MARGIN_FRAC * ushort);
+          const uclamped: Quad = orderCorners(uexpanded).map(([x, y]) => [
+            Math.min(Math.max(x, 0), w),
+            Math.min(Math.max(y, 0), h)
+          ] as Point) as Quad;
+          if (isConvex(uclamped)) {
+            const uareaFrac = polyArea(uclamped) / imgArea;
+            const uaspect = aspectOf(uclamped);
+            const largestCluster = sortedClusters[0]?.areaFrac ?? 0;
+            if (
+              uareaFrac >= MIN_QUAD_AREA_FRAC &&
+              uaspect >= UNION_MIN_ASPECT &&
+              uaspect <= MAX_ASPECT &&
+              (sortedClusters.length === 0 || uareaFrac > largestCluster * UNION_BEAT_FACTOR)
+            ) {
+              const ufill = Math.min(1, unionBoxesArea / (polyArea(uclamped) || 1));
+              sortedClusters.unshift({
+                quad: uclamped.map(([x, y]) => [x / w, y / h] as Point) as Quad,
+                areaFrac: uareaFrac,
+                score:
+                  0.5 * Math.min(1, kept.length / 10) + 0.5 * Math.min(1, ufill / 0.2),
+                boxCount: kept.length
+              });
+            }
+          }
+        }
+      }
+    }
+    return { quads: sortedClusters, extentFrac };
   } catch {
     return { quads: [], extentFrac: 0 };
   }
