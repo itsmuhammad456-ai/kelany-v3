@@ -163,12 +163,16 @@ export const Layout: React.FC<LayoutProps> = ({
   // The bell reads the shared notifications store (live over WS) —
   // it no longer reloads only when the user navigates.
   const { list: notifications, unreadCount } = useNotifications();
-  const [fxRates, setFxRates] = useState<Array<{ from: string; to: string; rate: number }>>([]);
+  // FX pill is decorative; a pair with no known rate yet comes back
+  // as rate: null from /api/fx/rates/all — render '—' instead of
+  // crashing the whole app on r.rate.toFixed (fresh DBs have no rates
+  // until the first successful fetch).
+  const [fxRates, setFxRates] = useState<Array<{ from: string; to: string; rate: number | null }>>([]);
   const [shiftOpen, setShiftOpen] = useState<boolean | null>(null);
 
   const loadFx = async () => {
     try {
-      const data = await apiFetch<{ baseCurrency: string; rates: Array<{ from: string; to: string; rate: number }> }>('/api/fx/rates/all');
+      const data = await apiFetch<{ baseCurrency: string; rates: Array<{ from: string; to: string; rate: number | null }> }>('/api/fx/rates/all');
       setFxRates((data.rates || []).slice(0, 2));
     } catch {
       // FX pill is decorative; hide it on failure
@@ -326,7 +330,7 @@ export const Layout: React.FC<LayoutProps> = ({
           {fxRates.length > 0 && (
             <div className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 text-amber-300 text-[11px] font-bold font-mono" dir="ltr" title={lang === 'ar' ? 'أسعار الصرف' : 'Exchange rates'}>
               {fxRates.map((r) => (
-                <span key={r.from}>{r.from}/{r.to} {r.rate.toFixed(2)}</span>
+                <span key={r.from}>{r.from}/{r.to} {r.rate !== null && r.rate !== undefined ? r.rate.toFixed(2) : '—'}</span>
               ))}
             </div>
           )}

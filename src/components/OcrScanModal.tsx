@@ -403,6 +403,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [scanStage, setScanStage] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
+  /** Crop-first mode: this scan ran on an already-cropped card (free
+   * crop, perspective warp, or the "already cropped" fast path) —
+   * card detection was skipped server-side. Shown as a hint in review. */
+  const [wasCropped, setWasCropped] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   /** Focus track — per-field explicit manual confirmation ("I checked it
@@ -444,6 +448,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setBackLinkGuest(null);
     setApprovedGuestId(undefined);
     setApprovedSpouseGuestId(undefined);
+    setWasCropped(false);
     if (existingDoc) {
       setScanResult({ documentId: existingDoc.documentId, status: 'PENDING_REVIEW', requiresHumanReview: true, extraction: existingDoc.extraction, duplicateGuest: existingDoc.duplicateGuest || null });
       setForm(buildFormFromExtraction(existingDoc.extraction));
@@ -501,15 +506,19 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     const nameLat = hasArabic(rawName) ? (f.fullNameLat?.value || '') : rawName;
     const idNum = f.idNumber?.value || '';
     const derived = deriveEgyptianId(idNum);
+    // Crop-first scope (2026-12-05): ID cards carry name + number
+    // only (front) / husband's name (back) — never derive DOB or
+    // gender from the number into the guest form for them.
+    const isIdCardTemplate = extraction.template === 'EGY_ID_FRONT' || extraction.template === 'EGY_ID_BACK';
     return {
       fullNameAr: nameAr,
       fullName: nameLat,
       idNumber: idNum,
       nationality: f.nationality?.value || '',
-      dateOfBirth: f.dateOfBirth?.value || derived?.dob || '',
+      dateOfBirth: isIdCardTemplate ? (f.dateOfBirth?.value || '') : (f.dateOfBirth?.value || derived?.dob || ''),
       issueDate: f.issueDate?.value || '',
       expiryDate: f.expiryDate?.value || '',
-      gender: f.gender?.value || derived?.gender || '',
+      gender: isIdCardTemplate ? (f.gender?.value || '') : (f.gender?.value || derived?.gender || ''),
       address: f.address?.value || '',
       phone: f.phone?.value || '',
       factoryNumber: f.factoryNumber?.value || '',
@@ -536,11 +545,14 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   };
 
   /** Crop step → scan. `source` is the cropped blob, or the original file when the crop was skipped.
-   * `perspective` is the 4 relative card corners — the server flattens the card before OCR. */
-  const handleScan = async (source?: Blob, perspective?: WarpPoint[]) => {
+   * `perspective` is the 4 relative card corners — the server flattens the card before OCR.
+   * `cropped` means the uploaded image IS the card already (rectangular crop, perspective warp,
+   * or the "already cropped" fast path) — the server skips card detection for it. */
+  const handleScan = async (source?: Blob, perspective?: WarpPoint[], cropped?: boolean) => {
     const image = source || file;
     if (!image) return;
     setMsg('');
+    setWasCropped(Boolean(cropped));
     setScanning(true);
     try {
       setScanStage(ar ? 'جارٍ تحضير الصورة (تصغير قبل الرفع)…' : 'Preparing image (downsizing before upload)…');
@@ -552,6 +564,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       fd.append('documentSide', template.side);
       fd.append('languageHint', languageHint === 'auto' ? template.languageHint : languageHint);
       if (perspective) fd.append('perspective', JSON.stringify(perspective));
+      if (cropped) fd.append('cropped', 'true');
       if (bookingId) fd.append('bookingId', String(bookingId));
       if (guestId) fd.append('guestId', String(guestId));
       setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
@@ -597,12 +610,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const handleCropApply = (cropped: Blob) => {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(URL.createObjectURL(cropped));
-    void handleScan(cropped);
+    void handleScan(cropped, undefined, true);
   };
 
   /** Perspective mode: send the ORIGINAL file + corners; the server flattens it. */
   const handlePerspectiveApply = (corners: WarpPoint[]) => {
-    void handleScan(undefined, corners);
+    void handleScan(undefined, corners, true);
   };
 
   /* ---- WP-7 field states ----
@@ -816,6 +829,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   };
 
   const isIdBack = templateId === 'EGY_ID_BACK';
+  /** Crop-first scope (2026-12-05): ID cards review name + number
+   * (front) / husband's name (back) only — the rest of the fields are
+   * not extracted anymore, so the review grid below is hidden for them. */
+  const isIdCard = templateId === 'EGY_ID_FRONT' || templateId === 'EGY_ID_BACK';
   // Back link target: duplicate match, guestId prop, or the guest the
   // reviewer picked with the back-link search box.
   const backLinkTarget = scanResult?.duplicateGuest?.id || guestId || backLinkGuest?.id || null;
@@ -839,12 +856,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const missingRequired: string[] = [];
   if (isIdBack) {
     // A back scan has no name or ID number — it supplements an existing
-    // guest. Approval needs at least one back field and a guest to link to.
-    const hasBackField = Boolean(
-      (form.factoryNumber || '').trim() || (form.expiryDate || '').trim() || (form.address || '').trim()
-    );
+    // guest. Crop-first scope (2026-12-05): the ONLY back field is the
+    // husband's name (wife's card).
+    const hasBackField = Boolean((form.husbandName || '').trim());
     if (!hasBackField) {
-      missingRequired.push(ar ? 'حقل واحد من الظهر على الأقل (رقم المصنع / تاريخ الانتهاء / العنوان)' : 'At least one back field (factory number / expiry date / address)');
+      missingRequired.push(ar ? 'اسم الزوج (من ظهر البطاقة)' : "Husband's name (from card back)");
     }
     if (!backLinkTarget) {
       missingRequired.push(ar ? 'ربط بملف نزيل موجود (ابحث بالاسم أو الرقم القومي)' : 'Link to an existing guest (search by name or national ID)');
@@ -1071,6 +1087,16 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 >
                   {ar ? 'التالي: قصّ ثم استخراج البيانات' : 'Next: crop, then extract'}
                 </button>
+                {/* Crop-first fast path: the image is already a cropped
+                    card (kept pre-cropped / scanner) — scan it directly,
+                    skipping the crop step. */}
+                <button
+                  onClick={() => void handleScan(file || undefined, undefined, true)}
+                  disabled={!file || !canScan}
+                  className="px-4 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {ar ? 'مقصوصة جاهزة ✓ — مسح مباشر' : 'Already cropped ✓ — scan directly'}
+                </button>
                 <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
                   {ar ? 'إلغاء' : 'Cancel'}
                 </button>
@@ -1130,10 +1156,18 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <span className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
                   {ar ? 'بانتظار المراجعة' : 'Pending review'}
                 </span>
+                {wasCropped && (
+                  <span className="px-2 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 font-bold">
+                    {ar ? '✂ بطاقة مقصوصة — تم تخطي كشف البطاقة' : '✂ Cropped card — card detection skipped'}
+                  </span>
+                )}
               </div>
 
               {/* Focus track — priority fields first, large: name + national ID.
-                  PaddleOCR is the primary source, Tesseract the cross-check. */}
+                  PaddleOCR is the primary source, Tesseract the cross-check.
+                  Crop-first scope: a back scan has no name/number — the
+                  priority block is hidden for it (husband's name only). */}
+              {!isIdBack && (
               <div className="rounded-xl border-2 border-amber-400 dark:border-amber-600 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-3">
                 <div className="font-extrabold flex items-center gap-1.5 text-sm">
                   <User className="w-4 h-4 text-amber-500" />
@@ -1198,6 +1232,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   );
                 })}
               </div>
+              )}
 
               {repairs.length > 0 && (
                 <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 text-amber-900 dark:text-amber-200 space-y-1">
@@ -1238,14 +1273,20 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
               )}
 
+              {/* Crop-first scope: ID cards show the priority block
+                  (front) / husband's name (back) only — the rest of
+                  the fields are not extracted anymore. The grid below
+                  renders only when it has something to show. */}
+              {(!isIdCard || (['maritalStatus', 'husbandName'] as const).some((key) => Boolean(scanResult?.extraction.fields?.[key]))) && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {REVIEW_FIELDS.filter((d) => !PRIORITY_KEYS.includes(d.key)).map((def) => renderReviewField(def))}
+                {!isIdCard && REVIEW_FIELDS.filter((d) => !PRIORITY_KEYS.includes(d.key)).map((def) => renderReviewField(def))}
                 {/* Focus track — contract fields the server may send later:
                     shown only when the extraction actually carries them. */}
                 {(['maritalStatus', 'husbandName'] as const)
                   .filter((key) => Boolean(scanResult?.extraction.fields?.[key]))
                   .map((key) => renderReviewField(EXTRA_REVIEW_FIELDS[key]))}
               </div>
+              )}
 
               {isMarriage && (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-3">
@@ -1358,8 +1399,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   </div>
                   <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-200 font-semibold">
                     {ar
-                      ? 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — الحقول المطبوعة فقط. راجع رقم المصنع على البطاقة نفسها قبل الاعتماد.'
-                      : 'The back barcode (PDF417) is not read in this version — printed fields only. Check the factory number against the card itself before approving.'}
+                      ? 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — والمطلوب من الظهر اسم الزوج فقط، راجعه على البطاقة نفسها قبل الاعتماد.'
+                      : 'The back barcode (PDF417) is not read in this version — the back only needs the husband’s name; check it against the card itself before approving.'}
                   </div>
                   {/* Back link: the back has no name/ID, so the reviewer
                       picks the guest these fields belong to. */}
@@ -1405,31 +1446,14 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                       )}
                     </div>
                   )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="font-bold block mb-1">{ar ? 'رقم المصنع' : 'Factory number'}</label>
-                      <input
-                        type="text"
-                        value={form.factoryNumber || ''}
-                        onChange={(e) => setField('factoryNumber', e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
-                      />
-                      {extractionFieldFor('factoryNumber') && renderFieldMeta('factoryNumber', false, true)}
-                    </div>
-                    <div>
-                      <label className="font-bold block mb-1">{ar ? 'تاريخ الانتهاء (من الظهر)' : 'Expiry date (from back)'}</label>
-                      <input
-                        type="date"
-                        value={form.expiryDate || ''}
-                        onChange={(e) => setField('expiryDate', e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
-                      />
-                    </div>
-                  </div>
+                  {/* Crop-first scope: the old back fields (factory
+                      number / expiry date) are no longer extracted —
+                      the back shows the husband's name only (rendered
+                      in the review grid above) + the link picker. */}
                   <div className="text-[11px] text-slate-500 font-semibold">
                     {ar
-                      ? 'الظهر بلا اسم أو رقم قومي — الاعتماد يربط هذه الحقول بملف النزيل الموجود (من مسح الوجه أو من حجز النزيل).'
-                      : 'The back has no name or ID number — approval links these fields to the existing guest profile (from the front scan or the guest’s booking).'}
+                      ? 'الظهر بلا اسم أو رقم قومي — الاعتماد يربط اسم الزوج بملف النزيل الموجود (من مسح الوجه أو من حجز النزيل).'
+                      : 'The back has no name or ID number — approval links the husband’s name to the existing guest profile (from the front scan or the guest’s booking).'}
                   </div>
                 </div>
               )}

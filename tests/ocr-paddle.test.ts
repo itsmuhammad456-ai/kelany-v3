@@ -123,7 +123,10 @@ test('full scan with engine paddle fills the ID fields on fixture 01', async () 
   assert.match(r.engine, /^paddleocr-onnx\//);
   assert.equal(r.template, 'EGY_ID_FRONT');
   assert.equal(r.fields.idNumber.value, '29205150102316');
-  assert.equal(r.fields.dateOfBirth.value, '1992-05-15');
+  // Crop-first scope (2026-12-05): the front keeps name + number only;
+  // DOB is out of scope (the digit reader's DOB cross-check still
+  // runs internally — it just is not returned as a field anymore).
+  assert.equal(r.fields.dateOfBirth.value, '');
   assert.equal(r.fields.fullNameAr.value, 'أحمد محمد علي اختبار');
   assert.equal(r.diagnostics?.langPathSource, 'bundled');
 });

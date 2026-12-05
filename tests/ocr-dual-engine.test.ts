@@ -102,13 +102,14 @@ test('live front dark: disputed zone name falls back to the whole-page name when
 test('live back: zone pass runs, back-only fields present, no crash', async () => {
   const res = await runDocumentOcr(BACK_05, { templateId: 'EGY_ID_BACK', side: 'back', mode: 'fast' });
   assert.equal(res.template, 'EGY_ID_BACK');
-  // Fixture 05 prints no marital status / husband name: both stay
-  // empty (never invented), and the fields exist for the modal.
-  assert.ok('maritalStatus' in res.fields, 'back fields must be present on a back scan');
+  // Crop-first scope (2026-12-05): the back keeps the husband's name
+  // only — marital status is no longer returned. Fixture 05 prints no
+  // husband name: it stays empty (never invented), and the field
+  // exists for the modal.
+  assert.equal('maritalStatus' in res.fields, false, 'marital status is out of scope on backs');
   assert.ok('husbandName' in res.fields);
-  assert.equal(res.fields.maritalStatus?.value, '');
   assert.equal(res.fields.husbandName?.value, '');
-  assert.equal(typeof res.fields.maritalStatus?.needsReview, 'boolean');
+  assert.equal(typeof res.fields.husbandName?.needsReview, 'boolean');
   assert.ok(res.preprocessingSteps.includes('dual-engine-zones(back)'));
 });
 

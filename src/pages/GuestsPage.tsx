@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
@@ -28,6 +28,10 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const guestsPager = usePagination(guests.length, guestsPerPage, q);
   const pageGuests = paginate(guests, guestsPager.page, guestsPerPage);
   const [selected, setSelected] = useState<{ guest: GuestRow; stays: Array<{ id: number; booking_number: string; room_number: string; check_in_date: string; check_out_date: string; status: string }>; notes: Array<{ id: number; note_type: string; title: string; details: string; created_at: string }>; payments: Array<{ id: number; payment_number: string; amount: number; status: string }> } | null>(null);
+  // Crop-first (2026-12-05): the guest's saved (cropped) OCR documents,
+  // fetched from /api/ocr/documents?guestId= when the detail opens.
+  const [guestDocs, setGuestDocs] = useState<Array<{ id: number; document_type: string; status: string; created_at: string; image_url: string | null }>>([]);
+  const canViewPii = user.permissions.includes('ocr.view_pii');
 
   const [fullNameAr, setFullNameAr] = useState('');
   const [fullName, setFullName] = useState('');
@@ -67,6 +71,30 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const openDetail = async (id: number) => {
     const res = await apiFetch<NonNullable<typeof selected>>(`/api/guests/${id}`);
     setSelected(res);
+    setGuestDocs([]);
+    try {
+      const d = await apiFetch<{ documents: typeof guestDocs }>(`/api/ocr/documents?guestId=${id}`);
+      setGuestDocs(d.documents || []);
+    } catch {
+      setGuestDocs([]);
+    }
+  };
+
+  /** PII image view: fetch with the Bearer token, open a blob URL, revoke it. Never ?token= in a URL. */
+  const viewGuestDoc = async (id: number) => {
+    try {
+      const token = getStoredToken();
+      const res = await fetch(`/api/ocr/image/${id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (!res.ok) throw new Error(lang === 'ar' ? 'تعذّر عرض صورة المستند' : 'Could not view the document image');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener');
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (err) {
+      setMsg((err as Error).message);
+    }
   };
 
   const createGuest = async (e: React.FormEvent) => {
@@ -202,7 +230,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 >
                   <Printer className="w-3.5 h-3.5" /> {lang === 'ar' ? 'طباعة الوثيقة' : 'Print document'}
                 </button>
-                <button onClick={() => setSelected(null)} className="px-2 py-1 rounded border">✕</button>
+                <button onClick={() => { setSelected(null); setGuestDocs([]); }} className="px-2 py-1 rounded border">✕</button>
               </div>
             </div>
             <div className="font-bold">{lang === 'ar' ? 'الإقامات السابقة والحالية:' : 'Stays History:'}</div>
@@ -212,6 +240,22 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 <span>{s.check_in_date} → {s.check_out_date} ({s.status})</span>
               </div>
             ))}
+            <div className="font-bold pt-1">{lang === 'ar' ? 'مستندات النزيل (البطاقات المقصوصة المحفوظة):' : 'Guest documents (saved cropped cards):'}</div>
+            {guestDocs.length === 0 ? (
+              <div className="text-slate-500">{lang === 'ar' ? 'لا توجد مستندات محفوظة بعد — امسح بطاقة النزيل من زر «مسح بطاقة» أعلاه.' : 'No saved documents yet — scan the guest’s card with the “Scan ID” button above.'}</div>
+            ) : (
+              guestDocs.map((d) => (
+                <div key={d.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between items-center gap-2">
+                  <span className="font-semibold">{d.document_type} — {d.status}</span>
+                  <span className="text-slate-500">{d.created_at}</span>
+                  {canViewPii && d.image_url && (
+                    <button onClick={() => viewGuestDoc(d.id)} className="px-2 py-1 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer shrink-0">
+                      {lang === 'ar' ? 'عرض الصورة' : 'View image'}
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
             <form onSubmit={addNote} className="flex gap-2 pt-2">
               <select value={noteType} onChange={(e) => setNoteType(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800">
                 <option value="NOTE">NOTE</option>

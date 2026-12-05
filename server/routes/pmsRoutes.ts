@@ -1314,15 +1314,19 @@ pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), 
 pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.approve'), (req: AuthedRequest, res) => {
   const db = getDb();
   const canViewPii = req.user!.permissions.includes('ocr.view_pii');
+  // Crop-first (2026-12-05): the guest-details page fetches its own
+  // saved (cropped) documents with ?guestId=.
+  const guestIdParam = typeof req.query?.guestId === 'string' ? Number(req.query.guestId) : NaN;
+  const byGuest = Number.isFinite(guestIdParam) && guestIdParam > 0;
   const docs = db
     .prepare(
       `SELECT o.*, u1.full_name AS scanned_by_name, u2.full_name AS approved_by_name
        FROM ocr_documents o
        JOIN users u1 ON u1.id = o.scanned_by
        LEFT JOIN users u2 ON u2.id = o.approved_by
-       WHERE o.property_id = ? ORDER BY o.created_at DESC LIMIT 50`
+       WHERE o.property_id = ? ${byGuest ? 'AND o.guest_id = ? ' : ''}ORDER BY o.created_at DESC LIMIT 50`
     )
-    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+    .all(...(byGuest ? [req.user!.propertyId, guestIdParam] : [req.user!.propertyId])) as Array<Record<string, unknown>>;
 
   // PII allow-list: raw_text / extracted_json / corrected_json and the
   // on-disk image_path are returned ONLY to ocr.view_pii holders. Lower
@@ -1422,9 +1426,13 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // unexpected warp failure falls back to the original photo so the scan
   // is never blocked by the correction step.
   const rawPerspective = req.body?.perspective;
+  // Crop-first mode: a successful perspective warp means the stored
+  // file IS the flattened card — card detection is skipped below.
+  let perspectiveApplied = false;
   if (typeof rawPerspective === 'string' && rawPerspective.trim()) {
     try {
       const warped = await applyPerspectiveToFile(file.path, JSON.parse(rawPerspective));
+      perspectiveApplied = true;
       console.log(`[ocr] perspective warp applied: ${warped.width}x${warped.height}`);
     } catch (err) {
       if (err instanceof PerspectiveError) {
@@ -1462,6 +1470,10 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       mode: req.body?.mode === 'accurate' ? 'accurate' : 'fast',
       side: rawSide === 'back' ? 'back' : rawSide === 'front' ? 'front' : undefined,
       templateId: rawTemplateId,
+      // Crop-first mode: the client cropped the card (rectangular crop
+      // or perspective warp) or sent a pre-cropped image — the stored
+      // file IS the card, so card detection is skipped server-side.
+      cropped: req.body?.cropped === 'true' || req.body?.cropped === '1' || perspectiveApplied,
       engine: engineSetting === 'paddle' ? 'paddle' : 'tesseract'
     });
   } catch (err) {
@@ -1615,14 +1627,14 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     const idNumber = String(fields.idNumber || '').trim();
     if (isBackDoc) {
       // A back scan carries no name or ID number — it supplements an
-      // existing guest (the front scan created the record). Approval
-      // requires a linked guest and at least one back field to apply.
-      // The factory number is NOT a guests column: it is preserved on
-      // the document record (corrected_json) for review/audit.
+      // existing guest (the front scan created the record). Crop-first
+      // scope (2026-12-05): the ONLY back field is the husband's name
+      // (wife's card) — approval requires a linked guest + a husband
+      // name to apply. Other back readings (factory number, dates,
+      // address) stay on the document record (corrected_json) for
+      // review/audit, but no longer gate approval.
       const linkId = linkGuestId ? Number(linkGuestId) : null;
-      const hasBackField = Boolean(
-        String(fields.factoryNumber || '').trim() || fields.expiryDate || fields.issueDate || fields.address
-      );
+      const hasBackField = Boolean(String(fields.husbandName || '').trim());
       if (!linkId) {
         throw new ReservationError(
           'MISSING_OCR_FIELDS',
@@ -1632,13 +1644,17 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       if (!hasBackField) {
         throw new ReservationError(
           'MISSING_OCR_FIELDS',
-          'No back field was read — enter the factory number, expiry date or address before approval'
+          'No husband name was read — enter the husband name before approval'
         );
       }
     } else if (!fullName || !idNumber) {
       throw new ReservationError('MISSING_OCR_FIELDS', 'Full name and ID number must be verified before approval');
     }
-    const spouseFullName = cleanName(fields.spouseFullName);
+    // Crop-first scope: on a back doc the husband's name IS the linked
+    // guest's spouse name (the wife's record) — write it to
+    // spouse_full_name on approval. Marriage certificates still use
+    // spouseFullName (the wife) as before.
+    const spouseFullName = cleanName(fields.spouseFullName) || (isBackDoc ? cleanName(fields.husbandName) : '');
     const spouseIdNumber = String(fields.spouseIdNumber || '').trim();
 
     // One update path for every approve that lands on an EXISTING guest

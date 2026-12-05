@@ -194,6 +194,11 @@ export interface OcrScanDiagnostics {
    * frame (null when no quad was found).
    */
   cardDetect: { applied: boolean; quads: number; quadAreaFrac: number | null; multiCard: boolean };
+  /**
+   * Crop-first mode (2026-12-05): the uploaded image was already a
+   * cropped/flattened card, so card detection was skipped.
+   */
+  cropped?: boolean;
   /** MRZ band method: 'det' (detected strip) or 'geometric' (bottom 35%); null when the MRZ pass never ran. */
   mrzBandMethod: 'det' | 'geometric' | null;
   /**
@@ -269,6 +274,14 @@ export interface ScanOptions {
    * old behaviour.
    */
   dualEngineZones?: boolean;
+  /**
+   * Crop-first mode (2026-12-05): the uploaded image IS already a
+   * cropped/flattened card (the user cropped it in the modal, sent it
+   * pre-cropped, or scanned it flat). Card detection is skipped
+   * entirely — the zones / template reader run directly on the image,
+   * which is also faster (no detection pass, no preprocessing race).
+   */
+  cropped?: boolean;
 }
 
 export type OcrEngineChoice = 'paddle' | 'tesseract';
@@ -2055,12 +2068,79 @@ async function applyLegacyDigitReaderFallback(
   }
 }
 
+/**
+ * Crop-first scope narrowing (2026-12-05, user direction): an
+ * Egyptian ID scan returns ONLY the fields the user needs — front:
+ * name + national number; back: husband's name only. Everything else
+ * the pipeline read (nationality, DOB, address, marital status,
+ * factory number, …) is cleared at the end of runDocumentOcr, so the
+ * review modal and the stored record carry only the narrowed scope.
+ * Passports / marriage certificates / GENERIC are untouched.
+ * DOB stays an internal detail only (the digit reader's cross-check
+ * already ran before this) — it is never returned as a field.
+ * overallConfidence is recomputed from the kept fields only: the old
+ * 4-field average would count the cleared fields as zeros and sink
+ * every good scan. requiresHumanReview is never cleared here — the
+ * per-field review flags on the kept fields still gate approval.
+ */
+const EMPTY_FIELD: OcrFieldExtraction = { value: '', confidence: 0, lowConfidence: false, verified: false };
+
+/** Optional extraction fields (absent when never read): delete, don't empty — the modal renders an EXTRA field whenever the key exists, even with an empty value. */
+const OPTIONAL_SCOPE_KEYS = new Set(['maritalStatus', 'husbandName']);
+
+function narrowIdCardScope(parsed: OcrExtractionResult): void {
+  const clearFields = (keys: Array<keyof OcrExtractionResult['fields']>) => {
+    for (const k of keys) {
+      if (OPTIONAL_SCOPE_KEYS.has(k)) {
+        delete (parsed.fields as Record<string, OcrFieldExtraction | undefined>)[k];
+      } else {
+        (parsed.fields as Record<string, OcrFieldExtraction>)[k] = { ...EMPTY_FIELD };
+      }
+    }
+  };
+  if (parsed.template === 'EGY_ID_FRONT') {
+    clearFields([
+      'nationality', 'dateOfBirth', 'issueDate', 'expiryDate', 'gender', 'address', 'governorate',
+      'factoryNumber', 'spouseFullName', 'spouseIdNumber', 'spouseDateOfBirth', 'spouseNationality',
+      'marriageDate', 'marriagePlace', 'certificateNumber', 'registrar', 'maritalStatus', 'husbandName'
+    ]);
+    const confs = [parsed.fields.fullName.confidence, parsed.fields.idNumber.confidence].filter((c) => c > 0);
+    if (confs.length > 0) {
+      parsed.overallConfidence = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
+    }
+  } else if (parsed.template === 'EGY_ID_BACK') {
+    clearFields([
+      'fullName', 'fullNameAr', 'idNumber', 'nationality', 'dateOfBirth', 'issueDate', 'expiryDate',
+      'gender', 'address', 'governorate', 'factoryNumber', 'spouseFullName', 'spouseIdNumber',
+      'spouseDateOfBirth', 'spouseNationality', 'marriageDate', 'marriagePlace', 'certificateNumber',
+      'registrar', 'maritalStatus'
+    ]);
+    if (parsed.idBack) {
+      parsed.idBack = {
+        ...parsed.idBack,
+        address: '',
+        factoryNumber: '',
+        issueDate: '',
+        expiryDate: '',
+        profession: '',
+        religion: '',
+        maritalStatus: '',
+        maritalStatusDetail: { ...parsed.idBack.maritalStatusDetail, value: null, confidence: 0, needsReview: false }
+      };
+    }
+    const h = parsed.fields.husbandName;
+    if (h && h.value) parsed.overallConfidence = Math.round(h.confidence);
+  }
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
   }
   const started = Date.now();
   const mode = opts.mode === 'accurate' ? 'accurate' : 'fast';
+  /** Crop-first mode: the uploaded image is already a cropped card. */
+  const cropped = opts.cropped === true;
   let original: Buffer = fs.readFileSync(imagePath);
   // Keep the FULL photo for the template-classification pass (below):
   // `original` is reassigned to the flattened card by cardDetect, and
@@ -2130,13 +2210,41 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let upW = 0;
   let upH = 0;
   try {
-    const detected = await detectAndFlatten(original);
+    // Crop-first mode: the upload IS the card — skip detection
+    // entirely. A fake "not applied" result keeps the flow below
+    // (which already handles applied=false) unchanged.
+    const detected = cropped
+      ? { applied: false, quads: [] as DetectedQuad[], quad: null, buffer: original }
+      : await detectAndFlatten(original);
     cardDetectInfo = {
       applied: detected.applied,
       quads: detected.quads.length,
       quadAreaFrac: detected.quad ? detected.quad.areaFrac : null,
       multiCard: detected.quads.length > 1
     };
+    if (cropped) {
+      // Upscale a small crop to the pipeline's working resolution
+      // (same 1600px long-edge step as the flatten path):
+      // preprocessImage refuses anything under MIN_LONG_EDGE=800, and
+      // the digit reader needs ~30px glyphs. Upscaling adds no
+      // information — it only presents the existing pixels at a
+      // readable size. A failure scans the crop as-is, never smaller.
+      cardSteps[0] = 'card-detect:skipped-cropped';
+      try {
+        const cropMeta = await sharp(original).metadata();
+        const cropLongEdge = Math.max(cropMeta.width || 0, cropMeta.height || 0);
+        const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+        if (cropLongEdge > 0 && cropLongEdge < targetLongEdge) {
+          original = await sharp(original)
+            .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+          cardSteps.push('card-upscaled');
+        }
+      } catch (err) {
+        console.log(`[ocr] cropped-card upscale failed, scanning as-is: ${(err as Error).message}`);
+      }
+    }
     if (detected.applied) {
       let flatBuf = detected.buffer;
       // Upscale small crops to the pipeline's working resolution: a
@@ -2203,13 +2311,19 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // strip is the same crop at native resolution (multi-scale pass).
   let ladderStripBuf: Buffer | null = null;
   let ladderStrip1xBuf: Buffer | null = null;
-  try {
-    ladderStripBuf = await cropBottomStripOriginal(photoBeforeFlatten);
-    ladderStrip1xBuf = await cropBottomStripOriginal(photoBeforeFlatten, null);
-  } catch (err) {
-    console.log(`[ocr] ladder strip crop failed, ladder skipped: ${(err as Error).message}`);
-    ladderStripBuf = null;
-    ladderStrip1xBuf = null;
+  // Crop-first mode: the strips below are cropped from the ORIGINAL
+  // photo using the detected quad — there is no quad and no wider
+  // photo here; the digit reader reads the strip band of the cropped
+  // card itself (collectFrontZoneData).
+  if (!cropped) {
+    try {
+      ladderStripBuf = await cropBottomStripOriginal(photoBeforeFlatten);
+      ladderStrip1xBuf = await cropBottomStripOriginal(photoBeforeFlatten, null);
+    } catch (err) {
+      console.log(`[ocr] ladder strip crop failed, ladder skipped: ${(err as Error).message}`);
+      ladderStripBuf = null;
+      ladderStrip1xBuf = null;
+    }
   }
 
   const preprocessed = await preprocessImage(original, mode);
@@ -2308,7 +2422,11 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     { name: 'raw-resize' as const, build: () => resizeOnlyImage(original, mode) },
     { name: 'minimal' as const, build: () => preprocessMinimal(original, mode) }
   ]) {
-    if (currentReason === null) break;
+    // Crop-first mode: no preprocessing race — the cropped card gets
+    // one preprocessImage pass + one first pass (the race exists
+    // because preprocessing can ERASE text on whole photos; a
+    // cropped card has no such failure mode to race against).
+    if (cropped || currentReason === null) break;
     try {
       const candBuf = await cand.build();
       const candRun = await recognizeWithEngine(candBuf, { languageSet: firstSet, psm: '11' }, 'main', engineChoice);
@@ -2364,7 +2482,19 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // MRZ-merge and accurate-mode re-parses below so they cannot drop it.
   let classifiedHint: OcrTemplate | undefined;
   let templateClassMs: number | null = null;
-  if (parsed.template === 'GENERIC') {
+  // Crop-first mode with a known client templateId (EGY_ID_FRONT /
+  // EGY_ID_BACK / PASSPORT / MARRIAGE_CERT): the user already told us
+  // the template, and the parser honors it wherever the text allows
+  // (the classified hint cannot rescue the remaining cases — the
+  // front block needs a parsed Egyptian ID either way). Skip the
+  // ~2-5s whole-photo Paddle classification pass. Non-cropped scans
+  // keep the old behaviour.
+  const knownTemplateId =
+    opts.templateId === 'EGY_ID_FRONT' ||
+    opts.templateId === 'EGY_ID_BACK' ||
+    opts.templateId === 'PASSPORT' ||
+    opts.templateId === 'MARRIAGE_CERT';
+  if (parsed.template === 'GENERIC' && !(cropped && knownTemplateId)) {
     try {
       const classT0 = Date.now();
       const paddleText = await classifyPhotoText(fullPhoto);
@@ -2597,14 +2727,26 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // fallback runs instead: it only fills an empty ID number.
   if (parsed.template === 'EGY_ID_FRONT') {
     if (opts.dualEngineZones !== false) {
-      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf, photoBeforeFlatten, cardDetectInfo.multiCard);
+      // Crop-first mode: no unwarped/ladder strips and no lazy photo
+      // — the digit reader reads the strip band of the cropped card
+      // itself (collectFrontZoneData); the lazy path needs the wider
+      // original photo, which does not exist here.
+      const zoneData = await applyFrontZonePass(
+        original,
+        parsed,
+        cropped ? null : unwarpedStripBuf,
+        cropped ? null : ladderStripBuf,
+        cropped ? null : ladderStrip1xBuf,
+        cropped ? null : photoBeforeFlatten,
+        cropped ? false : cardDetectInfo.multiCard
+      );
       if (zoneData) digitStrip = digitStripEvidence(zoneData);
     } else if (!parsed.fields.idNumber.value) {
-      digitStrip = await applyLegacyDigitReaderFallback(original, parsed, unwarpedStripBuf);
+      digitStrip = await applyLegacyDigitReaderFallback(original, parsed, cropped ? null : unwarpedStripBuf);
     }
   } else if (parsed.template === 'EGY_ID_BACK' && opts.dualEngineZones !== false) {
     await applyBackZonePass(original, parsed);
-  } else if (parsed.template === 'GENERIC' && !parsed.fields.idNumber.value) {
+  } else if (parsed.template === 'GENERIC' && !cropped && !parsed.fields.idNumber.value) {
     // Card-detection track (2026-12-05): GENERIC cards never get the
     // front zone pass, so the digit reader and the ladder never run
     // for them — the number strip path is dead (internet-8 baseline:
@@ -2657,6 +2799,11 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       `الصورة غير حادة (حدة Laplacian ${sharpness.laplacianVar}، الحد 25) — أعد التصوير بإضاءة أفضل وثبّت الهاتف إن أمكن؛ الحقول قد تكون ناقصة.`
     );
   }
+  // Crop-first scope narrowing (2026-12-05): Egyptian ID scans return
+  // name + number (front) / husband's name (back) only. Runs LAST,
+  // after every pass filled its fields — the DOB cross-check and the
+  // zone merges above already used the full fields.
+  narrowIdCardScope(parsed);
   parsed.processingMs = Date.now() - started;
   // The engine that produced the final text (the parse function itself
   // hardcodes the Tesseract name for direct unit-test calls).
@@ -2703,6 +2850,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     retryVariants,
     retryWinner,
     cardDetect: cardDetectInfo,
+    cropped,
     mrzBandMethod,
     sharpness: sharpness ?? undefined,
     digitStrip: digitStrip ?? undefined,
@@ -2720,7 +2868,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       `class=${parsed.templateClassification?.method ?? 'n/a'}:${parsed.templateClassification?.template ?? parsed.template} ` +
       `lang=${langDesc.source}:${langDesc.langPath ?? 'cdn'}[${langDesc.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(',')}] ` +
       `preproc=${preprocessed.width}x${preprocessed.height} mean=${preprocessed.stats.mean} stddev=${preprocessed.stats.stddev} ` +
-      `card=${cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} sharp=${sharpness ? `${sharpness.laplacianVar}${sharpness.tooSoft ? '/soft' : ''}` : 'n/a'} ` +
+      `card=${cropped ? 'cropped' : cardDetectInfo.applied ? `flattened(${cardDetectInfo.quads})` : 'none'} mrzBand=${mrzBandMethod ?? 'n/a'} sharp=${sharpness ? `${sharpness.laplacianVar}${sharpness.tooSoft ? '/soft' : ''}` : 'n/a'} ` +
       `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'},ladder:${digitStrip.ladder.attempted ? (digitStrip.ladder.found ? 'read' : `best${digitStrip.ladder.bestLen}`) : 'n/a'},lazy:${digitStrip.lazy.attempted ? (digitStrip.lazy.found ? 'read' : `best${digitStrip.lazy.bestLen}`) : 'n/a'})` : 'n/a'} ` +
       `union=${unionDiagnostics ? `${unionDiagnostics.lines}lines/${unionDiagnostics.dropped}dup/${unionDiagnostics.variants}var filled:${unionFilledFields.length}` : 'n/a'} ` +
       `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
