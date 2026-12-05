@@ -40,8 +40,10 @@ import {
   compoundPartsOf,
   isExactDictionaryWord,
   normalizeName,
-  splitGluedNameWords
+  splitGluedNameWords,
+  weightedEditDistance
 } from './nameDictionary.ts';
+import { correctLatinNameField } from './latinNameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
   EGY_ID_FRONT_TOP_NAME_ZONE,
@@ -965,6 +967,20 @@ export function parseArabicOrEnglishIdText(
    * failed husband ID impeaches his (see idStructureFailed above). */
   const wifeStructureFailed = Boolean(marriage?.wife.id && !marriage.wife.id.structureOk);
   const typeGuessed = !mrz && !egyptianId;
+  // Latin passport-name correction (name-dictionary expansion 2026-12-05):
+  // the VISUAL name on a passport (label-parsed "Name:" line) is corrected
+  // against the transliteration-aware Latin dictionary under the same
+  // strict guard as the Arabic one (exactly one near match, or no
+  // correction). MRZ-derived names are NEVER touched (fullNameSource
+  // 'MRZ line 1' — the MRZ is the primary source and carries check
+  // digits), and Arabic names are not Latin names. This changes only the
+  // displayed VALUE: the passport review-flag block below still governs
+  // trust (visual agreement is computed from the raw page text, not the
+  // corrected value), so a correction can never unflag a field.
+  if (docType === 'PASSPORT' && fullName && fullNameSource !== 'MRZ line 1' && !hasArabic(fullName)) {
+    const latCorr = correctLatinNameField(fullName, nameConf);
+    if (latCorr.source === 'dictionary') fullName = latCorr.value;
+  }
   const fields = {
     fullName: mkField(fullName, nameConf, false, fullNameSource || undefined, nameLineRepaired),
     fullNameAr: mkField(fullNameAr || (hasArabic(fullName) ? fullName : ''), nameConf, false, fullNameSource || undefined, nameLineRepaired),
@@ -1708,10 +1724,19 @@ export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: str
     if (zoneTokens.includes(whole)) return true;
     return zoneTokens.some(
       (z) =>
-        z.length === whole.length + 1 &&
-        z.endsWith(whole) &&
-        isExactDictionaryWord(z) &&
-        isExactDictionaryWord(whole)
+        (z.length === whole.length + 1 &&
+          z.endsWith(whole) &&
+          isExactDictionaryWord(z) &&
+          isExactDictionaryWord(whole)) ||
+        // Dictionary correction (2026-12-05): the zone merge applies
+        // the dictionary, the whole-page parser does not — so a zone
+        // token that IS a dictionary correction of the whole token
+        // (a real dictionary word within 0.5 edits — one confusable
+        // substitution, e.g. the zone "اختيار" correcting the
+        // whole-page "اختبار") is the SAME name, not a disagreement.
+        // Without this the guard rejects every zone name the
+        // dictionary corrected, keeping the uncorrected reading.
+        (isExactDictionaryWord(z) && weightedEditDistance(whole, z) <= 0.5)
     );
   };
   return wholeTokens.every(covers);

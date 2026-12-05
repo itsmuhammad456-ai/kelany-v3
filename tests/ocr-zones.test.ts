@@ -98,6 +98,13 @@ test('splitGluedNameWords: multi-way glues split, real single names stay whole',
   assert.deepEqual(splitGluedNameWords('احمدمحمدعلياختبار'), ['أحمد', 'محمد', 'علي', 'اختبار']);
   assert.deepEqual(splitGluedNameWords('محمدعلي'), ['محمد', 'علي']);
   assert.deepEqual(splitGluedNameWords('السيدالاحمر'), ['السيد', 'الاحمر']);
+  // Single-name guard (2026-12-05): a token that starts with a LONG
+  // dictionary name (5 letters) leaving only a 1-2 letter tail is a
+  // single (unlisted) name, NOT a glue — even when a shorter prefix
+  // would split it. 'احبابيل' starts with 'احباب' (leaves 'يل') but
+  // would split as 'احب' + 'ابيل' at the 3-letter boundary without
+  // the guard. (Synthetic token built from dictionary pieces.)
+  assert.deepEqual(splitGluedNameWords('احبابيل'), ['احبابيل']);
   for (const single of ['عبدالله', 'ابراهيم', 'حسني', 'علياء', 'عبدالمنعم', 'عابدين', 'بدوى', 'عبدالعزيز']) {
     assert.deepEqual(splitGluedNameWords(single), [single], `${single} must never split`);
   }
@@ -163,13 +170,18 @@ test('mergeNameField: agreement -> dual-agree, high confidence, no review', () =
 });
 
 test('mergeNameField: agreement on a dictionary-miss name still needs review', () => {
-  // "اختبار" is not a dictionary word: both engines agree, but the
-  // dictionary cannot vouch for the name, so review stays on. The
-  // value is the RAW engine reading (hamza kept) — the dictionary's
-  // normalised spelling is used for matching only, never imposed on
-  // the displayed value when no correction was applied.
-  const m = mergeNameField(PADDLE('أحمد محمد علي اختبار'), TESS('أحمد محمد علي اختبار'));
-  assert.equal(m.value, 'أحمد محمد علي اختبار');
+  // "زعبور" is not a dictionary word (verified miss against the
+  // expanded dictionary): both engines agree, but the dictionary
+  // cannot vouch for the name, so review stays on. The value is the
+  // RAW engine reading (hamza kept) — the dictionary's normalised
+  // spelling is used for matching only, never imposed on the displayed
+  // value when no correction was applied.
+  // (The old fixture token "اختبار" stopped being a miss when the
+  // dictionary expansion added "اختيار" — 0.5 away, a confusable
+  // ب/ي substitution — so the merge now correctly corrects it.
+  // "زعبور" is the replacement miss token.)
+  const m = mergeNameField(PADDLE('أحمد محمد علي زعبور'), TESS('أحمد محمد علي زعبور'));
+  assert.equal(m.value, 'أحمد محمد علي زعبور');
   assert.equal(m.engineAgreement, 'agree');
   assert.equal(m.needsReview, true);
 });

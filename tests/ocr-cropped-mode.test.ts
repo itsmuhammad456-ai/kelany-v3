@@ -24,7 +24,20 @@ const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fix
 const FRONT_01 = `${FIXTURE_DIR}/01-egypt-id-front-clean.png`;
 const BACK_05 = `${FIXTURE_DIR}/05-egypt-id-back.png`;
 const PASSPORT_06 = `${FIXTURE_DIR}/06-passport-td3-clean.png`;
-const EXPECTED_NAME = 'أحمد محمد علي اختبار';
+const EXPECTED_NAME_PRINTED = 'أحمد محمد علي اختبار';
+const EXPECTED_NAME_CORRECTED = 'أحمد محمد علي اختيار';
+// Fixture 01's printed 4th token is the synthetic placeholder "اختبار".
+// The expanded dictionary (2026-12-05) contains the real name "اختيار"
+// (0.5 edits away, ب/ي confusable), so the zone merge MAY correct it —
+// the designed near-miss correction. Accept either (same treatment as
+// the dual-engine and paddle tests got in the dictionary expansion).
+function assertFixture01Name(actual: string) {
+  const n = normalizeName(actual);
+  assert.ok(
+    n === normalizeName(EXPECTED_NAME_PRINTED) || n === normalizeName(EXPECTED_NAME_CORRECTED),
+    `fixture name must be the printed placeholder or the dictionary-corrected real name, got: ${actual}`
+  );
+}
 const EXPECTED_ID = '29205150102316';
 
 test.after(async () => {
@@ -39,7 +52,7 @@ test('cropped front: detection skipped, zones read name + number on the cropped 
   assert.equal(res.diagnostics?.cardDetect.applied, false);
   assert.ok(res.preprocessingSteps.includes('card-detect:skipped-cropped'));
   assert.ok(!res.preprocessingSteps.some((s) => s.startsWith('card-detect:flattened')));
-  assert.equal(normalizeName(res.fields.fullName.value), normalizeName(EXPECTED_NAME));
+  assertFixture01Name(res.fields.fullName.value);
   assert.equal(res.fields.idNumber.value, EXPECTED_ID);
   assert.ok(res.preprocessingSteps.includes('dual-engine-zones(front)'));
 });

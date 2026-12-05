@@ -21,6 +21,7 @@
 // (dual-engine cross-validation + review modal) is a later track.
 
 import fs from 'node:fs';
+import { TrigramIndex, levenshteinWeighted, substitutionCostFromGroups, type NameIndexEntry } from './nameIndex.ts';
 
 export interface NameCorrection {
   /** Canonical dictionary spelling (joined for multi-word names). */
@@ -99,6 +100,35 @@ export function getDictionaryStats(): DictionaryStats {
   return { male, female, family, total: dictionaryIndex().length };
 }
 
+/** The lookup index as entries (exported for tests/diagnostics). */
+export function getDictionaryEntries(): NameIndexEntry[] {
+  return dictionaryIndex().map((e) => ({ norm: e.norm, canonical: e.canonical }));
+}
+
+// ---------------------------------------------------------------------------
+// Trigram index (name-dictionary expansion 2026-12-05): the dictionary
+// grew from ~600 to tens of thousands of entries, and the old linear
+// scan in matchWord cost O(N) weighted edit distances per word. The
+// trigram index (nameIndex.ts) returns the entries within the radius
+// that share a trigram with the query — the caller's best/second
+// selection below is unchanged, so results are identical to the
+// brute-force scan on every word the index finds (1-edit corruptions
+// always found; a multi-confusable-sub corruption of a short word is
+// not corrected at all and goes to human review — see nameIndex.ts).
+// A BK-tree was tried first and measured: at 19k entries it visited
+// 20-50% of the dictionary per query (radius 1.5-2 is large vs how
+// dense Egyptian names are), so it was replaced by the trigram index.
+// ---------------------------------------------------------------------------
+
+let cachedNameIndex: TrigramIndex | null = null;
+
+function nameIndex(): TrigramIndex {
+  if (!cachedNameIndex) {
+    cachedNameIndex = new TrigramIndex(dictionaryIndex(), weightedEditDistance);
+  }
+  return cachedNameIndex;
+}
+
 // ---------------------------------------------------------------------------
 // Normalization
 // ---------------------------------------------------------------------------
@@ -145,35 +175,11 @@ const CONFUSION_GROUPS: string[][] = [
   ['ه', 'ة']
 ];
 
-function substitutionCost(a: string, b: string): number {
-  if (a === b) return 0;
-  for (const group of CONFUSION_GROUPS) {
-    if (group.includes(a) && group.includes(b)) return 0.5;
-  }
-  return 1;
-}
+const ARABIC_SUBSTITUTION_COST = substitutionCostFromGroups(CONFUSION_GROUPS);
 
 /** Levenshtein with 0.5-cost confusable substitutions; insert/delete cost 1. */
 export function weightedEditDistance(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  let prev = new Array<number>(n + 1);
-  let cur = new Array<number>(n + 1);
-  for (let j = 0; j <= n; j++) prev[j] = j;
-  for (let i = 1; i <= m; i++) {
-    cur[0] = i;
-    for (let j = 1; j <= n; j++) {
-      cur[j] = Math.min(
-        prev[j] + 1,
-        cur[j - 1] + 1,
-        prev[j - 1] + substitutionCost(a[i - 1], b[j - 1])
-      );
-    }
-    [prev, cur] = [cur, prev];
-  }
-  return Math.round(prev[n] * 2) / 2;
+  return levenshteinWeighted(a, b, ARABIC_SUBSTITUTION_COST);
 }
 
 /** Largest weighted distance still correctable for a word of this length. */
@@ -225,10 +231,14 @@ function matchWord(word: string): WordMatch | null {
   let secondDistance = Infinity;
   for (const variant of variants) {
     const allowed = maxCorrectableDistance(variant.length);
-    for (const entry of index) {
-      // Cheap length pre-filter: even pure insertions/deletions bound the distance.
-      if (Math.abs(entry.norm.length - variant.length) > allowed) continue;
-      const d = weightedEditDistance(variant, entry.norm);
+    // Trigram-index candidates: the entries within the radius that
+    // share a trigram with the query (with their exact distances — no
+    // recomputation). The old linear scan's length pre-filter is
+    // implied by the distance itself (distance >= length difference),
+    // and the best/second selection below is unchanged — results are
+    // identical to the brute-force scan on every word the index finds
+    // (pinned by the consistency test).
+    for (const { entry, distance: d } of nameIndex().query(variant, allowed)) {
       if (d > allowed) continue;
       if (!best || d < best.distance) {
         // Demote the old best to second place — unless it is the same name
@@ -413,30 +423,99 @@ export function isPlausibleName(text: string): boolean {
  *   (حسني is not split into حسن + ي, علياء is not split into علي + اء);
  * - the final remainder is kept as-is (it may be a real word the
  *   dictionary does not contain, e.g. اختبار).
+ *
+ * Segmentation is BACKTRACKING, not greedy longest-prefix. The greedy
+ * version broke when the dictionary grew: 'عليا' (a real female name)
+ * is a longer prefix of 'علياختبار' than 'علي', so greedy peeled
+ * 'عليا' and left the garbage 'ختبار' instead of 'علي' + 'اختبار'
+ * — and 'اميراحمد' split as 'أميرا' + 'حمد' instead of 'أمير' +
+ * 'أحمد' (a real production case: علي أحمد / أمير أحمد glued by
+ * Paddle). The backtracker tries every dictionary-word prefix
+ * (shortest first) and scores a segmentation by (dictionary words
+ * DESC, leftover length DESC), keeping the best and replacing it
+ * only on a STRICT improvement — so on ties the SHORTEST prefix
+ * wins, which is the conservative peel: it does not steal a letter
+ * from the next word. 'علياءحسن' still segments as ['علياء','حسن']
+ * (2 words beats 1), and 'علياحمد' as ['علي','أحمد'] (tie at 2
+ * words, shortest first word wins). A genuine tie between two
+ * fully-segmented readings (e.g. 'أميرا حسن' vs 'أمير أحسن') is
+ * resolved toward the shorter first word; the merge's cross-engine
+ * comparison and the review flag are the backstop.
  * Returns [token] unchanged when nothing splits.
  */
 export function splitGluedNameWords(token: string): string[] {
   const normalized = normalizeName(token);
   if (!normalized || normalized.includes(' ')) return [token];
   const index = dictionaryIndex();
-  const norms = new Set(index.map((e) => e.norm));
-  if (norms.has(normalized)) return [token];
-  const pieces: string[] = [];
-  let rest = normalized;
-  while (rest.length >= 3) {
-    let best: { norm: string; canonical: string } | null = null;
-    for (const entry of index) {
-      if (entry.norm.length < 3 || entry.norm.length >= rest.length) continue;
-      if (!rest.startsWith(entry.norm)) continue;
-      if (rest.length - entry.norm.length < 3) continue;
-      if (!best || entry.norm.length > best.norm.length) best = entry;
-    }
-    if (!best) break;
-    pieces.push(best.canonical);
-    rest = rest.slice(best.norm.length);
+  // norm -> canonical (first spelling wins, same dedup as the index).
+  const byNorm = new Map<string, string>();
+  for (const e of index) if (!byNorm.has(e.norm)) byNorm.set(e.norm, e.canonical);
+  if (byNorm.has(normalized)) return [token];
+  interface Seg {
+    pieces: string[];
+    rest: string;
   }
-  if (rest) pieces.push(rest);
-  return pieces.length > 1 ? pieces : [token];
+  const memo = new Map<string, Seg>();
+  const segment = (rest: string): Seg => {
+    const hit = memo.get(rest);
+    if (hit) return hit;
+    // A rest that IS a dictionary word is one piece, never split.
+    // It counts as a piece for scoring (so a full segmentation into
+    // real names beats a partial one), but it is kept in its RAW
+    // normalised form, not the canonical spelling — matching the old
+    // greedy peel, which pushed the final remainder raw (the tests
+    // pin 'الاحمر', not 'الأحمر', as the last piece). The merge
+    // compares names after normalisation, so the hamza form here
+    // does not affect matching.
+    if (byNorm.has(rest)) {
+      const seg: Seg = { pieces: [rest], rest: '' };
+      memo.set(rest, seg);
+      return seg;
+    }
+    // Single-name guard: a LONG dictionary word that is a prefix of
+    // the rest but leaves only a 1-2 letter tail means the rest is a
+    // single (unlisted) name that starts with a known name — e.g.
+    // 'مهرانيل' starts with 'مهران' but is one name, not 'مهر' +
+    // 'انيل'. Splitting it at a shorter boundary would be a false
+    // split. Keep it whole (as leftover, unscored as a dictionary
+    // word, so a genuine glued token still wins when it segments
+    // cleanly). Only the top-level token reaches here with a real
+    // name; a remainder inside a genuine glue is handled by the
+    // same rule recursively.
+    for (let k = rest.length - 2; k <= rest.length - 1; k++) {
+      if (k < 4) continue;
+      if (byNorm.has(rest.slice(0, k))) {
+        const seg: Seg = { pieces: [], rest };
+        memo.set(rest, seg);
+        return seg;
+      }
+    }
+    // Best segmentation: most dictionary words, then longest leftover
+    // (conservative peel). Start with "no peel" (whole rest as leftover).
+    let best: Seg = { pieces: [], rest };
+    // Try every dictionary-word prefix, SHORTEST first; replace best
+    // only on a strict improvement, so ties keep the shortest prefix.
+    for (let k = 3; k < rest.length; k++) {
+      const prefix = rest.slice(0, k);
+      const canonical = byNorm.get(prefix);
+      if (canonical === undefined) continue;
+      const rem = rest.slice(k);
+      if (rem.length !== 0 && rem.length < 3) continue;
+      const sub = segment(rem);
+      const candidate: Seg = { pieces: [canonical, ...sub.pieces], rest: sub.rest };
+      const better =
+        candidate.pieces.length > best.pieces.length ||
+        (candidate.pieces.length === best.pieces.length && candidate.rest.length > best.rest.length);
+      if (better) best = candidate;
+    }
+    memo.set(rest, best);
+    return best;
+  };
+  const seg = segment(normalized);
+  if (seg.pieces.length === 0) return [token];
+  const out = [...seg.pieces];
+  if (seg.rest) out.push(seg.rest);
+  return out.length > 1 ? out : [token];
 }
 
 /**
