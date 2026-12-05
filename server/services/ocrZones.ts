@@ -50,7 +50,10 @@ import {
   stripBidiMarks,
   normalizeArabicDigits,
   repairArabicName,
-  alefTolerantLabel
+  alefTolerantLabel,
+  isAddressLine,
+  stripNameLabel,
+  dropLeadingDuplicateToken
 } from './egyptianId.ts';
 import { dobPrefixMatches } from './digitReader.ts';
 
@@ -117,12 +120,40 @@ export const EGY_ID_FRONT_ZONES: Record<'name', CardZone> = {
     x: 0.35,
     y: 0.2,
     width: 0.64,
-    height: 0.3,
+    // Height was 0.30 (y 0.20-0.50) and the rest line was cut mid-glyph at
+    // the bottom on a real card (2026-12-05): the zone read the rest line
+    // as separate fragments and dropped a word entirely.
+    // 0.35 (y 0.20-0.55) covers the rest line. The extra strip can pull
+    // an address line in — the strengthened address filter (isAddressLine,
+    // shared with the whole-page parser) must catch those, and the append
+    // rule only fires on a short best line.
+    height: 0.35,
     notes:
       'First-name + rest-of-name lines on the right side of the front card ' +
-      '(real old card: two lines at y ~0.30-0.45; fixtures: one line at y 0.26-0.31). ' +
+      '(real old card: two lines at y ~0.30-0.55; fixtures: one line at y 0.26-0.31). ' +
       'Photo box (x < 0.33) excluded; DOB/address lines inside the zone are filtered by the extractor.'
   }
+};
+
+/**
+ * Top-card name band (name track, 2026-12-05): on a MULTI-CARD photo the
+ * union quad stacks the cards vertically, so the standard name zone
+ * (y 0.20-0.55 of the union image) lands on the top card's ADDRESS and
+ * the bottom card's HEADER — it can never read a name. The top card's
+ * own name lines sit at y ~0.05-0.30 of the union image (same x as the
+ * name zone). This band is read ONLY when more than one document quad
+ * was detected (multiCard), and its merged name is preferred only when
+ * the standard zone name is empty or disputed (see mergeFrontZones).
+ * Measured on a real two-card photo: Paddle reads card 1's full name
+ * here while the standard zone reads the rest only. On a single card
+ * the band is the header area and reads empty.
+ */
+export const EGY_ID_FRONT_TOP_NAME_ZONE: CardZone = {
+  x: 0.35,
+  y: 0.05,
+  width: 0.64,
+  height: 0.25,
+  notes: 'Top card name band on a multi-card union image (y 0.05-0.30).'
 };
 
 /** The number-strip zone, for documentation: implemented by cropIdStripBand, not cropZone. */
@@ -173,10 +204,16 @@ export async function cropZone(input: Buffer, zone: CardZone): Promise<Buffer> {
  * whole instead of matching "الاسم" and leaving "الاول" as a fake
  * name line. The lookahead (end / space / separator) replaces \b,
  * which never matches after Arabic letters in JS regexes.
+ *
+ * Two groups: NAME labels (الاسم / الاسم الاول / باقي الاسم) whose
+ * REMAINDER is a name value ("الاسم: محمد" -> "محمد"), and OTHER labels
+ * (header + field labels) whose whole line is dropped — stripping only
+ * the label left "تحقيق الشخصية" (from "بطاقة تحقيق الشخصية") as a fake
+ * 2-word name candidate on real-20 WA0002 (2026-12-05), and a field
+ * value like "المهنة: مهندس" is not a name either.
  */
-const NAME_ZONE_LABELS = [
-  'الاسم الاول',
-  'باقي الاسم',
+const NAME_ZONE_NAME_LABELS = ['الاسم الاول', 'باقي الاسم', 'الاسم', 'full name', 'name'];
+const NAME_ZONE_OTHER_LABELS = [
   'محل الاقامة',
   'محل الإقامة',
   'تاريخ الميلاد',
@@ -186,7 +223,6 @@ const NAME_ZONE_LABELS = [
   'تاريخ الانتهاء',
   'رقم المصنع',
   'الصورة الشخصية',
-  'الاسم',
   'العنوان',
   'المهنة',
   'النوع',
@@ -194,16 +230,16 @@ const NAME_ZONE_LABELS = [
   'جمهورية',
   'بطاقة',
   'وزارة',
-  'الداخلية',
-  'full name',
-  'name'
+  'الداخلية'
 ];
-const NAME_ZONE_LABEL_RE = new RegExp(
-  `^(?:${NAME_ZONE_LABELS.map((l) => alefTolerantLabel(l)).join('|')})(?=$|[\\s:：\\-ـ])`,
+const NAME_ZONE_NAME_LABEL_RE = new RegExp(
+  `^(?:${NAME_ZONE_NAME_LABELS.map((l) => alefTolerantLabel(l)).join('|')})(?=$|[\\s:：\\-ـ])`,
   'i'
 );
-/** Address words: a line containing one is an address line, never a name line. */
-const ADDRESS_KEYWORDS = /شارع|حي|مدينة|محافظة|قرية|عزبة|منطقة|عمارة|شقة|طريق|ميدان|مركز|بلد/i;
+const NAME_ZONE_OTHER_LABEL_RE = new RegExp(
+  `^(?:${NAME_ZONE_OTHER_LABELS.map((l) => alefTolerantLabel(l)).join('|')})(?=$|[\\s:：\\-ـ])`,
+  'i'
+);
 
 function arabicWordCount(s: string): number {
   return s.split(/\s+/).filter((w) => /[\u0600-\u06FF]/.test(w)).length;
@@ -231,16 +267,33 @@ export function extractNameFromZoneText(rawText: string): string {
     .filter(Boolean);
   const candidates: string[] = [];
   for (const line of lines) {
-    // A label prefix on the same line ('الاسم: ...') is not part of the name.
-    const unlabelled = line.replace(NAME_ZONE_LABEL_RE, '').replace(/^[:：\-ـ\s]+/, '').trim();
+    // Header / field labels (بطاقة، جمهورية، المهنة، العنوان، ...) are
+    // never name lines: the whole line is dropped, remainder included.
+    if (NAME_ZONE_OTHER_LABEL_RE.test(line)) continue;
+    // A name-label prefix on the same line ('الاسم: ...') is not part of
+    // the name — only the remainder is a candidate.
+    const unlabelled = line.replace(NAME_ZONE_NAME_LABEL_RE, '').replace(/^[:：\-ـ\s]+/, '').trim();
     const text = unlabelled || line;
-    if (NAME_ZONE_LABEL_RE.test(text) && !unlabelled) continue;
+    if (NAME_ZONE_NAME_LABEL_RE.test(text) && !unlabelled) continue;
     if (/\d/.test(text)) continue;
-    if (ADDRESS_KEYWORDS.test(text)) continue;
+    // Garbage guard: a name line is printed Arabic text only. A line
+    // containing ASCII symbols / Latin / quotes (| " « + ...) is a
+    // misread watermark or address fragment, never a name — the taller
+    // zone (y 0.20-0.55) pulls such lines in (Tesseract reads the
+    // synthetic fixture's "TEST -- SYNTHETIC DOCUMENT --" watermark as
+    // Arabic-looking glyphs), and the largest-block scoring would pick
+    // the garbage line over the real name (fixture 01, 2026-12-05).
+    // Arabic punctuation (، ؛ ؟ .) is allowed; anything outside the
+    // Arabic block is not.
+    if (/[^\u0600-\u06FF\s،؛؟.ـ]/.test(text)) continue;
+    // Shared with the whole-page parser (egyptianId.ts): bare governorate
+    // names and district markers ("أول قنا -قنا", "مركز نجع حمادي -قنا")
+    // are address lines, not names.
+    if (isAddressLine(text)) continue;
     if (arabicWordCount(text) < 1) continue;
-    // A bare label that survived the prefix strip (e.g. 'الاسم الاول'
+    // A bare name label that survived the prefix strip (e.g. 'الاسم الاول'
     // alone on its line) is still a label, not a name.
-    if (NAME_ZONE_LABEL_RE.test(text)) continue;
+    if (NAME_ZONE_NAME_LABEL_RE.test(text)) continue;
     // Paddle drops the spaces of a whole name line ("احمدمحمدعلياختبار"):
     // split long glued tokens greedily on dictionary words (a token
     // that IS a dictionary word is never split).
@@ -266,6 +319,7 @@ export function extractNameFromZoneText(rawText: string): string {
   // OCR fragment (Paddle reads a stray 'ع' in the zone) is never a
   // first name and must not be prepended.
   const prev = bestIdx > 0 ? candidates[bestIdx - 1] : null;
+  let best = candidates[bestIdx];
   if (prev) {
     const prevWords = prev.split(/\s+/);
     if (
@@ -273,9 +327,12 @@ export function extractNameFromZoneText(rawText: string): string {
       prevWords.every((w) => w.replace(/[^\u0600-\u06FF]/g, '').length >= 3)
     ) {
       parts.push(prev);
+      const prevToks = prev.split(/\s+/).filter(Boolean);
+      const edgeTok = prevToks[prevToks.length - 1];
+      if (edgeTok) best = dropLeadingDuplicateToken(best, edgeTok);
     }
   }
-  parts.push(candidates[bestIdx]);
+  parts.push(best);
   // Append: a continuation line below, only when the best line is short
   // (a long rest-of-name split across two printed lines). Address lines
   // never reach `candidates`, so this cannot append an address.
@@ -285,7 +342,9 @@ export function extractNameFromZoneText(rawText: string): string {
     arabicWordCount(candidates[bestIdx + 1]) >= 2 &&
     candidates[bestIdx + 1].split(/\s+/).every((w) => w.replace(/[^\u0600-\u06FF]/g, '').length >= 3)
   ) {
-    parts.push(candidates[bestIdx + 1]);
+    const bestToks = best.split(/\s+/).filter(Boolean);
+    const lastTok = bestToks[bestToks.length - 1];
+    parts.push(lastTok ? dropLeadingDuplicateToken(candidates[bestIdx + 1], lastTok) : candidates[bestIdx + 1]);
   }
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
@@ -431,6 +490,30 @@ export function mergeNameField(
       needsReview: true,
       engineAgreement: 'disagree'
     };
+  }
+  // Containment (2026-12-05): when the engines disagree but the
+  // SECONDARY's corrected name contains every token of the primary's
+  // and has MORE tokens, the primary is a truncated reading of the same
+  // name (Paddle drops the rest line in the zone crop on real-20
+  // (a truncated primary "أحمد" vs a fuller secondary "أحمد محمد علي حسن"). Take
+  // the fuller secondary — STILL flagged for review, at the secondary's
+  // confidence, because the engines did disagree and the fuller reading
+  // may itself carry a misread word. Without this the merge kept a
+  // provably-incomplete name over a fuller one that agrees with it.
+  // Token comparison is on the corrected (normalised) forms.
+  const primaryTokens = normalizeName(primaryCorr!.value).split(/\s+/).filter(Boolean);
+  const secondaryTokens = normalizeName(secondaryCorr!.value).split(/\s+/).filter(Boolean);
+  const secondaryContainsPrimary =
+    secondaryTokens.length > primaryTokens.length &&
+    primaryTokens.every((t) => secondaryTokens.includes(t));
+  if (secondaryContainsPrimary) {
+    return singleWordGuard({
+      value: resolvedValue(secondaryCorr!, secondaryRaw),
+      confidence: Math.round(secondaryCorr!.confidence * 100),
+      source: correctedSource(secondaryCorr!, secondaryEngine),
+      needsReview: true,
+      engineAgreement: 'disagree'
+    });
   }
   return singleWordGuard({
     value: resolvedValue(primaryCorr!, primaryRaw),

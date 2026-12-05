@@ -7,6 +7,8 @@ import {
   extractEgyptianIdFields,
   findEgyptianIds,
   normalizeArabicDigits,
+  stripNameLabel,
+  isAddressLine,
   EGYPT_GOVERNORATES
 } from '../server/services/egyptianId.ts';
 
@@ -165,4 +167,54 @@ test('G4: conventionally-joined names are never split', () => {
   const text = ['جمهورية مصر العربية', 'عبدالله أحمد حسن', '29205150102316'].join('\n');
   const f = extractEgyptianIdFields(text);
   assert.equal(f.fullNameAr, 'عبدالله أحمد حسن', '"عبدالله" is a legitimate single spelling');
+});
+
+test('Name track 2026-12-05: whole-page two-line join (first name above rest)', () => {
+  // Real-card layout: the first name is its own one-word line above the
+  // rest-of-name line. The old single-line picker returned the rest only.
+  const text = [
+    'جمهورية مصر العربية',
+    'بطاقة تحقيق شخصية',
+    'أحمد',
+    'محمد علي حسن',
+    '29205150102316'
+  ].join('\n');
+  const f = extractEgyptianIdFields(text);
+  assert.equal(f.fullNameAr, 'أحمد محمد علي حسن');
+});
+
+test('Name track 2026-12-05: bare governorate address never becomes the name', () => {
+  // Real-card shape: the whole-page name was the address fragment
+  // "أول قنا -قنا" because no street keyword was present. The address
+  // line must be filtered and the correct zone-readable name kept.
+  const text = [
+    'جمهورية مصر العربية',
+    'بطاقة تحقيق الشخصية',
+    'محمود',
+    'سعيد علي حسن',
+    'شارع التحرير',
+    'أول قنا -قنا',
+    '29205150102316'
+  ].join('\n');
+  const f = extractEgyptianIdFields(text);
+  assert.equal(f.fullNameAr, 'محمود سعيد علي حسن');
+  assert.ok(!f.fullNameAr.includes('قنا'), 'governorate must not be in the name');
+  assert.ok(!f.address.includes('محمود سعيد علي'), 'the joined name must not leak into the address');
+});
+
+test('Name track 2026-12-05: isAddressLine on bare governorate / marker lines', () => {
+  assert.equal(isAddressLine('أول قنا -قنا'), true);
+  assert.equal(isAddressLine('مركز نجع حمادي -قنا'), true);
+  assert.equal(isAddressLine('قرية النخيل شرق'), true);
+  assert.equal(isAddressLine('شارع التحرير'), true);
+  assert.equal(isAddressLine('محمد سعيد علي'), false);
+  assert.equal(isAddressLine('أحمد محمد علي حسن'), false);
+});
+
+test('Name track 2026-12-05: stripNameLabel', () => {
+  assert.equal(stripNameLabel('الاسم: أحمد محمد'), 'أحمد محمد');
+  assert.equal(stripNameLabel('الاسم الاول'), null, 'bare label has no value');
+  assert.equal(stripNameLabel('الاسم الاول: محمود'), 'محمود');
+  assert.equal(stripNameLabel('باقي الاسم: محمد سعيد علي'), 'محمد سعيد علي');
+  assert.equal(stripNameLabel('محمود سعيد علي حسن'), 'محمود سعيد علي حسن', 'no label prefix — unchanged');
 });

@@ -233,3 +233,17 @@ test('ACCURACY vs 90% benchmark (dictionary layer, simulated OCR errors)', () =>
   if (failures.length > 0) console.log('failures:\n' + failures.join('\n'));
   assert.ok(accuracy >= 0.9, `accuracy ${(accuracy * 100).toFixed(1)}% is below the 90% benchmark`);
 });
+
+test('Name track 2026-12-05: nisba / terminal-letter forms are never "corrected" to their base', () => {
+  // A nisba form (e.g. "حسني") is a different name from its base
+  // ("حسن") — the dictionary once "corrected" the derived form to the
+  // base, so even a correct engine reading came out wrong. A word that
+  // is exactly the canonical + a terminal ي/ه is a real derived form;
+  // keep it as-is.
+  assert.equal(correctNameField('أحمد محمد حسني علي', 0.9).value, 'أحمد محمد حسني علي');
+  assert.equal(correctNameField('عبده أحمد حسن', 0.9).value, 'عبده أحمد حسن');
+  assert.equal(correctNameField('حسيني محمد علي', 0.9).value, 'حسيني محمد علي');
+  assert.equal(findClosestDictionaryName('حسني')?.corrected, 'حسني');
+  // The base itself still corrects normally (no terminal letter added).
+  assert.equal(correctNameField('حسن أحمد علي', 0.9).value, 'حسن أحمد علي');
+});

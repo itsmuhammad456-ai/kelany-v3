@@ -21,6 +21,7 @@ import {
   type DigitReadSummary,
   type ZoneEngineText
 } from '../server/services/ocrZones.ts';
+import { normalizeName } from '../server/services/nameDictionary.ts';
 
 const PADDLE = (text: string, confidence = 92): ZoneEngineText => ({ text, confidence });
 const TESS = (text: string, confidence = 88): ZoneEngineText => ({ text, confidence });
@@ -58,12 +59,14 @@ test('cropZone: crops the name zone (no upscaling, like the other OCR crops)', a
   })
     .png()
     .toBuffer();
-  // Zone is 0.64 x 0.30 of 1600x1000 = 1024x300; withoutEnlargement
-  // keeps it at native size (a larger source is resized to width 1600).
+  // Zone is 0.64 x 0.35 of 1600x1000 = 1024x350 (height raised 0.30 ->
+  // 0.35 on 2026-12-05: the rest-of-name line was cut mid-glyph at the
+  // bottom on real-20 WA0002); withoutEnlargement keeps it at native
+  // size (a larger source is resized to width 1600).
   const out = await cropZone(src, EGY_ID_FRONT_ZONES.name);
   const meta = await sharp(out).metadata();
   assert.equal(meta.width, 1024);
-  assert.equal(meta.height, 300);
+  assert.equal(meta.height, 350);
 
   const big = await sharp({
     create: { width: 3200, height: 2000, channels: 3, background: { r: 250, g: 248, b: 240 } }
@@ -73,7 +76,9 @@ test('cropZone: crops the name zone (no upscaling, like the other OCR crops)', a
   const outBig = await cropZone(big, EGY_ID_FRONT_ZONES.name);
   const metaBig = await sharp(outBig).metadata();
   assert.equal(metaBig.width, 1600);
-  assert.ok((metaBig.height ?? 0) > 400 && (metaBig.height ?? 0) < 500, `height ${metaBig.height}`);
+  // 0.35 zone on a 3200x2000 source: 700px tall, resized to width 1600
+  // -> ~547px (was ~469 at the old 0.30 height).
+  assert.ok((metaBig.height ?? 0) > 500 && (metaBig.height ?? 0) < 600, `height ${metaBig.height}`);
 });
 
 test('extractNameFromZoneText: Paddle-style fully glued name is split on dictionary words', () => {
@@ -101,6 +106,14 @@ test('splitGluedNameWords: multi-way glues split, real single names stay whole',
 test('extractNameFromZoneText: fixture-style single line with label', () => {
   assert.equal(extractNameFromZoneText('الاسم\nأحمد محمد علي حسن'), 'أحمد محمد علي حسن');
   assert.equal(extractNameFromZoneText('الاسم: أحمد محمد علي حسن'), 'أحمد محمد علي حسن');
+});
+
+test('extractNameFromZoneText: best line already starting with the first name is not duplicated', () => {
+  // Zone lines 'محمد' + 'محمد حسين محمد' must compose to 'محمد حسين محمد',
+  // not 'محمد محمد حسين محمد' (whole-page parser had the same duplication).
+  assert.equal(extractNameFromZoneText('محمد\nمحمد حسين محمد'), 'محمد حسين محمد');
+  // A genuinely distinct first name is still prepended.
+  assert.equal(extractNameFromZoneText('حاتم\nمهدي عبدالعزيز دخيل'), 'حاتم مهدي عبدالعزيز دخيل');
 });
 
 test('extractNameFromZoneText: real-card two lines (first name + rest) join', () => {
@@ -401,4 +414,56 @@ test('cropZone: tiny image still crops (bounds clamped to >=1px)', async () => {
   const out = await cropZone(empty, EGY_ID_FRONT_ZONES.name);
   const meta = await sharp(out).metadata();
   assert.ok((meta.width ?? 0) <= 1600);
+});
+
+test('Name track 2026-12-05: header label remainder never becomes a name candidate', () => {
+  // Real-20 WA0002: "بطاقة تحقيق الشخصية" in the zone left "تحقيق
+  // الشخص" as a fake 2-word candidate that outscored the real 1-word
+  // first name. Header/field labels drop the whole line now.
+  assert.equal(extractNameFromZoneText('بطاقة تحقيق الشخصية\nأحمد محمد علي حسن'), 'أحمد محمد علي حسن');
+  assert.equal(extractNameFromZoneText('بطاقة تحقيق الشخصية'), '');
+  assert.equal(extractNameFromZoneText('المهنة: مهندس\nأحمد محمد علي'), 'أحمد محمد علي');
+  assert.equal(extractNameFromZoneText('جمهورية مصر العربية\nأحمد محمد علي'), 'أحمد محمد علي');
+});
+
+test('Name track 2026-12-05: garbage symbol line never outscores the real name', () => {
+  // Fixture 01 with the taller zone (y 0.20-0.55): Tesseract reads the
+  // synthetic watermark as Arabic-looking glyphs with | " « + symbols.
+  // The largest-block scoring must not pick that line over the name.
+  const text = 'أحمد محمد علي اختبار\nلاس اع إلده ي. أ دا لاس ىب اث |إل""«ام+';
+  assert.equal(extractNameFromZoneText(text), 'أحمد محمد علي اختبار');
+});
+
+test('Name track 2026-12-05: bare governorate address never joins the zone name', () => {
+  // The taller zone (y 0.20-0.55) can pull an address line in; the
+  // strengthened address filter must keep it out of the append join.
+  assert.equal(
+    extractNameFromZoneText('أحمد\nمحمد علي حسن\nأول قنا -قنا'),
+    'أحمد محمد علي حسن'
+  );
+  assert.equal(
+    extractNameFromZoneText('أحمد\nمحمد علي حسن\nمركز نجع حمادي -قنا'),
+    'أحمد محمد علي حسن'
+  );
+});
+
+test('Name track 2026-12-05: merge containment — fuller secondary wins, still flagged', () => {
+  // Real-20 WA0012: Paddle's zone read is the truncated first name
+  // only ("أحمد"), Tesseract's is the full name. The secondary contains
+  // every primary token and has more, so the fuller reading is taken —
+  // but the engines did disagree, so review stays on.
+  const m = mergeNameField(PADDLE('أحمد'), TESS('أحمد محمد علي حسن'));
+  assert.equal(normalizeName(m.value), normalizeName('أحمد محمد علي حسن'));
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
+});
+
+test('Name track 2026-12-05: merge containment does NOT fire on different names', () => {
+  // حسن vs حسين: neither contains the other's tokens — the primary
+  // stands (existing behaviour, pinned here so the containment rule
+  // cannot flip a genuine disagreement).
+  const m = mergeNameField(PADDLE('حسن محمد علي'), TESS('حسين محمد علي'));
+  assert.equal(m.value, 'حسن محمد علي');
+  assert.equal(m.engineAgreement, 'disagree');
+  assert.equal(m.needsReview, true);
 });

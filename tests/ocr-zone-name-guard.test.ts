@@ -41,3 +41,19 @@ test('guard: Latin names follow the same rule', () => {
   assert.equal(zoneNameMayReplaceWholePage('JOHN MICHAEL SMITH', 'JOHN MICHAEL SMITH'), true);
   assert.equal(zoneNameMayReplaceWholePage('JOHN MICHAEL SMITH JR', 'JOHN MICHAEL SMITH'), true);
 });
+
+test('guard: mixed-script whole-page garbage must NOT block the zone (name track 2026-12-05)', () => {
+  // A whole-page Tesseract name mixing Latin fragments with Arabic
+  // ("aw! LAS محمد علي حسن") is OCR garbage, not a name. It must not
+  // block the correct zone name.
+  assert.equal(zoneNameMayReplaceWholePage('أحمد محمد علي حسن', 'aw! LAS محمد علي حسن'), true);
+  // A single-script whole-page name is still protected (the guard's
+  // original job): a truncated zone must not replace it.
+  assert.equal(zoneNameMayReplaceWholePage('محمد أحمد', 'محمد أحمد علي حسن'), false);
+  // A pure Latin name is not garbage either (passport Latin names).
+  assert.equal(zoneNameMayReplaceWholePage('JOHN SMITH', 'JOHN MICHAEL SMITH'), false);
+});
+
+test('guard: symbol-carrying whole-page name must NOT block the zone', () => {
+  assert.equal(zoneNameMayReplaceWholePage('أحمد محمد علي', 'محمد | حسين «علي»'), true);
+});

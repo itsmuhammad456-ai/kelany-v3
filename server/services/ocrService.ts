@@ -39,6 +39,7 @@ import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, t
 import { normalizeName } from './nameDictionary.ts';
 import {
   EGY_ID_FRONT_ZONES,
+  EGY_ID_FRONT_TOP_NAME_ZONE,
   EGY_ID_BACK_ZONE_MAP,
   cropZone,
   extractNameFromZoneText,
@@ -1293,6 +1294,15 @@ function retryFillsMoreFields(retryParsed: OcrExtractionResult, firstParsed: Ocr
 export interface FrontZoneData {
   namePaddle: ZoneEngineText;
   nameTesseract: ZoneEngineText;
+  /**
+   * Name-track (2026-12-05): top-card name band readings, present only
+   * when more than one document quad was detected (multiCard). The
+   * standard name zone lands on the top card's address on a multi-card
+   * union image, so the top band is the only zone that can read card
+   * 1's name. Null when the top band was not run (single card).
+   */
+  topNamePaddle: ZoneEngineText | null;
+  topNameTesseract: ZoneEngineText | null;
   stripPaddle: ZoneEngineText;
   stripTesseract: ZoneEngineText;
   /** Digit-reader result on the strip crop (null when the read threw). */
@@ -1365,14 +1375,28 @@ async function recognizeZoneWithBothEngines(
  */
 export async function collectFrontZoneData(
   original: Buffer,
-  opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null; lazyPhoto?: Buffer | null } = {}
+  opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null; lazyPhoto?: Buffer | null; multiCard?: boolean } = {}
 ): Promise<FrontZoneData> {
   const t0 = Date.now();
   const strip = await cropIdStripBand(original);
   const nameCrop = await cropZone(original, EGY_ID_FRONT_ZONES.name);
-  const [nameEngines, stripEngines] = await Promise.all([
+  // Name-track (2026-12-05): on a multi-card photo also crop the top
+  // card's name band — the standard zone lands on the address there.
+  // Runs in parallel with the other recognitions; null on single cards.
+  // Gated on BOTH quads.length > 1 AND the flattened image being
+  // PORTRAIT: quads.length > 1 alone is true for single cards too (the
+  // union plus fragment clusters — WA0013 has 3 quads for 1 card), and
+  // the top band then read header garbage that overrode the correct
+  // standard zone name. Two stacked cards make a portrait union; one
+  // card (85.6x54mm, aspect 1.58) always flattens landscape.
+  const flatMeta = await sharp(original).metadata();
+  const isPortraitUnion = (flatMeta.height || 0) > (flatMeta.width || 0);
+  const topNameCrop =
+    opts.multiCard && isPortraitUnion ? await cropZone(original, EGY_ID_FRONT_TOP_NAME_ZONE) : null;
+  const [nameEngines, stripEngines, topNameEngines] = await Promise.all([
     recognizeZoneWithBothEngines(nameCrop),
-    recognizeZoneWithBothEngines(strip)
+    recognizeZoneWithBothEngines(strip),
+    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop) : Promise.resolve(null)
   ]);
   const summarize = (r: DigitReadResult): DigitReadSummary => ({
     number: r.number,
@@ -1434,6 +1458,8 @@ export async function collectFrontZoneData(
   return {
     namePaddle: nameEngines.paddle,
     nameTesseract: nameEngines.tesseract,
+    topNamePaddle: topNameEngines ? topNameEngines.paddle : null,
+    topNameTesseract: topNameEngines ? topNameEngines.tesseract : null,
     stripPaddle: stripEngines.paddle,
     stripTesseract: stripEngines.tesseract,
     digitRead: picked.read,
@@ -1529,7 +1555,31 @@ export function mergeFrontZones(
   data: FrontZoneData,
   opts: { namePrimary?: ZonePrimary; numberPrimary?: NumberPrimary; dobPrefix?: string | null } = {}
 ): { name: MergedField; number: MergedField } {
-  const name = mergeNameField(data.namePaddle, data.nameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+  let name = mergeNameField(data.namePaddle, data.nameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+  // Name-track (2026-12-05): multi-card top band. The standard zone
+  // lands on the top card's address on a multi-card union image, so
+  // its name is empty or a disputed rest-only fragment. When the top
+  // band (card 1's own name lines) produced a merged name, prefer it
+  // only when the standard name is empty or a strict subset of the
+  // top-band name (the top band read the fuller name). A merely
+  // DISPUTED standard name is NOT enough — the top band can itself
+  // read header garbage, and preferring it over a correct-but-disputed
+  // standard name regressed WA0013. The top-band merge carries its own
+  // needsReview/confidence — a disputed top-band name stays flagged;
+  // it never silently overrides an agreed standard name.
+  if (data.topNamePaddle && data.topNameTesseract) {
+    const topName = mergeNameField(data.topNamePaddle, data.topNameTesseract, { primary: opts.namePrimary ?? 'paddle' });
+    if (topName.value) {
+      const standardTokens = normalizeName(name.value).split(/\s+/).filter(Boolean);
+      const topTokens = normalizeName(topName.value).split(/\s+/).filter(Boolean);
+      const topIsFuller =
+        topTokens.length > standardTokens.length &&
+        standardTokens.every((t) => topTokens.includes(t));
+      if (!name.value || topIsFuller) {
+        name = topName;
+      }
+    }
+  }
   const paddleNums = extractNumberCandidates(data.stripPaddle.text);
   const tessNums = extractNumberCandidates(data.stripTesseract.text);
   const number = mergeNumberField(
@@ -1604,8 +1654,30 @@ export function zoneNameMayReplaceWholePage(zoneName: string, wholePageName: str
   const zoneTokens = zoneGuardTokens(zoneName);
   const wholeTokens = zoneGuardTokens(wholePageName);
   if (wholeTokens.length === 0) return true;
+  // Garbage gate (name track, 2026-12-05): a whole-page name that mixes
+  // scripts (Arabic + Latin in one string — a real printed name is one
+  // script) or carries symbols that never occur in a printed name is OCR
+  // garbage, not a name. It has no evidential value, so it must not
+  // block the zone: a whole-page reading like "aw! LAS محمد علي حسن"
+  // (Latin fragments mixed into the Arabic name) once blocked the
+  // correct dual-agree zone name. A single-script name (Arabic or Latin)
+  // is NOT garbage — it is still protected by the token rule below.
+  if (isGarbageNameText(wholePageName)) return true;
   if (zoneTokens.join(' ') === wholeTokens.join(' ')) return true;
   return wholeTokens.every((t) => zoneTokens.includes(t));
+}
+
+/**
+ * True when a name string is OCR garbage, not a name: mixed scripts
+ * (Arabic + Latin) or symbols that never occur in a printed name
+ * (hyphen/apostrophe/period/comma are NOT in the set — they are
+ * legitimate in Latin names or OCR noise).
+ */
+function isGarbageNameText(name: string): boolean {
+  const hasArabic = /[\u0600-\u06FF]/.test(name);
+  const hasLatin = /[A-Za-z]/.test(name);
+  if (hasArabic && hasLatin) return true;
+  return /[|!?"«»+_=\\/<>{}[\]@#$%^&*~`]/.test(name);
 }
 
 /**
@@ -1630,11 +1702,12 @@ async function applyFrontZonePass(
   unwarpedStrip: Buffer | null = null,
   ladderStrip: Buffer | null = null,
   ladderStrip1x: Buffer | null = null,
-  lazyPhoto: Buffer | null = null
+  lazyPhoto: Buffer | null = null,
+  multiCard = false
 ): Promise<FrontZoneData | null> {
   let data: FrontZoneData;
   try {
-    data = await collectFrontZoneData(original, { unwarpedStrip, ladderStrip, ladderStrip1x, lazyPhoto });
+    data = await collectFrontZoneData(original, { unwarpedStrip, ladderStrip, ladderStrip1x, lazyPhoto, multiCard });
   } catch (err) {
     parsed.warnings.push(`Dual-engine zone pass failed: ${(err as Error).message} — kept the whole-page result.`);
     return null;
@@ -2487,7 +2560,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // fallback runs instead: it only fills an empty ID number.
   if (parsed.template === 'EGY_ID_FRONT') {
     if (opts.dualEngineZones !== false) {
-      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf, photoBeforeFlatten);
+      const zoneData = await applyFrontZonePass(original, parsed, unwarpedStripBuf, ladderStripBuf, ladderStrip1xBuf, photoBeforeFlatten, cardDetectInfo.multiCard);
       if (zoneData) digitStrip = digitStripEvidence(zoneData);
     } else if (!parsed.fields.idNumber.value) {
       digitStrip = await applyLegacyDigitReaderFallback(original, parsed, unwarpedStripBuf);
