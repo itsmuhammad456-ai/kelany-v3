@@ -252,6 +252,13 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       expense_receipt_threshold: settings.expense_receipt_threshold ?? '1000',
       expense_receptionist_cap: settings.expense_receptionist_cap ?? '500',
       collection_reminder_frequency: settings.collection_reminder_frequency ?? 'day2',
+      // Pending-aging escalation (program item 17, GAP §17) — two
+      // tiers on undecided approvals: tier 1 (default 2 days) reminds
+      // the recorder, tier 2 (default 5 days) escalates to the
+      // manager. Master switch + per-tier days (0 = that tier off).
+      pending_aging_enabled: settings.pending_aging_enabled ?? '1',
+      pending_aging_tier1_days: settings.pending_aging_tier1_days ?? '2',
+      pending_aging_tier2_days: settings.pending_aging_tier2_days ?? '5',
       hk_points_enabled: settings.hk_points_enabled ?? '1',
       hk_points_checkout_clean: settings.hk_points_checkout_clean ?? '10',
       hk_points_stayover: settings.hk_points_stayover ?? '4',
@@ -336,6 +343,10 @@ const PROPERTY_FIELDS = [
 ] as const;
 
 const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
+  // Pending-aging escalation (program item 17, GAP §17) — without
+  // these, PUT /api/settings silently drops the keys and the Settings
+  // page controls are no-ops.
+  'pending_aging_enabled', 'pending_aging_tier1_days', 'pending_aging_tier2_days',
   // Housekeeping points & flow (migration 029) — all values live in
   // hotel_settings, never hard-coded; the Points settings popup saves here.
   'hk_points_enabled', 'hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up',
@@ -434,6 +445,26 @@ export function updateEffectiveSettings(
   // many times the reminder window appears, per day or per shift.
   if (kv.collection_reminder_frequency !== undefined && !/^(day|shift)[123]$/.test(kv.collection_reminder_frequency)) {
     throw new Error('INVALID_SETTING_collection_reminder_frequency');
+  }
+  // Pending-aging escalation (program item 17, GAP §17): master
+  // switch strictly '0'/'1'; tier days 0..30 whole days (0 = that tier
+  // off); when both tiers are on, tier 2 must be strictly later than
+  // tier 1 — otherwise the "escalation" would fire before the reminder.
+  if (kv.pending_aging_enabled !== undefined) {
+    const v = String(kv.pending_aging_enabled).trim().toLowerCase();
+    if (['1', 'true'].includes(v)) kv.pending_aging_enabled = '1';
+    else if (['0', 'false'].includes(v)) kv.pending_aging_enabled = '0';
+    else throw new Error('INVALID_SETTING_pending_aging_enabled');
+  }
+  if (kv.pending_aging_tier1_days !== undefined) kv.pending_aging_tier1_days = String(clamp(Math.round(Number(kv.pending_aging_tier1_days)), 0, 30, 'pending_aging_tier1_days'));
+  if (kv.pending_aging_tier2_days !== undefined) kv.pending_aging_tier2_days = String(clamp(Math.round(Number(kv.pending_aging_tier2_days)), 0, 30, 'pending_aging_tier2_days'));
+  // Tier order is judged on the EFFECTIVE pair (stored + incoming),
+  // not only when both arrive in the same PUT — otherwise setting
+  // tier 2 to 1 day while tier 1 is stored as 2 would slip through.
+  if (kv.pending_aging_tier1_days !== undefined || kv.pending_aging_tier2_days !== undefined) {
+    const t1 = Number(kv.pending_aging_tier1_days ?? getSetting(db, propertyId, 'pending_aging_tier1_days', '2'));
+    const t2 = Number(kv.pending_aging_tier2_days ?? getSetting(db, propertyId, 'pending_aging_tier2_days', '5'));
+    if (t1 > 0 && t2 > 0 && t2 <= t1) throw new Error('INVALID_SETTING_pending_aging_tier2_days');
   }
   if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
   if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));

@@ -153,7 +153,12 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
-      booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
+      booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
+        // Pending-aging escalation (program item 17, GAP §17): master
+        // switch + two tier thresholds (defaults on / 2 / 5 days).
+        pending_aging_enabled: s.pending_aging_enabled !== '0',
+        pending_aging_tier1_days: Number(s.pending_aging_tier1_days ?? 2),
+        pending_aging_tier2_days: Number(s.pending_aging_tier2_days ?? 5) },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
       payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock },
       // Sensitive-button policy (GAP §8, item 8) — display-only
@@ -220,6 +225,12 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       // Collection reminder window frequency (migration 034): how many
       // times the window appears, per day or per shift.
       settings.collection_reminder_frequency = String(form.collection_reminder_frequency || 'day2');
+      // Pending-aging escalation (program item 17, GAP §17): master
+      // switch + tier thresholds in whole days (0 = that tier off;
+      // the server rejects tier 2 <= tier 1 when both are on).
+      settings.pending_aging_enabled = form.pending_aging_enabled ? '1' : '0';
+      settings.pending_aging_tier1_days = String(Math.max(0, Math.min(30, Math.round(Number(form.pending_aging_tier1_days ?? 2)))));
+      settings.pending_aging_tier2_days = String(Math.max(0, Math.min(30, Math.round(Number(form.pending_aging_tier2_days ?? 5)))));
     } else if (modal === 'fx') {
       settings.active_currencies = String(form.active_currencies || '');
       settings.fx_stale_hours = String(Number(form.fx_stale_hours ?? 24));
@@ -425,6 +436,9 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'عدد النزلاء الافتراضي' : 'Default guests', `${data.bookingPolicy.defaultAdults} ${ar ? 'بالغ' : 'adult(s)'} / ${data.bookingPolicy.defaultChildren} ${ar ? 'طفل' : 'child(ren)'}`)}
           {row(ar ? 'نافذة تذكير التحصيل' : 'Collection reminder window', collectionFrequencyLabel(s.collection_reminder_frequency, ar))}
           <p className="text-[11px] text-slate-500">{ar ? 'كم مرة تظهر نافذة التذكير للاستقبال — في اليوم أو في الوردية. بعد استنفاد العدد لا تظهر مجدداً حتى الفترة التالية، ويبقى الشريط والقائمة متاحين.' : 'How often the reminder window appears for reception — per day or per shift. Once the count is reached it stays away until the next period; the badge and list remain available.'}</p>
+          {row(ar ? 'تصعيد المعلق — الدرجة الأولى' : 'Pending escalation — tier 1', s.pending_aging_enabled === '0' ? (ar ? 'متوقف' : 'Off') : (ar ? `بعد ${s.pending_aging_tier1_days ?? '2'} ${Number(s.pending_aging_tier1_days ?? 2) === 1 ? 'يوم' : 'أيام'} — تذكير لمسؤول المعاملة` : `After ${s.pending_aging_tier1_days ?? '2'} day(s) — reminder to the transaction owner`))}
+          {row(ar ? 'تصعيد المعلق — الدرجة الثانية' : 'Pending escalation — tier 2', s.pending_aging_enabled === '0' ? (ar ? 'متوقف' : 'Off') : (ar ? `بعد ${s.pending_aging_tier2_days ?? '5'} ${Number(s.pending_aging_tier2_days ?? 5) === 1 ? 'يوم' : 'أيام'} — تنبيه أعلى للمدير` : `After ${s.pending_aging_tier2_days ?? '5'} day(s) — higher alert to the manager`))}
+          <p className="text-[11px] text-slate-500">{ar ? 'معاملة بلا قرار تبقى معلّقة: الدرجة الأولى تذكّر من سجّلها، والثانية تنبّه المدير. كل درجة تُرسل مرة واحدة لكل معاملة — بلا تكرار يومي.' : 'An undecided transaction stays pending: tier 1 reminds whoever recorded it, tier 2 alerts the manager. Each tier fires once per transaction — never repeated daily.'}</p>
         </div>
       )}
 
@@ -606,6 +620,11 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   </select>
                 ))}
                 <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'نافذة منسقة تظهر للاستقبال بغرف عليها تحصيل — يغلقها الموظف بنفسه ولا تعطله عن عمله. بعد استنفاد العدد لا تظهر مجدداً حتى اليوم/الوردية التالية.' : 'A neat window shown to reception for rooms with collection due — the receptionist closes it himself and it never blocks his work. Once the count is reached it stays away until the next day/shift.'}</p>
+                {checkField(ar ? 'تفعيل تنبيهات تقادم المعلق' : 'Enable pending-aging alerts', ar ? 'معاملة بلا قرار: تذكير لمسؤولها بعد الدرجة الأولى، وتنبيه أعلى للمدير بعد الدرجة الثانية — كل درجة تُرسل مرة واحدة لكل معاملة.' : 'An undecided transaction: a reminder to its owner after tier 1, a higher manager alert after tier 2 — each tier fires once per transaction.', 'pending_aging_enabled')}
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'الدرجة الأولى بعد (يوم) — 0 للإيقاف' : 'Tier 1 after (days) — 0 to disable', <input type="number" min={0} max={30} className={inputCls} value={Number(form.pending_aging_tier1_days ?? 2)} onChange={(e) => set('pending_aging_tier1_days', Number(e.target.value))} />)}
+                  {field(ar ? 'الدرجة الثانية بعد (يوم) — 0 للإيقاف' : 'Tier 2 after (days) — 0 to disable', <input type="number" min={0} max={30} className={inputCls} value={Number(form.pending_aging_tier2_days ?? 5)} onChange={(e) => set('pending_aging_tier2_days', Number(e.target.value))} />)}
+                </div>
               </>)}
               {modal === 'fx' && (<>
                 {field(ar ? 'العملات المفعلة (مفصولة بفاصلة)' : 'Active currencies (comma separated)', <input className={inputCls} value={String(form.active_currencies ?? '')} onChange={(e) => set('active_currencies', e.target.value)} placeholder="EGP, USD, EUR, SAR" />)}

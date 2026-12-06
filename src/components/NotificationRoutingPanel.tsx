@@ -73,6 +73,8 @@ const TYPE_FALLBACK: Record<string, { ar: string; en: string; cat: string }> = {
   LEAVE_REQUESTED: { ar: 'طلب إجازة', en: 'Leave requested', cat: 'hr' },
   LEAVE_DECIDED: { ar: 'قرار إجازة', en: 'Leave decided', cat: 'hr' },
   HR_ATTENDANCE_MISSING_CHECKOUT: { ar: 'انصراف ناقص', en: 'Missing checkout', cat: 'hr' },
+  PENDING_AGING_TIER1: { ar: 'تذكير بمعاملة معلّقة', en: 'Pending transaction reminder', cat: 'approvals' },
+  PENDING_AGING_TIER2: { ar: 'تصعيد معاملة معلّقة', en: 'Pending transaction escalation', cat: 'approvals' },
   LOW_STOCK: { ar: 'مخزون منخفض', en: 'Low stock', cat: 'stock' },
   INVENTORY: { ar: 'مخزون', en: 'Inventory', cat: 'stock' },
   SYSTEM: { ar: 'النظام', en: 'System', cat: 'system' }

@@ -3,6 +3,7 @@ import { getBookingFinancialSummary } from './reservationService.ts';
 import { computeCollections, getWindowState } from './collectionService.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getStoredRate, rateAgeHours } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
+import { runPendingAgingEscalations } from './pendingAgingService.ts';
 import { roundMoney } from '../utils/crypto.ts';
 
 /**
@@ -370,6 +371,19 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
       })
     );
   }
+
+  // --- Pending-aging escalation (program item 17, GAP §17 — V2's
+  // "pending alerts after 2 days and 5 days"). Two tiers on the
+  // approval requests that simply sit undecided: tier 1 (default 2
+  // days) reminds the employee who recorded the transaction; tier 2
+  // (default 5 days) escalates to the manager. Age is whole days from
+  // requested_at in the property timezone; each tier fires ONCE per
+  // request (pending_aging_escalations, migration 048), so repeated
+  // digest runs never re-send. Thresholds / master switch are
+  // management settings (pending_aging_*); the digest never stamps
+  // anything else here.
+  const aging = runPendingAgingEscalations(db, propertyId, today);
+  for (const t of aging.created) created.push(t);
 
   return { created, checkedAt: new Date().toISOString() };
 }

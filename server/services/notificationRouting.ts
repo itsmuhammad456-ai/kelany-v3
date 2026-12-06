@@ -58,6 +58,8 @@ export const NOTIFICATION_TYPES: NotificationType[] = [
   'LEAVE_DECIDED',
   'HR_ATTENDANCE_MISSING_CHECKOUT',
   'RATE_OVERRIDE_AWAITING_APPROVAL',
+  'PENDING_AGING_TIER1',
+  'PENDING_AGING_TIER2',
   'SYSTEM',
   'APPROVAL',
   'INVENTORY',
@@ -89,7 +91,11 @@ const MANAGER_BOTH: NotificationType[] = [
   'CHECKED_OUT_WITH_BALANCE',
   'CHECKED_OUT_WITH_PENDING',
   'DEPOSIT_UNPAID',
-  'OVERDUE_CHECKOUT'
+  'OVERDUE_CHECKOUT',
+  // Pending-aging tier 2 (item 17, GAP §17): the 5-day manager
+  // escalation pushes to the manager's phone; tier 1 is a bell-only
+  // nudge to the requester, never a phone push.
+  'PENDING_AGING_TIER2'
 ];
 
 /** Types that push to the front-desk manager's phone. */
