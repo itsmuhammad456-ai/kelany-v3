@@ -494,6 +494,12 @@ test('4. OCR pipeline (Arabic/English ID & Passport MRZ), human review gate, PII
   // Front Desk Manager CAN view PII and approve corrected fields -> creates guest
   const mgrPii = await api(`/api/ocr/image/${docId}`, { token: fdMgrToken });
   assert.equal(mgrPii.status, 200);
+  // Doc-storage fix (2026-12-06): the stored image must be served as an
+  // inline image, not application/octet-stream — multer stores uploads
+  // with no extension, so sendFile could not infer the MIME type and
+  // the browser offered a download instead of a preview.
+  assert.ok(String(mgrPii.headers.get('content-type') || '').startsWith('image/'), `image Content-Type was ${mgrPii.headers.get('content-type')}`);
+  assert.ok(String(mgrPii.headers.get('content-disposition') || '').includes('inline'), `image Content-Disposition was ${mgrPii.headers.get('content-disposition')}`);
   const mgrApprove = await api(`/api/ocr/documents/${docId}/review`, {
     method: 'POST',
     token: fdMgrToken,
