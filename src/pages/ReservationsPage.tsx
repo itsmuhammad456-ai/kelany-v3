@@ -23,6 +23,9 @@ import { guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import {
+  countBookingSummaries, filterBookingsBySummary, type BookingSummaryKey,
+} from '../lib/bookingSummary';
 
 interface ReservationsPageProps {
   lang: Lang;
@@ -78,6 +81,13 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
   const [quickKpiFilter, setQuickKpiFilter] = useState<'' | 'ARRIVALS' | 'DEPARTURES'>('');
+  // Item 15 (GAP §15) — summary-card quick filter: ALL / CURRENT /
+  // UPCOMING / FINISHED / CHECKOUT_TODAY. Client-side over the same
+  // `bookings` array the list renders (see bookingSummary.ts) — the
+  // counters and the filtered rows can never disagree. Mutually
+  // exclusive with the KPI quick filter (ARRIVALS/DEPARTURES): picking
+  // one clears the other, so a card always shows exactly what it counts.
+  const [summaryFilter, setSummaryFilter] = useState<'' | Exclude<BookingSummaryKey, 'ALL'>>('');
   const [sortBy, setSortBy] = useState<'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status'>('created_desc');
   const [showFilters, setShowFilters] = useState(false);
 
@@ -196,9 +206,20 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     { key: 'NONE', label: ar ? 'نسبة الإشغال' : 'Occupancy', value: board ? `${board.kpis.occupancyPct}%` : '—', color: 'text-indigo-600 border-indigo-200 dark:border-indigo-900/50', clickable: false },
   ];
 
+  const summaryCards: Array<{ key: Exclude<BookingSummaryKey, 'ALL'> | 'ALL'; label: string; color: string }> = [
+    { key: 'ALL', label: ar ? 'الإجمالي' : 'All', color: 'text-slate-700 border-slate-200 dark:border-slate-700' },
+    { key: 'CURRENT', label: ar ? 'الحالية' : 'Current', color: 'text-emerald-600 border-emerald-200 dark:border-emerald-900/50' },
+    { key: 'UPCOMING', label: ar ? 'القادمة' : 'Upcoming', color: 'text-sky-600 border-sky-200 dark:border-sky-900/50' },
+    { key: 'FINISHED', label: ar ? 'المنتهية' : 'Finished', color: 'text-slate-500 border-slate-200 dark:border-slate-700' },
+    { key: 'CHECKOUT_TODAY', label: ar ? 'خروج اليوم' : 'Checkout Today', color: 'text-amber-600 border-amber-200 dark:border-amber-900/50' },
+  ];
+  // Item 15 — counters from the same `bookings` array the list renders.
+  const summaryCounts = useMemo(() => countBookingSummaries(bookings, todayStr), [bookings, todayStr]);
+
   // D-2 — active advanced filters, shown as one quiet chip row (with a
   // count on the Filters button) instead of a six-field grid.
   const activeFilters: Array<{ key: string; label: string; clear: () => void }> = [
+    ...(summaryFilter ? [{ key: 'summary', label: summaryCards.find((c) => c.key === summaryFilter)?.label || summaryFilter, clear: () => setSummaryFilter('') }] : []),
     ...(filterStatus ? [{ key: 'status', label: ar ? (BOOKING_STATUS_META[filterStatus]?.ar || filterStatus) : (BOOKING_STATUS_META[filterStatus]?.en || filterStatus), clear: () => setFilterStatus('') }] : []),
     ...(filterRoomType ? [{ key: 'roomType', label: ar ? (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_ar || '') : (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_en || ''), clear: () => setFilterRoomType('') }] : []),
     ...(filterSource ? [{ key: 'source', label: ar ? (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_ar || '') : (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_en || ''), clear: () => setFilterSource('') }] : []),
@@ -206,12 +227,14 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     ...(filterDateFrom || filterDateTo ? [{ key: 'dates', label: `${filterDateFrom || '…'} → ${filterDateTo || '…'}`, clear: () => { setFilterDateFrom(''); setFilterDateTo(''); } }] : []),
   ];
   const clearAllFilters = () => {
+    setSummaryFilter('');
     setFilterStatus(''); setFilterRoomType(''); setFilterSource(''); setFilterPayMethod(''); setFilterDateFrom(''); setFilterDateTo('');
   };
 
   // Client-side quick KPI filter + Sort
   const visibleBookings = useMemo(() => {
     let list = [...bookings];
+    if (summaryFilter) list = filterBookingsBySummary(list, summaryFilter, todayStr);
     if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
     else if (quickKpiFilter === 'DEPARTURES') list = list.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN'));
 
@@ -230,7 +253,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       return b.id - a.id;
     });
     return list;
-  }, [bookings, quickKpiFilter, sortBy, todayStr]);
+  }, [bookings, summaryFilter, quickKpiFilter, sortBy, todayStr]);
 
   // No scrolling: numbered pages. Cards view shows 4 booking cards
   // (one row), table view 8 rows. Groups paginate inside GroupsView
@@ -241,7 +264,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const bookingsPager = usePagination(
     visibleBookings.length,
     bookingsPerPage,
-    [tab, quickKpiFilter, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode].join('|')
+    [tab, summaryFilter, quickKpiFilter, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode].join('|')
   );
   const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
 
@@ -418,13 +441,42 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               return (
                 <button
                   key={k.label}
-                  onClick={() => { if (k.clickable) setQuickKpiFilter(active ? '' : (k.key as 'ARRIVALS' | 'DEPARTURES')); }}
+                  onClick={() => { if (k.clickable) { setSummaryFilter(''); setQuickKpiFilter(active ? '' : (k.key as 'ARRIVALS' | 'DEPARTURES')); } }}
                   className={`p-3 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all ${k.clickable ? 'cursor-pointer' : 'cursor-default'} ${k.color} ${
                     active ? 'ring-2 ring-blue-500 shadow-sm' : k.clickable ? 'hover:shadow-xs' : ''
                   }`}
                 >
                   <div className="text-[11px] text-slate-500 font-medium">{k.label}</div>
                   <div className="text-xl font-black mt-0.5">{k.value}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Item 15 (GAP §15) — clickable summary cards: each card is a
+              quick filter over the same `bookings` list; its count is
+              exactly the rows it shows. Click the active card (or «الكل»)
+              to clear. Compact single row so the page still fits 1366×768
+              with no scrolling. */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {summaryCards.map(c => {
+              const active = c.key === 'ALL' ? summaryFilter === '' : summaryFilter === c.key;
+              return (
+                <button
+                  key={c.key}
+                  data-testid={`summary-card-${c.key.toLowerCase().replace('_', '-')}`}
+                  onClick={() => {
+                    setQuickKpiFilter('');
+                    if (c.key === 'ALL') setSummaryFilter('');
+                    else setSummaryFilter(active ? '' : c.key);
+                  }}
+                  title={ar ? 'اضغط للتصفية بهذه المجموعة — اضغط مرة أخرى للإلغاء' : 'Click to filter by this group — click again to clear'}
+                  className={`px-2 py-2 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all cursor-pointer ${c.color} ${
+                    active ? 'ring-2 ring-blue-500 shadow-sm bg-blue-50/60 dark:bg-blue-900/20' : 'hover:shadow-xs'
+                  }`}
+                >
+                  <div className="text-[11px] text-slate-500 font-medium">{c.label}</div>
+                  <div className="text-lg font-black leading-tight mt-0.5">{summaryCounts[c.key]}</div>
                 </button>
               );
             })}
