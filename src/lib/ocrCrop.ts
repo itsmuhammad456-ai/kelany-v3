@@ -27,6 +27,27 @@ export const CROP_JPEG_QUALITY = 0.9;
 /** Standard ID-card aspect (ISO/IEC 7810 ID-1: 85.6 × 53.98 mm). */
 export const ID_CARD_RATIO = 85.6 / 53.98;
 
+/**
+ * Default crop frame: the WHOLE photo (crop-fix track, 2026-12-06).
+ *
+ * The old default was an 8% inset (84% of the image). On a photo where
+ * the card already fills the frame — the common phone-photo case — that
+ * inset SILENTLY clipped the card's own edges: the name's right edge
+ * and the number row's bottom margin sit within 8% of the card edge,
+ * so the default crop threw away printed text before the engines ever
+ * saw it, and the receptionist had to notice the clipping and drag the
+ * frame back out. A full-frame default cannot clip anything: its worst
+ * case is "no crop at all" (identical to Skip), and when the card IS
+ * small inside a big background the receptionist drags the frame
+ * inward onto the card — the same drag as before, in the other
+ * direction. Measured on the new card (photo 21, 1000×631, card fills
+ * the frame): the 8% default frame was 840×530 and cut the card edges;
+ * the full-frame default is 1000×631.
+ */
+export function defaultCropRect(imgW: number, imgH: number): CropRect {
+  return clampCropRect({ x: 0, y: 0, w: imgW, h: imgH }, imgW, imgH);
+}
+
 export function clampCropRect(r: CropRect, imgW: number, imgH: number, min = CROP_MIN_SIZE): CropRect {
   const w = Math.min(Math.max(r.w, min), imgW);
   const h = Math.min(Math.max(r.h, min), imgH);
