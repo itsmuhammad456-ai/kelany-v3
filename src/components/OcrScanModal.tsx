@@ -256,7 +256,13 @@ function isBareCountryCode(s: string): boolean {
 export async function downscaleForOcr(file: Blob): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
   const MAX = 2000;
   try {
-    const bmp = await createImageBitmap(file);
+    // imageOrientation 'from-image' (zones mapping fix, 2026-12-06):
+    // the spec default is 'none', so a browser that does not apply
+    // EXIF here would upload stored-orientation pixels while the user
+    // drew boxes on the oriented preview. Chrome applies EXIF anyway,
+    // but the explicit option makes the upload deterministically
+    // oriented on every browser (notably the user's phone).
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
     const scale = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
     const w = Math.max(1, Math.round(bmp.width * scale));
     const h = Math.max(1, Math.round(bmp.height * scale));
