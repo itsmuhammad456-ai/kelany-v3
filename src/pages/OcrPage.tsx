@@ -91,7 +91,11 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
         overallConfidence: d.overall_confidence,
         fields,
         ...(parsed.marriage ? { marriage: parsed.marriage as OcrExistingDoc['extraction']['marriage'] } : {}),
-        ...(parsed.idBack ? { idBack: parsed.idBack as OcrExistingDoc['extraction']['idBack'] } : {})
+        ...(parsed.idBack ? { idBack: parsed.idBack as OcrExistingDoc['extraction']['idBack'] } : {}),
+        // Zones track (2026-12-06): a re-opened zones document must keep
+        // its drawn regions, so the review screen shows the zones badge
+        // and draws the boxes over the stored photo.
+        ...(parsed.zones ? { zones: parsed.zones as OcrExistingDoc['extraction']['zones'] } : {})
       };
       setExistingDoc({ documentId: d.id, extraction, duplicateGuest: null });
       setModalOpen(true);
