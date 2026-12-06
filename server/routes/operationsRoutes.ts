@@ -37,6 +37,7 @@ import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation, repeatLastFbOrder } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
+import { getTourControl, getTourProfitReport, listTourSettlements, recordSupplierSettlement } from '../services/tourControlService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
@@ -4302,6 +4303,68 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     }
 
     return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, commissionAmount, ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
+  });
+});
+
+// ===== TOURS — FINANCIAL CONTROL & PROFIT REPORT (migration 047, program item 12, GAP §12) =====
+// The control view and the profit report read the SAME sources the rest of
+// the system already uses (tour_bookings + the TOURS journal + the
+// settlement allocations) — no second source of truth for any figure.
+// A supplier settlement pays the supplier's stored total_cost out of the
+// TOURS cash box with a balanced journal; it needs tours.settle (manager /
+// accounting / treasurer), NOT tours.operate — a receptionist may book a
+// tour but may never pay a supplier out of the safe.
+opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string | undefined>;
+  res.json(
+    getTourControl(db, req.user!.propertyId, {
+      from: q.from || undefined,
+      to: q.to || undefined,
+      supplierId: q.supplierId ? Number(q.supplierId) : undefined,
+      status: q.status || undefined
+    })
+  );
+});
+
+opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string | undefined>;
+  res.json(
+    getTourProfitReport(db, req.user!.propertyId, {
+      from: q.from || undefined,
+      to: q.to || undefined,
+      supplierId: q.supplierId ? Number(q.supplierId) : undefined,
+      tourId: q.tourId ? Number(q.tourId) : undefined
+    })
+  );
+});
+
+opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string | undefined>;
+  res.json({
+    settlements: listTourSettlements(db, req.user!.propertyId, {
+      supplierId: q.supplierId ? Number(q.supplierId) : undefined,
+      from: q.from || undefined,
+      to: q.to || undefined
+    })
+  });
+});
+
+opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settle'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const b = req.body || {};
+    const out = recordSupplierSettlement(db, req.user!.propertyId, {
+      supplierId: Number(b.supplierId),
+      tourBookingId: b.tourBookingId ? Number(b.tourBookingId) : null,
+      amount: Number(b.amount),
+      containerId: b.containerId ? Number(b.containerId) : null,
+      settlementDate: typeof b.settlementDate === 'string' ? b.settlementDate : undefined,
+      note: typeof b.note === 'string' ? b.note : '',
+      userId: req.user!.id
+    });
+    return { statusCode: 201, body: out };
   });
 });
 
