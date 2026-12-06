@@ -226,7 +226,10 @@ export function binarize(grey: GreyImage, variant: BinarizeVariant): Uint8Array 
   // difference for a 41px window on a 1600px image).
   const R = 20;
   const iw = w + 1;
-  const integral = new Float64Array(iw * (h + 1));
+  // Int32Array integral: all sums are exact integers (max 255*w*h, far
+  // below 2^31), so the values — and the later sum/n division — are
+  // bit-identical to the Float64 version, with half the memory.
+  const integral = new Int32Array(iw * (h + 1));
   for (let y = 0; y < h; y++) {
     let rowSum = 0;
     for (let x = 0; x < w; x++) {
@@ -252,49 +255,47 @@ export function binarize(grey: GreyImage, variant: BinarizeVariant): Uint8Array 
   return bw;
 }
 
-/** Binary closing with a 3x3 structuring element (dilate then erode). */
+/** Binary closing with a 3x3 structuring element (dilate then erode).
+ * Speed: bitwise ops on 0/1 values (| for OR, & for AND — identical to the
+ * logical ops on 0/1) with the edge rows/columns handled outside the
+ * interior loops, so no per-pixel edge branches. Erode edges are always 0
+ * (outside = 0 kills the AND) and fresh Uint8Arrays are zero-filled, so
+ * they are simply never written. Output bytes identical. */
 export function binaryClosing(bw: Uint8Array, w: number, h: number): Uint8Array {
   // Separable 3x3 dilate: horizontal max then vertical max (outside = 0).
   const dil = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
     const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const a = x > 0 ? bw[row + x - 1] : 0;
-      const b = bw[row + x];
-      const c = x + 1 < w ? bw[row + x + 1] : 0;
-      dil[row + x] = a || b || c ? 1 : 0;
+    if (w === 1) {
+      dil[row] = bw[row];
+    } else {
+      dil[row] = bw[row] | bw[row + 1];
+      for (let x = 1; x < w - 1; x++) dil[row + x] = bw[row + x - 1] | bw[row + x] | bw[row + x + 1];
+      dil[row + w - 1] = bw[row + w - 2] | bw[row + w - 1];
     }
   }
   const dil2 = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const a = y > 0 ? dil[row - w + x] : 0;
-      const b = dil[row + x];
-      const c = y + 1 < h ? dil[row + w + x] : 0;
-      dil2[row + x] = a || b || c ? 1 : 0;
+  if (h === 1) {
+    dil2.set(dil);
+  } else {
+    for (let x = 0; x < w; x++) dil2[x] = dil[x] | dil[w + x];
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) dil2[row + x] = dil[row - w + x] | dil[row + x] | dil[row + w + x];
     }
+    const last = (h - 1) * w;
+    for (let x = 0; x < w; x++) dil2[last + x] = dil[last - w + x] | dil[last + x];
   }
   // Separable 3x3 erode: horizontal min then vertical min (outside = 0).
   const ero = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
     const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const a = x > 0 ? dil2[row + x - 1] : 0;
-      const b = dil2[row + x];
-      const c = x + 1 < w ? dil2[row + x + 1] : 0;
-      ero[row + x] = a && b && c ? 1 : 0;
-    }
+    for (let x = 1; x < w - 1; x++) ero[row + x] = dil2[row + x - 1] & dil2[row + x] & dil2[row + x + 1];
   }
   const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
+  for (let y = 1; y < h - 1; y++) {
     const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const a = y > 0 ? ero[row - w + x] : 0;
-      const b = ero[row + x];
-      const c = y + 1 < h ? ero[row + w + x] : 0;
-      out[row + x] = a && b && c ? 1 : 0;
-    }
+    for (let x = 0; x < w; x++) out[row + x] = ero[row - w + x] & ero[row + x] & ero[row + w + x];
   }
   return out;
 }
@@ -359,14 +360,18 @@ export function labelComponents(
       }
     }
   }
-  // Resolve roots and accumulate bboxes.
+  // Resolve roots and accumulate bboxes. The root of each label is
+  // resolved ONCE into rootOf (find() is idempotent — calling it per
+  // foreground pixel recomputes the same root); identical labels/bboxes.
+  const rootOf = new Int32Array(next + 1);
+  for (let l = 1; l <= next; l++) rootOf[l] = find(l);
   const acc = new Map<number, { x0: number; y0: number; x1: number; y1: number; area: number; sx: number; sy: number }>();
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
       const l = labels[row + x];
       if (!l) continue;
-      const r = find(l);
+      const r = rootOf[l];
       labels[row + x] = r;
       let a = acc.get(r);
       if (!a) {
@@ -409,10 +414,6 @@ export function labelComponents(
  */
 export function estimateSkewAngle(grey: GreyImage): number {
   const { data, width: w, height: h } = grey;
-  const darkness = (x: number, y: number): number => {
-    if (x < 0 || x >= w || y < 0 || y >= h) return 0;
-    return 255 - data[y * w + x];
-  };
   let bestAngle = 0;
   let bestVariance = -1;
   for (let deg = -5; deg <= 5; deg += 0.5) {
@@ -420,7 +421,13 @@ export function estimateSkewAngle(grey: GreyImage): number {
     const sums: number[] = [];
     for (let y0 = 0; y0 < h; y0 += 2) {
       let s = 0;
-      for (let x = 0; x < w; x += 2) s += darkness(x, Math.round(y0 + x * tan));
+      for (let x = 0; x < w; x += 2) {
+        // Inlined darkness(): same values (0 out of bounds, else
+        // 255 - data), same accumulation order — identical result,
+        // without a closure call per sampled pixel.
+        const yy = Math.round(y0 + x * tan);
+        if (yy >= 0 && yy < h) s += 255 - data[yy * w + x];
+      }
       sums.push(s);
     }
     const mean = sums.reduce((a, b) => a + b, 0) / sums.length;
@@ -433,7 +440,10 @@ export function estimateSkewAngle(grey: GreyImage): number {
   return bestAngle;
 }
 
-/** Rotate a grey image by `angleDeg` (bilinear, fill white). Positive angle rotates clockwise in image coords. */
+/** Rotate a grey image by `angleDeg` (bilinear, fill white). Positive angle rotates clockwise in image coords.
+ * Speed: the interior fast path inlines the sampler with direct indexing
+ * (same arithmetic, same weights, same rounding — output bytes identical);
+ * only edge pixels take the guarded path. */
 export function rotateGrey(grey: GreyImage, angleDeg: number): GreyImage {
   const { data, width: w, height: h } = grey;
   const rad = (angleDeg * Math.PI) / 180;
@@ -452,15 +462,25 @@ export function rotateGrey(grey: GreyImage, angleDeg: number): GreyImage {
       const y0 = Math.floor(sy);
       const fx = sx - x0;
       const fy = sy - y0;
-      const g = (xx: number, yy: number): number => {
-        if (xx < 0 || xx >= w || yy < 0 || yy >= h) return 255;
-        return data[yy * w + xx];
-      };
-      const v =
-        g(x0, y0) * (1 - fx) * (1 - fy) +
-        g(x0 + 1, y0) * fx * (1 - fy) +
-        g(x0, y0 + 1) * (1 - fx) * fy +
-        g(x0 + 1, y0 + 1) * fx * fy;
+      let v: number;
+      if (x0 >= 0 && x0 + 1 < w && y0 >= 0 && y0 + 1 < h) {
+        const i00 = y0 * w + x0;
+        v =
+          data[i00] * (1 - fx) * (1 - fy) +
+          data[i00 + 1] * fx * (1 - fy) +
+          data[i00 + w] * (1 - fx) * fy +
+          data[i00 + w + 1] * fx * fy;
+      } else {
+        const g = (xx: number, yy: number): number => {
+          if (xx < 0 || xx >= w || yy < 0 || yy >= h) return 255;
+          return data[yy * w + xx];
+        };
+        v =
+          g(x0, y0) * (1 - fx) * (1 - fy) +
+          g(x0 + 1, y0) * fx * (1 - fy) +
+          g(x0, y0 + 1) * (1 - fx) * fy +
+          g(x0 + 1, y0 + 1) * fx * fy;
+      }
       out[y * w + x] = Math.round(v);
     }
   }
