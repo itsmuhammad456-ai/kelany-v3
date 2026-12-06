@@ -65,6 +65,14 @@ import {
   storedRateOrNull
 } from '../services/fxService.ts';
 import { broadcastEvent } from '../ws.ts';
+import {
+  activityOf,
+  isKnownActivity,
+  isPendingAgeBucket,
+  isTransactionStatus,
+  MAPPED_SOURCE_MODULES,
+  sourceModulesForActivity
+} from '../services/transactionsCenterService.ts';
 
 export const financeRouter = Router();
 
@@ -1545,6 +1553,131 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
       .all(e.id)
   }));
   res.json({ journals: enriched, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit });
+});
+
+// Item 5 — Transactions Center (read-only): one filterable view over the
+// existing journal entries. Same permission as the GL / owner view
+// (accounting.view): whoever can see the ledger can see the center.
+// Derived fields (activity from source_module, cash box from the lines'
+// accounts, pending age from created_at) are computed at read time —
+// no migration. There is deliberately NO POST/PUT/DELETE for this
+// center: approval stays in the Approvals Center and expenses stay on
+// their own page with their own approval workflow.
+financeRouter.get('/accounting/transactions', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const startDate = req.query.startDate ? String(req.query.startDate) : '';
+  const endDate = req.query.endDate ? String(req.query.endDate) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+  const type = req.query.type ? String(req.query.type) : ''; // 'manual' | 'system'
+  const cashBoxId = Number(req.query.cashBoxId || 0);
+  const activity = req.query.activity ? String(req.query.activity) : '';
+  const pendingAge = req.query.pendingAge ? String(req.query.pendingAge) : ''; // 'lt2' | '2-5' | 'gt5'
+  const q = req.query.q ? String(req.query.q).trim() : '';
+  const limit = Math.min(Math.max(Number(req.query.limit || 15), 1), 100);
+  const page = Math.max(Number(req.query.page || 1), 1);
+  const offset = (page - 1) * limit;
+
+  const where = ['je.property_id = ?'];
+  const params: (string | number)[] = [pid];
+  if (startDate) { where.push('je.entry_date >= ?'); params.push(startDate); }
+  if (endDate) { where.push('je.entry_date <= ?'); params.push(endDate); }
+  if (status) {
+    if (!isTransactionStatus(status)) return res.status(400).json({ error: 'INVALID_STATUS' });
+    where.push('je.status = ?'); params.push(status);
+  }
+  if (type === 'manual') { where.push('je.is_manual = 1'); }
+  else if (type === 'system') { where.push('je.is_manual = 0'); }
+  else if (type) { return res.status(400).json({ error: 'INVALID_TYPE' }); }
+  if (cashBoxId) {
+    // Cash box = any box whose GL account appears on the entry's lines.
+    where.push(`EXISTS (SELECT 1 FROM journal_lines jl2 JOIN cash_boxes cb2 ON cb2.account_id = jl2.account_id
+                        WHERE jl2.journal_entry_id = je.id AND cb2.id = ? AND cb2.property_id = ?)`);
+    params.push(cashBoxId, pid);
+  }
+  if (activity) {
+    if (!isKnownActivity(activity)) return res.status(400).json({ error: 'INVALID_ACTIVITY' });
+    if (activity === 'OTHER') {
+      where.push(`je.source_module NOT IN (${MAPPED_SOURCE_MODULES.map(() => '?').join(',')})`);
+      params.push(...MAPPED_SOURCE_MODULES);
+    } else {
+      const modules = sourceModulesForActivity(activity) || [];
+      where.push(`je.source_module IN (${modules.map(() => '?').join(',')})`);
+      params.push(...modules);
+    }
+  }
+  if (pendingAge) {
+    // Pending age only exists for DRAFT (pending) entries: whole days
+    // since created_at. Selecting a bucket implies pending entries.
+    if (!isPendingAgeBucket(pendingAge)) return res.status(400).json({ error: 'INVALID_PENDING_AGE' });
+    const ageSql = `CAST(julianday('now') - julianday(je.created_at) AS INTEGER)`;
+    where.push(`je.status = 'DRAFT'`);
+    if (pendingAge === 'lt2') where.push(`${ageSql} < 2`);
+    else if (pendingAge === '2-5') where.push(`${ageSql} >= 2 AND ${ageSql} <= 5`);
+    else where.push(`${ageSql} > 5`);
+  }
+  if (q) {
+    where.push('(je.description LIKE ? OR je.reference_number LIKE ? OR je.entry_number LIKE ? OR je.source_id LIKE ? OR u.full_name LIKE ?)');
+    const like = `%${q}%`;
+    params.push(like, like, like, like, like);
+  }
+
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by WHERE ${where.join(' AND ')}`)
+    .get(...params) as { cnt: number };
+  const total = Number(totalRow?.cnt || 0);
+
+  const entries = db
+    .prepare(
+      `SELECT je.*, u.full_name AS created_by_name, u2.full_name AS approved_by_name,
+              ar.request_number AS approval_request_number, ar.status AS approval_status,
+              CAST(julianday('now') - julianday(je.created_at) AS INTEGER) AS pending_age_days
+       FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by
+       LEFT JOIN users u2 ON u2.id = je.approved_by
+       LEFT JOIN approval_requests ar ON ar.id = je.approval_request_id
+       WHERE ${where.join(' AND ')} ORDER BY je.entry_date DESC, je.id DESC LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset) as Array<{ id: number; status: string; source_module: string; pending_age_days: number | null }>;
+
+  // Cash box per account (a box's GL account on a line => that box).
+  const boxRows = db
+    .prepare('SELECT id, code, name_ar, account_id FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+    .all(pid) as Array<{ id: number; code: string; name_ar: string; account_id: number }>;
+  const boxByAccount = new Map<number, { id: number; code: string; name_ar: string }>();
+  for (const b of boxRows) boxByAccount.set(b.account_id, { id: b.id, code: b.code, name_ar: b.name_ar });
+
+  const enriched = entries.map((e) => {
+    const lines = db
+      .prepare(
+        `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.name_en AS account_name_en,
+                cc.code AS cost_center_code, cc.name_ar AS cost_center_name_ar
+         FROM journal_lines jl JOIN chart_of_accounts coa ON coa.id = jl.account_id
+         LEFT JOIN cost_centers cc ON cc.id = jl.cost_center_id
+         WHERE jl.journal_entry_id = ?`
+      )
+      .all(e.id) as Array<{ account_id: number }>;
+    const seen = new Map<number, { id: number; code: string; name_ar: string }>();
+    for (const l of lines) {
+      const box = boxByAccount.get(l.account_id);
+      if (box && !seen.has(box.id)) seen.set(box.id, box);
+    }
+    return {
+      ...e,
+      lines,
+      activity: activityOf(e.source_module),
+      cash_boxes: [...seen.values()],
+      // Pending age is only meaningful while the entry is pending.
+      pending_age_days: e.status === 'DRAFT' ? e.pending_age_days : null
+    };
+  });
+  res.json({
+    transactions: enriched,
+    total,
+    page,
+    pages: Math.max(1, Math.ceil(total / limit)),
+    limit,
+    cashBoxes: boxRows.map((b) => ({ id: b.id, code: b.code, name_ar: b.name_ar }))
+  });
 });
 
 financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
