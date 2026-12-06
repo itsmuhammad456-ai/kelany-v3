@@ -156,6 +156,15 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2' },
       fx: { active_currencies: data.fxPolicy.activeCurrencies.join(', '), fx_source_primary: data.fxPolicy.primary, fx_source_fallback: data.fxPolicy.fallback, fx_stale_hours: data.fxPolicy.staleHours },
       payments: { payment_methods_enabled: data.paymentMethods, require_gateway_settlement_for_card: p.require_gateway_settlement_for_card, enable_separation_of_duties: p.enable_separation_of_duties, allow_negative_stock: p.allow_negative_stock },
+      // Sensitive-button policy (GAP §8, item 8) — display-only
+      // switches, ALL OFF by default; a switch that is off hides its
+      // button even from a user who holds the permission.
+      sensitive: {
+        show_void_button: s.show_void_button === '1',
+        show_hard_delete_button: s.show_hard_delete_button === '1',
+        show_correct_payment_method_button: s.show_correct_payment_method_button === '1',
+        show_laundry_delete_button: s.show_laundry_delete_button === '1'
+      },
       hr: {
         hr_pay_day: Number(s.hr_pay_day ?? 28), hr_workdays_per_month: Number(s.hr_workdays_per_month ?? 30),
         hr_late_grace_minutes: Number(s.hr_late_grace_minutes ?? 15), hr_late_deduction_mode: s.hr_late_deduction_mode || 'per_minute',
@@ -222,6 +231,14 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         enable_separation_of_duties: form.enable_separation_of_duties ? 1 : 0,
         allow_negative_stock: form.allow_negative_stock ? 1 : 0
       });
+    } else if (modal === 'sensitive') {
+      // Sensitive-button policy (GAP §8, item 8) — display-only
+      // switches. The change itself is audited (SETTINGS_UPDATED) and
+      // the PUT already requires admin.settings.
+      settings.show_void_button = form.show_void_button ? '1' : '0';
+      settings.show_hard_delete_button = form.show_hard_delete_button ? '1' : '0';
+      settings.show_correct_payment_method_button = form.show_correct_payment_method_button ? '1' : '0';
+      settings.show_laundry_delete_button = form.show_laundry_delete_button ? '1' : '0';
     } else if (modal === 'hr') {
       // HR rules (design §3.1) — all hr_* keys, base currency, never
       // hard-coded. Empty absence value = computed (base ÷ workdays).
@@ -429,6 +446,24 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'تسوية البطاقات عبر بوابة' : 'Card gateway settlement required', boolBadge(Boolean(p.require_gateway_settlement_for_card)))}
           {row(ar ? 'فصل المهام (لا يعتمد أحد طلب نفسه)' : 'Separation of duties', boolBadge(Boolean(p.enable_separation_of_duties)))}
           {row(ar ? 'السماح بمخزون سالب' : 'Allow negative stock', boolBadge(Boolean(p.allow_negative_stock)))}
+          {/* Sensitive-button policies (GAP §8, item 8 — Kelany 1's
+              hide-sensitive-buttons-by-default, grouped by function
+              as in V1). Display-only switches, all OFF by default:
+              an OFF switch hides its button even from a user who
+              holds the permission; an ON switch shows it only to a
+              user who holds the permission. Permissions, SoD and
+              audit are untouched. Placed above the (long) approval
+              rules list so the whole section fits at 1366×768 with
+              no scrolling. */}
+          <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'سياسات الأزرار الحساسة' : 'Sensitive-button policies'}</h3>
+          <p className="text-[11px] text-slate-500 mb-1">{ar ? 'الأزرار الحساسة مخفية افتراضيًا — لا تظهر إلا بقرار إداري صريح هنا، وحتى حينها تظهر فقط لمن يملك الصلاحية. المفاتيح طبقة عرض فقط؛ الصلاحيات وفصل المهام والتدقيق كما هي.' : 'Sensitive buttons are hidden by default — they appear only by an explicit management decision here, and even then only to users who hold the permission. These switches are a display layer only; permissions, separation of duties and audit are unchanged.'}</p>
+          <h4 className="font-bold text-xs mt-2 mb-1">{ar ? 'المحاسبة والتحكم الحساس' : 'Accounting & sensitive control'}</h4>
+          {row(ar ? 'إظهار زر الإبطال (عكس المعاملة المعتمدة)' : 'Show void button (reverse approved transaction)', boolBadge(s.show_void_button === '1'))}
+          {row(ar ? 'إظهار الحذف النهائي (حساب في دليل الحسابات)' : 'Show hard delete (chart-of-accounts account)', boolBadge(s.show_hard_delete_button === '1'))}
+          {row(ar ? 'إظهار تعديل طريقة الدفع بعد التأكيد' : 'Show payment-method correction after confirmation', boolBadge(s.show_correct_payment_method_button === '1'))}
+          <h4 className="font-bold text-xs mt-2 mb-1">{ar ? 'التشغيل والخدمات' : 'Operations & services'}</h4>
+          {row(ar ? 'إظهار حذف خدمات اللاندري (قائمة الأسعار)' : 'Show laundry service delete (price list)', boolBadge(s.show_laundry_delete_button === '1'))}
+          <button onClick={() => openModal('sensitive')} className="btn-primary !py-1.5 !px-3 !text-xs mt-2">{ar ? 'تعديل سياسات الأزرار' : 'Edit button policies'}</button>
           <h3 className="font-extrabold text-sm mt-4 mb-2">{ar ? 'قواعد الاعتماد' : 'Approval rules'}</h3>
           <div className="space-y-2">
             {data.approvalRules.map((r) => (
@@ -591,6 +626,15 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {checkField(ar ? 'تسوية البطاقات عبر بوابة دفع' : 'Card gateway settlement required', '', 'require_gateway_settlement_for_card')}
                 {checkField(ar ? 'فصل المهام (لا يعتمد أحد طلب نفسه)' : 'Separation of duties', '', 'enable_separation_of_duties')}
                 {checkField(ar ? 'السماح بمخزون سالب' : 'Allow negative stock', '', 'allow_negative_stock')}
+              </>)}
+              {modal === 'sensitive' && (<>
+                <p className="text-[11px] text-slate-500">{ar ? 'مفاتيح عرض فقط — المفتاح المتوقف يخفي الزر حتى لمن يملك الصلاحية، والمفتاح المشغّل يُظهره لمن يملك الصلاحية فقط. الصلاحيات وفصل المهام والتدقيق لا تتغير. التغيير هنا يُسجَّل في سجل التدقيق.' : 'Display-only switches — an off switch hides the button even from a user who holds the permission; an on switch shows it only to a user who holds the permission. Permissions, separation of duties and audit do not change. Changes here are written to the audit log.'}</p>
+                <h4 className="font-bold text-xs mt-1">{ar ? 'المحاسبة والتحكم الحساس' : 'Accounting & sensitive control'}</h4>
+                {checkField(ar ? 'إظهار زر الإبطال' : 'Show void button', ar ? 'زر «عكس المعاملة» في تفاصيل طلب الاعتماد المعتمد (للمدير فقط).' : 'The “Reverse transaction” button on an approved approval request (manager only).', 'show_void_button')}
+                {checkField(ar ? 'إظهار الحذف النهائي' : 'Show hard delete', ar ? 'زر «حذف نهائي» لحساب في دليل الحسابات (للمدير فقط).' : 'The “Delete” button on a chart-of-accounts account (manager only).', 'show_hard_delete_button')}
+                {checkField(ar ? 'إظهار تعديل طريقة الدفع بعد التأكيد' : 'Show payment-method correction after confirmation', ar ? 'زر «تصحيح طريقة الدفع» في تفاصيل طلب الاعتماد (للمدير فقط).' : 'The “Correct payment method” button on an approval request (manager only).', 'show_correct_payment_method_button')}
+                <h4 className="font-bold text-xs mt-1">{ar ? 'التشغيل والخدمات' : 'Operations & services'}</h4>
+                {checkField(ar ? 'إظهار حذف خدمات اللاندري' : 'Show laundry service delete', ar ? 'زر «حذف» لخدمة في قائمة أسعار اللاندري. طلبات اللاندري نفسها لا تُحذف أبدًا — تنتقل للأرشيف.' : 'The “Delete” button on a laundry price-list service. Laundry orders themselves are never deleted — they move to the archive.', 'show_laundry_delete_button')}
               </>)}
               {modal === 'hr' && (<>
                 <p className="text-[11px] text-slate-500">{ar ? 'الصافي = (أساسي + بدلات + إضافي − خصم غياب − خصم تأخير) − قسط السلفة − خصم البوفيه. تغيير القواعد لا يعيد كتابة مسير معتمد.' : 'Net = (base + allowances + overtime − absence − late) − advance installment − buffet deduction. Rule changes never rewrite an approved run.'}</p>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, RotateCcw, Plus, Lock, X, Eye, Pencil, Trash2, Download, Printer, Search, Landmark, Scale, FileText, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { policyFromSettings, SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { fmtMoney } from '../i18n';
 import { downloadCsv } from '../lib/csv';
 
@@ -201,6 +202,11 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const cur = property?.currency || 'EGP';
   const [tab, setTab] = useState<'owner' | 'journals' | 'transactions' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('owner');
   const [me, setMe] = useState<UserSession | null>(null);
+  // Sensitive-button policy (GAP §8, item 8) — the CoA hard-delete
+  // button shows only when its switch is ON (and the user is a
+  // manager/admin, checked below). Defaults to ALL OFF while settings
+  // load, so the button stays hidden rather than flashing visible.
+  const [policy, setPolicy] = useState<SensitiveButtonPolicy>(SENSITIVE_BUTTONS_OFF);
   const isAdmin = me?.roleCode === 'SYSTEM_ADMIN' || me?.roleCode === 'HOTEL_MANAGER';
 
   const [coa, setCoa] = useState<CoaAccount[]>([]);
@@ -285,13 +291,14 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   };
 
   const loadBase = async () => {
-    const [cRes, tRes, sRes, iRes, meRes, contRes] = await Promise.all([
+    const [cRes, tRes, sRes, iRes, meRes, contRes, setRes] = await Promise.all([
       apiFetch<{ accounts: CoaAccount[]; periods: Period[]; costCenters?: CostCenter[] }>('/api/accounting/coa'),
       apiFetch<Tb>(`/api/accounting/trial-balance${tbFrom || tbTo ? `?startDate=${tbFrom}&endDate=${tbTo}` : ''}`),
       apiFetch<Statements>(`/api/accounting/statements${stFrom || stTo ? `?startDate=${stFrom}&endDate=${stTo}` : ''}`),
       apiFetch<{ invoices: Invoice[] }>('/api/invoices'),
       apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession })),
-      apiFetch<{ containers: CashContainer[] }>('/api/cash/containers').catch(() => ({ containers: [] as CashContainer[] }))
+      apiFetch<{ containers: CashContainer[] }>('/api/cash/containers').catch(() => ({ containers: [] as CashContainer[] })),
+      apiFetch<{ settings: Record<string, string> }>('/api/settings').catch(() => ({ settings: {} as Record<string, string> }))
     ]);
     setCoa(cRes.accounts);
     setCostCenters(cRes.costCenters || []);
@@ -301,6 +308,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     setStatements(sRes);
     setInvoices(iRes.invoices);
     if (meRes.user) setMe(meRes.user);
+    setPolicy(policyFromSettings(setRes.settings));
   };
 
   const loadTransactions = async () => {
@@ -1580,9 +1588,13 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                                 >
                                   <Pencil className="w-3.5 h-3.5" />
                                 </button>
-                                <button onClick={() => setCoaDelete(a)} className="p-1 rounded hover:bg-rose-50 text-rose-600">
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                {/* Hard delete (GAP §8, item 8): hidden unless its
+                                    switch is ON — even for a manager/admin. */}
+                                {policy.showHardDelete && (
+                                  <button onClick={() => setCoaDelete(a)} className="p-1 rounded hover:bg-rose-50 text-rose-600" title={ar ? 'حذف نهائي' : 'Delete'}>
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </>
                             )}
                           </span>
@@ -1607,9 +1619,13 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
-                          <button onClick={() => setCoaDelete(a)} className="p-1 rounded hover:bg-rose-50 text-rose-600">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {/* Hard delete (GAP §8, item 8): hidden unless its
+                              switch is ON — even for a manager/admin. */}
+                          {policy.showHardDelete && (
+                            <button onClick={() => setCoaDelete(a)} className="p-1 rounded hover:bg-rose-50 text-rose-600" title={ar ? 'حذف نهائي' : 'Delete'}>
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </>
                       )}
                     </span>

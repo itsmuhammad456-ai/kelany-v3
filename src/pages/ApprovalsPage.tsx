@@ -8,6 +8,7 @@ import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { ApprovalDetailModal } from '../components/ApprovalDetailModal';
+import { policyFromSettings, SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { EmployeePickerModal } from '../components/EmployeePickerModal';
 import type { Requester } from '../components/EmployeePickerModal';
 
@@ -363,6 +364,18 @@ export const ApprovalsPage: React.FC<{
     setFTo('');
     setFEmployeeIds([]);
   };
+
+  // Sensitive-button policy (GAP §8, item 8) — the void (reverse) and
+  // correct-method buttons in the detail modal show only when their
+  // switch is ON (and the user is a manager, checked in the modal).
+  // Defaults to ALL OFF while settings load, so the buttons stay
+  // hidden rather than flashing visible.
+  const [policy, setPolicy] = useState<SensitiveButtonPolicy>(SENSITIVE_BUTTONS_OFF);
+  useEffect(() => {
+    apiFetch<{ settings: Record<string, string> }>('/api/settings')
+      .then((d) => setPolicy(policyFromSettings(d.settings)))
+      .catch(() => setPolicy(SENSITIVE_BUTTONS_OFF));
+  }, [refreshSignal]);
 
   const load = async () => {
     setLoading(true);
@@ -973,6 +986,7 @@ export const ApprovalsPage: React.FC<{
           initialDecision={detailDecision}
           canDecide={canDecide}
           sodOn={sodOn}
+          policy={policy}
           onClose={() => setDetailRow(null)}
           onDecided={(decision, num) => {
             setMsg({
