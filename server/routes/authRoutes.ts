@@ -426,9 +426,12 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   }
 
   if (perms.has('reservations.view')) {
+    // Same match as the bookings list (number / guest name / phone /
+    // room number) so a phone or room number finds the booking too —
+    // the home search (program item 13, GAP §13) searches all five keys.
     const bks = db
-      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (b.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ?) LIMIT 5')
-      .all(pid, like, like, like) as Array<{ id: number; booking_number: string; status: string; full_name_ar: string; full_name: string }>;
+      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (b.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.phone LIKE ? OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = b.id AND rq.room_number LIKE ?)) LIMIT 5')
+      .all(pid, like, like, like, like, like) as Array<{ id: number; booking_number: string; status: string; full_name_ar: string; full_name: string }>;
     for (const b of bks) {
       results.push({ type: 'BOOKING', id: b.id, title: b.booking_number, subtitle: `${b.full_name_ar || b.full_name} (${b.status})`, route: '/reservations' });
     }

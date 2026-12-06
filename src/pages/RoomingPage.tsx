@@ -110,6 +110,9 @@ const nightsBetween = (a: string, b: string) => Math.max(0, Math.round((new Date
 
 interface RoomingPageProps {
   lang: Lang; user: UserSession; property: HotelProperty | null; refreshSignal: number;
+  /** Global search handoff (program item 13, GAP §13): open this room's page once. */
+  focusRoomId?: number | null;
+  onClearFocusRoom?: () => void;
   onNavigate?: (route: RouteKey) => void;
   /** Open the buffet on the STAYING GUEST'S CARD (App sets focusBookingId). */
   onOpenBuffetCard?: (bookingId: number) => void;
@@ -117,7 +120,7 @@ interface RoomingPageProps {
   onOpenBooking?: (bookingId: number) => void;
 }
 
-export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, refreshSignal, onNavigate, onOpenBuffetCard, onOpenBooking }) => {
+export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, refreshSignal, focusRoomId, onClearFocusRoom, onNavigate, onOpenBuffetCard, onOpenBooking }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
   const perms = useMemo(() => new Set(user.permissions || []), [user]);
@@ -294,6 +297,17 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   };
 
   const backToMap = () => { setSelectedRoomId(null); setDetail(null); setView('map'); };
+
+  // Global search handoff (program item 13, GAP §13): open the room's
+  // existing page once, then consume the focus — same pattern as
+  // focusBookingId in ReservationsPage.
+  useEffect(() => {
+    if (focusRoomId) {
+      openRoom(focusRoomId);
+      onClearFocusRoom?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRoomId, onClearFocusRoom]);
 
   // Load the staying guest's booking detail (money + history) when a
   // room with an active stay opens. The balance here must equal the

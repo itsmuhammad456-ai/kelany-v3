@@ -7,6 +7,7 @@ import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { OcrCropper } from './OcrCropper';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
+import { OcrImageLightbox } from './OcrImageLightbox';
 import type { UserZones } from '../lib/ocrUserZones';
 import { StayDocumentsModal } from './StayDocumentsModal';
 import type { WarpPoint } from '../lib/perspectiveWarp';
@@ -410,6 +411,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [languageHint, setLanguageHint] = useState<string>('auto');
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
+  /** Enlarged preview of the card image (click the review/pick photo). */
+  const [imageLightbox, setImageLightbox] = useState(false);
   const [scanStage, setScanStage] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
@@ -1112,7 +1115,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
 
               {previewUrl && (
                 <div>
-                  <img src={previewUrl} alt="Document preview" className="w-full max-h-64 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
+                  <img src={previewUrl} alt="Document preview" title={ar ? 'اضغط للتكبير' : 'Click to enlarge'} onClick={() => setImageLightbox(true)} className="w-full max-h-64 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800 cursor-pointer" />
                   <div className="text-[11px] text-slate-500 mt-1 font-semibold">
                     {ar ? 'قبل المسح ستظهر أداة قصّ — حدّد إطار البطاقة إن كانت صغيرة وسط خلفية كبيرة، أو تخطَّ القصّ. سيتم تصغير الصورة إلى حد أقصى 2000 بكسل (JPEG ‏0.85) قبل الرفع لتسريع القراءة.' : 'Before scanning, a crop tool appears — frame the card if it is small inside a big background, or skip the crop. The image is downsized to max 2000px (JPEG 0.85) before upload for faster reading.'}
                   </div>
@@ -1340,11 +1343,13 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               )}
 
               {previewUrl && (
-                scanMode === 'zones' && scanResult?.extraction.zones ? (
+                <div onClick={() => setImageLightbox(true)} title={ar ? 'اضغط للتكبير' : 'Click to enlarge'} className="cursor-pointer">
+                {scanMode === 'zones' && scanResult?.extraction.zones ? (
                   <ZoneOverlayPreview imageUrl={previewUrl} zones={scanResult.extraction.zones} lang={lang} />
                 ) : (
                   <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
-                )
+                )}
+                </div>
               )}
 
               {/* Crop-first scope: ID cards show the priority block
@@ -1643,6 +1648,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
           onClose={() => setDocsGuestId(null)}
         />
       )}
+
+      <OcrImageLightbox open={imageLightbox} onClose={() => setImageLightbox(false)} src={previewUrl || null} title={ar ? 'صورة المستند' : 'Document image'} lang={lang} />
     </div>
   );
 };

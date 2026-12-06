@@ -4,6 +4,7 @@ import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest, type OcrExistingDoc } from '../components/OcrScanModal';
+import { OcrImageLightbox } from '../components/OcrImageLightbox';
 
 /**
  * OcrPage — Track 4 (OCR) WP-6 + WP-7.
@@ -128,7 +129,14 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
     loadDocs();
   };
 
-  /** PII image view: fetch with the Bearer token, open a blob URL, revoke it. Never ?token= in a URL. */
+  const [lightbox, setLightbox] = useState<{ url: string; label: string } | null>(null);
+
+  const closeLightbox = () => {
+    if (lightbox) URL.revokeObjectURL(lightbox.url);
+    setLightbox(null);
+  };
+
+  /** PII image view: fetch with the Bearer token and show it in the in-app popup. Never ?token= in a URL. */
   const viewImage = async (id: number) => {
     try {
       const token = getStoredToken();
@@ -138,8 +146,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
       if (!res.ok) throw new Error(ar ? 'تعذّر عرض صورة المستند' : 'Could not view the document image');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setLightbox({ url, label: ar ? `مستند #${id}` : `Document #${id}` });
     } catch (err) {
       setMsg((err as Error).message);
     }
@@ -297,6 +304,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
           onLinked={handleLinked}
         />
       )}
+      <OcrImageLightbox open={!!lightbox} onClose={closeLightbox} src={lightbox?.url ?? null} title={lightbox?.label ?? ''} lang={lang} />
     </div>
   );
 };

@@ -12,6 +12,7 @@ import { useNotifications } from '../lib/notifications';
 import { visibleQuickActions, type QuickActionKey } from '../lib/quickActions';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
+import { GlobalSearch } from '../components/GlobalSearch';
 import type { CollectionsToday } from '../lib/collections';
 
 // New home screen — the top bar + big cards replace the sidebar entirely.
@@ -72,11 +73,14 @@ export const HomePage: React.FC<{
   property: HotelProperty | null;
   user: UserSession;
   onNavigate: (r: RouteKey, action?: string) => void;
+  onOpenBooking: (id: number) => void;
+  onOpenGuest: (id: number) => void;
+  onOpenRoom: (id: number) => void;
   refreshSignal: number;
   online: boolean;
   installPrompt: Event | null;
   onInstallPwa: () => void;
-}> = ({ lang, property, user, onNavigate, refreshSignal, online, installPrompt, onInstallPwa }) => {
+}> = ({ lang, property, user, onNavigate, onOpenBooking, onOpenGuest, onOpenRoom, refreshSignal, online, installPrompt, onInstallPwa }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
   const [data, setData] = useState<DashboardData | null>(null);
@@ -161,6 +165,7 @@ export const HomePage: React.FC<{
   // users.view / roles.view codes only exist after migration 037, so
   // the legacy admin.users fallback keeps the cards visible until then.
   const can = (perm?: string | string[]) => !perm || (Array.isArray(perm) ? perm.some((p) => perms.has(p)) : perms.has(perm));
+  const canSearch = perms.has('guests.view') || perms.has('reservations.view') || perms.has('rooms.view');
   const canHousekeeping = perms.has('housekeeping.view') || perms.has('maintenance.view');
   const canAdmin = perms.has('admin.users') || perms.has('admin.settings') || perms.has('admin.audit');
 
@@ -258,6 +263,15 @@ export const HomePage: React.FC<{
           <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border">{ar ? 'إيراد اليوم' : "Today's revenue"} <b className="text-emerald-600">{fmtMoney(d?.revenueToday || 0, cur)}</b></span>
         </div>
       </div>
+
+      {/* Global search (program item 13, GAP §13): one box for guest /
+          booking / room, over the existing search sources. The dropdown
+          overlays the page, so the row never grows the layout or adds
+          scrolling. Hidden entirely for a user with none of the three
+          view permissions. */}
+      {canSearch && (
+        <GlobalSearch lang={lang} onOpenGuest={onOpenGuest} onOpenBooking={onOpenBooking} onOpenRoom={onOpenRoom} />
+      )}
 
       {/* Active shift card — compact horizontal strip */}
       <div className="shrink-0 rounded-xl bg-gradient-to-l from-teal-700 to-teal-500 dark:from-teal-800 dark:to-teal-600 text-white px-3 py-2 sm:px-4 sm:py-2.5 flex items-center gap-2 sm:gap-x-5 shadow-sm">
