@@ -120,6 +120,80 @@ shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), 
   res.status(201).json({ shift: out });
 });
 
+// ------------------------------------------------------- close old shifts
+// (program item 20, GAP §20): close OPEN shifts from earlier days.
+// Yesterday's shift left open blocks opening a new one (openShift
+// refuses while ANY shift is OPEN), and the manager needs one button
+// to clear it. Each shift goes through the SAME closeShift path as
+// the single close button (counted drawer cash, envelope snapshot,
+// expected vs counted variance, audit + notification) — never a
+// silent close. Today's OPEN shift is never touched here (409
+// SHIFT_NOT_OLD). Registered BEFORE /shifts/:id/close so Express
+// does not read 'close-old' as an :id.
+shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const today = new Date().toISOString().slice(0, 10);
+  const closes = (req.body || {}).closes as unknown;
+  if (!Array.isArray(closes) || closes.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'closes مطلوب — حدّد وردية قديمة واحدة على الأقل' });
+    return;
+  }
+  if (closes.length > 50) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'closes بحد أقصى 50 وردية' });
+    return;
+  }
+  // Validate EVERY shift first: any failure rejects the whole batch.
+  const parsed: Array<{ shiftId: number; countedCash: number; ledgerNotes?: string }> = [];
+  for (const c of closes) {
+    const row = c as { shiftId?: unknown; countedCash?: unknown; ledgerNotes?: unknown };
+    const shiftId = Number(row.shiftId);
+    const countedCash = Number(row.countedCash);
+    if (!Number.isInteger(shiftId) || shiftId <= 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'shiftId غير صالح' });
+      return;
+    }
+    if (!Number.isFinite(countedCash) || countedCash < 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'عدّ الدرج عند الإغلاق يجب أن يكون رقمًا ≥ صفر' });
+      return;
+    }
+    const shift = db
+      .prepare('SELECT id, shift_number, shift_date, status FROM fd_shifts WHERE id = ? AND property_id = ?')
+      .get(shiftId, pid) as { id: number; shift_number: string; shift_date: string; status: string } | undefined;
+    if (!shift) {
+      res.status(404).json({ error: 'SHIFT_NOT_FOUND', message: 'الوردية غير موجودة', shiftId });
+      return;
+    }
+    if (shift.status !== 'OPEN') {
+      res.status(409).json({ error: 'SHIFT_NOT_OPEN', message: 'هذه الوردية ليست مفتوحة', shiftId, shiftNumber: shift.shift_number });
+      return;
+    }
+    if (shift.shift_date >= today) {
+      res.status(409).json({ error: 'SHIFT_NOT_OLD', message: 'وردية اليوم لا تُغلق من هنا — استخدم زر إغلاق الوردية', shiftId, shiftNumber: shift.shift_number });
+      return;
+    }
+    parsed.push({
+      shiftId,
+      countedCash,
+      ledgerNotes: typeof row.ledgerNotes === 'string' ? row.ledgerNotes : undefined
+    });
+  }
+  const closed = withTransaction(db, () =>
+    parsed.map((p) => {
+      const out = closeShift(db, pid, req.user!, p.shiftId, { countedCash: p.countedCash, ledgerNotes: p.ledgerNotes });
+      return {
+        shiftId: out.shift.id,
+        shiftNumber: out.shift.shift_number,
+        shiftDate: out.shift.shift_date,
+        expectedCash: out.shift.expected_cash,
+        countedCash: out.shift.counted_cash,
+        variance: out.shift.variance
+      };
+    })
+  );
+  res.json({ ok: true, closed });
+});
+
 shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
   const db = getDb();
   const b = (req.body || {}) as { countedCash?: number; ledgerNotes?: string };

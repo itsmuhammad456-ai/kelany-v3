@@ -638,6 +638,111 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
   res.json({ ok: true, status });
 });
 
+// ===== BULK ROOM ACTIONS (program item 20, GAP §20) =====
+// One bulk call for the room checkboxes in RoomsPage: status / price
+// override / deactivate over an explicit room list. Same validation
+// and per-room audit as the single-room endpoints above — a room that
+// fails validation (unknown id, room in use for deactivation) rejects
+// the WHOLE batch, so a bulk click never half-applies. Price changes
+// (like every price change in this file) apply to new bookings only:
+// a stay stores its own nightly_rate at creation.
+const BULK_ROOM_STATUSES = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'] as const;
+
+pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const b = (req.body || {}) as { roomIds?: unknown; action?: string; status?: string; baseRateOverride?: unknown; reason?: string };
+  if (!Array.isArray(b.roomIds) || b.roomIds.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'roomIds مطلوب — اختر غرفة واحدة على الأقل' });
+    return;
+  }
+  const ids = [...new Set(b.roomIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))];
+  if (ids.length === 0 || ids.length > 100) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'roomIds يجب أن تكون بين 1 و 100 غرفة' });
+    return;
+  }
+  const action = String(b.action || '');
+  if (!['status', 'price', 'deactivate'].includes(action)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'action يجب أن يكون status أو price أو deactivate' });
+    return;
+  }
+  const status = action === 'status' ? String(b.status || '') : undefined;
+  if (action === 'status' && !(BULK_ROOM_STATUSES as readonly string[]).includes(status as string)) {
+    res.status(400).json({ error: 'INVALID_STATUS', message: 'حالة الغرفة غير صالحة' });
+    return;
+  }
+  let price: number | null | undefined;
+  if (action === 'price') {
+    if (b.baseRateOverride === null || b.baseRateOverride === undefined || b.baseRateOverride === '') price = null;
+    else {
+      price = Number(b.baseRateOverride);
+      if (!Number.isFinite(price) || price < 0) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة لا يمكن أن يكون سالباً' });
+        return;
+      }
+    }
+  }
+  const reason = typeof b.reason === 'string' && b.reason.trim() ? b.reason.trim() : 'تعديل جماعي من إدارة الغرف';
+
+  // --- Validate EVERY room first: any failure rejects the whole batch.
+  const failed: Array<{ roomId: number; roomNumber: string | null; error: string; message: string }> = [];
+  const rooms: Array<{ id: number; room_number: string; status: string; base_rate_override: number | null }> = [];
+  for (const id of ids) {
+    const rm = db
+      .prepare('SELECT id, room_number, status, base_rate_override FROM rooms WHERE id = ? AND property_id = ?')
+      .get(id, pid) as { id: number; room_number: string; status: string; base_rate_override: number | null } | undefined;
+    if (!rm) {
+      failed.push({ roomId: id, roomNumber: null, error: 'ROOM_NOT_FOUND', message: 'الغرفة غير موجودة' });
+      continue;
+    }
+    if (action === 'deactivate') {
+      const active = db
+        .prepare(`SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`)
+        .get(id) as { c: number };
+      if (active.c > 0) {
+        failed.push({ roomId: id, roomNumber: rm.room_number, error: 'ROOM_IN_USE', message: 'لا يمكن إيقاف الغرفة — لديها حجوزات نشطة' });
+        continue;
+      }
+    }
+    rooms.push(rm);
+  }
+  if (failed.length > 0) {
+    res.status(409).json({ error: 'BULK_VALIDATION_FAILED', message: 'تعذّر تطبيق الإجراء الجماعي — راجع الغرف المرفوضة', failed });
+    return;
+  }
+
+  withTransaction(db, () => {
+    for (const rm of rooms) {
+      if (action === 'status' && status) {
+        db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, rm.id);
+        // Same hk_status sync as the single-room status endpoint.
+        if (status === 'DIRTY') db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(rm.id);
+        if (status === 'CLEANING') db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(rm.id);
+        if (status === 'AVAILABLE') db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(rm.id);
+        db.prepare(
+          'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
+        ).run(pid, rm.id, rm.status, status, reason, req.user!.id);
+        roomAudit(db, pid, req.user!, 'ROOM_STATUS_CHANGED', 'ROOM', rm.id, rm.room_number,
+          `تم تغيير حالة الغرفة ${rm.room_number} جماعياً من ${rm.status} إلى ${status}`,
+          { status: rm.status }, { status });
+      } else if (action === 'price') {
+        db.prepare('UPDATE rooms SET base_rate_override = ? WHERE id = ?').run(price ?? null, rm.id);
+        roomAudit(db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', rm.id, rm.room_number,
+          price === null
+            ? `تم تعديل سعر الغرفة ${rm.room_number} جماعياً — عودة للسعر الأساسي للنوع (يطبَّق على الحجوزات الجديدة فقط)`
+            : `تم تعديل سعر الغرفة ${rm.room_number} جماعياً إلى ${price} (يطبَّق على الحجوزات الجديدة فقط)`,
+          { base_rate_override: rm.base_rate_override }, { base_rate_override: price ?? null });
+      } else {
+        db.prepare('UPDATE rooms SET is_active = 0 WHERE id = ?').run(rm.id);
+        roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', rm.id, rm.room_number,
+          `تم إيقاف الغرفة ${rm.room_number} جماعياً (إيقاف وليس حذفاً نهائياً)`);
+      }
+      broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: rm.id });
+    }
+  });
+  res.json({ ok: true, count: rooms.length, applied: rooms.map((r) => ({ roomId: r.id, roomNumber: r.room_number })) });
+});
+
 pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;

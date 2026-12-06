@@ -134,6 +134,13 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   const [closeForm, setCloseForm] = useState(false);
   const [closeCash, setCloseCash] = useState('');
   const [closeNotes, setCloseNotes] = useState('');
+  // Old OPEN shifts (program item 20, GAP §20): shifts from earlier
+  // days left open — at most one can exist (openShift refuses while
+  // ANY shift is OPEN), but the list form keeps the endpoint honest.
+  const [oldOpen, setOldOpen] = useState<ShiftListRow[]>([]);
+  const [closeOldForm, setCloseOldForm] = useState(false);
+  const [closeOldCash, setCloseOldCash] = useState<Record<number, string>>({});
+  const [closeOldNotes, setCloseOldNotes] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState(false);
   // Custody handover ledger (migration 045).
   const [handovers, setHandovers] = useState<HandoverRow[]>([]);
@@ -143,17 +150,21 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
     setLoading(true);
     setError('');
     try {
-      const [curRes, listRes, recRes] = await Promise.all([
+      const [curRes, listRes, recRes, openRes] = await Promise.all([
         apiFetch<{ shift: ShiftListRow | null }>('/api/shifts/current'),
         apiFetch<{ shifts: ShiftListRow[]; total: number; page: number; pageSize: number }>(
           `/api/shifts?page=${page}&pageSize=${pageSize}${statusFilter ? `&status=${statusFilter}` : ''}${dateFilter ? `&date=${dateFilter}` : ''}${nameFilter ? `&shiftName=${nameFilter}` : ''}`
         ),
-        apiFetch<ReconData>(`/api/shifts/reconciliation?date=${reconDate}`)
+        apiFetch<ReconData>(`/api/shifts/reconciliation?date=${reconDate}`),
+        apiFetch<{ shifts: ShiftListRow[] }>('/api/shifts?status=OPEN&pageSize=50')
       ]);
       setCurrent(curRes.shift);
       setShifts(listRes.shifts || []);
       setTotal(listRes.total || 0);
       setRecon(recRes);
+      // Old OPEN shifts = open shifts whose date is before today.
+      // Today's OPEN shift is never closed from here.
+      setOldOpen((openRes.shifts || []).filter((s) => s.shift_date < todayStr));
       // Live pending totals for the current shift (envelope, if any).
       if (curRes.shift) {
         try {
@@ -258,6 +269,40 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   const pendingOps = currentEnv?.operations.filter((o) => o.status === 'PENDING') || [];
   const pendingTotal = pendingOps.reduce((s, o) => s + (o.direction === 'OUTBOUND' ? -Number(o.amount || 0) : Number(o.amount || 0)), 0);
 
+  // Close old shifts (program item 20): each old OPEN shift goes
+  // through the SAME close path as the single close button — counted
+  // drawer cash per shift, envelope snapshot, variance, audit.
+  const submitCloseOld = async () => {
+    if (oldOpen.length === 0) return;
+    const closes: Array<{ shiftId: number; countedCash: number; ledgerNotes?: string }> = [];
+    for (const s of oldOpen) {
+      const counted = Number(closeOldCash[s.id] ?? '');
+      if (!Number.isFinite(counted) || counted < 0) {
+        setMsg(ar ? `أدخل النقدية المعدودة لوردية ${s.shift_number} (رقم صحيح)` : `Enter the counted cash for shift ${s.shift_number} (a number)`);
+        return;
+      }
+      const notes = (closeOldNotes[s.id] || '').trim();
+      closes.push({ shiftId: s.id, countedCash: counted, ...(notes ? { ledgerNotes: notes } : {}) });
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; closed: Array<{ shiftNumber: string; expectedCash: number; countedCash: number; variance: number }> }>(
+        '/api/shifts/close-old',
+        { method: 'POST', body: JSON.stringify({ closes }) }
+      );
+      setCloseOldForm(false);
+      setCloseOldCash({});
+      setCloseOldNotes({});
+      const summary = res.closed.map((c) => `${c.shiftNumber}: ${ar ? 'المتوقع' : 'exp.'} ${fmtMoney(c.expectedCash, cur)} / ${ar ? 'المعدود' : 'counted'} ${fmtMoney(c.countedCash, cur)}${Number(c.variance) !== 0 ? ` / ${ar ? 'الفرق' : 'diff.'} ${fmtMoney(c.variance, cur)}` : ''}`).join(' • ');
+      setMsg(ar ? `أُغلقت ${res.closed.length} وردية قديمة — ${summary}` : `Closed ${res.closed.length} old shift(s) — ${summary}`);
+      await load();
+    } catch (e: unknown) {
+      setMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="h-full flex flex-col gap-2 p-2 md:p-3 text-xs overflow-y-auto lg:overflow-hidden">
       {/* Header */}
@@ -273,11 +318,18 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
             </p>
           </div>
         </div>
-        {canOpen && (!current || current.status !== 'OPEN') && (
-          <button onClick={() => setOpenForm(true)} className="px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-extrabold cursor-pointer">
-            {ar ? '＋ فتح وردية' : '+ Open Shift'}
-          </button>
-        )}
+        <div className="flex gap-2">
+          {canOpen && oldOpen.length > 0 && (
+            <button onClick={() => setCloseOldForm(true)} className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold cursor-pointer">
+              {ar ? `إغلاق ورديات قديمة (${oldOpen.length})` : `Close Old Shifts (${oldOpen.length})`}
+            </button>
+          )}
+          {canOpen && (!current || current.status !== 'OPEN') && (
+            <button onClick={() => setOpenForm(true)} className="px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-extrabold cursor-pointer">
+              {ar ? '＋ فتح وردية' : '+ Open Shift'}
+            </button>
+          )}
+        </div>
       </div>
 
       {error && <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold">{error}</div>}
@@ -561,6 +613,59 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
             <div className="flex justify-end gap-2">
               <button onClick={() => setOpenForm(false)} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
               <button onClick={submitOpen} disabled={busy} className="btn-primary text-xs disabled:opacity-40">{busy ? '…' : (ar ? 'فتح الوردية' : 'Open Shift')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Close old shifts popup (program item 20) */}
+      {closeOldForm && oldOpen.length > 0 && (
+        <div className="fixed inset-0 bg-black/55 z-50 flex items-center justify-center p-4" onClick={() => setCloseOldForm(false)}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-md p-5 space-y-3 shadow-2xl text-xs" onClick={(e) => e.stopPropagation()} dir={ar ? 'rtl' : 'ltr'}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">{ar ? `إغلاق ورديات قديمة (${oldOpen.length}) — عدّ الدرج لكل وردية` : `Close old shifts (${oldOpen.length}) — count the drawer per shift`}</h3>
+              <button onClick={() => setCloseOldForm(false)} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="text-[11px] text-slate-500 font-semibold">
+              {ar
+                ? 'كل وردية تُغلق بنفس مسار إغلاق الوردية العادي (ظرف رقمي + المتوقع مقابل المعدود + الفرق يُرحَّل عند الاستلام) — لا إغلاق صامت. وردية اليوم لا تُمسّ. إغلاق القديمة يفتح المجال لفتح وردية جديدة.'
+                : 'Each shift closes through the same close path (digital envelope + expected vs counted + variance posted at receive) — never a silent close. Today’s shift is untouched. Closing the old ones unblocks opening a new shift.'}
+            </div>
+            <div className="space-y-2">
+              {oldOpen.map((s) => (
+                <div key={s.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+                  <div className="font-extrabold">
+                    {s.shift_number} • {ar ? SHIFT_NAME_AR[s.shift_name] || s.shift_name : s.shift_name} • {s.shift_date}
+                    <span className="ms-2 text-[11px] font-semibold text-slate-500">
+                      {s.opened_by_name ? `${ar ? 'فتحها' : 'Opened by'} ${s.opened_by_name}` : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <label className="label">{ar ? `النقدية المعدودة فعلياً في الدرج (${cur})` : `Cash actually counted in the drawer (${cur})`}</label>
+                    <input
+                      type="number" min={0} step="0.01"
+                      value={closeOldCash[s.id] ?? ''}
+                      onChange={(e) => setCloseOldCash({ ...closeOldCash, [s.id]: e.target.value })}
+                      className="input font-bold" placeholder="0.00"
+                    />
+                  </div>
+                  <div>
+                    <label className="label">{ar ? 'ملاحظات الدفتر (اختياري)' : 'Ledger notes (optional)'}</label>
+                    <input
+                      type="text"
+                      value={closeOldNotes[s.id] ?? ''}
+                      onChange={(e) => setCloseOldNotes({ ...closeOldNotes, [s.id]: e.target.value })}
+                      className="input" placeholder={ar ? 'مثال: الدفتر: 20,450 نقدي' : 'e.g. Ledger: 20,450 cash'}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setCloseOldForm(false)} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button onClick={submitCloseOld} disabled={busy} className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold text-xs disabled:opacity-40 cursor-pointer">
+                {busy ? '…' : (ar ? `تأكيد — إغلاق ${oldOpen.length} وردية قديمة` : `Confirm — close ${oldOpen.length} old shift(s)`)}
+              </button>
             </div>
           </div>
         </div>
