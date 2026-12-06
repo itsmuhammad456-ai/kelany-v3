@@ -54,6 +54,10 @@ interface GuestRow {
   email: string;
   vip_level: string;
   total_stays: number;
+  /** Program item 16 (GAP §16): quick fields from GET /api/guests
+      (list and detail) — last visit is NULL for a guest with no stays. */
+  last_visit: string | null;
+  created_by_name: string | null;
   /** Program item 11 (GAP §11): identity-document status from GET /api/guests. */
   doc_status?: GuestDocStatus;
 }
@@ -366,6 +370,32 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               </div>
             </div>
             <div className="font-bold">{lang === 'ar' ? 'الإقامات السابقة والحالية:' : 'Stays History:'}</div>
+            {/* Program item 16 (GAP §16): quick fields on the guest card —
+                visit count, last visit, who created the record. All three
+                ride on the detail row; a guest with no stays shows
+                "0 زيارات" and "—" for the last visit, never a break. */}
+            <div className="grid grid-cols-3 gap-2">
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 text-center">
+                <div className="text-slate-500">{lang === 'ar' ? 'عدد الزيارات' : 'Visits'}</div>
+                <div className="font-extrabold text-sm pt-0.5">
+                  {lang === 'ar'
+                    ? selected.guest.total_stays === 1
+                      ? 'زيارة واحدة'
+                      : selected.guest.total_stays === 2
+                        ? 'زيارتان'
+                        : `${selected.guest.total_stays} زيارات`
+                    : `${selected.guest.total_stays} ${selected.guest.total_stays === 1 ? 'visit' : 'visits'}`}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 text-center">
+                <div className="text-slate-500">{lang === 'ar' ? 'آخر زيارة' : 'Last visit'}</div>
+                <div className="font-extrabold text-sm pt-0.5" dir="ltr">{selected.guest.last_visit ?? '—'}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 text-center">
+                <div className="text-slate-500">{lang === 'ar' ? 'أنشأ السجل' : 'Created by'}</div>
+                <div className="font-extrabold text-sm pt-0.5 break-words" title={selected.guest.created_by_name ?? undefined}>{selected.guest.created_by_name ?? '—'}</div>
+              </div>
+            </div>
             {selected.stays.map((s) => (
               <div key={s.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between">
                 <span>{s.booking_number} — #{s.room_number}</span>

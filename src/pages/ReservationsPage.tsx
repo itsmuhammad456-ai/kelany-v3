@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus, Search, LayoutGrid, Table2, CalendarDays, Layers, BookOpen,
   Filter, ArrowUpDown, X, LogIn, LogOut, Edit3, XCircle, Eye, CreditCard, Printer,
@@ -26,6 +26,12 @@ import { Pagination, paginate, usePagination, useViewportPerPage } from '../comp
 import {
   countBookingSummaries, filterBookingsBySummary, type BookingSummaryKey,
 } from '../lib/bookingSummary';
+import {
+  CARDS_PER_PAGE_STORAGE_KEY, channelOptions, columnsForWidth, densityOptions,
+  filterBookingsByChannel, filterBookingsByPayment, filterBookingsByQuick,
+  perPageFromStored, rowsForHeight, sortBookings,
+  type PaymentFilterKey, type QuickFilterKey, type ReservationSortKey,
+} from '../lib/reservationFilters';
 
 interface ReservationsPageProps {
   lang: Lang;
@@ -88,8 +94,63 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   // exclusive with the KPI quick filter (ARRIVALS/DEPARTURES): picking
   // one clears the other, so a card always shows exactly what it counts.
   const [summaryFilter, setSummaryFilter] = useState<'' | Exclude<BookingSummaryKey, 'ALL'>>('');
-  const [sortBy, setSortBy] = useState<'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status'>('created_desc');
+  // Land of Gold set (GAP §15, reservationFilters.ts) — channel,
+  // payment status and quick filter. Client-side over the same
+  // `bookings` array, like the summary cards: no new endpoint.
+  const [filterChannel, setFilterChannel] = useState('');
+  const [filterPayment, setFilterPayment] = useState<PaymentFilterKey>('');
+  const [filterQuick, setFilterQuick] = useState<QuickFilterKey>('');
+  const [sortBy, setSortBy] = useState<ReservationSortKey>('created_desc');
   const [showFilters, setShowFilters] = useState(false);
+
+  // Cards per page by resolution (density): columns from the viewport
+  // width, rows from the MEASURED available height over the MEASURED
+  // first-card height — never guessed, never scrolling. The manual
+  // choice is a per-page number persisted in localStorage; it is
+  // re-interpreted as a columns choice and capped at what fits, so a
+  // manual choice can never clip the page.
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const [viewport, setViewport] = useState(() => ({ w: typeof window === 'undefined' ? 1366 : window.innerWidth, h: typeof window === 'undefined' ? 768 : window.innerHeight }));
+  const [measuredRows, setMeasuredRows] = useState(1);
+  const [manualPerPage, setManualPerPage] = useState<number | 'auto'>(() => {
+    try {
+      const raw = localStorage.getItem(CARDS_PER_PAGE_STORAGE_KEY);
+      if (raw === 'auto' || raw == null) return 'auto';
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 'auto';
+    } catch { return 'auto'; }
+  });
+  useEffect(() => {
+    const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  // Measure the rows that fit: grid top + first-card height, live.
+  // Below lg the page area scrolls by design (house rule), so keep the
+  // historic 2 rows there; on desktop the rows are whatever fits.
+  useEffect(() => {
+    const measure = () => {
+      if (viewport.w < 1024 || viewMode !== 'cards') { setMeasuredRows(2); return; }
+      const grid = gridRef.current;
+      const first = grid?.firstElementChild as HTMLElement | null | undefined;
+      const cardH = first ? first.getBoundingClientRect().height : 374;
+      const top = grid ? grid.getBoundingClientRect().top : 400;
+      const available = viewport.h - top - 50; // pagination reserve
+      setMeasuredRows(rowsForHeight(available, cardH));
+    };
+    measure();
+    const t = window.setTimeout(measure, 400); // after cards paint
+    return () => window.clearTimeout(t);
+  }, [viewport, viewMode, bookings.length, tab]);
+  const colsMax = columnsForWidth(viewport.w);
+  const density = perPageFromStored(manualPerPage === 'auto' ? null : manualPerPage, colsMax, viewport.w < 1024 ? 2 : measuredRows);
+  const cardsPerPageAuto = density.perPage;
+  const cardsCols = density.cols;
+  const changeManualPerPage = (v: string) => {
+    const next: number | 'auto' = v === 'auto' ? 'auto' : Number(v);
+    setManualPerPage(next);
+    try { localStorage.setItem(CARDS_PER_PAGE_STORAGE_KEY, v); } catch { /* ignore */ }
+  };
 
   // Modals & Drawers
   const [detailsBookingId, setDetailsBookingId] = useState<number | null>(null);
@@ -218,8 +279,14 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
   // D-2 — active advanced filters, shown as one quiet chip row (with a
   // count on the Filters button) instead of a six-field grid.
+  // Channel options present in the fetched list (for the filter).
+  const chanOpts = useMemo(() => channelOptions(bookings), [bookings]);
+
   const activeFilters: Array<{ key: string; label: string; clear: () => void }> = [
     ...(summaryFilter ? [{ key: 'summary', label: summaryCards.find((c) => c.key === summaryFilter)?.label || summaryFilter, clear: () => setSummaryFilter('') }] : []),
+    ...(filterChannel ? [{ key: 'channel', label: ar ? (chanOpts.find((c) => c.key === filterChannel)?.labelAr || filterChannel) : (chanOpts.find((c) => c.key === filterChannel)?.labelEn || filterChannel), clear: () => setFilterChannel('') }] : []),
+    ...(filterPayment ? [{ key: 'payment', label: ar ? ({ PAID: 'مدفوع بالكامل', DUE: 'عليه متبقي', PENDING: 'معلّق بانتظار التأكيد' } as Record<string, string>)[filterPayment] : filterPayment, clear: () => setFilterPayment('') }] : []),
+    ...(filterQuick ? [{ key: 'quick', label: ar ? ({ DUE: 'عليه متبقي', PENDING: 'معلّق', ATTENTION: 'يحتاج انتباه', PAY_LATER: 'دفع آجل' } as Record<string, string>)[filterQuick] : filterQuick, clear: () => setFilterQuick('') }] : []),
     ...(filterStatus ? [{ key: 'status', label: ar ? (BOOKING_STATUS_META[filterStatus]?.ar || filterStatus) : (BOOKING_STATUS_META[filterStatus]?.en || filterStatus), clear: () => setFilterStatus('') }] : []),
     ...(filterRoomType ? [{ key: 'roomType', label: ar ? (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_ar || '') : (meta.roomTypes.find((r) => String(r.id) === filterRoomType)?.name_en || ''), clear: () => setFilterRoomType('') }] : []),
     ...(filterSource ? [{ key: 'source', label: ar ? (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_ar || '') : (meta.bookingSources.find((s) => String(s.id) === filterSource)?.name_en || ''), clear: () => setFilterSource('') }] : []),
@@ -228,43 +295,32 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   ];
   const clearAllFilters = () => {
     setSummaryFilter('');
+    setFilterChannel(''); setFilterPayment(''); setFilterQuick('');
     setFilterStatus(''); setFilterRoomType(''); setFilterSource(''); setFilterPayMethod(''); setFilterDateFrom(''); setFilterDateTo('');
   };
 
-  // Client-side quick KPI filter + Sort
+  // Client-side quick KPI filter + Land of Gold filters + Sort
   const visibleBookings = useMemo(() => {
     let list = [...bookings];
     if (summaryFilter) list = filterBookingsBySummary(list, summaryFilter, todayStr);
     if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
     else if (quickKpiFilter === 'DEPARTURES') list = list.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN'));
+    if (filterChannel) list = filterBookingsByChannel(list, filterChannel);
+    if (filterPayment) list = filterBookingsByPayment(list, filterPayment);
+    if (filterQuick) list = filterBookingsByQuick(list, filterQuick);
+    return sortBookings(list, sortBy, todayStr);
+  }, [bookings, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, todayStr]);
 
-    list.sort((a, b) => {
-      if (sortBy === 'checkin_asc') {
-        const ai = a.stays[0]?.check_in_date || '9999';
-        const bi = b.stays[0]?.check_in_date || '9999';
-        return ai.localeCompare(bi);
-      }
-      if (sortBy === 'checkout_asc') {
-        const ao = a.stays[0]?.check_out_date || '9999';
-        const bo = b.stays[0]?.check_out_date || '9999';
-        return ao.localeCompare(bo);
-      }
-      if (sortBy === 'status') return a.status.localeCompare(b.status);
-      return b.id - a.id;
-    });
-    return list;
-  }, [bookings, summaryFilter, quickKpiFilter, sortBy, todayStr]);
-
-  // No scrolling: numbered pages. Cards view shows 4 booking cards
-  // (one row), table view 8 rows. Groups paginate inside GroupsView
-  // (6 per page, 3-col grid — never an orphan card). Smaller on mobile.
-  const cardsPerPage = useViewportPerPage(4, 4, 2);
+  // No scrolling: numbered pages. Cards per page adapt to the
+  // resolution (density: columns × measured rows); the table keeps its
+  // historic 8 rows. Groups paginate inside GroupsView (6 per page,
+  // 3-col grid — never an orphan card). Smaller on mobile.
   const tablePerPage = useViewportPerPage(8, 8, 6);
-  const bookingsPerPage = viewMode === 'cards' ? cardsPerPage : tablePerPage;
+  const bookingsPerPage = viewMode === 'cards' ? cardsPerPageAuto : tablePerPage;
   const bookingsPager = usePagination(
     visibleBookings.length,
     bookingsPerPage,
-    [tab, summaryFilter, quickKpiFilter, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode].join('|')
+    [tab, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode, cardsPerPageAuto].join('|')
   );
   const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
 
@@ -433,7 +489,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         />
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
           {/* D-1 — 4 shift-driving KPIs from the board API */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {kpiCards.map(k => {
@@ -442,7 +498,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 <button
                   key={k.label}
                   onClick={() => { if (k.clickable) { setSummaryFilter(''); setQuickKpiFilter(active ? '' : (k.key as 'ARRIVALS' | 'DEPARTURES')); } }}
-                  className={`p-3 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all ${k.clickable ? 'cursor-pointer' : 'cursor-default'} ${k.color} ${
+                  className={`p-2 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all ${k.clickable ? 'cursor-pointer' : 'cursor-default'} ${k.color} ${
                     active ? 'ring-2 ring-blue-500 shadow-sm' : k.clickable ? 'hover:shadow-xs' : ''
                   }`}
                 >
@@ -456,8 +512,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           {/* Item 15 (GAP §15) — clickable summary cards: each card is a
               quick filter over the same `bookings` list; its count is
               exactly the rows it shows. Click the active card (or «الكل»)
-              to clear. Compact single row so the page still fits 1366×768
-              with no scrolling. */}
+              to clear. Horizontal (label + count on one line) so the
+              page still fits 1366×768 with no scrolling — the stacked
+              version pushed the pagination below the fold. */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {summaryCards.map(c => {
               const active = c.key === 'ALL' ? summaryFilter === '' : summaryFilter === c.key;
@@ -471,19 +528,19 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                     else setSummaryFilter(active ? '' : c.key);
                   }}
                   title={ar ? 'اضغط للتصفية بهذه المجموعة — اضغط مرة أخرى للإلغاء' : 'Click to filter by this group — click again to clear'}
-                  className={`px-2 py-2 rounded-2xl border text-start bg-white dark:bg-slate-900 transition-all cursor-pointer ${c.color} ${
+                  className={`px-3 py-1.5 rounded-2xl border bg-white dark:bg-slate-900 transition-all cursor-pointer flex items-center justify-between gap-2 ${c.color} ${
                     active ? 'ring-2 ring-blue-500 shadow-sm bg-blue-50/60 dark:bg-blue-900/20' : 'hover:shadow-xs'
                   }`}
                 >
-                  <div className="text-[11px] text-slate-500 font-medium">{c.label}</div>
-                  <div className="text-lg font-black leading-tight mt-0.5">{summaryCounts[c.key]}</div>
+                  <span className="text-[11px] text-slate-500 font-medium truncate">{c.label}</span>
+                  <span className="text-base font-black leading-none shrink-0">{summaryCounts[c.key]}</span>
                 </button>
               );
             })}
           </div>
 
           {/* Search, Filters & View Switcher */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-2 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[220px]">
                 <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
@@ -507,9 +564,29 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                 <select value={sortBy} onChange={e => setSortBy(e.target.value as typeof sortBy)} className="input py-1.5 text-xs w-auto">
                   <option value="created_desc">{ar ? 'الأحدث إنشاءً' : 'Newest First'}</option>
+                  <option value="smart">{ar ? 'ذكي — وصول اليوم ثم المقيمون' : 'Smart — arrivals first'}</option>
                   <option value="checkin_asc">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</option>
                   <option value="checkout_asc">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</option>
                   <option value="status">{ar ? 'الحالة' : 'Status'}</option>
+                </select>
+              </div>
+
+              {/* Cards per page by resolution: auto adapts (columns ×
+                  measured rows) or the saved manual choice — every
+                  option fits the current screen by construction. */}
+              <div className="flex items-center gap-1.5 text-xs">
+                <LayoutGrid className="w-3.5 h-3.5 text-slate-400" />
+                <select
+                  value={manualPerPage === 'auto' ? 'auto' : String(cardsPerPageAuto)}
+                  onChange={e => changeManualPerPage(e.target.value)}
+                  data-testid="cards-per-page"
+                  title={ar ? 'عدد كروت الحجوزات في الصفحة — تلقائي حسب دقة الشاشة أو اختيارك المحفوظ' : 'Booking cards per page — auto by screen resolution or your saved choice'}
+                  className="input py-1.5 text-xs w-auto"
+                >
+                  <option value="auto">{ar ? `تلقائي (${cardsPerPageAuto})` : `Auto (${cardsPerPageAuto})`}</option>
+                  {[...new Set([...densityOptions(colsMax, viewport.w < 1024 ? 2 : measuredRows), cardsPerPageAuto])].sort((a, b) => a - b).map(n => (
+                    <option key={n} value={String(n)}>{n}</option>
+                  ))}
                 </select>
               </div>
 
@@ -551,6 +628,23 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   <option value="">{ar ? 'كل مصادر الحجز' : 'All Sources'}</option>
                   {meta.bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
                 </select>
+                <select value={filterChannel} onChange={e => setFilterChannel(e.target.value)} data-testid="filter-channel" className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل القنوات' : 'All Channels'}</option>
+                  {chanOpts.map(c => <option key={c.key} value={c.key}>{ar ? `${c.labelAr} (${c.count})` : `${c.labelEn} (${c.count})`}</option>)}
+                </select>
+                <select value={filterPayment} onChange={e => setFilterPayment(e.target.value as PaymentFilterKey)} data-testid="filter-payment" className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'كل حالات الدفع' : 'All Payment States'}</option>
+                  <option value="PAID">{ar ? 'مدفوع بالكامل' : 'Fully Paid'}</option>
+                  <option value="DUE">{ar ? 'عليه متبقي' : 'Balance Due'}</option>
+                  <option value="PENDING">{ar ? 'معلّق بانتظار التأكيد' : 'Awaiting Confirmation'}</option>
+                </select>
+                <select value={filterQuick} onChange={e => setFilterQuick(e.target.value as QuickFilterKey)} data-testid="filter-quick" className="input py-1.5 text-xs">
+                  <option value="">{ar ? 'الفلتر السريع: كل الظاهر' : 'Quick Filter: All Showing'}</option>
+                  <option value="DUE">{ar ? 'عليه متبقي' : 'Has Balance Due'}</option>
+                  <option value="PENDING">{ar ? 'به معلّق' : 'Has Pending'}</option>
+                  <option value="ATTENTION">{ar ? 'يحتاج انتباه' : 'Needs Attention'}</option>
+                  <option value="PAY_LATER">{ar ? 'دفع آجل' : 'Pay Later'}</option>
+                </select>
                 <select value={filterPayMethod} onChange={e => setFilterPayMethod(e.target.value)} className="input py-1.5 text-xs">
                   <option value="">{ar ? 'كل طرق السداد' : 'All Payment Methods'}</option>
                   <option value="CASH">{ar ? 'نقدي' : 'Cash'}</option>
@@ -560,6 +654,11 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 </select>
                 <input type="date" value={filterDateFrom} onChange={e => setFilterDateFrom(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'من تاريخ' : 'From'} />
                 <input type="date" value={filterDateTo} onChange={e => setFilterDateTo(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'إلى تاريخ' : 'To'} />
+                {/* Clear-all lives inside the panel too: the chip row with
+                    «مسح الكل» is hidden while this panel is open, so
+                    without this button the filters could not be cleared
+                    until the panel was closed first. */}
+                <button onClick={clearAllFilters} data-testid="filters-clear-all" className="py-1.5 px-2 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer">{ar ? 'مسح كل الفلاتر ✕' : 'Clear all filters ✕'}</button>
               </div>
             )}
           </div>
@@ -572,7 +671,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               {ar ? 'لا توجد حجوزات مطابقة لمعايير البحث' : 'No matching reservations found'}
             </div>
           ) : viewMode === 'cards' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            <div ref={gridRef} className="grid gap-3.5" style={{ gridTemplateColumns: `repeat(${cardsCols}, minmax(0, 1fr))` }}>
               {pageBookings.map(b => (
                 <BookingCard
                   key={b.id}

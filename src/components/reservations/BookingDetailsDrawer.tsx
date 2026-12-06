@@ -119,6 +119,18 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   // Track 4 OCR (WP-6): scan an ID/passport for this booking's primary guest.
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrReloadKey, setOcrReloadKey] = useState(0);
+
+  // Escape closes the modal (the X button was the only way out).
+  // The OCR scan modal on top handles its own Escape; only close here
+  // when it is not open.
+  useEffect(() => {
+    if (!bookingId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !ocrOpen) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [bookingId, ocrOpen, onClose]);
   const primaryGuestId = data?.stays
     .flatMap((s) => s.guests || [])
     .find((g) => g.is_primary === 1)?.id ?? null;
