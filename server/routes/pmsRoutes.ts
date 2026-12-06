@@ -63,7 +63,7 @@ import {
 import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
-import { runDocumentOcr, OcrEngineError } from '../services/ocrService.ts';
+import { runDocumentOcr, validateUserZones, OcrEngineError, type UserZones } from '../services/ocrService.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
@@ -1449,8 +1449,29 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     }
   }
 
-  // No rawTextOverride test hook here (removed WP-1): the parser is unit
-  // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
+  // Manual zones (zones track, 2026-12-06): the client sends the boxes
+  // the receptionist drew on the photo (`zones` JSON: {name, number,
+  // husbandName} in relative 0–1 coords). Validated before any engine
+  // runs — a bad zones payload is a 400, never a scan.
+  let zones: UserZones | undefined;
+  const rawZones = req.body?.zones;
+  if (typeof rawZones === 'string' && rawZones.trim()) {
+    try {
+      const parsedZones = JSON.parse(rawZones) as unknown;
+      const zoneErr = validateUserZones(parsedZones);
+      if (zoneErr) {
+        res.status(400).json({ error: 'INVALID_ZONES', message: zoneErr });
+        return;
+      }
+      zones = parsedZones as UserZones;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        res.status(400).json({ error: 'INVALID_ZONES', message: 'zones: could not parse the region coordinates' });
+        return;
+      }
+      throw err;
+    }
+  }
   // Engine failure is honest: 502, no DB row, uploaded file deleted.
   // The modal sends `documentSide` and `templateId` (not `side`) — read
   // those, with `side` as a fallback for older clients.
@@ -1473,7 +1494,10 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       // Crop-first mode: the client cropped the card (rectangular crop
       // or perspective warp) or sent a pre-cropped image — the stored
       // file IS the card, so card detection is skipped server-side.
-      cropped: req.body?.cropped === 'true' || req.body?.cropped === '1' || perspectiveApplied,
+      // Manual zones also skip detection (the zones are relative to the
+      // uploaded image itself).
+      cropped: req.body?.cropped === 'true' || req.body?.cropped === '1' || perspectiveApplied || Boolean(zones),
+      zones,
       engine: engineSetting === 'paddle' ? 'paddle' : 'tesseract'
     });
   } catch (err) {
@@ -1524,12 +1548,14 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       // extracted_json stores the fields map PLUS the template blocks
       // (marriage / idBack) so a re-opened document still knows its
       // template. OcrPage.openReview reads both the old flat-fields
-      // shape and this shape.
+      // shape and this shape. Manual zones are stored too, so a
+      // re-opened zones document still shows the drawn regions.
       JSON.stringify({
         fields: extraction.fields,
         template: extraction.template,
         ...(extraction.marriage ? { marriage: extraction.marriage } : {}),
-        ...(extraction.idBack ? { idBack: extraction.idBack } : {})
+        ...(extraction.idBack ? { idBack: extraction.idBack } : {}),
+        ...(extraction.zones ? { zones: extraction.zones } : {})
       }),
       JSON.stringify({
         fullName: extraction.fields.fullName.confidence,
