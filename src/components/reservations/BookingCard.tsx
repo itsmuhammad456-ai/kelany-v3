@@ -100,15 +100,17 @@ export interface BookingRow {
   group_name?: string;
   source_name_ar?: string;
   source_name_en?: string;
-  /** Booking channel (migration 028). bk.* already carries channel_id /
-      collection_mode / external_reservation_code on the list and the
-      detail endpoints; channel_code + channel names arrive once the
-      backend joins the channels table there. All optional — the badge
-      degrades to «غير محدد» when they are absent. */
+  /** Booking channel (migration 028). The list payload carries the
+      channel as a nested object (`channel.code` / `channel.nameAr` /
+      `channel.nameEn`) plus channel_id / collection_mode /
+      external_reservation_code; the detail payload also has the flat
+      channel_code / channel_name_ar / channel_name_en fields. All
+      optional — the badge degrades to «غير محدد» when they are absent. */
   channel_id?: number | null;
   channel_code?: string | null;
   channel_name_ar?: string | null;
   channel_name_en?: string | null;
+  channel?: { code?: string | null; nameAr?: string | null; nameEn?: string | null } | null;
   collection_mode?: string | null;
   external_reservation_code?: string | null;
   payment_methods?: string;
@@ -678,6 +680,7 @@ export const PaymentScheduleSection: React.FC<{ booking: BookingRow; currency: s
     : (ar ? 'دفع كامل — يستحق المبلغ بالكامل يوم الوصول' : 'Pay in full — the whole amount falls due on arrival day');
   const visible = showAll ? rows : rows.slice(0, 8);
   return (
+    <div className="px-4 pb-2">
     <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
       <button
         onClick={() => setOpen((o) => !o)}
@@ -729,6 +732,7 @@ export const PaymentScheduleSection: React.FC<{ booking: BookingRow; currency: s
           </div>
         </div>
       )}
+    </div>
     </div>
   );
 };
@@ -893,10 +897,23 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const showPendingBadge =
     pendingAmount > 0 && guestDue <= 0.01 && booking.status !== 'CANCELLED' && primaryAction.kind !== 'details';
 
+  // Exceptions block: render ONLY when at least one line exists — the
+  // wrapper alone costs 8px of dead padding on every plain card, and
+  // the page budget at 1366×768 has no room for dead space.
+  const fin = booking.financials;
+  const hasExceptions =
+    (fin.approvedAwaitingGateway || 0) > 0 ||
+    (fin.overpayment || 0) > 0 ||
+    (fin.guestCredit && (fin.guestCredit.available > 0 || fin.guestCredit.pendingTopUp > 0)) ||
+    (fin.rejectedAmount || 0) > 0 ||
+    ((fin.depositExpected || 0) > 0 && fin.depositStatus !== 'PAID') ||
+    Boolean(fin.legacyFxUnknown) ||
+    extras.length > 0;
+
   return (
     <div className="h-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md hover:border-blue-300 dark:hover:border-blue-700 transition-all flex flex-col overflow-hidden">
       {/* Header: guest + status */}
-      <div className="px-4 pt-3.5 pb-2.5">
+      <div className="px-4 pt-3 pb-2">
         <div className="flex items-start justify-between gap-2">
           <button
             onClick={() => onOpenDetails(booking)}
@@ -1000,7 +1017,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
           Three guest lines: مؤكد (approved − refunded) / معلّق — تم التحصيل،
           بانتظار التأكيد / المتبقي على النزيل (guestDue — pending counts). */}
       <div className="px-4 pb-2">
-        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 px-3 py-2.5">
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 px-3 py-2">
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[11px] font-medium text-slate-500">{ar ? 'المتبقي' : 'Balance Due'}</span>
             <span className={`text-xl font-black leading-none ${guestDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
@@ -1037,6 +1054,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
           never netted silently; rejected money is not hidden; a legacy
           payment with no FX rate warns honestly. Pending is NOT listed
           here any more — it has its own line in the money hero above. */}
+      {hasExceptions && (
       <div className="px-4 pb-2 space-y-1">
         {booking.financials.approvedAwaitingGateway > 0 && (
           <div className="flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
@@ -1088,19 +1106,20 @@ export const BookingCard: React.FC<BookingCardProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Day-by-day payment schedule (migration 034) — collapsible,
           closed by default so the card stays compact. Display only:
-          pending never counts as confirmed. */}
-      <div className="px-4 pb-2">
-        <PaymentScheduleSection booking={booking} currency={cur} ar={ar} />
-      </div>
+          pending never counts as confirmed. The section owns its own
+          padding: when it renders nothing (no schedule rows) the card
+          gets no dead space from the wrapper. */}
+      <PaymentScheduleSection booking={booking} currency={cur} ar={ar} />
 
       {/* Footer: primary action + pay (when due) — at most two buttons.
           When pay is shown it takes the second slot (details stays one
           click away via the guest name / card). When nothing is due the
           quiet details icon is shown instead, as before. */}
-      <div className="mt-auto px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
+      <div className="mt-auto px-4 py-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
         <button
           onClick={runPrimary}
           title={primaryAction.kind === 'checkout' && guestDue > 0.01
