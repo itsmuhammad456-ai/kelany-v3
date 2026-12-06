@@ -3,11 +3,11 @@ import { Crop, RotateCcw, ScanText, SkipForward } from 'lucide-react';
 import type { Lang } from '../types';
 import {
   clampCropRect, moveCropRect, resizeCropRect, computeCropOutputSize,
-  cropImageBlob, ID_CARD_RATIO,
+  cropImageBlob, defaultCropRect, ID_CARD_RATIO,
   type CropRect, type CropHandle
 } from '../lib/ocrCrop';
 import {
-  quadOutputSize, relativeToAbsolute, type WarpPoint
+  quadOutputSize, relativeToAbsolute, defaultPerspectiveCorners, type WarpPoint
 } from '../lib/perspectiveWarp';
 
 /**
@@ -100,17 +100,13 @@ export const OcrCropper: React.FC<OcrCropperProps> = ({ file, imageUrl, lang, on
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     setNatural({ w, h });
-    // Default frame: the card area with a small inset — the receptionist
-    // tightens it by dragging. Full-frame default would crop nothing.
-    setRect(clampCropRect({ x: w * 0.08, y: h * 0.08, w: w * 0.84, h: h * 0.84 }, w, h));
-    // Default quad: inset frame — the receptionist drags each numbered
-    // dot onto the card's actual corner.
-    setCorners([
-      { x: 0.18, y: 0.15 },
-      { x: 0.82, y: 0.15 },
-      { x: 0.82, y: 0.85 },
-      { x: 0.18, y: 0.85 }
-    ]);
+    // Default frame: the WHOLE photo (crop-fix track, 2026-12-06) — the
+    // old 8% inset clipped the card's own edges on frame-filling photos.
+    // The receptionist drags the frame inward onto the card when the
+    // card is small inside a big background.
+    setRect(defaultCropRect(w, h));
+    // Default quad: the whole photo's corners — same reasoning.
+    setCorners(defaultPerspectiveCorners());
   };
 
   const scale = natural.w > 0 ? Math.min(boxW / natural.w, 420 / natural.h) : 1;
@@ -156,15 +152,10 @@ export const OcrCropper: React.FC<OcrCropperProps> = ({ file, imageUrl, lang, on
   const resetRect = () => {
     if (!natural.w) return;
     if (mode === 'perspective') {
-      setCorners([
-        { x: 0.18, y: 0.15 },
-        { x: 0.82, y: 0.15 },
-        { x: 0.82, y: 0.85 },
-        { x: 0.18, y: 0.85 }
-      ]);
+      setCorners(defaultPerspectiveCorners());
       return;
     }
-    setRect(clampCropRect({ x: natural.w * 0.08, y: natural.h * 0.08, w: natural.w * 0.84, h: natural.h * 0.84 }, natural.w, natural.h));
+    setRect(defaultCropRect(natural.w, natural.h));
   };
 
   const applyCrop = async () => {
@@ -226,8 +217,8 @@ export const OcrCropper: React.FC<OcrCropperProps> = ({ file, imageUrl, lang, on
             ? '📐 اسحب النقاط الأربع المرقّمة (١–٤) إلى زوايا البطاقة الأربع بالترتيب — سيقوم الخادم بتسطيح البطاقة إلى مستطيل مستقيم قبل المسح. استخدم هذا الوضع عندما تكون البطاقة مصوَّرة بزاوية مائلة.'
             : '📐 Drag the four numbered dots (1–4) onto the card’s four corners in order — the server flattens the card to a straight rectangle before scanning. Use this when the card was photographed at an angle.')
           : (ar
-            ? '✂️ حدّد إطار البطاقة: اسحب الإطار من المنتصف لنقله، واسحب المقابض من الزوايا أو الحواف لتغيير حجمه — ليملأ البطاقةُ الإطارَ تماماً قبل المسح. إن كانت البطاقة تملأ الصورة أصلاً، تخطَّ القصّ.'
-            : '✂️ Frame the card: drag the frame from the middle to move it, drag the corner/edge handles to resize it — the card should fill the frame before scanning. If the card already fills the photo, skip the crop.')}
+            ? '✂️ الإطار يبدأ على الصورة كاملة — إن كانت البطاقة تملأ الصورة، فالإطار صحيح كما هو، اضغط «قصّ ومسح». وإن كانت البطاقة صغيرة وسط خلفية كبيرة، اسحب المقابض من الزوايا أو الحواف للداخل حتى يُحكم الإطار حول البطاقة تماماً قبل المسح (أو اسحب الإطار من المنتصف لنقله).'
+            : '✂️ The frame starts on the whole photo — if the card fills the photo, the frame is already right, press “Crop & scan”. If the card is small inside a big background, drag the corner/edge handles inward until the frame hugs the card (or drag the frame from the middle to move it).')}
       </div>
 
       {err && <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">{err}</div>}

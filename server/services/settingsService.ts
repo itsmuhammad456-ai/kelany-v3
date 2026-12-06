@@ -115,6 +115,61 @@ export function getFxPolicy(db: DatabaseSync, propertyId: number): FxPolicy {
   };
 }
 
+/**
+ * Sensitive-button policy (GAP §8, program item 8 — Kelany 1's
+ * hide-sensitive-buttons-by-default policies, adapted). Four display-
+ * only switches, ALL OFF BY DEFAULT: a switch that is off hides its
+ * button even from a user who holds the permission; a switch that is
+ * on shows the button only to a user who holds the permission.
+ * Permissions and audit are untouched — these switches add a display
+ * layer on top, they never grant anything. Stored as KV keys in
+ * hotel_settings (no migration): '0'/'1'.
+ *
+ * Button bindings (the only sensitive buttons that exist in v3 today):
+ * - show_void_button: the «عكس المعاملة» (Reverse transaction) button
+ *   in the approval detail modal — v3's void for a confirmed
+ *   transaction (manager-only, audited, SoD intact).
+ * - show_hard_delete_button: the «حذف نهائي» button that deletes a
+ *   chart-of-accounts account (the only button literally labelled
+ *   hard-delete in v3).
+ * - show_correct_payment_method_button: the «تصحيح طريقة الدفع»
+ *   button in the approval detail modal (manager-only correction).
+ * - show_laundry_delete_button: the «حذف» button on a laundry
+ *   price-list service. NOTE: v3 has no laundry-ORDER delete button
+ *   at all — orders are never deleted by design (they move to the
+ *   archive); the price-list service delete is the laundry delete
+ *   surface that exists, so the switch gates it.
+ */
+export const SENSITIVE_BUTTON_KEYS = [
+  'show_void_button',
+  'show_hard_delete_button',
+  'show_correct_payment_method_button',
+  'show_laundry_delete_button'
+] as const;
+
+export type SensitiveButtonPolicy = {
+  showVoid: boolean;
+  showHardDelete: boolean;
+  showCorrectPaymentMethod: boolean;
+  showLaundryDelete: boolean;
+};
+
+export const SENSITIVE_BUTTONS_OFF: SensitiveButtonPolicy = {
+  showVoid: false,
+  showHardDelete: false,
+  showCorrectPaymentMethod: false,
+  showLaundryDelete: false
+};
+
+export function getSensitiveButtonPolicy(db: DatabaseSync, propertyId: number): SensitiveButtonPolicy {
+  return {
+    showVoid: getSetting(db, propertyId, 'show_void_button', '0') === '1',
+    showHardDelete: getSetting(db, propertyId, 'show_hard_delete_button', '0') === '1',
+    showCorrectPaymentMethod: getSetting(db, propertyId, 'show_correct_payment_method_button', '0') === '1',
+    showLaundryDelete: getSetting(db, propertyId, 'show_laundry_delete_button', '0') === '1'
+  };
+}
+
 export function getEnabledPaymentMethods(db: DatabaseSync, propertyId: number): string[] {
   const raw = getSetting(db, propertyId, 'payment_methods_enabled', '');
   if (!raw) return [...ALL_PAYMENT_METHODS];
@@ -253,7 +308,13 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       hotel_latitude: settings.hotel_latitude ?? '',
       hotel_longitude: settings.hotel_longitude ?? '',
       hotel_geofence_radius_m: settings.hotel_geofence_radius_m ?? '150',
-      hr_employee_sees_own_salary: settings.hr_employee_sees_own_salary ?? '1'
+      hr_employee_sees_own_salary: settings.hr_employee_sees_own_salary ?? '1',
+      // Sensitive-button policy (GAP §8, item 8) — display-only
+      // switches, ALL OFF by default. See getSensitiveButtonPolicy.
+      show_void_button: settings.show_void_button ?? '0',
+      show_hard_delete_button: settings.show_hard_delete_button ?? '0',
+      show_correct_payment_method_button: settings.show_correct_payment_method_button ?? '0',
+      show_laundry_delete_button: settings.show_laundry_delete_button ?? '0'
     },
     taxPolicy: getTaxPolicy(db, propertyId),
     bookingPolicy: getBookingPolicy(db, propertyId),
@@ -293,7 +354,10 @@ const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'p
   'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT',
   // Employee board + geofence (migration 039) — without these, PUT
   // /api/settings silently drops the keys and the Settings page is a no-op.
-  'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary'] as const;
+  'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary',
+  // Sensitive-button policy (GAP §8, item 8) — display-only switches,
+  // all off by default; without these, PUT drops them the same way.
+  'show_void_button', 'show_hard_delete_button', 'show_correct_payment_method_button', 'show_laundry_delete_button'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -417,6 +481,17 @@ export function updateEffectiveSettings(
     if (['1', 'true'].includes(v)) kv.hr_employee_sees_own_salary = '1';
     else if (['0', 'false'].includes(v)) kv.hr_employee_sees_own_salary = '0';
     else throw new Error('INVALID_SETTING_hr_employee_sees_own_salary');
+  }
+  // Sensitive-button policy (GAP §8, item 8) — strictly '0'/'1'
+  // (booleans from the Settings checkboxes are normalised the same
+  // way as hr_employee_sees_own_salary above).
+  for (const k of SENSITIVE_BUTTON_KEYS) {
+    if (kv[k] !== undefined) {
+      const v = String(kv[k]).trim().toLowerCase();
+      if (['1', 'true'].includes(v)) kv[k] = '1';
+      else if (['0', 'false'].includes(v)) kv[k] = '0';
+      else throw new Error(`INVALID_SETTING_${k}`);
+    }
   }
   if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(clamp(Math.round(Number(kv.hk_max_rooms_per_housekeeper_per_shift)), 1, 100, 'hk_max_rooms'));
   if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(clamp(Math.round(Number(kv.hk_sla_minutes_turnover)), 0, 1440, 'hk_sla_minutes_turnover'));

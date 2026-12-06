@@ -39,7 +39,7 @@ const STATUS_META: Record<string, { labelAr: string; labelEn: string; cls: strin
   REJECTED: { labelAr: 'مرفوض', labelEn: 'Rejected', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300' }
 };
 
-export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number }> = ({ lang, user, refreshSignal }) => {
+export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed }) => {
   const ar = lang === 'ar';
   const [docs, setDocs] = useState<OcrDocRow[]>([]);
   const [msg, setMsg] = useState('');
@@ -69,6 +69,26 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
     loadDocs();
   }, [refreshSignal]);
 
+  // Program item 11 (GAP §11): deep link from the guests directory's
+  // pending-drafts list — action `review-doc:<id>` opens that draft's
+  // review modal once the list has loaded, then consumes itself.
+  useEffect(() => {
+    if (!initialAction || !initialAction.startsWith('review-doc:') || docs.length === 0) return;
+    const id = Number(initialAction.slice('review-doc:'.length));
+    const target = docs.find((d) => d.id === id);
+    onActionConsumed?.();
+    if (!target) {
+      setMsg(ar ? 'المسودة المطلوبة غير موجودة أو لم تعد معلقة.' : 'The requested draft is gone or no longer pending.');
+      return;
+    }
+    if (target.status !== 'PENDING_REVIEW') {
+      setMsg(ar ? 'هذه المسودة لم تعد بانتظار المراجعة.' : 'This draft is no longer pending review.');
+      return;
+    }
+    openReview(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialAction, docs]);
+
   const openNewScan = () => {
     setExistingDoc(null);
     setModalOpen(true);
@@ -91,7 +111,11 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
         overallConfidence: d.overall_confidence,
         fields,
         ...(parsed.marriage ? { marriage: parsed.marriage as OcrExistingDoc['extraction']['marriage'] } : {}),
-        ...(parsed.idBack ? { idBack: parsed.idBack as OcrExistingDoc['extraction']['idBack'] } : {})
+        ...(parsed.idBack ? { idBack: parsed.idBack as OcrExistingDoc['extraction']['idBack'] } : {}),
+        // Zones track (2026-12-06): a re-opened zones document must keep
+        // its drawn regions, so the review screen shows the zones badge
+        // and draws the boxes over the stored photo.
+        ...(parsed.zones ? { zones: parsed.zones as OcrExistingDoc['extraction']['zones'] } : {})
       };
       setExistingDoc({ documentId: d.id, extraction, duplicateGuest: null });
       setModalOpen(true);

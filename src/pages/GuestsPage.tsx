@@ -1,10 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer } from 'lucide-react';
-import type { Lang, UserSession } from '../types';
+import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer, FileWarning, FileCheck } from 'lucide-react';
+import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
+import {
+  computeGuestDocStatus,
+  GUEST_DOC_STATUS_META,
+  matchesDocStatusFilter,
+  type GuestDocStatus,
+  type GuestDocStatusFilter,
+} from '../lib/guestDocStatus';
 
 interface GuestRow {
   id: number;
@@ -18,15 +25,40 @@ interface GuestRow {
   email: string;
   vip_level: string;
   total_stays: number;
+  /** Program item 11 (GAP §11): identity-document status from GET /api/guests. */
+  doc_status?: GuestDocStatus;
 }
 
-export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed }) => {
+/** One pending OCR draft (GET /api/guests/pending-documents). */
+interface PendingDocRow {
+  id: number;
+  document_type: string;
+  overall_confidence: number;
+  status: string;
+  created_at: string;
+  guest_id: number | null;
+  guest_name: string | null;
+  scanned_by_name: string;
+}
+
+export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed, onNavigate }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
+  // Program item 11 (GAP §11): "من بلا وثيقة؟" — filter the directory by
+  // identity-document status (client-side; the status rides on each row).
+  const [docFilter, setDocFilter] = useState<GuestDocStatusFilter>('ALL');
+  const visibleGuests = guests.filter((g) => matchesDocStatusFilter(g.doc_status, docFilter));
   // No scrolling: 10 guests per page, numbered pages.
   const guestsPerPage = useViewportPerPage(10, 8, 6);
-  const guestsPager = usePagination(guests.length, guestsPerPage, q);
-  const pageGuests = paginate(guests, guestsPager.page, guestsPerPage);
+  const guestsPager = usePagination(visibleGuests.length, guestsPerPage, `${q}|${docFilter}`);
+  const pageGuests = paginate(visibleGuests, guestsPager.page, guestsPerPage);
+  // Program item 11 (GAP §11): pending OCR drafts ("مسودات معلقة") —
+  // scans awaiting review/approval. `pendingTotal` is the counter; the
+  // list opens in a popup modal from the counter button.
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [pendingDocs, setPendingDocs] = useState<PendingDocRow[]>([]);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const canReviewDocs = user.permissions.includes('ocr.scan');
   const [selected, setSelected] = useState<{ guest: GuestRow; stays: Array<{ id: number; booking_number: string; room_number: string; check_in_date: string; check_out_date: string; status: string }>; notes: Array<{ id: number; note_type: string; title: string; details: string; created_at: string }>; payments: Array<{ id: number; payment_number: string; amount: number; status: string }> } | null>(null);
   // Crop-first (2026-12-05): the guest's saved (cropped) OCR documents,
   // fetched from /api/ocr/documents?guestId= when the detail opens.
@@ -54,6 +86,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
 
   const handleOcrLinked = (g: OcrConfirmedGuest) => {
     load();
+    loadPending();
     if (g.guestId) openDetail(g.guestId);
   };
 
@@ -64,9 +97,25 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
     setGuests(res.guests);
   };
 
+  /** Pending drafts: counted by the same query that returns the rows. */
+  const loadPending = async () => {
+    try {
+      const res = await apiFetch<{ total: number; documents: PendingDocRow[] }>('/api/guests/pending-documents');
+      setPendingTotal(res.total || 0);
+      setPendingDocs(res.documents || []);
+    } catch {
+      setPendingTotal(0);
+      setPendingDocs([]);
+    }
+  };
+
   useEffect(() => {
     load();
   }, [q, refreshSignal]);
+
+  useEffect(() => {
+    loadPending();
+  }, [refreshSignal]);
 
   // Quick action from the home screen: the add-guest form is always
   // visible at the top of this page, so the action just puts the
@@ -167,6 +216,33 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           placeholder={lang === 'ar' ? 'بحث بالاسم، الهوية، الهاتف...' : 'Search name, ID, phone...'}
           className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-64"
         />
+        {/* Program item 11 (GAP §11): filter by identity-document status. */}
+        <select
+          value={docFilter}
+          onChange={(e) => setDocFilter(e.target.value as GuestDocStatusFilter)}
+          className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+          title={lang === 'ar' ? 'تصفية حسب وثائق الهوية' : 'Filter by identity documents'}
+        >
+          <option value="ALL">{lang === 'ar' ? 'كل الوثائق' : 'All documents'}</option>
+          <option value="NEEDS_REVIEW">{lang === 'ar' ? 'يحتاج مراجعة' : 'Needs review'}</option>
+          <option value="NO_DOC">{lang === 'ar' ? 'بدون وثيقة' : 'No document'}</option>
+          <option value="HAS_DOC">{lang === 'ar' ? 'موجودة' : 'On file'}</option>
+        </select>
+        {/* Program item 11 (GAP §11): pending-drafts counter — opens the list in a popup modal. */}
+        <button
+          onClick={() => setDraftsOpen(true)}
+          className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer text-xs border ${
+            pendingTotal > 0
+              ? 'bg-amber-500 text-slate-950 border-amber-500'
+              : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'
+          }`}
+          title={lang === 'ar' ? 'مسودات OCR بانتظار المراجعة — اضغط لعرض القائمة' : 'OCR drafts awaiting review — click for the list'}
+        >
+          <FileWarning className="w-4 h-4" /> {lang === 'ar' ? 'مسودات معلقة' : 'Pending drafts'}
+          <span className={`px-1.5 py-0.5 rounded-full text-[11px] font-extrabold ${pendingTotal > 0 ? 'bg-slate-950 text-amber-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
+            {pendingTotal}
+          </span>
+        </button>
         {canScanId && (
           <button
             onClick={() => { setOcrGuestId(null); setOcrOpen(true); }}
@@ -199,19 +275,30 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 <th className="p-2.5 text-start">{lang === 'ar' ? 'الاسم' : 'Name'}</th>
                 <th className="p-2.5 text-start">{lang === 'ar' ? 'الهوية' : 'ID Number'}</th>
                 <th className="p-2.5 text-start">{lang === 'ar' ? 'الهاتف' : 'Phone'}</th>
+                {/* Program item 11 (GAP §11): identity-document column. */}
+                <th className="p-2.5 text-start">{lang === 'ar' ? 'وثائق الهوية' : 'ID Documents'}</th>
                 <th className="p-2.5 text-start">{lang === 'ar' ? 'الإقامات' : 'Stays'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {pageGuests.map((g) => (
+              {pageGuests.map((g) => {
+                const docMeta = GUEST_DOC_STATUS_META[g.doc_status ?? 'NO_DOC'];
+                return (
                 <tr key={g.id} onClick={() => openDetail(g.id)} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="p-2.5 font-mono font-bold">{g.guest_code}</td>
                   <td className="p-2.5 font-semibold">{g.full_name_ar || g.full_name}</td>
                   <td className="p-2.5 font-mono">{g.id_number}</td>
                   <td className="p-2.5">{g.phone}</td>
+                  <td className="p-2.5">
+                    <span className={`px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${docMeta.cls}`}>
+                      {g.doc_status === 'HAS_DOC' && <FileCheck className="w-3 h-3 inline -mt-0.5" />}{' '}
+                      {lang === 'ar' ? docMeta.labelAr : docMeta.labelEn}
+                    </span>
+                  </td>
                   <td className="p-2.5">{g.total_stays}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           <div className="p-2 border-t border-slate-200 dark:border-slate-800">
@@ -225,6 +312,15 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               <div>
                 <div className="font-extrabold text-sm">{selected.guest.full_name_ar || selected.guest.full_name}</div>
                 <div className="text-slate-500">{selected.guest.guest_code} • {selected.guest.nationality} • {selected.guest.id_number}</div>
+                {/* Program item 11 (GAP §11): same document status as the directory column, recomputed from the guest's saved documents. */}
+                {(() => {
+                  const detailMeta = GUEST_DOC_STATUS_META[computeGuestDocStatus(guestDocs.map((d) => d.status))];
+                  return (
+                    <span className={`inline-block mt-1 px-2 py-0.5 rounded-full font-bold ${detailMeta.cls}`}>
+                      {lang === 'ar' ? `وثائق الهوية: ${detailMeta.labelAr}` : `ID documents: ${detailMeta.labelEn}`}
+                    </span>
+                  );
+                })()}
               </div>
               <div className="flex items-center gap-1.5">
                 {canScanId && (
@@ -301,6 +397,62 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           <input type="text" value={mergeReason} onChange={(e) => setMergeReason(e.target.value)} placeholder={lang === 'ar' ? 'سبب الدمج' : 'Merge reason'} className="px-2.5 py-1.5 rounded border bg-white dark:bg-slate-800" required />
           <button className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{lang === 'ar' ? 'تنفيذ الدمج' : 'Merge'}</button>
         </form>
+      )}
+
+      {/* Program item 11 (GAP §11): pending-drafts popup list. Clicking
+          "مراجعة" navigates to the OCR page and opens that draft's review
+          (page action `review-doc:<id>`); the OCR route itself needs the
+          ocr.scan permission, so the button only shows for reviewers. */}
+      {draftsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setDraftsOpen(false)}>
+          <div
+            className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[80vh] flex flex-col text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2 font-extrabold text-sm">
+                <FileWarning className="w-4 h-4 text-amber-500" />
+                {lang === 'ar' ? `مسودات معلقة (${pendingTotal})` : `Pending drafts (${pendingTotal})`}
+              </div>
+              <button onClick={() => setDraftsOpen(false)} className="px-2 py-1 rounded border font-bold cursor-pointer">✕</button>
+            </div>
+            <div className="overflow-y-auto p-3 space-y-2">
+              {pendingDocs.length === 0 ? (
+                <div className="text-slate-500 font-semibold text-center py-4">
+                  {lang === 'ar' ? 'لا توجد مسودات معلقة — كل المسحات تمت مراجعتها.' : 'No pending drafts — every scan has been reviewed.'}
+                </div>
+              ) : (
+                pendingDocs.map((d) => (
+                  <div key={d.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold truncate">
+                        #{d.id} • {d.document_type} — {d.guest_name || (lang === 'ar' ? 'بدون نزيل' : 'No guest yet')}
+                      </div>
+                      <div className="text-slate-500">
+                        {d.scanned_by_name} • {d.created_at} • {lang === 'ar' ? `ثقة ${d.overall_confidence}%` : `confidence ${d.overall_confidence}%`}
+                      </div>
+                    </div>
+                    {canReviewDocs && onNavigate && (
+                      <button
+                        onClick={() => { setDraftsOpen(false); onNavigate('ocr', `review-doc:${d.id}`); }}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold cursor-pointer shrink-0"
+                      >
+                        {lang === 'ar' ? 'مراجعة' : 'Review'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+              {pendingTotal > pendingDocs.length && (
+                <div className="text-slate-500 font-semibold text-center">
+                  {lang === 'ar'
+                    ? `عرض ${pendingDocs.length} من ${pendingTotal} — راجع الأقدم أولًا من صفحة OCR.`
+                    : `Showing ${pendingDocs.length} of ${pendingTotal} — review the oldest first from the OCR page.`}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Track 4 OCR (WP-6): popup modal for scanning an ID/passport. */}

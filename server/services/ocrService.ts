@@ -108,6 +108,13 @@ export interface OcrExtractionResult {
    * every field they unlock stays review-gated.
    */
   templateClassification?: { method: 'text-anchor' | 'score'; template: OcrTemplate; reasons: string[] };
+  /**
+   * Manual zones (zones track, 2026-12-06): the boxes the receptionist
+   * drew for this scan, echoed back so the review screen can draw them
+   * over the photo and the stored document keeps them. Present only on
+   * zones scans.
+   */
+  zones?: UserZones;
   side?: 'front' | 'back';
   rawText: string;
   overallConfidence: number;
@@ -284,6 +291,68 @@ export interface ScanOptions {
    * which is also faster (no detection pass, no preprocessing race).
    */
   cropped?: boolean;
+  /**
+   * Manual zones (zones track, 2026-12-06): the receptionist drew the
+   * name + national-number boxes (front) or the husband-name box
+   * (back) on the photo in the modal, and the server reads ONLY those
+   * regions — no card detection, no whole-page pass. The fallback the
+   * user asked for when the crop itself fails ("حدّد المناطق بنفسك").
+   */
+  zones?: UserZones;
+}
+
+/**
+ * One user-drawn zone, RELATIVE coordinates 0–1 on the uploaded image
+ * (origin top-left). Relative, never pixels: the modal draws the boxes
+ * on a downscaled display, and the server may upscale the image before
+ * reading — relative coords survive both. Mirrors CardZone (ocrZones.ts)
+ * but lives here so the route + client + service share one shape.
+ */
+export interface UserZone {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Manual zones for one scan (zones track, 2026-12-06). */
+export interface UserZones {
+  /** Front: the printed name lines. */
+  name?: UserZone;
+  /** Front: the 14-digit number row. */
+  number?: UserZone;
+  /** Back (wife's card): the husband-name band. */
+  husbandName?: UserZone;
+}
+
+/**
+ * Validate user-drawn zones (pure — unit-tested, and called by the
+ * route before any engine runs). Returns an error message, or null
+ * when the zones are usable: at least one zone, each with finite
+ * in-range numbers, at least 2% of the image on each side (a smaller
+ * box is a slip, not a region), and fully inside the image. A bad
+ * zones payload is a 400, never a scan — a mis-drawn box must not
+ * silently read the wrong part of the card.
+ */
+export function validateUserZones(zones: unknown): string | null {
+  if (!zones || typeof zones !== 'object' || Array.isArray(zones)) {
+    return 'zones: expected an object with name / number / husbandName boxes';
+  }
+  const z = zones as Record<string, unknown>;
+  const keys = ['name', 'number', 'husbandName'] as const;
+  const present = keys.filter((k) => z[k] !== undefined);
+  if (present.length === 0) return 'zones: draw at least one region (name, number, or husband name)';
+  for (const k of present) {
+    const v = z[k] as Record<string, unknown> | null;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return `zones.${k}: expected {x, y, width, height}`;
+    for (const f of ['x', 'y', 'width', 'height'] as const) {
+      if (typeof v[f] !== 'number' || !Number.isFinite(v[f] as number)) return `zones.${k}.${f}: must be a number`;
+    }
+    const { x, y, width, height } = v as unknown as UserZone;
+    if (width < 0.02 || height < 0.02) return `zones.${k}: too small — draw a box around the whole value`;
+    if (x < 0 || y < 0 || x + width > 1 || y + height > 1) return `zones.${k}: must stay inside the photo`;
+  }
+  return null;
 }
 
 export type OcrEngineChoice = 'paddle' | 'tesseract';
@@ -2158,6 +2227,434 @@ function narrowIdCardScope(parsed: OcrExtractionResult): void {
   }
 }
 
+/**
+ * Crop one user-drawn relative zone from the image (sharp extract, EXIF
+ * auto-orient). The number zone is cropped RAW (no greyscale/resize):
+ * readIdStrip decodes it itself, and the template reader was tuned on
+ * original pixels. The name zone goes through cropZone instead (the
+ * standard name-zone path: greyscale + 1600px cap).
+ */
+async function cropUserZone(input: Buffer, zone: UserZone): Promise<Buffer> {
+  const meta = await sharp(input).metadata();
+  const w = meta.width || 0;
+  const h = meta.height || 0;
+  if (!w || !h) throw new Error('Could not read image dimensions');
+  const left = Math.max(0, Math.floor(w * zone.x));
+  const top = Math.max(0, Math.floor(h * zone.y));
+  const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
+  const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
+  return sharp(input).rotate().extract({ left, top, width, height }).jpeg({ quality: 90 }).toBuffer();
+}
+
+/**
+ * Crop a user-drawn NUMBER zone the way the digit reader was tuned to
+ * be fed: from the ORIGINAL full-res image (never the downscaled work
+ * copy), resized to width 1600 + greyscale + PNG — exactly the
+ * cropIdStripBand preprocessing. A zone cropped from the downscaled
+ * photo is too small when the card is a fraction of the frame (WA0012:
+ * card 39% of the frame → zone ~600px wide → "no 14-digit row found"),
+ * while the standard strip is ~1500px wide. Same preprocessing as the
+ * strip the Paddle/Tesseract cross-check runs on in the standard path.
+ * Unlike cropIdStripBand, enlargement IS allowed here: a small photo's
+ * zone (card 21: 960px wide) must be presented at the 1600px working
+ * resolution — the min-margin gate rejects the 960px read (margin
+ * 0.0003) but accepts the 1600px read, exactly as the v1 work-crop
+ * did. Upscaling adds no information, only a readable size.
+ */
+async function cropUserZoneStrip(input: Buffer, zone: UserZone): Promise<Buffer> {
+  const meta = await sharp(input).metadata();
+  const w = meta.width || 0;
+  const h = meta.height || 0;
+  if (!w || !h) throw new Error('Could not read image dimensions');
+  const left = Math.max(0, Math.floor(w * zone.x));
+  const top = Math.max(0, Math.floor(h * zone.y));
+  const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
+  const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
+  return sharp(input)
+    .rotate()
+    .extract({ left, top, width, height })
+    .resize({ width: 1600, kernel: 'lanczos3' })
+    .greyscale()
+    .png()
+    .toBuffer();
+}
+
+/**
+ * Manual-zones scan (zones track, 2026-12-06): read ONLY the regions
+ * the receptionist drew in the modal — the name + national-number boxes
+ * on the front, the husband-name box on the back. No card detection, no
+ * whole-page pass, no union / ladder / lazy fallbacks: a zones scan is
+ * the explicit fallback when the automatic read AND the crop both
+ * failed, so it must read exactly what was pointed at and nothing else.
+ *
+ * The same merge contract as the standard zone pass applies inside each
+ * region: name = Paddle primary + dictionary + Tesseract cross-check
+ * (mergeNameField); number = v9 template digit reader primary + Paddle
+ * cross-check (mergeNumberField, 'digit-reader-paddle') — Tesseract
+ * never votes on the number, and the checksum gate still rejects a
+ * structurally-valid wrong number. One measured exception: the digit
+ * reader was tuned on a FLATTENED card at ~1600px strip width, so on a
+ * tilted photo the zone read abstains at every band — when it abstains,
+ * the number is retried from the flattened card's standard strip band
+ * (same code path as cropped mode), still flagged for review, with a
+ * warning saying so. The number zone is cropped from the ORIGINAL
+ * full-res image with the strip's own preprocessing (cropUserZoneStrip),
+ * never from the downscaled work copy, for the same resolution reason.
+ * Every filled field stays review-flagged exactly as the merge decides;
+ * the document is always requiresHumanReview. A region that reads empty
+ * leaves its field empty for manual entry — never a guess.
+ */
+export async function runUserZonesOcr(
+  image: Buffer,
+  opts: {
+    zones: UserZones;
+    templateId?: string;
+    side?: 'front' | 'back';
+    documentType?: string;
+    mode?: 'fast' | 'accurate';
+    engine?: 'paddle' | 'tesseract';
+  }
+): Promise<OcrExtractionResult> {
+  const started = Date.now();
+  const zoneErr = validateUserZones(opts.zones);
+  if (zoneErr) throw new PreprocessError('INVALID_ZONES', zoneErr);
+  const zones = opts.zones;
+  // The v9 template reader's result, in the shape the number merge
+  // expects (same mapping as collectFrontZoneData's local summarize).
+  const summarizeReader = (r: DigitReadResult): DigitReadSummary => ({
+    number: r.number,
+    confidence: digitReadConfidence(r),
+    dobPrefix: r.dobPrefix,
+    dobKnown: r.dobKnown,
+    dobMismatch: r.dobMismatch,
+    meanMse: r.meanMse,
+    agree: r.agree,
+    gateReason: r.gateReason
+  });
+  // Zones exist only for Egyptian ID front/back — anything else is a
+  // client bug (the modal offers zones only for those templates).
+  let isBack: boolean;
+  if (opts.templateId === 'EGY_ID_BACK') isBack = true;
+  else if (opts.templateId === 'EGY_ID_FRONT') isBack = false;
+  else if (opts.templateId) {
+    throw new PreprocessError('INVALID_ZONES', 'zones: manual regions are only for Egyptian ID front/back');
+  } else isBack = opts.side === 'back';
+  const template: OcrTemplate = isBack ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
+
+  // Upscale small images to the pipeline's working resolution (same rule
+  // as the cropped path): zones are relative, so they stay valid on the
+  // upscaled buffer. Upscaling adds no information — it only presents
+  // the existing pixels at a readable size.
+  const mode = opts.mode === 'accurate' ? 'accurate' : 'fast';
+  const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+  let work = image;
+  let lowRes = false;
+  try {
+    const meta = await sharp(image).metadata();
+    const longEdge = Math.max(meta.width || 0, meta.height || 0);
+    lowRes = longEdge > 0 && longEdge < 800;
+    if (longEdge > 0 && longEdge < targetLongEdge) {
+      work = await sharp(image)
+        .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
+        .jpeg({ quality: 90 })
+        .toBuffer();
+    }
+  } catch {
+    // Scan the image as-is, never smaller.
+  }
+
+  const emptyFields = (): OcrExtractionResult['fields'] => ({
+    fullName: { ...EMPTY_FIELD },
+    fullNameAr: { ...EMPTY_FIELD },
+    idNumber: { ...EMPTY_FIELD },
+    nationality: { ...EMPTY_FIELD },
+    dateOfBirth: { ...EMPTY_FIELD },
+    issueDate: { ...EMPTY_FIELD },
+    expiryDate: { ...EMPTY_FIELD },
+    documentType: { ...EMPTY_FIELD },
+    gender: { ...EMPTY_FIELD },
+    address: { ...EMPTY_FIELD },
+    governorate: { ...EMPTY_FIELD },
+    factoryNumber: { ...EMPTY_FIELD },
+    spouseFullName: { ...EMPTY_FIELD },
+    spouseIdNumber: { ...EMPTY_FIELD },
+    spouseDateOfBirth: { ...EMPTY_FIELD },
+    spouseNationality: { ...EMPTY_FIELD },
+    marriageDate: { ...EMPTY_FIELD },
+    marriagePlace: { ...EMPTY_FIELD },
+    certificateNumber: { ...EMPTY_FIELD },
+    registrar: { ...EMPTY_FIELD }
+  });
+  const parsed: OcrExtractionResult = {
+    documentType: (opts.documentType as OcrExtractionResult['documentType']) || 'NATIONAL_ID',
+    template,
+    side: isBack ? 'back' : 'front',
+    rawText: '',
+    overallConfidence: 0,
+    requiresHumanReview: true,
+    fields: emptyFields(),
+    mrz: null,
+    egyptianId: null,
+    repairs: [],
+    warnings: [],
+    processingMs: 0,
+    languageSet: 'core',
+    engine: resolveOcrEngine({ engine: opts.engine }),
+    preprocessingSteps: ['user-zones'],
+    lowResolutionSource: lowRes,
+    zones
+  };
+
+  const zoneTexts: string[] = [];
+  let digitEvidence: ReturnType<typeof digitStripReadEvidence> | null = null;
+  let ladderResult: DigitLadderResult | null = null;
+  if (!isBack) {
+    if (zones.name) {
+      const nameCrop = await cropZone(work, zones.name);
+      const { paddle, tesseract } = await recognizeZoneWithBothEngines(nameCrop);
+      zoneTexts.push(paddle.text, tesseract.text);
+      const name = mergeNameField(paddle, tesseract);
+      if (name.value) {
+        const field = mergedToField(name);
+        parsed.fields.fullName = field;
+        parsed.fields.fullNameAr = { ...field };
+      } else {
+        parsed.warnings.push('Name region read empty — type the name manually.');
+      }
+    }
+    if (zones.number) {
+      // Number zone: cropped from the ORIGINAL full-res image with the
+      // strip's own preprocessing (cropUserZoneStrip) — never from the
+      // downscaled work copy (see its comment: WA0012's card is 39% of
+      // the frame, and the downscaled zone is too small for the reader).
+      const numberCrop = await cropUserZoneStrip(image, zones.number);
+      let reader: DigitReadSummary | null = null;
+      try {
+        reader = summarizeReader(await readIdStrip(numberCrop));
+      } catch {
+        reader = null;
+      }
+      const stripEngines = await recognizeZoneWithBothEngines(numberCrop);
+      zoneTexts.push(stripEngines.paddle.text, stripEngines.tesseract.text);
+      const paddleNums = extractNumberCandidates(stripEngines.paddle.text);
+      const tessNums = extractNumberCandidates(stripEngines.tesseract.text);
+      let number = mergeNumberField(reader, paddleNums[0] ?? null, tessNums[0] ?? null, {
+        primary: 'digit-reader-paddle',
+        dobPrefix: reader?.dobPrefix ?? null
+      });
+      // Fallback (measured 2026-12-06, strip-band experiment): the digit
+      // reader was tuned on a FLATTENED card. On a tilted photo the zone
+      // read abstains ("no 14-digit row found") at EVERY band — WA0012 /
+      // WA0013 / WA0002 empty at 0.55, 0.60, 0.65 and 0.70 alike, correct
+      // once flattened — so the band and the preprocessing are NOT the
+      // cause; the perspective is. When the zone read abstains, flatten
+      // (when a quad is found) and read the standard strip band — the
+      // same code path as cropped mode. The value stays flagged for
+      // review and the warning says where it came from. Never fires
+      // when the zone read produced a value.
+      if (!number.value) {
+        try {
+          // Flatten the ORIGINAL full-res image, not the downscaled work
+          // copy: flattening a downscaled photo loses the card's pixels
+          // (WA0012: card 39% of frame → flattened card ~620px wide →
+          // the strip reader fails where the full-res flatten reads).
+          const flat = await detectAndFlatten(image);
+          if (flat.applied) {
+            // Same upscale as the standard path (runDocumentOcr): a
+            // flattened card is only 225–765px long edge on real photos
+            // — cropIdStripBand never enlarges (withoutEnlargement), so
+            // without this the strip stays too small for the reader
+            // (WA0013: checksum-fail at ~500px, correct at 1600px).
+            let flatBuf = flat.buffer;
+            try {
+              const flatMeta = await sharp(flatBuf).metadata();
+              const flatLongEdge = Math.max(flatMeta.width || 0, flatMeta.height || 0);
+              if (flatLongEdge > 0 && flatLongEdge < 1600) {
+                flatBuf = await sharp(flatBuf)
+                  .resize({ width: 1600, height: 1600, fit: 'inside', kernel: 'lanczos3' })
+                  .jpeg({ quality: 90 })
+                  .toBuffer();
+              }
+            } catch {
+              // Use the flattened buffer as-is.
+            }
+            const strip = await cropIdStripBand(flatBuf);
+            let flatReader: DigitReadSummary | null = null;
+            try {
+              flatReader = summarizeReader(await readIdStrip(strip));
+            } catch {
+              flatReader = null;
+            }
+            const flatEngines = await recognizeZoneWithBothEngines(strip);
+            zoneTexts.push(flatEngines.paddle.text, flatEngines.tesseract.text);
+            const flatPaddleNums = extractNumberCandidates(flatEngines.paddle.text);
+            const flatTessNums = extractNumberCandidates(flatEngines.tesseract.text);
+            const flatNumber = mergeNumberField(flatReader, flatPaddleNums[0] ?? null, flatTessNums[0] ?? null, {
+              primary: 'digit-reader-paddle',
+              dobPrefix: flatReader?.dobPrefix ?? null
+            });
+            if (flatNumber.value) {
+              number = flatNumber;
+              reader = flatReader;
+              parsed.warnings.push(
+                'Number zone unreadable (tilted photo?) — read from the flattened card strip instead; verify the number against the card.'
+              );
+            }
+          }
+        } catch {
+          // Fallback failed — the field stays empty for manual entry.
+        }
+      }
+      digitEvidence = digitStripReadEvidence(reader);
+      // Ladder (same layer as the standard path's digit ladder): the
+      // template reader can fail in two ways — abstain (no row found)
+      // or find a candidate with one wrong digit (checksum reject, e.g.
+      // WA0013/WA0002). The Tesseract digit ladder reads the bottom
+      // strip of the ORIGINAL photo with a PSM ladder and is the
+      // standard path's rescue for exactly those cases. It runs ONLY
+      // when the zone read AND the flattened fallback both produced no
+      // number; its number enters the merge as ladderNum (structure +
+      // DOB gates inside mergeNumberField, always needsReview).
+      if (!number.value) {
+        try {
+          const ladderStrip = await cropBottomStripOriginal(image);
+          const ladderStrip1x = await cropBottomStripOriginal(image, null);
+          ladderResult = await runDigitLadder(ladderStrip, ladderStrip1x);
+          if (ladderResult?.number) {
+            const ladderNumber = mergeNumberField(reader, paddleNums[0] ?? null, tessNums[0] ?? null, {
+              primary: 'digit-reader-paddle',
+              dobPrefix: reader?.dobPrefix ?? null,
+              ladderNum: ladderResult.number
+            });
+            if (ladderNumber.value) {
+              number = ladderNumber;
+              parsed.warnings.push(
+                'Number read by the digit ladder from the card bottom strip (template reader abstained) — verify the number against the card.'
+              );
+            }
+          }
+        } catch {
+          // Ladder failed — the field stays empty for manual entry.
+        }
+      }
+      if (number.value) {
+        parsed.fields.idNumber = mergedToField(number);
+        const parsedId = parseEgyptianNationalId(number.value);
+        if (parsedId && parsedId.structureOk) parsed.egyptianId = parsedId;
+        parsed.warnings.push(
+          number.source === 'digit-ladder'
+            ? `ID number read by the digit ladder from the card bottom strip (confidence ${number.confidence}) — UNVERIFIED, confirm before approval.` +
+                (reader?.dobMismatch
+                  ? ' DOB box DISAGREES with the number — verify the number against the card.'
+                  : reader?.dobPrefix
+                    ? ' DOB cross-check matched.'
+                    : ' DOB box unreadable — no cross-check.')
+            : `ID number read from the marked number region (template digit reader v9` +
+                (reader ? `, mean MSE ${reader.meanMse.toFixed(3)}, agree ${reader.agree}/14, confidence ${number.confidence}` : '') +
+                `) — UNVERIFIED, confirm before approval.` +
+                (reader?.dobMismatch
+                  ? ' DOB box DISAGREES with the number — verify the number against the card.'
+                  : reader?.dobPrefix
+                    ? ' DOB cross-check matched.'
+                    : ' DOB box unreadable — no cross-check.')
+        );
+      } else {
+        parsed.warnings.push(
+          `Template digit reader abstained on the marked number region (${reader?.gateReason ?? 'no result'}) — type the number manually.`
+        );
+      }
+    }
+  } else if (zones.husbandName) {
+    const crop = await cropZone(work, zones.husbandName);
+    const { paddle, tesseract } = await recognizeZoneWithBothEngines(crop);
+    zoneTexts.push(paddle.text, tesseract.text);
+    const merged = mergeBackMaritalFields(paddle.text, tesseract.text);
+    if (merged.husbandName.value) {
+      parsed.fields.husbandName = mergedToField(merged.husbandName);
+    } else {
+      parsed.warnings.push('Husband-name region read empty — type the name manually.');
+    }
+  }
+
+  parsed.rawText = zoneTexts.filter(Boolean).join('\n');
+  const confs = [
+    parsed.fields.fullName.confidence,
+    parsed.fields.idNumber.confidence,
+    parsed.fields.husbandName?.confidence ?? 0
+  ].filter((c) => c > 0);
+  parsed.overallConfidence = confs.length > 0 ? Math.round(confs.reduce((a, b) => a + b, 0) / confs.length) : 0;
+  parsed.warnings.unshift(
+    'Read from the regions you marked by hand — compare the values against the card itself before approving.'
+  );
+  parsed.processingMs = Date.now() - started;
+  // Diagnostics (honest subset): no whole-page pass ran, so there is no
+  // first-pass text or preprocessing race to report; the stats describe
+  // the image the zones were actually read from.
+  let workMeta = { width: 0, height: 0, mean: 0, stddev: 0 };
+  try {
+    const meta = await sharp(work).metadata();
+    const stats = await sharp(work).stats();
+    const means = stats.channels.map((c) => c.mean);
+    const stds = stats.channels.map((c) => c.stdev);
+    workMeta = {
+      width: meta.width || 0,
+      height: meta.height || 0,
+      mean: means.length ? means.reduce((a, b) => a + b, 0) / means.length : 0,
+      stddev: stds.length ? stds.reduce((a, b) => a + b, 0) / stds.length : 0
+    };
+  } catch {
+    // Diagnostics stay zeroed; the scan itself already succeeded.
+  }
+  const fieldsFilled = [
+    parsed.fields.fullName,
+    parsed.fields.fullNameAr,
+    parsed.fields.idNumber,
+    parsed.fields.husbandName
+  ].filter((f) => f?.value).length;
+  parsed.diagnostics = {
+    version: APP_VERSION,
+    langPathSource: 'bundled',
+    langPath: null,
+    langFiles: [],
+    preprocessed: {
+      width: workMeta.width,
+      height: workMeta.height,
+      mean: workMeta.mean,
+      stddev: workMeta.stddev,
+      angleCorrected: 0,
+      steps: ['user-zones']
+    },
+    firstPassChars: 0,
+    retry: 'none',
+    retryChars: null,
+    retryVariants: [],
+    retryWinner: 'first',
+    cardDetect: { applied: false, quads: 0, quadAreaFrac: null, multiCard: false },
+    cropped: true,
+    mrzBandMethod: null,
+    digitStrip: digitEvidence
+      ? {
+          source: 'flattened',
+          flat: digitEvidence,
+          unwarped: null,
+          ladder: digitLadderEvidence(ladderResult),
+          lazy: lazyNidEvidence(null)
+        }
+      : undefined,
+    preprocessedBlank: workMeta.mean > 250 && workMeta.stddev < 5,
+    rawTextLen: (parsed.rawText || '').length,
+    fieldsFilled,
+    overallConfidence: parsed.overallConfidence,
+    processingMs: parsed.processingMs
+  };
+  console.log(
+    `[ocr] scan done ${parsed.processingMs}ms version=${APP_VERSION} template=${template} zones ` +
+      `name=${zones.name ? 'y' : 'n'} number=${zones.number ? 'y' : 'n'} husband=${zones.husbandName ? 'y' : 'n'} ` +
+      `fields=${fieldsFilled} conf=${parsed.overallConfidence}`
+  );
+  return parsed;
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
@@ -2204,6 +2701,22 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     sharpness = await imageSharpnessScore(original);
   } catch {
     sharpness = null;
+  }
+
+  // Manual-zones mode (zones track, 2026-12-06): the receptionist drew
+  // the name + number boxes (or the husband-name box on the back) — read
+  // ONLY those regions. Returns early; the standard pipeline below
+  // (card detection, preprocessing race, whole-page, union, ladder,
+  // lazy) never runs for a zones scan.
+  if (opts.zones) {
+    return runUserZonesOcr(original, {
+      zones: opts.zones,
+      templateId: opts.templateId,
+      side: opts.side,
+      documentType: opts.documentType,
+      mode,
+      engine: resolveOcrEngine(opts)
+    });
   }
 
   // Structural fix 2026-12-04 (real-20 test): the zones were measured

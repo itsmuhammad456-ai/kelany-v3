@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { UtensilsCrossed, Shirt, Compass, ShoppingCart, Search, Archive, X, Plus, Check, Clock, Receipt, RotateCcw, Trash2 } from 'lucide-react';
-import type { HotelProperty, Lang } from '../types';
+import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { policyFromSettings, SENSITIVE_BUTTONS_OFF, showSensitiveButton, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 
@@ -109,6 +110,14 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const [kanbanPages, setKanbanPages] = useState<Record<string, number>>({});
   const [priceModal, setPriceModal] = useState<null | { mode: 'ADD' } | { mode: 'EDIT'; service: LaundryService }>(null);
   const [priceDelete, setPriceDelete] = useState<null | LaundryService>(null);
+  // Sensitive-button policy (GAP §8, item 8) — the price-list service
+  // delete button shows only when its switch is ON *and* the user
+  // holds laundry.operate. Defaults to ALL OFF while settings load.
+  // NOTE: v3 has no laundry-ORDER delete — orders are never deleted
+  // (they move to the archive); the service delete is the laundry
+  // delete surface that exists, so the switch gates it.
+  const [policy, setPolicy] = useState<SensitiveButtonPolicy>(SENSITIVE_BUTTONS_OFF);
+  const [canDeleteLaundry, setCanDeleteLaundry] = useState(false);
   const [priceNameAr, setPriceNameAr] = useState('');
   const [priceNameEn, setPriceNameEn] = useState('');
   const [priceValue, setPriceValue] = useState('');
@@ -133,14 +142,18 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const [incidentNotes, setIncidentNotes] = useState('');
 
   const load = async () => {
-    const [s, o, b] = await Promise.all([
+    const [s, o, b, meRes, setRes] = await Promise.all([
       apiFetch<{ services: LaundryService[] }>('/api/laundry/services'),
       apiFetch<{ orders: LaundryOrder[] }>('/api/laundry/orders'),
-      apiFetch<{ bookings: typeof bookings }>('/api/reservations/bookings').catch(() => ({ bookings: [] }))
+      apiFetch<{ bookings: typeof bookings }>('/api/reservations/bookings').catch(() => ({ bookings: [] })),
+      apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession })),
+      apiFetch<{ settings: Record<string, string> }>('/api/settings').catch(() => ({ settings: {} as Record<string, string> }))
     ]);
     setServices(s.services);
     setOrders(o.orders);
     setBookings(b.bookings || []);
+    setPolicy(policyFromSettings(setRes.settings));
+    setCanDeleteLaundry(Boolean(meRes.user?.permissions?.includes('laundry.operate')));
     if (s.services[0]) setNewRows((rows) => rows.map((r) => (r.serviceId === 0 ? { ...r, serviceId: s.services[0].id } : r)));
     if (b.bookings?.[0] && !newBookingId) setNewBookingId(b.bookings[0].id);
   };
@@ -607,14 +620,18 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
                   <td className="p-2.5 text-center">{s.orders_count ?? 0} {ar ? 'طلب' : 'orders'}</td>
                   <td className="p-2.5 text-center whitespace-nowrap">
                     <button onClick={() => openPriceEdit(s)} className="px-2 py-1 rounded-lg border font-bold">{ar ? 'تعديل' : 'Edit'}</button>{' '}
-                    <button
-                      onClick={() => setPriceDelete(s)}
-                      disabled={(s.orders_count ?? 0) > 0}
-                      title={(s.orders_count ?? 0) > 0 ? (ar ? 'خدمة مستخدمة في طلبات — لا يمكن حذفها' : 'Used in orders — cannot be deleted') : ''}
-                      className="px-2 py-1 rounded-lg border font-bold text-red-600 disabled:opacity-40"
-                    >
-                      {ar ? 'حذف' : 'Delete'}
-                    </button>
+                    {/* Laundry delete (GAP §8, item 8): hidden unless its
+                        switch is ON and the user holds laundry.operate. */}
+                    {showSensitiveButton(policy.showLaundryDelete, canDeleteLaundry) && (
+                      <button
+                        onClick={() => setPriceDelete(s)}
+                        disabled={(s.orders_count ?? 0) > 0}
+                        title={(s.orders_count ?? 0) > 0 ? (ar ? 'خدمة مستخدمة في طلبات — لا يمكن حذفها' : 'Used in orders — cannot be deleted') : ''}
+                        className="px-2 py-1 rounded-lg border font-bold text-red-600 disabled:opacity-40"
+                      >
+                        {ar ? 'حذف' : 'Delete'}
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}

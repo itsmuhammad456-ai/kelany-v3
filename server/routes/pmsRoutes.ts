@@ -63,7 +63,7 @@ import {
 import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
-import { runDocumentOcr, OcrEngineError } from '../services/ocrService.ts';
+import { runDocumentOcr, validateUserZones, OcrEngineError, type UserZones } from '../services/ocrService.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
@@ -1176,7 +1176,15 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
   const guests = db
     .prepare(
       `SELECT g.*,
-              (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays
+              (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
+              -- Program item 11 (GAP §11): identity-document status, from the
+              -- OCR documents actually on file — same rule as
+              -- computeGuestDocStatus in src/lib/guestDocStatus.ts. A pending
+              -- scan always wins; a rejected-only guest has no document.
+              (SELECT CASE
+                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
+                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
+                 ELSE 'NO_DOC' END) AS doc_status
        FROM guests g
        WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
          AND (? = '' OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.id_number LIKE ? OR g.phone LIKE ? OR g.email LIKE ?)
@@ -1184,6 +1192,47 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
     )
     .all(pid, q, like, like, like, like, like);
   res.json({ guests });
+});
+
+// Program item 11 (GAP §11): pending OCR drafts ("مسودات معلقة") for the
+// guests directory. Read-only; no PII beyond the guest name (already
+// visible in the directory) and the scan metadata the receptionist needs
+// to find the draft. The counter the frontend shows is `total` — counted
+// by the same query that returns the rows, so the two can never drift.
+// Rows are oldest-first: the review queue. Unlinked scans (guest_id NULL)
+// are included — a draft not yet attached to a guest is still pending.
+// No LIMIT on the count; the list itself is capped at 100 rows.
+pmsRouter.get('/guests/pending-documents', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const rows = db
+    .prepare(
+      `SELECT o.id, o.document_type, o.overall_confidence, o.status, o.created_at,
+              o.guest_id, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name,
+              u.full_name AS scanned_by_name
+       FROM ocr_documents o
+       LEFT JOIN guests g ON g.id = o.guest_id
+       JOIN users u ON u.id = o.scanned_by
+       WHERE o.property_id = ? AND o.status = 'PENDING_REVIEW'
+       ORDER BY o.created_at ASC, o.id ASC LIMIT 100`
+    )
+    .all(pid) as Array<Record<string, unknown>>;
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS c FROM ocr_documents WHERE property_id = ? AND status = 'PENDING_REVIEW'`)
+    .get(pid) as { c: number };
+  res.json({
+    total: totalRow.c,
+    documents: rows.map((d) => ({
+      id: d.id,
+      document_type: d.document_type,
+      overall_confidence: d.overall_confidence,
+      status: d.status,
+      created_at: d.created_at,
+      guest_id: d.guest_id,
+      guest_name: (d.guest_name_ar as string) || (d.guest_name as string) || null,
+      scanned_by_name: d.scanned_by_name,
+    })),
+  });
 });
 
 pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
@@ -1449,8 +1498,29 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     }
   }
 
-  // No rawTextOverride test hook here (removed WP-1): the parser is unit
-  // tested directly in tests/mrz.test.ts / tests/egyptian-id.test.ts.
+  // Manual zones (zones track, 2026-12-06): the client sends the boxes
+  // the receptionist drew on the photo (`zones` JSON: {name, number,
+  // husbandName} in relative 0–1 coords). Validated before any engine
+  // runs — a bad zones payload is a 400, never a scan.
+  let zones: UserZones | undefined;
+  const rawZones = req.body?.zones;
+  if (typeof rawZones === 'string' && rawZones.trim()) {
+    try {
+      const parsedZones = JSON.parse(rawZones) as unknown;
+      const zoneErr = validateUserZones(parsedZones);
+      if (zoneErr) {
+        res.status(400).json({ error: 'INVALID_ZONES', message: zoneErr });
+        return;
+      }
+      zones = parsedZones as UserZones;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        res.status(400).json({ error: 'INVALID_ZONES', message: 'zones: could not parse the region coordinates' });
+        return;
+      }
+      throw err;
+    }
+  }
   // Engine failure is honest: 502, no DB row, uploaded file deleted.
   // The modal sends `documentSide` and `templateId` (not `side`) — read
   // those, with `side` as a fallback for older clients.
@@ -1473,7 +1543,10 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       // Crop-first mode: the client cropped the card (rectangular crop
       // or perspective warp) or sent a pre-cropped image — the stored
       // file IS the card, so card detection is skipped server-side.
-      cropped: req.body?.cropped === 'true' || req.body?.cropped === '1' || perspectiveApplied,
+      // Manual zones also skip detection (the zones are relative to the
+      // uploaded image itself).
+      cropped: req.body?.cropped === 'true' || req.body?.cropped === '1' || perspectiveApplied || Boolean(zones),
+      zones,
       engine: engineSetting === 'paddle' ? 'paddle' : 'tesseract'
     });
   } catch (err) {
@@ -1524,12 +1597,14 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       // extracted_json stores the fields map PLUS the template blocks
       // (marriage / idBack) so a re-opened document still knows its
       // template. OcrPage.openReview reads both the old flat-fields
-      // shape and this shape.
+      // shape and this shape. Manual zones are stored too, so a
+      // re-opened zones document still shows the drawn regions.
       JSON.stringify({
         fields: extraction.fields,
         template: extraction.template,
         ...(extraction.marriage ? { marriage: extraction.marriage } : {}),
-        ...(extraction.idBack ? { idBack: extraction.idBack } : {})
+        ...(extraction.idBack ? { idBack: extraction.idBack } : {}),
+        ...(extraction.zones ? { zones: extraction.zones } : {})
       }),
       JSON.stringify({
         fullName: extraction.fields.fullName.confidence,

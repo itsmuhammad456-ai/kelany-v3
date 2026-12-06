@@ -7,6 +7,7 @@ import {
 import type { Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 
 /* ------------------------------------------------------------------ */
 /* Types — §3 contract (live in this file; src/types.ts untouched)     */
@@ -166,6 +167,14 @@ export interface ApprovalDetailModalProps {
   initialDecision?: 'APPROVED' | 'REJECTED';
   canDecide: boolean;
   sodOn: boolean;
+  /**
+   * Sensitive-button policy (GAP §8, item 8) — passed by ApprovalsPage
+   * from GET /api/settings. Defaults to ALL OFF: while the policy is
+   * loading, the void/correct buttons stay hidden. The switches are a
+   * display layer only — the reverse/correct endpoints still enforce
+   * manager-only + SoD + audit server-side.
+   */
+  policy?: SensitiveButtonPolicy;
   onClose: () => void;
   onDecided: (decision: 'APPROVED' | 'REJECTED', requestNumber: string) => void;
   onChanged: () => void;
@@ -327,7 +336,7 @@ function Pager({ page, pages, onPage }: { page: number; pages: number; onPage: (
 /* Below lg the columns stack and the body may scroll (small screens). */
 /* ------------------------------------------------------------------ */
 export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
-  lang, user, currency, row, initialDecision, canDecide, sodOn, onClose, onDecided, onChanged
+  lang, user, currency, row, initialDecision, canDecide, sodOn, policy = SENSITIVE_BUTTONS_OFF, onClose, onDecided, onChanged
 }) => {
   const ar = lang === 'ar';
   const cur = row.currency || currency;
@@ -600,7 +609,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                           {det.payment.fx_at && <div>{ar ? 'وقت السعر:' : 'Rate time:'} {fmtDateTime(det.payment.fx_at)}</div>}
                         </div>
                       )}
-                      {isManager && (
+                      {isManager && policy.showCorrectPaymentMethod && (
                         <div className="pt-1">
                           <button type="button" onClick={() => { setCorrectMethod(currentMethod); setCorrectErr(''); setCorrectOpen(true); }} className="px-3 py-1.5 rounded-lg border border-sky-300 dark:border-sky-800 text-sky-700 dark:text-sky-300 font-bold flex items-center gap-1">
                             <ArrowLeftRight className="w-3.5 h-3.5" /> {ar ? 'تصحيح طريقة الدفع' : 'Correct payment method'}
@@ -992,7 +1001,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                   {!isPending && (
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-slate-500 font-semibold">{ar ? 'هذا الطلب محسوم — العرض للقراءة فقط.' : 'This request is decided — read-only view.'}</span>
-                      {canReverse && (
+                      {canReverse && policy.showVoid && (
                         <button type="button" onClick={() => { setReverseErr(''); setReverseOpen(true); }} className="px-3 py-1.5 rounded-lg border border-violet-300 dark:border-violet-800 text-violet-700 dark:text-violet-300 font-bold flex items-center gap-1">
                           <RotateCcw className="w-3.5 h-3.5" /> {ar ? 'عكس المعاملة' : 'Reverse transaction'}
                         </button>

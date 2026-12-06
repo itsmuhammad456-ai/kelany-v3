@@ -183,7 +183,9 @@ export const EGY_ID_BACK_ZONE_MAP = EGY_ID_BACK_ZONES;
  * resized to width 1600 like the other OCR crops). Same sharp pattern
  * as cropMrzBand / cropIdStripBand.
  */
-export async function cropZone(input: Buffer, zone: CardZone): Promise<Buffer> {
+/** Crop a relative zone (geometry only — `notes` is documentation, not
+ * used here, so user-drawn zones pass their plain {x,y,width,height}). */
+export async function cropZone(input: Buffer, zone: { x: number; y: number; width: number; height: number }): Promise<Buffer> {
   const meta = await sharp(input).metadata();
   const w = meta.width || 0;
   const h = meta.height || 0;

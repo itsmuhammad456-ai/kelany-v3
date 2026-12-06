@@ -142,6 +142,26 @@ export function relativeToAbsolute(pts: WarpPoint[], imgW: number, imgH: number)
 }
 
 /**
+ * Default perspective corners: the four corners of the WHOLE photo
+ * (crop-fix track, 2026-12-06). Same reasoning as the rectangle
+ * crop's full-frame default: the old inset quad (0.18/0.15–0.82/0.85)
+ * sat far inside a frame-filling card, so the receptionist had to drag
+ * all four dots outward before the warp covered the card — and an
+ * unnoticed inset quad warps a clipped card. The full-image quad
+ * cannot clip anything; when the card is small inside a big background
+ * the dots are dragged inward onto its corners.
+ * Order: [top-left, top-right, bottom-right, bottom-left].
+ */
+export function defaultPerspectiveCorners(): WarpPoint[] {
+  return [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 }
+  ];
+}
+
+/**
  * Inverse-map warp: for each destination pixel, sample the source with
  * bilinear interpolation. `src` is RGB (3 bytes/px, row-major). Pixels
  * mapping outside the source are filled with `fill` (white — the OCR

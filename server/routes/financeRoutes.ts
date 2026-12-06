@@ -50,6 +50,7 @@ import {
   type ContainerRow
 } from '../services/cashContainerService.ts';
 import { getEnabledPaymentMethods } from '../services/settingsService.ts';
+import { getOwnerOverview } from '../services/ownerTasksService.ts';
 import {
   convertAmount,
   convertAmountToCurrency,
@@ -1866,6 +1867,15 @@ financeRouter.get('/accounting/department-pnl', requireAuth, requirePermission('
 financeRouter.get('/accounting/cash-drift', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(getCashDrift(db, req.user!.propertyId));
+});
+
+// Item 10 (GAP §10) — owner view: liquidity distribution + financial
+// tasks. One read-only endpoint over data that already exists; the
+// numbers come from the same portion/drift source as the Cash page,
+// so they cannot disagree with it.
+financeRouter.get('/accounting/owner-tasks', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(getOwnerOverview(db, req.user!.propertyId, req.user!));
 });
 
 // P1-13: GL integrity — orphan journal headers (zero lines).
