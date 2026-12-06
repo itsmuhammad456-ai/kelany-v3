@@ -1090,10 +1090,47 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
 
 authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'), (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
+  // Audit log filters (program item 19, GAP §19): entity type + action
+  // dropdowns (values actually present in this property's log), free-text
+  // search, numbered pagination — all server-side. The audit logic and
+  // permissions themselves are unchanged.
+  const entityType = req.query.entity_type ? String(req.query.entity_type) : '';
+  const action = req.query.action ? String(req.query.action) : '';
+  const q = req.query.q ? String(req.query.q).trim() : '';
+  const pageSizeRaw = Number(req.query.pageSize || 30);
+  const pageSize = Math.min(Math.max(Number.isFinite(pageSizeRaw) ? pageSizeRaw : 30, 1), 100);
+  const pageRaw = Number(req.query.page || 1);
+  const page = Math.max(Number.isFinite(pageRaw) ? pageRaw : 1, 1);
+  const offset = (page - 1) * pageSize;
+
+  const where = ['property_id = ?'];
+  const params: (string | number)[] = [pid];
+  if (entityType) { where.push('entity_type = ?'); params.push(entityType); }
+  if (action) { where.push('action = ?'); params.push(action); }
+  if (q) {
+    // Escape LIKE wildcards so a search for '100%' does not match '1000'.
+    const escaped = q.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const like = `%${escaped}%`;
+    where.push(`(username LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR entity_type LIKE ? ESCAPE '\\' OR entity_id LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\')`);
+    params.push(like, like, like, like, like);
+  }
+  const whereSql = where.join(' AND ');
+
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE ${whereSql}`)
+    .get(...params) as { cnt: number };
+  const total = Number(totalRow?.cnt || 0);
   const logs = db
-    .prepare('SELECT * FROM audit_logs WHERE property_id = ? ORDER BY id DESC LIMIT 200')
-    .all(req.user!.propertyId);
-  res.json({ logs });
+    .prepare(`SELECT * FROM audit_logs WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, offset);
+  const entityTypes = (
+    db.prepare('SELECT DISTINCT entity_type AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
+  ).map((r) => r.v);
+  const actions = (
+    db.prepare('SELECT DISTINCT action AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
+  ).map((r) => r.v);
+  res.json({ logs, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)), entityTypes, actions });
 });
 
 authRouter.get('/admin/backups', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
