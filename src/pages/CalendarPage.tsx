@@ -6,6 +6,10 @@ import {
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import {
+  WEEKLY_STATE_META, applyRoomFilters, buildWeeklyWeek, computeWeeklyCell,
+  countWeekMovements, weekStartISO,
+} from '../lib/weeklyCalendar';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 interface CalRoom {
@@ -106,6 +110,146 @@ const ROOM_STATUS_AR: Record<string, string> = {
 const COL_WIDTH = 56; // pixels per day column
 const ROW_HEIGHT = 44; // pixels per room row
 
+// ─── Weekly color grid (program item 9, GAP §9) ──────────────────────────
+// 7 days × rooms, one cell per room-day colored by arrival / departure /
+// handover / staying / booked (+ turnover split + channel block). Columns
+// are flex-1, so the grid always fits the width — no horizontal scrolling.
+// Clicking a colored cell opens the SAME stay/block detail panel the Gantt
+// view uses below (no flow is rebuilt); free cells do nothing.
+const WEEKLY_ROW_HEIGHT = 46;
+const WeeklyColorGrid: React.FC<{
+  lang: Lang;
+  rooms: CalRoom[];
+  stays: CalStay[];
+  channelBlocks: CalBlock[];
+  dates: string[];
+  today: string;
+  loading: boolean;
+  movements: Record<string, { arrivals: number; departures: number }>;
+  onSelectStay: (stay: CalStay) => void;
+  onSelectBlock: (block: CalBlock) => void;
+}> = ({ lang, rooms, stays, channelBlocks, dates, today, loading, movements, onSelectStay, onSelectBlock }) => {
+  const ar = lang === 'ar';
+
+  const renderCell = (room: CalRoom, day: string) => {
+    const cell = computeWeeklyCell(room.id, day, stays, channelBlocks);
+    const isToday = day === today;
+    const wrap = `flex-1 min-w-0 border-e border-slate-100 dark:border-slate-800 p-0.5 ${isToday ? 'bg-blue-50/50 dark:bg-blue-900/10' : ''}`;
+    if (cell.state === 'free') {
+      return <div key={day} className={wrap} title={ar ? 'متاحة' : 'Free'} />;
+    }
+    if (cell.state === 'blocked' && cell.block) {
+      const block = cell.block;
+      return (
+        <div key={day} className={wrap}>
+          <button
+            className="w-full h-full rounded-md overflow-hidden cursor-pointer text-start bg-slate-400 hover:bg-slate-500 text-white"
+            style={{ backgroundImage: 'repeating-linear-gradient(45deg, rgba(255,255,255,0.25) 0 6px, transparent 6px 12px)' }}
+            title={`${block.channel_name_ar} — ${block.start_date} → ${block.end_date}`}
+            onClick={() => onSelectBlock(block)}
+          >
+            <div className="px-1.5 py-1 h-full flex flex-col justify-center leading-tight">
+              <div className="font-bold truncate text-[11px]">{ar ? 'محظور' : 'Blocked'}</div>
+              <div className="opacity-80 truncate text-[10px]">{block.channel_name_ar}</div>
+            </div>
+          </button>
+        </div>
+      );
+    }
+    if (cell.state === 'turnover' && cell.stay && cell.secondStay) {
+      const dep = cell.secondStay, arr = cell.stay;
+      const tip = (s: CalStay) => `${ar ? (s.full_name_ar || s.full_name) : s.full_name} — ${s.booking_number} (${s.check_in_date} → ${s.check_out_date})`;
+      return (
+        <div key={day} className={wrap}>
+          <div className="w-full h-full rounded-md overflow-hidden flex flex-col text-white">
+            <button className="flex-1 min-h-0 bg-orange-500 hover:bg-orange-600 text-start px-1.5 flex items-center overflow-hidden"
+              title={tip(dep)} onClick={() => onSelectStay(dep)}>
+              <span className="truncate text-[11px]"><span className="font-semibold">{ar ? (dep.full_name_ar || dep.full_name) : dep.full_name}</span> • {ar ? 'مغادرة' : 'out'}</span>
+            </button>
+            <button className="flex-1 min-h-0 bg-teal-500 hover:bg-teal-600 text-start px-1.5 flex items-center overflow-hidden"
+              title={tip(arr)} onClick={() => onSelectStay(arr)}>
+              <span className="truncate text-[11px]"><span className="font-semibold">{ar ? (arr.full_name_ar || arr.full_name) : arr.full_name}</span> • {ar ? 'وصول' : 'in'}</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+    const stay = cell.stay!;
+    const meta = WEEKLY_STATE_META[cell.state];
+    return (
+      <div key={day} className={wrap}>
+        <button
+          className={`w-full h-full rounded-md overflow-hidden cursor-pointer text-start ${meta.cellClass}`}
+          title={`${ar ? (stay.full_name_ar || stay.full_name) : stay.full_name} — ${stay.booking_number} (${stay.check_in_date} → ${stay.check_out_date})`}
+          onClick={() => onSelectStay(stay)}
+        >
+          <div className="px-1.5 py-1 h-full flex flex-col justify-center leading-tight">
+            <div className="font-semibold truncate text-[11px]">{ar ? (stay.full_name_ar || stay.full_name) : stay.full_name}</div>
+            <div className="opacity-90 truncate text-[10px]">{ar ? meta.ar : meta.en} • {stay.booking_number}</div>
+          </div>
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex-1 overflow-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 min-h-0">
+      {/* Sticky header row: 7 equal flex-1 day columns — fits any width */}
+      <div className="sticky top-0 z-20 flex bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
+        <div className="flex-shrink-0 w-28 px-2 py-1.5 text-xs font-semibold text-slate-500">
+          {ar ? 'الغرفة' : 'Room'}
+        </div>
+        <div className="flex flex-1 min-w-0">
+          {dates.map(d => {
+            const m = movements[d] || { arrivals: 0, departures: 0 };
+            return (
+              <div key={d}
+                className={`flex-1 min-w-0 text-center py-1.5 border-e border-slate-200 dark:border-slate-700 text-xs ${d === today ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 font-bold' : 'text-slate-500'}`}>
+                <div className="font-medium truncate">{fmtDay(d, lang)} {fmtDayNum(d)}</div>
+                <div className="text-[10px] truncate">
+                  {m.arrivals === 0 && m.departures === 0
+                    ? '—'
+                    : `${ar ? `وصول ${m.arrivals} · مغادرة ${m.departures}` : `${m.arrivals} in · ${m.departures} out`}`}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Body */}
+      {loading && rooms.length === 0 ? (
+        <div className="flex items-center justify-center py-20 text-slate-400">
+          <RefreshCw size={24} className="animate-spin me-2" /> {ar ? 'جاري التحميل…' : 'Loading…'}
+        </div>
+      ) : rooms.length === 0 ? (
+        <div className="flex items-center justify-center py-20 text-slate-400 flex-col gap-3">
+          <Building2 size={36} className="opacity-30" />
+          {ar ? 'لا توجد غرف مطابقة للفلاتر' : 'No rooms match filters'}
+        </div>
+      ) : (
+        <div className="relative">
+          {rooms.map(room => (
+            <div key={room.id}
+              className={`flex border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors ${room.suite_id ? 'border-s-4 border-s-violet-400' : ''}`}
+              style={{ height: WEEKLY_ROW_HEIGHT }}>
+              <div className="flex-shrink-0 w-28 px-2 flex flex-col justify-center bg-white dark:bg-slate-900 border-e border-slate-100 dark:border-slate-800">
+                <div className="font-mono font-bold text-sm truncate">{room.room_number}{room.suite_id && <span className="ms-1 text-[10px] text-violet-600 font-bold">◆ {ar ? 'سويت' : 'Suite'}</span>}</div>
+                <div className={`text-xs px-1.5 py-0.5 rounded-full inline-block mt-0.5 w-fit ${ROOM_STATUS_COLORS[room.status]}`}>
+                  {ROOM_STATUS_AR[room.status] || room.status}
+                </div>
+              </div>
+              <div className="flex flex-1 min-w-0" style={{ height: WEEKLY_ROW_HEIGHT }}>
+                {dates.map(d => renderCell(room, d))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ─── Main Component ──────────────────────────────────────────────────────────
 export const CalendarPage: React.FC<{
   lang: Lang;
@@ -117,8 +261,10 @@ export const CalendarPage: React.FC<{
   const cur = property?.currency || 'EGP';
 
   // View state
-  const [viewMode, setViewMode] = useState<'week' | 'twoweeks' | 'month'>('week');
+  const [viewMode, setViewMode] = useState<'week' | 'twoweeks' | 'month' | 'colorweek'>('week');
   const [anchorDate, setAnchorDate] = useState(() => addDays(todayISO(), -1));
+  // Weekly color view (item 9): the week always starts Saturday.
+  const [weekAnchor, setWeekAnchor] = useState(() => weekStartISO(todayISO()));
   const [colWidth, setColWidth] = useState(COL_WIDTH);
   // Date-range picker: pick a start day and a length (7 / 10 / 30 days) —
   // the view starts on the chosen day and spans the chosen length.
@@ -136,6 +282,7 @@ export const CalendarPage: React.FC<{
   // Filters
   const [search, setSearch] = useState('');
   const [filterBuilding, setFilterBuilding] = useState('');
+  const [filterFloor, setFilterFloor] = useState('');
   const [filterType, setFilterType] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
 
@@ -149,8 +296,12 @@ export const CalendarPage: React.FC<{
   const [dragPreview, setDragPreview] = useState<{ stayId: number; newIn: string; newOut: string; newRoomId: number } | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
 
-  const daysCount = customDays ?? (viewMode === 'week' ? 10 : viewMode === 'twoweeks' ? 14 : 30);
-  const dates = useMemo(() => Array.from({ length: daysCount }, (_, i) => addDays(anchorDate, i)), [anchorDate, daysCount]);
+  const weekDates = useMemo(() => buildWeeklyWeek(weekAnchor), [weekAnchor]);
+  const daysCount = viewMode === 'colorweek' ? 7 : (customDays ?? (viewMode === 'week' ? 10 : viewMode === 'twoweeks' ? 14 : 30));
+  const dates = useMemo(
+    () => (viewMode === 'colorweek' ? weekDates : Array.from({ length: daysCount }, (_, i) => addDays(anchorDate, i))),
+    [anchorDate, daysCount, viewMode, weekDates],
+  );
   const today = todayISO();
 
   // ── Load calendar data ─────────────────────────────────────────────────────
@@ -167,24 +318,19 @@ export const CalendarPage: React.FC<{
       setStays(data.stays || []);
       setChannelBlocks(data.channelBlocks || []);
     } catch { /* ignore */ } finally { setLoading(false); }
-  }, [anchorDate, viewMode, customDays]);
+  }, [anchorDate, viewMode, customDays, weekAnchor]);
 
-  useEffect(() => { load(); }, [anchorDate, viewMode, customDays, refreshSignal]);
+  useEffect(() => { load(); }, [anchorDate, viewMode, customDays, weekAnchor, refreshSignal]);
 
   // ── Derived / filtered data ────────────────────────────────────────────────
   const buildings = useMemo(() => [...new Set(rooms.map(r => r.building_name_ar))], [rooms]);
+  const floors    = useMemo(() => [...new Set(rooms.map(r => r.floor_name_ar))], [rooms]);
   const types     = useMemo(() => [...new Set(rooms.map(r => r.room_type_name_ar))], [rooms]);
 
-  const filteredRooms = useMemo(() => rooms.filter(r => {
-    if (filterBuilding && r.building_name_ar !== filterBuilding) return false;
-    if (filterType     && r.room_type_name_ar !== filterType)    return false;
-    if (filterStatus   && r.status !== filterStatus)             return false;
-    if (search) {
-      const q = search.toLowerCase();
-      if (!r.room_number.toLowerCase().includes(q) && !r.room_type_name_ar.includes(q)) return false;
-    }
-    return true;
-  }), [rooms, filterBuilding, filterType, filterStatus, search]);
+  // Shared by the Gantt and weekly views (src/lib/weeklyCalendar).
+  const filteredRooms = useMemo(() => applyRoomFilters(rooms, {
+    building: filterBuilding, floor: filterFloor, type: filterType, status: filterStatus, search,
+  }), [rooms, filterBuilding, filterFloor, filterType, filterStatus, search]);
 
   // ── Suite grouping: a suite's rooms sit consecutively under one suite
   // header row, so a suite is never scattered across the calendar. Each
@@ -222,11 +368,12 @@ export const CalendarPage: React.FC<{
   }, [displayRows]);
 
   // ── Navigation ─────────────────────────────────────────────────────────────
-  const goBack = () => setAnchorDate(d => addDays(d, -Math.ceil(daysCount / 2)));
-  const goFwd  = () => setAnchorDate(d => addDays(d, Math.ceil(daysCount / 2)));
-  const goToday = () => { setCustomDays(null); setAnchorDate(addDays(today, -1)); };
+  // In the weekly color view navigation steps a whole week at a time.
+  const goBack = () => { if (viewMode === 'colorweek') setWeekAnchor(d => addDays(d, -7)); else setAnchorDate(d => addDays(d, -Math.ceil(daysCount / 2))); };
+  const goFwd  = () => { if (viewMode === 'colorweek') setWeekAnchor(d => addDays(d, 7)); else setAnchorDate(d => addDays(d, Math.ceil(daysCount / 2))); };
+  const goToday = () => { setCustomDays(null); if (viewMode === 'colorweek') setWeekAnchor(weekStartISO(today)); else setAnchorDate(addDays(today, -1)); };
   const applyRange = (days: number) => { setCustomDays(days); setAnchorDate(rangeStart); };
-  const setView = (v: 'week' | 'twoweeks' | 'month') => { setCustomDays(null); setViewMode(v); };
+  const setView = (v: 'week' | 'twoweeks' | 'month' | 'colorweek') => { setCustomDays(null); setViewMode(v); if (v === 'colorweek') setWeekAnchor(weekStartISO(anchorDate)); };
 
   // ── Position helpers ───────────────────────────────────────────────────────
   const dateToCol = useCallback((dateStr: string): number => {
@@ -371,6 +518,12 @@ export const CalendarPage: React.FC<{
     return { checkedIn, confirmed, total, occ };
   }, [stays, filteredRooms]);
 
+  // Weekly color view: arrivals / departures per day, shown in the day headers.
+  const weekMovements = useMemo(
+    () => (viewMode === 'colorweek' ? countWeekMovements(dates, stays) : {}),
+    [viewMode, dates, stays],
+  );
+
   // ═══════════════════════════════════════════════════════════════════════════
   // RENDER
   // ═══════════════════════════════════════════════════════════════════════════
@@ -410,15 +563,16 @@ export const CalendarPage: React.FC<{
 
         {/* View mode */}
         <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 rounded-lg p-1">
-          {(['week', 'twoweeks', 'month'] as const).map(v => (
+          {(['week', 'twoweeks', 'month', 'colorweek'] as const).map(v => (
             <button key={v} onClick={() => setView(v)}
               className={`px-3 py-1.5 text-xs rounded font-medium transition-colors ${viewMode === v && !customDays ? 'bg-white dark:bg-slate-600 shadow-sm' : ''}`}>
-              {v === 'week' ? (ar ? '10 أيام' : '10d') : v === 'twoweeks' ? (ar ? '14 يوم' : '14d') : (ar ? 'شهر' : 'Month')}
+              {v === 'week' ? (ar ? '10 أيام' : '10d') : v === 'twoweeks' ? (ar ? '14 يوم' : '14d') : v === 'month' ? (ar ? 'شهر' : 'Month') : (ar ? '🎨 أسبوعي ملون' : '🎨 Color week')}
             </button>
           ))}
         </div>
 
-        {/* Date-range picker: pick a start day, then 7 / 10 / 30 days from it */}
+        {/* Date-range picker: pick a start day, then 7 / 10 / 30 days from it — Gantt views only */}
+        {viewMode !== 'colorweek' && (
         <div className="flex items-center gap-1.5 bg-violet-50 dark:bg-violet-900/20 border border-violet-200 dark:border-violet-800 rounded-lg px-2 py-1">
           <span className="text-xs font-semibold text-violet-700 dark:text-violet-300">{ar ? 'من يوم:' : 'From:'}</span>
           <input
@@ -439,12 +593,15 @@ export const CalendarPage: React.FC<{
             </span>
           )}
         </div>
+        )}
 
-        {/* Zoom */}
+        {/* Zoom — Gantt views only */}
+        {viewMode !== 'colorweek' && (
         <div className="flex items-center gap-1">
           <button onClick={() => setColWidth(w => Math.max(32, w - 8))} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700" title="-"><ZoomOut size={15} /></button>
           <button onClick={() => setColWidth(w => Math.min(120, w + 8))} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700" title="+"><ZoomIn size={15} /></button>
         </div>
+        )}
 
         {/* Filters */}
         <div className="relative">
@@ -452,15 +609,19 @@ export const CalendarPage: React.FC<{
           <input value={search} onChange={e => setSearch(e.target.value)} placeholder={ar ? 'بحث...' : 'Search...'}
             className="input ps-7 text-xs py-1.5 w-32" />
         </div>
-        <select value={filterBuilding} onChange={e => setFilterBuilding(e.target.value)} className="input text-xs py-1.5">
+        <select value={filterBuilding} onChange={e => setFilterBuilding(e.target.value)} className="input text-xs py-1.5 w-40">
           <option value="">{ar ? 'المبنى' : 'Building'}</option>
           {buildings.map(b => <option key={b}>{b}</option>)}
         </select>
-        <select value={filterType} onChange={e => setFilterType(e.target.value)} className="input text-xs py-1.5">
+        <select value={filterFloor} onChange={e => setFilterFloor(e.target.value)} className="input text-xs py-1.5 w-40">
+          <option value="">{ar ? 'الطابق' : 'Floor'}</option>
+          {floors.map(f => <option key={f}>{f}</option>)}
+        </select>
+        <select value={filterType} onChange={e => setFilterType(e.target.value)} className="input text-xs py-1.5 w-40">
           <option value="">{ar ? 'نوع الغرفة' : 'Room Type'}</option>
           {types.map(t => <option key={t}>{t}</option>)}
         </select>
-        <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="input text-xs py-1.5">
+        <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="input text-xs py-1.5 w-40">
           <option value="">{ar ? 'الحالة' : 'Status'}</option>
           {Object.entries(ROOM_STATUS_AR).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
@@ -482,7 +643,29 @@ export const CalendarPage: React.FC<{
         </div>
       )}
 
-      {/* Legend */}
+      {/* Legend — weekly colors in the color-week view, Gantt legend otherwise */}
+      {viewMode === 'colorweek' ? (
+        <div className="flex flex-wrap gap-3 text-xs">
+          {(['staying', 'booked', 'arrival', 'departure', 'handover'] as const).map((s) => (
+            <div key={s} className="flex items-center gap-1.5">
+              <div className={`w-3 h-3 rounded-sm ${WEEKLY_STATE_META[s].cellClass.split(' ')[0]}`} />
+              <span className="text-slate-500">{ar ? WEEKLY_STATE_META[s].ar : WEEKLY_STATE_META[s].en}</span>
+            </div>
+          ))}
+          <div className="flex items-center gap-1.5">
+            <div className="w-3 h-3 rounded-sm" style={{ background: 'linear-gradient(to bottom, #f97316 50%, #14b8a6 50%)' }} />
+            <span className="text-slate-500">{ar ? 'مغادرة + وصول (نفس اليوم)' : 'Turnover (same day)'}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className="w-3 h-3 rounded-sm bg-slate-400" style={{ backgroundImage: 'repeating-linear-gradient(45deg, rgba(255,255,255,0.35) 0 6px, transparent 6px 12px)' }} />
+            <span className="text-slate-500">{ar ? 'محظور من القناة' : 'Channel block'}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className="w-3 h-3 rounded-sm bg-blue-200 border border-blue-400 border-dashed" />
+            <span className="text-slate-500">{ar ? 'اليوم' : 'Today'}</span>
+          </div>
+        </div>
+      ) : (
       <div className="flex flex-wrap gap-3 text-xs">
         {Object.entries(STATUS_AR).map(([s, l]) => (
           <div key={s} className="flex items-center gap-1.5">
@@ -507,8 +690,24 @@ export const CalendarPage: React.FC<{
           <span className="text-slate-500">{ar ? 'سويت مشغول جزئياً' : 'Suite partially occupied'}</span>
         </div>
       </div>
+      )}
 
-      {/* ── THE GANTT GRID ────────────────────────────────────────────────── */}
+      {/* ── THE WEEKLY COLOR GRID (item 9) or THE GANTT GRID ─────────────── */}
+      {viewMode === 'colorweek' && (
+        <WeeklyColorGrid
+          lang={lang}
+          rooms={filteredRooms}
+          stays={stays}
+          channelBlocks={channelBlocks}
+          dates={dates}
+          today={today}
+          loading={loading}
+          movements={weekMovements}
+          onSelectStay={setSelectedStay}
+          onSelectBlock={(b) => { setSelectedBlock(b); setSelectedStay(null); }}
+        />
+      )}
+      {viewMode !== 'colorweek' && (
       <div className="flex-1 overflow-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 min-h-0">
         {/* Sticky header row */}
         <div className="sticky top-0 z-20 flex bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
@@ -711,6 +910,7 @@ export const CalendarPage: React.FC<{
           </div>
         )}
       </div>
+      )}
 
       {/* ── SELECTED STAY DETAIL PANEL ────────────────────────────────────── */}
       {selectedStay && (
