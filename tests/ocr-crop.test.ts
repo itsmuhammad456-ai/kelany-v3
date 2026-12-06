@@ -10,6 +10,7 @@ import {
   moveCropRect,
   resizeCropRect,
   computeCropOutputSize,
+  defaultCropRect,
   ID_CARD_RATIO,
   CROP_MIN_SIZE
 } from '../src/lib/ocrCrop.ts';
@@ -79,4 +80,14 @@ test('output size: long side capped at 1600, aspect kept, small crops never upsc
   assert.deepEqual(computeCropOutputSize({ x: 0, y: 0, w: 1000, h: 2000 }), { width: 800, height: 1600 });
   assert.deepEqual(computeCropOutputSize({ x: 0, y: 0, w: 700, h: 440 }), { width: 700, height: 440 });
   assert.deepEqual(computeCropOutputSize({ x: 0, y: 0, w: 1600, h: 1000 }), { width: 1600, height: 1000 });
+});
+
+// Crop-fix track (2026-12-06): the default frame is the WHOLE photo —
+// the old 8% inset clipped the card's own edges on frame-filling photos
+// (photo 21: 1000×631, the inset frame was 840×530 and cut the name's
+// right edge and the number row's margin).
+test('default frame: whole photo, never an inset', () => {
+  assert.deepEqual(defaultCropRect(1000, 631), { x: 0, y: 0, w: 1000, h: 631 });
+  assert.deepEqual(defaultCropRect(1600, 1200), { x: 0, y: 0, w: 1600, h: 1200 });
+  assert.deepEqual(defaultCropRect(640, 480), { x: 0, y: 0, w: 640, h: 480 });
 });
