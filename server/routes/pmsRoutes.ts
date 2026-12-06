@@ -1177,6 +1177,12 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
     .prepare(
       `SELECT g.*,
               (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
+              -- Program item 16 (GAP §16): last visit = latest stay
+              -- check-in; created-by name from the audit field already on
+              -- the guest row (guests.created_by). NULL last_visit means
+              -- the guest has no stays yet — the card shows "—".
+              (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
+              u.full_name AS created_by_name,
               -- Program item 11 (GAP §11): identity-document status, from the
               -- OCR documents actually on file — same rule as
               -- computeGuestDocStatus in src/lib/guestDocStatus.ts. A pending
@@ -1186,6 +1192,7 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
                  WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
                  ELSE 'NO_DOC' END) AS doc_status
        FROM guests g
+       LEFT JOIN users u ON u.id = g.created_by
        WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
          AND (? = '' OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.id_number LIKE ? OR g.phone LIKE ? OR g.email LIKE ?)
        ORDER BY g.id DESC LIMIT 100`
@@ -1239,7 +1246,20 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req
   const db = getDb();
   const pid = req.user!.propertyId;
   const gid = Number(req.params.id);
-  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid);
+  // Program item 16 (GAP §16): same quick fields as the directory list
+  // (visit count, last visit, created-by name) so the guest card shows
+  // them without a second round-trip.
+  const guest = db
+    .prepare(
+      `SELECT g.*,
+              (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
+              (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
+              u.full_name AS created_by_name
+       FROM guests g
+       LEFT JOIN users u ON u.id = g.created_by
+       WHERE g.id = ? AND g.property_id = ?`
+    )
+    .get(gid, pid);
   if (!guest) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
     return;
