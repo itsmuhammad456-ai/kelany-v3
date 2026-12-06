@@ -133,6 +133,12 @@ export interface BoardData {
   baseCurrency: string;
   // Housekeeping summary (migration 029) — blocking arrivals + counts.
   housekeeping?: HousekeepingSummary;
+  // Custody handovers today (program item 18, GAP §18) — the "تسليم"
+  // counter next to arrivals/departures. Same single source as the
+  // custody ledger in the Shifts page (custody_handovers, created
+  // today only). Optional: older responses / cached payloads may not
+  // carry it; the UI treats a missing value as zero handovers.
+  handoversToday?: HandoversTodaySummary;
   // Currencies that could not be converted to base (no stored FX rate)
   // — excluded from the totals, never added 1:1. Optional: older
   // responses / cached payloads may not carry them.
@@ -150,6 +156,33 @@ export interface HandoverRow {
   variance: number;
   outgoing_name: string;
   notes: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Custody handovers today (program item 18, GAP §18) — the "تسليم"  */
+/* counter in the front-desk KPI strip. One row per custody handover  */
+/* created today, from the custody_handovers table (migration 045) —  */
+/* the same single source as the custody ledger in the Shifts page.   */
+/* A handover is an OPERATIONAL custody record, never a money move.   */
+/* ------------------------------------------------------------------ */
+
+export interface CustodyHandoverToday {
+  id: number;
+  shift_number: string;
+  from_user_name: string;
+  to_user_name: string;
+  container_name_ar: string;
+  amount: number;
+  currency: string;
+  status: 'PENDING' | 'COMPLETED';
+  created_at: string;
+}
+
+export interface HandoversTodaySummary {
+  total: number;
+  completed: number;
+  pending: number;
+  handovers: CustodyHandoverToday[];
 }
 
 /* ------------------------------------------------------------------ */

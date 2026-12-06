@@ -71,6 +71,7 @@ import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
+import { listHandoversToday } from '../services/custodyService.ts';
 
 const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
@@ -4482,6 +4483,13 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const totalRooms = roomStats.total || 1;
   const occupancyPct = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
 
+  // Custody handovers today (program item 18, GAP §18): the "تسليم"
+  // counter next to arrivals/departures. Same single source as the
+  // custody ledger in the Shifts page (custody_handovers, via
+  // listHandoversToday) — created today only, completed vs pending
+  // distinguished. No money moves: handovers are operational records.
+  const handoversToday = listHandoversToday(db, pid, today);
+
   res.json({
     today,
     arrivals: withBalance(arrivals),
@@ -4511,6 +4519,9 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     pendingApprovalsCount,
     baseCurrency,
     housekeeping,
+    // Custody handovers today (program item 18, GAP §18) — same single
+    // source as the custody ledger in the Shifts page.
+    handoversToday,
     // Extra fields (not in src/pages/frontdesk/types.ts BoardData):
     // currencies that could not be converted to base because no stored
     // FX rate exists — excluded from the totals, never added 1:1.

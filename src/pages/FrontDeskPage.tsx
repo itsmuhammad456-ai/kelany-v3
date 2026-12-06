@@ -10,6 +10,7 @@ import { ExceptionsPanel } from './frontdesk/ExceptionsPanel';
 import { ExchangeModal } from './frontdesk/ExchangeModal';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
+import { HandoverTodayModal } from './frontdesk/HandoverTodayModal';
 import { CollectionsMonitor } from '../components/reservations/CollectionsMonitor';
 import type { CollectionsToday } from '../lib/collections';
 import { buildNeedsAttention } from '../lib/needsAttention';
@@ -36,6 +37,9 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
   const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
   const [collections, setCollections] = useState<CollectionsToday | null>(null);
   const [listOpen, setListOpen] = useState(false);
+  // Custody handovers today (program item 18, GAP §18): the "تسليم"
+  // counter in the KPI strip opens the list modal below.
+  const [handoverOpen, setHandoverOpen] = useState(false);
   // FD shift (drawer → treasury): compact status line — the envelope
   // replaced the old handover panel after its first verified live
   // receive (plan §7). The shift_handovers table + endpoints stay as
@@ -190,7 +194,14 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
 
       {/* Row 2 — KPIs */}
       <div className="shrink-0">
-        <KpiStrip kpis={board.kpis} baseCurrency={board.baseCurrency} lang={lang} hk={board.housekeeping} />
+        <KpiStrip
+          kpis={board.kpis}
+          baseCurrency={board.baseCurrency}
+          lang={lang}
+          hk={board.housekeeping}
+          handovers={board.handoversToday}
+          onHandoverClick={() => setHandoverOpen(true)}
+        />
       </div>
 
       {/* Housekeeping blocking strip (migration 029): arrivals today whose
@@ -361,6 +372,21 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
           non-modal floating panel — never blocks the page behind it. */}
       <CollectionReminderWindow lang={lang} baseCurrency={board.baseCurrency} refreshSignal={refreshSignal} onOpenList={() => setListOpen(true)} />
       <CollectionListModal open={listOpen} lang={lang} baseCurrency={board.baseCurrency} onClose={() => setListOpen(false)} onPaid={load} isManager={isManager} />
+
+      {/* Custody handovers today (program item 18, GAP §18): the list
+          behind the "تسليم العهدة" counter — same single source as the
+          custody ledger; the footer button navigates to it. */}
+      <HandoverTodayModal
+        open={handoverOpen}
+        summary={board.handoversToday ?? { total: 0, completed: 0, pending: 0, handovers: [] }}
+        today={board.today}
+        lang={lang}
+        onClose={() => setHandoverOpen(false)}
+        onOpenShifts={() => {
+          setHandoverOpen(false);
+          onNavigate?.('shifts');
+        }}
+      />
     </div>
   );
 };
