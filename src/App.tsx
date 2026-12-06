@@ -369,8 +369,8 @@ export default function App() {
       {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
-      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
-      {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
+      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
+      {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'ocr' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
