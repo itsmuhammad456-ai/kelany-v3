@@ -41,7 +41,7 @@ interface PendingDocRow {
   scanned_by_name: string;
 }
 
-export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed, onNavigate }) => {
+export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; focusGuestId?: number | null; onClearFocusGuest?: () => void; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, focusGuestId, onClearFocusGuest, initialAction, onActionConsumed, onNavigate }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
   // Program item 11 (GAP §11): "من بلا وثيقة؟" — filter the directory by
@@ -116,6 +116,17 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   useEffect(() => {
     loadPending();
   }, [refreshSignal]);
+
+  // Global search handoff (program item 13, GAP §13): open the guest's
+  // existing detail once, then consume the focus — same pattern as
+  // focusBookingId in ReservationsPage.
+  useEffect(() => {
+    if (focusGuestId) {
+      openDetail(focusGuestId);
+      onClearFocusGuest?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusGuestId, onClearFocusGuest]);
 
   // Quick action from the home screen: the add-guest form is always
   // visible at the top of this page, so the action just puts the
