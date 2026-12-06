@@ -1427,7 +1427,18 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
     entityType: 'OCR_DOCUMENT',
     entityId: Number(req.params.id)
   });
-  res.sendFile(path.resolve(doc.image_path));
+  // Multer stores the upload with NO extension, so res.sendFile cannot
+  // infer the MIME type and falls back to application/octet-stream —
+  // the browser then offers the file as a download instead of showing
+  // it (2026-12-06: the user reported "a link to save it" instead of
+  // a preview). Detect the real format from magic bytes — the upload
+  // was validated the same way at scan time — and serve it inline as
+  // a real image. The ocr.view_pii gate above is unchanged.
+  const imageBytes = fs.readFileSync(doc.image_path);
+  const fmt = detectImageFormat(imageBytes.subarray(0, 12));
+  res.set('Content-Type', fmt ? `image/${fmt}` : 'application/octet-stream');
+  res.set('Content-Disposition', `inline; filename="ocr-${Number(req.params.id)}.${fmt === 'jpeg' ? 'jpg' : fmt ?? 'bin'}"`);
+  res.send(imageBytes);
 });
 
 pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.single('image'), async (req: AuthedRequest, res) => {
