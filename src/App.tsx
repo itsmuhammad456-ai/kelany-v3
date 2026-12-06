@@ -13,13 +13,15 @@ import { RoomsPage } from './pages/RoomsPage';
 import { GuestsPage } from './pages/GuestsPage';
 import { OcrPage } from './pages/OcrPage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
+import { ProfitDistributionPage } from './pages/ProfitDistributionPage';
 import { AccountingPage } from './pages/AccountingPage';
 import { CashPage } from './pages/CashPage';
 import { ExpensesPage } from './pages/ExpensesPage';
 import { ContainersPage } from './pages/ContainersPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
-import { AdminPage, HrPage, ReportsPage } from './pages/OperationsAdminPages';
+import { AdminPage, HrPage } from './pages/OperationsAdminPages';
+import { ReportsPage } from './pages/ReportsPage';
 import { HousekeepingPage } from './pages/HousekeepingPage';
 import { HrEmployeesPage } from './pages/HrEmployeesPage';
 import { HrAttendancePage } from './pages/HrAttendancePage';
@@ -51,7 +53,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -65,6 +67,13 @@ export default function App() {
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
+  // Quick-action handoff (program item 6, GAP §6): HomePage asks for a
+  // page AND an action ('new-booking' / 'new-guest' / 'new-room'); the
+  // target page opens its existing flow once on mount, then consumes
+  // the action so a later visit opens normally. Same pattern as
+  // focusBookingId above. The nonce keeps a repeated tap working even
+  // when the same action is requested twice in a row.
+  const [pageAction, setPageAction] = useState<{ route: RouteKey; action: string; nonce: number } | null>(null);
 
   useEffect(() => {
     localStorage.setItem('kelany_tabs', JSON.stringify(openTabs));
@@ -87,6 +96,7 @@ export default function App() {
     guests: ['guests.view'],
     ocr: ['ocr.scan'],
     approvals: ['approvals.view'],
+    profit_distribution: ['profit_distribution.manage'],
     fb: ['fb.view'],
     laundry: ['laundry.view'],
     tours: ['tours.view'],
@@ -114,12 +124,15 @@ export default function App() {
     return need.some((p) => perms.includes(p));
   };
 
-  const navigate = (r: RouteKey) => {
+  const navigate = (r: RouteKey, action?: string) => {
     if (r !== 'dashboard' && user && !routeAllowed(r, user.permissions || [])) return;
     setActiveRoute(r);
     if (r !== 'dashboard') {
       setOpenTabs((tabs) => (tabs.includes(r) ? tabs : [...tabs, r]));
     }
+    // A quick action rides along to the target page; a plain navigation
+    // clears any stale one so it can never fire on a later visit.
+    setPageAction(action ? { route: r, action, nonce: Date.now() } : null);
   };
 
   // Drop persisted tabs the current user may not open (e.g. a tab
@@ -350,15 +363,16 @@ export default function App() {
       onInstallPwa={handleInstallPwa}
     >
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} />}
+      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} />}
+      {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
+      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={refreshSignal} />}

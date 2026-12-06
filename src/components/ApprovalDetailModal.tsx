@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowLeftRight, Banknote, BedDouble, CalendarDays, Check, CheckCircle2,
+  AlertTriangle, ArrowLeftRight, Banknote, BedDouble, Calculator, CalendarDays, Check, CheckCircle2,
   ChevronDown, ChevronUp, Clock, CreditCard, Receipt, RotateCcw, User,
   Wallet, X, XCircle
 } from 'lucide-react';
@@ -63,7 +63,7 @@ export interface ApprovalDetailRequest {
 
 export type ApprovalDetailKind =
   | 'BOOKING_PAYMENT' | 'BUFFET_COLLECTION' | 'EXPENSE' | 'EXCHANGE' | 'ADVANCE'
-  | 'PAYROLL_RUN' | 'SHIFT_RECEIVE' | 'DISCOUNT' | 'REFUND' | 'CANCEL_FEE'
+  | 'PAYROLL_RUN' | 'PROFIT_DISTRIBUTION' | 'PARTNER_WITHDRAWAL' | 'SHIFT_RECEIVE' | 'DISCOUNT' | 'REFUND' | 'CANCEL_FEE'
   | 'MANUAL_JOURNAL' | 'RATE_OVERRIDE' | 'GENERIC';
 
 export interface BuffetOrderItem { name: string; qty: number; unit_price: number; total: number }
@@ -108,6 +108,18 @@ export interface ApprovalDetail {
   };
   payroll?: {
     run_number?: string; period?: string; employees: PayrollEmployee[]; total_net: number;
+  };
+  /** Profit distribution detail (migration 043): period profit, lines
+      per partner with withdrawn/remaining, distribution status. */
+  profitDistribution?: {
+    distribution_number: string; period_name: string; period_start: string; period_end: string;
+    total_profit: number; total_distributed: number; status: string;
+    lines: Array<{ partner_name: string; share_percent: number; amount: number; withdrawn: number; remaining: number }>;
+  };
+  /** Partner withdrawal detail (migration 043). */
+  partnerWithdrawal?: {
+    withdrawal_number: string; partner_name: string; amount: number; currency: string;
+    container_name: string; status: string; notes?: string;
   };
   shift?: {
     shift_name?: string; lines: ShiftLine[];
@@ -186,6 +198,8 @@ const KIND_LABEL: Record<ApprovalDetailKind, string> = {
   EXCHANGE: 'صرافة',
   ADVANCE: 'سلفة',
   PAYROLL_RUN: 'تشغيل مرتبات',
+  PROFIT_DISTRIBUTION: 'توزيع أرباح',
+  PARTNER_WITHDRAWAL: 'سحب أرباح شريك',
   SHIFT_RECEIVE: 'استلام وردية',
   DISCOUNT: 'خصم',
   REFUND: 'رد مبلغ',
@@ -694,6 +708,38 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                       <div className="border-t border-slate-200 dark:border-slate-700 pt-1.5">
                         <KV label={ar ? 'إجمالي الصافي' : 'Total net'} value={<span className="text-emerald-600 text-sm">{fmtMoney(det.payroll.total_net, req.currency || cur)}</span>} bold />
                       </div>
+                    </Section>
+                  )}
+
+                  {det.profitDistribution && (
+                    <Section title={`${ar ? 'توزيع الأرباح' : 'Profit distribution'}${det.profitDistribution.distribution_number ? ` — ${det.profitDistribution.distribution_number}` : ''}`} icon={<Calculator className="w-4 h-4 text-slate-400" />} defaultOpen={openFor('PROFIT_DISTRIBUTION')}>
+                      <KV label={ar ? 'الفترة' : 'Period'} value={`${det.profitDistribution.period_name} (${fmtDate(det.profitDistribution.period_start)} ← ${fmtDate(det.profitDistribution.period_end)})`} bold />
+                      <KV label={ar ? 'ربح الفترة' : 'Period profit'} value={fmtMoney(det.profitDistribution.total_profit, req.currency || cur)} />
+                      <KV label={ar ? 'إجمالي الموزَّع' : 'Total distributed'} value={<span className="text-emerald-600 text-sm">{fmtMoney(det.profitDistribution.total_distributed, req.currency || cur)}</span>} bold />
+                      <div className="space-y-1 pt-1">
+                        {det.profitDistribution.lines.map((l, i) => (
+                          <div key={i} className="rounded-lg border border-slate-200 dark:border-slate-700 p-2">
+                            <div className="flex items-center justify-between font-bold">
+                              <span>{l.partner_name} <span className="text-[11px] font-mono text-slate-500">{l.share_percent}٪</span></span>
+                              <span className="text-emerald-600">{fmtMoney(l.amount, req.currency || cur)}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {ar ? 'مسحوب' : 'Withdrawn'} {fmtMoney(l.withdrawn, req.currency || cur)} • {ar ? 'متبقٍّ' : 'Remaining'} {fmtMoney(l.remaining, req.currency || cur)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-slate-500 pt-1">{ar ? 'القيد عند الاعتماد: مدين 3102 أرباح محتجزة / دائن 2305 مستحقات شركاء — لا نقد يتحرك بالتوزيع.' : 'Journal on approval: Dr 3102 retained earnings / Cr 2305 partner payables — no cash moves on distribution.'}</p>
+                    </Section>
+                  )}
+
+                  {det.partnerWithdrawal && (
+                    <Section title={`${ar ? 'سحب أرباح شريك' : 'Partner withdrawal'}${det.partnerWithdrawal.withdrawal_number ? ` — ${det.partnerWithdrawal.withdrawal_number}` : ''}`} icon={<Banknote className="w-4 h-4 text-slate-400" />} defaultOpen={openFor('PARTNER_WITHDRAWAL')}>
+                      <KV label={ar ? 'الشريك' : 'Partner'} value={det.partnerWithdrawal.partner_name} bold />
+                      <KV label={ar ? 'المبلغ' : 'Amount'} value={<span className="text-rose-600 text-sm">{fmtMoney(det.partnerWithdrawal.amount, det.partnerWithdrawal.currency || req.currency || cur)}</span>} bold />
+                      <KV label={ar ? 'الحاوية' : 'Container'} value={det.partnerWithdrawal.container_name} />
+                      {det.partnerWithdrawal.notes && <KV label={ar ? 'ملاحظات' : 'Notes'} value={det.partnerWithdrawal.notes} />}
+                      <p className="text-[11px] text-slate-500 pt-1">{ar ? 'القيد عند الاعتماد: مدين 2305 مستحقات شركاء / دائن حساب الحاوية — النقد يخرج من حصة الحاوية في الخزينة الرئيسية (CB-MAIN).' : 'Journal on approval: Dr 2305 partner payables / Cr container account — cash leaves the container’s CB-MAIN portion.'}</p>
                     </Section>
                   )}
 

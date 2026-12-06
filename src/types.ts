@@ -64,6 +64,7 @@ export type RouteKey =
   | 'guests'
   | 'ocr'
   | 'approvals'
+  | 'profit_distribution'
   | 'fb'
   | 'laundry'
   | 'tours'

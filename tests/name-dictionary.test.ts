@@ -72,7 +72,13 @@ test('OCR spelling variants normalize to the canonical name', () => {
 });
 
 test('garbage is rejected, never "corrected" into a different real name', () => {
-  for (const garbage of ['كزخثط', 'مبعبع', 'سسسس', 'خرطوم', 'بطيخ', 'قققق', 'زززز']) {
+  // Verified against the EXPANDED dictionary (19k entries): none of these
+  // is within the correctable radius of any entry. 'مبعبع' used to be in
+  // this list, but the expansion added 'متعب' as its unique near match
+  // (distance 1.5) — that case is pinned separately below: the dictionary
+  // offers the candidate, but the field never auto-applies it (match
+  // confidence 0.79 < 0.8, so the original text goes to review).
+  for (const garbage of ['كزخثط', 'سسسس', 'خرطوم', 'بطيخ', 'قققق', 'زززز', 'طخخخ', 'غغغغ']) {
     assert.equal(findClosestDictionaryName(garbage), null, garbage);
     const field = correctNameField(garbage, 0.9);
     assert.equal(field.needsReview, true, garbage);
@@ -81,6 +87,21 @@ test('garbage is rejected, never "corrected" into a different real name', () => 
     assert.equal(field.value, normalizeName(garbage), garbage);
     assert.equal(isPlausibleName(garbage), false, garbage);
   }
+});
+
+test('near-garbage with exactly one near name: offered, never auto-applied', () => {
+  // 'مبعبع' is nonsense, but it is 1.5 edits from exactly one real name
+  // ('متعب') — the strict guard's job is to OFFER such a candidate, and
+  // the field's job is to refuse it when the match is weak (confidence
+  // 0.79 < 0.8): the original text goes to human review, never a guess
+  // written into the record.
+  const closest = findClosestDictionaryName('مبعبع');
+  assert.equal(closest?.corrected, 'متعب');
+  assert.equal(closest?.distance, 1.5);
+  const field = correctNameField('مبعبع', 0.9);
+  assert.equal(field.source, 'ocr');
+  assert.equal(field.needsReview, true);
+  assert.equal(field.value, normalizeName('مبعبع'));
 });
 
 test('isPlausibleName: real names yes, mixed digits/latin/empty no', () => {

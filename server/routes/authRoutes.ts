@@ -3,14 +3,14 @@ import path from 'node:path';
 import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { createDatabaseBackup, getDb, withTransaction } from '../db/connection.ts';
-import { formatDateISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
+import { formatDateISO, addDaysISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
 import { notificationVisibilityWhere } from '../services/notificationService.ts';
 import { runNotificationDigests } from '../services/notificationDigests.ts';
 import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
-import { getBookingFinancialSummary } from '../services/reservationService.ts';
+import { getAvailableRooms, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 
 export const authRouter = Router();
@@ -337,6 +337,33 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   const totalRooms = roomStats.total || 1;
   const occupancyRate = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
 
+  // Availability by room type for TONIGHT (today → tomorrow), from the
+  // single availability source in v3 — the bookings, via
+  // getAvailableRooms: a room is free when no overlapping stay /
+  // channel block covers the night and it is not in MAINTENANCE /
+  // OUT_OF_SERVICE. The rooms.status counts above are deliberately NOT
+  // reused here: a status can lag the bookings (e.g. a room still
+  // marked AVAILABLE after a stay was created), and two sources would
+  // let the dashboard contradict the booking flow (the V1/V2 defect).
+  const tomorrow = addDaysISO(today, 1);
+  const roomTypesForAvailability = db
+    .prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
+    .all(pid) as Array<{ id: number; name_ar: string; name_en: string }>;
+  const availableByType = roomTypesForAvailability.map((rt) => {
+    const total = (
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = 1')
+        .get(pid, rt.id) as { cnt: number }
+    ).cnt;
+    return {
+      id: rt.id,
+      nameAr: rt.name_ar,
+      nameEn: rt.name_en,
+      total,
+      available: getAvailableRooms(db, pid, today, tomorrow, rt.id).length
+    };
+  });
+
   const recentApprovals = db
     .prepare(
       `SELECT ar.*, u.full_name AS requester_name
@@ -352,6 +379,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
 
   res.json({
     rooms: roomStats,
+    availableByType,
     occupancyRate,
     arrivalsToday,
     departuresToday,

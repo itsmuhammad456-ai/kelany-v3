@@ -28,6 +28,9 @@ import {
   scanAttendance,
   todayBoard
 } from '../services/attendanceService.ts';
+import { attendanceRisks, teamMonthMatrix } from '../services/teamMatrixService.ts';
+import { bulkDecideHrApprovals, listPendingHrApprovals } from '../services/hrBulkApprovalService.ts';
+import { closeMonth, monthReview, reopenMonth } from '../services/monthCloseService.ts';
 import {
   cancelAdvance,
   disburseAdvance,
@@ -282,6 +285,55 @@ hrRouter.get('/hr/attendance/month', requireAuth, requirePermission('hr.attendan
   res.json({ employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code }, attendance: att, events });
 });
 
+// ===== TEAM MATRIX + RISKS (GAP item 2) =====
+// One screen for the whole team: a daily matrix (rows = employees,
+// columns = days) plus the risk list (repeated absence/lateness,
+// days with no registration at all). Both read the same event log
+// as the per-employee month view — no second source of truth.
+hrRouter.get('/hr/attendance/matrix', requireAuth, requirePermission('hr.attendance.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    return;
+  }
+  res.json(teamMonthMatrix(db, req.user!.propertyId, month));
+});
+
+hrRouter.get('/hr/attendance/risks', requireAuth, requirePermission('hr.attendance.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    return;
+  }
+  res.json(attendanceRisks(db, req.user!.propertyId, month));
+});
+
+// ===== BULK HR APPROVALS (GAP item 2 — اعتماد جماعي) =====
+// Pending HR decisions only (PAYROLL_RUN / SALARY_ADVANCE /
+// LEAVE_REQUEST). Each item is still decided through
+// decideApprovalRequest (SoD + role rules apply per item); the
+// bulk call reports per-item ok/error so one refusal never blocks
+// the rest. Non-HR approvals stay in the Approvals Center.
+hrRouter.get('/hr/approvals/pending', requireAuth, requirePermission('approvals.view', 'hr.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const approvals = listPendingHrApprovals(db, req.user!.propertyId, !canViewSalaries(req.user!));
+  res.json({ approvals });
+});
+
+hrRouter.post('/hr/approvals/bulk-decide', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db) => {
+    const b = req.body || {};
+    const out = bulkDecideHrApprovals(db, req.user!.propertyId, {
+      approvalIds: b.approvalIds,
+      decision: b.decision,
+      reason: b.reason
+    }, req.user!);
+    return { body: out };
+  });
+});
+
 hrRouter.post('/hr/attendance/correct', requireAuth, requirePermission('hr.attendance.manage'), (req: AuthedRequest, res) => {
   // Manual corrections are manager/HR only — the receptionist cannot
   // waive lateness or invent check-ins (§2.4).
@@ -489,6 +541,50 @@ hrRouter.get('/hr/payroll/runs', requireAuth, requirePermission('hr.view'), (req
     return c;
   });
   res.json({ runs: out });
+});
+
+// ===== MONTH REVIEW + CLOSE (GAP item 2, migration 044) =====
+// Review: run state + GL balances (2302/1207/1203) + trial balance +
+// the blockers that must be empty before a close. Close: manager
+// only (hr.payroll.prepare + manager role, same as run reversal);
+// reopen: manager only, reason required, keeps the row as REOPENED.
+hrRouter.get('/hr/payroll/month-review', requireAuth, requirePermission('hr.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    return;
+  }
+  const review = monthReview(db, req.user!.propertyId, month);
+  if (!canViewSalaries(req.user!) && review.run) {
+    // Same rule as the runs list: money totals are hidden from
+    // hr.view-only callers, never a fake 0.
+    (review.run as unknown as Record<string, unknown>).grossTotal = null;
+    (review.run as unknown as Record<string, unknown>).netTotal = null;
+  }
+  res.json({ review });
+});
+
+hrRouter.post('/hr/payroll/month-close', requireAuth, requirePermission('hr.payroll.prepare'), (req: AuthedRequest, res) => {
+  if (!isManager(req.user!)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'إغلاق الشهر للمدير فقط' });
+    return;
+  }
+  runIdempotent(req, res, (db) => {
+    const out = closeMonth(db, req.user!.propertyId, String(req.body?.periodMonth || ''), req.user!, req.body?.notes);
+    return { body: out };
+  });
+});
+
+hrRouter.post('/hr/payroll/month-reopen', requireAuth, requirePermission('hr.payroll.prepare'), (req: AuthedRequest, res) => {
+  if (!isManager(req.user!)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'إعادة فتح الشهر للمدير فقط' });
+    return;
+  }
+  runIdempotent(req, res, (db) => {
+    const row = reopenMonth(db, req.user!.propertyId, String(req.body?.periodMonth || ''), req.user!, String(req.body?.reason || ''));
+    return { body: { close: row } };
+  });
 });
 
 hrRouter.post('/hr/payroll/runs', requireAuth, requirePermission('hr.payroll.prepare'), (req: AuthedRequest, res) => {

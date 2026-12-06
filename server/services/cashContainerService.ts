@@ -183,6 +183,14 @@ export function getBoxIdByDepartment(db: DatabaseSync, propertyId: number, depar
   return byCode ? Number(byCode.id) : null;
 }
 
+/** Box id by code (CB-MAIN, CB-FD, …), null when unknown. */
+export function getBoxIdByCode(db: DatabaseSync, propertyId: number, code: string): number | null {
+  const row = db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(propertyId, code) as
+    | { id: number }
+    | undefined;
+  return row ? Number(row.id) : null;
+}
+
 /** The portion of a container's money sitting in one box (0 when unlinked). */
 export function getPortionBalance(db: DatabaseSync, propertyId: number, containerId: number, boxId: number): number {
   const row = db

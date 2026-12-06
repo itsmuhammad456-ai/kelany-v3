@@ -39,7 +39,15 @@
 // agree-only). Production always uses the defaults (Paddle primary for
 // the name, digit-reader + Paddle cross-check for the number).
 import sharp from 'sharp';
-import { correctNameField, normalizeName, splitGluedNameWords } from './nameDictionary.ts';
+import {
+  correctNameField,
+  normalizeName,
+  splitGluedNameWords,
+  findClosestDictionaryName,
+  compoundCanonicalOf,
+  isCompoundJoinedName,
+  isExactDictionaryWord
+} from './nameDictionary.ts';
 import {
   extractIdBackMaritalFields,
   EGY_ID_BACK_ZONES,
@@ -413,7 +421,144 @@ function correctedSource(
  * - A single-word result is always flagged (a real card's name is
  *   split first+rest; one word means a line was missed), capped at 65.
  */
-export function mergeNameField(
+
+/**
+ * Score a name rest (tokens after the first) by dictionary evidence:
+ * how many tokens are exact dictionary words. Used to pick which
+ * engine's rest to compose with a recovered first token.
+ */
+function restDictionaryScore(tokens: string[]): number {
+  return tokens.reduce((n, t) => n + (isExactDictionaryWord(t) ? 1 : 0), 0);
+}
+
+/**
+ * First-token cross-engine composition (2026-12-05).
+ *
+ * Failure mode it fixes: the engines disagree on the first token by
+ * exactly ONE leading letter — one engine drops the initial letter of
+ * the first name (Paddle read "حمد" where the card prints "محمد") while
+ * the other engine reads the full first token. The rest of the name is
+ * then composed from the engine whose rest is more dictionary-plausible.
+ *
+ * RULE (all conditions required, result ALWAYS flagged for review):
+ *  - the corrected values disagree (this runs in the disagree branch),
+ *  - the first tokens (normalised) differ by exactly one LEADING
+ *    letter: the longer token = one letter + the shorter token, and
+ *    BOTH tokens are exact dictionary words (so the longer form is a
+ *    real name, not a coincidence of the extension — a letter-DROP
+ *    forming another real name is the dominant OCR error; a
+ *    letter-INSERTION forming another real name is the rarer opposite,
+ *    and the flag routes it to a human),
+ *  - the composed rest has >= 2 tokens and >= 2 of them are exact
+ *    dictionary words (the rest must be a real name fragment, not
+ *    garbage the composition would glue a first name onto).
+ * The first token is taken from the engine that read the LONGER form
+ * (in the dictionary's canonical spelling when the dictionary
+ * corrected it); the rest from the engine whose rest scores higher on
+ * dictionary exactness, then on token count, then the primary's rest.
+ * Returns null when the rule does not apply (caller falls back to the
+ * primary value at half confidence).
+ */
+function tryComposeFirstToken(
+  primaryCorrValue: string,
+  secondaryCorrValue: string,
+  primaryConfidence: number,
+  primaryEngine: 'paddle' | 'tesseract'
+): MergedField | null {
+  const pTokens = primaryCorrValue.split(/\s+/).filter(Boolean);
+  const sTokens = secondaryCorrValue.split(/\s+/).filter(Boolean);
+  const pFirstN = normalizeName(pTokens[0] ?? '');
+  const sFirstN = normalizeName(sTokens[0] ?? '');
+  if (!pFirstN || !sFirstN || pFirstN === sFirstN) return null;
+  const [longer, shorter] = pFirstN.length > sFirstN.length ? [pFirstN, sFirstN] : [sFirstN, pFirstN];
+  if (longer.length !== shorter.length + 1 || !longer.endsWith(shorter)) return null;
+  if (!isExactDictionaryWord(longer) || !isExactDictionaryWord(shorter)) return null;
+  const pRest = pTokens.slice(1);
+  const sRest = sTokens.slice(1);
+  const pScore = restDictionaryScore(pRest);
+  const sScore = restDictionaryScore(sRest);
+  const pRestOk = pRest.length >= 2 && pScore >= 2;
+  const sRestOk = sRest.length >= 2 && sScore >= 2;
+  if (!pRestOk && !sRestOk) return null;
+  const useSecondaryRest =
+    (sRestOk && !pRestOk) ||
+    (sRestOk && pRestOk && (sScore > pScore || (sScore === pScore && sRest.length > pRest.length)));
+  const rest = useSecondaryRest ? sRest : pRest;
+  const longerRaw = normalizeName(pTokens[0] ?? '') === longer ? pTokens[0] : sTokens[0];
+  return {
+    value: [longerRaw, ...rest].join(' '),
+    confidence: Math.round(primaryConfidence * 100 * 0.5),
+    source: primaryEngine,
+    needsReview: true,
+    engineAgreement: 'disagree'
+  };
+}
+
+/**
+ * Compound-join step (2026-12-05).
+ *
+ * Egyptian compound names are printed either joined (نورالدين) or split
+ * (نور الدين); the engines disagree on the split. When the merged name
+ * has a split pair whose JOINED form is a known compound AND some raw
+ * engine text contains that joined token (allowing a correctable
+ * misread — e.g. Tesseract read "زورالدين" for نورالدين), join the pair
+ * into the canonical joined spelling. The result stays flagged for
+ * review (the join is evidence-backed, not auto-confirmed).
+ * Without the raw-text evidence the split form is kept as-is: joining
+ * on the dictionary alone would be tuning to one card.
+ * Only the first candidate pair per name is joined per pass — a name
+ * carries at most one compound in practice, and a second join would
+ * need its own evidence check.
+ */
+export function applyCompoundJoin(value: string, rawTexts: string[]): string {
+  const tokens = value.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return value;
+  // Candidate pairs first (cheap): only collect evidence when a split
+  // pair actually joins to a known compound.
+  const candidatePairs = new Map<number, string>(); // index -> canonical
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const joinedNorm = normalizeName(tokens[i] + tokens[i + 1]);
+    const canonical = compoundCanonicalOf(joinedNorm);
+    if (canonical) candidatePairs.set(i, canonical);
+  }
+  if (candidatePairs.size === 0) return value;
+  // Evidence: every joined compound token any engine read, exactly or
+  // correctably (a single-token dictionary correction of the raw token).
+  const joinedEvidence = new Set<string>();
+  for (const raw of rawTexts) {
+    for (const tok of raw.split(/\s+/).filter(Boolean)) {
+      const norm = normalizeName(tok);
+      if (!norm) continue;
+      if (isCompoundJoinedName(norm)) {
+        joinedEvidence.add(norm);
+        continue;
+      }
+      const corrected = findClosestDictionaryName(norm);
+      if (corrected && isCompoundJoinedName(normalizeName(corrected.corrected))) {
+        joinedEvidence.add(normalizeName(corrected.corrected));
+      }
+    }
+  }
+  if (joinedEvidence.size === 0) return value;
+  let changed = false;
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (i + 1 < tokens.length) {
+      const joinedNorm = normalizeName(tokens[i] + tokens[i + 1]);
+      const canonical = candidatePairs.get(i);
+      if (canonical && joinedEvidence.has(joinedNorm)) {
+        out.push(canonical);
+        i++;
+        changed = true;
+        continue;
+      }
+    }
+    out.push(tokens[i]);
+  }
+  return changed ? out.join(' ') : value;
+}
+
+export function mergeNameFieldInner(
   paddle: ZoneEngineText,
   tesseract: ZoneEngineText,
   opts: { primary?: ZonePrimary } = {}
@@ -515,6 +660,19 @@ export function mergeNameField(
       engineAgreement: 'disagree'
     });
   }
+  // First-token cross-engine composition (2026-12-05): when the engines
+  // disagree on the first token by exactly one leading letter and both
+  // forms are real dictionary names, the longer form is the dropped
+  // letter recovered — compose it with the better rest. Always flagged.
+  const composed = tryComposeFirstToken(
+    primaryCorr!.value,
+    secondaryCorr!.value,
+    primaryCorr!.confidence,
+    primaryEngine
+  );
+  if (composed) {
+    return singleWordGuard(composed);
+  }
   return singleWordGuard({
     value: resolvedValue(primaryCorr!, primaryRaw),
     confidence: Math.round(primaryCorr!.confidence * 100 * 0.5),
@@ -522,6 +680,27 @@ export function mergeNameField(
     needsReview: true,
     engineAgreement: 'disagree'
   });
+}
+
+/**
+ * Public name merge: the inner merge plus the compound-join step.
+ * The join applies only when the engines did NOT agree (an agreed split
+ * reading stands as read) and the result stays flagged for review — a
+ * joined spelling is a correction the reviewer confirms, never an
+ * auto-accepted value.
+ */
+export function mergeNameField(
+  paddle: ZoneEngineText,
+  tesseract: ZoneEngineText,
+  opts: { primary?: ZonePrimary } = {}
+): MergedField {
+  const merged = mergeNameFieldInner(paddle, tesseract, opts);
+  if (!merged.value || merged.engineAgreement === 'agree') return merged;
+  const joined = applyCompoundJoin(merged.value, [paddle.text, tesseract.text]);
+  if (joined !== merged.value) {
+    return { ...merged, value: joined, needsReview: true };
+  }
+  return merged;
 }
 
 /**

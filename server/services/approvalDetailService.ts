@@ -22,6 +22,13 @@ import { getExchangeOrThrow, resolveExchangeContainers, exchangeSides } from './
 import { getExpenseOrThrow } from './expenseService.ts';
 import { getAdvanceOrThrow } from './advanceService.ts';
 import { getRunLines, getRunOrThrow, reverseRun } from './payrollRunService.ts';
+import {
+  getDistributionDetail,
+  getDistributionOrThrow,
+  getWithdrawalOrThrow,
+  reversePartnerWithdrawal,
+  reverseProfitDistribution
+} from './profitDistributionService.ts';
 
 /**
  * Approvals Center — detail / correct-method / reversal.
@@ -126,7 +133,7 @@ export function deriveDirection(operationType: string, payload: Record<string, u
     const d = String(payload.direction || 'INBOUND').toUpperCase();
     return d === 'OUTBOUND' || d === 'REFUND' ? 'OUTBOUND' : 'INBOUND';
   }
-  if (operationType === 'REFUND' || operationType === 'EXPENSE_PAYMENT' || operationType === 'SALARY_ADVANCE' || operationType === 'PAYROLL_RUN') {
+  if (operationType === 'REFUND' || operationType === 'EXPENSE_PAYMENT' || operationType === 'SALARY_ADVANCE' || operationType === 'PAYROLL_RUN' || operationType === 'PARTNER_WITHDRAWAL') {
     return 'OUTBOUND';
   }
   // CURRENCY_EXCHANGE moves money both ways; MANUAL_JOURNAL, discounts,
@@ -136,7 +143,7 @@ export function deriveDirection(operationType: string, payload: Record<string, u
 
 /** SQL CASE expressions (aliases: ar = approval_requests, p = payments) for the list endpoint. */
 export const APPROVAL_SOURCE_SQL = `CASE WHEN p.pos_order_id IS NOT NULL THEN 'buffet' WHEN ar.booking_id IS NOT NULL THEN 'bookings' ELSE 'manual' END`;
-export const APPROVAL_DIRECTION_SQL = `CASE WHEN ar.operation_type = 'PAYMENT_RECEIPT' THEN COALESCE(NULLIF(json_extract(ar.payload_json, '$.direction'), ''), 'INBOUND') WHEN ar.operation_type IN ('REFUND','EXPENSE_PAYMENT','SALARY_ADVANCE','PAYROLL_RUN') THEN 'OUTBOUND' ELSE NULL END`;
+export const APPROVAL_DIRECTION_SQL = `CASE WHEN ar.operation_type = 'PAYMENT_RECEIPT' THEN COALESCE(NULLIF(json_extract(ar.payload_json, '$.direction'), ''), 'INBOUND') WHEN ar.operation_type IN ('REFUND','EXPENSE_PAYMENT','SALARY_ADVANCE','PAYROLL_RUN','PARTNER_WITHDRAWAL') THEN 'OUTBOUND' ELSE NULL END`;
 
 export type DetailKind =
   | 'BOOKING_PAYMENT'
@@ -145,6 +152,8 @@ export type DetailKind =
   | 'EXCHANGE'
   | 'ADVANCE'
   | 'PAYROLL_RUN'
+  | 'PROFIT_DISTRIBUTION'
+  | 'PARTNER_WITHDRAWAL'
   | 'SHIFT_RECEIVE'
   | 'DISCOUNT'
   | 'REFUND'
@@ -499,6 +508,48 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
       };
     } catch {
       setGeneric('مسير الرواتب المرتبط بهذا الطلب غير موجود — تُعرض بيانات الطلب فقط.');
+    }
+  } else if (op === 'PROFIT_DISTRIBUTION') {
+    detail.kind = 'PROFIT_DISTRIBUTION';
+    try {
+      const dist = getDistributionOrThrow(db, propertyId, Number(row.entity_id));
+      const { lines } = getDistributionDetail(db, propertyId, Number(row.entity_id));
+      request.journal_entry_id = dist.journal_entry_id;
+      detail.profitDistribution = {
+        distribution_number: dist.distribution_number,
+        period_name: dist.period_name,
+        period_start: dist.period_start,
+        period_end: dist.period_end,
+        total_profit: dist.total_profit,
+        total_distributed: dist.total_distributed,
+        status: dist.status,
+        lines: lines.map((l) => ({
+          partner_name: l.partner_name_ar,
+          share_percent: l.share_percent,
+          amount: l.amount,
+          withdrawn: l.withdrawn || 0,
+          remaining: l.remaining || 0
+        }))
+      };
+    } catch {
+      setGeneric('التوزيع المرتبط بهذا الطلب غير موجود — تُعرض بيانات الطلب فقط.');
+    }
+  } else if (op === 'PARTNER_WITHDRAWAL') {
+    detail.kind = 'PARTNER_WITHDRAWAL';
+    try {
+      const w = getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
+      request.journal_entry_id = w.journal_entry_id;
+      detail.partnerWithdrawal = {
+        withdrawal_number: w.withdrawal_number,
+        partner_name: w.partner_name_ar,
+        amount: w.amount,
+        currency: w.currency,
+        container_name: w.container_name_ar,
+        status: w.status,
+        notes: w.notes || undefined
+      };
+    } catch {
+      setGeneric('السحب المرتبط بهذا الطلب غير موجود — تُعرض بيانات الطلب فقط.');
     }
   } else if (op === 'SHIFT_RECEIVE' || row.entity_type === 'FD_SHIFT') {
     // Shift receive has NO approval row in production (the receive
@@ -1402,6 +1453,26 @@ export function reverseApproval(
         | undefined;
       reversalJournalNumber = je?.entry_number || null;
     }
+  } else if (row.operation_type === 'PROFIT_DISTRIBUTION') {
+    // Migration 043: a distribution reverses only while nothing was
+    // withdrawn from it — the guard lives in the service.
+    const dist = getDistributionOrThrow(db, propertyId, Number(row.entity_id));
+    if (dist.status !== 'APPROVED') {
+      throw new ApprovalError('INVALID_DISTRIBUTION_STATE', `التوزيع ليس في حالة معتمدة (${dist.status}) — لا يمكن عكسه`, 409);
+    }
+    const out = reverseProfitDistribution(db, { propertyId, distributionId: dist.id, user, reason });
+    reversalJournalEntryId = out.reversalJournalEntryId;
+    reversalJournalNumber = out.reversalJournalNumber;
+  } else if (row.operation_type === 'PARTNER_WITHDRAWAL') {
+    // Migration 043: mirror journal + cash back into the CB-MAIN
+    // portion + allocations removed.
+    const w = getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
+    if (w.status !== 'APPROVED') {
+      throw new ApprovalError('INVALID_WITHDRAWAL_STATE', `السحب ليس في حالة معتمدة (${w.status}) — لا يمكن عكسه`, 409);
+    }
+    const out = reversePartnerWithdrawal(db, { propertyId, withdrawalId: w.id, user, reason });
+    reversalJournalEntryId = out.reversalJournalEntryId;
+    reversalJournalNumber = out.reversalJournalNumber;
   } else if (row.operation_type === 'MANUAL_JOURNAL') {
     const je = db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(Number(row.entity_id), propertyId) as
       | { id: number; status: string }

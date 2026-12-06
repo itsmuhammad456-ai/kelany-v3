@@ -52,6 +52,39 @@ type Journal = {
   lines: JournalLine[];
 };
 
+type TxRow = Journal & {
+  activity: string;
+  cash_boxes: Array<{ id: number; code: string; name_ar: string }>;
+  pending_age_days: number | null;
+};
+type TxData = { transactions: TxRow[]; total: number; page: number; pages: number; limit: number; cashBoxes: Array<{ id: number; code: string; name_ar: string }> };
+
+// Item 5 — Transactions Center activity labels (must match
+// server/services/transactionsCenterService.ts).
+const TX_ACTIVITY_AR: Record<string, string> = {
+  ROOMS: 'غرف',
+  BUFFET: 'بوفيه',
+  LAUNDRY: 'لاندري',
+  TOURS: 'رحلات',
+  EXPENSES: 'مصروفات',
+  HR: 'موارد بشرية',
+  CASH: 'خزينة ونقدية',
+  INVENTORY: 'مخزون وصيانة',
+  OTHER: 'أخرى'
+};
+const TX_ACTIVITY_EN: Record<string, string> = {
+  ROOMS: 'Rooms',
+  BUFFET: 'Buffet',
+  LAUNDRY: 'Laundry',
+  TOURS: 'Tours',
+  EXPENSES: 'Expenses',
+  HR: 'HR',
+  CASH: 'Cash & treasury',
+  INVENTORY: 'Inventory & maintenance',
+  OTHER: 'Other'
+};
+const TX_STATUS_AR: Record<string, string> = { POSTED: 'مؤكد', DRAFT: 'معلق', REVERSED: 'معكوس' };
+
 type TbAccount = {
   id: number;
   code: string;
@@ -166,7 +199,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
-  const [tab, setTab] = useState<'owner' | 'journals' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('owner');
+  const [tab, setTab] = useState<'owner' | 'journals' | 'transactions' | 'tb' | 'statements' | 'coa' | 'invoices' | 'ledger' | 'reports'>('owner');
   const [me, setMe] = useState<UserSession | null>(null);
   const isAdmin = me?.roleCode === 'SYSTEM_ADMIN' || me?.roleCode === 'HOTEL_MANAGER';
 
@@ -198,6 +231,22 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const [containers, setContainers] = useState<CashContainer[]>([]);
   const [msg, setMsg] = useState('');
   const [msgKind, setMsgKind] = useState<'ok' | 'err'>('ok');
+
+  // Transactions Center (item 5) — read-only unified view over journals.
+  const [txRows, setTxRows] = useState<TxRow[]>([]);
+  const [txTotal, setTxTotal] = useState(0);
+  const [txPage, setTxPage] = useState(1);
+  const [txPages, setTxPages] = useState(1);
+  const [txCashBoxes, setTxCashBoxes] = useState<Array<{ id: number; code: string; name_ar: string }>>([]);
+  const [txDetail, setTxDetail] = useState<TxRow | null>(null);
+  const [txFrom, setTxFrom] = useState('');
+  const [txTo, setTxTo] = useState('');
+  const [txStatus, setTxStatus] = useState('');
+  const [txType, setTxType] = useState('');
+  const [txCashBox, setTxCashBox] = useState('');
+  const [txActivity, setTxActivity] = useState('');
+  const [txAge, setTxAge] = useState('');
+  const [txQ, setTxQ] = useState('');
 
   // Journal filters
   const [fFrom, setFFrom] = useState('');
@@ -252,6 +301,39 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     setStatements(sRes);
     setInvoices(iRes.invoices);
     if (meRes.user) setMe(meRes.user);
+  };
+
+  const loadTransactions = async () => {
+    const q = new URLSearchParams();
+    if (txFrom) q.set('startDate', txFrom);
+    if (txTo) q.set('endDate', txTo);
+    if (txStatus) q.set('status', txStatus);
+    if (txType) q.set('type', txType);
+    if (txCashBox) q.set('cashBoxId', txCashBox);
+    if (txActivity) q.set('activity', txActivity);
+    if (txAge) q.set('pendingAge', txAge);
+    if (txQ.trim()) q.set('q', txQ.trim());
+    q.set('page', String(txPage));
+    q.set('limit', '15');
+    const res = await apiFetch<TxData>(`/api/accounting/transactions?${q.toString()}`);
+    setTxRows(res.transactions);
+    setTxTotal(res.total);
+    setTxPages(res.pages);
+    setTxCashBoxes(res.cashBoxes);
+  };
+
+  useEffect(() => {
+    if (tab === 'transactions') loadTransactions();
+  }, [tab, refreshSignal, txFrom, txTo, txStatus, txType, txCashBox, txActivity, txAge, txQ, txPage]);
+
+  const clearTxFilters = () => {
+    setTxFrom(''); setTxTo(''); setTxStatus(''); setTxType(''); setTxCashBox('');
+    setTxActivity(''); setTxAge(''); setTxQ(''); setTxPage(1);
+  };
+
+  const exportTxCsv = () => {
+    downloadCsv('transactions.csv', ['Entry', 'Date', 'Status', 'Amount', 'Cash Box', 'Activity', 'Reference', 'Employee'],
+      txRows.map((t) => [t.entry_number, t.entry_date, t.status, t.total_debit, t.cash_boxes.map((b) => b.name_ar).join(' + ') || '—', t.activity, t.reference_number || t.entry_number, t.created_by_name || '—']));
   };
 
   const loadJournals = async () => {
@@ -640,6 +722,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             [
               ['owner', ar ? 'نظرة المالك' : 'Owner View'],
               ['journals', ar ? 'القيود اليومية' : 'Journals'],
+              ['transactions', ar ? 'مركز المعاملات' : 'Transactions'],
               ['tb', ar ? 'ميزان المراجعة' : 'Trial Balance'],
               ['ledger', ar ? 'دفتر الأستاذ' : 'Ledger'],
               ['reports', ar ? 'التقارير' : 'Reports'],
@@ -721,6 +804,15 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               hint={ar ? 'مين عليه كام؟' : 'Who owes what?'}
               tone="due"
               onClick={() => openReport('ar')}
+            />
+            <OwnerCard
+              testId="owner-partner-payable"
+              label={ar ? 'مستحقات الشركاء' : 'Partner payables'}
+              sub={ar ? 'أرباح موزّعة لم تُسحب بعد (2305)' : 'Distributed profit not yet withdrawn (2305)'}
+              value={tb ? fmtMoney(tb.accounts.find((a) => a.code === '2305')?.credit_balance ?? 0, cur) : '…'}
+              hint={ar ? 'توزيع الأرباح' : 'Profit distribution'}
+              tone="due"
+              onClick={() => setTab('tb')}
             />
           </div>
           <button
@@ -833,6 +925,185 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             </div>
           )}
         </div>
+      )}
+
+      {tab === 'transactions' && (
+        <div className="space-y-3" data-testid="transactions-center">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-end gap-2 text-xs">
+            <div>
+              <label className={labelCls}>{ar ? 'من تاريخ' : 'From'}</label>
+              <input type="date" value={txFrom} onChange={(e) => { setTxFrom(e.target.value); setTxPage(1); }} className={inputCls} />
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'إلى تاريخ' : 'To'}</label>
+              <input type="date" value={txTo} onChange={(e) => { setTxTo(e.target.value); setTxPage(1); }} className={inputCls} />
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'الحالة' : 'Status'}</label>
+              <select value={txStatus} onChange={(e) => { setTxStatus(e.target.value); setTxPage(1); }} className={inputCls}>
+                <option value="">{ar ? 'الكل' : 'All'}</option>
+                <option value="POSTED">{ar ? 'مؤكد' : 'Confirmed'}</option>
+                <option value="DRAFT">{ar ? 'معلق' : 'Pending'}</option>
+                <option value="REVERSED">{ar ? 'معكوس' : 'Reversed'}</option>
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'النوع' : 'Type'}</label>
+              <select value={txType} onChange={(e) => { setTxType(e.target.value); setTxPage(1); }} className={inputCls}>
+                <option value="">{ar ? 'الكل' : 'All'}</option>
+                <option value="system">{ar ? 'تلقائي' : 'Automatic'}</option>
+                <option value="manual">{ar ? 'يدوي' : 'Manual'}</option>
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'الخزينة' : 'Cash box'}</label>
+              <select value={txCashBox} onChange={(e) => { setTxCashBox(e.target.value); setTxPage(1); }} className={inputCls}>
+                <option value="">{ar ? 'كل الخزائن' : 'All boxes'}</option>
+                {txCashBoxes.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name_ar}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'النشاط' : 'Activity'}</label>
+              <select value={txActivity} onChange={(e) => { setTxActivity(e.target.value); setTxPage(1); }} className={inputCls}>
+                <option value="">{ar ? 'كل الأنشطة' : 'All activities'}</option>
+                {Object.keys(TX_ACTIVITY_AR).map((a) => <option key={a} value={a}>{ar ? TX_ACTIVITY_AR[a] : TX_ACTIVITY_EN[a]}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'عمر المعلق' : 'Pending age'}</label>
+              <select value={txAge} onChange={(e) => { setTxAge(e.target.value); setTxPage(1); }} className={inputCls}>
+                <option value="">{ar ? 'الكل' : 'All'}</option>
+                <option value="lt2">{ar ? 'أقل من يومين' : 'Under 2 days'}</option>
+                <option value="2-5">{ar ? '2–5 أيام' : '2–5 days'}</option>
+                <option value="gt5">{ar ? 'أكثر من 5 أيام' : 'Over 5 days'}</option>
+              </select>
+            </div>
+            <div className="min-w-40 flex-1">
+              <label className={labelCls}>{ar ? 'بحث' : 'Search'}</label>
+              <input value={txQ} onChange={(e) => { setTxQ(e.target.value); setTxPage(1); }} className={inputCls} placeholder={ar ? 'مرجع / قيد / موظف...' : 'Reference / entry / employee...'} />
+            </div>
+            <button onClick={clearTxFilters} className="px-3 py-1.5 rounded border font-bold">{ar ? 'مسح الفلاتر' : 'Clear'}</button>
+            <button onClick={exportTxCsv} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
+          </div>
+
+          <p className="text-[11px] text-slate-500 font-semibold">
+            {ar
+              ? 'عرض قراءة فقط فوق قيود الدفتر — لا إنشاء ولا تعديل ولا اعتماد هنا: الاعتماد في مركز الاعتمادات، والمصروفات في صفحتها المستقلة.'
+              : 'Read-only view over the ledger — no create, edit or approve here: approvals live in the Approvals Center, expenses on their own page.'}
+          </p>
+
+          <div className="text-xs text-slate-500 font-semibold">
+            {ar ? `عدد المعاملات: ${txTotal} — صفحة ${txPage} من ${txPages}` : `${txTotal} transactions — page ${txPage} of ${txPages}`}
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <table className="w-full text-xs" data-testid="tx-table">
+              <thead className="bg-slate-50 dark:bg-slate-800/70">
+                <tr>
+                  <th className="p-2 text-start">{ar ? 'التاريخ' : 'Date'}</th>
+                  <th className="p-2 text-start">{ar ? 'الحالة' : 'Status'}</th>
+                  <th className="p-2 text-end">{ar ? 'المبلغ' : 'Amount'}</th>
+                  <th className="p-2 text-start">{ar ? 'الخزينة' : 'Cash box'}</th>
+                  <th className="p-2 text-start">{ar ? 'النشاط' : 'Activity'}</th>
+                  <th className="p-2 text-start">{ar ? 'المرجع' : 'Reference'}</th>
+                  <th className="p-2 text-start">{ar ? 'الموظف' : 'Employee'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {txRows.length === 0 && (
+                  <tr><td colSpan={7} className="p-6 text-center text-slate-500">{ar ? 'لا توجد معاملات مطابقة للفلاتر' : 'No transactions match the filters'}</td></tr>
+                )}
+                {txRows.map((t) => (
+                  <tr key={t.id} data-testid={`tx-row-${t.id}`} onClick={() => setTxDetail(t)} className="cursor-pointer hover:bg-amber-50/60 dark:hover:bg-slate-800/60">
+                    <td className="p-2 font-semibold whitespace-nowrap">{t.entry_date}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${t.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : t.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>
+                        {ar ? TX_STATUS_AR[t.status] || t.status : t.status}
+                      </span>
+                      {t.status === 'DRAFT' && t.pending_age_days !== null && (
+                        <span className="ms-1 text-[10px] font-bold text-amber-700 dark:text-amber-300">{ar ? `منذ ${t.pending_age_days} يوم` : `${t.pending_age_days}d ago`}</span>
+                      )}
+                    </td>
+                    <td className="p-2 text-end font-mono font-bold whitespace-nowrap">{fmtMoney(t.total_debit, cur)}</td>
+                    <td className="p-2">{t.cash_boxes.length > 0 ? t.cash_boxes.map((b) => b.name_ar).join(' + ') : '—'}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold">{ar ? TX_ACTIVITY_AR[t.activity] || t.activity : TX_ACTIVITY_EN[t.activity] || t.activity}</span>
+                    </td>
+                    <td className="p-2">
+                      <span className="font-mono font-bold">{t.entry_number}</span>
+                      {t.reference_number && <div className="text-[11px] text-slate-500">{t.reference_number}</div>}
+                    </td>
+                    <td className="p-2">{t.created_by_name || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {txPages > 1 && (
+            <div className="flex items-center justify-center gap-1 text-xs pt-1">
+              <button disabled={txPage <= 1} onClick={() => setTxPage(txPage - 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">‹</button>
+              {Array.from({ length: txPages }, (_, i) => i + 1)
+                .filter((p) => p === 1 || p === txPages || Math.abs(p - txPage) <= 2)
+                .map((p) => (
+                  <button key={p} onClick={() => setTxPage(p)} className={`px-2.5 py-1.5 rounded font-bold ${p === txPage ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'border'}`}>{p}</button>
+                ))}
+              <button disabled={txPage >= txPages} onClick={() => setTxPage(txPage + 1)} className="px-2.5 py-1.5 rounded border font-bold disabled:opacity-40">›</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'transactions' && txDetail && (
+        <ModalShell title={`${txDetail.entry_number} — ${ar ? 'تفاصيل المعاملة (قراءة فقط)' : 'Transaction Detail (read-only)'}`} onClose={() => setTxDetail(null)} wide>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <div><span className="text-slate-500">{ar ? 'التاريخ: ' : 'Date: '}</span><strong>{txDetail.entry_date}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'النشاط: ' : 'Activity: '}</span><strong>{ar ? TX_ACTIVITY_AR[txDetail.activity] || txDetail.activity : TX_ACTIVITY_EN[txDetail.activity] || txDetail.activity}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'الخزينة: ' : 'Cash box: '}</span><strong>{txDetail.cash_boxes.length > 0 ? txDetail.cash_boxes.map((b) => b.name_ar).join(' + ') : '—'}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'المصدر: ' : 'Source: '}</span><strong>{txDetail.source_module}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'المرجع: ' : 'Reference: '}</span><strong>{txDetail.reference_number || '—'}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'النوع: ' : 'Type: '}</span><strong>{txDetail.is_manual ? (ar ? 'يدوي' : 'Manual') : (ar ? 'تلقائي' : 'Automatic')}</strong></div>
+            <div><span className="text-slate-500">{ar ? 'أنشئ بواسطة: ' : 'Created by: '}</span><strong>{txDetail.created_by_name || '—'}</strong></div>
+            {txDetail.approved_by_name && <div><span className="text-slate-500">{ar ? 'اعتمد بواسطة: ' : 'Approved by: '}</span><strong>{txDetail.approved_by_name}</strong></div>}
+            {txDetail.created_at && <div><span className="text-slate-500">{ar ? 'أُنشئ: ' : 'Created: '}</span><strong>{txDetail.created_at}</strong></div>}
+            {txDetail.status === 'DRAFT' && txDetail.pending_age_days !== null && (
+              <div><span className="text-slate-500">{ar ? 'عمر المعلق: ' : 'Pending age: '}</span><strong>{ar ? `${txDetail.pending_age_days} يوم` : `${txDetail.pending_age_days} days`}</strong></div>
+            )}
+            <div className="col-span-2"><span className="text-slate-500">{ar ? 'البيان: ' : 'Description: '}</span><strong>{txDetail.description}</strong></div>
+            <div>
+              <span className="text-slate-500">{ar ? 'الحالة: ' : 'Status: '}</span>
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${txDetail.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : txDetail.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>{ar ? TX_STATUS_AR[txDetail.status] || txDetail.status : txDetail.status}</span>
+            </div>
+            {txDetail.reversal_of_entry_id && <div><span className="text-slate-500">{ar ? 'عكس للقيد رقم: ' : 'Reverses entry: '}</span><strong>#{txDetail.reversal_of_entry_id}</strong></div>}
+          </div>
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-800/70">
+              <tr>
+                <th className="p-2 text-start">{ar ? 'الحساب' : 'Account'}</th>
+                <th className="p-2 text-start">{ar ? 'البيان' : 'Line note'}</th>
+                <th className="p-2 text-end">{ar ? 'مدين' : 'Debit'}</th>
+                <th className="p-2 text-end">{ar ? 'دائن' : 'Credit'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {txDetail.lines.map((l) => (
+                <tr key={l.id}>
+                  <td className="p-2 font-semibold">{l.account_code} — {l.account_name_ar}{l.cost_center_name_ar && <div className="text-[10px] text-amber-600 font-bold">{l.cost_center_code} — {l.cost_center_name_ar}</div>}</td>
+                  <td className="p-2 text-slate-500">{l.description}</td>
+                  <td className="p-2 text-end font-mono">{l.debit > 0 ? fmtMoney(l.debit, '') : '—'}</td>
+                  <td className="p-2 text-end font-mono">{l.credit > 0 ? fmtMoney(l.credit, '') : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot className="bg-slate-100 dark:bg-slate-800 font-extrabold">
+              <tr>
+                <td colSpan={2} className="p-2">{ar ? 'الإجمالي (متوازن)' : 'Totals (balanced)'}</td>
+                <td className="p-2 text-end font-mono">{fmtMoney(txDetail.total_debit, cur)}</td>
+                <td className="p-2 text-end font-mono">{fmtMoney(txDetail.total_credit, cur)}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <p className="text-[11px] text-slate-500">{ar ? 'هذه النافذة للعرض فقط — أي تصحيح أو عكس يتم من تبويب القيود أو مركز الاعتمادات.' : 'Read-only — any correction or reversal happens from the Journals tab or the Approvals Center.'}</p>
+        </ModalShell>
       )}
 
             {tab === 'tb' && tb && (

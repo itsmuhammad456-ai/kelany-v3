@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { UserCog, BarChart3, Shield, Download, Printer, Database, ArrowLeft, CalendarDays, HandCoins, Trophy } from 'lucide-react';
+import { UserCog, Shield, Database, ArrowLeft, CalendarDays, HandCoins, Trophy } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
-import { PrintModal } from '../components/PrintModal';
 import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, RUN_STATUS_AR, type HrOverview, type PointsRow } from '../lib/hr';
 import { BlockedState, LoadError, errMessage } from '../components/HrShared';
 
@@ -193,103 +192,6 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
         {linkBtn('users', lang === 'ar' ? 'المستخدمون' : 'Users', canUsersView(perms))}
         {linkBtn('roles', lang === 'ar' ? 'الأدوار والصلاحيات' : 'Roles & permissions', canRolesView(perms))}
       </div>
-    </div>
-  );
-};
-
-// ===== REPORTS CENTER =====
-export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
-  lang,
-  property,
-  refreshSignal
-}) => {
-  const cur = property?.currency || 'EGP';
-  const [rep, setRep] = useState<{
-    hotelKpis: { totalRooms: number; staysCount: number; adr: number; revPar: number; totalRoomRevenue: number };
-    fbSummary: { orders_count: number; total_sales: number; total_cost: number };
-    laundrySummary: { orders_count: number; total_sales: number; total_cost: number };
-    toursSummary: { bookings_count: number; participants: number; total_sales: number; total_commission: number };
-    approvalStats: Array<{ status: string; count: number; total_amount: number; avg_hours: number }>;
-    rejections: Array<{ request_number: string; operation_type: string; amount: number; rejection_reason: string }>;
-  } | null>(null);
-  const [printOpen, setPrintOpen] = useState(false);
-
-  useEffect(() => {
-    apiFetch<NonNullable<typeof rep>>('/api/reports/summary').then(setRep);
-  }, [refreshSignal]);
-
-  const downloadExcel = () => {
-    const token = getStoredToken() || '';
-    window.open(`/api/reports/export?token=${encodeURIComponent(token)}`, '_blank');
-  };
-
-  if (!rep) return <div className="p-4 text-xs text-slate-500">Loading...</div>;
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <BarChart3 className="w-5 h-5 text-amber-500" />
-          <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'مركز التقارير والتحليلات الشامل' : 'Comprehensive Reports Center'}</h2>
-        </div>
-        <div className="flex gap-2 text-xs">
-          <button onClick={() => setPrintOpen(true)} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold flex items-center gap-1">
-            <Printer className="w-3.5 h-3.5" /> {lang === 'ar' ? 'طباعة / PDF' : 'Print / PDF'}
-          </button>
-          <button onClick={downloadExcel} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1">
-            <Download className="w-3.5 h-3.5" /> {lang === 'ar' ? 'تصدير Excel' : 'Export Excel (.xlsx)'}
-          </button>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="text-slate-500">ADR / RevPAR</div>
-          <div className="text-base font-extrabold mt-1">{fmtMoney(rep.hotelKpis.adr, cur)} / {fmtMoney(rep.hotelKpis.revPar, cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="text-slate-500">{lang === 'ar' ? 'مبيعات وأرباح البوفيه' : 'F&B Sales / Cost'}</div>
-          <div className="text-base font-extrabold mt-1">{fmtMoney(rep.fbSummary.total_sales, cur)}</div>
-          <div className="text-[11px] text-slate-500">Cost: {fmtMoney(rep.fbSummary.total_cost, cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="text-slate-500">{lang === 'ar' ? 'اللاندري' : 'Laundry Sales'}</div>
-          <div className="text-base font-extrabold mt-1">{fmtMoney(rep.laundrySummary.total_sales, cur)}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-3.5">
-          <div className="text-slate-500">{lang === 'ar' ? 'الرحلات والعمولات' : 'Tours & Commissions'}</div>
-          <div className="text-base font-extrabold mt-1">{fmtMoney(rep.toursSummary.total_sales, cur)}</div>
-          <div className="text-[11px] text-emerald-600">Comm: {fmtMoney(rep.toursSummary.total_commission, cur)}</div>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2">
-          <h3 className="font-bold text-sm">{lang === 'ar' ? 'تحليلات الموافقات وزمن الاعتماد' : 'Approvals Performance'}</h3>
-          {rep.approvalStats.map((s) => (
-            <div key={s.status} className="flex justify-between p-2 rounded bg-slate-50 dark:bg-slate-800">
-              <span className="font-bold">{s.status} ({s.count})</span>
-              <span>{fmtMoney(s.total_amount, cur)} • Avg {(s.avg_hours || 0).toFixed(1)}h</span>
-            </div>
-          ))}
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 space-y-2">
-          <h3 className="font-bold text-sm">{lang === 'ar' ? 'أسباب الرفض المسجلة' : 'Recorded Rejections'}</h3>
-          {rep.rejections.map((r) => (
-            <div key={r.request_number} className="p-2 rounded border border-rose-200 bg-rose-50/40">
-              <strong>{r.request_number}</strong> ({fmtMoney(r.amount, cur)}): {r.rejection_reason}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <PrintModal open={printOpen} onClose={() => setPrintOpen(false)} title={lang === 'ar' ? 'التقرير التنفيذي لفندق كيلاني' : 'Kelany Executive Report'} lang={lang} property={property}>
-        <div className="space-y-2 text-xs">
-          <div>ADR: {fmtMoney(rep.hotelKpis.adr, cur)} | RevPAR: {fmtMoney(rep.hotelKpis.revPar, cur)}</div>
-          <div>Room Revenue: {fmtMoney(rep.hotelKpis.totalRoomRevenue, cur)}</div>
-          <div>F&B Sales: {fmtMoney(rep.fbSummary.total_sales, cur)} | Laundry: {fmtMoney(rep.laundrySummary.total_sales, cur)} | Tours: {fmtMoney(rep.toursSummary.total_sales, cur)}</div>
-        </div>
-      </PrintModal>
     </div>
   );
 };

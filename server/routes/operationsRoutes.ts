@@ -4,6 +4,7 @@ import { getDb, withTransaction } from '../db/connection.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
+import { buildReportCsv, getReportsData, parseReportRange, REPORT_TABS, ReportRangeError, type ReportTab } from '../services/reportsService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { recordStockMovement } from '../services/inventoryService.ts';
@@ -33,7 +34,7 @@ import {
   type HkTaskRow
 } from '../services/housekeepingService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
-import { createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation } from '../services/fbOrderService.ts';
+import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation, repeatLastFbOrder } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
@@ -559,6 +560,23 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
         )
         .all(o.id)
     }));
+    // Repeat-last-order (program item 7, GAP §7): the latest confirmed
+    // order is what the card's «تكرار آخر طلب» button copies. Orders
+    // are id-ascending, so the last element is the latest.
+    const last = withLines.length > 0 ? withLines[withLines.length - 1] : null;
+    const lastOrder = last
+      ? {
+          orderNumber: last.order_number,
+          totalAmount: Number(last.total_amount || 0),
+          createdAt: last.created_at,
+          lines: (last.lines as Array<{ menu_item_id: number; name_ar: string; name_en: string; quantity: number }>).map((l) => ({
+            menuItemId: l.menu_item_id,
+            nameAr: l.name_ar,
+            nameEn: l.name_en,
+            quantity: Number(l.quantity || 0)
+          }))
+        }
+      : null;
     const open = withLines.filter((o) => !o.is_archived);
     const archived = withLines.filter((o) => o.is_archived);
     const sum = (rows: typeof withLines, f: 'subtotal' | 'discount_amount' | 'tax_amount' | 'total_amount') =>
@@ -593,6 +611,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       orders: withLines,
       openOrders: open,
       archivedOrders: archived,
+      lastOrder,
       buffetLines,
       buffetSubtotal: sum(withLines, 'subtotal'),
       buffetDiscount: sum(withLines, 'discount_amount'),
@@ -1083,6 +1102,23 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
   });
 });
 
+// ===== REPEAT LAST ORDER (program item 7, GAP §7) =====
+// One tap re-orders the guest's last confirmed order (same items +
+// quantities) as a brand-new order through createFbOrder — same
+// in-house check, same current-menu pricing, same recipe deduction,
+// same journal + folio. No discount is copied (each order's discount
+// needs its own reason / manager approval). No previous order → 404
+// (the UI disables the button in that case); a checked-out guest →
+// the same GUEST_NOT_CHECKED_IN 409 as a fresh order.
+opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db): { statusCode: number; body: Record<string, unknown> } => {
+    const pid = req.user!.propertyId;
+    const bookingId = Number((req.body as Record<string, unknown> | undefined)?.bookingId);
+    if (!bookingId) throw new Error('bookingId is required');
+    return repeatLastFbOrder(db, pid, req.user!, bookingId);
+  });
+});
+
 // ===== EDIT A POSTED BUFFET ORDER (P1-2, Track 2) =====
 // A wrong line no longer means manager-only whole-order void +
 // recreate. PATCH replaces the order's lines (add / remove / change
@@ -1209,6 +1245,9 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       if (qty <= 0) throw new Error('Quantity must be positive');
       const lineTotal = roundMoney(mi.sale_price * qty);
       subtotal = roundMoney(subtotal + lineTotal);
+      // Same recipe-link guard as creation: a recipe/stock item with
+      // no link must never sell silently with no deduction.
+      assertMenuItemStockLinked(txDb, mi);
       const ingredients = txDb.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{ inventory_item_id: number; quantity: number }>;
       const whId = mi.warehouse_id || defaultWh?.id || 1;
       let lineRecipeCost = 0;
@@ -3634,8 +3673,176 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
 
 // ===== LAUNDRY =====
 opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {
-  const services = getDb().prepare('SELECT * FROM laundry_services WHERE property_id = ?').all(req.user!.propertyId);
+  const services = getDb()
+    .prepare(
+      `SELECT s.*,
+              (SELECT COUNT(*) FROM laundry_order_items WHERE laundry_service_id = s.id) AS orders_count
+       FROM laundry_services s WHERE s.property_id = ? ORDER BY s.id`
+    )
+    .all(req.user!.propertyId);
   res.json({ services });
+});
+
+// Laundry price list (GAP item 3 — V1 prices tab): create / edit /
+// delete services. A price change only affects NEW orders — existing
+// orders keep the unit_price snapshotted in laundry_order_items at
+// creation, so no folio charge or journal is ever rewritten. Delete is
+// refused while any order references the service (409), so order
+// history never dangles. Price management uses the existing
+// laundry.operate permission (laundry staff / receptionist / manager /
+// admin) — no new permission, no migration.
+function nextLaundryServiceCode(db: ReturnType<typeof getDb>, propertyId: number): string {
+  const rows = db
+    .prepare(`SELECT code FROM laundry_services WHERE property_id = ? AND code LIKE 'LND-CUSTOM-%'`)
+    .all(propertyId) as Array<{ code: string }>;
+  let mx = 0;
+  for (const r of rows) {
+    const n = Number(r.code.slice('LND-CUSTOM-'.length));
+    if (Number.isFinite(n)) mx = Math.max(mx, n);
+  }
+  return `LND-CUSTOM-${mx + 1}`;
+}
+
+function validLaundryMoney(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db): { statusCode?: number; body: { ok?: boolean; serviceId?: number; code?: string; error?: string; message?: string } } => {
+    const pid = req.user!.propertyId;
+    const { code, nameAr, nameEn, price, costEstimate } = req.body || {};
+    const name_ar = typeof nameAr === 'string' ? nameAr.trim() : '';
+    if (!name_ar) throw new Error('Service name (Arabic) is required');
+    if (!validLaundryMoney(price)) throw new Error('Price must be a number >= 0');
+    const cost_estimate = costEstimate === undefined ? 0 : costEstimate;
+    if (!validLaundryMoney(cost_estimate)) throw new Error('Cost estimate must be a number >= 0');
+    const finalCode =
+      typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : nextLaundryServiceCode(db, pid);
+    if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new Error('Service code must be letters, digits and dashes only');
+    const dup = db.prepare('SELECT id FROM laundry_services WHERE property_id = ? AND code = ?').get(pid, finalCode);
+    if (dup) {
+      return { statusCode: 409, body: { error: 'DUPLICATE_CODE', message: `Laundry service code already exists: ${finalCode}` } };
+    }
+    const ins = db
+      .prepare(
+        'INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(pid, finalCode, name_ar, typeof nameEn === 'string' ? nameEn.trim() : '', price, cost_estimate);
+    const serviceId = Number(ins.lastInsertRowid);
+    writeArabicAuditLog(db, {
+      propertyId: pid,
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'LAUNDRY_SERVICE_CREATED',
+      entityType: 'LAUNDRY_SERVICE',
+      entityId: serviceId,
+      entityLabel: finalCode,
+      messageAr: `تمت إضافة خدمة لاندري «${name_ar}» (${finalCode}) بسعر ${price}`,
+      after: { code: finalCode, name_ar, price, cost_estimate }
+    });
+    return { statusCode: 201, body: { ok: true, serviceId, code: finalCode } };
+  });
+});
+
+opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+    | { id: number; code: string; name_ar: string; name_en: string; price: number; cost_estimate: number }
+    | undefined;
+  if (!svc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    return;
+  }
+  // The code is the stable key printed on old orders — immutable.
+  const { nameAr, nameEn, price, costEstimate } = req.body || {};
+  const updates: string[] = [];
+  const vals: Array<string | number> = [];
+  const after: Record<string, unknown> = {};
+  if (nameAr !== undefined) {
+    const v = typeof nameAr === 'string' ? nameAr.trim() : '';
+    if (!v) {
+      res.status(400).json({ error: 'INVALID_NAME', message: 'Service name (Arabic) is required' });
+      return;
+    }
+    updates.push('name_ar = ?');
+    vals.push(v);
+    after.name_ar = v;
+  }
+  if (nameEn !== undefined) {
+    updates.push('name_en = ?');
+    vals.push(String(nameEn));
+    after.name_en = String(nameEn);
+  }
+  if (price !== undefined) {
+    if (!validLaundryMoney(price)) {
+      res.status(400).json({ error: 'INVALID_PRICE', message: 'Price must be a number >= 0' });
+      return;
+    }
+    updates.push('price = ?');
+    vals.push(price);
+    after.price = price;
+  }
+  if (costEstimate !== undefined) {
+    if (!validLaundryMoney(costEstimate)) {
+      res.status(400).json({ error: 'INVALID_COST', message: 'Cost estimate must be a number >= 0' });
+      return;
+    }
+    updates.push('cost_estimate = ?');
+    vals.push(costEstimate);
+    after.cost_estimate = costEstimate;
+  }
+  if (updates.length === 0) {
+    res.status(400).json({ error: 'NO_CHANGES', message: 'Nothing to update' });
+    return;
+  }
+  db.prepare(`UPDATE laundry_services SET ${updates.join(', ')} WHERE id = ?`).run(...vals, svc.id);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'LAUNDRY_SERVICE_UPDATED',
+    entityType: 'LAUNDRY_SERVICE',
+    entityId: svc.id,
+    entityLabel: svc.code,
+    messageAr: `تم تعديل خدمة اللاندري «${svc.name_ar}» (${svc.code}) — السعر الجديد ${after.price ?? svc.price} (يسري على الطلبات الجديدة فقط)`,
+    before: { name_ar: svc.name_ar, name_en: svc.name_en, price: svc.price, cost_estimate: svc.cost_estimate },
+    after
+  });
+  res.json({ ok: true });
+});
+
+opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+    | { id: number; code: string; name_ar: string; price: number }
+    | undefined;
+  if (!svc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    return;
+  }
+  const used = db.prepare('SELECT COUNT(*) AS n FROM laundry_order_items WHERE laundry_service_id = ?').get(svc.id) as { n: number };
+  if (used.n > 0) {
+    res.status(409).json({
+      error: 'LAUNDRY_SERVICE_IN_USE',
+      message: `Service ${svc.code} is used in ${used.n} order(s) and cannot be deleted — edit its name or price instead`
+    });
+    return;
+  }
+  db.prepare('DELETE FROM laundry_services WHERE id = ?').run(svc.id);
+  writeArabicAuditLog(db, {
+    propertyId: pid,
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'LAUNDRY_SERVICE_DELETED',
+    entityType: 'LAUNDRY_SERVICE',
+    entityId: svc.id,
+    entityLabel: svc.code,
+    messageAr: `تم حذف خدمة اللاندري «${svc.name_ar}» (${svc.code})`,
+    before: { code: svc.code, name_ar: svc.name_ar, price: svc.price }
+  });
+  res.json({ ok: true });
 });
 
 opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {
@@ -5180,87 +5387,52 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
 });
 
 // ===== REPORTS CENTER & EXCEL EXPORT =====
+// Professional reports (comparison program item 1): 9 V1-style tabs
+// (no electricity tab), ready-made period presets, one CSV per tab,
+// print. READ-ONLY — every figure comes from the same live sources
+// the GL page uses (see server/services/reportsService.ts).
 opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const startDate = String(req.query.startDate || formatDateISO().slice(0, 7) + '-01');
-  const endDate = String(req.query.endDate || formatDateISO());
+  let range;
+  try {
+    range = parseReportRange(req.query as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof ReportRangeError) {
+      return res.status(400).json({ error: 'INVALID_RANGE', message: e.message });
+    }
+    throw e;
+  }
+  const data = getReportsData(db, pid, range);
+  // Full original statements object (same functions, same range) so the
+  // old shape stays exactly backward compatible.
+  const statements = getFinancialStatements(db, pid, range.startDate, range.endDate);
 
-  const totalRooms = (db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(pid) as { cnt: number }).cnt || 1;
-  const roomRevRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_room_amount), 0) AS total_rev, COUNT(*) AS stays_count,
-              COALESCE(AVG(nightly_rate), 0) AS avg_adr
-       FROM stays WHERE property_id = ? AND status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
-         AND check_in_date <= ? AND check_out_date >= ?`
-    )
-    .get(pid, endDate, startDate) as { total_rev: number; stays_count: number; avg_adr: number };
-
-  const bookingsBySource = db
-    .prepare(
-      `SELECT COALESCE(bs.name_ar, 'غير محدد') AS source_name, COUNT(bk.id) AS count
-       FROM bookings bk LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
-       WHERE bk.property_id = ? GROUP BY bs.id`
-    )
-    .all(pid);
-
-  const approvalStats = db
-    .prepare(
-      `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total_amount,
-              COALESCE(AVG((julianday(final_decision_at) - julianday(requested_at)) * 24), 0) AS avg_hours
-       FROM approval_requests WHERE property_id = ? GROUP BY status`
-    )
-    .all(pid);
-
-  const rejections = db
-    .prepare(
-      `SELECT request_number, operation_type, amount, rejection_reason, final_decision_at
-       FROM approval_requests WHERE property_id = ? AND status = 'REJECTED' ORDER BY id DESC LIMIT 20`
-    )
-    .all(pid);
-
-  const fbSummary = db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED'`
-    )
-    .get(pid) as { orders_count: number; total_sales: number; total_cost: number };
-
-  const laundrySummary = db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as { orders_count: number; total_sales: number; total_cost: number };
-
-  const toursSummary = db
-    .prepare(
-      `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
-              COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
-              COALESCE(SUM(commission_amount), 0) AS total_commission
-       FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as { bookings_count: number; participants: number; total_sales: number; total_cost: number; total_commission: number };
-
-  const trialBalance = getTrialBalance(db, pid, startDate, endDate);
-  const statements = getFinancialStatements(db, pid, startDate, endDate);
-
+  // Backward-compatible top-level shape (same keys as before) + new sections.
   res.json({
-    period: { startDate, endDate },
-    hotelKpis: {
-      totalRooms,
-      staysCount: roomRevRow.stays_count,
-      adr: roundMoney(roomRevRow.avg_adr),
-      revPar: roundMoney(roomRevRow.total_rev / totalRooms),
-      totalRoomRevenue: roundMoney(roomRevRow.total_rev)
-    },
-    bookingsBySource,
-    approvalStats,
-    rejections,
-    fbSummary,
-    laundrySummary,
-    toursSummary,
-    trialBalance,
+    period: data.period,
+    today: data.today,
+    hotelKpis: data.hotelKpis,
+    revenueByRoom: data.revenueByRoom,
+    roomPerformance: data.roomPerformance,
+    occupancyDaily: data.occupancyDaily,
+    financial: data.financial,
+    expenses: data.expenses,
+    payments: data.payments,
+    transfers: data.transfers,
+    cashBoxes: data.cashBoxes,
+    roomStatus: data.roomStatus,
+    staff: data.staff,
+    fbSummary: data.fbSummary,
+    laundrySummary: data.laundrySummary,
+    toursSummary: data.toursSummary,
+    fbRange: data.fbRange,
+    laundryRange: data.laundryRange,
+    toursRange: data.toursRange,
+    bookingsBySource: data.bookingsBySource,
+    approvalStats: data.approvalStats,
+    rejections: data.rejections,
+    trialBalance: data.financial.trialBalance,
     statements
   });
 });
@@ -5289,3 +5461,27 @@ opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
   res.setHeader('Content-Disposition', 'attachment; filename="kelany-hms-report.xlsx"');
   res.send(buf);
 });
+
+// One CSV per report tab. Same range rules as /reports/summary.
+opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.export'), (req: AuthedRequest, res) => {
+  const tab = String(req.params.tab || '');
+  if (!(REPORT_TABS as string[]).includes(tab)) {
+    return res.status(400).json({ error: 'UNKNOWN_TAB', message: `tab must be one of: ${REPORT_TABS.join(', ')}` });
+  }
+  let range;
+  try {
+    range = parseReportRange(req.query as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof ReportRangeError) {
+      return res.status(400).json({ error: 'INVALID_RANGE', message: e.message });
+    }
+    throw e;
+  }
+  const data = getReportsData(getDb(), req.user!.propertyId, range);
+  const csv = buildReportCsv(tab as ReportTab, data);
+  const fileName = `kelany-report-${tab}-${range.startDate}_${range.endDate}.csv`;
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+  res.send(csv);
+});
+

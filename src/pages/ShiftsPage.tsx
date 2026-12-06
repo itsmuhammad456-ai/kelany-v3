@@ -1,10 +1,32 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock3, Wallet, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock3, HandCoins, Wallet, X } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { EnvelopeModal, type EnvelopeData } from './frontdesk/EnvelopeModal';
+import { CustodyHandoverModal } from './frontdesk/CustodyHandoverModal';
+
+// Custody ledger row (migration 045).
+interface HandoverRow {
+  id: number;
+  shift_id: number;
+  shift_number: string;
+  from_user_id: number;
+  from_user_name: string;
+  to_user_id: number;
+  to_user_name: string;
+  container_id: number;
+  container_code: string;
+  container_name_ar: string;
+  amount: number;
+  currency: string;
+  note: string;
+  status: 'PENDING' | 'COMPLETED';
+  accepted_by_name: string | null;
+  accepted_at: string | null;
+  created_at: string;
+}
 
 // ===== Shifts page (الورديات) =====
 // The reception drawer (CB-FD) → main treasury (CB-MAIN) flow: every
@@ -69,6 +91,11 @@ const STATUS_CHIP: Record<string, string> = {
   RECEIVED_WITH_SHORTAGE: 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300',
   RECEIVED_WITH_OVERAGE: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
 };
+const HANDOVER_STATUS_AR: Record<string, string> = { PENDING: 'معلّق — بانتظار القبول', COMPLETED: 'مكتمل ✓' };
+const HANDOVER_STATUS_CHIP: Record<string, string> = {
+  PENDING: 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300',
+  COMPLETED: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+};
 
 interface ShiftsPageProps {
   lang: Lang;
@@ -108,6 +135,9 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   const [closeCash, setCloseCash] = useState('');
   const [closeNotes, setCloseNotes] = useState('');
   const [busy, setBusy] = useState(false);
+  // Custody handover ledger (migration 045).
+  const [handovers, setHandovers] = useState<HandoverRow[]>([]);
+  const [handoverForm, setHandoverForm] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -145,6 +175,34 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  const loadHandovers = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ handovers: HandoverRow[]; total: number }>(
+        current ? `/api/shifts/handovers?shiftId=${current.id}&pageSize=10` : '/api/shifts/handovers?pageSize=10'
+      );
+      setHandovers(res.handovers || []);
+    } catch {
+      setHandovers([]);
+    }
+  }, [current]);
+
+  useEffect(() => {
+    void loadHandovers();
+  }, [loadHandovers, refreshSignal]);
+
+  const acceptHandover = async (handoverId: number) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/shifts/handovers/${handoverId}/accept`, { method: 'POST', body: JSON.stringify({}) });
+      setMsg(ar ? 'تم قبول تسليم العهدة — العهدة الآن باسم المستلم' : 'Custody handover accepted — the custody is now in the recipient’s name');
+      await loadHandovers();
+    } catch (e: unknown) {
+      setMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -288,6 +346,12 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
                   {ar ? 'عرض الظرف' : 'View Envelope'}
                 </button>
                 {canOpen && (
+                  <button onClick={() => setHandoverForm(true)} className="px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-extrabold cursor-pointer flex items-center gap-1">
+                    <HandCoins className="w-4 h-4" />
+                    {ar ? 'تسليم عهدة' : 'Hand Over Custody'}
+                  </button>
+                )}
+                {canOpen && (
                   <button onClick={() => setCloseForm(true)} className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold cursor-pointer">
                     {ar ? 'إغلاق الوردية (عدّ الدرج)' : 'Close Shift (count drawer)'}
                   </button>
@@ -355,6 +419,54 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
           <div className="mt-2 text-[11px] font-semibold text-emerald-600 flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5" />
             {ar ? 'لا توجد فروقات: كل طريقة مطابقة لحاويتها.' : 'No mismatches: every method matches its container.'}
+          </div>
+        )}
+      </div>
+
+      {/* Custody ledger (سجل العهدة) — migration 045 */}
+      <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div className="font-extrabold flex items-center gap-1.5">
+            <HandCoins className="w-4 h-4 text-amber-500" />
+            {ar ? 'سجل العهدة — تسليم صريح لموظف محدد' : 'Custody ledger — explicit handover to a named employee'}
+          </div>
+          <div className="text-[11px] text-slate-500 font-semibold">
+            {ar ? 'تسليم تشغيلي فقط: لا ينشئ قيداً محاسبياً ولا يغيّر أي رصيد — والقبول من المستلم المسمّى أو تأكيد مدير.' : 'Operational only: no journal entry, no balance change — acceptance by the named recipient or a manager confirm.'}
+          </div>
+        </div>
+        {handovers.length === 0 ? (
+          <div className="text-slate-500 font-semibold">{ar ? 'لا توجد تسليمات عهدة بعد — سلّم العهدة من بطاقة الوردية المفتوحة.' : 'No custody handovers yet — hand over custody from the open shift card.'}</div>
+        ) : (
+          <div className="space-y-1.5">
+            {handovers.map((h) => (
+              <div key={h.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/30">
+                <div className="min-w-[220px]">
+                  <div className="font-bold">{ar ? `من ${h.from_user_name} إلى ${h.to_user_name}` : `${h.from_user_name} → ${h.to_user_name}`}</div>
+                  <div className="text-[11px] text-slate-500">{h.shift_number} • {String(h.created_at).slice(0, 16).replace('T', ' ')}{h.note ? ` • ${h.note}` : ''}</div>
+                </div>
+                <div className="font-black text-sm">{fmtMoney(h.amount, h.currency)} <span className="text-[11px] font-semibold text-slate-500">{h.container_name_ar} ({h.container_code})</span></div>
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${HANDOVER_STATUS_CHIP[h.status] || ''}`}>
+                  {ar ? HANDOVER_STATUS_AR[h.status] || h.status : h.status}
+                </span>
+                {h.status === 'COMPLETED' && h.accepted_by_name && (
+                  <div className="text-[11px] text-slate-500">{ar ? 'قبلها' : 'Accepted by'} {h.accepted_by_name}{h.accepted_at ? ` • ${String(h.accepted_at).slice(0, 16).replace('T', ' ')}` : ''}</div>
+                )}
+                {h.status === 'PENDING' && (user.id === h.to_user_id || canReceive) && (
+                  <button
+                    onClick={() => acceptHandover(h.id)}
+                    disabled={busy}
+                    className="ms-auto px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-[11px] cursor-pointer disabled:opacity-40"
+                  >
+                    {user.id === h.to_user_id
+                      ? (ar ? 'قبول العهدة' : 'Accept Custody')
+                      : (ar ? 'تأكيد مدير — قبول نيابةً عنه' : 'Manager confirm — accept on their behalf')}
+                  </button>
+                )}
+                {h.status === 'PENDING' && user.id !== h.to_user_id && !canReceive && (
+                  <div className="ms-auto text-[11px] text-slate-400 font-semibold">{ar ? 'بانتظار قبول المستلم' : 'Awaiting the recipient’s acceptance'}</div>
+                )}
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -466,6 +578,9 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
               <label className="label">{ar ? `النقدية المعدودة فعلياً في الدرج (${cur})` : `Cash actually counted in the drawer (${cur})`}</label>
               <input type="number" min={0} step="0.01" value={closeCash} onChange={(e) => setCloseCash(e.target.value)} className="input font-bold" placeholder="0.00" />
               <div className="text-[11px] text-slate-500 mt-1">{ar ? 'الفرق عن المتوقع يُرحَّل قيد عجز/زيادة عند الاستلام — لا يُمتص أبداً.' : 'The difference from expected posts as a shortage/overage journal at receive — never absorbed.'}</div>
+              <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400 mt-1">
+                {ar ? '⚠ إغلاق الوردية لا يرحّل المعلق تلقائيًا — أي تسليم عهدة معلّق يبقى معلقًا في سجل العهدة حتى يقبله الموظف المستلم.' : '⚠ Closing the shift does not auto-carry pending items — any pending custody handover stays pending in the custody ledger until the recipient accepts it.'}
+              </div>
             </div>
             <div>
               <label className="label">{ar ? 'ملاحظات الدفتر (اختياري)' : 'Ledger notes (optional)'}</label>
@@ -477,6 +592,23 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
             </div>
           </div>
         </div>
+      )}
+
+      {/* Custody handover popup */}
+      {handoverForm && current && (
+        <CustodyHandoverModal
+          lang={lang}
+          currentUserId={user.id}
+          shiftId={current.id}
+          shiftNumber={current.shift_number}
+          fdBoxCode={currentEnv?.fdBoxCode || 'CB-FD'}
+          baseCurrency={cur}
+          onClose={() => setHandoverForm(false)}
+          onDone={() => {
+            setMsg(ar ? 'تم تسليم العهدة — بانتظار قبول الموظف المستلم' : 'Custody handed over — awaiting the recipient’s acceptance');
+            void loadHandovers();
+          }}
+        />
       )}
 
       {/* Envelope */}

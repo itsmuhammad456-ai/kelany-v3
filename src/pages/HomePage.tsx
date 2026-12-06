@@ -3,20 +3,32 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { useNotifications } from '../lib/notifications';
+import { visibleQuickActions, type QuickActionKey } from '../lib/quickActions';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
 import type { CollectionsToday } from '../lib/collections';
 
 // New home screen — the top bar + big cards replace the sidebar entirely.
 // Every card carries a REAL quick number from live data (no demo numbers).
+interface RoomTypeAvailability {
+  id: number;
+  nameAr: string;
+  nameEn: string;
+  total: number;
+  available: number;
+}
+
 interface DashboardData {
   rooms: { total: number; available: number; occupied: number; reserved: number; dirty: number; cleaning: number; maintenance: number };
+  // Rooms free TONIGHT (today → tomorrow) per room type, from the
+  // bookings — the same single source the booking flow uses.
+  availableByType: RoomTypeAvailability[];
   occupancyRate: number;
   arrivalsToday: number;
   departuresToday: number;
@@ -59,7 +71,7 @@ export const HomePage: React.FC<{
   lang: Lang;
   property: HotelProperty | null;
   user: UserSession;
-  onNavigate: (r: RouteKey) => void;
+  onNavigate: (r: RouteKey, action?: string) => void;
   refreshSignal: number;
   online: boolean;
   installPrompt: Event | null;
@@ -77,6 +89,7 @@ export const HomePage: React.FC<{
   const [guestsCount, setGuestsCount] = useState<number | null>(null);
   const [containersCount, setContainersCount] = useState<{ total: number; shared: number } | null>(null);
   const [channelSummary, setChannelSummary] = useState<{ openConflicts: number; receivable: { total: number } } | null>(null);
+  const [partnerPayable, setPartnerPayable] = useState<number | null>(null);
   const [offlineOpen, setOfflineOpen] = useState(false);
   // Live unread count for the Notifications card (shared store).
   const { unreadCount } = useNotifications();
@@ -130,6 +143,10 @@ export const HomePage: React.FC<{
     apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')
       .then((r) => setContainersCount({ total: r.containers?.length ?? 0, shared: (r.containers || []).filter((c) => c.is_shared === 1).length }))
       .catch(() => setContainersCount(null));
+    // Partner payable (2305) for the Profit Distribution card.
+    apiFetch<{ overview: { payable2305: number } }>('/api/profit-distributions/overview')
+      .then((r) => setPartnerPayable(Number(r.overview?.payable2305 || 0)))
+      .catch(() => setPartnerPayable(null));
     // Channels summary for the Channels card (open conflicts + unreceived channel money).
     apiFetch<{ openConflicts: number; receivable: { total: number } }>('/api/channels/summary')
       .then((r) => setChannelSummary(r))
@@ -150,6 +167,18 @@ export const HomePage: React.FC<{
   const d = data;
   const needCare = (d?.rooms.dirty || 0) + (d?.rooms.cleaning || 0) + (d?.rooms.maintenance || 0);
   const shiftOpen = shift?.status === 'OPEN';
+
+  // Quick actions (program item 6, GAP §6): one tap from the home
+  // screen into the flow that already exists — never a rebuilt flow.
+  // Each button shows only for a user who holds that action's own
+  // permission; the whole row hides when the user holds none.
+  const quickActions = visibleQuickActions(user.permissions);
+  const QUICK_ACTION_UI: Record<QuickActionKey, { icon: React.ComponentType<{ className?: string }>; titleAr: string; titleEn: string }> = {
+    checkin: { icon: DoorOpen, titleAr: 'تسجيل دخول', titleEn: 'Check-in' },
+    'new-booking': { icon: BookOpen, titleAr: 'حجز جديد', titleEn: 'New Booking' },
+    'new-guest': { icon: UserPlus, titleAr: 'إضافة نزيل', titleEn: 'Add Guest' },
+    'new-room': { icon: BedDouble, titleAr: 'إضافة غرفة', titleEn: 'Add Room' }
+  };
 
   const groups: HomeGroup[] = [
     {
@@ -173,6 +202,7 @@ export const HomePage: React.FC<{
         { key: 'expenses', route: 'expenses', icon: Receipt, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'المصروفات', titleEn: 'Expenses', value: fmtMoney(d?.expensesMonth || 0, cur), subAr: 'مصروفات الشهر', subEn: 'Expenses this month' },
         { key: 'containers', route: 'containers', icon: Boxes, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: 'cash.view', titleAr: 'إدارة الحاويات', titleEn: 'Containers Management', value: containersCount === null ? '—' : String(containersCount.total), subAr: containersCount ? `حاوية • ${containersCount.shared} مشتركة` : 'إدارة وربط الحاويات', subEn: containersCount ? `${containersCount.total} containers • ${containersCount.shared} shared` : 'Manage & link containers' },
         { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
+        { key: 'profit_distribution', route: 'profit_distribution', icon: PieChart, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'profit_distribution.manage', titleAr: 'توزيع الأرباح', titleEn: 'Profit Distribution', value: partnerPayable === null ? '—' : fmtMoney(partnerPayable, cur), subAr: 'مستحقات شركاء (2305)', subEn: 'Partner payables (2305)' },
         { key: 'shifts', route: 'shifts', icon: Clock3, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'shifts.view', titleAr: 'الورديات', titleEn: 'Shifts', value: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount}` : fdShift.status === 'CLOSED' ? '!' : '✓') : '—', subAr: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.name === 'MORNING' ? 'صباحية' : fdShift.name === 'EVENING' ? 'مسائية' : 'ليلية'} مفتوحة • ${fdShift.pendingCount} معلّقة • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'وردية مغلقة بانتظار الاستلام' : 'آخر وردية مُستلَمة') : 'لا توجد وردية', subEn: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount} pending • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'Closed shift awaiting receive' : 'Last shift received') : 'No shift' },
         { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: 'قيمة المخزون', subEn: 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]
@@ -255,6 +285,50 @@ export const HomePage: React.FC<{
         >
           {ar ? 'فتح مركز الوردية' : 'Open Shift Center'} <ArrowLeft className="w-3.5 h-3.5" />
         </button>
+      </div>
+
+      {/* Quick actions — one row, permission-gated (GAP §6). Each button
+          opens the existing flow: front-desk arrivals (check-in), the
+          booking wizard, the guests quick-add form, the add-room popup. */}
+      {quickActions.length > 0 && (
+        <div className="shrink-0 flex flex-wrap items-center gap-2" role="group" aria-label={ar ? 'إجراءات سريعة' : 'Quick actions'}>
+          <span className="hidden sm:flex items-center gap-1 text-[11px] font-extrabold text-[#0d2a45]/70 dark:text-slate-400">
+            <Zap className="w-3.5 h-3.5 text-amber-500" /> {ar ? 'إجراءات سريعة:' : 'Quick actions:'}
+          </span>
+          {quickActions.map((a) => {
+            const ui = QUICK_ACTION_UI[a.key];
+            const Icon = ui.icon;
+            return (
+              <button
+                key={a.key}
+                onClick={() => onNavigate(a.route, a.key)}
+                className="px-3 py-2 rounded-xl bg-[#0d2a45] text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm hover:bg-[#143a5e] transition"
+              >
+                <Icon className="w-4 h-4 text-amber-400" />
+                {ar ? ui.titleAr : ui.titleEn}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Rooms free TONIGHT by type — from the bookings (same source as
+          the booking flow), never from the room status column. */}
+      <div className="shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3 py-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs shadow-2xs">
+        <span className="font-extrabold flex items-center gap-1.5">
+          <BedDouble className="w-4 h-4 text-teal-600" />
+          {ar ? 'الغرف المتاحة الليلة حسب النوع' : 'Rooms free tonight by type'}
+        </span>
+        {d?.availableByType && d.availableByType.length > 0 ? (
+          d.availableByType.map((t) => (
+            <span key={t.id} className="text-slate-600 dark:text-slate-300">
+              {ar ? t.nameAr : t.nameEn}: <b className={t.available > 0 ? 'text-emerald-600' : 'text-rose-600'}>{t.available}</b>
+              <span className="text-slate-400">/{t.total}</span>
+            </span>
+          ))
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
       </div>
 
       {/* Section cards — every group fills the full width (auto-fit grid:

@@ -40,6 +40,10 @@ import { migration039 } from './039_employee_board_geofence.ts';
 import { migration040 } from './040_approval_reversal.ts';
 import { migration041 } from './041_guest_credit.ts';
 import { migration042 } from './042_rate_override_base_rate.ts';
+import { migration043 } from './043_profit_distribution.ts';
+import { migration044 } from './044_hr_month_close.ts';
+import { migration045 } from './045_custody_handovers.ts';
+import { migration046 } from './046_fb_repeat_last_order.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -83,5 +87,9 @@ export const ALL_MIGRATIONS = [
   migration039,
   migration040,
   migration041,
-  migration042
+  migration042,
+  migration043,
+  migration044,
+  migration045,
+  migration046
 ];

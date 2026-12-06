@@ -128,6 +128,126 @@ export function deductFbStock(
   return totalCost;
 }
 
+// Recipe-link guard (program item 7, GAP §7): a RECIPE item with no
+// ingredients — or a STOCK item with no linked raw material — used to
+// sell silently with NO stock deduction at all (the ingredient loop
+// simply ran over zero rows and the cost fell back to cost_price).
+// That breaks "recipes deduct stock exactly": the sale looks fine
+// while the store never moves. Refuse 409 with a clear Arabic message
+// so the manager fixes the recipe/link instead of the stock drifting.
+// Called by createFbOrder AND the PATCH edit path (same rule twice).
+export function assertMenuItemStockLinked(
+  db: ReturnType<typeof getDb>,
+  mi: { id: number; name_ar: string; item_type: string; inventory_item_id: number | null }
+): void {
+  if (mi.item_type === 'RECIPE') {
+    const n = db.prepare('SELECT COUNT(*) AS c FROM recipe_ingredients WHERE menu_item_id = ?').get(mi.id) as { c: number };
+    if (Number(n?.c || 0) === 0) {
+      throw new ReservationError(
+        'RECIPE_MISSING',
+        `الصنف «${mi.name_ar}» من نوع وصفة لكن ليس له وصفة (لا مكونات) — لا يمكن بيعه قبل أن يحدد المدير مكوناته وكمياتها من تبويب الأصناف والوصفات`,
+        409
+      );
+    }
+  } else if (mi.item_type === 'STOCK' && !mi.inventory_item_id) {
+    throw new ReservationError(
+      'STOCK_LINK_MISSING',
+      `الصنف «${mi.name_ar}» من نوع مخزني لكنه غير مربوط بخامة — لا يمكن بيعه قبل أن يربطه المدير بخامة من تبويب الأصناف والوصفات`,
+      409
+    );
+  }
+}
+
+// Last confirmed (non-voided) ROOM_CHARGE order of a booking, with its
+// lines — the source of "repeat last order". Archived orders count:
+// a closed card's last order is still the guest's last order.
+export function getLastFbOrderForBooking(
+  db: ReturnType<typeof getDb>,
+  propertyId: number,
+  bookingId: number
+): { id: number; orderNumber: string; totalAmount: number; createdAt: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } | null {
+  const ord = db
+    .prepare(
+      `SELECT id, order_number, total_amount, created_at FROM pos_orders
+       WHERE property_id = ? AND booking_id = ? AND order_type = 'ROOM_CHARGE' AND payment_status != 'VOIDED'
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(propertyId, bookingId) as { id: number; order_number: string; total_amount: number; created_at: string } | undefined;
+  if (!ord) return null;
+  const lines = db
+    .prepare(
+      `SELECT pol.menu_item_id, pol.quantity, pol.unit_price, mi.name_ar, mi.name_en
+       FROM pos_order_lines pol JOIN menu_items mi ON mi.id = pol.menu_item_id
+       WHERE pol.pos_order_id = ? ORDER BY pol.id`
+    )
+    .all(ord.id) as Array<{ menu_item_id: number; quantity: number; unit_price: number; name_ar: string; name_en: string }>;
+  return {
+    id: ord.id,
+    orderNumber: ord.order_number,
+    totalAmount: Number(ord.total_amount || 0),
+    createdAt: ord.created_at,
+    lines: lines.map((l) => ({ menuItemId: l.menu_item_id, nameAr: l.name_ar, nameEn: l.name_en, quantity: Number(l.quantity || 0), unitPrice: Number(l.unit_price || 0) }))
+  };
+}
+
+// Repeat the guest's last order (program item 7, GAP §7): copies the
+// last confirmed order's items + quantities as a NEW order through the
+// exact same createFbOrder path (same in-house check, same pricing
+// from the current menu, same recipe deduction, same journal/folio).
+// Deliberately NOT copied: the discount (a discount needs its own
+// reason — and >10% its own manager approval — per order) and the tax
+// tick (the order is taxed by the current Settings rule, like a fresh
+// order). A menu item that was deleted or deactivated since the last
+// order refuses 409 naming it, instead of silently dropping a line
+// the guest expects.
+export function repeatLastFbOrder(
+  db: DatabaseSync,
+  pid: number,
+  user: FbOrderUser,
+  bookingId: number
+): { statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean; repeatedFromOrderNumber: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } } {
+  const last = getLastFbOrderForBooking(db, pid, bookingId);
+  if (!last || last.lines.length === 0) {
+    throw new ReservationError(
+      'NO_PREVIOUS_ORDER',
+      'لا يوجد طلب سابق لهذا النزيل يمكن تكراره — سجّل طلباً جديداً من القائمة أولاً',
+      404
+    );
+  }
+  for (const line of last.lines) {
+    const mi = db.prepare('SELECT id, name_ar, is_active FROM menu_items WHERE id = ? AND property_id = ?').get(line.menuItemId, pid) as
+      | { id: number; name_ar: string; is_active: number }
+      | undefined;
+    if (!mi) {
+      throw new ReservationError(
+        'REPEAT_ITEM_MISSING',
+        `لا يمكن تكرار الطلب — الصنف «${line.nameAr}» لم يعد موجوداً في القائمة — عدّل الطلب الجديد من القائمة الحالية`,
+        409
+      );
+    }
+    if (Number(mi.is_active || 0) === 0) {
+      throw new ReservationError(
+        'REPEAT_ITEM_UNAVAILABLE',
+        `لا يمكن تكرار الطلب — الصنف «${line.nameAr}» موقوف حالياً في القائمة — فعّله المدير أو بدّله من القائمة الحالية`,
+        409
+      );
+    }
+  }
+  const stay = db.prepare("SELECT id FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' ORDER BY id DESC LIMIT 1").get(bookingId) as
+    | { id: number }
+    | undefined;
+  const created = createFbOrder(db, pid, user, {
+    orderType: 'ROOM_CHARGE',
+    bookingId,
+    stayId: stay ? stay.id : null,
+    items: last.lines.map((l) => ({ menuItemId: l.menuItemId, quantity: l.quantity }))
+  });
+  return {
+    statusCode: created.statusCode,
+    body: { ...created.body, repeatedFromOrderNumber: last.orderNumber, lines: last.lines.map((l) => ({ menuItemId: l.menuItemId, nameAr: l.nameAr, nameEn: l.nameEn, quantity: l.quantity, unitPrice: l.unitPrice })) }
+  };
+}
+
 // Credit-customer balance (migration 013), same rule as staffBalance:
 // computed from posted orders minus recorded payments — never stored,
 // so it can never drift from the ledger. remaining = total ordered
@@ -238,6 +358,9 @@ export function createFbOrder(
     const qty = Number(line.quantity || 1);
     const lineTotal = roundMoney(mi.sale_price * qty);
     subtotal = roundMoney(subtotal + lineTotal);
+    // A recipe/stock item with no link must never sell silently with
+    // no deduction (see assertMenuItemStockLinked).
+    assertMenuItemStockLinked(db, mi);
 
     // Stock deduction, by item type (migration 012), across ALL
     // buffet locations (fridge first, then the kitchen store):

@@ -28,6 +28,7 @@ import {
   type HrSettings
 } from './hrService.ts';
 import { computeMonthAttendance, syncAttendanceLogs } from './attendanceService.ts';
+import { assertMonthOpen } from './monthCloseService.ts';
 import { nextInstallmentFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -232,6 +233,9 @@ export function createRun(
   notes?: string
 ): PayrollRunRow {
   if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
+  // A closed month never gets a new run (migration 044): reopen it
+  // first (manager, reason required, audited).
+  assertMonthOpen(db, propertyId, periodMonth);
   const existing = db
     .prepare(
       `SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? AND status NOT IN ('REVERSED','REJECTED') ORDER BY id DESC LIMIT 1`
@@ -287,6 +291,7 @@ export function createRun(
 
 export function recomputeRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
   const run = getRunOrThrow(db, propertyId, runId);
+  assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن إعادة حساب مسير ${run.voucher_number} — حالته ${run.status} (إعادة الحساب للمسودة فقط)`, 409);
   }
@@ -336,6 +341,7 @@ export function rejectRun(db: DatabaseSync, propertyId: number, runId: number, r
 /** A REJECTED run goes back to DRAFT for correction (rejection is not terminal). */
 export function reopenRejectedRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
   const run = getRunOrThrow(db, propertyId, runId);
+  assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'REJECTED') throw hrError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس مرفوضًا (${run.status})`, 409);
   db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
   return getRunOrThrow(db, propertyId, runId);

@@ -111,7 +111,9 @@ export const PERMISSIONS_SEED = [
   { code: 'admin.settings', module: 'admin', name_ar: 'إعدادات الفندق والنسخ الاحتياطي', name_en: 'Hotel Settings & Backups' },
   { code: 'admin.audit', module: 'admin', name_ar: 'عرض سجل التدقيق', name_en: 'View Audit Logs' },
   // Advanced notifications (migration 038): VAPID push + routing.
-  { code: 'notifications.manage', module: 'notifications', name_ar: 'إدارة إعدادات الإشعارات والتوجيه', name_en: 'Manage Notification Settings & Routing' }
+  { code: 'notifications.manage', module: 'notifications', name_ar: 'إدارة إعدادات الإشعارات والتوجيه', name_en: 'Manage Notification Settings & Routing' },
+  // Professional profit distribution (migration 043).
+  { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners' }
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {
@@ -142,13 +144,13 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
-    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view'
+    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage'
   ],
   ACCOUNTANT: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
     'invoices.view', 'invoices.manage', 'accounting.view', 'accounting.post_manual',
     'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view',
-    'hr.view', 'hr.payroll.prepare'
+    'hr.view', 'hr.payroll.prepare', 'profit_distribution.manage'
   ],
   TREASURER: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
@@ -319,6 +321,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { code: '2203', name_ar: 'ضريبة المدينة المستحقة', name_en: 'City Tax Payable', type: 'LIABILITY', postable: 1, role: 'CITY_TAX_PAYABLE' },
       { code: '2301', name_ar: 'تأمينات وعربون النزلاء', name_en: 'Guest Deposits', type: 'LIABILITY', postable: 1, role: 'GUEST_DEPOSITS' },
       { code: '2304', name_ar: 'أرصدة ائتمانية للضيوف', name_en: 'Guest Credit Balances', type: 'LIABILITY', postable: 1, role: 'GUEST_CREDIT' },
+      { code: '2305', name_ar: 'أرباح مستحقة للشركاء', name_en: 'Partner Profit Distributions Payable', type: 'LIABILITY', postable: 1, role: 'PARTNER_PAYABLE' },
       { code: '3000', name_ar: 'حقوق الملكية', name_en: 'Equity', type: 'EQUITY', postable: 0, role: '' },
       { code: '3101', name_ar: 'رأس المال والأرصدة الافتتاحية', name_en: 'Opening Capital', type: 'EQUITY', postable: 1, role: 'CAPITAL' },
       { code: '3201', name_ar: 'مسحوبات الأرباح', name_en: 'Owner Drawings / Profit Withdrawals', type: 'EQUITY', postable: 1, role: 'OWNER_DRAWINGS' },
@@ -408,6 +411,25 @@ export function seedDatabase(db: DatabaseSync): void {
       INSERT INTO fiscal_periods (property_id, period_name, start_date, end_date, status)
       VALUES (?, ?, ?, ?, 'OPEN')
     `).run(propertyId, `FY ${currentYear}`, `${currentYear}-01-01`, `${currentYear}-12-31`);
+
+    // Monthly fiscal periods (migration 043, design §11): the FY row
+    // stays OPEN as a reporting frame and must never be closed once
+    // monthly closing starts; distributions need CLOSED monthly
+    // periods. Migration 043 seeds these for properties that already
+    // exist, but on a fresh DB migrations run BEFORE the seed creates
+    // the property — so the seed creates them too.
+    {
+      const year = Number(currentYear);
+      const insMonth = db.prepare(`
+        INSERT OR IGNORE INTO fiscal_periods (property_id, period_name, start_date, end_date, status)
+        VALUES (?, ?, ?, ?, 'OPEN')
+      `);
+      for (let m = 1; m <= 12; m++) {
+        const mm = String(m).padStart(2, '0');
+        const lastDay = new Date(year, m, 0).getDate();
+        insMonth.run(propertyId, `${year}-${mm}`, `${year}-${mm}-01`, `${year}-${mm}-${String(lastDay).padStart(2, '0')}`);
+      }
+    }
 
     // Cash Boxes — the 4-box model (migration 024). There are exactly
     // FOUR boxes, and NO separate laundry / bank / wallet / POS boxes:
@@ -548,6 +570,8 @@ export function seedDatabase(db: DatabaseSync): void {
       { op: 'BOOKING_CANCEL_FEE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
       { op: 'SALARY_ADVANCE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'PAYROLL_RUN', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'PROFIT_DISTRIBUTION', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'PARTNER_WITHDRAWAL', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
       { op: 'LEAVE_REQUEST', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 }
     ];
     for (const r of rules) {

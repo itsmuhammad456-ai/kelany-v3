@@ -57,3 +57,17 @@ test('guard: mixed-script whole-page garbage must NOT block the zone (name track
 test('guard: symbol-carrying whole-page name must NOT block the zone', () => {
   assert.equal(zoneNameMayReplaceWholePage('أحمد محمد علي', 'محمد | حسين «علي»'), true);
 });
+
+test('guard: a glued whole-page token counts as its words (name-composition track, 2026-12-05)', () => {
+  // The whole-page reading glued two name words into one token
+  // ("اميراحمد"); the zone name has both words separately. The guard
+  // must not block the fuller zone name over a spacing artifact.
+  // (Production case: WA0016 whole-page "نصر اميراحمد" vs the composed
+  // zone name — the guard blocked the correct composition until the
+  // token comparison split glued tokens.)
+  assert.equal(zoneNameMayReplaceWholePage('محمد نصر امير أحمد', 'نصر اميراحمد'), true);
+  // Symmetric: a glued zone token counts as its words too.
+  assert.equal(zoneNameMayReplaceWholePage('محمد نصر اميراحمد', 'محمد نصر امير أحمد'), true);
+  // But a glued token that does NOT split into the zone's words still blocks.
+  assert.equal(zoneNameMayReplaceWholePage('محمد نصر امير أحمد', 'نصر الكلحشرق'), false);
+});
