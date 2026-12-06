@@ -49,6 +49,8 @@ import {
   EGY_ID_FRONT_TOP_NAME_ZONE,
   EGY_ID_BACK_ZONE_MAP,
   cropZone,
+  orientedBuffer,
+  mapZoneToFlattened,
   extractNameFromZoneText,
   extractNumberCandidates,
   mergeNameField,
@@ -2235,7 +2237,13 @@ function narrowIdCardScope(parsed: OcrExtractionResult): void {
  * standard name-zone path: greyscale + 1600px cap).
  */
 async function cropUserZone(input: Buffer, zone: UserZone): Promise<Buffer> {
-  const meta = await sharp(input).metadata();
+  // EXIF rule (zones mapping fix, 2026-12-06): measure the rect on the
+  // ORIENTED pixels — the old metadata-then-rotate order read the wrong
+  // region on orientation-6 phone photos. See cropZone (ocrZones.ts).
+  // orientedBuffer is gated + lossless: no-EXIF photos pass through
+  // byte-identical, so the digit reader's pixels never change.
+  const oriented = await orientedBuffer(input);
+  const meta = await sharp(oriented).metadata();
   const w = meta.width || 0;
   const h = meta.height || 0;
   if (!w || !h) throw new Error('Could not read image dimensions');
@@ -2243,7 +2251,7 @@ async function cropUserZone(input: Buffer, zone: UserZone): Promise<Buffer> {
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(input).rotate().extract({ left, top, width, height }).jpeg({ quality: 90 }).toBuffer();
+  return sharp(oriented).extract({ left, top, width, height }).jpeg({ quality: 90 }).toBuffer();
 }
 
 /**
@@ -2262,7 +2270,11 @@ async function cropUserZone(input: Buffer, zone: UserZone): Promise<Buffer> {
  * did. Upscaling adds no information, only a readable size.
  */
 async function cropUserZoneStrip(input: Buffer, zone: UserZone): Promise<Buffer> {
-  const meta = await sharp(input).metadata();
+  // EXIF rule (zones mapping fix, 2026-12-06): measure the rect on the
+  // ORIENTED pixels — see cropZone (ocrZones.ts). Gated + lossless:
+  // no-EXIF photos pass through byte-identical.
+  const oriented = await orientedBuffer(input);
+  const meta = await sharp(oriented).metadata();
   const w = meta.width || 0;
   const h = meta.height || 0;
   if (!w || !h) throw new Error('Could not read image dimensions');
@@ -2270,8 +2282,7 @@ async function cropUserZoneStrip(input: Buffer, zone: UserZone): Promise<Buffer>
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(input)
-    .rotate()
+  return sharp(oriented)
     .extract({ left, top, width, height })
     .resize({ width: 1600, kernel: 'lanczos3' })
     .greyscale()
@@ -2294,15 +2305,22 @@ async function cropUserZoneStrip(input: Buffer, zone: UserZone): Promise<Buffer>
  * never votes on the number, and the checksum gate still rejects a
  * structurally-valid wrong number. One measured exception: the digit
  * reader was tuned on a FLATTENED card at ~1600px strip width, so on a
- * tilted photo the zone read abstains at every band — when it abstains,
- * the number is retried from the flattened card's standard strip band
- * (same code path as cropped mode), still flagged for review, with a
- * warning saying so. The number zone is cropped from the ORIGINAL
- * full-res image with the strip's own preprocessing (cropUserZoneStrip),
- * never from the downscaled work copy, for the same resolution reason.
+ * tilted photo the zone read abstains — when it abstains, the SAME
+ * drawn region is re-read de-slanted from the flattened card
+ * (mapZoneToFlattened: the box's corners through the card quad). The
+ * old code instead read the STANDARD strip band of the flattened card
+ * plus a bottom-strip digit ladder — regions OUTSIDE the drawn box
+ * (a number box drawn over the name lines still returned the number,
+ * and the P1 WA0012 baseline number came from the flattened strip, not
+ * the box). Both out-of-region fallbacks are removed (zones mapping
+ * fix, 2026-12-06): a zones scan reads exactly what was pointed at
+ * and nothing else; a region that reads empty leaves its field empty
+ * for manual entry — never a guess.
+ * The number zone is cropped from the ORIGINAL full-res image with the
+ * strip's own preprocessing (cropUserZoneStrip), never from the
+ * downscaled work copy, for the same resolution reason.
  * Every filled field stays review-flagged exactly as the merge decides;
- * the document is always requiresHumanReview. A region that reads empty
- * leaves its field empty for manual entry — never a guess.
+ * the document is always requiresHumanReview.
  */
 export async function runUserZonesOcr(
   image: Buffer,
@@ -2340,6 +2358,20 @@ export async function runUserZonesOcr(
     throw new PreprocessError('INVALID_ZONES', 'zones: manual regions are only for Egyptian ID front/back');
   } else isBack = opts.side === 'back';
   const template: OcrTemplate = isBack ? 'EGY_ID_BACK' : 'EGY_ID_FRONT';
+
+  // Orient ONCE (zones mapping fix, 2026-12-06): the receptionist draws
+  // on the browser-oriented photo, so every downstream step — the zone
+  // crops, the work upscale, card detection/flattening — must share
+  // the oriented coordinate space. A stored-orientation buffer would
+  // make the crops measure in stored dimensions and apply after
+  // .rotate() (wrong region, sometimes a throw — see cropZone).
+  // orientedBuffer is gated + lossless: no-EXIF photos pass through
+  // byte-identical, so the digit reader's pixels never change.
+  try {
+    image = await orientedBuffer(image);
+  } catch {
+    // Scan the image as-is, never smaller.
+  }
 
   // Upscale small images to the pipeline's working resolution (same rule
   // as the cropped path): zones are relative, so they stay valid on the
@@ -2405,15 +2437,83 @@ export async function runUserZonesOcr(
     zones
   };
 
+  // Flattened-card memo (zones mapping fix): the de-slanted re-read of
+  // the SAME drawn region, used only when the raw zone read yields
+  // nothing. detectAndFlatten runs at most once per scan; the flattened
+  // buffer is upscaled to 1600 like the standard path (a flattened
+  // card is only 225–765px long edge on real photos, and the strip
+  // reader fails on a small strip — WA0013: checksum-fail at ~500px,
+  // correct at 1600px). Mapped coords are relative, so they stay valid
+  // on the upscaled buffer.
+  let flatCache: { applied: boolean; buffer: Buffer; quad: DetectedQuad | null } | null = null;
+  const getFlat = async (): Promise<{ applied: boolean; buffer: Buffer; quad: DetectedQuad | null }> => {
+    if (!flatCache) {
+      const flat = await detectAndFlatten(image);
+      let flatBuf = flat.buffer;
+      try {
+        const flatMeta = await sharp(flatBuf).metadata();
+        const flatLongEdge = Math.max(flatMeta.width || 0, flatMeta.height || 0);
+        if (flat.applied && flatLongEdge > 0 && flatLongEdge < 1600) {
+          flatBuf = await sharp(flatBuf)
+            .resize({ width: 1600, height: 1600, fit: 'inside', kernel: 'lanczos3' })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+        }
+      } catch {
+        // Use the flattened buffer as-is.
+      }
+      flatCache = { applied: flat.applied, buffer: flatBuf, quad: flat.quad };
+    }
+    return flatCache;
+  };
+  /** Map one drawn zone onto the flattened card (null: no quad / bad geometry). */
+  const mappedZone = async (
+    zone: UserZone
+  ): Promise<{ mapped: { x: number; y: number; width: number; height: number }; flatBuf: Buffer } | null> => {
+    try {
+      const flat = await getFlat();
+      if (!flat.applied || !flat.quad) return null;
+      const [imgMeta, flatMeta] = await Promise.all([sharp(image).metadata(), sharp(flat.buffer).metadata()]);
+      const mapped = mapZoneToFlattened(
+        zone,
+        flat.quad.quad,
+        imgMeta.width || 0,
+        imgMeta.height || 0,
+        flatMeta.width || 0,
+        flatMeta.height || 0
+      );
+      if (!mapped) return null;
+      return { mapped, flatBuf: flat.buffer };
+    } catch {
+      return null;
+    }
+  };
+
   const zoneTexts: string[] = [];
   let digitEvidence: ReturnType<typeof digitStripReadEvidence> | null = null;
-  let ladderResult: DigitLadderResult | null = null;
   if (!isBack) {
     if (zones.name) {
       const nameCrop = await cropZone(work, zones.name);
       const { paddle, tesseract } = await recognizeZoneWithBothEngines(nameCrop);
       zoneTexts.push(paddle.text, tesseract.text);
-      const name = mergeNameField(paddle, tesseract);
+      let name = mergeNameField(paddle, tesseract);
+      if (!name.value) {
+        // Same drawn region, de-slanted: on a tilted photo the raw
+        // zone crop holds slanted glyphs the engines cannot read.
+        const m = await mappedZone(zones.name);
+        if (m) {
+          const flatCrop = await cropZone(m.flatBuf, m.mapped);
+          const flatEngines = await recognizeZoneWithBothEngines(flatCrop);
+          zoneTexts.push(flatEngines.paddle.text, flatEngines.tesseract.text);
+          const flatName = mergeNameField(flatEngines.paddle, flatEngines.tesseract);
+          if (flatName.value) {
+            name = flatName;
+            parsed.warnings.push(
+              'Name region unreadable on the raw photo (tilted?) — read the same marked region de-slanted from the flattened card; verify the name against the card.'
+            );
+          }
+        }
+      }
       if (name.value) {
         const field = mergedToField(name);
         parsed.fields.fullName = field;
@@ -2442,50 +2542,31 @@ export async function runUserZonesOcr(
         primary: 'digit-reader-paddle',
         dobPrefix: reader?.dobPrefix ?? null
       });
-      // Fallback (measured 2026-12-06, strip-band experiment): the digit
-      // reader was tuned on a FLATTENED card. On a tilted photo the zone
-      // read abstains ("no 14-digit row found") at EVERY band — WA0012 /
-      // WA0013 / WA0002 empty at 0.55, 0.60, 0.65 and 0.70 alike, correct
-      // once flattened — so the band and the preprocessing are NOT the
-      // cause; the perspective is. When the zone read abstains, flatten
-      // (when a quad is found) and read the standard strip band — the
-      // same code path as cropped mode. The value stays flagged for
-      // review and the warning says where it came from. Never fires
-      // when the zone read produced a value.
+      // De-slanted re-read of the SAME drawn region (zones mapping
+      // fix, 2026-12-06): the digit reader was tuned on a FLATTENED
+      // card, so on a tilted photo the raw zone read abstains ("no
+      // 14-digit row found") at every band — the band and the
+      // preprocessing are NOT the cause; the perspective is. The old
+      // code then read the STANDARD strip band of the flattened card
+      // (a region outside the drawn box) and after that a bottom-strip
+      // digit ladder (also outside the box). Both are removed: the only
+      // second attempt maps the drawn box itself through the card quad
+      // onto the flattened card (mapZoneToFlattened) and reads that
+      // region. The value stays flagged for review and the warning says
+      // where it came from. Never fires when the zone read produced a
+      // value.
       if (!number.value) {
         try {
-          // Flatten the ORIGINAL full-res image, not the downscaled work
-          // copy: flattening a downscaled photo loses the card's pixels
-          // (WA0012: card 39% of frame → flattened card ~620px wide →
-          // the strip reader fails where the full-res flatten reads).
-          const flat = await detectAndFlatten(image);
-          if (flat.applied) {
-            // Same upscale as the standard path (runDocumentOcr): a
-            // flattened card is only 225–765px long edge on real photos
-            // — cropIdStripBand never enlarges (withoutEnlargement), so
-            // without this the strip stays too small for the reader
-            // (WA0013: checksum-fail at ~500px, correct at 1600px).
-            let flatBuf = flat.buffer;
-            try {
-              const flatMeta = await sharp(flatBuf).metadata();
-              const flatLongEdge = Math.max(flatMeta.width || 0, flatMeta.height || 0);
-              if (flatLongEdge > 0 && flatLongEdge < 1600) {
-                flatBuf = await sharp(flatBuf)
-                  .resize({ width: 1600, height: 1600, fit: 'inside', kernel: 'lanczos3' })
-                  .jpeg({ quality: 90 })
-                  .toBuffer();
-              }
-            } catch {
-              // Use the flattened buffer as-is.
-            }
-            const strip = await cropIdStripBand(flatBuf);
+          const m = await mappedZone(zones.number);
+          if (m) {
+            const mappedCrop = await cropUserZoneStrip(m.flatBuf, m.mapped);
             let flatReader: DigitReadSummary | null = null;
             try {
-              flatReader = summarizeReader(await readIdStrip(strip));
+              flatReader = summarizeReader(await readIdStrip(mappedCrop));
             } catch {
               flatReader = null;
             }
-            const flatEngines = await recognizeZoneWithBothEngines(strip);
+            const flatEngines = await recognizeZoneWithBothEngines(mappedCrop);
             zoneTexts.push(flatEngines.paddle.text, flatEngines.tesseract.text);
             const flatPaddleNums = extractNumberCandidates(flatEngines.paddle.text);
             const flatTessNums = extractNumberCandidates(flatEngines.tesseract.text);
@@ -2497,66 +2578,33 @@ export async function runUserZonesOcr(
               number = flatNumber;
               reader = flatReader;
               parsed.warnings.push(
-                'Number zone unreadable (tilted photo?) — read from the flattened card strip instead; verify the number against the card.'
+                'Number zone unreadable on the raw photo (tilted?) — read the same marked region de-slanted from the flattened card; verify the number against the card.'
               );
             }
           }
         } catch {
-          // Fallback failed — the field stays empty for manual entry.
+          // Mapped re-read failed — the field stays empty for manual entry.
         }
       }
       digitEvidence = digitStripReadEvidence(reader);
-      // Ladder (same layer as the standard path's digit ladder): the
-      // template reader can fail in two ways — abstain (no row found)
-      // or find a candidate with one wrong digit (checksum reject, e.g.
-      // WA0013/WA0002). The Tesseract digit ladder reads the bottom
-      // strip of the ORIGINAL photo with a PSM ladder and is the
-      // standard path's rescue for exactly those cases. It runs ONLY
-      // when the zone read AND the flattened fallback both produced no
-      // number; its number enters the merge as ladderNum (structure +
-      // DOB gates inside mergeNumberField, always needsReview).
-      if (!number.value) {
-        try {
-          const ladderStrip = await cropBottomStripOriginal(image);
-          const ladderStrip1x = await cropBottomStripOriginal(image, null);
-          ladderResult = await runDigitLadder(ladderStrip, ladderStrip1x);
-          if (ladderResult?.number) {
-            const ladderNumber = mergeNumberField(reader, paddleNums[0] ?? null, tessNums[0] ?? null, {
-              primary: 'digit-reader-paddle',
-              dobPrefix: reader?.dobPrefix ?? null,
-              ladderNum: ladderResult.number
-            });
-            if (ladderNumber.value) {
-              number = ladderNumber;
-              parsed.warnings.push(
-                'Number read by the digit ladder from the card bottom strip (template reader abstained) — verify the number against the card.'
-              );
-            }
-          }
-        } catch {
-          // Ladder failed — the field stays empty for manual entry.
-        }
-      }
+      // No digit ladder here (zones mapping fix): the ladder reads the
+      // bottom strip of the whole photo — a region outside the drawn
+      // box — so it must never rescue a zones scan. A zones number that
+      // neither the raw zone read nor the mapped de-slanted re-read
+      // produced stays empty for manual entry.
       if (number.value) {
         parsed.fields.idNumber = mergedToField(number);
         const parsedId = parseEgyptianNationalId(number.value);
         if (parsedId && parsedId.structureOk) parsed.egyptianId = parsedId;
         parsed.warnings.push(
-          number.source === 'digit-ladder'
-            ? `ID number read by the digit ladder from the card bottom strip (confidence ${number.confidence}) — UNVERIFIED, confirm before approval.` +
-                (reader?.dobMismatch
-                  ? ' DOB box DISAGREES with the number — verify the number against the card.'
-                  : reader?.dobPrefix
-                    ? ' DOB cross-check matched.'
-                    : ' DOB box unreadable — no cross-check.')
-            : `ID number read from the marked number region (template digit reader v9` +
-                (reader ? `, mean MSE ${reader.meanMse.toFixed(3)}, agree ${reader.agree}/14, confidence ${number.confidence}` : '') +
-                `) — UNVERIFIED, confirm before approval.` +
-                (reader?.dobMismatch
-                  ? ' DOB box DISAGREES with the number — verify the number against the card.'
-                  : reader?.dobPrefix
-                    ? ' DOB cross-check matched.'
-                    : ' DOB box unreadable — no cross-check.')
+          `ID number read from the marked number region (template digit reader v9` +
+            (reader ? `, mean MSE ${reader.meanMse.toFixed(3)}, agree ${reader.agree}/14, confidence ${number.confidence}` : '') +
+            `) — UNVERIFIED, confirm before approval.` +
+            (reader?.dobMismatch
+              ? ' DOB box DISAGREES with the number — verify the number against the card.'
+              : reader?.dobPrefix
+                ? ' DOB cross-check matched.'
+                : ' DOB box unreadable — no cross-check.')
         );
       } else {
         parsed.warnings.push(
@@ -2568,7 +2616,23 @@ export async function runUserZonesOcr(
     const crop = await cropZone(work, zones.husbandName);
     const { paddle, tesseract } = await recognizeZoneWithBothEngines(crop);
     zoneTexts.push(paddle.text, tesseract.text);
-    const merged = mergeBackMaritalFields(paddle.text, tesseract.text);
+    let merged = mergeBackMaritalFields(paddle.text, tesseract.text);
+    if (!merged.husbandName.value) {
+      // Same drawn region, de-slanted (zones mapping fix).
+      const m = await mappedZone(zones.husbandName);
+      if (m) {
+        const flatCrop = await cropZone(m.flatBuf, m.mapped);
+        const flatEngines = await recognizeZoneWithBothEngines(flatCrop);
+        zoneTexts.push(flatEngines.paddle.text, flatEngines.tesseract.text);
+        const flatMerged = mergeBackMaritalFields(flatEngines.paddle.text, flatEngines.tesseract.text);
+        if (flatMerged.husbandName.value) {
+          merged = flatMerged;
+          parsed.warnings.push(
+            'Husband-name region unreadable on the raw photo (tilted?) — read the same marked region de-slanted from the flattened card; verify the name against the card.'
+          );
+        }
+      }
+    }
     if (merged.husbandName.value) {
       parsed.fields.husbandName = mergedToField(merged.husbandName);
     } else {
@@ -2637,7 +2701,7 @@ export async function runUserZonesOcr(
           source: 'flattened',
           flat: digitEvidence,
           unwarped: null,
-          ladder: digitLadderEvidence(ladderResult),
+          ladder: digitLadderEvidence(null),
           lazy: lazyNidEvidence(null)
         }
       : undefined,
