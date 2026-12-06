@@ -18,6 +18,12 @@ import {
   receiveShift,
   setLedgerMatched
 } from '../services/shiftService.ts';
+import {
+  acceptHandover,
+  createHandover,
+  listHandovers,
+  listShiftEmployees
+} from '../services/custodyService.ts';
 
 export const shiftRouter = Router();
 
@@ -151,6 +157,32 @@ shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts
   res.json(dailyReconciliation(db, req.user!.propertyId, date));
 });
 
+// ------------------------------------------------------- custody handover
+// (migration 045, program item 4): explicit handover to a NAMED
+// employee — container + amount + custody ledger. Operational record
+// only: no journal, no balance change (see custodyService.ts).
+// GETs are registered BEFORE GET /shifts/:id so 'handovers' and
+// 'employees' are never read as a shift id.
+
+shiftRouter.get('/shifts/handovers', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string>;
+  res.json(
+    listHandovers(db, req.user!.propertyId, {
+      shiftId: q.shiftId ? Number(q.shiftId) : undefined,
+      status: q.status,
+      toUserId: q.toUserId ? Number(q.toUserId) : undefined,
+      page: q.page ? Number(q.page) : undefined,
+      pageSize: q.pageSize ? Number(q.pageSize) : undefined
+    })
+  );
+});
+
+shiftRouter.get('/shifts/employees', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ employees: listShiftEmployees(db, req.user!.propertyId) });
+});
+
 shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(getEnvelope(db, req.user!.propertyId, Number(req.params.id)));
@@ -166,6 +198,47 @@ shiftRouter.post('/shifts/:id/receive', requireAuth, requirePermission('shifts.r
     return { body: out };
   });
 });
+
+// ------------------------------------------------------- custody handover
+
+shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const b = (req.body || {}) as {
+    toUserId?: number;
+    containerId?: number;
+    amount?: number;
+    currency?: string;
+    note?: string;
+  };
+  if (!b.toUserId || !b.containerId || b.amount === undefined) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'toUserId و containerId و amount مطلوبة لتسليم العهدة' });
+    return;
+  }
+  const out = withTransaction(db, () =>
+    createHandover(db, req.user!.propertyId, req.user!, {
+      shiftId: Number(req.params.id),
+      toUserId: Number(b.toUserId),
+      containerId: Number(b.containerId),
+      amount: Number(b.amount),
+      currency: b.currency ? String(b.currency) : undefined,
+      note: b.note ? String(b.note) : undefined
+    })
+  );
+  res.status(201).json({ handover: out });
+});
+
+shiftRouter.post(
+  '/shifts/handovers/:handoverId/accept',
+  requireAuth,
+  requirePermission('shifts.view'),
+  (req: AuthedRequest, res) => {
+    const db = getDb();
+    const out = withTransaction(db, () =>
+      acceptHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId))
+    );
+    res.json({ handover: out });
+  }
+);
 
 shiftRouter.post(
   '/shifts/:id/operations/:opId/ledger',
