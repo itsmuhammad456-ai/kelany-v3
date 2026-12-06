@@ -34,7 +34,7 @@ import {
   type HkTaskRow
 } from '../services/housekeepingService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
-import { createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation } from '../services/fbOrderService.ts';
+import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation, repeatLastFbOrder } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
@@ -560,6 +560,23 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
         )
         .all(o.id)
     }));
+    // Repeat-last-order (program item 7, GAP §7): the latest confirmed
+    // order is what the card's «تكرار آخر طلب» button copies. Orders
+    // are id-ascending, so the last element is the latest.
+    const last = withLines.length > 0 ? withLines[withLines.length - 1] : null;
+    const lastOrder = last
+      ? {
+          orderNumber: last.order_number,
+          totalAmount: Number(last.total_amount || 0),
+          createdAt: last.created_at,
+          lines: (last.lines as Array<{ menu_item_id: number; name_ar: string; name_en: string; quantity: number }>).map((l) => ({
+            menuItemId: l.menu_item_id,
+            nameAr: l.name_ar,
+            nameEn: l.name_en,
+            quantity: Number(l.quantity || 0)
+          }))
+        }
+      : null;
     const open = withLines.filter((o) => !o.is_archived);
     const archived = withLines.filter((o) => o.is_archived);
     const sum = (rows: typeof withLines, f: 'subtotal' | 'discount_amount' | 'tax_amount' | 'total_amount') =>
@@ -594,6 +611,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       orders: withLines,
       openOrders: open,
       archivedOrders: archived,
+      lastOrder,
       buffetLines,
       buffetSubtotal: sum(withLines, 'subtotal'),
       buffetDiscount: sum(withLines, 'discount_amount'),
@@ -1084,6 +1102,23 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
   });
 });
 
+// ===== REPEAT LAST ORDER (program item 7, GAP §7) =====
+// One tap re-orders the guest's last confirmed order (same items +
+// quantities) as a brand-new order through createFbOrder — same
+// in-house check, same current-menu pricing, same recipe deduction,
+// same journal + folio. No discount is copied (each order's discount
+// needs its own reason / manager approval). No previous order → 404
+// (the UI disables the button in that case); a checked-out guest →
+// the same GUEST_NOT_CHECKED_IN 409 as a fresh order.
+opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+  runIdempotent(req, res, (db): { statusCode: number; body: Record<string, unknown> } => {
+    const pid = req.user!.propertyId;
+    const bookingId = Number((req.body as Record<string, unknown> | undefined)?.bookingId);
+    if (!bookingId) throw new Error('bookingId is required');
+    return repeatLastFbOrder(db, pid, req.user!, bookingId);
+  });
+});
+
 // ===== EDIT A POSTED BUFFET ORDER (P1-2, Track 2) =====
 // A wrong line no longer means manager-only whole-order void +
 // recreate. PATCH replaces the order's lines (add / remove / change
@@ -1210,6 +1245,9 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       if (qty <= 0) throw new Error('Quantity must be positive');
       const lineTotal = roundMoney(mi.sale_price * qty);
       subtotal = roundMoney(subtotal + lineTotal);
+      // Same recipe-link guard as creation: a recipe/stock item with
+      // no link must never sell silently with no deduction.
+      assertMenuItemStockLinked(txDb, mi);
       const ingredients = txDb.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{ inventory_item_id: number; quantity: number }>;
       const whId = mi.warehouse_id || defaultWh?.id || 1;
       let lineRecipeCost = 0;

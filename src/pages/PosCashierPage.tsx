@@ -54,9 +54,13 @@ type BuffetLine = {
   orderNumber: string; orderId: number; orderDate: string; itemNameAr: string; itemNameEn: string;
   quantity: number; unitPrice: number; lineTotal: number; archived: boolean;
 };
+type LastFbOrder = { orderNumber: string; totalAmount: number; createdAt: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number }> };
 type PosCard = {
   bookingId: number; bookingNumber: string; guestNameAr: string; rooms: string[]; inHouse: boolean;
   orders: PosOrder[]; openOrders: PosOrder[]; archivedOrders: PosOrder[];
+  // Latest confirmed order — the «تكرار آخر طلب» button copies it.
+  // Null when the guest has never ordered (button disabled then).
+  lastOrder: LastFbOrder | null;
   buffetLines: BuffetLine[]; buffetSubtotal: number; buffetDiscount: number; buffetTax: number;
   openSubtotal: number; openDiscount: number; openTax: number; openTotal: number;
   archivedTotal: number; fbTotal: number; paid: number; folioDue: number; folioServicesTotal: number;
@@ -933,6 +937,40 @@ export const FbPage: React.FC<{
     setTab('order-guest');
     setMsg('');
   };
+  // Repeat last order (program item 7, GAP §7): one tap re-orders the
+  // guest's last confirmed order — same items + quantities, new order
+  // number, same price/stock/journal/folio path as a fresh order
+  // (the server does the copy; no discount is carried over). The
+  // button is disabled when the guest is not in-house or never
+  // ordered — the server re-checks both and answers 404/409.
+  const repeatLastOrder = async (card: PosCard) => {
+    if (!card.inHouse || !card.lastOrder) return;
+    setMsg('');
+    try {
+      const r = await apiFetch<{ orderId: number; orderNumber: string; totalAmount: number; lossWarning?: boolean; repeatedFromOrderNumber: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> }>('/api/fb/orders/repeat', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({ bookingId: card.bookingId })
+      });
+      beep('success');
+      setKotModal({
+        orderId: r.orderId,
+        orderNumber: r.orderNumber,
+        label: `${ar ? 'غرفة' : 'Room'} ${card.rooms.join('، ') || ''} • ${card.guestNameAr}`,
+        lines: r.lines.map((l) => ({ name: ar ? l.nameAr : l.nameEn, qty: l.quantity, total: Math.round(l.unitPrice * l.quantity * 100) / 100 }))
+      });
+      setMsg(
+        `${ar ? 'تم تكرار آخر طلب' : 'Last order repeated'} ${r.repeatedFromOrderNumber} ← ${r.orderNumber} — ${fmtMoney(r.totalAmount, cur)} ${ar ? '— تم ترحيله على حساب الغرفة وخصم مكونات الوصفة من المخزن' : '— posted to the room folio & recipe stock deducted'}`
+      );
+      if (r.lossWarning) {
+        setMsg((prev) => `${prev} ${ar ? '⚠️ تنبيه: هذا الطلب بيتباع أقل من تكلفته (خسارة) — راجعه مع المدير.' : '⚠️ Warning: this order sells below cost (loss-making) — review with the manager.'}`);
+      }
+      await load();
+    } catch (err) {
+      beep('warn');
+      setMsg((err as Error).message);
+    }
+  };
   // Split order entries: guest orders (room cards) and staff/manager
   // orders (staff cards) are separate tabs with separate pickers.
   const openGuestOrder = (key?: string) => {
@@ -1773,6 +1811,25 @@ export const FbPage: React.FC<{
                       className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1 disabled:opacity-40"
                     >
                       <Plus className="w-4 h-4" /> {ar ? 'طلب جديد' : 'New Order'}
+                    </button>
+                    {/* Repeat last order (program item 7, GAP §7): same
+                        items + quantities as the guest's last confirmed
+                        order, as a new order. Disabled when the guest
+                        is not in-house or never ordered — the tooltip
+                        says which. */}
+                    <button
+                      onClick={() => repeatLastOrder(c)}
+                      disabled={!c.inHouse || !c.lastOrder}
+                      title={
+                        !c.inHouse
+                          ? (ar ? 'النزيل غادر — لا يمكن تكرار طلب' : 'Guest checked out — cannot repeat an order')
+                          : !c.lastOrder
+                            ? (ar ? 'لا يوجد طلب سابق لهذا النزيل' : 'This guest has no previous order')
+                            : (ar ? `تكرار آخر طلب ${c.lastOrder.orderNumber}: ${c.lastOrder.lines.map((l) => `${l.nameAr} × ${l.quantity}`).join('، ')}` : `Repeat last order ${c.lastOrder.orderNumber}: ${c.lastOrder.lines.map((l) => `${l.nameEn} × ${l.quantity}`).join(', ')}`)
+                      }
+                      className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold flex items-center justify-center gap-1 disabled:opacity-40"
+                    >
+                      <RotateCcw className="w-4 h-4" /> {ar ? 'تكرار آخر طلب' : 'Repeat Last Order'}
                     </button>
                     {buffetRemaining(c) > 0 && (
                       <button
