@@ -15,6 +15,7 @@ import {
   quadOutputSize,
   validateRelativeQuad,
   relativeToAbsolute,
+  defaultPerspectiveCorners,
   type WarpPoint
 } from '../src/lib/perspectiveWarp.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../server/services/perspectiveService.ts';
@@ -178,4 +179,20 @@ test('server warp: a bow-tie quad is a 400-style PerspectiveError, file untouche
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Crop-fix track (2026-12-06): the default perspective quad is the WHOLE
+// photo — the old inset quad (0.18/0.15–0.82/0.85) sat far inside a
+// frame-filling card and warped a clipped card when the receptionist did
+// not drag all four dots outward first.
+test('default perspective corners: the whole photo, TL/TR/BR/BL order', () => {
+  const corners = defaultPerspectiveCorners();
+  assert.deepEqual(corners, [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 }
+  ]);
+  // The default quad is valid (convex, non-degenerate).
+  assert.equal(validateRelativeQuad(corners), null);
 });
