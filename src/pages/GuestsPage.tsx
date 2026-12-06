@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
@@ -20,7 +20,7 @@ interface GuestRow {
   total_stays: number;
 }
 
-export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number }> = ({ lang, user, refreshSignal }) => {
+export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
   // No scrolling: 10 guests per page, numbered pages.
@@ -67,6 +67,17 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   useEffect(() => {
     load();
   }, [q, refreshSignal]);
+
+  // Quick action from the home screen: the add-guest form is always
+  // visible at the top of this page, so the action just puts the
+  // cursor in its first field, then consumes itself.
+  const guestNameArRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (initialAction === 'new-guest') {
+      guestNameArRef.current?.focus();
+      onActionConsumed?.();
+    }
+  }, [initialAction, onActionConsumed]);
 
   const openDetail = async (id: number) => {
     const res = await apiFetch<NonNullable<typeof selected>>(`/api/guests/${id}`);
@@ -169,7 +180,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       {msg && <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold">{msg}</div>}
 
       <form onSubmit={createGuest} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
-        <input type="text" value={fullNameAr} onChange={(e) => setFullNameAr(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالعربية' : 'Arabic Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" required />
+        <input ref={guestNameArRef} type="text" value={fullNameAr} onChange={(e) => setFullNameAr(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالعربية' : 'Arabic Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" required />
         <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالإنجليزية' : 'English Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
         <input type="text" value={idNumber} onChange={(e) => setIdNumber(e.target.value)} placeholder={lang === 'ar' ? 'رقم الهوية / الجواز' : 'ID / Passport #'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
         <input type="text" value={nationality} onChange={(e) => setNationality(e.target.value)} placeholder={lang === 'ar' ? 'الجنسية' : 'Nationality'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />

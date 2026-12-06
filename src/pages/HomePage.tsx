@@ -3,20 +3,32 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { useNotifications } from '../lib/notifications';
+import { visibleQuickActions, type QuickActionKey } from '../lib/quickActions';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
 import type { CollectionsToday } from '../lib/collections';
 
 // New home screen — the top bar + big cards replace the sidebar entirely.
 // Every card carries a REAL quick number from live data (no demo numbers).
+interface RoomTypeAvailability {
+  id: number;
+  nameAr: string;
+  nameEn: string;
+  total: number;
+  available: number;
+}
+
 interface DashboardData {
   rooms: { total: number; available: number; occupied: number; reserved: number; dirty: number; cleaning: number; maintenance: number };
+  // Rooms free TONIGHT (today → tomorrow) per room type, from the
+  // bookings — the same single source the booking flow uses.
+  availableByType: RoomTypeAvailability[];
   occupancyRate: number;
   arrivalsToday: number;
   departuresToday: number;
@@ -59,7 +71,7 @@ export const HomePage: React.FC<{
   lang: Lang;
   property: HotelProperty | null;
   user: UserSession;
-  onNavigate: (r: RouteKey) => void;
+  onNavigate: (r: RouteKey, action?: string) => void;
   refreshSignal: number;
   online: boolean;
   installPrompt: Event | null;
@@ -155,6 +167,18 @@ export const HomePage: React.FC<{
   const d = data;
   const needCare = (d?.rooms.dirty || 0) + (d?.rooms.cleaning || 0) + (d?.rooms.maintenance || 0);
   const shiftOpen = shift?.status === 'OPEN';
+
+  // Quick actions (program item 6, GAP §6): one tap from the home
+  // screen into the flow that already exists — never a rebuilt flow.
+  // Each button shows only for a user who holds that action's own
+  // permission; the whole row hides when the user holds none.
+  const quickActions = visibleQuickActions(user.permissions);
+  const QUICK_ACTION_UI: Record<QuickActionKey, { icon: React.ComponentType<{ className?: string }>; titleAr: string; titleEn: string }> = {
+    checkin: { icon: DoorOpen, titleAr: 'تسجيل دخول', titleEn: 'Check-in' },
+    'new-booking': { icon: BookOpen, titleAr: 'حجز جديد', titleEn: 'New Booking' },
+    'new-guest': { icon: UserPlus, titleAr: 'إضافة نزيل', titleEn: 'Add Guest' },
+    'new-room': { icon: BedDouble, titleAr: 'إضافة غرفة', titleEn: 'Add Room' }
+  };
 
   const groups: HomeGroup[] = [
     {
@@ -261,6 +285,50 @@ export const HomePage: React.FC<{
         >
           {ar ? 'فتح مركز الوردية' : 'Open Shift Center'} <ArrowLeft className="w-3.5 h-3.5" />
         </button>
+      </div>
+
+      {/* Quick actions — one row, permission-gated (GAP §6). Each button
+          opens the existing flow: front-desk arrivals (check-in), the
+          booking wizard, the guests quick-add form, the add-room popup. */}
+      {quickActions.length > 0 && (
+        <div className="shrink-0 flex flex-wrap items-center gap-2" role="group" aria-label={ar ? 'إجراءات سريعة' : 'Quick actions'}>
+          <span className="hidden sm:flex items-center gap-1 text-[11px] font-extrabold text-[#0d2a45]/70 dark:text-slate-400">
+            <Zap className="w-3.5 h-3.5 text-amber-500" /> {ar ? 'إجراءات سريعة:' : 'Quick actions:'}
+          </span>
+          {quickActions.map((a) => {
+            const ui = QUICK_ACTION_UI[a.key];
+            const Icon = ui.icon;
+            return (
+              <button
+                key={a.key}
+                onClick={() => onNavigate(a.route, a.key)}
+                className="px-3 py-2 rounded-xl bg-[#0d2a45] text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm hover:bg-[#143a5e] transition"
+              >
+                <Icon className="w-4 h-4 text-amber-400" />
+                {ar ? ui.titleAr : ui.titleEn}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Rooms free TONIGHT by type — from the bookings (same source as
+          the booking flow), never from the room status column. */}
+      <div className="shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3 py-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs shadow-2xs">
+        <span className="font-extrabold flex items-center gap-1.5">
+          <BedDouble className="w-4 h-4 text-teal-600" />
+          {ar ? 'الغرف المتاحة الليلة حسب النوع' : 'Rooms free tonight by type'}
+        </span>
+        {d?.availableByType && d.availableByType.length > 0 ? (
+          d.availableByType.map((t) => (
+            <span key={t.id} className="text-slate-600 dark:text-slate-300">
+              {ar ? t.nameAr : t.nameEn}: <b className={t.available > 0 ? 'text-emerald-600' : 'text-rose-600'}>{t.available}</b>
+              <span className="text-slate-400">/{t.total}</span>
+            </span>
+          ))
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
       </div>
 
       {/* Section cards — every group fills the full width (auto-fit grid:

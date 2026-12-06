@@ -32,13 +32,17 @@ interface ReservationsPageProps {
   focusBookingId?: number | null;
   onClearFocusBooking?: () => void;
   onNavigate?: (route: RouteKey) => void;
+  /** Quick action from the home screen ('new-booking'): open the
+      booking wizard once on mount, then consume the action. */
+  initialAction?: string | null;
+  onActionConsumed?: () => void;
   /** Open a booking's buffet card (App-level: sets the buffet focus
       booking and navigates to the buffet page). */
   onOpenBuffetCard?: (bookingId: number) => void;
 }
 
 export const ReservationsPage: React.FC<ReservationsPageProps> = ({
-  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate, onOpenBuffetCard
+  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate, onOpenBuffetCard, initialAction, onActionConsumed
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -169,6 +173,17 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       onClearFocusBooking?.();
     }
   }, [focusBookingId, onClearFocusBooking]);
+
+  // Quick action from the home screen: open the booking wizard once.
+  // The wizard button itself is gated by reservations.create, so the
+  // action is honoured only for a user who may create bookings.
+  useEffect(() => {
+    if (initialAction === 'new-booking' && canCreate) {
+      setWizardGroupId(null);
+      setWizardOpen(true);
+      onActionConsumed?.();
+    }
+  }, [initialAction, canCreate, onActionConsumed]);
 
   // D-1 — the KPI strip is 4 shift-driving numbers from the board API
   // (arrivals/departures done-vs-total, in-house, occupancy). Total /

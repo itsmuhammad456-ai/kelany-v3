@@ -138,10 +138,12 @@ function ModalShell({ title, onClose, children }: { title: string; onClose: () =
   );
 }
 
-export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
+export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({
   lang,
   property,
-  refreshSignal
+  refreshSignal,
+  initialAction,
+  onActionConsumed
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -188,6 +190,18 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const freeRoomsForSuite = rooms.filter(r => r.is_active && !roomsInSuites.has(r.id));
 
   useEffect(() => { load(); }, [refreshSignal]);
+
+  // Quick action from the home screen: open the add-room popup once,
+  // with the same defaults as the page's own «إضافة غرفة» button. The
+  // popup waits for the meta (buildings / floors / types) to load so
+  // the defaults are real ids, not 0.
+  useEffect(() => {
+    if (initialAction === 'new-room' && meta.buildings.length > 0 && meta.roomTypes.length > 0) {
+      setTab('rooms');
+      setRoomModal({ room_number: '', building_id: meta.buildings[0].id, floor_id: meta.floors[0]?.id || 0, room_type_id: meta.roomTypes[0].id, base_rate_override: '', notes: '', status: 'AVAILABLE' });
+      onActionConsumed?.();
+    }
+  }, [initialAction, meta, onActionConsumed]);
 
   const stats = useMemo(() => {
     const byStatus: Record<string, number> = {};

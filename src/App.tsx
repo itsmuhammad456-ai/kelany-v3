@@ -67,6 +67,13 @@ export default function App() {
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
+  // Quick-action handoff (program item 6, GAP §6): HomePage asks for a
+  // page AND an action ('new-booking' / 'new-guest' / 'new-room'); the
+  // target page opens its existing flow once on mount, then consumes
+  // the action so a later visit opens normally. Same pattern as
+  // focusBookingId above. The nonce keeps a repeated tap working even
+  // when the same action is requested twice in a row.
+  const [pageAction, setPageAction] = useState<{ route: RouteKey; action: string; nonce: number } | null>(null);
 
   useEffect(() => {
     localStorage.setItem('kelany_tabs', JSON.stringify(openTabs));
@@ -117,12 +124,15 @@ export default function App() {
     return need.some((p) => perms.includes(p));
   };
 
-  const navigate = (r: RouteKey) => {
+  const navigate = (r: RouteKey, action?: string) => {
     if (r !== 'dashboard' && user && !routeAllowed(r, user.permissions || [])) return;
     setActiveRoute(r);
     if (r !== 'dashboard') {
       setOpenTabs((tabs) => (tabs.includes(r) ? tabs : [...tabs, r]));
     }
+    // A quick action rides along to the target page; a plain navigation
+    // clears any stale one so it can never fire on a later visit.
+    setPageAction(action ? { route: r, action, nonce: Date.now() } : null);
   };
 
   // Drop persisted tabs the current user may not open (e.g. a tab
@@ -353,13 +363,13 @@ export default function App() {
       onInstallPwa={handleInstallPwa}
     >
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} />}
+      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} />}
+      {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
+      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
