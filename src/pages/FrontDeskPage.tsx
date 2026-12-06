@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, BedDouble, BellRing, X } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -12,6 +12,7 @@ import { CollectionReminderWindow } from '../components/reservations/CollectionR
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
 import { CollectionsMonitor } from '../components/reservations/CollectionsMonitor';
 import type { CollectionsToday } from '../lib/collections';
+import { buildNeedsAttention } from '../lib/needsAttention';
 
 // Professional Reception Dashboard — no-scroll layout (content budget
 // ~641px at 1366x768, same as CashPage):
@@ -87,6 +88,27 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     }
   };
 
+  // "يحتاج انتباه" (program item 14, GAP §14): one unified list derived
+  // live from the board's own stay lists — same single source as every
+  // other tab, no extra fetch, no stored state. A stay in several lists
+  // (in-house AND overdue) appears once, with all its reasons.
+  // NOTE: this hook sits BEFORE the `if (!board)` early return below —
+  // hooks must run in the same order on every render.
+  const attention = useMemo(() => {
+    if (!board) return [];
+    const all = [
+      ...board.arrivals,
+      ...board.departures,
+      ...board.inHouse,
+      ...board.overdue,
+      ...board.tomorrowArrivals
+    ];
+    return buildNeedsAttention(all).map(({ stay, reasons }) => ({
+      ...stay,
+      attention_reasons: reasons
+    }));
+  }, [board]);
+
   if (!board) return <div className="h-full p-4 text-xs text-slate-500">Loading...</div>;
 
   const q = search.trim().toLowerCase();
@@ -118,6 +140,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     { key: 'departure', label: ar ? 'المغادرة' : 'Departures', count: filterStays(board.departures).length },
     { key: 'inhouse', label: ar ? 'المقيمون' : 'In-House', count: filterStays(board.inHouse).length },
     { key: 'overdue', label: ar ? 'متأخرة' : 'Overdue', count: filterStays(board.overdue).length },
+    { key: 'attention', label: ar ? 'يحتاج انتباه' : 'Needs Attention', count: attention.length },
     { key: 'tomorrow', label: ar ? 'وصول الغد' : "Tomorrow's Arrivals", count: filterStays(board.tomorrowArrivals).length },
     { key: 'collections', label: ar ? 'التحصيل اليومي' : 'Collections', count: collections?.rows.length ?? 0 }
   ];
@@ -236,7 +259,13 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
                   <span>{t.label}</span>
                   <span
                     className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
-                      active ? 'bg-[#c9a227] text-slate-950' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                      // "يحتاج انتباه" counts unread work: an amber count
+                      // when non-empty so it catches the eye even inactive.
+                      t.key === 'attention' && t.count > 0 && !active
+                        ? 'bg-amber-500 text-white'
+                        : active
+                          ? 'bg-[#c9a227] text-slate-950'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
                     }`}
                   >
                     {t.count}
@@ -256,6 +285,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
                 inHouse={board.inHouse}
                 overdue={board.overdue}
                 tomorrowArrivals={board.tomorrowArrivals}
+                attention={attention}
                 search={search}
                 lang={lang}
                 onAction={act}

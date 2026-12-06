@@ -4,6 +4,8 @@
 // GET /api/frontdesk/board returns BoardData (see backend brief).
 // Frontend components import these types; FrontDeskPage.tsx wires them.
 
+import type { AttentionReason } from '../../lib/needsAttention';
+
 export interface FrontDeskStay {
   id: number;
   stay_number: string;
@@ -32,6 +34,17 @@ export interface FrontDeskStay {
   guest_due?: number;
   pending_amount?: number;
   pending_covered_due?: number;
+  // "يحتاج انتباه" (program item 14, GAP §14) — all from the board
+  // payload itself, no extra fetch:
+  //   notes          — stay notes (stays.notes, already in s.*).
+  //   booking_notes  — booking special requests / notes (bookings.notes).
+  //   has_guest_note — 1 when the guest's file has a guest_notes row.
+  //   attention_reasons — attached client-side by buildNeedsAttention;
+  //     never sent by the server.
+  notes?: string;
+  booking_notes?: string | null;
+  has_guest_note?: number | boolean;
+  attention_reasons?: AttentionReason[];
 }
 
 export interface BoardKpis {

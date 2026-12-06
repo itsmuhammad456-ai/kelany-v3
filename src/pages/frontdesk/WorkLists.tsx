@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, LogIn, LogOut, X } from 'lucide-react';
+import { AlertTriangle, FileText, LogIn, LogOut, StickyNote, X } from 'lucide-react';
 import type { Lang } from '../../types';
 import { fmtMoney } from '../../i18n';
 import { Pagination, paginate, usePagination } from '../../components/Pagination';
+import { ATTENTION_REASON_META, attentionNoteText } from '../../lib/needsAttention';
 import type { FrontDeskStay } from './types';
 
 export interface WorkListsProps {
@@ -11,6 +12,10 @@ export interface WorkListsProps {
   inHouse: FrontDeskStay[];
   overdue: FrontDeskStay[];
   tomorrowArrivals: FrontDeskStay[];
+  // "يحتاج انتباه" (program item 14): pre-derived, de-duplicated stays
+  // with attention_reasons attached (see src/lib/needsAttention.ts).
+  // Optional so older callers keep working.
+  attention?: FrontDeskStay[];
   search: string;
   lang: Lang;
   onAction: (stayId: number, action: 'check-in' | 'check-out') => void;
@@ -25,7 +30,7 @@ export interface WorkListsProps {
 const PER_PAGE = 4;
 
 type SectionAction = 'check-in' | 'check-out' | null;
-export type SectionKind = 'arrival' | 'departure' | 'inhouse' | 'overdue' | 'tomorrow';
+export type SectionKind = 'arrival' | 'departure' | 'inhouse' | 'overdue' | 'tomorrow' | 'attention';
 
 export const WorkLists: React.FC<WorkListsProps> = ({
   arrivals,
@@ -33,6 +38,7 @@ export const WorkLists: React.FC<WorkListsProps> = ({
   inHouse,
   overdue,
   tomorrowArrivals,
+  attention = [],
   search,
   lang,
   onAction,
@@ -63,7 +69,10 @@ export const WorkLists: React.FC<WorkListsProps> = ({
             (st.full_name_ar || '').toLowerCase().includes(q) ||
             (st.full_name || '').toLowerCase().includes(q) ||
             (st.phone || '').toLowerCase().includes(q) ||
-            st.booking_number.toLowerCase().includes(q)
+            st.booking_number.toLowerCase().includes(q) ||
+            // Attention rows only: the note text itself is searchable,
+            // so the receptionist can find "سرير إضافي" by typing it.
+            (st.attention_reasons ? attentionNoteText(st).toLowerCase().includes(q) : false)
         );
 
   const openStay = (stay: FrontDeskStay, action: SectionAction) => {
@@ -130,6 +139,29 @@ export const WorkLists: React.FC<WorkListsProps> = ({
       );
     }
     return null;
+  };
+
+  /** Reason chips for "يحتاج انتباه" rows: the note / guest-file reasons.
+      The balance reason is NOT a chip here — the BalanceChip next to it
+      already shows "متبقٍ X", which IS the reason with its amount. */
+  const ReasonChips: React.FC<{ stay: FrontDeskStay }> = ({ stay }) => {
+    const reasons = stay.attention_reasons ?? [];
+    return (
+      <>
+        {reasons.includes('note') && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+            <FileText className="h-3 w-3" />
+            {ar ? ATTENTION_REASON_META.note.labelAr : ATTENTION_REASON_META.note.labelEn}
+          </span>
+        )}
+        {reasons.includes('guest_note') && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-800 dark:bg-sky-500/20 dark:text-sky-300">
+            <StickyNote className="h-3 w-3" />
+            {ar ? ATTENTION_REASON_META.guest_note.labelAr : ATTENTION_REASON_META.guest_note.labelEn}
+          </span>
+        )}
+      </>
+    );
   };
 
   const ActionButton: React.FC<{ stay: FrontDeskStay; action: 'check-in' | 'check-out' }> = ({
@@ -212,8 +244,14 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                     {st.booking_number} • {st.check_in_date} → {st.check_out_date}
                     {st.phone ? ` • ${st.phone}` : ''}
                   </div>
+                  {kind === 'attention' && attentionNoteText(st) && (
+                    <div className="truncate text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      “{attentionNoteText(st)}”
+                    </div>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {kind === 'attention' && <ReasonChips stay={st} />}
                   <BalanceChip stay={st} kind={kind} />
                   {action && <ActionButton stay={st} action={action} />}
                 </div>
@@ -253,9 +291,11 @@ export const WorkLists: React.FC<WorkListsProps> = ({
           ? { title: ar ? 'النزلاء المقيمون حالياً' : 'In-House Guests', items: inHouse, kind: 'inhouse', action: 'check-out' }
           : onlySection === 'overdue'
             ? { title: ar ? 'حجوزات / مغادرات متأخرة' : 'Overdue / Late', items: overdue, kind: 'overdue' }
-            : onlySection === 'tomorrow'
-              ? { title: ar ? 'وصول الغد (معاينة)' : "Tomorrow's Arrivals (preview)", items: tomorrowArrivals, kind: 'tomorrow', muted: true }
-              : null;
+            : onlySection === 'attention'
+              ? { title: ar ? 'يحتاج انتباه' : 'Needs Attention', items: attention, kind: 'attention' }
+              : onlySection === 'tomorrow'
+                ? { title: ar ? 'وصول الغد (معاينة)' : "Tomorrow's Arrivals (preview)", items: tomorrowArrivals, kind: 'tomorrow', muted: true }
+                : null;
 
   return (
     <div className={onlySection ? 'h-full min-h-0' : undefined}>
@@ -389,6 +429,29 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                   </div>
                 )}
               </div>
+              {/* "يحتاج انتباه" (item 14): the reason's content, on the
+                  card the row links to — the booking note verbatim, and
+                  a pointer to the guest file when the reason is a
+                  guest-file note. */}
+              {attentionNoteText(sel) && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-950/40">
+                  <div className="flex items-center gap-1.5 font-bold text-amber-800 dark:text-amber-300">
+                    <FileText className="h-3.5 w-3.5" />
+                    {ar ? 'الطلبات الخاصة والملاحظات' : 'Special Requests & Notes'}
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap text-slate-700 dark:text-slate-300">
+                    {attentionNoteText(sel)}
+                  </p>
+                </div>
+              )}
+              {sel.has_guest_note === 1 || sel.has_guest_note === true ? (
+                <div className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-sky-800 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <StickyNote className="h-3.5 w-3.5" />
+                    {ar ? 'يوجد ملاحظة على ملف النزيل — راجع صفحة النزلاء' : 'There is a note on the guest file — see the Guests page'}
+                  </div>
+                </div>
+              ) : null}
               {selected.action && (
                 <button
                   onClick={() => runAction(sel.id, selected.action as 'check-in' | 'check-out')}

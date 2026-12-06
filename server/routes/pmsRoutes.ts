@@ -4119,7 +4119,9 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const baseQuery = `
     SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
            COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
-           bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+           bk.booking_number, bk.currency AS booking_currency, bk.notes AS booking_notes,
+           EXISTS(SELECT 1 FROM guest_notes gn WHERE gn.guest_id = g.id) AS has_guest_note,
+           g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
     FROM stays s
     JOIN rooms r ON r.id = s.room_id
     JOIN room_types rt ON rt.id = s.room_type_id
