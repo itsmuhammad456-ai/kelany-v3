@@ -5,6 +5,35 @@ import { apiFetch, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
+import { OcrImageLightbox } from '../components/OcrImageLightbox';
+
+/**
+ * GuestDocThumb — inline thumbnail of a saved card image in the guest
+ * documents section. Fetches the stored image once (Bearer token, never
+ * a ?token= URL) and renders it as an <img>; clicking it enlarges it in
+ * the centered popup. If the stored file is missing the thumbnail stays
+ * a small placeholder instead of a broken image. The thumb owns its
+ * object URL and revokes it when the detail panel unmounts — the detail
+ * cannot close while the popup is open (the popup backdrop covers it),
+ * so the URL stays valid while the popup shows it.
+ */
+const GuestDocThumb: React.FC<{ docId: number; label: string; onEnlarge: (url: string, label: string) => void }> = ({ docId, label, onEnlarge }) => {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    const token = getStoredToken();
+    fetch(`/api/ocr/image/${docId}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+      .then((r) => { if (!r.ok) throw new Error('load failed'); return r.blob(); })
+      .then((b) => { if (cancelled) return; objectUrl = URL.createObjectURL(b); setUrl(objectUrl); })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [docId]);
+  if (failed) return <span className="w-20 h-14 rounded border border-slate-200 dark:border-slate-700 flex items-center justify-center text-[10px] text-slate-400 font-bold shrink-0">لا توجد صورة</span>;
+  if (!url) return <span className="w-20 h-14 rounded border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 animate-pulse shrink-0" />;
+  return <img src={url} alt={label} title="اضغط للتكبير" onClick={() => onEnlarge(url, label)} className="w-20 h-14 object-cover rounded border border-slate-200 dark:border-slate-700 cursor-pointer shrink-0" />;
+};
 import {
   computeGuestDocStatus,
   GUEST_DOC_STATUS_META,
@@ -83,6 +112,8 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const canScanId = user.permissions.includes('ocr.scan');
   // Stay documents print ("طباعة وثيقة النزيل") — single-guest reprint.
   const [docsGuestId, setDocsGuestId] = useState<number | null>(null);
+  /** Stored card image popup: the thumbnail owns the object URL, the popup only displays it. */
+  const [docLightbox, setDocLightbox] = useState<{ url: string; label: string } | null>(null);
 
   const handleOcrLinked = (g: OcrConfirmedGuest) => {
     load();
@@ -148,23 +179,6 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       setGuestDocs(d.documents || []);
     } catch {
       setGuestDocs([]);
-    }
-  };
-
-  /** PII image view: fetch with the Bearer token, open a blob URL, revoke it. Never ?token= in a URL. */
-  const viewGuestDoc = async (id: number) => {
-    try {
-      const token = getStoredToken();
-      const res = await fetch(`/api/ocr/image/${id}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
-      if (!res.ok) throw new Error(lang === 'ar' ? 'تعذّر عرض صورة المستند' : 'Could not view the document image');
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    } catch (err) {
-      setMsg((err as Error).message);
     }
   };
 
@@ -367,9 +381,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                   <span className="font-semibold">{d.document_type} — {d.status}</span>
                   <span className="text-slate-500">{d.created_at}</span>
                   {canViewPii && d.image_url && (
-                    <button onClick={() => viewGuestDoc(d.id)} className="px-2 py-1 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer shrink-0">
-                      {lang === 'ar' ? 'عرض الصورة' : 'View image'}
-                    </button>
+                    <GuestDocThumb docId={d.id} label={`${d.document_type} — ${d.status}`} onEnlarge={(url, label) => setDocLightbox({ url, label })} />
                   )}
                 </div>
               ))
@@ -487,6 +499,8 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           onClose={() => setDocsGuestId(null)}
         />
       )}
+
+      <OcrImageLightbox open={!!docLightbox} onClose={() => setDocLightbox(null)} src={docLightbox?.url ?? null} title={docLightbox?.label ?? ''} lang={lang} />
     </div>
   );
 };
