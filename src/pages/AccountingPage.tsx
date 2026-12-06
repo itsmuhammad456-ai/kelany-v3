@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, RotateCcw, Plus, Lock, X, Eye, Pencil, Trash2, Download, Printer, Search, Landmark, Scale, FileText, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
-import type { HotelProperty, Lang, UserSession } from '../types';
+import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { policyFromSettings, SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { fmtMoney } from '../i18n';
@@ -113,7 +113,17 @@ type LedgerData = { lines: LedgerLine[]; openingBalance: number; total: number; 
 type MonthlyPnl = { months: Array<{ month: string; revenue: number; expense: number; netIncome: number }>; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }> };
 type ArAging = { rows: Array<{ accountId: number; accountCode: string; accountNameAr: string; partyType: string; partyId: number | null; partyName: string; current: number; d31: number; d61: number; d91: number; total: number; checkedOutWithBalance: boolean }>; totals: { current: number; d31: number; d61: number; d91: number; total: number } };
 type DeptPnl = { centers: Array<{ id: number | null; code: string; name_ar: string; revenue: number; expense: number; netIncome: number; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; net: number }> }>; totals: { revenue: number; expense: number; netIncome: number } };
-type CashDrift = { rows: Array<{ containerId: number; containerCode: string; containerNameAr: string; currency: string; containerTotalNative: number; containerTotalBase: number; glBalance: number; glCombined: number; difference: number; status: 'OK' | 'DRIFT' | 'FX_REVALUATION'; note: string; fxUnconverted: boolean }>; grandGlTotal: number; grandContainerTotalBase: number; grandDifference: number; isBalanced: boolean; fxUnconvertedCurrencies: string[] };
+type CashDrift = { rows: Array<{ containerId: number; containerCode: string; containerNameAr: string; currency: string; kind: string; containerTotalNative: number; containerTotalBase: number; glBalance: number; glCombined: number; difference: number; status: 'OK' | 'DRIFT' | 'FX_REVALUATION'; note: string; fxUnconverted: boolean }>; grandGlTotal: number; grandContainerTotalBase: number; grandDifference: number; isBalanced: boolean; fxUnconvertedCurrencies: string[] };
+// Item 10 (GAP §10) — owner view: liquidity distribution + financial
+// tasks. Same payload as GET /api/accounting/owner-tasks.
+type LiquidityContainer = { id: number; code: string; nameAr: string; currency: string; totalNative: number; totalBase: number | null; fxUnconverted: boolean };
+type LiquidityGroup = { key: 'cash' | 'wallets' | 'banks' | 'other'; labelAr: string; labelEn: string; totalBase: number; containers: LiquidityContainer[] };
+type LiquidityBox = { id: number; code: string; nameAr: string; nameEn: string; totalBase: number };
+type OwnerTaskItem = { kind: 'APPROVAL' | 'SHIFT_VARIANCE' | 'CHANNEL_SETTLEMENT'; id: number; ref: string; titleAr: string; titleEn: string; detailAr: string; detailEn: string; amount: number; currency: string; ageDays: number; createdAt: string; route: 'approvals' | 'shifts' | 'channels' };
+type OwnerTasksData = {
+  liquidity: { currency: string; grandTotalBase: number; groups: LiquidityGroup[]; boxes: LiquidityBox[]; fxUnconvertedCurrencies: string[] };
+  tasks: { counts: { approvals: number; shifts: number; settlements: number; total: number }; items: OwnerTaskItem[] };
+};
 type ClosePreview = { period: Period; trialBalanceBalanced: boolean; trialBalanceTotalDebit: number; trialBalanceTotalCredit: number; draftJournalsInPeriod: number; pendingApprovals: number; netIncome: number; closingLines: Array<{ accountId: number; code: string; name_ar: string; debit: number; credit: number }>; retainedEarningsAccount: { id: number; code: string; name_ar: string } | null };
 type CashContainer = { id: number; code: string; name_ar: string; currency: string; balance: number; is_active: number };
 
@@ -193,10 +203,11 @@ function OwnerCard({ testId, label, sub, value, hint, tone, onClick }: {
   );
 }
 
-export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
+export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; onNavigate?: (r: RouteKey) => void }> = ({
   lang,
   property,
-  refreshSignal
+  refreshSignal,
+  onNavigate
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -231,6 +242,8 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const [arAging, setArAging] = useState<ArAging | null>(null);
   const [deptPnl, setDeptPnl] = useState<DeptPnl | null>(null);
   const [cashDrift, setCashDrift] = useState<CashDrift | null>(null);
+  // Item 10 (GAP §10) — owner liquidity distribution + financial tasks.
+  const [ownerTasks, setOwnerTasks] = useState<OwnerTasksData | null>(null);
   // Close preview + commission settle modals
   const [closePreview, setClosePreview] = useState<ClosePreview | null>(null);
   const [settleModal, setSettleModal] = useState<{ amount: string; containerId: string; reference: string; notes: string } | null>(null);
@@ -399,6 +412,20 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 
   useEffect(() => {
     if (tab === 'reports' || tab === 'owner') loadReports();
+  }, [tab, refreshSignal]);
+
+  // Item 10 — owner liquidity + tasks load with the owner view only.
+  const loadOwnerTasks = async () => {
+    try {
+      const res = await apiFetch<OwnerTasksData>('/api/accounting/owner-tasks');
+      setOwnerTasks(res);
+    } catch {
+      setOwnerTasks(null);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'owner') loadOwnerTasks();
   }, [tab, refreshSignal]);
 
   const postableAccounts = useMemo(() => coa.filter((a) => a.is_postable), [coa]);
@@ -767,7 +794,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             {ar ? `أرقام شهر ${currentMonthLabel || '…'}` : `This month ${currentMonthLabel || '…'}`}
             <span className="block text-[11px] font-bold text-slate-500 mt-0.5">{ar ? 'كل رقم تحت اضغط عليه يفتح لك التفصيل وراه' : 'Tap any number to open its detail'}</span>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2.5">
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
             <OwnerCard
               testId="owner-income"
               label={ar ? 'دخل الشهر' : 'Money in this month'}
@@ -822,6 +849,81 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               tone="due"
               onClick={() => setTab('tb')}
             />
+          </div>
+          {/* Item 10 (GAP §10) — liquidity distribution + financial tasks.
+              Compact by design: the owner view must fit 1366×768 with
+              zero scroll inside MAIN, so both cards are single-line rows. */}
+          <div className="grid md:grid-cols-2 gap-2.5">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2.5" data-testid="owner-liquidity">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-extrabold text-[#0d2a45] dark:text-white">{ar ? 'توزيع السيولة — فلوسنا فين؟' : 'Liquidity — where is our money?'}</div>
+                <button type="button" onClick={() => onNavigate?.('cash')} className="text-[11px] font-bold text-amber-600 cursor-pointer shrink-0">{ar ? 'الخزينة ←' : 'Cash →'}</button>
+              </div>
+              <div className="text-[11px] text-slate-500 font-bold mt-0.5">
+                {ar ? `الإجمالي ${ownerTasks ? fmtMoney(ownerTasks.liquidity.grandTotalBase, cur) : '…'}` : `Total ${ownerTasks ? fmtMoney(ownerTasks.liquidity.grandTotalBase, cur) : '…'}`}
+                {ownerTasks && ownerTasks.liquidity.fxUnconvertedCurrencies.length > 0 && (
+                  <span className="text-amber-600"> • {ar ? `بدون سعر صرف: ${ownerTasks.liquidity.fxUnconvertedCurrencies.join('، ')}` : `No FX rate: ${ownerTasks.liquidity.fxUnconvertedCurrencies.join(', ')}`}</span>
+                )}
+              </div>
+              <div className="grid grid-cols-4 gap-2 mt-2">
+                {(ownerTasks?.liquidity.groups || []).map((g) => {
+                  const pct = ownerTasks && ownerTasks.liquidity.grandTotalBase > 0 ? (g.totalBase / ownerTasks.liquidity.grandTotalBase) * 100 : 0;
+                  return (
+                    <div key={g.key} className="text-center min-w-0">
+                      <div className="text-[11px] font-bold text-slate-500 truncate">{ar ? g.labelAr : g.labelEn}</div>
+                      <div className="text-sm font-extrabold truncate" dir="ltr">{fmtMoney(g.totalBase, cur)}</div>
+                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden mt-1"><div className="h-full bg-[#c9a227] rounded-full" style={{ width: `${Math.min(100, pct)}%` }} /></div>
+                      <div className="text-[10px] text-slate-400 font-bold">{pct.toFixed(0)}%</div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="text-[11px] text-slate-500 font-bold mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 truncate">
+                {ar ? 'حسب الخزنة: ' : 'By cash box: '}
+                {ownerTasks ? ownerTasks.liquidity.boxes.map((b) => `${ar ? b.nameAr.replace(/^الخزينة /, '').replace(/^خزينة /, '') : b.nameEn.replace(' Cash Box', '').replace(' Cash Drawer', '').replace(' Treasury', '')} ${fmtMoney(b.totalBase, cur)}`).join(' • ') : '…'}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2.5" data-testid="owner-tasks">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-extrabold text-[#0d2a45] dark:text-white">
+                  {ar ? 'مهام مالية — حاجات مستنية قرار' : 'Financial tasks — awaiting a decision'}
+                  <span className="text-[10px] font-bold text-slate-400"> {ar ? '• بتتقفل لوحدها لما أصلها يخلص' : '• they close themselves once done'}</span>
+                </div>
+                {ownerTasks && ownerTasks.tasks.counts.total > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-[11px] font-extrabold shrink-0">{ownerTasks.tasks.counts.total}</span>
+                )}
+              </div>
+              {!ownerTasks ? (
+                <p className="text-[11px] text-slate-500 font-bold mt-2">…</p>
+              ) : ownerTasks.tasks.items.length === 0 ? (
+                <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mt-2">{ar ? 'مفيش مهام مالية مستنية ✓ — كل حاجة متسوية' : 'No financial tasks waiting ✓ — everything is settled'}</p>
+              ) : (
+                <div className="mt-1.5 space-y-1">
+                  {ownerTasks.tasks.items.slice(0, 3).map((t) => (
+                    <button
+                      key={`${t.kind}-${t.id}`}
+                      type="button"
+                      data-testid={`owner-task-${t.kind.toLowerCase()}-${t.id}`}
+                      title={ar ? t.detailAr : t.detailEn}
+                      onClick={() => onNavigate?.(t.route)}
+                      className="w-full flex items-center gap-2 text-start rounded-lg border border-slate-100 dark:border-slate-800 px-2 py-1 hover:border-[#c9a227] cursor-pointer"
+                    >
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${t.kind === 'APPROVAL' ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200' : t.kind === 'SHIFT_VARIANCE' ? 'bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200' : 'bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200'}`}>
+                        {t.kind === 'APPROVAL' ? (ar ? 'اعتماد' : 'Approval') : t.kind === 'SHIFT_VARIANCE' ? (ar ? 'وردية' : 'Shift') : (ar ? 'قناة' : 'Channel')}
+                      </span>
+                      <span className="flex-1 min-w-0 text-[11px] font-extrabold truncate">
+                        {ar ? t.titleAr : t.titleEn}{t.kind === 'APPROVAL' ? ` • ${t.ref}` : ''}
+                      </span>
+                      <span className="text-[11px] font-extrabold shrink-0" dir="ltr">{fmtMoney(t.amount, t.currency)}</span>
+                      <span className="text-[10px] text-slate-400 font-bold shrink-0">{t.ageDays > 0 ? (ar ? `منذ ${t.ageDays} يوم` : `${t.ageDays}d ago`) : (ar ? 'اليوم' : 'today')}</span>
+                    </button>
+                  ))}
+                  {ownerTasks.tasks.counts.total > 3 && (
+                    <p className="text-[11px] font-bold text-amber-600 pt-0.5">{ar ? `و ${ownerTasks.tasks.counts.total - 3} مهمة كمان — افتح صفحة الاعتمادات أو الورديات أو القنوات` : `And ${ownerTasks.tasks.counts.total - 3} more — open Approvals, Shifts or Channels`}</p>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
           <button
             type="button"

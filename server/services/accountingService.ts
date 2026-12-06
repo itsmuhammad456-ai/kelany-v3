@@ -856,6 +856,7 @@ export type CashDriftRow = {
   containerCode: string;
   containerNameAr: string;
   currency: string;
+  kind: string;
   containerTotalNative: number;
   containerTotalBase: number;
   glBalance: number;
@@ -898,6 +899,7 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
     code: string;
     name_ar: string;
     currency: string;
+    kind: string;
     account_id: number;
     account_code: string;
     is_shared: number;
@@ -1003,6 +1005,7 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
       containerCode: c.code,
       containerNameAr: c.name_ar,
       currency: c.currency,
+      kind: c.kind,
       containerTotalNative: totalNative,
       containerTotalBase: totalBase,
       glBalance: gl,

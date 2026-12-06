@@ -373,7 +373,7 @@ export default function App() {
       {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} />}
       {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} />}
+      {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={refreshSignal} />}
       {activeRoute === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={refreshSignal} />}
