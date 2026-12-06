@@ -6,6 +6,8 @@ import {
 import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { OcrCropper } from './OcrCropper';
+import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
+import type { UserZones } from '../lib/ocrUserZones';
 import { StayDocumentsModal } from './StayDocumentsModal';
 import type { WarpPoint } from '../lib/perspectiveWarp';
 
@@ -195,6 +197,14 @@ export interface ScanResponse {
     marriage?: { warnings?: string[] };
     /** ID-back blocks (printed fields), when present. */
     idBack?: { warnings?: string[] };
+    /** Manual zones (zones track): the boxes the receptionist drew for
+     * this scan, in relative 0–1 coords — echoed by the server so the
+     * review screen can draw them over the photo. */
+    zones?: {
+      name?: { x: number; y: number; width: number; height: number };
+      number?: { x: number; y: number; width: number; height: number };
+      husbandName?: { x: number; y: number; width: number; height: number };
+    };
   };
   duplicateGuest: { id: number; guest_code: string; full_name_ar: string; full_name?: string; id_number: string } | null;
 }
@@ -395,7 +405,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const canViewPii = !!effectiveUser?.permissions.includes('ocr.view_pii');
   const canScan = effectiveUser ? effectiveUser.permissions.includes('ocr.scan') : true; // server enforces; resolved by the time a scan runs
 
-  const [step, setStep] = useState<'pick' | 'crop' | 'scanning' | 'review' | 'done'>('pick');
+  const [step, setStep] = useState<'pick' | 'crop' | 'zones' | 'scanning' | 'review' | 'done'>('pick');
   const [templateId, setTemplateId] = useState<OcrTemplateId>('EGY_ID_FRONT');
   const [languageHint, setLanguageHint] = useState<string>('auto');
   const [file, setFile] = useState<File | null>(null);
@@ -403,10 +413,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [scanStage, setScanStage] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
-  /** Crop-first mode: this scan ran on an already-cropped card (free
-   * crop, perspective warp, or the "already cropped" fast path) —
-   * card detection was skipped server-side. Shown as a hint in review. */
-  const [wasCropped, setWasCropped] = useState(false);
+  /** How this scan was read — 'full' (automatic, card detection on),
+   * 'cropped' (free crop / perspective warp / already-cropped fast path)
+   * or 'zones' (manual regions drawn by the receptionist). Shown as a
+   * hint in review; for zones scans the drawn boxes are also drawn over
+   * the photo. */
+  const [scanMode, setScanMode] = useState<'full' | 'cropped' | 'zones'>('full');
   const [form, setForm] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   /** Focus track — per-field explicit manual confirmation ("I checked it
@@ -448,7 +460,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setBackLinkGuest(null);
     setApprovedGuestId(undefined);
     setApprovedSpouseGuestId(undefined);
-    setWasCropped(false);
+    setScanMode('full');
     if (existingDoc) {
       setScanResult({ documentId: existingDoc.documentId, status: 'PENDING_REVIEW', requiresHumanReview: true, extraction: existingDoc.extraction, duplicateGuest: existingDoc.duplicateGuest || null });
       setForm(buildFormFromExtraction(existingDoc.extraction));
@@ -464,7 +476,28 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       }
       setLinkChoice(existingDoc.duplicateGuest ? 'link' : 'new');
       setStep('review');
+      // A re-opened zones document keeps its mode (and its drawn
+      // regions, which the review step draws over the photo).
+      setScanMode(existingDoc.extraction.zones ? 'zones' : 'full');
+      // A re-opened document shows its stored photo too (when the
+      // reviewer may view PII) — so the photo and the zones overlay
+      // are visible on re-open, not only right after a fresh scan.
+      // Without ocr.view_pii the preview stays empty, as before.
       setPreviewUrl('');
+      if (canViewPii) {
+        void (async () => {
+          try {
+            const token = getStoredToken();
+            const imgRes = await fetch(`/api/ocr/image/${existingDoc.documentId}`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {}
+            });
+            if (imgRes.ok) {
+              const imgBlob = await imgRes.blob();
+              setPreviewUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(imgBlob); });
+            }
+          } catch { /* keep the empty preview */ }
+        })();
+      }
       setFile(null);
     } else {
       setStep('pick');
@@ -547,12 +580,15 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   /** Crop step → scan. `source` is the cropped blob, or the original file when the crop was skipped.
    * `perspective` is the 4 relative card corners — the server flattens the card before OCR.
    * `cropped` means the uploaded image IS the card already (rectangular crop, perspective warp,
-   * or the "already cropped" fast path) — the server skips card detection for it. */
-  const handleScan = async (source?: Blob, perspective?: WarpPoint[], cropped?: boolean) => {
+   * or the "already cropped" fast path) — the server skips card detection for it.
+   * `zones` is the manual-regions mode (zones track): the receptionist drew the name + number
+   * boxes (front) or the husband-name box (back) — the server reads ONLY those regions. The
+   * ORIGINAL photo is sent, never a crop: the zones are relative 0–1 on it. */
+  const handleScan = async (source?: Blob, perspective?: WarpPoint[], cropped?: boolean, zones?: UserZones) => {
     const image = source || file;
     if (!image) return;
     setMsg('');
-    setWasCropped(Boolean(cropped));
+    setScanMode(zones ? 'zones' : cropped ? 'cropped' : 'full');
     setScanning(true);
     try {
       setScanStage(ar ? 'جارٍ تحضير الصورة (تصغير قبل الرفع)…' : 'Preparing image (downsizing before upload)…');
@@ -565,6 +601,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       fd.append('languageHint', languageHint === 'auto' ? template.languageHint : languageHint);
       if (perspective) fd.append('perspective', JSON.stringify(perspective));
       if (cropped) fd.append('cropped', 'true');
+      if (zones) {
+        fd.append('zones', JSON.stringify(zones));
+        fd.append('cropped', 'true');
+      }
       if (bookingId) fd.append('bookingId', String(bookingId));
       if (guestId) fd.append('guestId', String(guestId));
       setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
@@ -1097,6 +1137,20 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 >
                   {ar ? 'مقصوصة جاهزة ✓ — مسح مباشر' : 'Already cropped ✓ — scan directly'}
                 </button>
+                {/* Zones track (2026-12-06, the user's idea): when the
+                    automatic read and the crop both fail, draw the name +
+                    number boxes yourself and read only those regions.
+                    Front + back of the Egyptian ID only. */}
+                {(templateId === 'EGY_ID_FRONT' || templateId === 'EGY_ID_BACK') && (
+                  <button
+                    onClick={() => setStep('zones')}
+                    disabled={!file || !canScan}
+                    data-testid="zones-open"
+                    className="px-4 py-2 rounded-lg bg-violet-600 text-white font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    {ar ? '🎯 حدّد المناطق بنفسك' : '🎯 Mark the regions yourself'}
+                  </button>
+                )}
                 <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
                   {ar ? 'إلغاء' : 'Cancel'}
                 </button>
@@ -1113,6 +1167,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               onApply={handleCropApply}
               onApplyPerspective={handlePerspectiveApply}
               onSkip={() => void handleScan()}
+              onBack={() => setStep('pick')}
+            />
+          )}
+
+          {/* ============ STEP 1c: mark the regions yourself (zones track) ============ */}
+          {step === 'zones' && file && previewUrl && (
+            <OcrZoneSelector
+              imageUrl={previewUrl}
+              lang={lang}
+              side={template.side === 'back' ? 'back' : 'front'}
+              onApply={(zones) => void handleScan(undefined, undefined, true, zones)}
               onBack={() => setStep('pick')}
             />
           )}
@@ -1156,9 +1221,14 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 <span className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
                   {ar ? 'بانتظار المراجعة' : 'Pending review'}
                 </span>
-                {wasCropped && (
+                {scanMode === 'cropped' && (
                   <span className="px-2 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 font-bold">
                     {ar ? '✂ بطاقة مقصوصة — تم تخطي كشف البطاقة' : '✂ Cropped card — card detection skipped'}
+                  </span>
+                )}
+                {scanMode === 'zones' && (
+                  <span className="px-2 py-1 rounded-lg bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300 font-bold">
+                    {ar ? '🎯 مناطق محددة يدويًا — قراءة من المنطقتين فقط' : '🎯 Hand-marked regions — read from those regions only'}
                   </span>
                 )}
               </div>
@@ -1270,7 +1340,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               )}
 
               {previewUrl && (
-                <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
+                scanMode === 'zones' && scanResult?.extraction.zones ? (
+                  <ZoneOverlayPreview imageUrl={previewUrl} zones={scanResult.extraction.zones} lang={lang} />
+                ) : (
+                  <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
+                )
               )}
 
               {/* Crop-first scope: ID cards show the priority block
