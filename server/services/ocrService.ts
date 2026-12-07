@@ -2719,6 +2719,22 @@ export async function runUserZonesOcr(
   return parsed;
 }
 
+/**
+ * Flatten-on-upload gate (2026-12-07): a cropped upload is flattened
+ * only when the detected card is clearly a SUB-REGION of the upload —
+ * i.e. the upload is a full photo with background to remove. A tight
+ * pre-cropped card fills the frame (areaFrac 0.65–1.0); re-flattening
+ * it to a tilted inner quad CUTS content — measured: WA0012's flat
+ * upload re-flattened to a 0.884 quad lost its name (correct → empty).
+ * Measured on the real-20 set: full photos needing flatten are
+ * 0.21–0.41, flat uploads are 0.65–1.0. Full mode is unaffected (it
+ * trusts detectAndFlatten's own applied flag directly).
+ */
+export const CROPPED_FLATTEN_MAX_AREA_FRAC = 0.5;
+export function croppedFlattenApplies(quad: DetectedQuad | null): boolean {
+  return !!quad && quad.areaFrac < CROPPED_FLATTEN_MAX_AREA_FRAC;
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
@@ -2812,41 +2828,30 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let upW = 0;
   let upH = 0;
   try {
-    // Crop-first mode: the upload IS the card — skip detection
-    // entirely. A fake "not applied" result keeps the flow below
-    // (which already handles applied=false) unchanged.
-    const detected = cropped
-      ? { applied: false, quads: [] as DetectedQuad[], quad: null, buffer: original }
-      : await detectAndFlatten(original);
+    // Flatten-on-upload (2026-12-07): run the SAME card detection
+    // the full path trusts, also in cropped mode. The cropped upload
+    // may be a FULL photo (the modal's full-frame crop, or the
+    // "pre-cropped" fast path tapped on an uncropped photo) — scanning
+    // that unflattened leaves Tesseract on the whole tilted photo
+    // with background, which crawls toward the 30s per-job guard
+    // (WA0012/WA0002 502 on the fixed-crop path; full-frame walls
+    // 24–26s on a quiet VM, name+number degraded). A tight
+    // pre-cropped card fills the frame, and detectAndFlatten already
+    // declines those (FRAME_FILLING_FRAC); the croppedFlattenApplies
+    // gate below is the second guard for near-frame quads that would
+    // cut content (see its comment).
+    const rawDetected = await detectAndFlatten(original);
+    const flattenApplies =
+      rawDetected.applied && (!cropped || croppedFlattenApplies(rawDetected.quad));
+    const detected = flattenApplies
+      ? rawDetected
+      : { applied: false, quads: rawDetected.quads, quad: rawDetected.quad, buffer: original };
     cardDetectInfo = {
       applied: detected.applied,
       quads: detected.quads.length,
       quadAreaFrac: detected.quad ? detected.quad.areaFrac : null,
       multiCard: detected.quads.length > 1
     };
-    if (cropped) {
-      // Upscale a small crop to the pipeline's working resolution
-      // (same 1600px long-edge step as the flatten path):
-      // preprocessImage refuses anything under MIN_LONG_EDGE=800, and
-      // the digit reader needs ~30px glyphs. Upscaling adds no
-      // information — it only presents the existing pixels at a
-      // readable size. A failure scans the crop as-is, never smaller.
-      cardSteps[0] = 'card-detect:skipped-cropped';
-      try {
-        const cropMeta = await sharp(original).metadata();
-        const cropLongEdge = Math.max(cropMeta.width || 0, cropMeta.height || 0);
-        const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
-        if (cropLongEdge > 0 && cropLongEdge < targetLongEdge) {
-          original = await sharp(original)
-            .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
-            .jpeg({ quality: 90 })
-            .toBuffer();
-          cardSteps.push('card-upscaled');
-        }
-      } catch (err) {
-        console.log(`[ocr] cropped-card upscale failed, scanning as-is: ${(err as Error).message}`);
-      }
-    }
     if (detected.applied) {
       let flatBuf = detected.buffer;
       // Upscale small crops to the pipeline's working resolution: a
@@ -2868,7 +2873,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       flatW0 = flatMeta.width || 0;
       flatH0 = flatMeta.height || 0;
       detectedQuad = detected.quad;
-      cardSteps[0] = 'card-detect:flattened';
+      cardSteps[0] = cropped ? 'card-detect:cropped-flattened' : 'card-detect:flattened';
       if (flatLongEdge > 0 && flatLongEdge < targetLongEdge) {
         flatBuf = await sharp(flatBuf)
           .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
@@ -2884,6 +2889,30 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         preScanWarnings.push(
           `Detected ${detected.quads.length} documents in this photo — scanned the largest; rescan the others separately.`
         );
+      }
+    } else if (cropped) {
+      // No card quad found (tight pre-cropped card, or no document
+      // detected): the old cropped behaviour — upscale a small crop to
+      // the pipeline's working resolution (same 1600px long-edge step
+      // as the flatten path). preprocessImage refuses anything under
+      // MIN_LONG_EDGE=800, and the digit reader needs ~30px glyphs.
+      // Upscaling adds no information — it only presents the existing
+      // pixels at a readable size. A failure scans the crop as-is,
+      // never smaller.
+      cardSteps[0] = 'card-detect:skipped-cropped';
+      try {
+        const cropMeta = await sharp(original).metadata();
+        const cropLongEdge = Math.max(cropMeta.width || 0, cropMeta.height || 0);
+        const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+        if (cropLongEdge > 0 && cropLongEdge < targetLongEdge) {
+          original = await sharp(original)
+            .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+          cardSteps.push('card-upscaled');
+        }
+      } catch (err) {
+        console.log(`[ocr] cropped-card upscale failed, scanning as-is: ${(err as Error).message}`);
       }
     }
   } catch (err) {
