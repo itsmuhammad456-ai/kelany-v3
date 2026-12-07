@@ -589,7 +589,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   /** Crop step → scan. `source` is the cropped blob, or the original file when the crop was skipped.
    * `perspective` is the 4 relative card corners — the server flattens the card before OCR.
    * `cropped` means the uploaded image IS the card already (rectangular crop, perspective warp,
-   * or the "already cropped" fast path) — the server skips card detection for it.
+   * or the "already cropped" fast path) — the server still runs card detection on it and
+   * flattens when the card is a sub-region of the upload (2026-12-07 cropped-flatten track);
+   * a tight pre-cropped card is left as-is (areaFrac gate, see croppedFlattenApplies).
    * `zones` is the manual-regions mode (zones track): the receptionist drew the name + number
    * boxes (front) or the husband-name box (back) — the server reads ONLY those regions. The
    * ORIGINAL photo is sent, never a crop: the zones are relative 0–1 on it. */
