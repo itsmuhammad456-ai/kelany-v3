@@ -71,6 +71,7 @@ export const PERMISSIONS_SEED = [
   { code: 'laundry.operate', module: 'laundry', name_ar: 'تشغيل طلبات اللاندري', name_en: 'Operate Laundry' },
   { code: 'tours.view', module: 'tours', name_ar: 'عرض الرحلات', name_en: 'View Tours' },
   { code: 'tours.operate', module: 'tours', name_ar: 'حجز وإدارة الرحلات', name_en: 'Operate Tours' },
+  { code: 'tours.settle', module: 'tours', name_ar: 'سداد شركات الرحلات', name_en: 'Settle Tour Suppliers' },
   // Inventory & Procurement
   { code: 'inventory.view', module: 'inventory', name_ar: 'عرض المخازن والمشتريات', name_en: 'View Inventory & Procurement' },
   { code: 'inventory.operate', module: 'inventory', name_ar: 'استلام وصرف وتحويل وجرد المخزون', name_en: 'Operate Inventory & POs' },
@@ -144,7 +145,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
-    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage'
+    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage', 'tours.settle'
   ],
   ACCOUNTANT: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
@@ -155,7 +156,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   TREASURER: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
     'approvals.view', 'cash.view', 'cash.operate', 'invoices.view', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record', 'shifts.view',
+    'expenses.view', 'expenses.record', 'shifts.view', 'tours.settle',
     'hr.payroll.pay', 'hr.advances.disburse'
   ],
   STOREKEEPER: [

@@ -99,6 +99,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const [orders, setOrders] = useState<LaundryOrder[]>([]);
   const [bookings, setBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string; financials?: { guestCredit?: { available: number; currency: string } | null } }>>([]);
   const [msg, setMsg] = useState('');
+
   const [statusFilter, setStatusFilter] = useState('ALL');
   // GAP item 3 (V1): tabs (orders / prices), Kanban board per stage,
   // priority filters + sorting. Overdue = expected date passed while
@@ -810,6 +811,80 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   );
 };
 
+// ===== TOURS FINANCIAL CONTROL & PROFIT REPORT (migration 047, program item 12, GAP §12) =====
+interface TourControlRow {
+  id: number;
+  tourBookingNumber: string;
+  tourId: number;
+  tourNameAr: string;
+  tourDate: string;
+  supplierId: number | null;
+  supplierName: string;
+  customerName: string;
+  bookingNumber: string | null;
+  billingMode: string;
+  totalAmount: number;
+  totalCost: number;
+  commissionAmount: number;
+  collected: number;
+  collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING';
+  folio: { total: number; collected: number; due: number; currency: string } | null;
+  settled: number;
+  due: number;
+  settlementStatus: 'UNPAID' | 'PARTIAL' | 'SETTLED' | 'NO_DUE';
+}
+interface TourControlData {
+  rows: TourControlRow[];
+  suppliers: Array<{ id: number; name: string; openDue: number }>;
+  totals: { bookings: number; revenue: number; directCollected: number; onFolio: number; cost: number; settled: number; due: number; profit: number };
+}
+interface TourProfitRowData {
+  key: string;
+  label: string;
+  bookings: number;
+  participants: number;
+  revenue: number;
+  cost: number;
+  commission: number;
+  settled: number;
+  unsettledCost: number;
+  profit: number;
+  marginPct: number;
+}
+interface TourProfitReportData {
+  from: string;
+  to: string;
+  byTour: TourProfitRowData[];
+  bySupplier: TourProfitRowData[];
+  totals: TourProfitRowData;
+  glCheck: { revenueJournal: number; revenueBookings: number; revenueDiff: number; settledJournal: number; settledAllocations: number; settledDiff: number; periodRevenueJournal: number };
+}
+interface TourSettlementData {
+  id: number;
+  settlementNumber: string;
+  settlementDate: string;
+  supplierId: number;
+  supplierName: string;
+  amount: number;
+  containerName: string | null;
+  note: string;
+  createdByName: string;
+  allocations: Array<{ tourBookingNumber: string; tourNameAr: string; amount: number }>;
+}
+
+const TOUR_SETTLE_STATUS_AR: Record<TourControlRow['settlementStatus'], string> = {
+  UNPAID: 'لم يُسدَّد',
+  PARTIAL: 'جزئي',
+  SETTLED: 'مسدَّد',
+  NO_DUE: 'لا مستحق'
+};
+const TOUR_SETTLE_STATUS_EN: Record<TourControlRow['settlementStatus'], string> = {
+  UNPAID: 'Unpaid',
+  PARTIAL: 'Partial',
+  SETTLED: 'Settled',
+  NO_DUE: 'No due'
+};
+
 // ===== TOURS & ACTIVITIES =====
 export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
@@ -817,6 +892,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   refreshSignal
 }) => {
   const cur = property?.currency || 'EGP';
+  const ar = lang === 'ar';
   const [tours, setTours] = useState<Array<{ id: number; name_ar: string; guide_name: string; capacity: number; adult_price: number; child_price: number }>>([]);
   const [bookings, setBookings] = useState<Array<{ id: number; tour_booking_number: string; tour_name_ar: string; tour_date: string; customer_name: string; adults: number; children: number; total_amount: number; commission_amount: number }>>([]);
   const [resBookings, setResBookings] = useState<Array<{ id: number; booking_number: string; full_name_ar: string; financials?: { guestCredit?: { available: number; currency: string } | null } }>>([]);
@@ -833,6 +909,96 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [adults, setAdults] = useState('2');
   const [children, setChildren] = useState('0');
   const [msg, setMsg] = useState('');
+
+  // ===== Financial control + profit report (migration 047, program item 12) =====
+  const [tourTab, setTourTab] = useState<'bookings' | 'control' | 'report'>('bookings');
+  const [control, setControl] = useState<TourControlData | null>(null);
+  const [controlFrom, setControlFrom] = useState('');
+  const [controlTo, setControlTo] = useState('');
+  const [controlSupplier, setControlSupplier] = useState('');
+  const [controlStatus, setControlStatus] = useState('');
+  const [report, setReport] = useState<TourProfitReportData | null>(null);
+  const [reportFrom, setReportFrom] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  });
+  const [reportTo, setReportTo] = useState(() => new Date().toISOString().slice(0, 10));
+  const [reportSupplier, setReportSupplier] = useState('');
+  const [reportTour, setReportTour] = useState('');
+  const [settlements, setSettlements] = useState<TourSettlementData[]>([]);
+  const [settleRow, setSettleRow] = useState<TourControlRow | null>(null);
+  const [settleAmount, setSettleAmount] = useState('');
+  const [settleContainer, setSettleContainer] = useState('');
+  const [settleDate, setSettleDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [settleNote, setSettleNote] = useState('');
+  const [settleMsg, setSettleMsg] = useState('');
+
+  const loadControl = async () => {
+    const qs = new URLSearchParams();
+    if (controlFrom) qs.set('from', controlFrom);
+    if (controlTo) qs.set('to', controlTo);
+    if (controlSupplier) qs.set('supplierId', controlSupplier);
+    if (controlStatus) qs.set('status', controlStatus);
+    const [cRes, sRes] = await Promise.all([
+      apiFetch<TourControlData>(`/api/tours/control?${qs.toString()}`),
+      apiFetch<{ settlements: TourSettlementData[] }>(`/api/tours/settlements?${qs.toString()}`)
+    ]);
+    setControl(cRes);
+    setSettlements(sRes.settlements || []);
+  };
+
+  const loadReport = async () => {
+    const qs = new URLSearchParams();
+    if (reportFrom) qs.set('from', reportFrom);
+    if (reportTo) qs.set('to', reportTo);
+    if (reportSupplier) qs.set('supplierId', reportSupplier);
+    if (reportTour) qs.set('tourId', reportTour);
+    setReport(await apiFetch<TourProfitReportData>(`/api/tours/profit-report?${qs.toString()}`));
+  };
+
+  useEffect(() => {
+    if (tourTab === 'control') loadControl().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tourTab, controlFrom, controlTo, controlSupplier, controlStatus, refreshSignal]);
+
+  useEffect(() => {
+    if (tourTab === 'report') loadReport().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tourTab, reportFrom, reportTo, reportSupplier, reportTour, refreshSignal]);
+
+  const openSettle = (row: TourControlRow) => {
+    setSettleRow(row);
+    setSettleAmount(String(row.due));
+    setSettleNote('');
+    setSettleMsg('');
+    const base = containersForCurrency(containers, cur);
+    setSettleContainer((prev) => (prev && base.some((c) => String(c.id) === prev) ? prev : String(base[0]?.id || '')));
+  };
+
+  const submitSettlement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settleRow) return;
+    setSettleMsg('');
+    try {
+      const r = await apiFetch<{ settlementNumber: string }>('/api/tours/settlements', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          supplierId: settleRow.supplierId,
+          tourBookingId: settleRow.id,
+          amount: Number(settleAmount),
+          containerId: settleContainer ? Number(settleContainer) : undefined,
+          settlementDate: settleDate,
+          note: settleNote
+        })
+      });
+      setSettleMsg(ar ? `تم السداد ${r.settlementNumber} — انخفض مستحق الشركة` : `Settled ${r.settlementNumber} — supplier due reduced`);
+      setSettleRow(null);
+      loadControl().catch(() => undefined);
+    } catch (err) {
+      setSettleMsg((err as Error).message);
+    }
+  };
 
   const load = async () => {
     const [tRes, tbRes, rbRes, cntRes] = await Promise.all([
@@ -898,6 +1064,24 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">{msg}</div>}
 
+      <div className="flex gap-1 text-xs font-bold">
+        {([
+          ['bookings', ar ? 'الحجوزات' : 'Bookings'],
+          ['control', ar ? 'رقابة مالية' : 'Financial Control'],
+          ['report', ar ? 'تقرير الأرباح' : 'Profit Report']
+        ] as const).map(([k, label]) => (
+          <button
+            key={k}
+            onClick={() => setTourTab(k)}
+            className={`px-3 py-1.5 rounded-lg border ${tourTab === k ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tourTab === 'bookings' && (
+      <>
       <form onSubmit={bookTour} className="bg-white dark:bg-slate-900 rounded-xl border p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
         <select value={tourId} onChange={(e) => setTourId(Number(e.target.value))} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
           {tours.map((t) => <option key={t.id} value={t.id}>{t.name_ar} ({fmtMoney(t.adult_price, cur)})</option>)}
@@ -956,6 +1140,282 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
         </table>
       </div>
       <Pagination page={tourPager.page} totalPages={tourPager.totalPages} onPage={tourPager.setPage} total={bookings.length} perPage={tourPerPage} lang={lang} />
+      </>
+      )}
+
+      {tourTab === 'control' && (
+      <>
+      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+        {ar
+          ? 'المستحق للشركة = تكلفة الرحلة المخزنة في الحجز (ما يدفعه الفندق لشركة التشغيل). السداد يخرج من خزنة الرحلات بقيد متوازن (مدين تكلفة الرحلات 5102 / دائن الحاوية) ويُنقِص مستحق الشركة فورًا. الدفع المباشر يُحصَّل نقدًا في خزنة الرحلات، والدفع على الغرفة يُحصَّل مع فاتورة النزيل.'
+          : 'Company due = the stored tour cost on the booking (what the hotel owes the operating company). Settlement leaves the tours safe with a balanced journal (Dr tour cost 5102 / Cr container) and reduces the company due at once. Direct pay is collected in the tours safe; room charge is collected with the guest folio.'}
+      </p>
+      {control && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+          {([
+            [ar ? 'حجوزات' : 'Bookings', String(control.totals.bookings), ''],
+            [ar ? 'إيراد الرحلات' : 'Tours revenue', fmtMoney(control.totals.revenue, cur), 'text-slate-900 dark:text-white'],
+            [ar ? 'محصّل مباشر' : 'Direct collected', fmtMoney(control.totals.directCollected, cur), 'text-emerald-600'],
+            [ar ? 'على فواتير النزلاء' : 'On guest folios', fmtMoney(control.totals.onFolio, cur), 'text-sky-600'],
+            [ar ? 'مستحق للشركات' : 'Due to companies', fmtMoney(control.totals.due, cur), 'text-red-600'],
+            [ar ? 'ربح الرحلات' : 'Tours profit', fmtMoney(control.totals.profit, cur), 'text-emerald-700']
+          ] as const).map(([label, value, cls]) => (
+            <div key={label} className="bg-white dark:bg-slate-900 rounded-xl border p-2.5">
+              <div className="text-slate-500">{label}</div>
+              <div className={`font-extrabold text-sm ${cls}`}>{value}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border p-2.5 flex flex-wrap gap-2 text-xs items-center">
+        <input type="date" value={controlFrom} onChange={(e) => setControlFrom(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={ar ? 'من تاريخ الرحلة' : 'From tour date'} />
+        <input type="date" value={controlTo} onChange={(e) => setControlTo(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={ar ? 'إلى تاريخ الرحلة' : 'To tour date'} />
+        <select value={controlSupplier} onChange={(e) => setControlSupplier(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+          <option value="">{ar ? 'كل الشركات' : 'All companies'}</option>
+          {(control?.suppliers || []).map((s) => <option key={s.id} value={s.id}>{s.name} — {ar ? 'مستحق' : 'due'} {fmtMoney(s.openDue, cur)}</option>)}
+        </select>
+        <select value={controlStatus} onChange={(e) => setControlStatus(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+          <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
+          <option value="UNPAID">{ar ? 'لم يُسدَّد' : 'Unpaid'}</option>
+          <option value="PARTIAL">{ar ? 'جزئي' : 'Partial'}</option>
+          <option value="SETTLED">{ar ? 'مسدَّد' : 'Settled'}</option>
+          <option value="NO_DUE">{ar ? 'لا مستحق' : 'No due'}</option>
+        </select>
+        <button onClick={() => loadControl().catch(() => undefined)} className="px-3 py-1.5 rounded-lg border font-bold">{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 dark:bg-slate-800">
+            <tr>
+              <th className="p-2 text-start">#</th>
+              <th className="p-2 text-start">{ar ? 'الرحلة' : 'Tour'}</th>
+              <th className="p-2 text-start">{ar ? 'التاريخ' : 'Date'}</th>
+              <th className="p-2 text-start">{ar ? 'المشارك' : 'Guest'}</th>
+              <th className="p-2 text-end">{ar ? 'الإجمالي' : 'Total'}</th>
+              <th className="p-2 text-end">{ar ? 'المحصّل' : 'Collected'}</th>
+              <th className="p-2 text-end">{ar ? 'المستحق للشركة' : 'Due to company'}</th>
+              <th className="p-2 text-end">{ar ? 'مسدَّد' : 'Settled'}</th>
+              <th className="p-2 text-start">{ar ? 'حالة السداد' : 'Settlement'}</th>
+              <th className="p-2 text-start"></th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            {(control?.rows || []).map((b) => (
+              <tr key={b.id}>
+                <td className="p-2 font-mono font-bold">{b.tourBookingNumber}</td>
+                <td className="p-2 font-semibold">{b.tourNameAr}<div className="text-slate-500 font-normal">{b.supplierName}</div></td>
+                <td className="p-2">{b.tourDate}</td>
+                <td className="p-2">{b.customerName}{b.bookingNumber ? <div className="text-slate-500">{b.bookingNumber}</div> : null}</td>
+                <td className="p-2 text-end font-bold">{fmtMoney(b.totalAmount, cur)}</td>
+                <td className="p-2 text-end">
+                  <span className="font-bold">{fmtMoney(b.collected, cur)}</span>
+                  <div className="text-slate-500">
+                    {b.collectedNote === 'DIRECT' ? (ar ? 'نقدي — خزنة الرحلات' : 'Cash — tours safe')
+                      : b.collectedNote === 'CREDIT_APPROVED' ? (ar ? 'من رصيد الضيف (معتمد)' : 'Guest credit (approved)')
+                      : b.collectedNote === 'CREDIT_PENDING' ? (ar ? 'رصيد ضيف — بانتظار الاعتماد' : 'Guest credit — pending approval')
+                      : b.folio ? (ar ? `على الفاتورة: مدفوع ${fmtMoney(b.folio.collected, b.folio.currency)} من ${fmtMoney(b.folio.total, b.folio.currency)}` : `On folio: paid ${fmtMoney(b.folio.collected, b.folio.currency)} of ${fmtMoney(b.folio.total, b.folio.currency)}`)
+                      : (ar ? 'على الفاتورة' : 'On folio')}
+                  </div>
+                </td>
+                <td className="p-2 text-end font-bold text-red-600">{fmtMoney(b.due, cur)}</td>
+                <td className="p-2 text-end">{fmtMoney(b.settled, cur)}</td>
+                <td className="p-2">
+                  <span className={`px-2 py-0.5 rounded-full font-bold ${b.settlementStatus === 'SETTLED' ? 'bg-emerald-100 text-emerald-700' : b.settlementStatus === 'PARTIAL' ? 'bg-amber-100 text-amber-700' : b.settlementStatus === 'NO_DUE' ? 'bg-slate-100 text-slate-600' : 'bg-red-100 text-red-700'}`}>
+                    {ar ? TOUR_SETTLE_STATUS_AR[b.settlementStatus] : TOUR_SETTLE_STATUS_EN[b.settlementStatus]}
+                  </span>
+                </td>
+                <td className="p-2">
+                  {b.due > 0 && b.supplierId !== null && (
+                    <button onClick={() => openSettle(b)} className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'سداد' : 'Settle'}</button>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {(control?.rows || []).length === 0 && (
+              <tr><td colSpan={10} className="p-3 text-center text-slate-500">{ar ? 'لا توجد حجوزات رحلات مطابقة' : 'No matching tour bookings'}</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {settlements.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+          <div className="p-2.5 font-extrabold text-xs border-b">{ar ? 'سدادات الشركات الأخيرة' : 'Recent company settlements'}</div>
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-800">
+              <tr>
+                <th className="p-2 text-start">{ar ? 'الرقم' : 'No.'}</th>
+                <th className="p-2 text-start">{ar ? 'التاريخ' : 'Date'}</th>
+                <th className="p-2 text-start">{ar ? 'الشركة' : 'Company'}</th>
+                <th className="p-2 text-end">{ar ? 'المبلغ' : 'Amount'}</th>
+                <th className="p-2 text-start">{ar ? 'الحاوية' : 'Container'}</th>
+                <th className="p-2 text-start">{ar ? 'التوزيع على الحجوزات' : 'Allocated to bookings'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {settlements.slice(0, 5).map((s) => (
+                <tr key={s.id}>
+                  <td className="p-2 font-mono font-bold">{s.settlementNumber}</td>
+                  <td className="p-2">{s.settlementDate}</td>
+                  <td className="p-2 font-semibold">{s.supplierName}</td>
+                  <td className="p-2 text-end font-bold">{fmtMoney(s.amount, cur)}</td>
+                  <td className="p-2">{s.containerName || '—'}</td>
+                  <td className="p-2 text-slate-500">{s.allocations.map((a) => `${a.tourBookingNumber} (${fmtMoney(a.amount, cur)})`).join('، ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      </>
+      )}
+
+      {tourTab === 'report' && (
+      <>
+      <div className="bg-white dark:bg-slate-900 rounded-xl border p-2.5 flex flex-wrap gap-2 text-xs items-center">
+        <input type="date" value={reportFrom} onChange={(e) => setReportFrom(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={ar ? 'من تاريخ الرحلة' : 'From tour date'} />
+        <input type="date" value={reportTo} onChange={(e) => setReportTo(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" title={ar ? 'إلى تاريخ الرحلة' : 'To tour date'} />
+        <select value={reportSupplier} onChange={(e) => setReportSupplier(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+          <option value="">{ar ? 'كل الشركات' : 'All companies'}</option>
+          {(control?.suppliers || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+        <select value={reportTour} onChange={(e) => setReportTour(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+          <option value="">{ar ? 'كل الرحلات' : 'All tours'}</option>
+          {tours.map((t) => <option key={t.id} value={t.id}>{t.name_ar}</option>)}
+        </select>
+        <button onClick={() => loadReport().catch(() => undefined)} className="px-3 py-1.5 rounded-lg border font-bold">{ar ? 'تحديث' : 'Refresh'}</button>
+      </div>
+      {report && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+            {([
+              [ar ? 'إيراد الفترة' : 'Period revenue', fmtMoney(report.totals.revenue, cur), ''],
+              [ar ? 'التكاليف' : 'Costs', fmtMoney(report.totals.cost, cur), 'text-red-600'],
+              [ar ? 'الربح' : 'Profit', fmtMoney(report.totals.profit, cur), 'text-emerald-700'],
+              [ar ? 'هامش الربح' : 'Margin', `${report.totals.marginPct}%`, ''],
+              [ar ? 'حجوزات' : 'Bookings', String(report.totals.bookings), ''],
+              [ar ? 'مشاركون' : 'Participants', String(report.totals.participants), '']
+            ] as const).map(([label, value, cls]) => (
+              <div key={label} className="bg-white dark:bg-slate-900 rounded-xl border p-2.5">
+                <div className="text-slate-500">{label}</div>
+                <div className={`font-extrabold text-sm ${cls}`}>{value}</div>
+              </div>
+            ))}
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+              <div className="p-2.5 font-extrabold text-xs border-b">{ar ? 'الربح لكل رحلة' : 'Profit per tour'}</div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800">
+                  <tr>
+                    <th className="p-2 text-start">{ar ? 'الرحلة' : 'Tour'}</th>
+                    <th className="p-2 text-end">{ar ? 'إيراد' : 'Revenue'}</th>
+                    <th className="p-2 text-end">{ar ? 'تكاليف' : 'Costs'}</th>
+                    <th className="p-2 text-end">{ar ? 'ربح' : 'Profit'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {report.byTour.map((r) => (
+                    <tr key={r.key}>
+                      <td className="p-2 font-semibold">{r.label}<div className="text-slate-500 font-normal">{r.bookings} {ar ? 'حجز' : 'bookings'} — {r.participants} {ar ? 'مشارك' : 'pax'}</div></td>
+                      <td className="p-2 text-end">{fmtMoney(r.revenue, cur)}</td>
+                      <td className="p-2 text-end">{fmtMoney(r.cost, cur)}</td>
+                      <td className="p-2 text-end font-bold text-emerald-700">{fmtMoney(r.profit, cur)}</td>
+                    </tr>
+                  ))}
+                  {report.byTour.length === 0 && <tr><td colSpan={4} className="p-3 text-center text-slate-500">{ar ? 'لا توجد رحلات في الفترة' : 'No tours in this period'}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+              <div className="p-2.5 font-extrabold text-xs border-b">{ar ? 'الربح لكل شركة' : 'Profit per company'}</div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800">
+                  <tr>
+                    <th className="p-2 text-start">{ar ? 'الشركة' : 'Company'}</th>
+                    <th className="p-2 text-end">{ar ? 'إيراد' : 'Revenue'}</th>
+                    <th className="p-2 text-end">{ar ? 'تكاليف' : 'Costs'}</th>
+                    <th className="p-2 text-end">{ar ? 'مسدَّد' : 'Settled'}</th>
+                    <th className="p-2 text-end">{ar ? 'ربح' : 'Profit'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {report.bySupplier.map((r) => (
+                    <tr key={r.key}>
+                      <td className="p-2 font-semibold">{r.label}</td>
+                      <td className="p-2 text-end">{fmtMoney(r.revenue, cur)}</td>
+                      <td className="p-2 text-end">{fmtMoney(r.cost, cur)}</td>
+                      <td className="p-2 text-end">{fmtMoney(r.settled, cur)}</td>
+                      <td className="p-2 text-end font-bold text-emerald-700">{fmtMoney(r.profit, cur)}</td>
+                    </tr>
+                  ))}
+                  {report.bySupplier.length === 0 && <tr><td colSpan={5} className="p-3 text-center text-slate-500">{ar ? 'لا توجد شركات في الفترة' : 'No companies in this period'}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border p-2.5 text-xs">
+            <div className="font-extrabold mb-1">{ar ? 'مطابقة الدفتر (نفس مصدر أرقام الرحلات — لا مصدر جديد)' : 'Ledger cross-check (same source as the tour figures — no new source)'}</div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <span>
+                {ar ? 'إيراد الدفتر (REV_TOURS)' : 'Ledger revenue (REV_TOURS)'} {fmtMoney(report.glCheck.revenueJournal, cur)} = {ar ? 'إيراد الحجوزات' : 'booking revenue'} {fmtMoney(report.glCheck.revenueBookings, cur)}
+                {' — '}
+                {report.glCheck.revenueDiff === 0
+                  ? <span className="font-bold text-emerald-600">{ar ? 'متوازن ✓' : 'Balanced ✓'}</span>
+                  : <span className="font-bold text-red-600">{ar ? `فرق ⚠ ${fmtMoney(report.glCheck.revenueDiff, cur)}` : `Difference ⚠ ${fmtMoney(report.glCheck.revenueDiff, cur)}`}</span>}
+              </span>
+              <span>
+                {ar ? 'تكلفة مسددة في الدفتر (5102 / CC-TOURS)' : 'Settled cost in ledger (5102 / CC-TOURS)'} {fmtMoney(report.glCheck.settledJournal, cur)} = {ar ? 'سدادات مسجلة' : 'recorded settlements'} {fmtMoney(report.glCheck.settledAllocations, cur)}
+                {' — '}
+                {report.glCheck.settledDiff === 0
+                  ? <span className="font-bold text-emerald-600">{ar ? 'متوازن ✓' : 'Balanced ✓'}</span>
+                  : <span className="font-bold text-red-600">{ar ? `فرق ⚠ ${fmtMoney(report.glCheck.settledDiff, cur)}` : `Difference ⚠ ${fmtMoney(report.glCheck.settledDiff, cur)}`}</span>}
+              </span>
+            </div>
+            <div className="text-slate-500 mt-1">
+              {ar
+                ? `قيود إيراد الفترة حسب تاريخ القيد: ${fmtMoney(report.glCheck.periodRevenueJournal, cur)} — قد تختلف عن إيراد الفترة حسب تاريخ الرحلة لأن القيد يُسجَّل بتاريخ الحجز.`
+                : `Period revenue journals by entry date: ${fmtMoney(report.glCheck.periodRevenueJournal, cur)} — may differ from period revenue by tour date because the journal posts on the booking date.`}
+            </div>
+          </div>
+        </>
+      )}
+      </>
+      )}
+
+      {settleRow && (
+        <PopupModal title={ar ? `سداد شركة — ${settleRow.supplierName}` : `Settle company — ${settleRow.supplierName}`} onClose={() => setSettleRow(null)}>
+          <p className="text-slate-500">
+            {ar
+              ? `حجز ${settleRow.tourBookingNumber} — ${settleRow.tourNameAr}: المستحق ${fmtMoney(settleRow.due, cur)} (التكلفة ${fmtMoney(settleRow.totalCost, cur)} — مسدَّد ${fmtMoney(settleRow.settled, cur)}). السداد يخرج من خزنة الرحلات بقيد متوازن، ويُوزَّع على هذا الحجز أولًا ثم على أقدم حجوزات الشركة المفتوحة.`
+              : `Booking ${settleRow.tourBookingNumber} — ${settleRow.tourNameAr}: due ${fmtMoney(settleRow.due, cur)} (cost ${fmtMoney(settleRow.totalCost, cur)} — settled ${fmtMoney(settleRow.settled, cur)}). The payment leaves the tours safe with a balanced journal, allocated to this booking first, then to the company's oldest open bookings.`}
+          </p>
+          {settleMsg && <div className="p-2 rounded-lg bg-amber-50 text-amber-800 font-semibold">{settleMsg}</div>}
+          <form onSubmit={submitSettlement} className="space-y-2">
+            <label className="block">
+              <span className="font-bold">{ar ? 'المبلغ' : 'Amount'}</span>
+              <input type="number" min="0.01" step="0.01" max={settleRow.due} value={settleAmount} onChange={(e) => setSettleAmount(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+            </label>
+            <label className="block">
+              <span className="font-bold">{ar ? 'حاوية الدفع (من خزنة الرحلات)' : 'Paying container (from the tours safe)'}</span>
+              <select value={settleContainer} onChange={(e) => setSettleContainer(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
+                {containersForCurrency(containers, cur).map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
+              </select>
+            </label>
+            <label className="block">
+              <span className="font-bold">{ar ? 'التاريخ' : 'Date'}</span>
+              <input type="date" value={settleDate} onChange={(e) => setSettleDate(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+            </label>
+            <label className="block">
+              <span className="font-bold">{ar ? 'ملاحظة' : 'Note'}</span>
+              <input type="text" value={settleNote} onChange={(e) => setSettleNote(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
+            </label>
+            <div className="flex gap-2">
+              <button className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'تأكيد السداد' : 'Confirm settlement'}</button>
+              <button type="button" onClick={() => setSettleRow(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
+            </div>
+          </form>
+        </PopupModal>
+      )}
     </div>
   );
 };

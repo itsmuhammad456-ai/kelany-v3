@@ -87,6 +87,8 @@ export const NOTIFICATION_TYPE_LABELS_AR: Record<string, string> = {
   LEAVE_REQUESTED: 'طلب إجازة',
   LEAVE_DECIDED: 'قرار إجازة',
   HR_ATTENDANCE_MISSING_CHECKOUT: 'حضور بلا انصراف',
+  PENDING_AGING_TIER1: 'تذكير بمعاملة معلّقة (يومان)',
+  PENDING_AGING_TIER2: 'تصعيد معاملة معلّقة (5 أيام)',
   SYSTEM: 'تنبيه نظام',
   APPROVAL: 'موافقة',
   INVENTORY: 'مخزون',

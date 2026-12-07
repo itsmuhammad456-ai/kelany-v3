@@ -59,6 +59,8 @@ export type NotificationType =
   | 'LEAVE_DECIDED'
   | 'HR_ATTENDANCE_MISSING_CHECKOUT'
   | 'RATE_OVERRIDE_AWAITING_APPROVAL'
+  | 'PENDING_AGING_TIER1'
+  | 'PENDING_AGING_TIER2'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'
@@ -104,6 +106,8 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   LEAVE_REQUESTED: 'warning',
   LEAVE_DECIDED: 'success',
   HR_ATTENDANCE_MISSING_CHECKOUT: 'warning',
+  PENDING_AGING_TIER1: 'warning',
+  PENDING_AGING_TIER2: 'error',
   FX_STALE: 'warning',
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',

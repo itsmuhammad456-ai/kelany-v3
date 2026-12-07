@@ -331,6 +331,41 @@ export function listHandovers(
   };
 }
 
+// ------------------------------------------------- handovers of one day
+// (program item 18, GAP §18): the "تسليم" counter on the front-desk
+// arrivals/departures view. SAME single source as the custody ledger
+// (listHandovers above) — today's rows only, newest first. The day is
+// the board's UTC calendar day (formatDateISO), matching
+// date(created_at) because created_at is datetime('now') in UTC — the
+// same convention the board already uses for payments created today.
+// No money moves here: this only reads the operational custody rows.
+
+export interface HandoversTodaySummary {
+  total: number;
+  completed: number;
+  pending: number;
+  handovers: HandoverRow[];
+}
+
+export function listHandoversToday(
+  db: DatabaseSync,
+  propertyId: number,
+  today: string
+): HandoversTodaySummary {
+  const rows = db
+    .prepare(
+      `${HANDOVER_SELECT} WHERE ch.property_id = ? AND date(ch.created_at) = ? ORDER BY ch.created_at DESC, ch.id DESC`
+    )
+    .all(propertyId, today) as Array<Record<string, unknown>>;
+  const handovers = rows.map((r) => withAcceptedName(db, toRow(r)));
+  return {
+    total: handovers.length,
+    completed: handovers.filter((h) => h.status === 'COMPLETED').length,
+    pending: handovers.filter((h) => h.status === 'PENDING').length,
+    handovers
+  };
+}
+
 // ------------------------------------------------------- employee picker
 
 export function listShiftEmployees(db: DatabaseSync, propertyId: number): ShiftEmployeeRow[] {

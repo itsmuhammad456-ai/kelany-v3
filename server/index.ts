@@ -26,6 +26,7 @@ import { AccountingError } from './services/accountingService.ts';
 import { GuestCreditError } from './services/guestCreditService.ts';
 import { ProfitDistributionError } from './services/profitDistributionService.ts';
 import { InventoryError } from './services/inventoryService.ts';
+import { TourControlError } from './services/tourControlService.ts';
 import { APP_VERSION } from './version.ts';
 import { describeLangPath } from './services/ocrLanguages.ts';
 
@@ -79,7 +80,8 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
       err instanceof AccountingError ||
       err instanceof GuestCreditError ||
       err instanceof ProfitDistributionError ||
-      err instanceof InventoryError
+      err instanceof InventoryError ||
+      err instanceof TourControlError
     ) {
       res.status(err.statusCode).json({ error: err.code, message: err.message });
       return;

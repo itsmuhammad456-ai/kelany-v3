@@ -55,7 +55,7 @@ export const CATEGORY_GROUPS: Record<string, { labelAr: string; labelEn: string;
   APPROVALS: {
     labelAr: 'الاعتمادات',
     labelEn: 'Approvals',
-    categories: ['APPROVAL', 'APPROVAL_PENDING', 'APPROVAL_DECIDED', 'EXCHANGE_AWAITING_APPROVAL', 'EXPENSE_AWAITING_APPROVAL']
+    categories: ['APPROVAL', 'APPROVAL_PENDING', 'APPROVAL_DECIDED', 'EXCHANGE_AWAITING_APPROVAL', 'EXPENSE_AWAITING_APPROVAL', 'PENDING_AGING_TIER1', 'PENDING_AGING_TIER2']
   },
   MONEY: {
     labelAr: 'المال',

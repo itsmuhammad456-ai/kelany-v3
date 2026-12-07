@@ -2,10 +2,10 @@
 // horizontal row of stat blocks. Renders ONLY the props it receives;
 // it never invents numbers. Pending is styled amber and kept visually
 // distinct from collected (approved) money at all times.
-import { LogIn, LogOut, Users, Percent, BedDouble, Wallet, Banknote, Hourglass } from 'lucide-react';
+import { LogIn, LogOut, Users, Percent, BedDouble, Wallet, Banknote, Hourglass, Handshake } from 'lucide-react';
 import { fmtMoney } from '../../i18n';
 import type { Lang } from '../../types';
-import type { BoardKpis, HousekeepingSummary } from './types';
+import type { BoardKpis, HandoversTodaySummary, HousekeepingSummary } from './types';
 
 export interface KpiStripProps {
   kpis: BoardKpis;
@@ -13,11 +13,17 @@ export interface KpiStripProps {
   lang: Lang;
   // Housekeeping summary (migration 029) — second line of the rooms block.
   hk?: HousekeepingSummary;
+  // Custody handovers today (program item 18, GAP §18) — the "تسليم"
+  // counter next to arrivals/departures, from the same single source
+  // as the custody ledger. Click opens today's handover list.
+  handovers?: HandoversTodaySummary;
+  onHandoverClick?: () => void;
 }
 
-export default function KpiStrip({ kpis, baseCurrency, lang, hk }: KpiStripProps) {
+export default function KpiStrip({ kpis, baseCurrency, lang, hk, handovers, onHandoverClick }: KpiStripProps) {
   const ar = lang === 'ar';
   const occ = Math.max(0, Math.min(100, kpis.occupancyPct || 0));
+  const ho = handovers ?? { total: 0, completed: 0, pending: 0, handovers: [] };
 
   const block =
     'flex-1 min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:bg-slate-900 dark:border-slate-800';
@@ -49,6 +55,38 @@ export default function KpiStrip({ kpis, baseCurrency, lang, hk }: KpiStripProps
           <span className="text-slate-400 font-bold text-base"> / {kpis.departuresTotal}</span>
         </div>
       </div>
+
+      {/* 2b — تسليم العهدة اليوم (program item 18, GAP §18): the V2
+          arrivals/departures page had a third summary number, "تسليم" —
+          v3 had none. Completed / total, with the pending count kept
+          visibly distinct (amber, never counted as completed). Click
+          opens today's handover list (from → to, container, amount,
+          status) with a link to the custody ledger in the Shifts page.
+          A button, not a div, so it is keyboard-reachable. */}
+      <button
+        type="button"
+        onClick={onHandoverClick}
+        className={`${block} text-start cursor-pointer hover:border-amber-400 dark:hover:border-amber-500`}
+        aria-label={ar ? `تسليم العهدة اليوم: ${ho.completed} مكتمل من ${ho.total}${ho.pending > 0 ? `، ${ho.pending} بانتظار` : ''} — اضغط لعرض القائمة` : `Today's custody handovers: ${ho.completed} of ${ho.total} completed${ho.pending > 0 ? `, ${ho.pending} pending` : ''} — tap to view the list`}
+      >
+        <div className="flex items-center gap-1">
+          <Handshake className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+          <span className={label}>{ar ? 'تسليم العهدة' : 'Custody Handovers'}</span>
+        </div>
+        <div className={value}>
+          <span className="text-emerald-600">{ho.completed}</span>
+          <span className="text-slate-400 font-bold text-base"> / {ho.total}</span>
+        </div>
+        <div className="text-[11px] font-bold leading-tight truncate text-amber-600">
+          {ho.pending > 0
+            ? ar
+              ? `${ho.pending} بانتظار القبول`
+              : `${ho.pending} awaiting acceptance`
+            : ar
+              ? 'لا تسليمات بانتظار القبول'
+              : 'none awaiting acceptance'}
+        </div>
+      </button>
 
       {/* 3 — مقيمون */}
       <div className={block}>

@@ -12,6 +12,8 @@ import {
   EGY_ID_FRONT_ZONES,
   EGY_ID_FRONT_STRIP_ZONE,
   cropZone,
+  orientedBuffer,
+  mapZoneToFlattened,
   extractNameFromZoneText,
   extractNumberCandidates,
   mergeNameField,
@@ -478,4 +480,106 @@ test('Name track 2026-12-05: merge containment does NOT fire on different names'
   assert.equal(m.value, 'حسن محمد علي');
   assert.equal(m.engineAgreement, 'disagree');
   assert.equal(m.needsReview, true);
+});
+
+/* ---- Zones mapping: EXIF orientation (zones track, 2026-12-06) ----
+ * The receptionist draws boxes on the ORIENTED photo the browser shows;
+ * the server must crop the same region of the oriented pixels. The old
+ * cropZone measured the rect in STORED dimensions and applied it AFTER
+ * .rotate() — on an EXIF orientation-6 phone photo (stored 631x1000,
+ * displayed 1000x631) the name box landed on the wrong side of the card
+ * (pixel-proven: mean colour red instead of blue) and the number box
+ * threw "bad extract area". Wide boxes masked the shift; tight boxes
+ * exposed it — exactly the user's symptom. */
+async function exif6Fixture(): Promise<Buffer> {
+  // White left half / black right half (greyscale-safe: cropZone greyscales).
+  const W = 1000, H = 631;
+  const raw = Buffer.alloc(W * H * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = (y * W + x) * 3;
+    const v = x < W / 2 ? 255 : 0;
+    raw[i] = v; raw[i + 1] = v; raw[i + 2] = v;
+  }
+  const base = await sharp(raw, { raw: { width: W, height: H, channels: 3 } }).jpeg().toBuffer();
+  // Stored rotated 90 deg CCW + orientation 6 (viewer rotates 90 CW back).
+  return sharp(base).rotate(270).withMetadata({ orientation: 6 }).jpeg().toBuffer();
+}
+
+async function meanColour(buf: Buffer): Promise<{ r: number; g: number; b: number; w: number; h: number }> {
+  const { data, info } = await sharp(buf).raw().toBuffer({ resolveWithObject: true });
+  let r = 0, g = 0, b = 0;
+  const n = info.width * info.height;
+  for (let i = 0; i < data.length; i += 3) { r += data[i]; g += data[i + 1]; b += data[i + 2]; }
+  return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n), w: info.width, h: info.height };
+}
+
+test('cropZone: EXIF orientation-6 photo crops the DISPLAYED region, not the stored one', async () => {
+  const stored = await exif6Fixture();
+  const sm = await sharp(stored).metadata();
+  assert.equal(sm.orientation, 6);
+  assert.equal(sm.width, 631);
+  assert.equal(sm.height, 1000);
+  // Left half as displayed is WHITE.
+  const left = await cropZone(stored, { x: 0, y: 0, width: 0.5, height: 1 });
+  const lc = await meanColour(left);
+  assert.ok(lc.r > 200 && lc.g > 200 && lc.b > 200, `left half must be white, got r=${lc.r} g=${lc.g} b=${lc.b}`);
+  assert.equal(lc.w, 500);
+  // Default name zone (x 0.35-0.99, y 0.20-0.55 of the DISPLAYED 1000x631)
+  // is 640x220 and mostly BLACK (right side).
+  const name = await cropZone(stored, EGY_ID_FRONT_ZONES.name);
+  const nc = await meanColour(name);
+  assert.equal(nc.w, 640);
+  assert.ok(nc.h >= 218 && nc.h <= 222, `name height ${nc.h}`);
+  assert.ok(nc.r < 80 && nc.g < 80 && nc.b < 80, `name zone must be black-dominant, got r=${nc.r} g=${nc.g} b=${nc.b}`);
+});
+
+test('mapZoneToFlattened: axis-aligned quad maps a zone by scale+translate', () => {
+  // Photo 1000x1000, card quad = rect x 0.10-0.90 / y 0.20-0.80, flat 800x600.
+  // Photo point (0.20, 0.30) -> flat ((0.20-0.10)/0.80, (0.30-0.20)/0.60) = (0.125, 0.1667).
+  const quad = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]] as const;
+  const m = mapZoneToFlattened({ x: 0.2, y: 0.3, width: 0.2, height: 0.1 }, quad as never, 1000, 1000, 800, 600);
+  assert.ok(m, 'must map');
+  assert.ok(Math.abs(m!.x - 0.125) < 0.001, `x ${m!.x}`);
+  assert.ok(Math.abs(m!.y - 0.1667) < 0.001, `y ${m!.y}`);
+  assert.ok(Math.abs(m!.width - 0.25) < 0.001, `w ${m!.width}`);
+  assert.ok(Math.abs(m!.height - 0.1667) < 0.001, `h ${m!.height}`);
+});
+
+test('mapZoneToFlattened: full-quad zone maps to (nearly) the full flat card', () => {
+  const quad = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]] as const;
+  const m = mapZoneToFlattened({ x: 0.1, y: 0.2, width: 0.8, height: 0.6 }, quad as never, 1000, 1000, 800, 600);
+  assert.ok(m, 'must map');
+  assert.ok(m!.x < 0.01 && m!.y < 0.01 && m!.width > 0.99 && m!.height > 0.99, JSON.stringify(m));
+});
+
+test('mapZoneToFlattened: skewed quad stays inside the flat card, null on bad input', () => {
+  // Trapezoid (card tilted: top edge shorter, shifted right).
+  const quad = [[0.2, 0.2], [0.8, 0.25], [0.9, 0.8], [0.1, 0.75]] as const;
+  const m = mapZoneToFlattened({ x: 0.3, y: 0.4, width: 0.3, height: 0.2 }, quad as never, 1000, 1000, 800, 600);
+  assert.ok(m, 'must map');
+  assert.ok(m!.x >= 0 && m!.y >= 0 && m!.x + m!.width <= 1 && m!.y + m!.height <= 1, JSON.stringify(m));
+  assert.ok(m!.width > 0.05 && m!.height > 0.05, JSON.stringify(m));
+  assert.equal(mapZoneToFlattened({ x: 0.3, y: 0.4, width: 0.3, height: 0.2 }, quad as never, 0, 1000, 800, 600), null);
+});
+
+test('orientedBuffer: no-EXIF photo passes through byte-identical (digit reader pixels never change)', async () => {
+  const plain = await sharp({
+    create: { width: 800, height: 600, channels: 3, background: { r: 10, g: 20, b: 30 } }
+  })
+    .jpeg()
+    .toBuffer();
+  const out = await orientedBuffer(plain);
+  assert.ok(out.equals(plain), 'must be the identical buffer, not a re-encode');
+});
+
+test('orientedBuffer: EXIF-6 photo comes back oriented, losslessly', async () => {
+  const stored = await exif6Fixture();
+  const out = await orientedBuffer(stored);
+  const m = await sharp(out).metadata();
+  assert.equal(m.width, 1000);
+  assert.equal(m.height, 631);
+  assert.ok(!m.orientation || m.orientation === 1, `orientation ${m.orientation}`);
+  const c = await meanColour(out);
+  // White left / black right survives the lossless orient (mean ~127).
+  assert.ok(c.r > 110 && c.r < 145, `mean grey ${c.r}`);
 });

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Trash2, RotateCcw, Home } from 'lucide-react';
-import type { HotelProperty, Lang } from '../types';
+import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
@@ -138,20 +138,23 @@ function ModalShell({ title, onClose, children }: { title: string; onClose: () =
   );
 }
 
-export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({
+export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({
   lang,
   property,
+  user,
   refreshSignal,
   initialAction,
   onActionConsumed
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
+  const canManage = new Set(user.permissions).has('rooms.manage');
   const [rooms, setRooms] = useState<RoomRow[]>([]);
   const [meta, setMeta] = useState<Meta>({ buildings: [], floors: [], roomTypes: [], ratePlans: [] });
   const [suites, setSuites] = useState<SuiteRow[]>([]);
   const [tab, setTab] = useState<Tab>('rooms');
   const [error, setError] = useState('');
+  const [msg, setMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Rooms filters
@@ -169,6 +172,12 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [statusModal, setStatusModal] = useState<{ room: RoomRow; status: string; reason: string } | null>(null);
   const [suiteModal, setSuiteModal] = useState<{ id?: number; name_ar: string; name_en: string; building_id: number; floor_id: number; whole_rate: string; max_adults: number; max_children: number; description_ar: string; description_en: string; roomIds: number[] } | null>(null);
   const [addChildModal, setAddChildModal] = useState<{ suite: SuiteRow; roomId: string } | null>(null);
+
+  // Bulk selection (program item 20, GAP §20): checkboxes on the room
+  // cards + «select all» for the visible page. Selection is page- and
+  // filter-scoped — it clears whenever the tab/filters/search change.
+  const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
+  const [bulkModal, setBulkModal] = useState<{ action: 'status' | 'price' | 'deactivate'; status: string; price: string; reason: string } | null>(null);
 
   const load = async () => {
     try {
@@ -225,6 +234,55 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const roomsPerPage = useViewportPerPage(8, 6, 4);
   const roomsPager = usePagination(visibleRooms.length, roomsPerPage, [tab, filterStatus, filterBuilding, filterType, search].join('|'));
   const pageRooms = paginate(visibleRooms, roomsPager.page, roomsPerPage);
+
+  // Bulk selection is scoped to what is visible: clear it when the
+  // tab, filters or search change (same key that resets the pager).
+  const selectionKey = [tab, filterStatus, filterBuilding, filterType, search].join('|');
+  useEffect(() => { setSelected(new Set()); }, [selectionKey]);
+  const selectedRooms = useMemo(() => rooms.filter(r => selected.has(r.id)), [rooms, selected]);
+  const allPageSelected = pageRooms.length > 0 && pageRooms.every(r => selected.has(r.id));
+  const toggleRoom = (id: number) => setSelected(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const togglePage = () => setSelected(prev => {
+    const next = new Set(prev);
+    if (allPageSelected) pageRooms.forEach(r => next.delete(r.id));
+    else pageRooms.forEach(r => next.add(r.id));
+    return next;
+  });
+
+  const submitBulk = async () => {
+    if (!bulkModal || selected.size === 0) return;
+    if (bulkModal.action === 'price') {
+      const v = bulkModal.price.trim();
+      if (v !== '' && (Number.isNaN(Number(v)) || Number(v) < 0)) {
+        setError(ar ? 'السعر الجماعي لا يمكن أن يكون سالباً' : 'Bulk price cannot be negative');
+        return;
+      }
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const body: Record<string, unknown> = { roomIds: [...selected], action: bulkModal.action };
+      if (bulkModal.action === 'status') {
+        body.status = bulkModal.status;
+        if (bulkModal.reason.trim()) body.reason = bulkModal.reason.trim();
+      }
+      if (bulkModal.action === 'price') body.baseRateOverride = bulkModal.price.trim() === '' ? null : Number(bulkModal.price);
+      const res = await apiFetch<{ ok: boolean; count: number }>('/api/rooms/bulk', { method: 'POST', body: JSON.stringify(body) });
+      const what = bulkModal.action === 'status'
+        ? (ar ? `تغيير الحالة إلى ${STATUS_AR[bulkModal.status] || bulkModal.status}` : `status → ${bulkModal.status}`)
+        : bulkModal.action === 'price'
+          ? (ar ? 'تغيير السعر' : 'price change')
+          : (ar ? 'الإيقاف' : 'deactivation');
+      setMsg(ar ? `تم ${what} لـ ${res.count} غرفة` : `Applied ${what} to ${res.count} rooms`);
+      setBulkModal(null);
+      setSelected(new Set());
+      load();
+    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+  };
 
   const floorsFor = (buildingId: number) => meta.floors.filter(f => f.building_id === buildingId);
   const typeOf = (id: number) => meta.roomTypes.find(t => t.id === id);
@@ -474,6 +532,12 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           <button onClick={() => setError('')} className="ms-auto font-bold">×</button>
         </div>
       )}
+      {msg && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-start gap-2">
+          <span>{msg}</span>
+          <button onClick={() => setMsg('')} className="ms-auto font-bold">×</button>
+        </div>
+      )}
 
       {/* Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center text-xs">
@@ -521,13 +585,43 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               {meta.roomTypes.map(t => <option key={t.id} value={t.id}>{t.name_ar}</option>)}
             </select>
             <span className="text-slate-500 font-semibold">{ar ? `${visibleRooms.length} غرفة` : `${visibleRooms.length} rooms`}</span>
+            {canManage && pageRooms.length > 0 && (
+              <label className="flex items-center gap-1.5 font-bold cursor-pointer select-none">
+                <input type="checkbox" checked={allPageSelected} onChange={togglePage} className="w-4 h-4 accent-amber-500 cursor-pointer" />
+                {ar ? 'تحديد الكل (الظاهر)' : 'Select all (visible)'}
+              </label>
+            )}
           </div>
+
+          {/* Bulk action bar — appears only when rooms are selected */}
+          {canManage && selected.size > 0 && (
+            <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs">
+              <span className="font-extrabold">{ar ? `محدد: ${selected.size} غرفة` : `Selected: ${selected.size} rooms`}</span>
+              <button onClick={() => setBulkModal({ action: 'status', status: 'MAINTENANCE', price: '', reason: '' })} className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
+                {ar ? 'تغيير الحالة' : 'Change Status'}
+              </button>
+              <button onClick={() => setBulkModal({ action: 'price', status: 'MAINTENANCE', price: '', reason: '' })} className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
+                {ar ? 'تغيير السعر' : 'Change Price'}
+              </button>
+              <button onClick={() => setBulkModal({ action: 'deactivate', status: 'MAINTENANCE', price: '', reason: '' })} className="px-2.5 py-1.5 rounded-lg border border-rose-300 text-rose-600 font-bold cursor-pointer">
+                {ar ? 'إيقاف' : 'Deactivate'}
+              </button>
+              <button onClick={() => setSelected(new Set())} className="ms-auto font-bold text-slate-500 hover:underline cursor-pointer">
+                {ar ? 'إلغاء التحديد' : 'Clear selection'}
+              </button>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {pageRooms.map(r => (
-              <div key={r.id} className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs ${r.is_active ? '' : 'opacity-55'}`}>
+              <div key={r.id} className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs ${r.is_active ? '' : 'opacity-55'} ${selected.has(r.id) ? 'ring-2 ring-amber-400' : ''}`}>
                 <div className="flex items-center justify-between">
-                  <div className="font-extrabold text-base">#{r.room_number}</div>
+                  <div className="flex items-center gap-2">
+                    {canManage && (
+                      <input type="checkbox" checked={selected.has(r.id)} onChange={() => toggleRoom(r.id)} className="w-4 h-4 accent-amber-500 cursor-pointer shrink-0" aria-label={ar ? `تحديد الغرفة ${r.room_number}` : `Select room ${r.room_number}`} />
+                    )}
+                    <div className="font-extrabold text-base">#{r.room_number}</div>
+                  </div>
                   <div className="flex items-center gap-1">
                     {r.hk_status && (
                       <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${r.hk_status === 'DIRTY' ? 'bg-rose-100 text-rose-800 border-rose-200' : r.hk_status === 'CLEANING' ? 'bg-amber-100 text-amber-800 border-amber-200' : r.hk_status === 'INSPECTED' ? 'bg-sky-100 text-sky-800 border-sky-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>
@@ -773,6 +867,56 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       )}
 
       {/* ===== Popups ===== */}
+      {bulkModal && (
+        <ModalShell
+          title={bulkModal.action === 'status'
+            ? (ar ? `تغيير حالة ${selected.size} غرفة` : `Change status of ${selected.size} rooms`)
+            : bulkModal.action === 'price'
+              ? (ar ? `تغيير سعر ${selected.size} غرفة` : `Change price of ${selected.size} rooms`)
+              : (ar ? `إيقاف ${selected.size} غرفة` : `Deactivate ${selected.size} rooms`)}
+          onClose={() => setBulkModal(null)}
+        >
+          <div className="text-[11px] text-slate-500 font-semibold">
+            {ar
+              ? `الغرف: ${selectedRooms.slice(0, 12).map(r => `#${r.room_number}`).join('، ')}${selectedRooms.length > 12 ? ` و ${selectedRooms.length - 12} أخرى` : ''}`
+              : `Rooms: ${selectedRooms.slice(0, 12).map(r => `#${r.room_number}`).join(', ')}${selectedRooms.length > 12 ? ` + ${selectedRooms.length - 12} more` : ''}`}
+          </div>
+          {bulkModal.action === 'status' && (
+            <>
+              <div>
+                <label className="label">{ar ? 'الحالة الجديدة' : 'New status'}</label>
+                <select value={bulkModal.status} onChange={e => setBulkModal({ ...bulkModal, status: e.target.value })} className="input">
+                  {ROOM_STATUSES.map(s => <option key={s} value={s}>{ar ? (STATUS_AR[s] || s) : s}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="label">{ar ? 'السبب (اختياري — يظهر في سجل حالة الغرفة)' : 'Reason (optional — shown in the room status history)'}</label>
+                <input value={bulkModal.reason} onChange={e => setBulkModal({ ...bulkModal, reason: e.target.value })} className="input" placeholder={ar ? 'مثال: صيانة دورية' : 'e.g. Scheduled maintenance'} />
+              </div>
+            </>
+          )}
+          {bulkModal.action === 'price' && (
+            <div>
+              <label className="label">{ar ? `السعر الخاص الجديد / ليلة (${cur}) — فارغ = عودة للسعر الأساسي للنوع` : `New special price / night (${cur}) — empty = back to the type base rate`}</label>
+              <input type="number" min={0} step="0.01" value={bulkModal.price} onChange={e => setBulkModal({ ...bulkModal, price: e.target.value })} className="input font-bold" placeholder="0.00" />
+              <div className="text-[11px] text-slate-500 mt-1">{ar ? 'يطبَّق على الحجوزات الجديدة فقط — لا يغيّر سعر أي حجز أو دفعة سابقة.' : 'Applies to new bookings only — it never changes an old booking or payment.'}</div>
+            </div>
+          )}
+          {bulkModal.action === 'deactivate' && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{ar ? 'سيتم إيقاف الغرف المحددة (إيقاف وليس حذفاً نهائياً) — ويمكن إعادة تفعيلها لاحقاً. إن كانت أي غرفة منها لديها حجوزات نشطة، يُرفض الإجراء كله ولا يتغيّر شيء.' : 'The selected rooms will be deactivated (not deleted) — they can be reactivated later. If any of them has active stays, the whole action is rejected and nothing changes.'}</span>
+            </div>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            <button onClick={() => setBulkModal(null)} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
+            <button onClick={submitBulk} disabled={saving} className="btn-primary text-xs disabled:opacity-40">
+              {saving ? '…' : (ar ? `تأكيد — تطبيق على ${selected.size} غرفة` : `Confirm — apply to ${selected.size} rooms`)}
+            </button>
+          </div>
+        </ModalShell>
+      )}
+
       {suiteModal && (
         <ModalShell title={suiteModal.id ? (ar ? `تعديل السويت: ${suiteModal.name_ar}` : `Edit Suite: ${suiteModal.name_en}`) : (ar ? 'إضافة سويت مركب جديد' : 'Add New Composite Suite')} onClose={() => setSuiteModal(null)}>
           <div className="grid grid-cols-2 gap-3">

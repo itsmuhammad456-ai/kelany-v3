@@ -1,0 +1,715 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { withTransaction } from '../db/connection.ts';
+import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import {
+  assertCashBoxBaseCurrency,
+  getAccountIdByRole,
+  getCostCenterIdByCode,
+  nextSequenceNumber,
+  postJournalEntry
+} from './accountingService.ts';
+import {
+  applyContainerDelta,
+  assertContainerCurrency,
+  getBoxIdByDepartment,
+  resolveCashTarget
+} from './cashContainerService.ts';
+import { getBaseCurrency } from './fxService.ts';
+import { getBookingFinancialSummary } from './reservationService.ts';
+import { writeArabicAuditLog } from '../middleware/auth.ts';
+
+export class TourControlError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(code: string, message: string, statusCode = 400) {
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export type SettlementStatus = 'UNPAID' | 'PARTIAL' | 'SETTLED' | 'NO_DUE';
+
+export interface TourControlRow {
+  id: number;
+  tourBookingNumber: string;
+  tourId: number;
+  tourNameAr: string;
+  tourNameEn: string;
+  tourDate: string;
+  supplierId: number | null;
+  supplierName: string;
+  customerName: string;
+  bookingId: number | null;
+  bookingNumber: string | null;
+  billingMode: string;
+  status: string;
+  adults: number;
+  children: number;
+  totalAmount: number;
+  totalCost: number;
+  commissionAmount: number;
+  /** Cash actually received for THIS booking (direct cash, or approved guest-credit spend). */
+  collected: number;
+  /** Why the collected figure is what it is (folio / pending credit / direct cash). */
+  collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING';
+  /** Guest-folio snapshot for ROOM_CHARGE bookings (booking currency). Null otherwise. */
+  folio: { total: number; collected: number; due: number; currency: string } | null;
+  settled: number;
+  due: number;
+  settlementStatus: SettlementStatus;
+}
+
+export interface TourControlResult {
+  rows: TourControlRow[];
+  suppliers: Array<{ id: number; name: string; openDue: number }>;
+  totals: {
+    bookings: number;
+    revenue: number;
+    directCollected: number;
+    onFolio: number;
+    cost: number;
+    settled: number;
+    due: number;
+    profit: number;
+  };
+}
+
+function settlementStatusOf(cost: number, settled: number): SettlementStatus {
+  if (roundMoney(cost) <= 0) return 'NO_DUE';
+  if (roundMoney(settled) <= 0) return 'UNPAID';
+  if (roundMoney(settled) < roundMoney(cost)) return 'PARTIAL';
+  return 'SETTLED';
+}
+
+/** Settled amount per tour booking, from the allocation table (single source). */
+function settledByBooking(db: DatabaseSync, propertyId: number): Map<number, number> {
+  const rows = db
+    .prepare(
+      `SELECT a.tour_booking_id AS booking_id, COALESCE(SUM(a.amount), 0) AS settled
+       FROM tour_settlement_allocations a
+       JOIN tour_supplier_settlements s ON s.id = a.settlement_id
+       WHERE s.property_id = ?
+       GROUP BY a.tour_booking_id`
+    )
+    .all(propertyId) as Array<{ booking_id: number; settled: number }>;
+  return new Map(rows.map((r) => [r.booking_id, roundMoney(r.settled)]));
+}
+
+/** Approved guest-credit spend per tour booking (service_order_id = tour booking id). */
+function creditSpendByBooking(db: DatabaseSync, propertyId: number): Map<number, 'APPROVED' | 'PENDING'> {
+  const rows = db
+    .prepare(
+      `SELECT service_order_id AS booking_id, status FROM guest_credit_transactions
+       WHERE property_id = ? AND service_type = 'TOURS' AND type = 'SPEND' AND service_kind = 'FOLIO'`
+    )
+    .all(propertyId) as Array<{ booking_id: number; status: string }>;
+  const map = new Map<number, 'APPROVED' | 'PENDING'>();
+  for (const r of rows) {
+    // APPROVED wins: a booking is collected once its spend is approved.
+    if (r.status === 'APPROVED') map.set(r.booking_id, 'APPROVED');
+    else if (!map.has(r.booking_id)) map.set(r.booking_id, 'PENDING');
+  }
+  return map;
+}
+
+export function getTourControl(
+  db: DatabaseSync,
+  propertyId: number,
+  filters: { from?: string; to?: string; supplierId?: number; status?: string }
+): TourControlResult {
+  const conditions: string[] = ['tb.property_id = ?', "tb.status != 'CANCELLED'"];
+  const params: Array<string | number> = [propertyId];
+  if (filters.from) {
+    conditions.push('tb.tour_date >= ?');
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    conditions.push('tb.tour_date <= ?');
+    params.push(filters.to);
+  }
+  if (filters.supplierId) {
+    conditions.push('t.supplier_id = ?');
+    params.push(filters.supplierId);
+  }
+  const rows = db
+    .prepare(
+      `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en,
+              t.supplier_id AS supplier_id, s.name AS supplier_name,
+              bk.booking_number AS booking_number, bk.currency AS booking_currency
+       FROM tour_bookings tb
+       JOIN tours t ON t.id = tb.tour_id
+       LEFT JOIN suppliers s ON s.id = t.supplier_id
+       LEFT JOIN bookings bk ON bk.id = tb.booking_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY tb.tour_date DESC, tb.id DESC`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+
+  const settledMap = settledByBooking(db, propertyId);
+  const creditMap = creditSpendByBooking(db, propertyId);
+
+  const out: TourControlRow[] = [];
+  for (const r of rows) {
+    const id = Number(r.id);
+    const total = roundMoney(Number(r.total_amount || 0));
+    const cost = roundMoney(Number(r.total_cost || 0));
+    const settled = roundMoney(settledMap.get(id) || 0);
+    const due = roundMoney(Math.max(cost - settled, 0));
+    const billingMode = String(r.billing_mode || 'ROOM_CHARGE');
+    let collected = 0;
+    let collectedNote: TourControlRow['collectedNote'] = 'FOLIO';
+    let folio: TourControlRow['folio'] = null;
+    if (billingMode === 'DIRECT_PAYMENT') {
+      // Cash landed in the TOURS box at booking time (journal Dr cash).
+      collected = total;
+      collectedNote = 'DIRECT';
+    } else if (billingMode === 'GUEST_CREDIT') {
+      const spend = creditMap.get(id);
+      if (spend === 'APPROVED') {
+        collected = total;
+        collectedNote = 'CREDIT_APPROVED';
+      } else {
+        collected = 0;
+        collectedNote = 'CREDIT_PENDING';
+      }
+    } else if (r.booking_id) {
+      // ROOM_CHARGE: the money is collected with the guest folio, never
+      // per-tour — show the folio snapshot so the manager sees where it stands.
+      const fin = getBookingFinancialSummary(db, Number(r.booking_id));
+      folio = {
+        total: roundMoney(fin.totalAmount),
+        collected: roundMoney(fin.netCollected),
+        due: roundMoney(fin.balanceDue),
+        currency: fin.currency
+      };
+    }
+    const status = settlementStatusOf(cost, settled);
+    if (filters.status && filters.status !== status) continue;
+    out.push({
+      id,
+      tourBookingNumber: String(r.tour_booking_number || ''),
+      tourId: Number(r.tour_id),
+      tourNameAr: String(r.tour_name_ar || ''),
+      tourNameEn: String(r.tour_name_en || ''),
+      tourDate: String(r.tour_date || ''),
+      supplierId: r.supplier_id === null ? null : Number(r.supplier_id),
+      supplierName: String(r.supplier_name || '—'),
+      customerName: String(r.customer_name || ''),
+      bookingId: r.booking_id === null ? null : Number(r.booking_id),
+      bookingNumber: r.booking_number === null ? null : String(r.booking_number),
+      billingMode,
+      status: String(r.status || ''),
+      adults: Number(r.adults || 0),
+      children: Number(r.children || 0),
+      totalAmount: total,
+      totalCost: cost,
+      commissionAmount: roundMoney(Number(r.commission_amount || 0)),
+      collected,
+      collectedNote,
+      folio,
+      settled,
+      due,
+      settlementStatus: status
+    });
+  }
+
+  // Suppliers with their open due (same source: bookings minus allocations).
+  const supplierRows = db
+    .prepare(
+      `SELECT s.id AS id, s.name AS name,
+              COALESCE((
+                SELECT SUM(tb3.total_cost) FROM tour_bookings tb3
+                JOIN tours t3 ON t3.id = tb3.tour_id
+                WHERE tb3.property_id = ? AND t3.supplier_id = s.id AND tb3.status != 'CANCELLED'
+              ), 0) AS cost,
+              COALESCE((
+                SELECT SUM(a.amount) FROM tour_settlement_allocations a
+                JOIN tour_supplier_settlements st ON st.id = a.settlement_id
+                JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
+                JOIN tours t2 ON t2.id = tb2.tour_id
+                WHERE st.property_id = ? AND t2.supplier_id = s.id
+              ), 0) AS settled
+       FROM suppliers s
+       WHERE s.property_id = ?
+       GROUP BY s.id ORDER BY s.name`
+    )
+    .all(propertyId, propertyId, propertyId) as Array<{ id: number; name: string; cost: number; settled: number }>;
+  const suppliers = supplierRows.map((s) => ({
+    id: s.id,
+    name: s.name,
+    openDue: roundMoney(Math.max(Number(s.cost || 0) - Number(s.settled || 0), 0))
+  }));
+
+  const totals = {
+    bookings: out.length,
+    revenue: roundMoney(out.reduce((s, r) => s + r.totalAmount, 0)),
+    directCollected: roundMoney(out.reduce((s, r) => s + (r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' ? r.collected : 0), 0)),
+    onFolio: roundMoney(out.reduce((s, r) => s + (r.collectedNote === 'FOLIO' ? r.totalAmount : 0), 0)),
+    cost: roundMoney(out.reduce((s, r) => s + r.totalCost, 0)),
+    settled: roundMoney(out.reduce((s, r) => s + r.settled, 0)),
+    due: roundMoney(out.reduce((s, r) => s + r.due, 0)),
+    profit: 0
+  };
+  totals.profit = roundMoney(totals.revenue - totals.cost);
+  return { rows: out, suppliers, totals };
+}
+
+export interface TourProfitRow {
+  key: string;
+  label: string;
+  bookings: number;
+  participants: number;
+  revenue: number;
+  cost: number;
+  commission: number;
+  settled: number;
+  unsettledCost: number;
+  profit: number;
+  marginPct: number;
+}
+
+export interface TourProfitReport {
+  from: string;
+  to: string;
+  byTour: TourProfitRow[];
+  bySupplier: TourProfitRow[];
+  totals: TourProfitRow;
+  /** Ledger cross-check: same sources as the GL page, never a second source. */
+  glCheck: {
+    /** All-time posted REV_TOURS credits (journal, source TOURS) vs all-time non-cancelled booking revenue. */
+    revenueJournal: number;
+    revenueBookings: number;
+    revenueDiff: number;
+    /** All-time posted tour-cost debits (COGS_SERVICES, cost centre CC-TOURS, source TOURS) vs all-time settled. */
+    settledJournal: number;
+    settledAllocations: number;
+    settledDiff: number;
+    /** Posted REV_TOURS credits whose entry date falls inside the period (timing info only: a booking posts its revenue on its booking date, the report groups by tour date). */
+    periodRevenueJournal: number;
+  };
+}
+
+function toProfitRow(key: string, label: string, agg: { bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }): TourProfitRow {
+  const revenue = roundMoney(agg.revenue);
+  const cost = roundMoney(agg.cost);
+  return {
+    key,
+    label,
+    bookings: agg.bookings,
+    participants: agg.participants,
+    revenue,
+    cost,
+    commission: roundMoney(agg.commission),
+    settled: roundMoney(agg.settled),
+    unsettledCost: roundMoney(Math.max(cost - agg.settled, 0)),
+    profit: roundMoney(revenue - cost),
+    marginPct: revenue > 0 ? roundMoney(((revenue - cost) / revenue) * 100) : 0
+  };
+}
+
+export function getTourProfitReport(
+  db: DatabaseSync,
+  propertyId: number,
+  filters: { from?: string; to?: string; supplierId?: number; tourId?: number }
+): TourProfitReport {
+  const conditions: string[] = ['tb.property_id = ?', "tb.status != 'CANCELLED'"];
+  const params: Array<string | number> = [propertyId];
+  if (filters.from) {
+    conditions.push('tb.tour_date >= ?');
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    conditions.push('tb.tour_date <= ?');
+    params.push(filters.to);
+  }
+  if (filters.supplierId) {
+    conditions.push('t.supplier_id = ?');
+    params.push(filters.supplierId);
+  }
+  if (filters.tourId) {
+    conditions.push('tb.tour_id = ?');
+    params.push(filters.tourId);
+  }
+  const where = conditions.join(' AND ');
+
+  const byTourRaw = db
+    .prepare(
+      `SELECT t.id AS id, t.name_ar AS label, COUNT(*) AS bookings,
+              COALESCE(SUM(tb.adults + tb.children), 0) AS participants,
+              COALESCE(SUM(tb.total_amount), 0) AS revenue,
+              COALESCE(SUM(tb.total_cost), 0) AS cost,
+              COALESCE(SUM(tb.commission_amount), 0) AS commission,
+              COALESCE((
+                SELECT SUM(a.amount) FROM tour_settlement_allocations a
+                JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
+                WHERE tb2.tour_id = t.id AND tb2.property_id = ?
+              ), 0) AS settled
+       FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
+       WHERE ${where}
+       GROUP BY t.id ORDER BY revenue DESC`
+    )
+    .all(propertyId, ...params) as Array<{ id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }>;
+
+  const bySupplierRaw = db
+    .prepare(
+      `SELECT COALESCE(s.id, 0) AS id, COALESCE(s.name, '—') AS label, COUNT(*) AS bookings,
+              COALESCE(SUM(tb.adults + tb.children), 0) AS participants,
+              COALESCE(SUM(tb.total_amount), 0) AS revenue,
+              COALESCE(SUM(tb.total_cost), 0) AS cost,
+              COALESCE(SUM(tb.commission_amount), 0) AS commission,
+              COALESCE((
+                SELECT SUM(a.amount) FROM tour_settlement_allocations a
+                JOIN tour_supplier_settlements st ON st.id = a.settlement_id
+                JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
+                JOIN tours t2 ON t2.id = tb2.tour_id
+                WHERE st.property_id = ? AND t2.supplier_id = t.supplier_id
+              ), 0) AS settled
+       FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
+       LEFT JOIN suppliers s ON s.id = t.supplier_id
+       WHERE ${where}
+       GROUP BY t.supplier_id ORDER BY revenue DESC`
+    )
+    .all(propertyId, ...params) as Array<{ id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }>;
+
+  const byTour = byTourRaw.map((r) =>
+    toProfitRow(`tour-${r.id}`, r.label, r)
+  );
+  const bySupplier = bySupplierRaw.map((r) =>
+    toProfitRow(`supplier-${r.id}`, r.label, r)
+  );
+  const totals = toProfitRow('total', 'الإجمالي', {
+    bookings: byTour.reduce((s, r) => s + r.bookings, 0),
+    participants: byTour.reduce((s, r) => s + r.participants, 0),
+    revenue: byTour.reduce((s, r) => s + r.revenue, 0),
+    cost: byTour.reduce((s, r) => s + r.cost, 0),
+    commission: byTour.reduce((s, r) => s + r.commission, 0),
+    settled: byTour.reduce((s, r) => s + r.settled, 0)
+  });
+
+  // ---- Ledger cross-check (all-time: exact by construction) ----
+  // Every tour booking posts exactly one journal (source TOURS) crediting
+  // REV_TOURS with total_amount at booking time; every settlement posts
+  // exactly one journal (source TOURS) debiting COGS_SERVICES on cost
+  // centre CC-TOURS with the settled amount. Non-cancelled bookings are
+  // the same population the reports service aggregates, so the two sides
+  // must agree to the fils — any difference is a real data bug, not timing.
+  const revAccountId = getAccountIdByRole(db, propertyId, 'REV_TOURS');
+  const cogsAccountId = getAccountIdByRole(db, propertyId, 'COGS_SERVICES');
+  const ccToursId = getCostCenterIdByCode(db, propertyId, 'CC-TOURS');
+  const revenueJournal = roundMoney(
+    Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(jl.credit), 0) AS s FROM journal_lines jl
+             JOIN journal_entries je ON je.id = jl.journal_entry_id
+             WHERE je.property_id = ? AND je.source_module = 'TOURS' AND je.status = 'POSTED'
+               AND jl.account_id = ?`
+          )
+          .get(propertyId, revAccountId) as { s: number }
+      ).s || 0
+    )
+  );
+  const revenueBookings = roundMoney(
+    Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(total_amount), 0) AS s FROM tour_bookings
+             WHERE property_id = ? AND status != 'CANCELLED'`
+          )
+          .get(propertyId) as { s: number }
+      ).s || 0
+    )
+  );
+  const settledJournal = roundMoney(
+    Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(jl.debit), 0) AS s FROM journal_lines jl
+             JOIN journal_entries je ON je.id = jl.journal_entry_id
+             WHERE je.property_id = ? AND je.source_module = 'TOURS' AND je.status = 'POSTED'
+               AND jl.account_id = ? AND jl.cost_center_id ${ccToursId === null ? 'IS NULL' : '= ?'}`
+          )
+          .get(propertyId, cogsAccountId, ...(ccToursId === null ? [] : [ccToursId])) as { s: number }
+      ).s || 0
+    )
+  );
+  const settledAllocations = roundMoney(
+    Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(a.amount), 0) AS s FROM tour_settlement_allocations a
+             JOIN tour_supplier_settlements st ON st.id = a.settlement_id
+             WHERE st.property_id = ?`
+          )
+          .get(propertyId) as { s: number }
+      ).s || 0
+    )
+  );
+  const periodRevenueJournal =
+    filters.from || filters.to
+      ? roundMoney(
+          Number(
+            (
+              db
+                .prepare(
+                  `SELECT COALESCE(SUM(jl.credit), 0) AS s FROM journal_lines jl
+                   JOIN journal_entries je ON je.id = jl.journal_entry_id
+                   WHERE je.property_id = ? AND je.source_module = 'TOURS' AND je.status = 'POSTED'
+                     AND jl.account_id = ?
+                     AND (? IS NULL OR je.entry_date >= ?) AND (? IS NULL OR je.entry_date <= ?)`
+                )
+                .get(propertyId, revAccountId, filters.from ?? null, filters.from ?? null, filters.to ?? null, filters.to ?? null) as { s: number }
+            ).s || 0
+          )
+        )
+      : revenueJournal;
+
+  return {
+    from: filters.from || '',
+    to: filters.to || '',
+    byTour,
+    bySupplier,
+    totals,
+    glCheck: {
+      revenueJournal,
+      revenueBookings,
+      revenueDiff: roundMoney(revenueJournal - revenueBookings),
+      settledJournal,
+      settledAllocations,
+      settledDiff: roundMoney(settledJournal - settledAllocations),
+      periodRevenueJournal
+    }
+  };
+}
+
+export function listTourSettlements(
+  db: DatabaseSync,
+  propertyId: number,
+  filters: { supplierId?: number; from?: string; to?: string }
+): Array<{
+  id: number;
+  settlementNumber: string;
+  settlementDate: string;
+  supplierId: number;
+  supplierName: string;
+  amount: number;
+  containerName: string | null;
+  journalEntryId: number | null;
+  note: string;
+  createdByName: string;
+  createdAt: string;
+  allocations: Array<{ tourBookingNumber: string; tourNameAr: string; amount: number }>;
+}> {
+  const conditions: string[] = ['st.property_id = ?'];
+  const params: Array<string | number> = [propertyId];
+  if (filters.supplierId) {
+    conditions.push('st.supplier_id = ?');
+    params.push(filters.supplierId);
+  }
+  if (filters.from) {
+    conditions.push('st.settlement_date >= ?');
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    conditions.push('st.settlement_date <= ?');
+    params.push(filters.to);
+  }
+  const rows = db
+    .prepare(
+      `SELECT st.*, s.name AS supplier_name, cc.name_ar AS container_name, u.full_name AS created_by_name
+       FROM tour_supplier_settlements st
+       JOIN suppliers s ON s.id = st.supplier_id
+       LEFT JOIN cash_containers cc ON cc.id = st.container_id
+       LEFT JOIN users u ON u.id = st.created_by
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY st.settlement_date DESC, st.id DESC LIMIT 100`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    settlementNumber: String(r.settlement_number),
+    settlementDate: String(r.settlement_date),
+    supplierId: Number(r.supplier_id),
+    supplierName: String(r.supplier_name || ''),
+    amount: roundMoney(Number(r.amount || 0)),
+    containerName: r.container_name === null ? null : String(r.container_name),
+    journalEntryId: r.journal_entry_id === null ? null : Number(r.journal_entry_id),
+    note: String(r.note || ''),
+    createdByName: String(r.created_by_name || ''),
+    createdAt: String(r.created_at || ''),
+    allocations: (
+      db
+        .prepare(
+          `SELECT tb.tour_booking_number AS tour_booking_number, t.name_ar AS tour_name_ar, a.amount AS amount
+           FROM tour_settlement_allocations a
+           JOIN tour_bookings tb ON tb.id = a.tour_booking_id
+           JOIN tours t ON t.id = tb.tour_id
+           WHERE a.settlement_id = ? ORDER BY a.id`
+        )
+        .all(Number(r.id)) as Array<{ tour_booking_number: string; tour_name_ar: string; amount: number }>
+    ).map((a) => ({ tourBookingNumber: a.tour_booking_number, tourNameAr: a.tour_name_ar, amount: roundMoney(a.amount) }))
+  }));
+}
+
+/**
+ * Pay a tour supplier (the operating company) out of the TOURS cash box.
+ *
+ * The hotel owes the supplier each booking's stored total_cost. The payment
+ * is allocated FIFO across the supplier's open bookings (oldest tour_date
+ * first); when a booking is named it is allocated first, the remainder
+ * spills FIFO to the supplier's other open bookings. Overpaying the
+ * supplier's total open due is refused — no overpayment is ever recorded.
+ *
+ * Money: one balanced journal (Dr COGS_SERVICES 5102 on CC-TOURS / Cr the
+ * paying container's account) + a WITHDRAWAL of the TOURS portion of that
+ * container. The portion-sufficiency check refuses a settlement the safe
+ * cannot cover. Audited.
+ */
+export function recordSupplierSettlement(
+  db: DatabaseSync,
+  propertyId: number,
+  params: {
+    supplierId: number;
+    tourBookingId?: number | null;
+    amount: number;
+    containerId?: number | null;
+    settlementDate?: string;
+    note?: string;
+    userId: number;
+  }
+): { settlementId: number; settlementNumber: string; amount: number; journalEntryId: number; allocations: Array<{ tourBookingId: number; amount: number }> } {
+  const amount = roundMoney(Number(params.amount || 0));
+  if (!(amount > 0)) throw new TourControlError('INVALID_AMOUNT', 'مبلغ السداد يجب أن يكون أكبر من صفر', 400);
+  const settlementDate = params.settlementDate || formatDateISO();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(settlementDate)) {
+    throw new TourControlError('INVALID_DATE', 'settlementDate must be YYYY-MM-DD', 400);
+  }
+  const supplier = db.prepare('SELECT id, name FROM suppliers WHERE id = ? AND property_id = ?').get(params.supplierId, propertyId) as
+    | { id: number; name: string }
+    | undefined;
+  if (!supplier) throw new TourControlError('SUPPLIER_NOT_FOUND', 'الشركة غير موجودة', 404);
+
+  // Open bookings of this supplier (non-cancelled), oldest first.
+  const open = db
+    .prepare(
+      `SELECT tb.id AS id, tb.tour_booking_number AS num, tb.total_cost AS cost,
+              COALESCE((SELECT SUM(a.amount) FROM tour_settlement_allocations a WHERE a.tour_booking_id = tb.id), 0) AS settled
+       FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
+       WHERE tb.property_id = ? AND t.supplier_id = ? AND tb.status != 'CANCELLED'
+       ORDER BY tb.tour_date ASC, tb.id ASC`
+    )
+    .all(propertyId, params.supplierId) as Array<{ id: number; num: string; cost: number; settled: number }>;
+  const openRows = open
+    .map((r) => ({ id: r.id, num: r.num, openDue: roundMoney(Math.max(Number(r.cost || 0) - Number(r.settled || 0), 0)) }))
+    .filter((r) => r.openDue > 0);
+  const totalOpen = roundMoney(openRows.reduce((s, r) => s + r.openDue, 0));
+  if (amount > totalOpen) {
+    throw new TourControlError(
+      'OVER_SETTLEMENT',
+      `مبلغ السداد ${amount} يتجاوز المستحق المفتوح للشركة ${totalOpen} — لا يُسجَّل سداد أكبر من المستحق`,
+      409
+    );
+  }
+  if (params.tourBookingId) {
+    const named = openRows.find((r) => r.id === Number(params.tourBookingId));
+    if (!named) {
+      throw new TourControlError('BOOKING_NOT_OPEN', 'الحجز المحدد ليس له مستحق مفتوح لدى هذه الشركة', 409);
+    }
+  }
+
+  // Cash: the money leaves the TOURS box's portion of the container.
+  const toursBoxId = getBoxIdByDepartment(db, propertyId, 'TOURS');
+  const target = resolveCashTarget(db, propertyId, {
+    containerId: params.containerId ? Number(params.containerId) : undefined,
+    cashBoxId: toursBoxId ?? undefined
+  });
+  if (!target) throw new TourControlError('CASH_BOX_REQUIRED', 'خزنة الرحلات غير موجودة — لا يمكن السداد نقدًا', 400);
+  if (target.container) assertContainerCurrency(db, propertyId, target.container, getBaseCurrency(db, propertyId));
+  else assertCashBoxBaseCurrency(db, propertyId, target.box);
+
+  return withTransaction(db, () => {
+    const settlementNumber = nextSequenceNumber(db, 'tour_supplier_settlements', 'settlement_number', 'TSS', propertyId);
+    const settlementId = Number(
+      db
+        .prepare(
+          `INSERT INTO tour_supplier_settlements
+             (property_id, supplier_id, settlement_number, settlement_date, amount, container_id, note, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(propertyId, supplier.id, settlementNumber, settlementDate, amount, target.container ? target.container.id : null, params.note || '', params.userId).lastInsertRowid
+    );
+
+    // FIFO allocation: the named booking first, then oldest open first.
+    const ordered = params.tourBookingId
+      ? [openRows.find((r) => r.id === Number(params.tourBookingId))!, ...openRows.filter((r) => r.id !== Number(params.tourBookingId))]
+      : openRows;
+    let remaining = amount;
+    const allocations: Array<{ tourBookingId: number; amount: number }> = [];
+    for (const row of ordered) {
+      if (remaining <= 0) break;
+      const alloc = roundMoney(Math.min(row.openDue, remaining));
+      if (alloc <= 0) continue;
+      db.prepare('INSERT INTO tour_settlement_allocations (settlement_id, tour_booking_id, amount) VALUES (?, ?, ?)').run(settlementId, row.id, alloc);
+      allocations.push({ tourBookingId: row.id, amount: alloc });
+      remaining = roundMoney(remaining - alloc);
+    }
+
+    // GL: Dr tour cost (5102, cost centre CC-TOURS) / Cr paying container.
+    // The cost is recognised when it is PAID here; the booking itself only
+    // ever posted revenue (Dr cash/AR / Cr REV_TOURS) — see getTourProfitReport.
+    const ccToursId = getCostCenterIdByCode(db, propertyId, 'CC-TOURS');
+    const je = postJournalEntry(db, {
+      propertyId,
+      entryDate: settlementDate,
+      sourceModule: 'TOURS',
+      sourceId: settlementId,
+      referenceNumber: settlementNumber,
+      description: `سداد شركة رحلات ${supplier.name} — ${settlementNumber}`,
+      createdBy: params.userId,
+      lines: [
+        { accountId: getAccountIdByRole(db, propertyId, 'COGS_SERVICES'), debit: amount, credit: 0, costCenterId: ccToursId, description: `تكلفة رحلات مسددة — ${supplier.name}` },
+        { accountId: target.cashAccountId, debit: 0, credit: amount, description: `سداد ${supplier.name} من خزنة الرحلات` }
+      ]
+    });
+    db.prepare('UPDATE tour_supplier_settlements SET journal_entry_id = ? WHERE id = ?').run(je.id, settlementId);
+
+    if (target.container) {
+      applyContainerDelta(db, propertyId, target.container, -amount, {
+        txType: 'WITHDRAWAL',
+        boxTxType: 'PAYMENT',
+        description: `سداد شركة رحلات ${supplier.name} — ${settlementNumber}`,
+        journalEntryId: je.id,
+        boxId: target.box.id,
+        referenceType: 'TOUR_SETTLEMENT',
+        referenceId: String(settlementId),
+        userId: params.userId
+      });
+    } else {
+      const newBal = roundMoney(Number(target.box.current_balance || 0) - amount);
+      if (newBal < 0) throw new TourControlError('INSUFFICIENT_CASH', 'رصيد خزنة الرحلات غير كافٍ للسداد', 409);
+      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, target.box.id);
+      db.prepare(
+        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
+         VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'TOUR_SETTLEMENT', ?, ?, ?, ?)`
+      ).run(propertyId, target.box.id, amount, -amount, newBal, String(settlementId), `سداد شركة رحلات ${supplier.name} — ${settlementNumber}`, je.id, params.userId);
+    }
+
+    writeArabicAuditLog(db, {
+      propertyId,
+      userId: params.userId,
+      action: 'TOUR_SUPPLIER_SETTLEMENT',
+      entityType: 'TOUR_SUPPLIER_SETTLEMENT',
+      entityId: settlementId,
+      entityLabel: settlementNumber,
+      messageAr: `تم سداد ${amount} لشركة الرحلات ${supplier.name} (${settlementNumber}) من خزنة الرحلات — قيد ${je.entryNumber}`,
+      after: { settlementId, settlementNumber, supplierId: supplier.id, amount, journalEntryId: je.id, allocations }
+    });
+
+    return { settlementId, settlementNumber, amount, journalEntryId: je.id, allocations };
+  });
+}

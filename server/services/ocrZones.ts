@@ -40,6 +40,13 @@
 // the name, digit-reader + Paddle cross-check for the number).
 import sharp from 'sharp';
 import {
+  solveHomography,
+  applyHomography,
+  relativeToAbsolute,
+  type WarpPoint
+} from '../../src/lib/perspectiveWarp.ts';
+import type { Quad } from './paddleOcrEngine.ts';
+import {
   correctNameField,
   normalizeName,
   splitGluedNameWords,
@@ -179,14 +186,41 @@ export const EGY_ID_FRONT_STRIP_ZONE: CardZone = {
 export const EGY_ID_BACK_ZONE_MAP = EGY_ID_BACK_ZONES;
 
 /**
+ * Return the image with EXIF orientation applied — or the input
+ * unchanged when there is no orientation to apply (the common case:
+ * WhatsApp strips EXIF, so orientation is undefined/1).
+ *
+ * Why gated + lossless (zones mapping fix, 2026-12-06): an unconditional
+ * `.rotate().toBuffer()` JPEG round-trip re-encodes EVERY photo at
+ * sharp's default quality and measurably degrades the template digit
+ * reader (card 21: the zone read went from MSE 0.062 / agree 14/14
+ * correct to a checksum-rejected candidate). Orientation is applied
+ * only when present, and losslessly (PNG) when it is.
+ */
+export async function orientedBuffer(input: Buffer): Promise<Buffer> {
+  const meta = await sharp(input).metadata();
+  if (!meta.orientation || meta.orientation === 1) return input;
+  return sharp(input).rotate().png().toBuffer();
+}
+
+/**
  * Crop one zone from the original image (EXIF auto-orient, greyscale,
  * resized to width 1600 like the other OCR crops). Same sharp pattern
  * as cropMrzBand / cropIdStripBand.
+ *
+ * EXIF rule (zones mapping fix, 2026-12-06): the rect is measured on
+ * the ORIENTED pixels. The old code measured it on the STORED
+ * dimensions and applied it AFTER .rotate() — on an orientation-6
+ * phone photo (stored 631x1000, displayed 1000x631) the name box
+ * landed on the wrong side of the card and the number box threw
+ * "bad extract area". Orient first (gated, lossless), then measure,
+ * then extract.
  */
 /** Crop a relative zone (geometry only — `notes` is documentation, not
  * used here, so user-drawn zones pass their plain {x,y,width,height}). */
 export async function cropZone(input: Buffer, zone: { x: number; y: number; width: number; height: number }): Promise<Buffer> {
-  const meta = await sharp(input).metadata();
+  const oriented = await orientedBuffer(input);
+  const meta = await sharp(oriented).metadata();
   const w = meta.width || 0;
   const h = meta.height || 0;
   if (!w || !h) throw new Error('Could not read image dimensions');
@@ -194,13 +228,69 @@ export async function cropZone(input: Buffer, zone: { x: number; y: number; widt
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(input)
-    .rotate()
+  return sharp(oriented)
     .extract({ left, top, width, height })
     .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
     .greyscale()
     .png()
     .toBuffer();
+}
+
+/**
+ * Map a user-drawn zone (relative 0..1 on the ORIENTED photo) through
+ * the detected card quad onto the flattened card, returning the zone's
+ * relative rect on the flattened image — or null when the geometry is
+ * degenerate (no quad, singular homography, mapped box too small).
+ *
+ * Why this exists (zones mapping fix, 2026-12-06): on a tilted photo
+ * the digit row is slanted inside the raw zone crop and the template
+ * reader abstains — the old code then read the STANDARD strip band of
+ * the flattened card, i.e. a region OUTSIDE the box the receptionist
+ * drew (a number box drawn over the name lines still returned the
+ * number). The mapped read is the SAME drawn region, de-slanted: the
+ * box's four corners go through the flatten homography and the
+ * axis-aligned bounding box of the mapped quad is cropped from the
+ * flattened card. No standard band, no bottom-strip ladder — nothing
+ * outside the drawn box is ever read in a zones scan.
+ */
+export function mapZoneToFlattened(
+  zone: { x: number; y: number; width: number; height: number },
+  quad: Quad,
+  imgW: number,
+  imgH: number,
+  flatW: number,
+  flatH: number
+): { x: number; y: number; width: number; height: number } | null {
+  if (!imgW || !imgH || !flatW || !flatH) return null;
+  const photoCorners: WarpPoint[] = relativeToAbsolute(
+    quad.map(([qx, qy]) => ({ x: qx, y: qy })),
+    imgW,
+    imgH
+  );
+  const flatCorners: WarpPoint[] = [
+    { x: 0, y: 0 },
+    { x: flatW, y: 0 },
+    { x: flatW, y: flatH },
+    { x: 0, y: flatH }
+  ];
+  // solveHomography(src, dst) returns H with H(dst) = src, so the
+  // photo -> flat homography needs src=flat, dst=photo.
+  const h = solveHomography(flatCorners, photoCorners);
+  if (!h) return null;
+  const corners = [
+    { x: zone.x * imgW, y: zone.y * imgH },
+    { x: (zone.x + zone.width) * imgW, y: zone.y * imgH },
+    { x: (zone.x + zone.width) * imgW, y: (zone.y + zone.height) * imgH },
+    { x: zone.x * imgW, y: (zone.y + zone.height) * imgH }
+  ].map((p) => applyHomography(h, p.x, p.y));
+  const xs = corners.map((p) => p.x);
+  const ys = corners.map((p) => p.y);
+  const x0 = Math.max(0, Math.min(...xs) / flatW);
+  const y0 = Math.max(0, Math.min(...ys) / flatH);
+  const x1 = Math.min(1, Math.max(...xs) / flatW);
+  const y1 = Math.min(1, Math.max(...ys) / flatH);
+  if (x1 - x0 < 0.02 || y1 - y0 < 0.02) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
 // ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, RUN_STATUS_AR, type HrOverview, type PointsRow } from '../lib/hr';
 import { BlockedState, LoadError, errMessage } from '../components/HrShared';
+import { Pagination } from '../components/Pagination';
 
 // ===== HR OVERVIEW (replaces the old one-employee payroll calculator,
 // deleted 2026-12-03 — one payroll path only: /hr/payroll) =====
@@ -202,7 +203,22 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   refreshSignal
 }) => {
   const [users, setUsers] = useState<Array<{ id: number; username: string; full_name: string; role_name_ar: string; is_active: number }>>([]);
-  const [auditLogs, setAuditLogs] = useState<Array<{ id: number; username: string; action: string; entity_type: string; entity_id: string; created_at: string }>>([]);
+  // ===== Audit log filters (program item 19, GAP §19): entity + action
+  // dropdowns from the values actually present in the log, free-text
+  // search, server-side numbered pagination (10/page, no inner scroll).
+  type AuditLogRow = { id: number; username: string; action: string; entity_type: string; entity_id: string; reason: string; created_at: string };
+  const AUDIT_PAGE_SIZE = 10;
+  const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditTotalPages, setAuditTotalPages] = useState(1);
+  const [auditEntityTypes, setAuditEntityTypes] = useState<string[]>([]);
+  const [auditActions, setAuditActions] = useState<string[]>([]);
+  const [auditEntity, setAuditEntity] = useState('');
+  const [auditAction, setAuditAction] = useState('');
+  const [auditQ, setAuditQ] = useState('');
+  const [auditQInput, setAuditQInput] = useState('');
+  const [auditPage, setAuditPage] = useState(1);
+  const auditFiltersActive = auditEntity !== '' || auditAction !== '' || auditQ !== '';
   const [backups, setBackups] = useState<Array<{ id: number; file_name: string; size_bytes: number; created_at: string }>>([]);
   const [msg, setMsg] = useState('');
   // ===== Editable roles & permissions (migration 012): the MANAGER
@@ -216,18 +232,31 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [savingRole, setSavingRole] = useState<number | null>(null);
 
   const load = async () => {
-    const [uRes, aRes, bRes, rRes] = await Promise.all([
+    const [uRes, bRes, rRes] = await Promise.all([
       apiFetch<{ users: typeof users }>('/api/admin/users').catch(() => ({ users: [] })),
-      apiFetch<{ logs: typeof auditLogs }>('/api/admin/audit-logs').catch(() => ({ logs: [] })),
       apiFetch<{ backups: typeof backups }>('/api/admin/backups').catch(() => ({ backups: [] })),
       apiFetch<{ roles: RolePerm[]; permissions: PermRow[] }>('/api/admin/roles').catch(() => ({ roles: [], permissions: [] }))
     ]);
     setUsers(uRes.users);
-    setAuditLogs(aRes.logs);
     setBackups(bRes.backups);
     setRoles(rRes.roles);
     setPermissions(rRes.permissions);
     setPermEdits(Object.fromEntries(rRes.roles.map((r) => [r.id, [...r.permissionIds]])));
+  };
+
+  const loadAudit = async () => {
+    const params = new URLSearchParams({ page: String(auditPage), pageSize: String(AUDIT_PAGE_SIZE) });
+    if (auditEntity) params.set('entity_type', auditEntity);
+    if (auditAction) params.set('action', auditAction);
+    if (auditQ) params.set('q', auditQ);
+    const r = await apiFetch<{ logs: AuditLogRow[]; total: number; totalPages: number; entityTypes: string[]; actions: string[] }>(
+      `/api/admin/audit-logs?${params.toString()}`
+    ).catch(() => ({ logs: [], total: 0, totalPages: 1, entityTypes: [], actions: [] }));
+    setAuditLogs(r.logs);
+    setAuditTotal(r.total);
+    setAuditTotalPages(r.totalPages);
+    setAuditEntityTypes(r.entityTypes);
+    setAuditActions(r.actions);
   };
 
   const togglePerm = (roleId: number, permId: number) => {
@@ -255,6 +284,11 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   useEffect(() => {
     load();
   }, [refreshSignal]);
+
+  useEffect(() => {
+    loadAudit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditEntity, auditAction, auditQ, auditPage, refreshSignal]);
 
   const createBackup = async () => {
     const r = await apiFetch<{ fileName: string }>('/api/admin/backups', { method: 'POST', body: '{}' });
@@ -336,8 +370,14 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           </div>
         )}
 
-        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
-          <div className="p-3 border-b font-bold text-xs">{lang === 'ar' ? 'سجل التدقيق (Audit Log) والنسخ الاحتياطية' : 'Audit Log & Backups'}</div>
+        {/* ===== Audit log (item 19): entity + action filters, text search,
+              server-side numbered pagination — replaces the old unfiltered
+              first-30 scrollable list. Backups stay in the same card. ===== */}
+        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto lg:col-span-2">
+          <div className="p-3 border-b font-bold text-xs flex flex-wrap items-center justify-between gap-2">
+            <span>{lang === 'ar' ? 'سجل التدقيق (Audit Log) والنسخ الاحتياطية' : 'Audit Log & Backups'}</span>
+            <span className="text-slate-500 font-semibold">{auditTotal} {lang === 'ar' ? 'إدخال' : 'entries'}</span>
+          </div>
           <div className="p-2 space-y-1 text-[11px] border-b">
             {backups.map((b) => (
               <div key={b.id} className="flex justify-between px-2 py-1 rounded bg-slate-50 dark:bg-slate-800">
@@ -346,13 +386,68 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               </div>
             ))}
           </div>
-          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-            {auditLogs.slice(0, 30).map((l) => (
-              <div key={l.id} className="p-2 flex justify-between">
-                <span><strong>{l.username}</strong>: {l.action} ({l.entity_type} #{l.entity_id})</span>
-                <span className="text-slate-400">{l.created_at}</span>
+          <div className="p-3 flex flex-wrap items-center gap-2 border-b text-xs">
+            <select
+              value={auditEntity}
+              onChange={(e) => { setAuditPage(1); setAuditEntity(e.target.value); }}
+              className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900 font-bold"
+              aria-label={lang === 'ar' ? 'فلتر حسب الكيان' : 'Filter by entity'}
+            >
+              <option value="">{lang === 'ar' ? 'كل الكيانات' : 'All entities'}</option>
+              {auditEntityTypes.map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
+            <select
+              value={auditAction}
+              onChange={(e) => { setAuditPage(1); setAuditAction(e.target.value); }}
+              className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900 font-bold"
+              aria-label={lang === 'ar' ? 'فلتر حسب العملية' : 'Filter by action'}
+            >
+              <option value="">{lang === 'ar' ? 'كل العمليات' : 'All actions'}</option>
+              {auditActions.map((a) => (
+                <option key={a} value={a}>{a}</option>
+              ))}
+            </select>
+            <input
+              value={auditQInput}
+              onChange={(e) => setAuditQInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') { setAuditPage(1); setAuditQ(auditQInput.trim()); } }}
+              placeholder={lang === 'ar' ? 'بحث: موظف / عملية / رقم سجل / تفاصيل…' : 'Search: user / action / record # / details…'}
+              className="flex-1 min-w-44 px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900"
+              aria-label={lang === 'ar' ? 'بحث في سجل التدقيق' : 'Search the audit log'}
+            />
+            <button
+              onClick={() => { setAuditPage(1); setAuditQ(auditQInput.trim()); }}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold"
+            >
+              {lang === 'ar' ? 'بحث' : 'Search'}
+            </button>
+            {auditFiltersActive && (
+              <button
+                onClick={() => { setAuditPage(1); setAuditEntity(''); setAuditAction(''); setAuditQ(''); setAuditQInput(''); }}
+                className="px-3 py-1.5 rounded-lg border font-bold"
+              >
+                {lang === 'ar' ? 'مسح الفلاتر' : 'Clear filters'}
+              </button>
+            )}
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
+            {auditLogs.length === 0 && (
+              <div className="p-3 text-slate-500">{lang === 'ar' ? 'لا توجد إدخالات مطابقة للفلاتر.' : 'No entries match the filters.'}</div>
+            )}
+            {auditLogs.map((l) => (
+              <div key={l.id} className="p-2 flex flex-wrap justify-between gap-x-3 gap-y-0.5">
+                <span>
+                  <strong>{l.username}</strong>: {l.action} ({l.entity_type} #{l.entity_id})
+                  {l.reason ? <span className="text-slate-500"> — {l.reason}</span> : null}
+                </span>
+                <span className="text-slate-400 whitespace-nowrap">{l.created_at}</span>
               </div>
             ))}
+          </div>
+          <div className="px-3 pb-2">
+            <Pagination page={auditPage} totalPages={auditTotalPages} onPage={setAuditPage} total={auditTotal} perPage={AUDIT_PAGE_SIZE} lang={lang} />
           </div>
         </div>
       </div>
