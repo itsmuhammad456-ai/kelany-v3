@@ -65,7 +65,7 @@ import {
 } from './ocrZones.ts';
 import { getOcrPool, OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
 import { runDigitLadder, cropBottomStripOriginal, digitLadderEvidence, runLazyNidPath, lazyNidEvidence, type DigitLadderResult, type LazyNidResult } from './digitLadder.ts';
-import { unionMergeTexts } from './unionMerge.ts';
+import { unionMergeTexts, levenshtein } from './unionMerge.ts';
 import { getPaddleEngine, describeOnnxModels, PADDLE_ENGINE_NAME, PADDLE_ENGINE_NAME_NO_CLS } from './paddleOcrEngine.ts';
 import { extractTemplateSignals, mergeTemplateSignals, scoreTemplate } from './templateClassify.ts';
 import { pickLanguageSet, describeLangPath, LANGUAGE_SETS, type LanguageSetId } from './ocrLanguages.ts';
@@ -591,6 +591,72 @@ export function isKnownNationalityName(value: string): boolean {
   return false;
 }
 
+/**
+ * Printed form labels (Egyptian ID front/back + generic form words).
+ * Used by the blank-template guard in parseArabicOrEnglishIdText: a
+ * GENERIC heuristic "name" that is really one of these labels — garbled
+ * by OCR — is template print, not a person's name.
+ */
+const GENERIC_FORM_LABELS = [
+  'الاسم', 'العنوان', 'الجنسية', 'تاريخ', 'تاريخ الميلاد', 'تاريخ الاصدار',
+  'تاريخ الإصدار', 'تاريخ الانتهاء', 'المهنة', 'الديانة', 'الحالة',
+  'الحالة الاجتماعية', 'الرقم', 'الرقم القومي', 'رقم المصنع', 'بطاقة',
+  'بطاقة تحقيق شخصية', 'جمهورية', 'جمهورية مصر العربية', 'اسم الزوج',
+  'النوع', 'الصورة الشخصية', 'الاقامة', 'الميلاد', 'الاسم الاول',
+  'وزارة الداخلية', 'مصر',
+  'name', 'full name', 'nationality', 'date of birth', 'date of issue',
+  'date of expiry', 'ministry', 'interior', 'republic',
+];
+
+/** Letters OCR swaps freely (differ only by dots/diacritics). Mapping
+ * them to one class lets a garbled label match its clean form:
+ * "تاريخ الاصدار" read as "تاريح..." (ح for خ) normalises to the
+ * same string as the label. Spaces and punctuation are dropped so a
+ * glued label ("تاريحالاصدار") still matches. */
+const LABEL_CONFUSABLES: Record<string, string> = {
+  'أ': 'ا', 'إ': 'ا', 'آ': 'ا',
+  'ت': 'ب', 'ث': 'ب', 'ن': 'ب', 'ي': 'ب', 'ى': 'ب', 'ئ': 'ب',
+  'خ': 'ح', 'ج': 'ح',
+  'ف': 'ق',
+  'ش': 'س',
+  'ض': 'ص',
+  'ظ': 'ط',
+  'غ': 'ع',
+  'ذ': 'د',
+  'ز': 'ر',
+  'ة': 'ه',
+  'ؤ': 'و',
+};
+
+function normalizeGenericLabelText(s: string): string {
+  return [...s]
+    .map((c) => LABEL_CONFUSABLES[c] ?? c)
+    .join('')
+    .replace(/[^a-zA-Z\u0600-\u06FF]/g, '');
+}
+
+/**
+ * True when a line looks like printed form text rather than a person's
+ * name: it equals, starts with, is a prefix of, or is within 2 edits
+ * of a known form label (after confusable normalisation). A real name
+ * never satisfies this — the labels are form words, not name words
+ * (verified: common names, including "أحمد مصري" / "مصري أحمد", all
+ * return false). No substring check: a name containing a short label
+ * as a substring ("مصري" contains "مصر") must NOT be flagged.
+ */
+function isGenericFormLabel(line: string): boolean {
+  const n = normalizeGenericLabelText(line);
+  if (n.length < 4) return false;
+  for (const label of GENERIC_FORM_LABELS) {
+    const ln = normalizeGenericLabelText(label);
+    if (!ln || ln.length < 4) continue;
+    if (n === ln) return true;
+    if (n.length >= 5 && ln.length >= 5 && (n.startsWith(ln) || ln.startsWith(n))) return true;
+    if (levenshtein(n, ln) <= 2) return true;
+  }
+  return false;
+}
+
 export function parseArabicOrEnglishIdText(
   rawText: string,
   wordConfidences: number[],
@@ -986,9 +1052,61 @@ export function parseArabicOrEnglishIdText(
         !GENERIC_NAME_LABEL_RE.test(l)
     );
     if (candidate) {
-      fullName = candidate;
-      fullNameSource = candidate;
-      nameHeuristic = true;
+      // Blank-template guard (2026-12-07, refined same day): the
+      // heuristic is the weakest signal in the pipeline — it fires on
+      // ANY loose text line, and on a blank template every line is
+      // printed label text, often garbled past the ^-anchored label
+      // filter ("تاريخ الاصدار" read as "تاريح..." with ح for خ, so
+      // ^تاريخ never matches). Suppress the candidate ONLY when it
+      // looks like printed form text (isGenericFormLabel) AND the
+      // document yielded no other identity content at all (no number,
+      // date, nationality, address, MRZ, Egyptian ID, marriage/back
+      // fields) — that conjunction is the blank-template signature.
+      //
+      // The first version of this guard used the "no other content"
+      // condition alone, and it REGRESSED a real card (WA0016, full
+      // mode name 5/5 -> 4/5, proven by A/B: base full-run 5/5 vs
+      // fixed 4/5, every other row identical): a retry/union parse of
+      // a real card often has no other content in its TEXT (the number
+      // comes from the digit reader, not the text), so the guard
+      // suppressed a correct retry name, the retry lost to the first
+      // pass, and the name fell back to a wrong union/zone value. A
+      // real person's name is never label-like, so the added fuzzy
+      // condition restores the retry name while still catching the
+      // blank template. A real GENERIC document whose only readable
+      // field is a (non-label) name keeps it — the heuristic name is
+      // always low-confidence (capped at 55 < 75) and flagged for
+      // review anyway. Empty is the safe failure for a blank form —
+      // and it matches the cropped path, where a blank back is
+      // empty-ok because the back parser finds no husband name.
+      const hasIdentityContent = Boolean(
+        idNumber ||
+          dob ||
+          nationality ||
+          address ||
+          governorate ||
+          gender ||
+          issueDate ||
+          expiryDate ||
+          mrz ||
+          egyptianId ||
+          marriage ||
+          idBack?.factoryNumber ||
+          idBack?.address ||
+          idBack?.profession ||
+          idBack?.religion ||
+          idBack?.maritalStatusDetail.value ||
+          idBack?.husbandName.value
+      );
+      if (!hasIdentityContent && isGenericFormLabel(candidate)) {
+        warnings.push(
+          'No identity fields found — the generic name guess was suppressed; the document may be blank or unreadable.'
+        );
+      } else {
+        fullName = candidate;
+        fullNameSource = candidate;
+        nameHeuristic = true;
+      }
     }
   }
 
@@ -2719,6 +2837,22 @@ export async function runUserZonesOcr(
   return parsed;
 }
 
+/**
+ * Flatten-on-upload gate (2026-12-07): a cropped upload is flattened
+ * only when the detected card is clearly a SUB-REGION of the upload —
+ * i.e. the upload is a full photo with background to remove. A tight
+ * pre-cropped card fills the frame (areaFrac 0.65–1.0); re-flattening
+ * it to a tilted inner quad CUTS content — measured: WA0012's flat
+ * upload re-flattened to a 0.884 quad lost its name (correct → empty).
+ * Measured on the real-20 set: full photos needing flatten are
+ * 0.21–0.41, flat uploads are 0.65–1.0. Full mode is unaffected (it
+ * trusts detectAndFlatten's own applied flag directly).
+ */
+export const CROPPED_FLATTEN_MAX_AREA_FRAC = 0.5;
+export function croppedFlattenApplies(quad: DetectedQuad | null): boolean {
+  return !!quad && quad.areaFrac < CROPPED_FLATTEN_MAX_AREA_FRAC;
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
@@ -2812,41 +2946,30 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   let upW = 0;
   let upH = 0;
   try {
-    // Crop-first mode: the upload IS the card — skip detection
-    // entirely. A fake "not applied" result keeps the flow below
-    // (which already handles applied=false) unchanged.
-    const detected = cropped
-      ? { applied: false, quads: [] as DetectedQuad[], quad: null, buffer: original }
-      : await detectAndFlatten(original);
+    // Flatten-on-upload (2026-12-07): run the SAME card detection
+    // the full path trusts, also in cropped mode. The cropped upload
+    // may be a FULL photo (the modal's full-frame crop, or the
+    // "pre-cropped" fast path tapped on an uncropped photo) — scanning
+    // that unflattened leaves Tesseract on the whole tilted photo
+    // with background, which crawls toward the 30s per-job guard
+    // (WA0012/WA0002 502 on the fixed-crop path; full-frame walls
+    // 24–26s on a quiet VM, name+number degraded). A tight
+    // pre-cropped card fills the frame, and detectAndFlatten already
+    // declines those (FRAME_FILLING_FRAC); the croppedFlattenApplies
+    // gate below is the second guard for near-frame quads that would
+    // cut content (see its comment).
+    const rawDetected = await detectAndFlatten(original);
+    const flattenApplies =
+      rawDetected.applied && (!cropped || croppedFlattenApplies(rawDetected.quad));
+    const detected = flattenApplies
+      ? rawDetected
+      : { applied: false, quads: rawDetected.quads, quad: rawDetected.quad, buffer: original };
     cardDetectInfo = {
       applied: detected.applied,
       quads: detected.quads.length,
       quadAreaFrac: detected.quad ? detected.quad.areaFrac : null,
       multiCard: detected.quads.length > 1
     };
-    if (cropped) {
-      // Upscale a small crop to the pipeline's working resolution
-      // (same 1600px long-edge step as the flatten path):
-      // preprocessImage refuses anything under MIN_LONG_EDGE=800, and
-      // the digit reader needs ~30px glyphs. Upscaling adds no
-      // information — it only presents the existing pixels at a
-      // readable size. A failure scans the crop as-is, never smaller.
-      cardSteps[0] = 'card-detect:skipped-cropped';
-      try {
-        const cropMeta = await sharp(original).metadata();
-        const cropLongEdge = Math.max(cropMeta.width || 0, cropMeta.height || 0);
-        const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
-        if (cropLongEdge > 0 && cropLongEdge < targetLongEdge) {
-          original = await sharp(original)
-            .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
-            .jpeg({ quality: 90 })
-            .toBuffer();
-          cardSteps.push('card-upscaled');
-        }
-      } catch (err) {
-        console.log(`[ocr] cropped-card upscale failed, scanning as-is: ${(err as Error).message}`);
-      }
-    }
     if (detected.applied) {
       let flatBuf = detected.buffer;
       // Upscale small crops to the pipeline's working resolution: a
@@ -2868,7 +2991,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       flatW0 = flatMeta.width || 0;
       flatH0 = flatMeta.height || 0;
       detectedQuad = detected.quad;
-      cardSteps[0] = 'card-detect:flattened';
+      cardSteps[0] = cropped ? 'card-detect:cropped-flattened' : 'card-detect:flattened';
       if (flatLongEdge > 0 && flatLongEdge < targetLongEdge) {
         flatBuf = await sharp(flatBuf)
           .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
@@ -2884,6 +3007,30 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         preScanWarnings.push(
           `Detected ${detected.quads.length} documents in this photo — scanned the largest; rescan the others separately.`
         );
+      }
+    } else if (cropped) {
+      // No card quad found (tight pre-cropped card, or no document
+      // detected): the old cropped behaviour — upscale a small crop to
+      // the pipeline's working resolution (same 1600px long-edge step
+      // as the flatten path). preprocessImage refuses anything under
+      // MIN_LONG_EDGE=800, and the digit reader needs ~30px glyphs.
+      // Upscaling adds no information — it only presents the existing
+      // pixels at a readable size. A failure scans the crop as-is,
+      // never smaller.
+      cardSteps[0] = 'card-detect:skipped-cropped';
+      try {
+        const cropMeta = await sharp(original).metadata();
+        const cropLongEdge = Math.max(cropMeta.width || 0, cropMeta.height || 0);
+        const targetLongEdge = mode === 'accurate' ? 2400 : 1600;
+        if (cropLongEdge > 0 && cropLongEdge < targetLongEdge) {
+          original = await sharp(original)
+            .resize({ width: targetLongEdge, height: targetLongEdge, fit: 'inside', kernel: 'lanczos3' })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+          cardSteps.push('card-upscaled');
+        }
+      } catch (err) {
+        console.log(`[ocr] cropped-card upscale failed, scanning as-is: ${(err as Error).message}`);
       }
     }
   } catch (err) {
