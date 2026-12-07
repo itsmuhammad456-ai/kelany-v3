@@ -64,6 +64,7 @@ import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../s
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
 import { runDocumentOcr, validateUserZones, OcrEngineError, type UserZones } from '../services/ocrService.ts';
+import { checkFrame, type FrameCheckResult } from '../services/frameCheck.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
@@ -1565,6 +1566,59 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
   res.set('Content-Type', fmt ? `image/${fmt}` : 'application/octet-stream');
   res.set('Content-Disposition', `inline; filename="ocr-${Number(req.params.id)}.${fmt === 'jpeg' ? 'jpg' : fmt ?? 'bin'}"`);
   res.send(imageBytes);
+});
+
+// Frame check for live camera capture (auto-capture track, 2026-12-07):
+// a pre-flight verdict on ONE snapshot — is the card found, lit,
+// straight, unclipped and big enough to read? Runs Paddle text-box
+// detection only (no Tesseract, ~1-2s warm on one core); nothing is
+// written to the DB and the uploaded snapshot is deleted, so this is
+// not a scan and writes no audit row. The detection queue is shared
+// with full scans, so a check that waits behind a running scan is a
+// 503 OCR_BUSY after 8s — the client retries instead of hanging.
+// The verdict is advisory: the modal always offers "use this photo
+// anyway", so a wrong verdict never blocks a scan.
+pmsRouter.post('/ocr/check-frame', requireAuth, requirePermission('ocr.scan'), upload.single('image'), async (req: AuthedRequest, res) => {
+  const file = req.file;
+  if (!file) {
+    if ((req as unknown as Record<string, unknown>).ocrRejectedFile) {
+      res.status(400).json({
+        error: 'UNSUPPORTED_FILE_TYPE',
+        message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      });
+    } else {
+      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an image to check' });
+    }
+    return;
+  }
+  const uploadedBytes = fs.readFileSync(file.path);
+  try {
+    fs.unlinkSync(file.path);
+  } catch {
+    // best effort cleanup of the probe snapshot
+  }
+  if (!detectImageFormat(uploadedBytes)) {
+    res.status(400).json({
+      error: 'UNSUPPORTED_FILE_TYPE',
+      message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+    });
+    return;
+  }
+  try {
+    const timeout = new Promise<never>((_resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('CHECK_FRAME_TIMEOUT')), 8000);
+      (t as unknown as { unref?: () => void }).unref?.();
+    });
+    const result: FrameCheckResult = await Promise.race([checkFrame(uploadedBytes), timeout]);
+    res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof Error && err.message === 'CHECK_FRAME_TIMEOUT') {
+      res.status(503).json({ error: 'OCR_BUSY', message: 'The OCR engine is busy with another scan — please retry in a moment.' });
+      return;
+    }
+    console.error('[ocr] unexpected frame-check failure:', err);
+    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'Frame check failed. Please retry.' });
+  }
 });
 
 pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.single('image'), async (req: AuthedRequest, res) => {
