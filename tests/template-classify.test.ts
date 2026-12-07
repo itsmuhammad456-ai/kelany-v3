@@ -180,6 +180,55 @@ test('parse hint: PASSPORT_VISUAL hint sets the template and suppresses the gene
   assert.equal(r.templateClassification?.method, 'score');
 });
 
+test('blank-template guard: GENERIC heuristic name suppressed when no other identity content', () => {
+  // The blank ID-back template: only printed label text, garbled past
+  // the ^-anchored label filter ("تاريخ الاصدار" read as "تاريح..."
+  // with ح for خ, so ^تاريخ never matches). No number, date,
+  // nationality, address, MRZ or ID anywhere — the candidate is
+  // indistinguishable from template print, so the name must come back
+  // empty (matching the cropped path, where a blank back is empty-ok).
+  const r = parseArabicOrEnglishIdText(
+    ['تاريحالاصدار', 'المهنة', 'الحالهاللاجتماعيه', 'الدياتك'].join('\n'),
+    [60, 60, 60, 60],
+    55
+  );
+  assert.equal(r.template, 'GENERIC');
+  assert.equal(r.fields.fullName.value, '');
+  assert.equal(r.fields.fullNameAr.value, '');
+  assert.ok(r.warnings.some((w) => w.includes('generic name guess was suppressed')));
+});
+
+test('blank-template guard: GENERIC heuristic name kept when other identity content exists', () => {
+  // Same garbled label line, but the document also carries a
+  // nationality read from its label — the heuristic name is kept
+  // (flagged, capped confidence), as before.
+  const r = parseArabicOrEnglishIdText(
+    ['تاريحالاصدار', 'الجنسية', 'مصرية'].join('\n'),
+    [80, 80, 80],
+    80
+  );
+  assert.equal(r.template, 'GENERIC');
+  assert.ok(r.fields.fullName.value.length > 0);
+  assert.equal(r.fields.fullName.confidence, 55);
+  assert.equal(r.fields.fullName.lowConfidence, true);
+});
+
+test('blank-template guard: a real name with no other content is kept (retry-parse case)', () => {
+  // The first version of the guard suppressed ANY heuristic name when
+  // the parse had no other content — but a retry/union parse of a
+  // real card often has no other content in its TEXT (the number
+  // comes from the digit reader, not the text). That regressed a real
+  // card's name (WA0016, full mode 5/5 -> 4/5). A real person's name
+  // is never a form label, so it must be kept even with nothing else
+  // in the parse.
+  const r = parseArabicOrEnglishIdText(['محمد حسين محمد'].join('\n'), [80], 80);
+  assert.equal(r.template, 'GENERIC');
+  assert.equal(r.fields.fullName.value, 'محمد حسين محمد');
+  assert.equal(r.fields.fullName.confidence, 55);
+  assert.equal(r.fields.fullName.lowConfidence, true);
+  assert.ok(!r.warnings.some((w) => w.includes('generic name guess was suppressed')));
+});
+
 test('precedence: front-like text with a card serial (19 Latin chars) scores FRONT at cap 25', () => {
   // A real front carries ~11-12 Latin chars from the serial alone; cap 10
   // rejected it. 19 Latin / 67 Arabic = 78% Arabic share — still front.
