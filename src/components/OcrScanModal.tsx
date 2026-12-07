@@ -6,6 +6,7 @@ import {
 import type { Lang, UserSession } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { OcrCropper } from './OcrCropper';
+import { OcrCameraCapture } from './OcrCameraCapture';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
 import { OcrImageLightbox } from './OcrImageLightbox';
 import type { UserZones } from '../lib/ocrUserZones';
@@ -253,8 +254,8 @@ function isBareCountryCode(s: string): boolean {
 /* ~0.85 via canvas — keeps weak devices and slow networks usable.    */
 /* ------------------------------------------------------------------ */
 
-export async function downscaleForOcr(file: Blob): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
-  const MAX = 2000;
+export async function downscaleForOcr(file: Blob, maxSize = 2000): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
+  const MAX = maxSize;
   try {
     // imageOrientation 'from-image' (zones mapping fix, 2026-12-06):
     // the spec default is 'none', so a browser that does not apply
@@ -412,7 +413,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const canViewPii = !!effectiveUser?.permissions.includes('ocr.view_pii');
   const canScan = effectiveUser ? effectiveUser.permissions.includes('ocr.scan') : true; // server enforces; resolved by the time a scan runs
 
-  const [step, setStep] = useState<'pick' | 'crop' | 'zones' | 'scanning' | 'review' | 'done'>('pick');
+  const [step, setStep] = useState<'pick' | 'camera' | 'crop' | 'zones' | 'scanning' | 'review' | 'done'>('pick');
   const [templateId, setTemplateId] = useState<OcrTemplateId>('EGY_ID_FRONT');
   const [languageHint, setLanguageHint] = useState<string>('auto');
   const [file, setFile] = useState<File | null>(null);
@@ -1117,6 +1118,20 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   <Camera className="w-4 h-4 text-blue-500" />
                   {ar ? 'التقاط بالكاميرا (موبايل)' : 'Mobile camera'}
                 </button>
+                {/* Auto-capture track (2026-12-07): in-site camera with a
+                    live guide frame + auto-capture when the card is
+                    steady — the photo comes out right the first time.
+                    Upload / file-camera stay available as fallbacks. */}
+                <button
+                  type="button"
+                  onClick={() => setStep('camera')}
+                  disabled={!canScan}
+                  data-testid="camera-open"
+                  className="px-3 py-2 rounded-lg border border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 flex items-center gap-2 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer font-bold disabled:opacity-50"
+                >
+                  <Camera className="w-4 h-4 text-emerald-600" />
+                  {ar ? '📷 تصوير بالكاميرا داخل الموقع' : '📷 In-site camera capture'}
+                </button>
                 <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => onFileSelect(e.target.files?.[0] || null)} />
                 <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => onFileSelect(e.target.files?.[0] || null)} />
               </div>
@@ -1189,6 +1204,20 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               lang={lang}
               side={template.side === 'back' ? 'back' : 'front'}
               onApply={(zones) => void handleScan(undefined, undefined, true, zones)}
+              onBack={() => setStep('pick')}
+            />
+          )}
+
+          {/* ============ STEP 1d: live camera capture (auto-capture track) ============ */}
+          {step === 'camera' && (
+            <OcrCameraCapture
+              lang={lang}
+              templateId={templateId}
+              onAccept={(blob) => {
+                const f = new File([blob], 'camera-capture.jpg', { type: 'image/jpeg' });
+                onFileSelect(f);
+                void handleScan(blob);
+              }}
               onBack={() => setStep('pick')}
             />
           )}
