@@ -63,7 +63,7 @@ import {
 import { getBoxIdByDepartment, getPortionBalance, resolveCashTarget } from '../services/cashContainerService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, nextSequenceNumber } from '../services/accountingService.ts';
-import { runDocumentOcr, validateUserZones, OcrEngineError, type UserZones } from '../services/ocrService.ts';
+import { runDocumentOcr, refocusOcrField, validateUserZones, OcrEngineError, type UserZones, type FocusFieldKey } from '../services/ocrService.ts';
 import { checkFrame, type FrameCheckResult } from '../services/frameCheck.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
@@ -1907,6 +1907,55 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     // is diagnosed from facts, not guessed.
     diagnostics: extraction.diagnostics ?? null
   });
+});
+
+// Focus-field re-read (focus track, 2026-12-08): after the user confirms
+// one field in the review modal, re-extract ONLY the other field with
+// the full effort ("ركّز على الفاضي"). The confirmed field is never
+// re-read and can never be overwritten — the result contains only the
+// target field, and the value is always returned as needsReview (a
+// proposal the user still confirms). Stateless: no DB write; the modal
+// holds the value until review approve.
+pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission('ocr.scan'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const docId = Number(req.params.id);
+  const { field } = req.body || {};
+  if (!['fullNameAr', 'idNumber', 'husbandName'].includes(field)) {
+    return res.status(400).json({ error: 'FOCUS_FIELD_INVALID', message: 'field must be fullNameAr, idNumber or husbandName' });
+  }
+  const focusField = field as FocusFieldKey;
+  const row = db.prepare('SELECT image_path, extracted_json FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+    { image_path: string; extracted_json: string } | undefined;
+  if (!row) return res.status(404).json({ error: 'OCR_DOCUMENT_NOT_FOUND' });
+  let stored: Record<string, unknown> = {};
+  try { stored = JSON.parse(row.extracted_json || '{}') as Record<string, unknown>; } catch { stored = {}; }
+  const template = String((stored as { template?: unknown }).template || '');
+  if (focusField === 'husbandName' ? template !== 'EGY_ID_BACK' : template !== 'EGY_ID_FRONT') {
+    return res.status(400).json({ error: 'FOCUS_NOT_SUPPORTED', message: `field ${focusField} is not supported for template ${template || 'unknown'}` });
+  }
+  const imagePath = row.image_path;
+  if (!fs.existsSync(imagePath)) return res.status(404).json({ error: 'OCR_IMAGE_NOT_FOUND' });
+  // Drawn zone from a zones scan (validated; invalid stored zones fall
+  // back to the template zone rather than failing the re-read).
+  let drawnZone;
+  const zones = (stored as { zones?: Record<string, unknown> }).zones;
+  const zoneKey = focusField === 'fullNameAr' ? 'name' : focusField === 'idNumber' ? 'number' : 'husbandName';
+  if (zones && typeof zones === 'object' && zones[zoneKey]) {
+    const candidate = { [zoneKey]: zones[zoneKey] };
+    if (!validateUserZones(candidate)) drawnZone = zones[zoneKey] as { x: number; y: number; width: number; height: number };
+  }
+  try {
+    const image = fs.readFileSync(imagePath);
+    const result = await refocusOcrField(image, focusField, { drawnZone });
+    res.json({ documentId: docId, ...result });
+  } catch (err) {
+    if (err instanceof OcrEngineError) {
+      return res.status(502).json({ error: 'OCR_ENGINE_UNAVAILABLE', message: err.message });
+    }
+    console.error('[ocr] focus-field failed', err);
+    return res.status(500).json({ error: 'OCR_FOCUS_FAILED', message: 'Focus re-read failed — try again or type the value manually' });
+  }
 });
 
 pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.approve'), (req: AuthedRequest, res) => {
