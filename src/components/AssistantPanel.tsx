@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,7 +57,7 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
   return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
@@ -1602,6 +1602,214 @@ function PriceRichView({
   );
 }
 
+/** Rich deeper-money answer: P&L detail, cash flow, top expense, payables, profit distribution — read-only, GL numbers. */
+function MoneyRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: MoneyRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number) =>
+    `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  const sectionTitle =
+    rich.section === 'pnl_detail'
+      ? `تفصيل الربح والخسارة — ${rich.periodLabel}`
+      : rich.section === 'cash_flow'
+        ? `التدفق النقدي — ${rich.periodLabel}`
+        : rich.section === 'top_expense'
+          ? `أكبر مصروف — ${rich.periodLabel}`
+          : rich.section === 'payables'
+            ? 'ذمم الموردين'
+            : 'توزيع الأرباح';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+        </div>
+
+        {rich.section === 'pnl_detail' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span>الإيرادات <span className="font-extrabold">{fmt(rich.totalRevenue ?? 0)}</span></span>
+              <span>— المصروفات <span className="font-extrabold">{fmt(rich.totalExpense ?? 0)}</span></span>
+              <span>— صافي الربح <span className="font-extrabold">{fmt(rich.netIncome ?? 0)}</span></span>
+            </div>
+            {rich.revenueRows.length > 0 && (
+              <div className="space-y-0.5">
+                {rich.revenueRows.map((r) => (
+                  <div key={r.code} className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{r.nameAr}</span>
+                    <span>{fmt(r.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {rich.expenseRows.length > 0 && (
+              <div className="space-y-0.5">
+                {rich.expenseRows.map((r) => (
+                  <div key={r.code} className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{r.nameAr}</span>
+                    <span>{fmt(r.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {rich.otherExpense > 0.005 && (
+              <div className="text-slate-500 dark:text-slate-400">مصروفات أخرى {fmt(rich.otherExpense)} (منها الرواتب — لا تظهر مفصّلة).</div>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'cash_flow' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span>الداخل <span className="font-extrabold">{fmt(rich.cashIn ?? 0)}</span></span>
+              <span>— الخارج <span className="font-extrabold">{fmt(rich.cashOut ?? 0)}</span></span>
+              <span>— الصافي <span className="font-extrabold">{fmt(rich.netCash ?? 0)}</span></span>
+            </div>
+            {rich.boxRows.length > 0 ? (
+              <div className="space-y-0.5">
+                {rich.boxRows.map((b) => (
+                  <div key={b.boxName} className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{b.boxName}</span>
+                    <span>داخل {fmt(b.inflow)} — خارج {fmt(b.outflow)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد حركة خزنة في هذه الفترة.</div>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'top_expense' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.topAccount && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold">{rich.topAccount.nameAr}</span>
+                <span>— أكبر حساب مصروف: <span className="font-extrabold">{fmt(rich.topAccount.amount)}</span></span>
+              </div>
+            )}
+            {rich.topLine && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span>أكبر قيد واحد: <span className="font-bold">{fmt(rich.topLine.amount)}</span></span>
+                <span className="text-slate-500 dark:text-slate-400">— {rich.topLine.description || rich.topLine.accountNameAr} ({rich.topLine.entryNumber})</span>
+              </div>
+            )}
+            {!rich.topAccount && !rich.topLine && (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد مصروفات معتمدة في هذه الفترة.</div>
+            )}
+            <div className="text-slate-500 dark:text-slate-400">إجمالي مصروفات الفترة {fmt(rich.totalExpense ?? 0)} — من غير الرواتب.</div>
+          </div>
+        )}
+
+        {rich.section === 'payables' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span>علينا للموردين <span className="font-extrabold">{fmt(rich.payableTotal ?? 0)}</span></span>
+              <span className="text-slate-500 dark:text-slate-400">(حساب 2101)</span>
+            </div>
+            {rich.payableRows.length > 0 ? (
+              <div className="space-y-0.5">
+                {rich.payableRows.map((r) => (
+                  <div key={r.partyName} className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{r.partyName}</span>
+                    <span>{fmt(r.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد ذمم مستحقة للموردين حاليًا.</div>
+            )}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span>عمولات قنوات مستحقة <span className="font-extrabold">{fmt(rich.commissionPayable ?? 0)}</span></span>
+              <span className="text-slate-500 dark:text-slate-400">(حساب 2110)</span>
+            </div>
+            {rich.commissionRows.length > 0 && (
+              <div className="space-y-0.5">
+                {rich.commissionRows.map((r) => (
+                  <div key={r.partyName} className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{r.partyName}</span>
+                    <span>{fmt(r.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'profit_distribution' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.distribution ? (
+              <>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold">{rich.distribution.number}</span>
+                  <span>— {rich.distribution.periodName}</span>
+                  <span className="font-bold">{rich.distribution.statusAr}</span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span>ربح الفترة <span className="font-extrabold">{fmt(rich.distribution.totalProfit)}</span></span>
+                  <span>— الموزع <span className="font-extrabold">{fmt(rich.distribution.totalDistributed)}</span></span>
+                </div>
+                {rich.distribution.lines.length > 0 && (
+                  <div className="space-y-0.5">
+                    {rich.distribution.lines.map((l) => (
+                      <div key={l.partnerName} className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-bold">{l.partnerName}</span>
+                        <span>{l.sharePercent}% — {fmt(l.amount)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد توزيعات أرباح مسجلة بعد.</div>
+            )}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span>المستحق للشركاء حتى الآن <span className="font-extrabold">{fmt(rich.partnerPayable ?? 0)}</span></span>
+              <span className="text-slate-500 dark:text-slate-400">(حساب 2305)</span>
+            </div>
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {rich.notes.map((n, i) => (
+              <div key={i}>{n}</div>
+            ))}
+          </div>
+        )}
+        {rich.unconvertedCurrencies.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-amber-50 dark:bg-amber-900/20 text-[11px] text-amber-700 dark:text-amber-300">
+            حركة بعملة {rich.unconvertedCurrencies.join('، ')} بلا سعر تحويل محفوظ — ما دخلتش في الإجمالي، وما حوّلناش 1:1.
+          </div>
+        )}
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          قراءة فقط من الدفتر المحاسبي — المساعد ما بينشرش ولا بيعتمد ولا بيحرّك مالًا.
+        </div>
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('accounting');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الحسابات (الأستاذ العام)
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -1811,6 +2019,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'buffet' && <BuffetRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'whatsapp' && <WhatsAppRichView rich={m.rich} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />}
                   {m.rich && m.rich.kind === 'price' && <PriceRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'money' && <MoneyRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
