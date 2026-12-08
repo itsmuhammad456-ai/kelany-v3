@@ -2838,6 +2838,272 @@ export async function runUserZonesOcr(
 }
 
 /**
+ * Focus-field re-read (focus track, 2026-12-08): re-extract ONE field
+ * with the full effort, after the user confirmed the other field
+ * ("ركّز على الفاضي"). Reuses the zones machinery (cropZone,
+ * cropUserZoneStrip, mapZoneToFlattened, orientedBuffer,
+ * detectAndFlatten, recognizeZoneWithBothEngines) — no full re-scan,
+ * and the result contains ONLY the target field: the confirmed field
+ * is never re-read and can never be overwritten.
+ *
+ * Variants (first non-empty value wins; 45s soft budget checked
+ * between variants): number — raw strip, 2x-upscaled strip, rotated
+ * ±3°, de-slanted mapped zone (drawn only). No digit ladder and no
+ * lazy NID: both already ran in full mode / are forbidden outside a
+ * drawn box, so they add nothing here. Name — raw wide zone,
+ * de-slanted mapped zone (drawn only), wider (+15% context — tight
+ * name boxes fail from lack of context), rotated ±3°.
+ *
+ * SAFETY: the merge contracts can return an agreed name with
+ * needsReview=false (the dictionary accepts it) — the known dual-agree
+ * defect (card 21's agreed-wrong name). refocusOcrField therefore
+ * FORCES needsReview: true, verified: false, lowConfidence: true on
+ * any returned value, regardless of the merge: a focus value is a
+ * proposal the user still confirms in the modal, never an accepted
+ * fact.
+ */
+export type FocusFieldKey = 'fullNameAr' | 'idNumber' | 'husbandName';
+export type FocusZoneSource = 'drawn' | 'template' | 'none';
+export interface FocusFieldResult {
+  field: FocusFieldKey;
+  value: string;
+  confidence: number;
+  lowConfidence: boolean;
+  verified: false;
+  source: string;
+  needsReview: boolean;
+  engineAgreement: 'agree' | 'disagree' | 'single';
+  zoneSource: FocusZoneSource;
+  zoneUsed: { x: number; y: number; width: number; height: number } | null;
+  variantsTried: string[];
+  winnerVariant: string | null;
+  warnings: string[];
+  processingMs: number;
+}
+
+/** Soft per-field budget for the focused re-read (ms). */
+export const FOCUS_FIELD_BUDGET_MS = 45000;
+
+function focusExpandZone(zone: UserZone, frac: number): UserZone {
+  const dx = (zone.width * frac) / 2;
+  const dy = (zone.height * frac) / 2;
+  const x0 = Math.max(0, zone.x - dx);
+  const y0 = Math.max(0, zone.y - dy);
+  const x1 = Math.min(1, zone.x + zone.width + dx);
+  const y1 = Math.min(1, zone.y + zone.height + dy);
+  return { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) };
+}
+
+export async function refocusOcrField(
+  image: Buffer,
+  field: FocusFieldKey,
+  opts: { drawnZone?: UserZone } = {}
+): Promise<FocusFieldResult> {
+  const started = Date.now();
+  const warnings: string[] = [];
+  const variantsTried: string[] = [];
+  const budgetLeft = () => Date.now() - started < FOCUS_FIELD_BUDGET_MS;
+  const emptyResult = (zoneSource: FocusZoneSource): FocusFieldResult => ({
+    field,
+    value: '',
+    confidence: 0,
+    lowConfidence: true,
+    verified: false,
+    source: 'focus-field',
+    needsReview: true,
+    engineAgreement: 'single',
+    zoneSource,
+    zoneUsed: null,
+    variantsTried,
+    winnerVariant: null,
+    warnings,
+    processingMs: Date.now() - started
+  });
+
+  const isBack = field === 'husbandName';
+  const oriented = await orientedBuffer(image).catch(() => image);
+  let base: Buffer = oriented;
+  let zone: UserZone | null = null;
+  let zoneSource: FocusZoneSource = 'none';
+  let flatCache: Awaited<ReturnType<typeof detectAndFlatten>> | null = null;
+  const getFlat = async () => {
+    if (!flatCache) flatCache = await detectAndFlatten(oriented);
+    return flatCache;
+  };
+
+  if (opts.drawnZone) {
+    base = oriented;
+    zone = opts.drawnZone;
+    zoneSource = 'drawn';
+  } else if (isBack) {
+    base = oriented;
+    const hz = EGY_ID_BACK_ZONE_MAP.husbandName;
+    zone = { x: hz.x, y: hz.y, width: hz.width, height: hz.height };
+    zoneSource = 'template';
+  } else {
+    const flat = await getFlat();
+    if (flat.applied) {
+      base = flat.buffer;
+      zoneSource = 'template';
+    } else if (flat.quad && flat.quad.areaFrac >= 0.5) {
+      base = oriented;
+      zoneSource = 'template';
+    } else {
+      warnings.push('Card not found in the photo — draw the region yourself (zones) and retry.');
+      return emptyResult('none');
+    }
+    if (field === 'fullNameAr') {
+      const nz = EGY_ID_FRONT_ZONES.name;
+      zone = { x: nz.x, y: nz.y, width: nz.width, height: nz.height };
+    }
+    // idNumber: the strip band is the zone (see zoneUsed below).
+  }
+
+  const zoneUsed = zone
+    ? { x: zone.x, y: zone.y, width: zone.width, height: zone.height }
+    : field === 'idNumber'
+      ? { x: 0, y: 0.55, width: 1, height: 0.45 }
+      : null;
+
+  const toFocusResult = (merged: MergedField, variant: string): FocusFieldResult => ({
+    field,
+    value: merged.value,
+    confidence: merged.confidence,
+    // FORCED: a focus value is a proposal — the user still confirms it.
+    lowConfidence: true,
+    verified: false,
+    source: merged.source,
+    needsReview: true,
+    engineAgreement: merged.engineAgreement,
+    zoneSource,
+    zoneUsed,
+    variantsTried,
+    winnerVariant: variant,
+    warnings,
+    processingMs: Date.now() - started
+  });
+
+  const mappedZone = async (): Promise<{ flat: Buffer; zone: UserZone } | null> => {
+    if (!zone || zoneSource !== 'drawn') return null;
+    try {
+      const flat = await getFlat();
+      if (!flat.applied || !flat.quad) return null;
+      const [imgMeta, flatMeta] = await Promise.all([sharp(oriented).metadata(), sharp(flat.buffer).metadata()]);
+      const mapped = mapZoneToFlattened(
+        zone,
+        flat.quad.quad,
+        imgMeta.width || 0,
+        imgMeta.height || 0,
+        flatMeta.width || 0,
+        flatMeta.height || 0
+      );
+      if (!mapped) return null;
+      return { flat: flat.buffer, zone: mapped };
+    } catch {
+      return null;
+    }
+  };
+
+  if (field === 'idNumber') {
+    const baseStrip = zoneSource === 'drawn' && zone
+      ? await cropUserZoneStrip(oriented, zone)
+      : await cropIdStripBand(base);
+    const readStrip = async (strip: Buffer): Promise<MergedField> => {
+      let reader: DigitReadSummary | null = null;
+      try {
+        const r = await readIdStrip(strip);
+        reader = {
+          number: r.number,
+          confidence: digitReadConfidence(r),
+          dobPrefix: r.dobPrefix,
+          dobKnown: r.dobKnown,
+          dobMismatch: r.dobMismatch,
+          meanMse: r.meanMse,
+          agree: r.agree,
+          gateReason: r.gateReason
+        };
+      } catch { reader = null; }
+      const { paddle, tesseract } = await recognizeZoneWithBothEngines(strip);
+      const paddleNums = extractNumberCandidates(paddle.text);
+      const tessNums = extractNumberCandidates(tesseract.text);
+      return mergeNumberField(reader, paddleNums[0] ?? null, tessNums[0] ?? null, {
+        primary: 'digit-reader-paddle',
+        dobPrefix: reader?.dobPrefix ?? null
+      });
+    };
+    const variants: Array<{ name: string; build: () => Promise<Buffer> }> = [
+      { name: 'raw', build: async () => baseStrip },
+      { name: 'upscaled-2x', build: async () => sharp(baseStrip).resize({ width: 3200, kernel: 'lanczos3' }).png().toBuffer() },
+      { name: 'rotated+3', build: async () => sharp(baseStrip).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
+      { name: 'rotated-3', build: async () => sharp(baseStrip).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
+    ];
+    if (zoneSource === 'drawn') {
+      // Drawn zone: the de-slanted strip is the most different evidence
+      // (flattened card, not the raw photo the zones scan already read)
+      // — try it FIRST so the 45s budget never cuts it off.
+      variants.unshift({
+        name: 'deslanted',
+        build: async () => {
+          const m = await mappedZone();
+          if (!m) throw new Error('no mapped zone');
+          return cropUserZoneStrip(m.flat, m.zone);
+        }
+      });
+    }
+    for (const v of variants) {
+      if (!budgetLeft()) { warnings.push(`Focus budget (${FOCUS_FIELD_BUDGET_MS / 1000}s) reached after ${variantsTried.length} variants.`); break; }
+      variantsTried.push(v.name);
+      let merged: MergedField | null = null;
+      try { merged = await readStrip(await v.build()); } catch { merged = null; }
+      if (merged && merged.value) return toFocusResult(merged, v.name);
+    }
+    return emptyResult(zoneSource);
+  }
+
+  // Name fields (front fullNameAr / back husbandName).
+  const baseCrop = await cropZone(base, zone!);
+  const readCrop = async (crop: Buffer): Promise<MergedField> => {
+    const { paddle, tesseract } = await recognizeZoneWithBothEngines(crop);
+    if (isBack) return mergeBackMaritalFields(paddle.text, tesseract.text).husbandName;
+    return mergeNameField(paddle, tesseract);
+  };
+  const variants: Array<{ name: string; build: () => Promise<Buffer> }> = [
+    { name: 'raw', build: async () => baseCrop }
+  ];
+  if (zoneSource === 'drawn') {
+    // Drawn zone: de-slanted (flattened card) and wider (+15% context)
+    // are the genuinely new evidence — the zones scan already read the
+    // raw drawn zone. Try them FIRST so the 45s budget never cuts them off.
+    variants.unshift(
+      {
+        name: 'deslanted',
+        build: async () => {
+          const m = await mappedZone();
+          if (!m) throw new Error('no mapped zone');
+          return cropZone(m.flat, m.zone);
+        }
+      },
+      {
+        name: 'wider',
+        build: async () => cropZone(base, focusExpandZone(zone!, 0.15))
+      }
+    );
+  }
+  variants.push(
+    { name: 'rotated+3', build: async () => sharp(baseCrop).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
+    { name: 'rotated-3', build: async () => sharp(baseCrop).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
+  );
+  for (const v of variants) {
+    if (!budgetLeft()) { warnings.push(`Focus budget (${FOCUS_FIELD_BUDGET_MS / 1000}s) reached after ${variantsTried.length} variants.`); break; }
+    variantsTried.push(v.name);
+    let merged: MergedField | null = null;
+    try { merged = await readCrop(await v.build()); } catch { merged = null; }
+    if (merged && merged.value) return toFocusResult(merged, v.name);
+  }
+  return emptyResult(zoneSource);
+}
+
+/**
  * Flatten-on-upload gate (2026-12-07): a cropped upload is flattened
  * only when the detected card is clearly a SUB-REGION of the upload —
  * i.e. the upload is a full photo with background to remove. A tight
