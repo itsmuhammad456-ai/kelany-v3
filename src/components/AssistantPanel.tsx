@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type SystemHelpRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -40,6 +40,8 @@ interface AssistantPanelProps {
   onOpenDraft?: (draft: BookingDraftTarget) => void;
   /** Open a page (alerts link) and close the panel. */
   onNavigate?: (route: RouteKey) => void;
+  /** The page the user is standing on (v2: «الصفحة دي فيها إيه؟»). */
+  currentRoute?: string;
 }
 
 const MANAGER_ROLES = new Set([
@@ -83,8 +85,52 @@ function AvailabilityRichView({
   copiedDraft: number | null;
   messageId: number;
 }) {
+  const unplaced = rich.kind === 'group' ? rich.unplaced ?? 0 : 0;
+  const placedCount = rich.kind === 'group' && rich.guests ? rich.guests - unplaced : 0;
   return (
     <div className="mt-2 space-y-2">
+      {/* Verdict banner (v2) — when the group does not fit, the verdict
+          sits ABOVE the distribution table and its «احجز» buttons, so it
+          can never be buried under them. */}
+      {rich.kind === 'group' && unplaced > 0 && (
+        <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-2.5 py-2 text-[12px] leading-snug text-red-800 dark:text-red-200">
+          <span className="font-extrabold">لا يناسب كاملًا — </span>
+          يناسب {placedCount} من {rich.guests} فقط، و{unplaced} {unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة في هذا التاريخ.
+        </div>
+      )}
+      {/* Free-rooms list (v2) — the rooms first, matching the endpoint
+          exactly (number, type, floor, capacity, nightly rate). */}
+      {rich.freeRooms && rich.freeRooms.length > 0 && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+          <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+            الغرف الفاضية ({rich.freeRooms.length})
+          </div>
+          <table className="w-full text-[11px] leading-snug">
+            <thead>
+              <tr className="text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-700/60">
+                <th className="text-start font-bold px-2 py-1">الغرفة</th>
+                <th className="text-start font-bold px-1 py-1">النوع</th>
+                <th className="text-start font-bold px-1 py-1">الدور</th>
+                <th className="text-start font-bold px-1 py-1">السعة</th>
+                <th className="text-end font-bold px-2 py-1">الليلة</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rich.freeRooms.map((r) => (
+                <tr key={r.roomId} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1 font-bold">{r.roomNumber}</td>
+                  <td className="px-1 py-1 text-slate-600 dark:text-slate-300">{r.typeName}</td>
+                  <td className="px-1 py-1 text-slate-600 dark:text-slate-300">{r.floorName}</td>
+                  <td className="px-1 py-1 text-slate-600 dark:text-slate-300">{r.capacity}</td>
+                  <td className="px-2 py-1 text-end font-bold whitespace-nowrap">
+                    {r.nightlyRate.toLocaleString('en-US')} {rich.currency}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {rich.distribution && rich.distribution.length > 0 && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
           <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
@@ -719,16 +765,82 @@ function HousekeepingRichView({
   );
 }
 
-export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate }) => {
+/** Rich system-help answer: the page, what it does, its tabs, and a nav button (v2). */
+function SystemHelpRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: SystemHelpRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="mt-2 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+      <div className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+        <span>صفحة «{rich.title}»</span>
+        {rich.isCurrentPage && (
+          <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 text-[10px]">
+            أنت هنا الآن
+          </span>
+        )}
+      </div>
+      <div className="px-2.5 py-2 text-[12px] leading-relaxed text-slate-600 dark:text-slate-300">{rich.what}</div>
+      {rich.tabs.length > 0 && (
+        <div className="px-2.5 pb-2 flex flex-wrap gap-1">
+          {rich.tabs.map((t) => (
+            <span key={t} className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+              {t}
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="px-2.5 pb-2">
+        {rich.canOpen && onNavigate && !rich.isCurrentPage ? (
+          <button
+            onClick={() => {
+              onNavigate(rich.route as RouteKey);
+              onClose();
+            }}
+            className="px-2.5 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+          >
+            فتح صفحة {rich.title}
+          </button>
+        ) : !rich.canOpen ? (
+          <div className="text-[11px] text-slate-400 dark:text-slate-500">هذه الصفحة ليست من صلاحياتك.</div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState<number | null>(null);
+  // Open-chat context (v2): kept here, sent back with every question,
+  // cleared with «من الأول». Never persisted — it lives only while the
+  // panel is open.
+  const [context, setContext] = useState<AssistantContext | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const idRef = useRef(0);
   const chips = quickChips(user);
   const canCreateBooking = (user.permissions || []).includes('reservations.create');
+
+  // Human summary of the saved context, shown subtly under the header.
+  const contextSummary = (ctx: AssistantContext): string => {
+    const parts: string[] = [];
+    if (ctx.checkIn) {
+      const [, m, d] = ctx.checkIn.split('-');
+      const months = ['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+      parts.push(`يوم ${Number(d)} ${months[Number(m)] || ''}`.trim());
+    }
+    if (ctx.guests) parts.push(`جروب ${ctx.guests}`);
+    if (ctx.roomNumber) parts.push(`غرفة ${ctx.roomNumber}`);
+    return parts.join('، ');
+  };
 
   const copyDraft = async (id: number, text: string) => {
     try {
@@ -778,7 +890,9 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
     setMessages((prev) => [...prev, userMsg]);
     setSending(true);
     try {
-      const res = await askAssistant(question);
+      const res = await askAssistant(question, context, currentRoute);
+      // Keep the context the server returned (null = no open topic).
+      setContext(res.context ?? null);
       const assistantMsg: ChatMessage = {
         id: ++idRef.current,
         role: 'assistant',
@@ -813,7 +927,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
       />
       <section
         role="dialog"
-        aria-label={lang === 'ar' ? 'مساعد كيلاني' : 'Kelany Assistant'}
+        aria-label={lang === 'ar' ? 'Astro — مساعد كيلاني' : 'Astro — Kelany Assistant'}
         className="fixed z-50 top-[60px] end-3 sm:end-4 w-[min(420px,calc(100vw-1.5rem))] h-[min(560px,calc(100vh-84px))] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
       >
         {/* Header — fixed */}
@@ -822,9 +936,9 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
             <MessageCircle className="w-5 h-5" />
           </span>
           <div className="flex-1 min-w-0">
-            <h2 className="text-sm font-extrabold leading-tight">مساعد كيلاني</h2>
+            <h2 className="text-sm font-extrabold leading-tight">Astro — مساعد كيلاني</h2>
             <p className="text-[11px] text-white/70 leading-snug mt-0.5">
-              أسأل عن شغل اليوم — أجيب من بيانات النظام الحية فقط
+              صديقك وشريكك في كيلاني — أسأل عن شغل اليوم، وأجيب من بيانات النظام الحية فقط
             </p>
           </div>
           <button
@@ -836,6 +950,28 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
             <X className="w-4 h-4" />
           </button>
         </header>
+
+        {/* Open-chat context (v2) — what we are talking about, with a
+            «من الأول» reset. Shown only while a topic is open. */}
+        {context && (context.checkIn || context.guests || context.roomNumber) && (
+          <div className="shrink-0 px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-100 dark:border-amber-900 flex items-center gap-2 text-[11px] leading-snug">
+            <span className="flex-1 min-w-0 text-amber-800 dark:text-amber-200 truncate">
+              نتكلم عن: {contextSummary(context)}
+            </span>
+            <button
+              onClick={() => {
+                setContext(null);
+                setMessages((prev) => [
+                  ...prev,
+                  { id: ++idRef.current, role: 'assistant', text: 'تمام، بدأنا من الأول — اسألني عن أي حاجة جديدة.' }
+                ]);
+              }}
+              className="shrink-0 px-2 py-0.5 rounded-full bg-white dark:bg-slate-800 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-bold hover:bg-amber-100 dark:hover:bg-amber-950/70"
+            >
+              من الأول
+            </button>
+          </div>
+        )}
 
         {/* Message list — the ONLY scrolling part (allowed, like the
             notifications dropdown). */}
@@ -882,6 +1018,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'alerts' && <AlertsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'guest_crm' && <GuestCrmRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'housekeeping' && <HousekeepingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
