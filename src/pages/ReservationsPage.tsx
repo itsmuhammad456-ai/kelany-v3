@@ -27,10 +27,10 @@ import {
   countBookingSummaries, filterBookingsBySummary, type BookingSummaryKey,
 } from '../lib/bookingSummary';
 import {
-  CARDS_PER_PAGE_STORAGE_KEY, channelOptions, columnsForWidth, densityOptions,
-  filterBookingsByChannel, filterBookingsByPayment, filterBookingsByQuick,
+  CARDS_PER_PAGE_STORAGE_KEY, channelOptions, columnsForWidth, COMPACT_CARD_MIN_W, DENSE_CARD_MIN_W,
+  explicitPerPage, filterBookingsByChannel, filterBookingsByKpi, filterBookingsByPayment, filterBookingsByQuick,
   perPageFromStored, rowsForHeight, sortBookings,
-  type PaymentFilterKey, type QuickFilterKey, type ReservationSortKey,
+  type KpiFilterKey, type PaymentFilterKey, type QuickFilterKey, type ReservationSortKey,
 } from '../lib/reservationFilters';
 
 interface ReservationsPageProps {
@@ -90,7 +90,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [filterPayMethod, setFilterPayMethod] = useState('');
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
-  const [quickKpiFilter, setQuickKpiFilter] = useState<'' | 'ARRIVALS' | 'DEPARTURES'>('');
+  const [quickKpiFilter, setQuickKpiFilter] = useState<KpiFilterKey>('');
   // Item 15 (GAP §15) — summary-card quick filter: ALL / CURRENT /
   // UPCOMING / FINISHED / CHECKOUT_TODAY. Client-side over the same
   // `bookings` array the list renders (see bookingSummary.ts) — the
@@ -113,6 +113,12 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   // choice is a per-page number persisted in localStorage; it is
   // re-interpreted as a columns choice and capped at what fits, so a
   // manual choice can never clip the page.
+  //
+  // Explicit counts (bookings UX track): the receptionist may choose
+  // exactly 10 or 20 cards per page — and the card SHRINKS with the
+  // count (10 → compact, 20 → dense), so the count fits the same
+  // measured height. A stored number other than 10/20 is a legacy
+  // columns preference and falls back to auto on read.
   const gridRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState(() => ({ w: typeof window === 'undefined' ? 1366 : window.innerWidth, h: typeof window === 'undefined' ? 768 : window.innerHeight }));
   const [measuredRows, setMeasuredRows] = useState(1);
@@ -121,7 +127,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       const raw = localStorage.getItem(CARDS_PER_PAGE_STORAGE_KEY);
       if (raw === 'auto' || raw == null) return 'auto';
       const n = Number(raw);
-      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 'auto';
+      if (n === 10 || n === 20) return n;
+      return 'auto';
     } catch { return 'auto'; }
   });
   useEffect(() => {
@@ -145,11 +152,15 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     measure();
     const t = window.setTimeout(measure, 400); // after cards paint
     return () => window.clearTimeout(t);
-  }, [viewport, viewMode, bookings.length, tab]);
+  }, [viewport, viewMode, bookings.length, tab, manualPerPage]);
   const colsMax = columnsForWidth(viewport.w);
-  const density = perPageFromStored(manualPerPage === 'auto' ? null : manualPerPage, colsMax, viewport.w < 1024 ? 2 : measuredRows);
-  const cardsPerPageAuto = density.perPage;
-  const cardsCols = density.cols;
+  const explicit = explicitPerPage(manualPerPage === 'auto' ? null : manualPerPage);
+  const cardVariant: 'full' | 'compact' | 'dense' = explicit === 20 ? 'dense' : explicit === 10 ? 'compact' : 'full';
+  const density = perPageFromStored(explicit ? null : (manualPerPage === 'auto' ? null : manualPerPage), colsMax, viewport.w < 1024 ? 2 : measuredRows);
+  const cardsPerPageAuto = explicit ?? density.perPage;
+  const cardsCols = explicit
+    ? columnsForWidth(viewport.w, explicit === 10 ? COMPACT_CARD_MIN_W : DENSE_CARD_MIN_W)
+    : density.cols;
   const changeManualPerPage = (v: string) => {
     const next: number | 'auto' = v === 'auto' ? 'auto' : Number(v);
     setManualPerPage(next);
@@ -315,14 +326,51 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     setSummaryFilter('');
     setFilterChannel(''); setFilterPayment(''); setFilterQuick('');
     setFilterStatus(''); setFilterRoomType(''); setFilterSource(''); setFilterPayMethod(''); setFilterDateFrom(''); setFilterDateTo('');
+    setQuickKpiFilter('');
+    // «أعلى متبقي» is a quick-filter sort, not a standing display
+    // choice — clearing all filters clears it too.
+    if (sortBy === 'due_desc') setSortBy('created_desc');
   };
+
+  // Scope picker (summary cards row + filters panel share it): the
+  // scope and the KPI quick filter are mutually exclusive — picking
+  // one clears the other, so a card always shows exactly what it
+  // counts.
+  const pickSummary = (key: Exclude<BookingSummaryKey, 'ALL'> | 'ALL') => {
+    setQuickKpiFilter('');
+    if (key === 'ALL') setSummaryFilter('');
+    else setSummaryFilter(summaryFilter === key ? '' : key);
+  };
+
+  // Quick-filter chips (filters panel): one active chip at a time —
+  // picking a quick chip clears the other quick dimension and the
+  // scope, so the chip always shows exactly what it counts.
+  const pickQuickChip = (key: 'ALL' | 'INHOUSE' | 'ARRIVALS' | 'DEPARTURES' | 'DUE_DESC') => {
+    setSummaryFilter('');
+    setFilterQuick('');
+    if (key === 'ALL') {
+      setQuickKpiFilter('');
+      if (sortBy === 'due_desc') setSortBy('created_desc');
+    } else if (key === 'DUE_DESC') {
+      setQuickKpiFilter('');
+      setSortBy('due_desc');
+    } else {
+      setQuickKpiFilter(key);
+      if (sortBy === 'due_desc') setSortBy('created_desc');
+    }
+  };
+  const quickChipActive: 'ALL' | 'INHOUSE' | 'ARRIVALS' | 'DEPARTURES' | 'DUE_DESC' =
+    sortBy === 'due_desc' ? 'DUE_DESC'
+    : quickKpiFilter === 'INHOUSE' ? 'INHOUSE'
+    : quickKpiFilter === 'ARRIVALS' ? 'ARRIVALS'
+    : quickKpiFilter === 'DEPARTURES' ? 'DEPARTURES'
+    : 'ALL';
 
   // Client-side quick KPI filter + Land of Gold filters + Sort
   const visibleBookings = useMemo(() => {
     let list = [...bookings];
     if (summaryFilter) list = filterBookingsBySummary(list, summaryFilter, todayStr);
-    if (quickKpiFilter === 'ARRIVALS') list = list.filter(b => b.stays.some(s => s.check_in_date === todayStr && s.status === 'CONFIRMED'));
-    else if (quickKpiFilter === 'DEPARTURES') list = list.filter(b => b.stays.some(s => s.check_out_date === todayStr && s.status === 'CHECKED_IN'));
+    if (quickKpiFilter) list = filterBookingsByKpi(list, quickKpiFilter, todayStr);
     if (filterChannel) list = filterBookingsByChannel(list, filterChannel);
     if (filterPayment) list = filterBookingsByPayment(list, filterPayment);
     if (filterQuick) list = filterBookingsByQuick(list, filterQuick);
@@ -338,7 +386,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const bookingsPager = usePagination(
     visibleBookings.length,
     bookingsPerPage,
-    [tab, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode, cardsPerPageAuto].join('|')
+    [tab, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode, cardsPerPageAuto, manualPerPage].join('|')
   );
   const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
 
@@ -540,11 +588,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                 <button
                   key={c.key}
                   data-testid={`summary-card-${c.key.toLowerCase().replace('_', '-')}`}
-                  onClick={() => {
-                    setQuickKpiFilter('');
-                    if (c.key === 'ALL') setSummaryFilter('');
-                    else setSummaryFilter(active ? '' : c.key);
-                  }}
+                  onClick={() => pickSummary(c.key)}
                   title={ar ? 'اضغط للتصفية بهذه المجموعة — اضغط مرة أخرى للإلغاء' : 'Click to filter by this group — click again to clear'}
                   className={`px-3 py-1.5 rounded-2xl border bg-white dark:bg-slate-900 transition-all cursor-pointer flex items-center justify-between gap-2 ${c.color} ${
                     active ? 'ring-2 ring-blue-500 shadow-sm bg-blue-50/60 dark:bg-blue-900/20' : 'hover:shadow-xs'
@@ -586,25 +630,27 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   <option value="checkin_asc">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</option>
                   <option value="checkout_asc">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</option>
                   <option value="status">{ar ? 'الحالة' : 'Status'}</option>
+                  <option value="due_desc">{ar ? 'أعلى متبقي' : 'Highest Balance Due'}</option>
                 </select>
               </div>
 
-              {/* Cards per page by resolution: auto adapts (columns ×
-                  measured rows) or the saved manual choice — every
-                  option fits the current screen by construction. */}
+              {/* Cards per page (bookings UX track): an explicit 10 /
+                  20 — and the card SHRINKS with the count (10 →
+                  compact, 20 → dense) so the count fits the same
+                  measured height with no scrolling. Auto keeps the
+                  resolution density. The choice is persisted. */}
               <div className="flex items-center gap-1.5 text-xs">
                 <LayoutGrid className="w-3.5 h-3.5 text-slate-400" />
                 <select
-                  value={manualPerPage === 'auto' ? 'auto' : String(cardsPerPageAuto)}
+                  value={manualPerPage === 'auto' ? 'auto' : String(manualPerPage)}
                   onChange={e => changeManualPerPage(e.target.value)}
                   data-testid="cards-per-page"
-                  title={ar ? 'عدد كروت الحجوزات في الصفحة — تلقائي حسب دقة الشاشة أو اختيارك المحفوظ' : 'Booking cards per page — auto by screen resolution or your saved choice'}
+                  title={ar ? 'عدد كروت الحجوزات في الصفحة — 10 أو 20 (الكرت يصغر مع العدد) أو تلقائي حسب دقة الشاشة' : 'Booking cards per page — 10 or 20 (cards shrink as the count grows) or auto by screen resolution'}
                   className="input py-1.5 text-xs w-auto"
                 >
                   <option value="auto">{ar ? `تلقائي (${cardsPerPageAuto})` : `Auto (${cardsPerPageAuto})`}</option>
-                  {[...new Set([...densityOptions(colsMax, viewport.w < 1024 ? 2 : measuredRows), cardsPerPageAuto])].sort((a, b) => a - b).map(n => (
-                    <option key={n} value={String(n)}>{n}</option>
-                  ))}
+                  <option value="10">10</option>
+                  <option value="20">20</option>
                 </select>
               </div>
 
@@ -631,52 +677,147 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
             )}
 
             {showFilters && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل الحالات' : 'All Statuses'}</option>
-                  {Object.entries(BOOKING_STATUS_META).map(([k, v]) => (
-                    <option key={k} value={k}>{ar ? v.ar : v.en}</option>
-                  ))}
-                </select>
-                <select value={filterRoomType} onChange={e => setFilterRoomType(e.target.value)} className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل أنواع الغرف' : 'All Room Types'}</option>
-                  {meta.roomTypes.map(rt => <option key={rt.id} value={rt.id}>{ar ? rt.name_ar : rt.name_en}</option>)}
-                </select>
-                <select value={filterSource} onChange={e => setFilterSource(e.target.value)} className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل مصادر الحجز' : 'All Sources'}</option>
-                  {meta.bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
-                </select>
-                <select value={filterChannel} onChange={e => setFilterChannel(e.target.value)} data-testid="filter-channel" className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل القنوات' : 'All Channels'}</option>
-                  {chanOpts.map(c => <option key={c.key} value={c.key}>{ar ? `${c.labelAr} (${c.count})` : `${c.labelEn} (${c.count})`}</option>)}
-                </select>
-                <select value={filterPayment} onChange={e => setFilterPayment(e.target.value as PaymentFilterKey)} data-testid="filter-payment" className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل حالات الدفع' : 'All Payment States'}</option>
-                  <option value="PAID">{ar ? 'مدفوع بالكامل' : 'Fully Paid'}</option>
-                  <option value="DUE">{ar ? 'عليه متبقي' : 'Balance Due'}</option>
-                  <option value="PENDING">{ar ? 'معلّق بانتظار التأكيد' : 'Awaiting Confirmation'}</option>
-                </select>
-                <select value={filterQuick} onChange={e => setFilterQuick(e.target.value as QuickFilterKey)} data-testid="filter-quick" className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'الفلتر السريع: كل الظاهر' : 'Quick Filter: All Showing'}</option>
-                  <option value="DUE">{ar ? 'عليه متبقي' : 'Has Balance Due'}</option>
-                  <option value="PENDING">{ar ? 'به معلّق' : 'Has Pending'}</option>
-                  <option value="ATTENTION">{ar ? 'يحتاج انتباه' : 'Needs Attention'}</option>
-                  <option value="PAY_LATER">{ar ? 'دفع آجل' : 'Pay Later'}</option>
-                </select>
-                <select value={filterPayMethod} onChange={e => setFilterPayMethod(e.target.value)} className="input py-1.5 text-xs">
-                  <option value="">{ar ? 'كل طرق السداد' : 'All Payment Methods'}</option>
-                  <option value="CASH">{ar ? 'نقدي' : 'Cash'}</option>
-                  <option value="CARD">{ar ? 'بطاقة' : 'Card'}</option>
-                  <option value="BANK_TRANSFER">{ar ? 'تحويل بنكي' : 'Bank Transfer'}</option>
-                  <option value="CORPORATE_AR">{ar ? 'آجل شركات' : 'Corporate'}</option>
-                </select>
-                <input type="date" value={filterDateFrom} onChange={e => setFilterDateFrom(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'من تاريخ' : 'From'} />
-                <input type="date" value={filterDateTo} onChange={e => setFilterDateTo(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'إلى تاريخ' : 'To'} />
-                {/* Clear-all lives inside the panel too: the chip row with
-                    «مسح الكل» is hidden while this panel is open, so
-                    without this button the filters could not be cleared
-                    until the panel was closed first. */}
-                <button onClick={clearAllFilters} data-testid="filters-clear-all" className="py-1.5 px-2 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer">{ar ? 'مسح كل الفلاتر ✕' : 'Clear all filters ✕'}</button>
+              <div data-testid="filters-panel" className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs space-y-3">
+                {/* 1 — فلاتر وتواريخ: the same real Kelany fields as
+                    before (status, room type, source, channel,
+                    payment, quick, pay method, dates), grouped under
+                    one heading instead of a flat grid. */}
+                <section>
+                  <div className="font-bold text-slate-700 dark:text-slate-200 mb-1.5">{ar ? 'فلاتر وتواريخ' : 'Filters & Dates'}</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                    <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل الحالات' : 'All Statuses'}</option>
+                      {Object.entries(BOOKING_STATUS_META).map(([k, v]) => (
+                        <option key={k} value={k}>{ar ? v.ar : v.en}</option>
+                      ))}
+                    </select>
+                    <select value={filterRoomType} onChange={e => setFilterRoomType(e.target.value)} className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل أنواع الغرف' : 'All Room Types'}</option>
+                      {meta.roomTypes.map(rt => <option key={rt.id} value={rt.id}>{ar ? rt.name_ar : rt.name_en}</option>)}
+                    </select>
+                    <select value={filterSource} onChange={e => setFilterSource(e.target.value)} className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل مصادر الحجز' : 'All Sources'}</option>
+                      {meta.bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
+                    </select>
+                    <select value={filterChannel} onChange={e => setFilterChannel(e.target.value)} data-testid="filter-channel" className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل القنوات' : 'All Channels'}</option>
+                      {chanOpts.map(c => <option key={c.key} value={c.key}>{ar ? `${c.labelAr} (${c.count})` : `${c.labelEn} (${c.count})`}</option>)}
+                    </select>
+                    <select value={filterPayment} onChange={e => setFilterPayment(e.target.value as PaymentFilterKey)} data-testid="filter-payment" className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل حالات الدفع' : 'All Payment States'}</option>
+                      <option value="PAID">{ar ? 'مدفوع بالكامل' : 'Fully Paid'}</option>
+                      <option value="DUE">{ar ? 'عليه متبقي' : 'Balance Due'}</option>
+                      <option value="PENDING">{ar ? 'معلّق بانتظار التأكيد' : 'Awaiting Confirmation'}</option>
+                    </select>
+                    <select value={filterQuick} onChange={e => setFilterQuick(e.target.value as QuickFilterKey)} data-testid="filter-quick" className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'الفلتر السريع: كل الظاهر' : 'Quick Filter: All Showing'}</option>
+                      <option value="DUE">{ar ? 'عليه متبقي' : 'Has Balance Due'}</option>
+                      <option value="PENDING">{ar ? 'به معلّق' : 'Has Pending'}</option>
+                      <option value="ATTENTION">{ar ? 'يحتاج انتباه' : 'Needs Attention'}</option>
+                      <option value="PAY_LATER">{ar ? 'دفع آجل' : 'Pay Later'}</option>
+                    </select>
+                    <select value={filterPayMethod} onChange={e => setFilterPayMethod(e.target.value)} className="input py-1.5 text-xs">
+                      <option value="">{ar ? 'كل طرق السداد' : 'All Payment Methods'}</option>
+                      <option value="CASH">{ar ? 'نقدي' : 'Cash'}</option>
+                      <option value="CARD">{ar ? 'بطاقة' : 'Card'}</option>
+                      <option value="BANK_TRANSFER">{ar ? 'تحويل بنكي' : 'Bank Transfer'}</option>
+                      <option value="CORPORATE_AR">{ar ? 'آجل شركات' : 'Corporate'}</option>
+                    </select>
+                    <input type="date" value={filterDateFrom} onChange={e => setFilterDateFrom(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'من تاريخ' : 'From'} />
+                    <input type="date" value={filterDateTo} onChange={e => setFilterDateTo(e.target.value)} className="input py-1.5 text-xs" title={ar ? 'إلى تاريخ' : 'To'} />
+                    {/* Clear-all lives inside the panel too: the chip row with
+                        «مسح الكل» is hidden while this panel is open, so
+                        without this button the filters could not be cleared
+                        until the panel was closed first. */}
+                    <button onClick={clearAllFilters} data-testid="filters-clear-all" className="py-1.5 px-2 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-100 dark:hover:bg-rose-950 cursor-pointer">{ar ? 'مسح كل الفلاتر ✕' : 'Clear all filters ✕'}</button>
+                  </div>
+                </section>
+
+                {/* 2 — بحث ونطاق: the search box itself lives in the
+                    toolbar above; here the SCOPE — the same five
+                    summary scopes (shared state with the summary-cards
+                    row, same counts) — plus the total matching the
+                    current filters. */}
+                <section>
+                  <div className="font-bold text-slate-700 dark:text-slate-200 mb-1.5">{ar ? 'بحث ونطاق' : 'Search & Scope'}</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {summaryCards.map(c => {
+                      const activeScope = c.key === 'ALL' ? summaryFilter === '' : summaryFilter === c.key;
+                      return (
+                        <button
+                          key={c.key}
+                          data-testid={`scope-chip-${c.key.toLowerCase().replace('_', '-')}`}
+                          onClick={() => pickSummary(c.key)}
+                          className={`px-2.5 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer flex items-center gap-1.5 ${activeScope ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}
+                        >
+                          {c.label} <span className={activeScope ? 'text-blue-100' : 'text-slate-400'}>{summaryCounts[c.key]}</span>
+                        </button>
+                      );
+                    })}
+                    <span className="text-[11px] text-slate-500 ms-1">
+                      {ar ? `إجمالي المطابق: ${visibleBookings.length}` : `Total matching: ${visibleBookings.length}`}
+                    </span>
+                  </div>
+                </section>
+
+                {/* 3 — فلاتر سريعة: one tap for the desk's daily
+                    questions. «أعلى متبقي» is a sort (highest guest
+                    remaining first), not a filter — the chip sets it. */}
+                <section>
+                  <div className="font-bold text-slate-700 dark:text-slate-200 mb-1.5">{ar ? 'فلاتر سريعة' : 'Quick Filters'}</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {([
+                      ['ALL', ar ? 'كل الظاهر' : 'All showing'],
+                      ['INHOUSE', ar ? 'نزلاء اليوم' : "Today's guests"],
+                      ['ARRIVALS', ar ? 'دخول اليوم' : 'Arrivals today'],
+                      ['DEPARTURES', ar ? 'خروج اليوم' : 'Departures today'],
+                      ['DUE_DESC', ar ? 'أعلى متبقي' : 'Highest balance due']
+                    ] as const).map(([key, label]) => (
+                      <button
+                        key={key}
+                        data-testid={`quick-chip-${key.toLowerCase().replace('_', '-')}`}
+                        onClick={() => pickQuickChip(key)}
+                        className={`px-2.5 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer ${quickChipActive === key ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                {/* 4 — عرض: how the list looks. Shortcuts over the same
+                    state the toolbar holds — «بطاقات» is full cards +
+                    auto density, «مضغوط» is compact cards (10 per
+                    page), «جدول» is the table view. */}
+                <section>
+                  <div className="font-bold text-slate-700 dark:text-slate-200 mb-1.5">{ar ? 'عرض' : 'Display'}</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      data-testid="display-cards"
+                      onClick={() => { setViewMode('cards'); changeManualPerPage('auto'); }}
+                      className={`px-2.5 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer ${viewMode === 'cards' && manualPerPage === 'auto' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}
+                    >
+                      {ar ? 'بطاقات' : 'Cards'}
+                    </button>
+                    <button
+                      data-testid="display-compact"
+                      onClick={() => { setViewMode('cards'); changeManualPerPage('10'); }}
+                      className={`px-2.5 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer ${viewMode === 'cards' && manualPerPage !== 'auto' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}
+                    >
+                      {ar ? 'عرض مضغوط (10)' : 'Compact (10)'}
+                    </button>
+                    <button
+                      data-testid="display-table"
+                      onClick={() => setViewMode('table')}
+                      className={`px-2.5 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer ${viewMode === 'table' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}
+                    >
+                      {ar ? 'جدول' : 'Table'}
+                    </button>
+                    <span className="text-[11px] text-slate-500 ms-1">
+                      {ar ? `الترتيب: ${sortBy === 'due_desc' ? 'أعلى متبقي' : sortBy === 'smart' ? 'ذكي' : sortBy === 'checkin_asc' ? 'تاريخ الوصول' : sortBy === 'checkout_asc' ? 'تاريخ المغادرة' : sortBy === 'status' ? 'الحالة' : 'الأحدث إنشاءً'} — يُغيَّر من شريط الأدوات` : 'Sort is changed from the toolbar'}
+                    </span>
+                  </div>
+                </section>
               </div>
             )}
           </div>
@@ -697,6 +838,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   lang={lang}
                   currency={cur}
                   user={user}
+                  variant={cardVariant}
                   onOpenDetails={(bk) => setDetailsBookingId(bk.id)}
                   onStayAction={openStayAction}
                   onOpenPayment={(bk) => setPaymentBooking(bk)}

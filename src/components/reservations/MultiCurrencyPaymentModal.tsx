@@ -4,6 +4,7 @@ import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { guestDueOf } from '../../lib/guestDue';
 import { containerLabel, containersForCurrency, type ContainerOption } from '../../lib/containers';
+import { resolveCashContainer, methodAvailableForCurrency, CASH_CONTEXTS, type CashContext } from '../../lib/cashResolve';
 import { fmtMoney } from '../../i18n';
 import { MethodButtons, needsProof, METHOD_OPTIONS, type MethodChoice } from '../payments/MethodButtons';
 import { ProofCapture } from '../payments/ProofCapture';
@@ -114,15 +115,26 @@ interface MultiCurrencyPaymentModalProps {
   defaultAmount?: number;
   /** User has the payments.fx_override permission — only then is manual rate edit allowed. */
   canOverrideFx?: boolean;
+  /**
+   * Operation context (bookings UX track): the cash box a CASH payment
+   * belongs to — booking → CB-FD (الإقامة), buffet → CB-FB, laundry →
+   * CB-FD, tours → CB-TOURS. Cash never shows a container picker: the
+   * container is derived from (payment currency + this context box).
+   * Default BOOKING — every current caller pays a booking.
+   */
+  context?: CashContext;
   onClose: () => void;
   onSuccess: () => void;
 }
 
 export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps> = ({
-  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, defaultAmount, canOverrideFx = false, onClose, onSuccess
+  open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, defaultAmount, canOverrideFx = false, context = 'BOOKING', onClose, onSuccess
 }) => {
   const ar = lang === 'ar';
   const todayStr = new Date().toISOString().slice(0, 10);
+  /** The context box code + Arabic label for the read-only cash
+   *  destination line («يُسجَّل في: النقدية المشتركة — الإقامة»). */
+  const contextBoxCode = CASH_CONTEXTS[context].boxCode;
   /** First container a payment in `currency` may land in: a container
    *  in that SAME currency only — never a container in another
    *  currency (the server refuses those with 409). When none exists
@@ -133,20 +145,32 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     [containers, baseCurrency]
   );
 
+  /** Cash is never picked: the container is DERIVED from (payment
+   *  currency + context box) — see resolveCashContainer. The default
+   *  method is CASH, so the default part already lands in the right
+   *  pot without the receptionist ever seeing a container picker. */
+  const cashContainerFor = useCallback(
+    (currency: string) => resolveCashContainer(containers, currency, contextBoxCode),
+    [containers, contextBoxCode]
+  );
+
   /** Migration 023: a booking payment belongs to the FRONT-DESK box
    *  (CB-FD) — the shared cash pot's FD portion, not its primary
    *  (buffet) portion. The server derives the box from the container
    *  alone when no cashBoxId is sent, which lands shared-cash booking
-   *  payments in the buffet drawer, so the modal sends the FD box of
-   *  the chosen container explicitly. A container not linked to CB-FD
-   *  (e.g. the bank account) sends no cashBoxId and the server keeps
-   *  its primary box — bank money was never in the front-desk drawer. */
-  const fdBoxIdForContainer = useCallback(
+   *  payments in the buffet drawer, so the modal sends the context
+   *  box of the chosen container explicitly. A container not linked
+   *  to the context box (e.g. the bank account) sends no cashBoxId
+   *  and the server keeps its primary box — bank money was never in
+   *  the front-desk drawer. Generalised from CB-FD to the context box
+   *  (bookings UX track): for BOOKING the box IS CB-FD, exactly as
+   *  before. */
+  const contextBoxIdForContainer = useCallback(
     (containerId: number): number | undefined => {
       const c = containers.find((x) => x.id === containerId);
-      return c?.boxes?.find((b) => b.box_code === 'CB-FD')?.box_id;
+      return c?.boxes?.find((b) => b.box_code === contextBoxCode)?.box_id;
     },
-    [containers]
+    [containers, contextBoxCode]
   );
 
   const [parts, setParts] = useState<PaymentPart[]>([]);
@@ -175,13 +199,17 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     // unless the payment currency is the base currency.
     exchangeRate: currency === baseCurrency ? '1' : '',
     paymentMethod: 'CASH',
-    containerId: firstContainerFor(currency),
+    // Default method is CASH — its container is derived, never picked.
+    // When the currency has no cash container at all the id is 0 (not
+    // the first container of another kind — cash must never land in a
+    // bank container): the destination line says so and submit blocks.
+    containerId: cashContainerFor(currency)?.container.id ?? 0,
     paymentDate: todayStr,
     reference: '',
     notes: '',
     proofPhotoPath: '',
     manualRate: false
-  }), [firstContainerFor, todayStr, baseCurrency]);
+  }), [cashContainerFor, todayStr, baseCurrency]);
 
   /**
    * Fetch both legs for one part: payment currency -> base (accounting)
@@ -329,10 +357,14 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       setParts(prev => prev.map(p => {
         if (p.key !== key) return p;
         const next = { ...p, currency: cur, exchangeRate: cur === baseCurrency ? '1' : '', manualRate: false };
-        // The chosen container may be invalid in the new currency —
-        // re-pick the first container allowed for it.
-        const valid = containersForCurrency(containers, cur).some(c => c.id === p.containerId);
-        if (!valid) next.containerId = firstContainerFor(cur);
+        // Cash re-derives with the new currency; a non-cash method
+        // keeps its container when it is still valid in the currency.
+        if (p.paymentMethod === 'CASH') {
+          next.containerId = cashContainerFor(cur)?.container.id ?? 0;
+        } else {
+          const valid = containersForCurrency(containers, cur).some(c => c.id === p.containerId);
+          if (!valid) next.containerId = firstContainerFor(cur);
+        }
         return next;
       }));
       void fetchRate(key, cur, finCur);
@@ -353,18 +385,24 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   }, [containers]);
 
   /** Pick an app button for a part: set the method and pre-select the
-   *  first container of that app's kind in the part's currency. */
+   *  first container of that app's kind in the part's currency. Cash
+   *  is derived, never picked — tapping نقدي resolves its container
+   *  from (currency + context box). */
   const pickMethodForPart = useCallback((key: number, choice: MethodChoice) => {
     setParts((prev) => prev.map((p) => {
       if (p.key !== key) return p;
+      const next: PaymentPart = { ...p, paymentMethod: choice.method };
+      if (choice.method === 'CASH') {
+        next.containerId = cashContainerFor(p.currency)?.container.id ?? 0;
+        return next;
+      }
       const sameCurrency = containersForCurrency(containers, p.currency);
       const kindMatch = choice.containerKind ? sameCurrency.find((c) => c.kind === choice.containerKind) : undefined;
-      const next: PaymentPart = { ...p, paymentMethod: choice.method };
       if (kindMatch) next.containerId = kindMatch.id;
       else if (!sameCurrency.some((c) => c.id === p.containerId)) next.containerId = firstContainerFor(p.currency);
       return next;
     }));
-  }, [containers, firstContainerFor]);
+  }, [containers, firstContainerFor, cashContainerFor]);
 
   /** D6 needs for a part (reference / proof photo). */
   const partNeedsProof = useCallback((p: PaymentPart) => {
@@ -372,10 +410,20 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
     return needsProof(p.paymentMethod, c?.kind ?? null);
   }, [containers]);
 
-  /** App buttons the hotel's enabled-methods policy allows. */
-  const methodOptionsForPart = METHOD_OPTIONS
-    .filter((o) => enabledMethods.includes(o.method))
-    .map((o) => o.key);
+  /** App buttons the hotel's enabled-methods policy allows AND that
+   *  actually exist for this part: a method shows only when the hotel
+   *  has somewhere to put its money (an active container of the
+   *  method's kind in the part's currency) — a method with no
+   *  configured container is hidden, never invented. Cash is resolved
+   *  by the context (currency + box); CORPORATE_AR needs no container
+   *  (a receivable). GUEST_CREDIT never appears here (the caller
+   *  never offers it). */
+  const methodOptionsForPart = useCallback((p: PaymentPart) =>
+    METHOD_OPTIONS
+      .filter((o) => enabledMethods.includes(o.method))
+      .filter((o) => methodAvailableForCurrency(o.method, o.containerKind, containers, p.currency, contextBoxCode))
+      .map((o) => o.key),
+    [enabledMethods, containers, contextBoxCode]);
 
   /** Accounting rate for a part (payment currency -> base). Never 1 for
    *  different currencies: unknown means "no number yet", not 1. */
@@ -475,7 +523,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           guestId,
           staleRateConfirmed: anyFxProblem ? true : undefined,
           parts: parts.map(p => {
-            const fdBoxId = fdBoxIdForContainer(p.containerId);
+            const ctxBoxId = contextBoxIdForContainer(p.containerId);
             return {
               currency: p.currency,
               originalAmount: parseFloat(p.originalAmount) || 0,
@@ -483,9 +531,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
               paymentMethod: p.paymentMethod,
               containerId: p.containerId,
               // Booking → front-desk box (migration 023); omitted when
-              // the container is not linked to CB-FD (server falls back
-              // to the container's primary box).
-              ...(fdBoxId !== undefined ? { cashBoxId: fdBoxId } : {}),
+              // the container is not linked to the context box (server
+              // falls back to the container's primary box).
+              ...(ctxBoxId !== undefined ? { cashBoxId: ctxBoxId } : {}),
               paymentDate: p.paymentDate,
               reference: p.reference,
               notes: p.notes,
@@ -591,6 +639,9 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
             const info = fxInfo[p.key];
             const problem = partFxProblem(p);
             const rateReadOnly = p.currency === baseCurrency || !canOverrideFx;
+            // Cash destination, derived (currency + context box) — null
+            // when the method is not cash or no cash container exists.
+            const cashRes = p.paymentMethod === 'CASH' ? cashContainerFor(p.currency) : null;
             return (
               <div key={p.key} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
                 <div className="flex items-center justify-between">
@@ -683,24 +734,52 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     method WALLET, told apart by container kind. */}
                 <div>
                   <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'طريقة الدفع' : 'Method'}</label>
-                  <MethodButtons value={partChoice(p)} onPick={(c) => pickMethodForPart(p.key, c)} ar={ar} options={methodOptionsForPart} />
+                  <MethodButtons value={partChoice(p)} onPick={(c) => pickMethodForPart(p.key, c)} ar={ar} options={methodOptionsForPart(p)} />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
-                    <select value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
-                      {containersForCurrency(containers, p.currency).length === 0 && (
-                        <option value={0}>{ar ? `لا توجد حاوية بعملة ${p.currency}` : `No container in ${p.currency}`}</option>
+                  {p.paymentMethod === 'CASH' ? (
+                    // Cash never asks for a container (or a wallet): the
+                    // container is derived from (currency + context
+                    // box) and the destination is shown read-only.
+                    // When the container is linked to the context box
+                    // the context name is shown («الإقامة»); when it
+                    // falls back to the container's primary box (e.g.
+                    // USD cash lives only in CB-MAIN) the real box
+                    // name is shown instead — never a wrong box.
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'وجهة النقدي' : 'Cash destination'}</label>
+                      {cashRes ? (
+                        <div data-testid="cash-destination" className="py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                          {ar ? 'يُسجَّل في: ' : 'Recorded in: '}
+                          {ar ? cashRes.container.name_ar : cashRes.container.name_en}
+                          {' — '}
+                          {cashRes.linkedToContextBox
+                            ? (ar ? CASH_CONTEXTS[context].labelAr : CASH_CONTEXTS[context].labelEn)
+                            : (cashRes.box?.box_name_ar || cashRes.box?.box_code || '')}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 py-1.5">
+                          {ar ? `لا توجد حاوية نقدية بعملة ${p.currency} — أنشئ واحدة من صفحة الخزينة أولاً` : `No cash container in ${p.currency} — create one from the Cash page first`}
+                        </div>
                       )}
-                      {containersForCurrency(containers, p.currency).map(c => (
-                        <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-                      ))}
-                    </select>
-                    {containersForCurrency(containers, p.currency).length === 0 && (
-                      <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">{ar ? 'أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً — الدفع بهذه العملة يحتاج حاوية بنفس العملة.' : 'Create a container in this currency from the Cash page first — paying in this currency needs a same-currency container.'}</div>
-                    )}
-                  </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
+                      <select data-testid="container-picker" value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
+                        {containersForCurrency(containers, p.currency).length === 0 && (
+                          <option value={0}>{ar ? `لا توجد حاوية بعملة ${p.currency}` : `No container in ${p.currency}`}</option>
+                        )}
+                        {containersForCurrency(containers, p.currency).map(c => (
+                          <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
+                        ))}
+                      </select>
+                      {containersForCurrency(containers, p.currency).length === 0 && (
+                        <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">{ar ? 'أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً — الدفع بهذه العملة يحتاج حاوية بنفس العملة.' : 'Create a container in this currency from the Cash page first — paying in this currency needs a same-currency container.'}</div>
+                      )}
+                    </div>
+                  )}
                   <div>
                     <label className="text-[11px] font-medium text-slate-500 block mb-1">
                       {ar ? 'مرجع العملية' : 'Reference'}{partNeedsProof(p).reference ? ' *' : ''}
