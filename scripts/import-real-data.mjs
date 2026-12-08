@@ -16,7 +16,7 @@
  *     والموظفين/الرواتب/الحضور وأصناف البوفيه/المخزون — ويحافظ على الإعدادات
  *     والمستخدمين والأدوار ودليل الحسابات وهيكل الخزن والحاويات (رصيد صفر)
  *     والمستودعات ومصادر الحجز وخطط الأسعار والقنوات.
- *  5) يستورد الغرف (28) والأنواع (8) والموظفين (27: 14 نشط + 13 مغادر)
+ *  5) يستورد الغرف (28) والأنواع (8) والموظفين (29: 14 نشط + 15 مغادر)
  *     ورواتب ديسمبر 2026 (14 قيدًا + 6 سلف) وحضور 2026-12-08 وأصناف البوفيه (50).
  *  6) يتحقق بعد الاستيراد (الأعداد، مجموع المرتبات، سلامة المراجع) ويطبع تقريرًا.
  *
@@ -156,10 +156,10 @@ function validateData(d) {
     need(d.buildings.some((b) => b.code === r.building), `غرفة ${r.number}: مبنى مش معروف ${r.building}`);
   }
   const emps = (d.employees || []).filter((e) => e.import);
-  need(emps.length === 27, `الموظفين المستوردين: متوقع 27، لقيت ${emps.length}`);
+  need(emps.length === 29, `الموظفين المستوردين: متوقع 29، لقيت ${emps.length}`);
   need(emps.filter((e) => e.status === 'ACTIVE').length === 14, 'الموظفين النشطين مش 14');
-  need(emps.filter((e) => e.status === 'TERMINATED').length === 13, 'الموظفين المغادرين مش 13');
-  need(new Set(emps.map((e) => e.name)).size === 27, 'أسماء الموظفين المستوردين مش متفردة');
+  need(emps.filter((e) => e.status === 'TERMINATED').length === 15, 'الموظفين المغادرين مش 15');
+  need(new Set(emps.map((e) => e.name)).size === 29, 'أسماء الموظفين المستوردين مش متفردة');
   const entries = d.payroll?.entries || [];
   need(entries.length === 14, `قيود الرواتب: متوقع 14، لقيت ${entries.length}`);
   // لا أرقام مالية حرفية هنا أبدًا (الريبو عام) — التحقق نسبي ومتقاطع فقط:
@@ -200,6 +200,9 @@ const payrollBase = data.payroll.entries.reduce((s, x) => s + x.base, 0);
 const payrollNet = data.payroll.entries.reduce((s, x) => s + x.net, 0);
 const payrollAdv = data.payroll.entries.reduce((s, x) => s + x.advance, 0);
 const payrollDed = data.payroll.entries.reduce((s, x) => s + x.deduction, 0);
+// ملخص صفحة Vercel مقابل مجموع الصفوف: قد يتطابق (ديسمبر 2026 متسق) أو يختلف
+// (كما في القراءة الأولى) — الملاحظة والملاحظات مشروطة، لا تُطبع دائمًا.
+const summaryMismatch = data.payroll.pageSummary.base !== payrollBase || data.payroll.pageSummary.net !== payrollNet;
 
 // ---- 2) فتح قاعدة البيانات والتحقق منها (قراءة فقط في وضع الخطة) ----
 const dbPath = resolveDbPath();
@@ -251,9 +254,13 @@ console.log(`قاعدة البيانات: ${dbPath}`);
 console.log(`الفندق: ${prop.name_ar} (${prop.code}) — العملة: ${prop.currency}`);
 console.log(`الحالة الحالية: حجوزات ${before.bookings} | ضيوف ${before.guests} | غرف ${before.rooms} | موظفين ${before.employees} | أصناف بوفيه ${before.menuItems} | إجمالي الخزن ${before.cashBoxes}`);
 console.log(`هيتمسح: ${wipeTotal} صف من ${Object.keys(wipeCounts).length} جدول (كل المعاملات + الغرف والموظفين والبوفيه القدام)`);
-console.log(`هيستورد: غرف 28 (مبنيان) | أنواع غرف 8 | موظفين 27 (14 نشط + 13 مغادر) | رواتب ديسمبر 2026: أساسي ${payrollBase} / صافي ${payrollNet} | سلف 6 (${payrollAdv}) | حضور 2026-12-08: 5 | أصناف بوفيه 50 (30 مفعّل)`);
+console.log(`هيستورد: غرف 28 (مبنيان) | أنواع غرف 8 | موظفين 29 (14 نشط + 15 مغادر) | رواتب ديسمبر 2026: أساسي ${payrollBase} / صافي ${payrollNet} | سلف 6 (${payrollAdv}) | حضور 2026-12-08: 5 | أصناف بوفيه 50 (30 مفعّل)`);
 console.log('هيتحافظ عليه: الإعدادات، المستخدمين والأدوار، دليل الحسابات، هيكل الخزن والحاويات (رصيد صفر)، المستودعات، مصادر الحجز وخطط الأسعار والقنوات.');
-console.log(`ملحوظة: ملخص صفحة رواتب Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) مش مطابق لمجموع الصفوف (أساسي ${payrollBase} / صافي ${payrollNet}) — الاستيراد بياخد الصفوف، والملخص متسجل في ملاحظات دورة الرواتب.`);
+if (summaryMismatch) {
+  console.log(`ملحوظة: ملخص صفحة رواتب Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) مش مطابق لمجموع الصفوف (أساسي ${payrollBase} / صافي ${payrollNet}) — الاستيراد بياخد الصفوف، والملخص متسجل في ملاحظات دورة الرواتب.`);
+} else {
+  console.log(`ملحوظة: ملخص صفحة رواتب Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) مطابق لمجموع الصفوف.`);
+}
 
 if (!YES) {
   console.log('\nدي الخطة بس — مفيش حاجة اتغيرت.');
@@ -370,6 +377,8 @@ try {
   }
 
   // 5.د) سلف ديسمبر 2026
+  // ربط قيد الرواتب بالسلفة: موظف واحد قد تكون له عدة سلف (مثلًا 200+200) —
+  // نربط بأول سلفة له (قبلًا كان المفتاح الاسم+المبلغ، فكان يضيع عند تعدد السلف).
   const advIds = {};
   data.advances.forEach((a, idx) => {
     const voucher = `ADV-2026-${String(idx + 1).padStart(4, '0')}`;
@@ -377,11 +386,13 @@ try {
       INSERT INTO employee_advances (property_id, voucher_number, employee_id, amount, installments, installment_amount, installments_paid, remaining, reason, status, disbursed_at, requested_by, created_at)
       VALUES (?, ?, ?, ?, 1, ?, 0, ?, 'سلفة — مستورد من Vercel', 'DISBURSED', ?, ?, ?)
     `).run(prop.id, voucher, empIds[a.name], a.amount, a.amount, a.amount, a.date, adminUser.id, `${a.date} 09:00:00`);
-    advIds[`${a.name}|${a.amount}`] = Number(r.lastInsertRowid);
+    if (!(a.name in advIds)) advIds[a.name] = Number(r.lastInsertRowid);
   });
 
   // 5.هـ) دورة رواتب ديسمبر 2026 + القيود
-  const runNotes = `مستورد من kelany.vercel.app — قراءة 2026-12-08. ملخص صفحة Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) لا يطابق مجموع الصفوف (أساسي ${payrollBase} / صافي ${payrollNet}) — الأرقام هنا من الصفوف. لم تُصرف بعد (0 دفعة في Vercel).`;
+  const runNotes = summaryMismatch
+    ? `مستورد من kelany.vercel.app — قراءة 2026-12-08. ملخص صفحة Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) لا يطابق مجموع الصفوف (أساسي ${payrollBase} / صافي ${payrollNet}) — الأرقام هنا من الصفوف. لم تُصرف بعد (0 دفعة في Vercel).`
+    : `مستورد من kelany.vercel.app — قراءة 2026-12-08. ملخص صفحة Vercel (أساسي ${data.payroll.pageSummary.base} / صافي ${data.payroll.pageSummary.net}) مطابق لمجموع الصفوف. لم تُصرف بعد (0 دفعة في Vercel).`;
   const runRes = db2.prepare(`
     INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, employee_count, gross_total, net_total, notes, settings_snapshot, prepared_by)
     VALUES (?, '2026-12', 'PAY-2026-0001', 'DRAFT', 14, ?, ?, ?, '{}', ?)
@@ -394,7 +405,7 @@ try {
     if (hasGross) { cols.push('gross_salary'); vals.push(x.base); }
     if (hasPresentDays) { cols.push('present_days'); vals.push(0); }
     if (hasAdvanceInst) { cols.push('advance_installment'); vals.push(x.advance); }
-    if (hasAdvanceId) { cols.push('advance_id'); vals.push(x.advance > 0 ? advIds[`${x.name}|${x.advance}`] : null); }
+    if (hasAdvanceId) { cols.push('advance_id'); vals.push(x.advance > 0 ? (advIds[x.name] ?? null) : null); }
     const q = cols.map(() => '?').join(', ');
     db2.prepare(`INSERT INTO payroll_entries (${cols.join(', ')}) VALUES (${q})`).run(...vals);
   }
@@ -482,9 +493,9 @@ const checks = [
   ['الغرف', v.rooms, 28],
   ['أنواع الغرف', v.roomTypes, 8],
   ['المباني', v.buildings, 2],
-  ['الموظفون', v.employees, 27],
+  ['الموظفون', v.employees, 29],
   ['موظفون نشطون', v.activeEmp, 14],
-  ['موظفون مغادرون', v.termEmp, 13],
+  ['موظفون مغادرون', v.termEmp, 15],
   ['دورات الرواتب', v.payrollRuns, 1],
   ['قيود رواتب ديسمبر', v.payrollEntries, 14],
   ['أساسي الرواتب', paySums.b, payrollBase],
