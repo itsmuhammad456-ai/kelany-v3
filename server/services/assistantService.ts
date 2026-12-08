@@ -103,6 +103,12 @@ import {
   getFbTopSellersAnswer,
   type BuffetRich
 } from './buffetStockAssistantService.ts';
+import {
+  canSeeWhatsApp,
+  getWhatsAppDraftAnswer,
+  type WaDraftTemplate,
+  type WhatsAppRich
+} from './whatsappDraftsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -160,6 +166,12 @@ export type AssistantIntent =
   | 'fb_recipe_cost'
   | 'fb_staff_accounts'
   | 'fb_action'
+  | 'wa_welcome'
+  | 'wa_payment'
+  | 'wa_pre_arrival'
+  | 'wa_thankyou'
+  | 'wa_birthday'
+  | 'wa_foreign'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -175,7 +187,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -348,6 +360,8 @@ export interface DetectedIntent {
   channelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
   periodMonth?: string;
   systemRoute?: string;
+  /** wa_foreign only: which draft template to write in English. */
+  waTemplate?: WaDraftTemplate;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -358,6 +372,59 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const tokens = tokensOf(q);
   const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
   const hasToken = (...words: string[]) => words.some((w) => tokens.includes(normalizeArabic(w)));
+
+  // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
+  // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
+  // feature, not a money action — «اعمل» is in MONEY_ACTION_TOKENS,
+  // and «ابعت رسالة ترحيب» must draft, never refuse. Strong message
+  // words («رسالة»، «واتساب»، «ترحيب»…) route even with no guest
+  // named — the service then asks «لمين؟» with suggestions. Weak
+  // words («فكر»، «شكر»، «إنجليزي») need a guest/room context or a
+  // strong draft-type phrase, so a bare «شكرًا» to the assistant and
+  // «فكرني أدفع بكرة» fall through.
+  {
+    const strongMsgWord = has(
+      'رساله', 'رسالة', 'رسايل', 'واتساب', 'whatsapp', 'مسج', 'مسجات',
+      'ترحيب', 'تهنئه', 'تهنئة', 'عيد ميلاد', 'تذكير'
+    );
+    const weakMsgWord = has('فكر', 'فكّر', 'ذكر', 'ذكّر', 'شكر', 'انجليزي', 'إنجليزي', 'english');
+    const msgWord = strongMsgWord || weakMsgWord;
+    const roomMatch0 = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const bkMatch0 = rawQuestion.match(BK_RE);
+    const guestCtx =
+      has('ضيف', 'نزيل', 'عميل', 'غرفه', 'الغرفه') || !!roomMatch0 || !!bkMatch0;
+    const strongType = has(
+      'قبل الوصول', 'قبل ما يوصل', 'بعد المغادره', 'بعد المغادرة',
+      'عيد ميلاد', 'ترحيب', 'تهنئه', 'تهنئة'
+    );
+    // A weak draft word («فكر») with a money context («عليه فلوس»)
+    // names a debtor even with no «ضيف» word — «فكّر خالد اللي عليه
+    // فلوس». A self-reminder («فكرني أدفع بكرة») is not a guest
+    // draft: the «فكرني/ذكرني» token blocks the weak path (the strong
+    // path — «فكرني أبعت رسالة لخالد» — still routes).
+    const selfReminder = hasToken('فكرني', 'فكرينى', 'فكرنى', 'ذكرني', 'ذكرينى', 'ذكرنى');
+    const paymentCtx = has('عليه', 'عليها', 'فلوس', 'مستحق');
+    if (msgWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
+      const birthdayWord = has('عيد ميلاد');
+      const preArrivalWord = has('قبل الوصول', 'قبل ما يوصل', 'قبل وصول');
+      const thankWord = has('شكر', 'بعد المغادره', 'بعد المغادرة', 'غادر', 'مغادره', 'مغادرة');
+      const paymentWord = has('دفع', 'دفعه', 'دفعة', 'عليه', 'عليها', 'فلوس', 'مستحق', 'رصيد', 'تذكير');
+      const englishWord = has('انجليزي', 'إنجليزي', 'english');
+      let template: WaDraftTemplate = 'welcome';
+      if (birthdayWord) template = 'birthday';
+      else if (preArrivalWord) template = 'pre_arrival';
+      else if (thankWord) template = 'thankyou';
+      else if (paymentWord) template = 'payment';
+      const guestQuery = extractWaGuestName(rawQuestion);
+      const roomNumber = roomMatch0?.[1];
+      if (englishWord) return { intent: 'wa_foreign', waTemplate: template, guestQuery, roomNumber };
+      if (birthdayWord) return { intent: 'wa_birthday', guestQuery, roomNumber };
+      if (preArrivalWord) return { intent: 'wa_pre_arrival', guestQuery, roomNumber };
+      if (thankWord) return { intent: 'wa_thankyou', guestQuery, roomNumber };
+      if (paymentWord) return { intent: 'wa_payment', guestQuery, roomNumber };
+      return { intent: 'wa_welcome', guestQuery, roomNumber };
+    }
+  }
 
   // 0. Money action — a verb asking the assistant to DO something.
   // A question that starts with مين/من/متي/فين/كم/ايه asks ABOUT a past
@@ -1036,8 +1103,9 @@ function extractAmount(rawQuestion: string): number | null {
 /** Guest-name words left after removing CRM filler words. Short digit
     tokens (room numbers) are dropped — the room is carried in
     `roomNumber` instead; a long digit run (a phone number) is kept. */
-function extractGuestName(rawQuestion: string): string | undefined {
+function extractGuestName(rawQuestion: string, extraStop: string[] = []): string | undefined {
   const q = normalizeArabic(rawQuestion);
+  const extraStopSet = new Set(extraStop.map((w) => normalizeArabic(w)));
   const stop = new Set([
     'ضيف', 'الضيف', 'نزيل', 'النزيل', 'عميل', 'العميل', 'ده', 'دي', 'دا',
     'جه', 'جاي', 'كام', 'كم', 'مره', 'المره', 'مرات', 'المرات', 'زياره',
@@ -1048,7 +1116,8 @@ function extractGuestName(rawQuestion: string): string | undefined {
     'امتي', 'فين', 'دفع', 'دفعه', 'دفعة', 'رصيد', 'مستحق', 'فاتوره',
     'فاتورة', 'حجز', 'الحجز', 'غرفه', 'الغرفه', 'هل', 'سنه', 'سنة',
     'ايه', 'هو', 'هي', 'كان', 'كانت', 'فيه', 'لسه', 'موجود', 'بقي',
-    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?'
+    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?',
+    'فلوس', 'الدفع'
   ]);
   // tokensOf keeps the Arabic question mark (U+061F sits inside the
   // Arabic block) attached to the last word — strip it first, or
@@ -1057,11 +1126,34 @@ function extractGuestName(rawQuestion: string): string | undefined {
     .map((t) => t.replace(/[؟?]/g, ''))
     .filter((t) => t.length > 0)
     .filter((t) => {
-      if (stop.has(t)) return false;
+      // A stop word with a clitic prefix («لتذكير»، «بالدفع») is the
+      // same stop word. Only the stop CHECK strips the prefix — the
+      // token itself is kept, so a real name starting with ل/ب
+      // («ليلى»، «بدر») is never corrupted.
+      if (stop.has(t) || extraStopSet.has(t)) return false;
+      const stripped = t.replace(/^[لب]/, '');
+      if (stripped !== t && (stop.has(stripped) || extraStopSet.has(stripped))) return false;
       if (/^\d+$/.test(t) && t.length < 7) return false;
       return true;
     });
   return words.length > 0 ? words.join(' ') : undefined;
+}
+
+/** WhatsApp-draft name words: the draft verbs and type words must not
+ * pollute the guest-name query («ابعت رسالة ترحيب لخالد» → «خالد»). */
+const WA_STOP_WORDS = [
+  'رساله', 'الرساله', 'رسايل', 'واتساب', 'مسج', 'مسجات',
+  'ابعت', 'ابعتي', 'اعمل', 'اعملي', 'جهز', 'جهزي', 'فكر', 'فكّر', 'فكري',
+  'ذكر', 'ذكّر', 'تذكير', 'التذكير', 'ترحيب', 'الترحيب', 'تهنئه', 'التهنئه',
+  'تهنئة', 'شكر', 'الشكر', 'عيد', 'ميلاد', 'الميلاد', 'انجليزي', 'الانجليزي',
+  'بالانجليزي', 'إنجليزي', 'english', 'قبل', 'الوصول', 'وصول', 'بعد', 'المغادره', 'المغادرة',
+  'مغادره', 'غادر', 'لضيف', 'للضيف', 'ضيفه', 'الضيفه', 'للضيفه', 'لغرفه', 'للغرفه', 'بغرفه',
+  'اجنبي', 'الاجنبي', 'اجنبيه', 'الاجنبيه', 'في', 'فى',
+  'من', 'الي', 'إلى', 'على', 'عن', 'مع', 'يا', 'لو', 'سمحت', 'ممكن',
+];
+
+function extractWaGuestName(rawQuestion: string): string | undefined {
+  return extractGuestName(rawQuestion, WA_STOP_WORDS);
 }
 
 /** Guest-name words left after removing booking/balance filler words. */
@@ -2442,6 +2534,29 @@ export function answerQuestion(
         const r = getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'wa_welcome':
+      case 'wa_payment':
+      case 'wa_pre_arrival':
+      case 'wa_thankyou':
+      case 'wa_birthday':
+      case 'wa_foreign': {
+        // Drafts only — the assistant never sends a message. Same gate
+        // as guest CRM (guests.view); reception sees her own bookings.
+        if (!canSeeWhatsApp(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const template: WaDraftTemplate =
+          intent === 'wa_foreign'
+            ? detected.waTemplate || 'welcome'
+            : (intent.slice(3) as WaDraftTemplate);
+        const r = getWhatsAppDraftAnswer(db, user, {
+          template,
+          language: intent === 'wa_foreign' ? 'en' : 'ar',
+          guestQuery: detected.guestQuery,
+          roomNumber: detected.roomNumber,
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -3076,7 +3191,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
