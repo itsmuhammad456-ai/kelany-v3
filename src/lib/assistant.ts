@@ -9,7 +9,83 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | null;
+  rich?: AvailabilityRich | BriefingRich | null;
+}
+
+export interface BriefingStayItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  roomTypeNameAr: string;
+  balanceDue: number;
+  guestDue: number;
+  pendingCoveredDue: number;
+  currency: string;
+  vipLevel: string;
+}
+
+export interface BriefingCollectionRow {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  dueToday: number;
+  overdue: number;
+  totalDue: number;
+  pendingAmount: number;
+  daysLate: number;
+}
+
+export interface BriefingApprovalItem {
+  requestNumber: string;
+  typeLabel: string;
+  amount: number;
+  currency: string;
+  requesterName: string;
+  bookingNumber: string | null;
+  requestedAt: string;
+  ageDays: number;
+}
+
+/** One cohesive morning report (sections, counts, detail lists). */
+export interface BriefingRich {
+  kind: 'briefing';
+  date: string;
+  dateLabel: string;
+  dateKind: 'today' | 'tomorrow' | 'yesterday' | 'date';
+  baseCurrency: string;
+  arrivals: { count: number; done: number; items: BriefingStayItem[] } | null;
+  departures: { count: number; done: number; items: BriefingStayItem[] } | null;
+  occupancy: {
+    totalRooms: number;
+    occupiedRooms: number;
+    freeRooms: number;
+    maintenanceRooms: number;
+    occupancyPct: number;
+    freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
+  } | null;
+  collections: {
+    expectedToday: number;
+    collectedToday: number;
+    remaining: number;
+    overdueTotal: number;
+    overdueCount: number;
+    dueTodayCount: number;
+    followUpCount: number;
+    pendingAwaitingConfirmation: number;
+    unconvertedCurrencies: string[];
+    rows: BriefingCollectionRow[];
+    rowsTotal: number;
+  } | null;
+  approvals: { count: number; ownOnly: boolean; items: BriefingApprovalItem[] };
+  housekeeping: {
+    dirtyCount: number;
+    dirtyRooms: string[];
+    cleaningCount: number;
+    inspectedCount: number;
+    readyCount: number;
+  } | null;
 }
 
 export interface AvailabilityPlacedUnit {
