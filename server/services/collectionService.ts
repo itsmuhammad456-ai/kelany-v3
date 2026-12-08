@@ -185,6 +185,12 @@ export interface CollectionsResult {
       overdueRows — no reminder, no window count — but the manager still
       sees them (and the monitor's pendingAwaitingConfirmation). */
   pendingRows: CollectionRow[];
+  /** Every collection row BEFORE the receptionist remindable filter
+      (due-today rows that already showed once today are still due).
+      The daily briefing lists from here so its headline (monitor
+      expectedToday, computed over all rows) and its detail list can
+      never disagree. */
+  allRows: CollectionRow[];
   /** Trusted / pay-later bookings with a balance — manager follow-up only. */
   followUpRows: FollowUpRow[];
   monitor: {
@@ -566,6 +572,7 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
     rows: receptionRows,
     overdueRows,
     pendingRows,
+    allRows: rows,
     followUpRows,
     monitor: {
       expectedToday: roundMoney(expectedConv.total),
