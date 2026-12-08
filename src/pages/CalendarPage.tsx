@@ -39,6 +39,9 @@ interface CalStay {
   effectiveCheckInDate?: string; effectiveCheckOutDate?: string;
   suite_id?: number | null; suite_mode?: string;
   suite_name_ar?: string; suite_name_en?: string;
+  /** Guest flags (migration 049), from the calendar stays payload. */
+  is_blacklisted?: number | boolean; blacklist_reason?: string;
+  vip_level?: string; vip_reason?: string;
 }
 
 interface CalBlock {
@@ -288,6 +291,9 @@ export const CalendarPage: React.FC<{
 
   // Selection & interaction
   const [selectedStay, setSelectedStay] = useState<CalStay | null>(null);
+  // Two-step check-in confirm for blacklisted guests (migration 049):
+  // the first click arms the warning for THIS stay id; the second posts.
+  const [armedBlacklistStayId, setArmedBlacklistStayId] = useState<number | null>(null);
   const [swapSourceId, setSwapSourceId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -925,6 +931,20 @@ export const CalendarPage: React.FC<{
                 <span className="text-xs font-bold text-emerald-600">{fmtMoney(selectedStay.total_room_amount, cur)}</span>
               </div>
               <div className="text-sm mt-1 font-bold text-slate-900 dark:text-white">{ar ? selectedStay.full_name_ar || selectedStay.full_name : selectedStay.full_name}</div>
+              {/* Blacklist warning (migration 049): shown in the stay
+                  panel before check-in — a warning only; the check-in
+                  button below becomes a two-step confirm. */}
+              {selectedStay.is_blacklisted ? (
+                <div className="mt-2 p-2.5 rounded-lg bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-800 text-red-800 dark:text-red-200 text-xs font-semibold space-y-0.5">
+                  <div className="font-extrabold">⚠ {ar ? 'تحذير: هذا الضيف في القائمة السوداء' : 'Warning: this guest is blacklisted'}</div>
+                  <div>{ar ? 'السبب: ' : 'Reason: '}{selectedStay.blacklist_reason || (ar ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}</div>
+                </div>
+              ) : selectedStay.vip_level && selectedStay.vip_level !== 'STANDARD' ? (
+                <div className="mt-2 inline-block px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 text-xs font-extrabold">
+                  {selectedStay.vip_level === 'VIP' ? 'VIP' : ar ? 'ذهبي' : 'Gold'}
+                  {selectedStay.vip_reason ? ` — ${selectedStay.vip_reason}` : ''}
+                </div>
+              ) : null}
               <div className="text-xs text-slate-500 mt-1 flex flex-wrap gap-3">
                 <span>🛏 #{rooms.find(r => r.id === selectedStay.room_id)?.room_number} ({rooms.find(r => r.id === selectedStay.room_id)?.room_type_name_ar})</span>
                 <span>📅 {selectedStay.check_in_date} → {selectedStay.check_out_date}</span>
@@ -943,18 +963,26 @@ export const CalendarPage: React.FC<{
               {selectedStay.status === 'CONFIRMED' && (
                 <button
                   onClick={async () => {
+                    // Blacklist two-step (migration 049): the first click
+                    // only arms the warning; the second — labelled as
+                    // «رغم التحذير» — posts. Never a silent check-in.
+                    if (selectedStay.is_blacklisted && armedBlacklistStayId !== selectedStay.id) {
+                      setArmedBlacklistStayId(selectedStay.id);
+                      return;
+                    }
                     try {
                       await apiFetch(`/api/reservations/stays/${selectedStay.id}/check-in`, { method: 'POST', idempotent: true, body: '{}' });
                       setFeedback({ type: 'ok', text: ar ? 'تم تسجيل الوصول ✓' : 'Checked in ✓' });
+                      setArmedBlacklistStayId(null);
                       setSelectedStay(null);
                       load();
                     } catch (err: unknown) {
                       setFeedback({ type: 'err', text: (err as Error).message });
                     }
                   }}
-                  className="btn-xs btn-green flex items-center gap-1"
+                  className={`btn-xs flex items-center gap-1 ${selectedStay.is_blacklisted && armedBlacklistStayId === selectedStay.id ? 'bg-red-600 text-white' : 'btn-green'}`}
                 >
-                  <LogIn size={13} /> {ar ? 'تسجيل وصول' : 'Check-in'}
+                  <LogIn size={13} /> {selectedStay.is_blacklisted && armedBlacklistStayId === selectedStay.id ? (ar ? 'تأكيد تسجيل الوصول رغم التحذير' : 'Confirm check-in despite warning') : selectedStay.is_blacklisted ? (ar ? 'تسجيل وصول — تحذير: قائمة سوداء' : 'Check-in — warning: blacklisted') : (ar ? 'تسجيل وصول' : 'Check-in')}
                 </button>
               )}
               {selectedStay.status === 'CHECKED_IN' && (
