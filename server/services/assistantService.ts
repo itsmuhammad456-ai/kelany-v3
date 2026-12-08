@@ -31,14 +31,24 @@ import {
   fitGroup,
   formatDateAr,
   getDayAvailability,
+  getFreeRooms,
   groupMessageDraft,
   parseArabicDate,
   parseArabicRange,
   weekdayOfISO,
   AvailabilityError,
   type AlternativeDate,
-  type AvailabilityRich
+  type AvailabilityRich,
+  type FreeRoomItem
 } from './availabilityAssistantService.ts';
+import {
+  findSystemPage,
+  matchSystemPage,
+  matchSystemPageAny,
+  pageAllowed,
+  type SystemHelpRich,
+  type SystemPage
+} from './systemKnowledgeService.ts';
 import {
   getDailyBriefing,
   resolveBriefingDate,
@@ -109,6 +119,7 @@ export type AssistantIntent =
   | 'collections'
   | 'alerts'
   | 'guest_crm'
+  | 'system_help'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -117,7 +128,43 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  /** Open-chat context the client keeps and sends back next turn (v2). */
+  context?: AssistantContext | null;
+}
+
+/**
+ * Open-chat context (v2) — client-carried, never persisted server-side
+ * and never written to the database. The assistant keeps what the user
+ * already said (date, group size, room, last intent) so follow-ups like
+ * «خاليهم 70» or «واليوم اللي بعده؟» resolve without re-asking.
+ */
+export interface AssistantContext {
+  checkIn?: string;
+  checkOut?: string;
+  nights?: number;
+  guests?: number;
+  roomNumber?: string;
+  lastIntent?: string;
+}
+
+/** Human summary of the saved context, shown subtly in the panel header. */
+export function contextSummary(ctx: AssistantContext): string {
+  const parts: string[] = [];
+  if (ctx.checkIn) {
+    const d = ctx.checkIn.slice(8, 10);
+    parts.push(`يوم ${d} ${formatDateAr(ctx.checkIn).replace(/^\d+\s/, '')}`);
+  }
+  if (ctx.guests) parts.push(`جروب ${ctx.guests}`);
+  if (ctx.roomNumber) parts.push(`غرفة ${ctx.roomNumber}`);
+  return parts.join('، ');
+}
+
+/** First name from the user's full name (the assistant is Astro, a friend — it calls him by name). */
+function firstNameOf(user: AuthUser): string {
+  const full = (user.fullName || user.username || '').trim();
+  if (!full) return '';
+  return full.split(/\s+/)[0];
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -241,6 +288,8 @@ export interface DetectedIntent {
   guestQuery?: string;
   dateOffset?: number;
   guests?: number;
+  /** Route a «where/how» question names (system_help only); '__current__' = the page the user is on. */
+  systemRoute?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -344,6 +393,28 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     return { intent: 'hk_points_leader' };
   }
 
+  // 0c3. System help (v2) — «فين أعمل كذا؟» / «إيه اللي في صفحة
+  // كذا؟» / «الصفحة دي فيها إيه؟». Fires only on an explicit page word
+  // (صفحة/تبويب) or a where/how-to-do phrase (فين أعمل/إزاي أعمل…),
+  // and only when a real page matches — so data questions («فين غرفة
+  // 101؟» / «الخزنة فيها كام؟») still reach their own intents. Placed
+  // before availability (0d) so «صفحة الخزنة فين؟» navigates instead
+  // of answering with the cash total. The permission check happens in
+  // the handler (it knows the user); detection matches any page.
+  {
+    const pageWord = has('صفحة', 'تبويب', 'قسم');
+    const howToDo = has(
+      'فين اعمل', 'ازاي اعمل', 'كيف اعمل', 'فين الاقي', 'ازاي اضيف', 'ازاي اعدل',
+      'ازاي اغير', 'ازاي اسجل', 'فين اضيف', 'فين اسجل', 'ازاي افتح', 'فين افتح'
+    );
+    const thisPage = has('الصفحة دي', 'الصفحة دى');
+    if (pageWord || howToDo || thisPage) {
+      if (thisPage) return { intent: 'system_help', systemRoute: '__current__' };
+      const page = matchSystemPageAny(q);
+      if (page) return { intent: 'system_help', systemRoute: page.route };
+    }
+  }
+
   // 0d. Availability / group fit — before arrivals/occupancy (rules
   // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
   // are availability questions, not occupancy. Money-action
@@ -352,6 +423,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   {
     const roomAv = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
     const guests = extractGroupSize(rawQuestion);
+    // «خاليهم 70» with no open context — the size is known, the date
+    // is not: still a group question; the handler asks for the date.
+    // (With context, resolveFollowUp rewrites it before detection.)
+    const changeSize = q.match(/(?:خاليهم|خلهم|خليهم|غيرهم|بدلهم)\s*(?:ل|الى)?\s*(\d{1,4})/);
+    if (changeSize) return { intent: 'group_availability', guests: Number(changeSize[1]) };
     const isGroup = guests !== null || has('جروب', 'مجموعة', 'مجموعه', 'جروبات');
     const availWord = has('متاح', 'متاحه', 'متاحة', 'فاضي', 'فاضيه', 'فاضية', 'شاغر', 'شاغره', 'اتاحه', 'إتاحة', 'الاتاحه', 'الإتاحة', 'متوفر', 'متوفره', 'متوفرة');
     const dateHint = /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/\-]\s*\d{1,2}/.test(q) ||
@@ -584,6 +660,139 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   }
 
   return { intent: 'unknown' };
+}
+
+/** Arabic tens words → numbers (for «سبعين»-style follow-ups). */
+const ARABIC_NUM_WORDS: Record<string, number> = {
+  عشرين: 20,
+  ثلاثين: 30,
+  اربعين: 40,
+  خمسين: 50,
+  ستين: 60,
+  سبعين: 70,
+  ثمانين: 80,
+  تسعين: 90,
+  مئة: 100,
+  مائة: 100,
+  مائه: 100
+};
+
+/** A number written as digits or as an Arabic tens word. */
+function wordOrDigitsToNumber(s: string): number | null {
+  const d = toWesternDigits(s).match(/(\d{1,4})/);
+  if (d) return Number(d[1]);
+  for (const [w, n] of Object.entries(ARABIC_NUM_WORDS)) {
+    if (s.includes(w)) return n;
+  }
+  return null;
+}
+
+/** «اليوم اللي بعده» / «بكره» → +1; «قبله» / «امبارح» → −1; otherwise 0. (No \b — it never matches Arabic letters.) */
+function parseRelativeDayShift(q: string): number {
+  const n = normalizeArabic(q);
+  if (n.includes('بعده') || n.includes('بكره') || n.includes('بكرا') || n.includes('غدا') || n.includes('التالي') || n.includes('التاني')) return 1;
+  if (n.includes('قبله') || n.includes('امبارح') || n.includes('امس') || n.includes('البارح')) return -1;
+  return 0;
+}
+
+/**
+ * Multi-turn context resolution (v2).
+ *
+ * A follow-up is a question that only makes sense against the open chat
+ * context. This rewrites it into a complete question the normal detector
+ * can understand and returns the question to detect with — or null when
+ * the question is self-contained and needs no context.
+ *
+ * Rules (first match wins):
+ *  - «خاليهم 70» / «غيّرهم لـ70» / «بدل 50 بـ70» → group of 70 on the
+ *    context date (context guests are REPLACED, never added to).
+ *  - a bare number or tens word («50» / «سبعين») → group size, when a
+ *    date is open.
+ *  - «واليوم اللي بعده؟» / «وبكره؟» → same question shifted one day.
+ *  - «وزّعهم» / «وزّعهم لي» → distribute the open group on the open date.
+ *  - «طيب وغرفة 201؟» → room check on the open date.
+ *
+ * Every rewrite needs an open context with a date; without one it
+ * returns null and the caller answers honestly («في أي تاريخ؟» /
+ * «كام فرد؟»).
+ */
+export function resolveFollowUp(question: string, ctx: AssistantContext | null | undefined): string | null {
+  if (!ctx) return null;
+  const q = question.trim();
+  const norm = normalizeArabic(q);
+  const todayISO = formatDateISO();
+  const numPat = '\\d{1,4}|[٠-٩]+|عشرين|ثلاثين|اربعين|خمسين|ستين|سبعين|ثمانين|تسعين|مئة|مائة';
+
+  // 7. Date-only follow-up — «يوم 21؟» / «21؟» / «21 يونيو؟» while a
+  // group or a room is open: same group/room, new date. This is the
+  // only rule that does not need an open date (it SETS one) — e.g.
+  // «خاليهم 70» → «في أي تاريخ؟» → «يوم 20» completes the group.
+  if (ctx.guests || ctx.roomNumber) {
+    const dayOnly = norm.match(/^(?:و\s*)?(?:طيب\s*)?(?:يوم\s*)?(\d{1,2})\s*[؟?]?$/);
+    if (dayOnly) {
+      const d = Number(dayOnly[1]);
+      if (d >= 1 && d <= 31) {
+        if (ctx.guests) return `معاي ${ctx.guests} فرد يوم ${d}`;
+        if (ctx.roomNumber) return `غرفة ${ctx.roomNumber} متاحة يوم ${d}؟`;
+        return `متاح يوم ${d}؟`;
+      }
+    }
+    const dateOnlyFull =
+      norm.match(/^(?:و\s*)?(?:طيب\s*)?(?:يوم\s*)?\d{1,2}\s*(?:يناير|فبراير|مارس|ابريل|مايو|يونيو|يوليو|اغسطس|سبتمبر|اكتوبر|نوفمبر|ديسمبر)(?:\s*\d{4})?\s*[؟?]?$/) ||
+      norm.match(/^(?:و\s*)?(?:طيب\s*)?(?:يوم\s*)?\d{1,2}\s*[/\-]\s*\d{1,2}(?:\s*[/\-]\s*\d{4})?\s*[؟?]?$/);
+    if (dateOnlyFull) {
+      const parsed = parseArabicDate(q, todayISO);
+      if (parsed) {
+        if (ctx.guests) return `معاي ${ctx.guests} فرد يوم ${parsed.iso}`;
+        if (ctx.roomNumber) return `غرفة ${ctx.roomNumber} متاحة يوم ${parsed.iso}؟`;
+        return `متاح يوم ${parsed.iso}؟`;
+      }
+    }
+  }
+  if (!ctx.checkIn) return null;
+
+  // 1. Change the group size — «خاليهم 70» / «غيرهم لـ70» / «بدل 50 بـ70».
+  const change =
+    norm.match(new RegExp(`(?:خاليهم|خلهم|خليهم|غيرهم|بدلهم|خليها)\\s*(?:ل|الى|إلى)?\\s*(${numPat})`)) ||
+    norm.match(new RegExp(`(?:بدل|غير)\\s*\\d+\\s*(?:ب|بـ)?\\s*(${numPat})`));
+  if (change) {
+    const n = wordOrDigitsToNumber(change[1]);
+    if (n) return `معاي ${n} فرد يوم ${ctx.checkIn}`;
+  }
+  // 2. Bare number / tens word («50» / «سبعين») while a date is open
+  // and NO group size is open yet — i.e. the answer to «كام فرد؟».
+  // (When a size IS open, a bare number is a day — rule 7.)
+  if (!ctx.guests) {
+    const bare = norm.match(new RegExp(`^\\s*(${numPat})\\s*(?:فرد|شخص|نزيل|ضيف)?\\s*[؟?]?$`));
+    if (bare) {
+      const n = wordOrDigitsToNumber(bare[1]);
+      if (n) return `معاي ${n} فرد يوم ${ctx.checkIn}`;
+    }
+  }
+  // 3. Next / previous day — «واليوم اللي بعده؟» / «وبكره؟» / «وقبله؟».
+  const shifted = parseRelativeDayShift(q);
+  if (shifted !== 0) {
+    const next = addDaysISO(ctx.checkIn, shifted);
+    if (ctx.guests) return `معاي ${ctx.guests} فرد يوم ${next}`;
+    if (ctx.roomNumber) return `غرفة ${ctx.roomNumber} متاحة يوم ${next}؟`;
+    return `متاح يوم ${next}؟`;
+  }
+  // 4. «وزّعهم» — distribute the open group on the open date.
+  if (norm.includes('وزع') && ctx.guests) {
+    return `وزع ${ctx.guests} فرد يوم ${ctx.checkIn}`;
+  }
+  // 5. Room follow-up — «طيب وغرفة 201؟» / «وغرفة 201؟».
+  const roomMatch = norm.match(/غرفه\s*(\d{1,4})/);
+  if (roomMatch) {
+    return `غرفة ${roomMatch[1]} متاحة يوم ${ctx.checkIn}؟`;
+  }
+  // 6. Group size without a date — «جروب 50 فرد» / «50 فرد» while a
+  // date is open: same date, new size (replaces the old one).
+  const gs = extractGroupSize(q);
+  if (gs !== null && !parseArabicDate(q, todayISO) && !parseArabicRange(q, todayISO)) {
+    return `معاي ${gs} فرد يوم ${ctx.checkIn}`;
+  }
+  return null;
 }
 
 /** First number in the question (Arabic or Western digits, commas allowed). */
@@ -1715,8 +1924,18 @@ function traceJournals(db: DatabaseSync, propertyId: number, journalNumber?: str
 
 const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «حصلنا كام النهاردة؟» — «كسبنا كام الشهر ده؟»';
 
-export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: string): AssistantAnswer {
-  const detected = detectIntent(rawQuestion);
+export function answerQuestion(
+  db: DatabaseSync,
+  user: AuthUser,
+  rawQuestion: string,
+  ctx?: AssistantContext | null,
+  currentPage?: string
+): AssistantAnswer {
+  // Multi-turn context (v2): a follow-up is rewritten into a complete
+  // question first («خاليهم 70» → «معاي 70 فرد يوم 2027-06-20»), so
+  // the detector below never sees a fragment.
+  const question = resolveFollowUp(rawQuestion, ctx) ?? rawQuestion;
+  const detected = detectIntent(question);
   const intent = detected.intent;
   const pid = user.propertyId;
   const today = formatDateISO();
@@ -1892,34 +2111,47 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         const src = [`الإتاحة • ${today}`];
         // Resolve the date(s) the user means — the resolved date is
         // always shown in the answer, so a wrong guess is visible.
+        // `question` is already the context-resolved question; a
+        // dateless question with an open context date falls back to it.
         let checkIn: string;
         let checkOut: string;
         let dateNote = '';
-        const range = parseArabicRange(rawQuestion, today);
+        const range = parseArabicRange(question, today);
         if (range) {
           [checkIn, checkOut] = range;
         } else {
-          const parsed = parseArabicDate(rawQuestion, today);
+          const parsed = parseArabicDate(question, today);
           if (!parsed) {
-            return {
-              intent,
-              answer: 'في أي تاريخ؟ قولي اليوم — مثلًا «يوم 20» أو «20 ديسمبر» أو «بكرة» — وأنا أقولك المتاح. ولو جروب، قولي عدد الأفراد — مثلًا «جروب 50 فرد يوم 20».',
-              sources: src,
-              refused: false
-            };
+            if (ctx?.checkIn) {
+              checkIn = ctx.checkIn;
+              checkOut = ctx.checkOut || addDaysISO(checkIn, extractNights(question) || ctx.nights || 1);
+            } else {
+              // Keep what we already know (e.g. «خاليهم 70» with no
+              // date yet) so the next turn («يوم 20») can complete it.
+              const knownGuests = detected.guests ?? extractGroupSize(question) ?? ctx?.guests;
+              return {
+                intent,
+                answer: 'في أي تاريخ؟ قولي اليوم — مثلًا «يوم 20» أو «20 ديسمبر» أو «بكرة» — وأنا أقولك المتاح. ولو جروب، قولي عدد الأفراد — مثلًا «جروب 50 فرد يوم 20».',
+                sources: src,
+                refused: false,
+                context: knownGuests ? { guests: knownGuests, lastIntent: intent } : null
+              };
+            }
+          } else {
+            if (parsed.note === 'past') {
+              return {
+                intent,
+                answer: `التاريخ ${formatDateAr(parsed.iso)} مضى بالفعل — قولي تاريخًا قادمًا.`,
+                sources: src,
+                refused: false,
+                context: ctx ?? null
+              };
+            }
+            checkIn = parsed.iso;
+            if (parsed.note === 'next-month') dateNote = ' (التاريخ ده عدى الشهر ده — فحسبت الشهر الجاي)';
+            if (parsed.note === 'next-year') dateNote = ' (التاريخ ده عدى السنة دي — فحسبت السنة الجاية)';
+            checkOut = addDaysISO(checkIn, extractNights(question) || ctx?.nights || 1);
           }
-          if (parsed.note === 'past') {
-            return {
-              intent,
-              answer: `التاريخ ${formatDateAr(parsed.iso)} مضى بالفعل — قولي تاريخًا قادمًا.`,
-              sources: src,
-              refused: false
-            };
-          }
-          checkIn = parsed.iso;
-          if (parsed.note === 'next-month') dateNote = ' (التاريخ ده عدى الشهر ده — فحسبت الشهر الجاي)';
-          if (parsed.note === 'next-year') dateNote = ' (التاريخ ده عدى السنة دي — فحسبت السنة الجاية)';
-          checkOut = addDaysISO(checkIn, extractNights(rawQuestion));
         }
         const nights = Math.max(
           1,
@@ -1931,17 +2163,43 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         const wd = weekdayOfISO(checkIn);
         if (wd === 5 || wd === 6) hints.push('يوم جمعة/سبت — عطلة نهاية الأسبوع، والطلب عادة أعلى.');
         const hintText = () => (hints.length > 0 ? ` ${hints.join(' ')}` : '');
+        /** Compact free-rooms list, grouped by type — the rooms list
+         * leads every availability answer (v2). Same rooms and rates
+         * as the endpoint/distribution (collectUnits). */
+        const roomsListText = (
+          freeRooms: FreeRoomItem[],
+          suitesWhole: Array<{ name: string; available: boolean }>,
+          currency: string
+        ): string => {
+          if (freeRooms.length === 0) return '';
+          const byType = new Map<string, FreeRoomItem[]>();
+          for (const r of freeRooms) {
+            const arr = byType.get(r.typeName) || [];
+            arr.push(r);
+            byType.set(r.typeName, arr);
+          }
+          const parts = [...byType.values()].map((rooms) => {
+            const from = Math.min(...rooms.map((r) => r.nightlyRate));
+            const nums = rooms.map((r) => r.roomNumber).join('، ');
+            return `${rooms[0].typeName} (${rooms.length}): ${nums} — من ${fmtMoney(from, currency)} الليلة`;
+          });
+          const whole = suitesWhole.filter((s) => s.available);
+          if (whole.length > 0) parts.push(`الأجنحة المركبة كاملة: ${whole.map((s) => s.name).join('، ')}`);
+          return ` الغرف الفاضية (${freeRooms.length}): ${parts.join('؛ ')}.`;
+        };
 
         // One specific room: «غرفة 103 فاضية يوم 20؟»
         if (intent === 'availability' && detected.roomNumber) {
           try {
             const rc = checkRoomAvailability(db, pid, detected.roomNumber, checkIn, checkOut);
+            const roomCtx: AssistantContext = { checkIn, checkOut, nights, roomNumber: detected.roomNumber, lastIntent: 'availability' };
             if (rc.free) {
               return {
                 intent,
                 answer: `غرفة ${rc.roomNumber} متاحة من ${dateLabel} إلى ${formatDateAr(checkOut)} (${nightsLabel}).${dateNote}`,
                 sources: src,
-                refused: false
+                refused: false,
+                context: roomCtx
               };
             }
             const why =
@@ -1957,6 +2215,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
               answer: `غرفة ${rc.roomNumber} غير متاحة من ${dateLabel} إلى ${formatDateAr(checkOut)} — ${why}.${dateNote}${altText}`,
               sources: src,
               refused: false,
+              context: roomCtx,
               rich: {
                 kind: 'availability',
                 checkIn,
@@ -1968,6 +2227,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
                 occupancyPct: 0,
                 freeByType: [],
                 suitesWhole: [],
+                freeRooms: [],
                 currency: getBaseCurrency(db, pid),
                 alternatives: alts,
                 cheapestShift: null,
@@ -1977,22 +2237,23 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
             };
           } catch (e) {
             if (e instanceof AvailabilityError) {
-              return { intent, answer: e.message, sources: src, refused: false };
+              return { intent, answer: e.message, sources: src, refused: false, context: ctx ?? null };
             }
             throw e;
           }
         }
 
-        // A group: «جروب 50 فرد يوم 20 متاح؟» — distribute, price,
-        // and always suggest alternatives when it does not fit.
+        // A group: «جروب 50 فرد يوم 20 متاح؟» — rooms list first, then
+        // the distribution, and the verdict first when it does not fit.
         if (intent === 'group_availability') {
-          const guests = detected.guests ?? extractGroupSize(rawQuestion);
+          const guests = detected.guests ?? extractGroupSize(question) ?? ctx?.guests;
           if (!guests) {
             return {
               intent,
               answer: `تمام — الجروب كام فرد؟ قولي العدد — مثلًا «جروب 50 فرد ${dateLabel}».`,
               sources: src,
-              refused: false
+              refused: false,
+              context: { checkIn, checkOut, nights, lastIntent: 'group_availability' }
             };
           }
           const fit = fitGroup(db, pid, guests, checkIn, checkOut);
@@ -2001,6 +2262,8 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           const distText = fit.placed
             .map((p) => `${p.label} (${p.typeName}${p.floorName ? `، ${p.floorName}` : ''} — ${p.guests} ${p.guests === 1 ? 'فرد' : 'أفراد'}، سعة ${p.capacity})`)
             .join('، ');
+          const roomsText = roomsListText(fit.freeRooms, day.suitesWhole, fit.currency);
+          const groupCtx: AssistantContext = { checkIn, checkOut, nights, guests, lastIntent: 'group_availability' };
           const perPerson = guests > 0 ? roundMoney(fit.totalPrice / guests) : 0;
           let alternatives: AlternativeDate[] = [];
           let cheapestShift: AvailabilityRich['cheapestShift'] = null;
@@ -2036,6 +2299,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
             occupancyPct: day.occupancyPct,
             freeByType: day.freeByType,
             suitesWhole: day.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
+            freeRooms: fit.freeRooms,
             guests,
             distribution: fit.placed,
             unplaced: fit.unplaced,
@@ -2052,9 +2316,10 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
               : '';
             return {
               intent,
-              answer: `جروب ${guests} فرد يوم ${dateLabel} يناسب ✓ — التوزيع (${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'}): ${distText}. الإجمالي التقديري ${fmtMoney(fit.totalPrice, fit.currency)} لـ${nightsLabel} (حوالي ${fmtMoney(perPerson, fit.currency)} للفرد في الليلة — بدون ضريبة، تُضاف فقط عند الطلب).${dateNote}${shiftText}${hintText()}`,
+              answer: `جروب ${guests} فرد يوم ${dateLabel} يناسب ✓.${roomsText} التوزيع (${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'}): ${distText}. الإجمالي التقديري ${fmtMoney(fit.totalPrice, fit.currency)} لـ${nightsLabel} (حوالي ${fmtMoney(perPerson, fit.currency)} للفرد في الليلة — بدون ضريبة، تُضاف فقط عند الطلب).${dateNote}${shiftText}${hintText()}`,
               sources: src,
               refused: false,
+              context: groupCtx,
               rich
             };
           }
@@ -2063,18 +2328,35 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
             alternatives.length > 0
               ? ` أقرب التواريخ التي يناسبها الجروب كاملًا: ${alternatives.map((a) => `${a.dateLabel} (${fmtMoney(a.totalPrice, fit.currency)}، ${a.roomsCount} غرف)`).join('، ')}.`
               : '';
+          // The recommendation names the cheapest fitting alternative
+          // (findAlternativeDates returns cheapest first) — a reason,
+          // not just a list. When no nearby date fits at all, say so
+          // plainly instead of leaving the user guessing.
+          const name = firstNameOf(user);
+          const recText =
+            alternatives.length > 0
+              ? ` ${name ? `يا ${name}، ` : ''}أنصحك بـ ${alternatives[0].dateLabel} — أرخص تاريخ قريب يناسب الجروب كاملًا (${fmtMoney(alternatives[0].totalPrice, fit.currency)}، ${alternatives[0].roomsCount} غرف).`
+              : '';
+          const noAltText =
+            alternatives.length === 0
+              ? ` ولا يوجد تاريخ قريب (خلال أسبوعين) يناسب الجروب كاملًا — في هذا التاريخ أقصى ما يمكن توزيعه هو ${placedCount} فردًا.`
+              : '';
           return {
             intent,
-            answer: `جروب ${guests} فرد يوم ${dateLabel} لا يناسب كاملًا — يناسب ${placedCount} ${placedCount === 1 ? 'فرد' : 'فردًا'} في ${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'} (${distText})، ويتبقى ${fit.unplaced} ${fit.unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة.${dateNote}${altText}${hintText()} مسودة رسالة للجروب جاهزة بالأسفل — راجعها قبل الإرسال.`,
+            answer: `مش هينفع كده — جروب ${guests} فرد يوم ${dateLabel} لا يناسب كاملًا: يناسب ${placedCount} ${placedCount === 1 ? 'فرد' : 'فردًا'} فقط في ${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'}، ويتبقى ${fit.unplaced} ${fit.unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة.${roomsText} التوزيع المتاح: ${distText}.${dateNote}${altText}${recText}${noAltText}${hintText()} مسودة رسالة للجروب جاهزة بالأسفل — راجعها قبل الإرسال.`,
             sources: src,
             refused: false,
+            context: groupCtx,
             rich
           };
         }
 
-        // Plain day availability: «هل متاح يوم 20؟»
+        // Plain day availability: «هل متاح يوم 20؟» — the rooms list
+        // leads (v2), from the same source as the endpoint.
         const day = getDayAvailability(db, pid, checkIn, checkOut);
         if (day.occupancyPct >= 80) hints.push(`الإشغال مرتفع (${fmtPct(day.occupancyPct)}) — يُفضل تأكيد الحجز مبكرًا.`);
+        const freeRooms = getFreeRooms(db, pid, checkIn, checkOut);
+        const dayCtx: AssistantContext = { checkIn, checkOut, nights, lastIntent: 'availability' };
         const rich: AvailabilityRich = {
           kind: 'availability',
           checkIn,
@@ -2086,6 +2368,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           occupancyPct: day.occupancyPct,
           freeByType: day.freeByType,
           suitesWhole: day.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
+          freeRooms,
           currency: day.currency,
           alternatives: [],
           cheapestShift: null,
@@ -2093,22 +2376,21 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           hints
         };
         if (day.freeCount > 0) {
-          const byTypeText = day.freeByType.map((t) => `${t.typeName} ${t.count} (من ${fmtMoney(t.nightlyFrom, day.currency)})`).join('، ');
+          // roomsListText already names the available whole suites;
+          // only the blocked ones need a separate mention.
+          const blockedSuites = day.suitesWhole.filter((s) => !s.available);
           const suiteText =
-            day.suitesWhole.length > 0
-              ? ` ${day.suitesWhole
-                  .map((s) =>
-                    s.available
-                      ? `${s.name} متاح كاملًا`
-                      : `${s.name} غير متاح كاملًا${s.blockedRooms.length > 0 ? ` (محجوزة: غرفة ${s.blockedRooms.join('، ')})` : ''}`
-                  )
+            blockedSuites.length > 0
+              ? ` ${blockedSuites
+                  .map((s) => `${s.name} غير متاح كاملًا${s.blockedRooms.length > 0 ? ` (محجوزة: غرفة ${s.blockedRooms.join('، ')})` : ''}`)
                   .join('، ')}.`
               : '';
           return {
             intent,
-            answer: `يوم ${dateLabel} متاح ✓ — ${day.freeCount} غرفة فاضية من أصل ${day.totalRooms}: ${byTypeText}.${suiteText}${dateNote}${hintText()}`,
+            answer: `يوم ${dateLabel} متاح ✓ — ${day.freeCount} غرفة فاضية من أصل ${day.totalRooms}.${roomsListText(freeRooms, day.suitesWhole, day.currency)}${suiteText}${dateNote}${hintText()}`,
             sources: src,
             refused: false,
+            context: dayCtx,
             rich
           };
         }
@@ -2119,6 +2401,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           answer: `يوم ${dateLabel} غير متاح — مفيش غرف فاضية (الإشغال ${fmtPct(day.occupancyPct)}).${dateNote}${altText}${hintText()}`,
           sources: src,
           refused: false,
+          context: dayCtx,
           rich: { ...rich, alternatives }
         };
       }
@@ -2448,20 +2731,90 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         };
       }
       case 'greeting': {
+        const name = firstNameOf(user);
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».`,
           sources: [],
-          refused: false
+          refused: false,
+          context: ctx ?? null
+        };
+      }
+      case 'system_help': {
+        const route = detected.systemRoute;
+        const name = firstNameOf(user);
+        if (route === '__current__') {
+          const page = currentPage ? findSystemPage(currentPage) : undefined;
+          if (!page) {
+            return {
+              intent,
+              answer: `${name ? `يا ${name}، ` : ''}أنت واقف دلوقتي على صفحة مش متسجلة عندي — قولي اسم الصفحة اللي بتسأل عنها وأنا أقولك مكانها.`,
+              sources: [],
+              refused: false,
+              context: ctx ?? null
+            };
+          }
+          const rich: SystemHelpRich = {
+            kind: 'system_help',
+            route: page.route,
+            title: page.titleAr,
+            what: page.what,
+            tabs: page.tabs,
+            isCurrentPage: true,
+            canOpen: pageAllowed(page, user.permissions)
+          };
+          return {
+            intent,
+            answer: `أنت دلوقتي في صفحة «${page.titleAr}» — ${page.what}${page.tabs.length > 0 ? ` تبويباتها: ${page.tabs.join('، ')}.` : ''}`,
+            sources: [],
+            refused: false,
+            context: ctx ?? null,
+            rich
+          };
+        }
+        const page = route ? findSystemPage(route) : undefined;
+        if (!page) {
+          return {
+            intent,
+            answer: `${name ? `يا ${name}، ` : ''}مش لاقي الصفحة دي في السيستم — قولي اسمها تاني أو اسألني «إيه الصفحات اللي عندنا؟» وأنا أعددها لك.`,
+            sources: [],
+            refused: false,
+            context: ctx ?? null
+          };
+        }
+        const canOpen = pageAllowed(page, user.permissions);
+        const rich: SystemHelpRich = {
+          kind: 'system_help',
+          route: page.route,
+          title: page.titleAr,
+          what: page.what,
+          tabs: page.tabs,
+          isCurrentPage: currentPage === page.route,
+          canOpen
+        };
+        return {
+          intent,
+          answer: canOpen
+            ? `صفحة «${page.titleAr}» — ${page.what}${page.tabs.length > 0 ? ` تبويباتها: ${page.tabs.join('، ')}.` : ''} اضغط على الزر بالأسفل وأنا أفتحهالك.`
+            : `${name ? `يا ${name}، ` : ''}صفحة «${page.titleAr}» موجودة في السيستم — ${page.what} بس للأسف مش من صلاحياتك تفتحها؛ لو محتاجها فعلًا، كلّم المدير يضيفها لدورك.`,
+          sources: [],
+          refused: false,
+          context: ctx ?? null,
+          rich
         };
       }
       case 'unknown': {
+        const name = firstNameOf(user);
+        const hint = ctx?.checkIn
+          ? ` إحنا بنتكلم عن ${contextSummary(ctx)} — لو قصدك تكمل على نفس الموضوع، قولي مثلًا «خاليهم 70» أو «واليوم اللي بعده؟».`
+          : '';
         return {
           intent,
-          answer: `لا أعرف الإجابة من بيانات النظام. ${EXAMPLE_QUESTIONS}`,
+          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${EXAMPLE_QUESTIONS}${hint}`,
           sources: [],
-          refused: false
+          refused: false,
+          context: ctx ?? null
         };
       }
       case 'arrivals':
@@ -2896,11 +3249,13 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         return { intent, answer: `ملخص الصباح (${today}): ` + parts.join(' '), sources, refused: false };
       }
       default: {
+        const name = firstNameOf(user);
         return {
           intent: 'unknown',
-          answer: `لا أعرف الإجابة من بيانات النظام. ${EXAMPLE_QUESTIONS}`,
+          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${EXAMPLE_QUESTIONS}`,
           sources: [],
-          refused: false
+          refused: false,
+          context: ctx ?? null
         };
       }
     }

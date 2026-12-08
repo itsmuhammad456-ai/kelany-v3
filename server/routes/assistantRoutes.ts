@@ -6,16 +6,35 @@ import {
   getAnomalyFlags,
   getLateToday,
   getMyPending,
+  type AssistantContext,
   type AssistantIntent
 } from '../services/assistantService.ts';
+import { findSystemPage } from '../services/systemKnowledgeService.ts';
 
 export const assistantRouter = Router();
 
 const MAX_QUESTION_CHARS = 500;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ROOM_RE = /^\d{1,4}$/;
+
+/** Validate client-carried chat context (v2): wrong shapes are dropped, never trusted blindly. */
+function validContext(v: unknown): AssistantContext | null {
+  if (!v || typeof v !== 'object') return null;
+  const c = v as Record<string, unknown>;
+  const out: AssistantContext = {};
+  if (typeof c.checkIn === 'string' && ISO_DATE_RE.test(c.checkIn)) out.checkIn = c.checkIn;
+  if (typeof c.checkOut === 'string' && ISO_DATE_RE.test(c.checkOut)) out.checkOut = c.checkOut;
+  if (typeof c.nights === 'number' && Number.isFinite(c.nights) && c.nights >= 1 && c.nights <= 30) out.nights = Math.floor(c.nights);
+  if (typeof c.guests === 'number' && Number.isFinite(c.guests) && c.guests >= 1 && c.guests <= 500) out.guests = Math.floor(c.guests);
+  if (typeof c.roomNumber === 'string' && ROOM_RE.test(c.roomNumber)) out.roomNumber = c.roomNumber;
+  if (typeof c.lastIntent === 'string' && c.lastIntent.length <= 40) out.lastIntent = c.lastIntent;
+  return out;
+}
 
 function askResponse(
   res: Response,
-  result: { intent: AssistantIntent; answer: string; sources: string[]; refused: boolean; rich?: unknown }
+  result: { intent: AssistantIntent; answer: string; sources: string[]; refused: boolean; rich?: unknown; context?: AssistantContext | null },
+  incomingContext?: AssistantContext | null
 ): void {
   res.json({
     ok: true,
@@ -24,6 +43,9 @@ function askResponse(
     sources: result.sources,
     refused: result.refused,
     rich: result.rich ?? null,
+    // The server's context when present, otherwise the incoming one
+    // (so a refusal does not wipe the open chat).
+    context: result.context ?? incomingContext ?? null,
     at: new Date().toISOString()
   });
 }
@@ -38,8 +60,15 @@ assistantRouter.post('/assistant/ask', requireAuth, (req: AuthedRequest, res) =>
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السؤال فارغ' });
     return;
   }
-  const result = answerQuestion(getDb(), req.user!, question);
-  askResponse(res, result);
+  // Current page the user is standing on (v2 system knowledge:
+  // «الصفحة دي فيها إيه؟») — unknown values are ignored.
+  const currentPage =
+    typeof req.body?.currentPage === 'string' && findSystemPage(req.body.currentPage)
+      ? req.body.currentPage
+      : undefined;
+  const incoming = validContext(req.body?.context);
+  const result = answerQuestion(getDb(), req.user!, question, incoming, currentPage);
+  askResponse(res, result, incoming);
 });
 
 // GET /api/assistant/my-pending — the caller's own pending approval

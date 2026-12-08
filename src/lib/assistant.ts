@@ -1,5 +1,25 @@
 import { apiFetch } from './api';
 
+export interface SystemHelpRich {
+  kind: 'system_help';
+  route: string;
+  title: string;
+  what: string;
+  tabs: string[];
+  isCurrentPage: boolean;
+  canOpen: boolean;
+}
+
+/** Open-chat context (v2) — the client keeps it and sends it back each turn. */
+export interface AssistantContext {
+  checkIn?: string;
+  checkOut?: string;
+  nights?: number;
+  guests?: number;
+  roomNumber?: string;
+  lastIntent?: string;
+}
+
 /** Frozen contract — see ~/workspace/ai-assistant/plan.md. Read-only, Phase 1. */
 export interface AskAssistantResponse {
   ok: boolean;
@@ -9,7 +29,9 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  /** Open-chat context the server returned (send it back next turn). */
+  context?: AssistantContext | null;
 }
 
 export interface BriefingStayItem {
@@ -177,6 +199,8 @@ export interface AvailabilityRich {
   occupancyPct: number;
   freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
   suitesWhole: Array<{ name: string; available: boolean }>;
+  /** Individual free rooms (number, type, floor, capacity, nightly rate) — the rooms list, first in every answer. */
+  freeRooms: Array<{ roomId: number; roomNumber: string; typeName: string; floorName: string; capacity: number; nightlyRate: number }>;
   guests?: number;
   distribution?: AvailabilityPlacedUnit[];
   unplaced?: number;
@@ -363,10 +387,14 @@ export interface HousekeepingRich {
  * live system data only; it never invents numbers and refuses money
  * actions / out-of-permission questions with `refused: true`.
  */
-export async function askAssistant(question: string): Promise<AskAssistantResponse> {
+export async function askAssistant(
+  question: string,
+  context?: AssistantContext | null,
+  currentPage?: string
+): Promise<AskAssistantResponse> {
   return apiFetch<AskAssistantResponse>('/api/assistant/ask', {
     method: 'POST',
-    body: JSON.stringify({ question: question.trim().slice(0, 500) })
+    body: JSON.stringify({ question: question.trim().slice(0, 500), context: context ?? null, currentPage })
   });
 }
 

@@ -211,6 +211,28 @@ export interface ScanResponse {
   duplicateGuest: { id: number; guest_code: string; full_name_ar: string; full_name?: string; id_number: string } | null;
 }
 
+/** Focus-field re-read response (focus track, 2026-12-08): the server
+ * returns ONLY the target field — the confirmed sibling is never
+ * re-read and can never be overwritten. The value is always
+ * needsReview (a proposal the user still confirms in the modal). */
+export interface FocusFieldResponse {
+  documentId: number;
+  field: 'fullNameAr' | 'idNumber' | 'husbandName';
+  value: string;
+  confidence: number;
+  lowConfidence: boolean;
+  verified: false;
+  source: string;
+  needsReview: boolean;
+  engineAgreement: 'agree' | 'disagree' | 'single';
+  zoneSource: 'drawn' | 'template' | 'none';
+  zoneUsed: { x: number; y: number; width: number; height: number } | null;
+  variantsTried: string[];
+  winnerVariant: string | null;
+  warnings: string[];
+  processingMs: number;
+}
+
 /* ------------------------------------------------------------------ */
 /* Egyptian national ID — deterministic derivation from the 14 digits */
 /* C YYMMDD GG SSSS X — century 2=19xx / 3=20xx, digits 8-9 governorate, */
@@ -435,6 +457,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
    * against the card — the value is correct"). Set by the confirm button
    * on a field that needs mandatory review; cleared on every new scan. */
   const [confirmedFields, setConfirmedFields] = useState<Record<string, boolean>>({});
+  /** Focus-field re-read (focus track, 2026-12-08): which field is
+   * being re-read right now (null when idle), and the last focus
+   * outcome message shown in review. */
+  const [focusingField, setFocusingField] = useState<string | null>(null);
+  const [focusMsg, setFocusMsg] = useState('');
   const [linkChoice, setLinkChoice] = useState<'link' | 'new'>('link');
   const [rejectReason, setRejectReason] = useState('');
   const [showReject, setShowReject] = useState(false);
@@ -461,6 +488,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setMsg('');
+    setFocusMsg('');
+    setFocusingField(null);
     setShowReject(false);
     setRejectReason('');
     setTouched({});
@@ -539,6 +568,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const setField = (key: string, value: string) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setTouched((prev) => ({ ...prev, [key]: true }));
+    // Focus track: editing a confirmed field un-locks it — a lock that
+    // survives an edit would be dishonest. (The approval gate is
+    // unchanged: the edit path still resolves the field.)
+    setConfirmedFields((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
   };
 
   function buildFormFromExtraction(extraction: ScanResponse['extraction']): Record<string, string> {
@@ -833,6 +866,68 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const fieldBlocked = (key: string): boolean => {
     if (!(form[key] || '').trim()) return false;
     return fieldNeedsManualReview(key) && !fieldReviewResolved(key);
+  };
+  /** Focus-field re-read (focus track, 2026-12-08): after the user
+   * confirms one priority field, re-extract ONLY the empty field with
+   * the full effort ("ركّز على الفاضي"). The confirmed field is never
+   * re-read and can never be overwritten: the server returns only the
+   * target field, and this handler updates ONLY that field's form
+   * value + extraction record. The returned value is always
+   * needsReview — the user still confirms it with the existing confirm
+   * button before approval; it is never marked confirmed here. */
+  const handleFocusField = async (target: 'fullNameAr' | 'idNumber' | 'husbandName') => {
+    if (!scanResult || focusingField) return;
+    setFocusingField(target);
+    setFocusMsg('');
+    try {
+      const res = await apiFetch<FocusFieldResponse>(`/api/ocr/documents/${scanResult.documentId}/focus-field`, {
+        method: 'POST',
+        body: JSON.stringify({ field: target })
+      });
+      if (res.value && res.value.trim()) {
+        setForm((prev) => ({ ...prev, [target]: res.value }));
+        setScanResult((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            extraction: {
+              ...prev.extraction,
+              fields: {
+                ...prev.extraction.fields,
+                [target]: {
+                  value: res.value,
+                  confidence: res.confidence,
+                  lowConfidence: true,
+                  verified: false,
+                  source: res.source,
+                  needsReview: true,
+                  engineAgreement: res.engineAgreement
+                }
+              }
+            }
+          };
+        });
+        setFocusMsg(ar
+          ? `🎯 إعادة القراءة المركزة وجدت قيمة${res.winnerVariant ? ` (${res.winnerVariant})` : ''} — راجعها يدوياً قبل الاعتماد.`
+          : `🎯 Focused re-read found a value${res.winnerVariant ? ` (${res.winnerVariant})` : ''} — review it manually before approving.`);
+      } else {
+        setFocusMsg(ar ? '🎯 ما زال فارغًا بعد إعادة القراءة المركزة — اكتبه يدوياً.' : '🎯 Still empty after the focused re-read — type it manually.');
+      }
+    } catch (err) {
+      setFocusMsg((err as Error).message || (ar ? 'تعذّرت إعادة القراءة المركزة — حاول مرة أخرى' : 'Focused re-read failed — try again'));
+    } finally {
+      setFocusingField(null);
+    }
+  };
+  /** Show the "ركّز على…" button for a target field when its sibling is
+   * settled (non-empty + confirmed or edited) and the target is empty
+   * or still needs review and is not already resolved. */
+  const showFocusButton = (target: 'fullNameAr' | 'idNumber'): boolean => {
+    const sibling = target === 'idNumber' ? 'fullNameAr' : 'idNumber';
+    if (!(form[sibling] || '').trim()) return false;
+    if (!fieldReviewResolved(sibling)) return false;
+    if (!(form[target] || '').trim()) return true;
+    return fieldNeedsManualReview(target) && !fieldReviewResolved(target);
   };
   /** One review-grid field: state badge + confidence badge + editable
    * input + provenance line. Used for the main grid and for the
@@ -1336,12 +1431,33 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                       {needs && resolved && (
                         <div className="mt-1 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300">
                           ✓ {ar ? 'تمت المراجعة اليدوية' : 'Manually reviewed'}
+                          {confirmedFields[key] && (ar ? ' — 🔒 مقفل، لن تُعاد قراءته' : ' — 🔒 locked, will not be re-read')}
                         </div>
+                      )}
+                      {(key === 'fullNameAr' || key === 'idNumber') && showFocusButton(key) && (
+                        <button
+                          type="button"
+                          disabled={focusingField !== null}
+                          onClick={() => handleFocusField(key)}
+                          className="mt-1.5 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                        >
+                          {focusingField === key
+                            ? (ar ? '🎯 جارٍ التركيز على الحقل…' : '🎯 Focusing on the field…')
+                            : key === 'idNumber'
+                              ? (ar ? '🎯 ركّز على الرقم' : '🎯 Focus on the number')
+                              : (ar ? '🎯 ركّز على الاسم' : '🎯 Focus on the name')}
+                        </button>
                       )}
                     </div>
                   );
                 })}
               </div>
+              )}
+
+              {focusMsg && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 text-amber-900 dark:text-amber-200 text-xs font-bold">
+                  {focusMsg}
+                </div>
               )}
 
               {repairs.length > 0 && (
@@ -1400,7 +1516,23 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                     shown only when the extraction actually carries them. */}
                 {(['maritalStatus', 'husbandName'] as const)
                   .filter((key) => Boolean(scanResult?.extraction.fields?.[key]))
-                  .map((key) => renderReviewField(EXTRA_REVIEW_FIELDS[key]))}
+                  .map((key) => (
+                    <div key={key}>
+                      {renderReviewField(EXTRA_REVIEW_FIELDS[key])}
+                      {key === 'husbandName' && (!(form.husbandName || '').trim() || (fieldNeedsManualReview('husbandName') && !fieldReviewResolved('husbandName'))) && (
+                        <button
+                          type="button"
+                          disabled={focusingField !== null}
+                          onClick={() => handleFocusField('husbandName')}
+                          className="mt-1.5 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                        >
+                          {focusingField === 'husbandName'
+                            ? (ar ? '🎯 جارٍ التركيز على الحقل…' : '🎯 Focusing on the field…')
+                            : (ar ? '🎯 ركّز على اسم الزوج' : '🎯 Focus on the husband name')}
+                        </button>
+                      )}
+                    </div>
+                  ))}
               </div>
               )}
 

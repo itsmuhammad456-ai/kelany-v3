@@ -593,6 +593,7 @@ export const Layout: React.FC<LayoutProps> = ({
         lang={lang}
         onOpenDraft={onOpenBookingDraft}
         onNavigate={onNavigate}
+        currentRoute={activeRoute}
       />
     </div>
   );
