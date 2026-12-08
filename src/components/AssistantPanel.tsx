@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AvailabilityRich, type BriefingRich, type CollectionsRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -55,10 +55,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -430,6 +430,88 @@ function AlertsRichView({
   );
 }
 
+/** Rich guest-CRM answer: guest card with visits, money, VIP/blacklist, preferences. */
+function GuestCrmRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: GuestCrmRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const money = (n: number) => `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{rich.guestNameAr || rich.guestName} ({rich.guestCode})</span>
+          {rich.vipLevel !== 'STANDARD' && (
+            <span className="px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 text-[10px]">
+              {rich.vipLabel === 'VIP' ? 'VIP' : `ذهبي${rich.vipReason ? ` — ${rich.vipReason}` : ''}`}
+            </span>
+          )}
+          {rich.ownOnly && <span className="text-slate-400 dark:text-slate-500">— حجوزاتك فقط</span>}
+        </div>
+        {rich.isBlacklisted && (
+          <div className="px-2 py-1.5 text-[12px] font-bold bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200 border-t border-red-200 dark:border-red-800">
+            ⚠ في القائمة السوداء — السبب: {rich.blacklistReason || 'بدون سبب مسجل — راجع المدير'}
+          </div>
+        )}
+        <div className="grid grid-cols-3 divide-x divide-x-reverse divide-slate-100 dark:divide-slate-700/60 text-center border-t border-slate-100 dark:border-slate-700/60">
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">الزيارات</div>
+            <div className="font-extrabold text-sm">{rich.visits}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">آخر زيارة</div>
+            <div className="font-extrabold text-[11px] pt-0.5">{rich.lastVisit ? rich.lastVisit : '—'}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">المدفوع المعتمد</div>
+            <div className="font-extrabold text-[11px] pt-0.5">{money(rich.totalPaidBase)}</div>
+          </div>
+        </div>
+        <div className="px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug space-y-0.5">
+          <div>
+            المتبقي عليه: <span className={rich.openBalanceBase > 0.005 ? 'font-bold text-red-600 dark:text-red-400' : 'font-bold'}>{money(rich.openBalanceBase)}</span>
+            {rich.pendingAmountBase > 0.005 && <span className="text-slate-500 dark:text-slate-400"> (منها معلّق بانتظار التأكيد {money(rich.pendingAmountBase)} — لا يُحصَّل مرة أخرى)</span>}
+          </div>
+          {rich.creditBalanceBase > 0.005 && <div>رصيد دائن له: <span className="font-bold">{money(rich.creditBalanceBase)}</span></div>}
+          {rich.currentStay && <div>مقيم الآن: غرفة {rich.currentStay.roomNumber} حتى {rich.currentStay.checkOut}.</div>}
+          {rich.preferences.length > 0 && <div>التفضيلات: {rich.preferences.join('، ')}.</div>}
+          {rich.openComplaintsCount > 0 && (
+            <div className="font-bold text-amber-700 dark:text-amber-300">
+              شكاوى مفتوحة ({rich.openComplaintsCount}){rich.openComplaints.length > 0 ? `: ${rich.openComplaints.map((c) => c.title).join('، ')}` : ''}
+            </div>
+          )}
+          {rich.stays.length > 0 && (
+            <div className="text-slate-500 dark:text-slate-400">
+              آخر الإقامات: {rich.stays.map((s) => `${s.bookingNumber} — غرفة ${s.roomNumber} (${s.checkIn} → ${s.checkOut})`).join('، ')}
+            </div>
+          )}
+          {rich.unconvertedCurrencies.length > 0 && (
+            <div className="text-amber-700 dark:text-amber-300">تنبيه: مبالغ بعملة {rich.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.</div>
+          )}
+        </div>
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('guests');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح ملف الضيف
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -591,6 +673,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'briefing' && <BriefingRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'collections' && <CollectionsRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'alerts' && <AlertsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'guest_crm' && <GuestCrmRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
