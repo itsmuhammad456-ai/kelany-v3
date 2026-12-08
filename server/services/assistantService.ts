@@ -119,6 +119,18 @@ import {
   resolvePriceTypeCode,
   type PriceRich
 } from './priceSuggestionsAssistantService.ts';
+import {
+  canSeeDeeperMoney,
+  getCashFlowAnswer,
+  getPayablesAnswer,
+  getPnlDetailAnswer,
+  getProfitDistributionAnswer,
+  getTopExpenseAnswer,
+  monthLabelAr,
+  monthRange,
+  prevMonth,
+  type MoneyRich
+} from './deeperMoneyAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -187,6 +199,11 @@ export type AssistantIntent =
   | 'price_channel_compare'
   | 'price_anomalies'
   | 'price_action'
+  | 'money_pnl_detail'
+  | 'money_cash_flow'
+  | 'money_top_expense'
+  | 'money_payables'
+  | 'money_profit_distribution'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -202,7 +219,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -384,6 +401,8 @@ export interface DetectedIntent {
   priceTypeCode?: string | null;
   /** Price intents only: resolved ISO date (YYYY-MM-DD) or undefined. */
   priceDate?: string;
+  /** Deeper-money intents only: which period the question means. */
+  moneyPeriod?: 'today' | 'month' | 'last_month';
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -806,6 +825,73 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         // Any other price question («سعر الغرفة كام؟») still gets the
         // per-type table for tonight — it IS a price question.
         return { intent: 'price_suggest' };
+      }
+    }
+  }
+
+  // 0c8. Deeper money (wave-2 item 1) — read-only answers from the
+  // SAME sources as the GL page. AFTER price (0c7) so «سعر» questions
+  // stay price questions, and BEFORE availability (0d) and the old
+  // money rules below: «كسبنا كام الشهر ده؟» (rule 5) and «مصروفات
+  // الشهر» (rule 16) and «إيراد اليوم» (rule 17) keep their existing
+  // answers — this block only catches the DEEPER phrasings (detail /
+  // revenue+expense together / cash flow in-out / biggest expense /
+  // supplier payables / profit distribution). Only this month and
+  // last month are supported: a NAMED month («ديسمبر»، «2026-11»)
+  // is deliberately NOT routed here, so the assistant never answers
+  // a named month with this month's numbers — it falls through and
+  // says it does not understand instead of giving a wrong figure.
+  {
+    const namedMonth =
+      /يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر|20\d{2}-\d{2}/.test(q);
+    if (!namedMonth) {
+      const moneyWord = has('فلوس', 'نقود', 'كاش', 'نقدي', 'نقد');
+      const profitWord = has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي');
+      const revenueWord = has('ايراد', 'ايرادات', 'الإيرادات', 'دخل');
+      const expenseWord = has('مصروف', 'مصروفات', 'مصاريف', 'صرفنا');
+      const detailWord = has('تفصيل', 'بالتفصيل', 'تفصيلي', 'تفاصيل');
+      const supplierWord = has('مورد', 'موردين', 'الموردين');
+      const distWord = has('توزيع', 'توزيعات');
+      const flowWord = has('داخل', 'داخله', 'الداخله', 'خارج', 'خارجه', 'الخارجه', 'تدفق');
+      const topWord = has('اكبر', 'أكبر', 'اعلي', 'أعلى');
+      const monthWord = has('الشهر', 'شهر');
+      const todayWord = has('النهارده', 'اليوم', 'النهاردة');
+      const lastMonthWord = has(
+        'الشهر اللي فات', 'الشهر الماضي', 'الشهر الفائت', 'الشهر اللى فات', 'الشهر السابق'
+      );
+      const period: 'today' | 'month' | 'last_month' = lastMonthWord
+        ? 'last_month'
+        : todayWord
+          ? 'today'
+          : 'month';
+      // Profit distribution — «توزيعات الأرباح وصلت لفين؟».
+      if (distWord && profitWord) {
+        return { intent: 'money_profit_distribution' };
+      }
+      // Supplier payables — «علينا كام للموردين؟».
+      if (supplierWord && has('علينا', 'كام', 'كم', 'مستحق', 'مديون', 'دين')) {
+        return { intent: 'money_payables' };
+      }
+      // Cash flow — «الفلوس الداخلة والخارجة النهاردة/الشهر ده؟».
+      if (flowWord && (moneyWord || has('خزن', 'خزينه', 'الخزنه'))) {
+        return { intent: 'money_cash_flow', moneyPeriod: period };
+      }
+      // Top expense — «أكبر مصروف الشهر ده إيه؟» (month only: a
+      // TODAY question must fall through to the old rules).
+      if (topWord && expenseWord && period !== 'today') {
+        return { intent: 'money_top_expense', moneyPeriod: period };
+      }
+      // P&L detail — «إيرادات الشهر ده كام؟ ومصروفاته؟» / «كسبنا كام
+      // الشهر ده بالتفصيل؟» / «إيراد الشهر ده كام؟» (month only:
+      // «كم إيراد اليوم ومصروف اليوم؟» must stay revenue_today —
+      // never answer a today question with month numbers).
+      if (
+        period !== 'today' &&
+        ((detailWord && (profitWord || revenueWord || expenseWord)) ||
+          (revenueWord && expenseWord) ||
+          (revenueWord && monthWord))
+      ) {
+        return { intent: 'money_pnl_detail', moneyPeriod: period };
       }
     }
   }
@@ -3334,7 +3420,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
@@ -3729,6 +3815,57 @@ export function answerQuestion(
           sources: [`تقرير الربح/الخسارة الشهري • ${month}`],
           refused: false
         };
+      }
+      case 'money_pnl_detail': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const res = getPnlDetailAnswer(db, pid, user, { month });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_cash_flow': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (detected.moneyPeriod === 'today') {
+          const res = getCashFlowAnswer(db, pid, user, {
+            start: today,
+            end: today,
+            periodLabel: `اليوم (${formatDateAr(today)})`
+          });
+          return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const range = monthRange(month);
+        const res = getCashFlowAnswer(db, pid, user, {
+          start: range.start,
+          end: range.end,
+          periodLabel: `في شهر ${monthLabelAr(month)}`
+        });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_top_expense': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const res = getTopExpenseAnswer(db, pid, user, { month });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_payables': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const res = getPayablesAnswer(db, pid, user);
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_profit_distribution': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const res = getProfitDistributionAnswer(db, pid, user);
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'channel_receivable': {
         if (!hasPerm(user, 'accounting.view')) {
