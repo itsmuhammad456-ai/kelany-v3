@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -474,6 +474,89 @@ export interface ShiftsRich {
   onLeaveNames?: string[];
   presentCount?: number;
   totalStaff?: number;
+}
+
+export interface ChannelStayItem {
+  stayId: number;
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  checkIn: string;
+  checkOut: string;
+  gross: number;
+  commissionRate: number;
+  commission: number;
+  net: number;
+  received: number;
+  remaining: number;
+  status: 'EXPECTED' | 'PARTIAL' | 'RECEIVED' | 'VARIANCE';
+  statusAr: string;
+  currency: string;
+  hasSettlement: boolean;
+}
+
+export interface ChannelCommissionRow {
+  code: string;
+  nameAr: string;
+  rate: number;
+  settlementMode: string;
+  monthGross: number;
+  monthCommission: number;
+  monthNet: number;
+  monthReceived: number;
+  monthRemaining: number;
+  allTimeCommission: number;
+}
+
+export interface StoredSettlementInfo {
+  id: number;
+  status: string;
+  statusAr: string;
+  netExpected: number;
+  receivedTotal: number;
+  variance: number;
+  storedStale: boolean;
+}
+
+export interface BookingChannelInfo {
+  bookingNumber: string;
+  channelNameAr: string;
+  currency: string;
+  collected: boolean;
+  outstanding: number;
+  gross: number;
+  commission: number;
+  net: number;
+  received: number;
+  payouts: Array<{ reference: string; receivedDate: string; amount: number; currency: string }>;
+}
+
+export interface ChannelsRich {
+  kind: 'channels';
+  section: 'monthly' | 'commission' | 'airbnb' | 'collection';
+  periodMonth: string;
+  periodLabel: string;
+  channelCode: string | null;
+  channelNameAr: string | null;
+  baseCurrency: string;
+  ownOnly: boolean;
+  summary: {
+    gross: number;
+    commission: number;
+    net: number;
+    received: number;
+    remaining: number;
+    staysCount: number;
+    settledCount: number;
+    openCount: number;
+    commissionRate: number | null;
+  };
+  stays: ChannelStayItem[];
+  staysTotal: number;
+  settlement: StoredSettlementInfo | null;
+  channels: ChannelCommissionRow[];
+  booking: BookingChannelInfo | null;
+  unconvertedCurrencies: string[];
 }
 
 /**
