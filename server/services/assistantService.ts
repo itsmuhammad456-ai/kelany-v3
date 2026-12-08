@@ -82,6 +82,17 @@ import {
   getShortageAnswer,
   type ShiftsRich
 } from './shiftsAssistantService.ts';
+import {
+  canSeeChannels,
+  channelsSeeAll,
+  getChannelAirbnbAnswer,
+  getChannelCollectionAnswer,
+  getChannelCommissionAnswer,
+  getChannelsMonthlyAnswer,
+  parseChannelCode,
+  parseChannelMonth,
+  type ChannelsRich
+} from './channelsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -127,6 +138,11 @@ export type AssistantIntent =
   | 'shift_handover'
   | 'shift_absence'
   | 'shift_action'
+  | 'channel_monthly'
+  | 'channel_commission'
+  | 'channel_airbnb'
+  | 'channel_collection'
+  | 'channel_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -142,7 +158,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -272,6 +288,9 @@ const HK_ACTION_REFUSAL =
 const SHIFT_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا يفتح وردية ولا يغلقها ولا يستلمها ولا يسلّم عهدة. نفّذ من صفحة الورديات.';
 
+const CHANNEL_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يولّد تسويات ولا يسجّل دفعات قنوات ولا يشطب فروقات. ولّد التسوية وسجّل الدفعة من صفحة القنوات.';
+
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
   CHECKOUT_CLEAN: 'تنظيف مغادرة', STAYOVER: 'خدمة إقامة', DEEP_CLEAN: 'تنظيف عميق',
@@ -306,6 +325,8 @@ export interface DetectedIntent {
   dateOffset?: number;
   guests?: number;
   /** Route a «where/how» question names (system_help only); '__current__' = the page the user is on. */
+  channelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
+  periodMonth?: string;
   systemRoute?: string;
 }
 
@@ -488,6 +509,51 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       (has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا', 'تغطيه', 'تغطية') && shiftWord)
     ) {
       return { intent: 'shift_absence' };
+    }
+  }
+
+  // 0c5. Channels — Booking.com monthly receivable + commission,
+  // Airbnb per-reservation settlement, collection status (wave-1 item
+  // 7). AFTER shifts (0c4) so «مناوبة» questions stay shifts, and
+  // BEFORE availability (0d) and the channel-receivable rule (3):
+  // «بوكينج عليه كام الشهر ده؟» and «تسوية اير بي ان بي ايه؟» are
+  // settlement questions, not a plain total. Money-action
+  // (rule 0) already refused imperative settlement/payout verbs.
+  const channelWord = has('بوكينج', 'booking', 'اير بي', 'airbnb', 'ايربنب', 'قناه', 'قناة', 'قنوات', 'القناه');
+  const monthWord = has('شهر', 'شهري', 'الشهر');
+  const commissionWord = has('عموله', 'عمولة', 'كوميشن', 'commission');
+  const settlementWord = has('تسويه', 'تسوية', 'تسويات', 'مستحق', 'مستحقه', 'عليه كام', 'عليها كام');
+  const collectionWord = has('متحصل', 'متحصله', 'اتحصل', 'اتحصلت', 'وصل', 'وصلت', 'استلم', 'استلمنا', 'محصل', 'محصله', 'تحصيل');
+  const channelCode = parseChannelCode(q);
+  const periodMonth = parseChannelMonth(q, formatDateISO());
+  const bookingNumber = rawQuestion.match(BK_RE)?.[0]?.toUpperCase() || null;
+  const roomNumber = (q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i))?.[1] || null;
+  if (channelWord || (monthWord && settlementWord) || (commissionWord && (channelWord || monthWord)) || (collectionWord && (bookingNumber || roomNumber))) {
+    // Action verbs aimed at a settlement/payout («سجّل دفعة بوكينج»,
+    // «اعمل تسوية») are refused, not executed — never write money.
+    // NOTE: no short verb like «سوي» here — it is a substring of
+    // «تسوية» itself and would refuse plain settlement questions.
+    if (
+      has('سجل', 'سجلي', 'سجّل', 'اعمل', 'اعملي', 'انشئ', 'انشئي', 'ولد', 'ولّد', 'اشطب', 'شطب') &&
+      (settlementWord || has('دفعه', 'دفعة', 'تحويل'))
+    ) {
+      return { intent: 'channel_action' };
+    }
+    // Airbnb + settlement/month/money words → per-reservation settlement.
+    if (channelCode === 'AIRBNB' && (settlementWord || monthWord || commissionWord || has('ايه', 'ايه؟'))) {
+      return { intent: 'channel_airbnb', periodMonth: /الشهر اللي فات|الشهر الماضي|الشهر الفائت|الشهر اللى فات|شهر\s*\d|20\d{2}|يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر/.test(q) ? periodMonth : undefined };
+    }
+    // Commission — «عمولة بوكينج كام؟» / «عمولة القنوات كام الشهر ده؟».
+    if (commissionWord) {
+      return { intent: 'channel_commission', channelCode, periodMonth };
+    }
+    // Collection — «حجز BK-… اتحصل ولا لسه؟» / «بوكينج متحصلة ولا لسه؟».
+    if (collectionWord && (channelWord || bookingNumber || roomNumber)) {
+      return { intent: 'channel_collection', channelCode, bookingNumber: bookingNumber || undefined, roomNumber: roomNumber || undefined };
+    }
+    // Monthly settlement — «بوكينج عليه كام الشهر ده؟» / «تسوية الشهر ده؟».
+    if (settlementWord || monthWord) {
+      return { intent: 'channel_monthly', channelCode, periodMonth };
     }
   }
 
@@ -2210,6 +2276,45 @@ export function answerQuestion(
         const r = getShiftAbsenceAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      // Wave-1 item 7: channels — Booking.com monthly receivable +
+      // commission, Airbnb per-reservation settlement, collection
+      // status. Gate: reservations.view (the Channels page gate) or
+      // accounting.view (the accountant settles payouts). The answers
+      // are read-only — generating settlements and recording payouts
+      // stay in the Channels page.
+      case 'channel_action': {
+        return refusalAnswer(intent, CHANNEL_ACTION_REFUSAL);
+      }
+      case 'channel_monthly':
+      case 'channel_commission':
+      case 'channel_airbnb':
+      case 'channel_collection': {
+        if (!canSeeChannels(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'channel_monthly') {
+          const r = getChannelsMonthlyAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'channel_commission') {
+          const r = getChannelCommissionAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'channel_airbnb') {
+          const r = getChannelAirbnbAnswer(db, pid, user, { periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getChannelCollectionAnswer(db, pid, user, {
+          channelCode: detected.channelCode,
+          bookingNumber: detected.bookingNumber,
+          roomNumber: detected.roomNumber
+        });
+        if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -2844,7 +2949,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
