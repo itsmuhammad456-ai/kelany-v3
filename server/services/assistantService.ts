@@ -44,6 +44,10 @@ import {
   resolveBriefingDate,
   type BriefingRich
 } from './briefingAssistantService.ts';
+import {
+  getCollectionsAnswer,
+  type CollectionsRich
+} from './collectionsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -82,6 +86,7 @@ export type AssistantIntent =
   | 'availability'
   | 'group_availability'
   | 'briefing'
+  | 'collections'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -90,7 +95,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -352,6 +357,30 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   if ((has('غادر', 'غادروا', 'مشي', 'مشوا', 'ماشي') && has('عليه', 'عليها', 'فلوس', 'مستحق', 'رصيد')) ||
       has('غادر وعليه', 'غادروا وعليهم')) {
     return { intent: 'checked_out_with_balance' };
+  }
+
+  // 7b. Collections / debts — «مين عليه فلوس؟» / «إيه المتأخر؟» /
+  // «مين أكلم النهاردة؟» / «غرف عليها تحصيل؟» — the daily collection
+  // list. Before rule 8 (late_today, STAFF lateness): «إيه المتأخر؟»
+  // asks WHAT is overdue (money), while «مين متأخر النهاردة؟» asks
+  // WHO is late (staff) and stays with late_today. Before rule 11
+  // (collected_today): «حصلنا كام النهاردة؟» has no «مين عليه»/debt
+  // words and still falls through to the collected total.
+  {
+    const moneyCtx = has('فلوس', 'تحصيل', 'تحصيلات', 'دفع', 'دفعه', 'دفعة', 'مستحق', 'مستحقه', 'ديون', 'مديون', 'عليه', 'عليها', 'حجز', 'حجوزات', 'غرف', 'غرفه', 'غرفة');
+    const lateMoney = has('المتاخر', 'متاخر', 'المتاخرات', 'متاخرات');
+    const whoOwes = hasToken('مين', 'من') && has('عليه', 'عليها', 'مستحق', 'مديون', 'فلوس');
+    const callToday = hasToken('اكلم', 'اتصل') && hasToken('مين', 'من');
+    if (
+      whoOwes ||
+      has('ديون', 'الديون', 'مديون', 'مديونين') ||
+      has('ايه المتاخر', 'ايه المتاخرات') ||
+      (lateMoney && moneyCtx) ||
+      (has('غرف', 'غرفه', 'غرفة') && has('عليها', 'عليه', 'تحصيل', 'تحصيلات', 'فلوس', 'مستحق')) ||
+      callToday
+    ) {
+      return { intent: 'collections' };
+    }
   }
 
   // 8. Late today.
@@ -2062,11 +2091,67 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           rich
         };
       }
+      case 'collections': {
+        const coll = getCollectionsAnswer(db, user);
+        if (!coll) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const base = coll.baseCurrency;
+        const src = [`تذكيرات التحصيل • ${coll.date}`];
+        const ownPart = coll.ownOnly ? ' (حجوزاتك فقط)' : '';
+        const warn = coll.unconvertedCurrencies.length > 0
+          ? ` تنبيه: مبالغ بعملة ${coll.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.`
+          : '';
+        const pendPart = coll.pendingAwaitingConfirmation > 0.01
+          ? `، و${fmtMoney(coll.pendingAwaitingConfirmation, base)} بانتظار التأكيد (لا تُحسب محصَّلة)`
+          : '';
+        const followPart = coll.followUpCount > 0 ? `، و${coll.followUpCount} متابعة مدير (ادفع لاحقًا)` : '';
+        const parts: string[] = [];
+        if (coll.rowsTotal === 0) {
+          parts.push(`لا توجد ديون مستحقة اليوم${ownPart} — والمتبقي الإجمالي على الحجوزات ${fmtMoney(coll.remaining, base)}.${warn}`);
+        } else {
+          parts.push(
+            `المستحق اليوم${ownPart} ${fmtMoney(coll.expectedToday, base)} على ${coll.dueTodayCount} حجوزات — تم تحصيل ${fmtMoney(coll.collectedToday, base)} حتى الآن، والمتبقي الإجمالي ${fmtMoney(coll.remaining, base)}، والمتأخر ${fmtMoney(coll.overdueTotal, base)} على ${coll.overdueCount} حجوزات${followPart}${pendPart}.${warn}`
+          );
+          const items = coll.rows
+            .map((r) => {
+              const late = r.overdue > 0.005
+                ? ` — منها متأخر ${fmtMoney(r.overdue, r.currency)}${r.daysLate > 0 ? ` منذ ${r.daysLate} ${r.daysLate === 1 ? 'يوم' : 'أيام'}` : ''}`
+                : '';
+              const pend = r.pendingAmount > 0.01 ? ` + معلّق ${fmtMoney(r.pendingAmount, r.currency)} بانتظار التأكيد` : '';
+              const reminded = r.remindable === false ? ' (سبق تذكيرها)' : '';
+              return `غرفة ${r.roomNumber} — ${r.guestName} — ${fmtMoney(r.totalDue, r.currency)}${late}${pend}${reminded}`;
+            })
+            .join('، ');
+          const more = coll.rowsTotal > coll.rows.length ? ` — و${coll.rowsTotal - coll.rows.length} حجوزات أخرى` : '';
+          parts.push(`اتصل بهم اليوم (مرتبًا بالأقدم): ${items}${more}.`);
+        }
+        if (coll.pendingRows.length > 0) {
+          const items = coll.pendingRows
+            .map((r) => `غرفة ${r.roomNumber} — ${r.guestName} — ${fmtMoney(r.totalDue, r.currency)}`)
+            .join('، ');
+          parts.push(`بانتظار التأكيد — مدفوعة على حساب النزيل ولا تُحصَّل مرة أخرى: ${items}.`);
+        }
+        if (coll.followUps.length > 0) {
+          const items = coll.followUps
+            .map((f) => `غرفة ${f.roomNumber} — ${f.guestName} — عليه ${fmtMoney(f.balanceDue, f.currency)}${f.payLaterNote ? ` (ملاحظة: ${f.payLaterNote})` : ''}`)
+            .join('، ');
+          const more = coll.followUpCount > coll.followUps.length ? ` — والإجمالي ${coll.followUpCount} متابعات` : '';
+          parts.push(`ادفع لاحقًا — متابعة مدير (الرصيد يبقى ظاهرًا): ${items}${more}.`);
+        }
+        return {
+          intent,
+          answer: `التحصيلات — اليوم ${coll.dateLabel}${ownPart}:\n${parts.join('\n')}`,
+          sources: src,
+          refused: false,
+          rich: coll
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب). جرّب: «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
           sources: [],
           refused: false
         };
