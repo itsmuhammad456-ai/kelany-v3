@@ -74,6 +74,14 @@ import {
   getRoomStatusAnswer,
   type HousekeepingRich
 } from './housekeepingAssistantService.ts';
+import {
+  getHandoverAnswer,
+  getShiftAbsenceAnswer,
+  getShiftNextAnswer,
+  getShiftNowAnswer,
+  getShortageAnswer,
+  type ShiftsRich
+} from './shiftsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -113,6 +121,12 @@ export type AssistantIntent =
   | 'hk_absence'
   | 'hk_late_rooms'
   | 'hk_action'
+  | 'shift_now'
+  | 'shift_next'
+  | 'shift_shortage'
+  | 'shift_handover'
+  | 'shift_absence'
+  | 'shift_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -128,7 +142,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -254,6 +268,9 @@ const MONEY_ACTION_REFUSAL =
 
 const HK_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا ينفّذ مهام نظافة ولا يغيّر حالة غرفة ولا يعيّن عاملًا. نفّذ من صفحة النظافة وتجهيز الغرف.';
+
+const SHIFT_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يفتح وردية ولا يغلقها ولا يستلمها ولا يسلّم عهدة. نفّذ من صفحة الورديات.';
 
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
@@ -412,6 +429,65 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       if (thisPage) return { intent: 'system_help', systemRoute: '__current__' };
       const page = matchSystemPageAny(q);
       if (page) return { intent: 'system_help', systemRoute: page.route };
+    }
+  }
+
+  // 0c4. Shifts & staff (wave-1 item 6) — read-only answers from the
+  // live FD shifts + attendance + approved leave. Placed after system
+  // help (0c3) and before availability (0d) and rule 8 (late_today):
+  // «مين غايب النهاردة؟» must reach the absence view, while bare
+  // «مين غايب؟» stays late_today. Imperatives («افتح وردية») are refused.
+  {
+    const shiftWord = has('ورديه', 'وردية', 'ورديات', 'شيفت', 'شيفتات');
+    const todayWord = has('النهارده', 'النهاردة', 'اليوم');
+    const staffWord = has('موظف', 'موظفين', 'موظفه', 'موظفة', 'شغل', 'شغالين');
+    // Action: an imperative to open/close/receive/hand over a shift.
+    if (
+      !asksAbout &&
+      !asksAboutAnywhere &&
+      shiftWord &&
+      hasToken('افتح', 'افتحي', 'اقفل', 'اقفلي', 'اغلق', 'اغلقي', 'سلم', 'سلمي', 'استلم', 'استلمي', 'ابدا', 'ابدأ', 'ابداي', 'انهي', 'أنهي')
+    ) {
+      return { intent: 'shift_action' };
+    }
+    // Handover: «مين استلم من مين؟» / «مين سلم الوردية لمين؟» / «مين
+    // استلم العهدة؟» — never a money receipt («مين استلم الدفعة؟»).
+    if (
+      has('استلم', 'استلمت', 'استلام', 'سلم', 'سلمت', 'تسليم', 'تسلم', 'تسلمت') &&
+      (has('من مين', 'ورديه', 'وردية', 'ورديات', 'عهد', 'عهده', 'عهدة') || hasToken('مين', 'من')) &&
+      !has('دفعه', 'دفعة', 'فلوس', 'مبلغ', 'حجز', 'فاتوره', 'فاتورة')
+    ) {
+      return { intent: 'shift_handover' };
+    }
+    // Current shift: «مين في الوردية دلوقتي؟» / «الوردية الحالية مين
+    // فيها؟» / «مين شغال في الوردية؟».
+    if (
+      shiftWord &&
+      (has('دلوقتي', 'دلوقتى', 'الحاليه', 'الحالية', 'حاليا', 'حالياً', 'شغال', 'موجود', 'بيشتغل', 'يشتغل', 'بيشتغلوا', 'يشتغلوا') ||
+        has('مين في', 'مين فى', 'مين بال', 'مين اللي في', 'مين اللى فى'))
+    ) {
+      return { intent: 'shift_now' };
+    }
+    // Next shift: «مين جاي الوردية اللي جاية؟» / «الوردية الجاية مين فيها؟».
+    if (
+      shiftWord &&
+      (has('اللي جايه', 'اللى جايه', 'اللي جاية', 'الجايه', 'الجاية', 'التالية', 'الجاي', 'جايه', 'جاية', 'هييجي', 'هييجى') ||
+        has('مين جاي', 'مين اللي جاي', 'مين اللى جاي'))
+    ) {
+      return { intent: 'shift_next' };
+    }
+    // Shortage: «فيه نقص في الورديات؟» — never stock («ناقص في المخزن»).
+    if (has('نقص', 'ناقص', 'ناقصه', 'ناقصة', 'عجز') && (shiftWord || staffWord)) {
+      return { intent: 'shift_shortage' };
+    }
+    // Absence + cover: «مين غايب النهاردة؟» / «مين غايب من الموظفين؟» /
+    // «مين بيغطي الوردية؟». Bare «مين غايب؟» has no today/staff/shift
+    // word and stays late_today (rule 8).
+    if (
+      (has('غايب', 'غايبه', 'غايبين', 'غائب', 'غياب', 'متغيب') && (todayWord || staffWord || shiftWord)) ||
+      (has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا', 'تغطيه', 'تغطية') && shiftWord)
+    ) {
+      return { intent: 'shift_absence' };
     }
   }
 
@@ -2101,6 +2177,39 @@ export function answerQuestion(
         const r = getLateRoomsAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      // Wave-1 item 6: shifts & staff. Same gate as GET /api/shifts
+      // (shifts.view); the answers are read-only — opening, closing,
+      // receiving and handing over stay in the Shifts page.
+      case 'shift_action': {
+        return refusalAnswer(intent, SHIFT_ACTION_REFUSAL);
+      }
+      case 'shift_now':
+      case 'shift_next':
+      case 'shift_shortage':
+      case 'shift_handover':
+      case 'shift_absence': {
+        if (!hasPerm(user, 'shifts.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'shift_now') {
+          const r = getShiftNowAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_next') {
+          const r = getShiftNextAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_shortage') {
+          const r = getShortageAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_handover') {
+          const r = getHandoverAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getShiftAbsenceAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -2735,7 +2844,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
