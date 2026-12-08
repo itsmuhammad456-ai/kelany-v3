@@ -9,7 +9,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | null;
 }
 
 export interface BriefingStayItem {
@@ -235,6 +235,44 @@ export interface AlertsRich {
   lowCount: number;
   items: AlertItem[];
   sections: string[];
+}
+
+/** One guest-CRM answer: visits, money, VIP/blacklist, preferences, complaints. */
+export interface GuestCrmStayItem {
+  bookingNumber: string;
+  roomNumber: string;
+  checkIn: string;
+  checkOut: string;
+  status: string;
+}
+
+export interface GuestCrmRich {
+  kind: 'guest_crm';
+  guestId: number;
+  guestCode: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  vipLevel: string;
+  vipLabel: string;
+  vipReason: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  visits: number;
+  lastVisit: string | null;
+  lastVisitLabel: string;
+  totalPaidBase: number;
+  baseCurrency: string;
+  openBalanceBase: number;
+  pendingAmountBase: number;
+  creditBalanceBase: number;
+  unconvertedCurrencies: string[];
+  preferences: string[];
+  openComplaints: Array<{ title: string }>;
+  openComplaintsCount: number;
+  currentStay: { roomNumber: string; checkOut: string } | null;
+  stays: GuestCrmStayItem[];
+  ownOnly: boolean;
 }
 
 export interface AnomalyFlagsResponse {
