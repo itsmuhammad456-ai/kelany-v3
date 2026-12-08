@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -690,6 +690,63 @@ export interface WhatsAppRich {
   birthdayToday: boolean;
   birthdayDate: string;
   ownOnly: boolean;
+}
+
+/** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
+export interface PriceRich {
+  kind: 'price';
+  section: 'suggest' | 'weekend' | 'channel_compare' | 'anomalies';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  roomNumber: string | null;
+  roomTypeNameAr: string | null;
+  suggestions: Array<{
+    roomTypeId: number;
+    typeCode: string;
+    typeNameAr: string;
+    date: string;
+    baseRate: number;
+    realizedMedian: number | null;
+    realizedLabel: string | null;
+    realizedCount: number;
+    channelRate: number | null;
+    channelNameAr: string | null;
+    channelCode: string | null;
+    occupancyPct: number;
+    suggested: number;
+    rule: 'high' | 'low' | 'base';
+    ruleAr: string;
+  }>;
+  weekendDates: Array<{ date: string; label: string; weekdayAr: string }>;
+  compare: Array<{
+    roomTypeId: number;
+    typeCode: string;
+    typeNameAr: string;
+    directBase: number;
+    bookingRate: number | null;
+    bookingNet: number | null;
+    bookingUnconverted: { rate: number; currency: string } | null;
+    airbnbRate: number | null;
+    airbnbNet: number | null;
+    airbnbUnconverted: { rate: number; currency: string } | null;
+    bookingCommissionRate: number;
+    airbnbCommissionRate: number;
+    cheapestNet: 'direct' | 'booking' | 'airbnb' | null;
+  }>;
+  anomalies: Array<{
+    kind: 'stay' | 'override' | 'pending';
+    roomNumber: string;
+    bookingNumber: string | null;
+    requestNumber: string | null;
+    nightlyRate: number;
+    baseRate: number;
+    deviationPct: number;
+    severity: 'high' | 'medium';
+    note: string;
+  }>;
+  notes: string[];
+  unconvertedCurrencies: string[];
 }
 
 /**
