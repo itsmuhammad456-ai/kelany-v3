@@ -53,7 +53,7 @@ import {
   useNotifications
 } from '../lib/notifications';
 import { getAnomalyFlags } from '../lib/assistant';
-import { AssistantPanel } from './AssistantPanel';
+import { AssistantPanel, type BookingDraftTarget } from './AssistantPanel';
 
 interface LayoutProps {
   lang: Lang;
@@ -72,6 +72,8 @@ interface LayoutProps {
   wsState: 'connected' | 'reconnecting' | 'failed';
   installPrompt: Event | null;
   onInstallPwa: () => void;
+  /** Assistant group-draft handoff: open the booking wizard prefilled. */
+  onOpenBookingDraft?: (draft: BookingDraftTarget) => void;
   children: React.ReactNode;
 }
 
@@ -132,6 +134,7 @@ export const Layout: React.FC<LayoutProps> = ({
   wsState,
   installPrompt,
   onInstallPwa,
+  onOpenBookingDraft,
   children
 }) => {
   const [searchQ, setSearchQ] = useState('');
@@ -588,6 +591,7 @@ export const Layout: React.FC<LayoutProps> = ({
         }}
         user={user}
         lang={lang}
+        onOpenDraft={onOpenBookingDraft}
       />
     </div>
   );

@@ -8,6 +8,184 @@ export interface AskAssistantResponse {
   sources: string[];
   refused: boolean;
   at: string;
+  /** Structured availability payload (distribution, alternatives, draft). */
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+}
+
+export interface BriefingStayItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  roomTypeNameAr: string;
+  balanceDue: number;
+  guestDue: number;
+  pendingCoveredDue: number;
+  currency: string;
+  vipLevel: string;
+}
+
+export interface BriefingCollectionRow {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  dueToday: number;
+  overdue: number;
+  totalDue: number;
+  pendingAmount: number;
+  daysLate: number;
+}
+
+export interface BriefingApprovalItem {
+  requestNumber: string;
+  typeLabel: string;
+  amount: number;
+  currency: string;
+  requesterName: string;
+  bookingNumber: string | null;
+  requestedAt: string;
+  ageDays: number;
+}
+
+/** One cohesive morning report (sections, counts, detail lists). */
+export interface BriefingRich {
+  kind: 'briefing';
+  date: string;
+  dateLabel: string;
+  dateKind: 'today' | 'tomorrow' | 'yesterday' | 'date';
+  baseCurrency: string;
+  arrivals: { count: number; done: number; items: BriefingStayItem[] } | null;
+  departures: { count: number; done: number; items: BriefingStayItem[] } | null;
+  occupancy: {
+    totalRooms: number;
+    occupiedRooms: number;
+    freeRooms: number;
+    maintenanceRooms: number;
+    occupancyPct: number;
+    freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
+  } | null;
+  collections: {
+    expectedToday: number;
+    collectedToday: number;
+    remaining: number;
+    overdueTotal: number;
+    overdueCount: number;
+    dueTodayCount: number;
+    followUpCount: number;
+    pendingAwaitingConfirmation: number;
+    unconvertedCurrencies: string[];
+    rows: BriefingCollectionRow[];
+    rowsTotal: number;
+  } | null;
+  approvals: { count: number; ownOnly: boolean; items: BriefingApprovalItem[] };
+  housekeeping: {
+    dirtyCount: number;
+    dirtyRooms: string[];
+    cleaningCount: number;
+    inspectedCount: number;
+    readyCount: number;
+  } | null;
+}
+
+/** One collections / debts answer: call-today list, pending, pay-later follow-ups. */
+export interface CollectionsRowItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  dueToday: number;
+  overdue: number;
+  totalDue: number;
+  pendingAmount: number;
+  daysLate: number;
+  balanceDue: number;
+  earliestUnpaidDate: string;
+  /** False when already reminded within the booking's rhythm (shown with a «سبق تذكيرها» marker, not hidden). */
+  remindable: boolean;
+}
+
+export interface CollectionsFollowUpItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  balanceDue: number;
+  pendingAmount: number;
+  payLaterNote: string;
+  checkInDate: string;
+  checkOutDate: string;
+}
+
+export interface CollectionsRich {
+  kind: 'collections';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  ownOnly: boolean;
+  expectedToday: number;
+  collectedToday: number;
+  remaining: number;
+  overdueTotal: number;
+  overdueCount: number;
+  dueTodayCount: number;
+  followUpCount: number;
+  pendingAwaitingConfirmation: number;
+  pendingCount: number;
+  unconvertedCurrencies: string[];
+  rows: CollectionsRowItem[];
+  rowsTotal: number;
+  pendingRows: CollectionsRowItem[];
+  followUps: CollectionsFollowUpItem[];
+}
+
+export interface AvailabilityPlacedUnit {
+  kind: 'room' | 'suite';
+  roomId?: number;
+  suiteId?: number;
+  roomIds: number[];
+  label: string;
+  typeName: string;
+  floorName: string;
+  floorId: number;
+  guests: number;
+  capacity: number;
+  nightlyRate: number;
+  total: number;
+}
+
+export interface AvailabilityAlternative {
+  checkIn: string;
+  checkOut: string;
+  dateLabel: string;
+  totalPrice: number;
+  roomsCount: number;
+  fits: boolean;
+  question: string;
+}
+
+export interface AvailabilityRich {
+  kind: 'availability' | 'group';
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  dateLabel: string;
+  totalRooms: number;
+  freeCount: number;
+  occupancyPct: number;
+  freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
+  suitesWhole: Array<{ name: string; available: boolean }>;
+  guests?: number;
+  distribution?: AvailabilityPlacedUnit[];
+  unplaced?: number;
+  totalPrice?: number;
+  currency: string;
+  alternatives?: AvailabilityAlternative[];
+  cheapestShift?: { checkIn: string; dateLabel: string; totalPrice: number; saves: number } | null;
+  draftText?: string | null;
+  hints: string[];
 }
 
 export interface AnomalyFlag {

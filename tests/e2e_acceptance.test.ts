@@ -202,12 +202,16 @@ test('2. Independent room check-in/out, stay modification, F&B recipe stock dedu
   const lndToken = await loginAs('laundry');
   const turToken = await loginAs('tours');
 
-  // Find available rooms for today -> +2 days
+  // Find available rooms for today -> +2 days. The rooms must ALSO be
+  // free through +3 days: test 1 books hardcoded Dec 10-13 dates, so
+  // once "today" reaches Dec 8 the +1-day extension below would
+  // otherwise collide with test 1's booking and correctly 409
+  // (OVERLAPPING_BOOKING) — a test-date collision, not a product bug.
   const today = new Date().toISOString().slice(0, 10);
   const d2 = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
   const d3 = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
 
-  const avail = await api(`/api/reservations/availability?checkInDate=${today}&checkOutDate=${d2}`, { token: recToken });
+  const avail = await api(`/api/reservations/availability?checkInDate=${today}&checkOutDate=${d3}`, { token: recToken });
   const rooms = avail.json.rooms as Array<{ id: number; room_number: string }>;
   const rA = rooms[0];
   const rB = rooms[1];

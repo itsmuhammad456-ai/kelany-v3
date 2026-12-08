@@ -72,6 +72,10 @@ export default function App() {
   // page opens its existing detail once, then clears the focus.
   const [focusGuestId, setFocusGuestId] = useState<number | null>(null);
   const [focusRoomId, setFocusRoomId] = useState<number | null>(null);
+  // Assistant group-draft handoff: the assistant drafts a group
+  // distribution (read-only); a row's «احجز» opens the booking wizard
+  // prefilled with that room + dates, then clears the draft.
+  const [draftBooking, setDraftBooking] = useState<{ checkIn: string; checkOut: string; roomId: number } | null>(null);
   // Quick-action handoff (program item 6, GAP §6): HomePage asks for a
   // page AND an action ('new-booking' / 'new-guest' / 'new-room'); the
   // target page opens its existing flow once on mount, then consumes
@@ -366,9 +370,10 @@ export default function App() {
       wsState={wsState}
       installPrompt={installPrompt}
       onInstallPwa={handleInstallPwa}
+      onOpenBookingDraft={(d) => { setDraftBooking(d); navigate('reservations'); }}
     >
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} onOpenBooking={(id) => { setFocusBookingId(id); navigate('reservations'); }} onOpenGuest={(id) => { setFocusGuestId(id); navigate('guests'); }} onOpenRoom={(id) => { setFocusRoomId(id); navigate('rooming'); }} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
+      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} initialDraftBooking={draftBooking} onClearDraftBooking={() => setDraftBooking(null)} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
