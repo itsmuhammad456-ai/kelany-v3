@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -693,6 +693,49 @@ export interface WhatsAppRich {
 }
 
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
+export interface MoneyRich {
+  kind: 'money';
+  section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
+  periodLabel: string;
+  baseCurrency: string;
+  totalRevenue: number | null;
+  totalExpense: number | null;
+  netIncome: number | null;
+  revenueRows: Array<{ code: string; nameAr: string; amount: number }>;
+  expenseRows: Array<{ code: string; nameAr: string; amount: number }>;
+  otherExpense: number;
+  cashIn: number | null;
+  cashOut: number | null;
+  netCash: number | null;
+  boxRows: Array<{ boxName: string; currency: string; inflow: number; outflow: number }>;
+  topAccount: { code: string; nameAr: string; amount: number } | null;
+  topLine: {
+    entryNumber: string;
+    entryDate: string;
+    description: string;
+    accountNameAr: string;
+    amount: number;
+  } | null;
+  payableRows: Array<{ partyName: string; amount: number }>;
+  payableTotal: number | null;
+  commissionPayable: number | null;
+  commissionRows: Array<{ partyName: string; amount: number }>;
+  distribution: {
+    number: string;
+    periodName: string;
+    status: string;
+    statusAr: string;
+    totalProfit: number;
+    totalDistributed: number;
+    journalEntryNumber: string | null;
+    rejectionReason: string;
+    lines: Array<{ partnerName: string; sharePercent: number; amount: number }>;
+  } | null;
+  partnerPayable: number | null;
+  notes: string[];
+  unconvertedCurrencies: string[];
+}
+
 export interface PriceRich {
   kind: 'price';
   section: 'suggest' | 'weekend' | 'channel_compare' | 'anomalies';
