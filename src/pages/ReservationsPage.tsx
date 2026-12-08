@@ -45,13 +45,17 @@ interface ReservationsPageProps {
       booking wizard once on mount, then consume the action. */
   initialAction?: string | null;
   onActionConsumed?: () => void;
+  /** Assistant group-draft handoff: open the wizard once, prefilled
+      with the draft's room + dates, then consume the draft. */
+  initialDraftBooking?: { checkIn: string; checkOut: string; roomId: number } | null;
+  onClearDraftBooking?: () => void;
   /** Open a booking's buffet card (App-level: sets the buffet focus
       booking and navigates to the buffet page). */
   onOpenBuffetCard?: (bookingId: number) => void;
 }
 
 export const ReservationsPage: React.FC<ReservationsPageProps> = ({
-  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate, onOpenBuffetCard, initialAction, onActionConsumed
+  lang, user, property, refreshSignal, focusBookingId, onClearFocusBooking, onNavigate, onOpenBuffetCard, initialAction, onActionConsumed, initialDraftBooking, onClearDraftBooking
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
@@ -157,6 +161,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [detailsRefresh, setDetailsRefresh] = useState(0);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardGroupId, setWizardGroupId] = useState<number | null>(null);
+  const [wizardDraft, setWizardDraft] = useState<{ checkIn: string; checkOut: string; roomId: number } | null>(null);
   const [paymentBooking, setPaymentBooking] = useState<BookingRow | null>(null);
   const [editBooking, setEditBooking] = useState<BookingRow | null>(null);
   const [printBooking, setPrintBooking] = useState<BookingRow | null>(null);
@@ -255,6 +260,19 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       onActionConsumed?.();
     }
   }, [initialAction, canCreate, onActionConsumed]);
+
+  // Assistant group-draft handoff: open the wizard once, prefilled
+  // with the draft's room + dates, then consume the draft. The wizard
+  // button itself is gated by reservations.create, so the draft is
+  // honoured only for a user who may create bookings.
+  useEffect(() => {
+    if (initialDraftBooking && canCreate) {
+      setWizardGroupId(null);
+      setWizardDraft(initialDraftBooking);
+      setWizardOpen(true);
+      onClearDraftBooking?.();
+    }
+  }, [initialDraftBooking, canCreate, onClearDraftBooking]);
 
   // D-1 — the KPI strip is 4 shift-driving numbers from the board API
   // (arrivals/departures done-vs-total, in-house, occupancy). Total /
@@ -797,6 +815,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         corporateAccounts={meta.corporateAccounts}
         groups={groups}
         initialGroupId={wizardGroupId}
+        initialCheckInDate={wizardDraft?.checkIn}
+        initialCheckOutDate={wizardDraft?.checkOut}
+        initialRoomId={wizardDraft?.roomId ?? null}
         onClose={() => setWizardOpen(false)}
         onCreated={(newId) => { loadBookings(); loadGroups(); setDetailsBookingId(newId); }}
       />
