@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type SystemHelpRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type ShiftsRich, type SystemHelpRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,10 +57,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -765,6 +765,194 @@ function HousekeepingRichView({
   );
 }
 
+/** One shifts & staff answer: current/next shift, shortage, handover, absence + cover. */
+function ShiftsRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ShiftsRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'now'
+      ? 'الوردية الحالية'
+      : rich.section === 'next'
+        ? 'الوردية اللي جاية'
+        : rich.section === 'shortage'
+          ? 'النقص في الورديات'
+          : rich.section === 'handover'
+            ? 'تسليم الوردية والعهدة'
+            : 'الغياب والتغطية';
+  const stateColor = (state: string) =>
+    state === 'PRESENT'
+      ? 'text-emerald-700 dark:text-emerald-300'
+      : state === 'LATE'
+        ? 'text-amber-700 dark:text-amber-300'
+        : state === 'ABSENT'
+          ? 'text-red-600 dark:text-red-400 font-bold'
+          : 'text-slate-500 dark:text-slate-400';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle} — {rich.dateLabel}</span>
+          {rich.ownOnly && <span className="text-slate-400 dark:text-slate-500">— ورديتك فقط{rich.scopeShiftAr ? ` (${rich.scopeShiftAr})` : ''}</span>}
+        </div>
+
+        {rich.section !== 'handover' && (
+          <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-100 dark:divide-slate-700/60 text-center border-t border-slate-100 dark:border-slate-700/60">
+            <div className="px-1 py-1.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">المتوقع</div>
+              <div className="font-extrabold text-sm">{rich.summary.expected}</div>
+            </div>
+            <div className="px-1 py-1.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">حاضر</div>
+              <div className="font-extrabold text-sm">{rich.summary.present}</div>
+            </div>
+            <div className="px-1 py-1.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">متأخر</div>
+              <div className="font-extrabold text-sm">{rich.summary.late}</div>
+            </div>
+            <div className="px-1 py-1.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">غائب</div>
+              <div className="font-extrabold text-sm">{rich.summary.absent}</div>
+            </div>
+            <div className="px-1 py-1.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">في إجازة</div>
+              <div className="font-extrabold text-sm">{rich.summary.onLeave}</div>
+            </div>
+          </div>
+        )}
+
+        {rich.section === 'shortage' && (
+          <div className={`px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[12px] font-bold ${rich.summary.hasShortage ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300' : 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300'}`}>
+            {rich.summary.hasShortage ? 'فيه نقص في الورديات — راجع التفاصيل أدناه.' : 'مفيش نقص في الورديات — كل وردية فيها موظفيها.'}
+          </div>
+        )}
+
+        {(rich.section === 'now' || rich.section === 'next') && rich.currentShift && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            <div>
+              وردية {rich.currentShift.shiftAr} ({rich.currentShift.shiftNumber}): <span className="font-bold">{rich.currentShift.statusAr}</span>
+              {' '}— فتحها {rich.currentShift.openedBy} الساعة {rich.currentShift.openedAt.slice(11, 16)}
+              {rich.currentShift.closedBy && <span> — أغلقها {rich.currentShift.closedBy} الساعة {(rich.currentShift.closedAt || '').slice(11, 16)}</span>}
+              {rich.currentShift.receivedBy && <span> — استلمها {rich.currentShift.receivedBy}</span>}
+            </div>
+          </div>
+        )}
+
+        {(rich.section === 'now' || rich.section === 'next') && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            {rich.section === 'next' && (
+              <div>
+                الوردية اللي جاية: <span className="font-bold">{rich.summary.nextShiftAr}</span>
+                {' '}— المتوقع {rich.summary.nextExpected}، واللي جايين {rich.summary.nextComing}
+              </div>
+            )}
+            {(rich.staff || []).length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">لا يوجد موظفون معيّنون على هذه الوردية.</div>
+            ) : (
+              (rich.staff || []).map((st) => (
+                <div key={st.employeeId} className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold">{st.name}</span>
+                  <span className="text-slate-500 dark:text-slate-400">({st.jobTitle || st.department} — وردية {st.shiftAr})</span>
+                  <span className={stateColor(st.state)}>{st.stateAr}{st.state === 'LATE' && st.minutesLate !== null && st.minutesLate > 0 ? ` ${st.minutesLate} دقيقة` : ''}</span>
+                  {st.checkInAt && <span className="text-slate-500 dark:text-slate-400">— دخل {st.checkInAt.slice(11, 16)}</span>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rich.section === 'shortage' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            {(rich.groups || []).map((g) => (
+              <div key={g.key} className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold">وردية {g.labelAr}:</span>
+                <span>المتوقع {g.expected}، حاضر {g.present}، {rich.currentShift && rich.currentShift.shiftKey === g.key ? `غائب ${g.absent}` : `لم يصل بعد ${g.absent}`}، في إجازة {g.onLeave}</span>
+                {rich.currentShift && rich.currentShift.shiftKey === g.key && g.missing > 0 && <span className="text-red-600 dark:text-red-400 font-bold">— ناقص {g.missing}</span>}
+                {g.expected === 0 && <span className="text-red-600 dark:text-red-400 font-bold">— بلا موظفين معيّنين</span>}
+              </div>
+            ))}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">الوردية اللي جاية: {rich.summary.nextShiftAr} — جايين {rich.summary.nextComing} من {rich.summary.nextExpected}.</div>
+          </div>
+        )}
+
+        {rich.section === 'handover' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.lastShift ? (
+              <div>
+                <span className="font-bold">آخر تسليم وردية:</span> وردية {rich.lastShift.shiftAr} ({rich.lastShift.shiftNumber}) — فتحها {rich.lastShift.openedBy}، أغلقها {rich.lastShift.closedBy || '—'} الساعة {(rich.lastShift.closedAt || '').slice(11, 16)}، {rich.lastShift.receivedBy ? `واستلمها ${rich.lastShift.receivedBy}` : 'ولم تُستلم بعد'}
+                {rich.lastShift.variance !== null && rich.lastShift.variance !== 0 && <span> — فرق العدّ: {rich.lastShift.variance > 0 ? '+' : ''}{rich.lastShift.variance}</span>}
+              </div>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400">لا يوجد تسليم وردية مسجل.</div>
+            )}
+            {(rich.handovers || []).length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">لا يوجد تسليم عهدة مسجل النهاردة.</div>
+            ) : (
+              (rich.handovers || []).map((h, i) => (
+                <div key={i}>
+                  <span className="font-bold">{h.fromName}</span> سلّم لـ<span className="font-bold">{h.toName}</span>
+                  {' '}— {h.containerName} ({h.amount} {h.currency}) — <span className={h.status === 'COMPLETED' ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}>{h.statusAr}</span>
+                  {h.acceptedBy && <span className="text-slate-500 dark:text-slate-400"> — قبلها {h.acceptedBy}</span>}
+                </div>
+              ))
+            )}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">التسليم والاستلام يتم من صفحة الورديات فقط.</div>
+          </div>
+        )}
+
+        {rich.section === 'absence' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {(rich.absent || []).length === 0 ? (
+              <div>
+                لا يوجد غائبون النهاردة — الحاضرون {rich.presentCount ?? 0} من {rich.totalStaff ?? 0}.
+                {(rich.onLeaveNames || []).length > 0 && <span className="text-slate-500 dark:text-slate-400"> في إجازة: {(rich.onLeaveNames || []).join('، ')}.</span>}
+              </div>
+            ) : (
+              (rich.absent || []).map((a) => (
+                <div key={a.employeeId} className="space-y-0.5">
+                  <div>
+                    <span className="font-bold">{a.name}</span>
+                    <span className="text-red-600 dark:text-red-400 font-bold"> — غائب</span>
+                    <span className="text-slate-500 dark:text-slate-400"> ({a.jobTitle || a.department} — وردية {a.shiftAr})</span>
+                  </div>
+                  {a.suggestedCover.length > 0 ? (
+                    <div className="text-amber-700 dark:text-amber-300">اقتراح التغطية: {a.suggestedCover.join(' أو ')}</div>
+                  ) : (
+                    <div className="text-red-600 dark:text-red-400 font-bold">ولا يوجد مقترح تغطية</div>
+                  )}
+                </div>
+              ))
+            )}
+            {(rich.onLeaveNames || []).length > 0 && (rich.absent || []).length > 0 && (
+              <div className="text-slate-500 dark:text-slate-400">في إجازة: {(rich.onLeaveNames || []).join('، ')}.</div>
+            )}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">التغطية المقترحة اقتراح فقط — تُنفَّذ من صفحة الورديات.</div>
+          </div>
+        )}
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('shifts');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الورديات
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Rich system-help answer: the page, what it does, its tabs, and a nav button (v2). */
 function SystemHelpRichView({
   rich,
@@ -1018,6 +1206,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'alerts' && <AlertsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'guest_crm' && <GuestCrmRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'housekeeping' && <HousekeepingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'shifts' && <ShiftsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
