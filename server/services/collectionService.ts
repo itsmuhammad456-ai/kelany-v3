@@ -231,12 +231,26 @@ interface StayRow {
   phone: string;
 }
 
-export function computeCollections(db: DatabaseSync, propertyId: number, todayOverride?: string): CollectionsResult {
+export function computeCollections(
+  db: DatabaseSync,
+  propertyId: number,
+  todayOverride?: string,
+  opts?: { createdBy?: number }
+): CollectionsResult {
   const today = todayOverride || todayInPropertyTimezone(db, propertyId);
   const baseCurrency = getBaseCurrency(db, propertyId);
   const timezone = propertyTimezone(db, propertyId);
   const frequency = getCollectionReminderFrequency(db, propertyId);
 
+  // Optional scope: a receptionist sees only bookings HE created
+  // (created_by = me) — the same own-only rule as the pending-approval
+  // visibility (approvals.view gates see-all). Everything below flows
+  // from this stays query, so scoped monitor totals can never disagree
+  // with the scoped rows. A manager calls without the scope and sees
+  // all. bookings.created_by is nullable: NULL means nobody's booking
+  // (hidden from receptionists, visible to managers) — the safe
+  // direction, never a leak.
+  const scoped = opts?.createdBy != null;
   const stays = db
     .prepare(
       `SELECT s.id, s.booking_id, s.check_in_date, s.check_out_date, s.total_room_amount, s.status,
@@ -250,9 +264,10 @@ export function computeCollections(db: DatabaseSync, propertyId: number, todayOv
        WHERE s.property_id = ? AND s.status IN ('CONFIRMED', 'CHECKED_IN')
          AND b.payment_schedule IN ('PER_DAY', 'DEPOSIT_BALANCE')
          AND s.collection_mode != 'CHANNEL_COLLECTED'
+         ${scoped ? 'AND b.created_by = ?' : ''}
        ORDER BY r.room_number ASC`
     )
-    .all(propertyId) as unknown as StayRow[];
+    .all(propertyId, ...(scoped ? [opts.createdBy as number] : [])) as unknown as StayRow[];
 
   // Booking-level money, cached: approved-only summary, the same source
   // as the booking card — pending payments never reduce the OFFICIAL due
