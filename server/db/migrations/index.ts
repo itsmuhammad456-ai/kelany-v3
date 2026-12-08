@@ -46,6 +46,7 @@ import { migration045 } from './045_custody_handovers.ts';
 import { migration046 } from './046_fb_repeat_last_order.ts';
 import { migration047 } from './047_tours_financial_control.ts';
 import { migration048 } from './048_pending_aging.ts';
+import { migration049 } from './049_guest_flags_reason.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -95,5 +96,6 @@ export const ALL_MIGRATIONS = [
   migration045,
   migration046,
   migration047,
-  migration048
+  migration048,
+  migration049
 ];

@@ -53,6 +53,10 @@ interface GuestRow {
   phone: string;
   email: string;
   vip_level: string;
+  /** Guest flags (migration 049): VIP reason + blacklist, from GET /api/guests (g.*). */
+  vip_reason?: string;
+  is_blacklisted?: number;
+  blacklist_reason?: string;
   total_stays: number;
   /** Program item 16 (GAP §16): quick fields from GET /api/guests
       (list and detail) — last visit is NULL for a guest with no stays. */
@@ -73,6 +77,63 @@ interface PendingDocRow {
   guest_name: string | null;
   scanned_by_name: string;
 }
+
+/**
+ * Guest flags editor (migration 049) — manager only. The parent gates
+ * rendering on `approvals.view`; the server enforces it again on
+ * PATCH /api/guests/:id/flags. Keyed by guest id so it remounts with
+ * fresh values per guest. Blacklisting requires a reason (server 400
+ * otherwise); un-blacklisting clears the reason.
+ */
+const GuestFlagsForm: React.FC<{ guest: GuestRow; lang: Lang; onSaved: () => void }> = ({ guest, lang, onSaved }) => {
+  const [vipLevel, setVipLevel] = useState(guest.vip_level || 'STANDARD');
+  const [vipReason, setVipReason] = useState(guest.vip_reason || '');
+  const [blacklisted, setBlacklisted] = useState(Boolean(guest.is_blacklisted));
+  const [blacklistReason, setBlacklistReason] = useState(guest.blacklist_reason || '');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const ar = lang === 'ar';
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    if (blacklisted && !blacklistReason.trim()) {
+      setErr(ar ? 'سبب القائمة السوداء مطلوب' : 'Blacklist reason is required');
+      return;
+    }
+    setSaving(true);
+    try {
+      await apiFetch(`/api/guests/${guest.id}/flags`, { method: 'PATCH', body: JSON.stringify({ vipLevel, vipReason, isBlacklisted: blacklisted, blacklistReason }) });
+      onSaved();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form onSubmit={save} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+      <div className="font-extrabold">{ar ? 'علامات النزيل — مدير فقط' : 'Guest flags — manager only'}</div>
+      <div className="flex flex-wrap gap-2 items-center">
+        <label className="font-bold">{ar ? 'المستوى:' : 'Level:'}</label>
+        <select value={vipLevel} onChange={(e) => setVipLevel(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800">
+          <option value="STANDARD">{ar ? 'عادي' : 'Standard'}</option>
+          <option value="GOLD">{ar ? 'ذهبي' : 'Gold'}</option>
+          <option value="VIP">VIP</option>
+        </select>
+        <input type="text" value={vipReason} onChange={(e) => setVipReason(e.target.value)} placeholder={ar ? 'سبب الـ VIP (اختياري)' : 'VIP reason (optional)'} className="flex-1 min-w-[140px] px-2 py-1 rounded border bg-white dark:bg-slate-800" />
+      </div>
+      <label className="flex items-center gap-2 font-bold cursor-pointer">
+        <input type="checkbox" checked={blacklisted} onChange={(e) => setBlacklisted(e.target.checked)} className="w-4 h-4 accent-red-600" />
+        {ar ? 'في القائمة السوداء' : 'Blacklisted'}
+      </label>
+      {blacklisted && (
+        <input type="text" value={blacklistReason} onChange={(e) => setBlacklistReason(e.target.value)} placeholder={ar ? 'سبب القائمة السوداء (إلزامي)' : 'Blacklist reason (required)'} className="w-full px-2 py-1 rounded border bg-white dark:bg-slate-800" />
+      )}
+      {err && <div className="text-rose-600 font-bold">{err}</div>}
+      <button disabled={saving} className="px-3 py-1.5 rounded bg-slate-900 text-white font-bold disabled:opacity-50 cursor-pointer">{saving ? '…' : ar ? 'حفظ العلامات' : 'Save flags'}</button>
+    </form>
+  );
+};
 
 export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; focusGuestId?: number | null; onClearFocusGuest?: () => void; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, focusGuestId, onClearFocusGuest, initialAction, onActionConsumed, onNavigate }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
@@ -126,6 +187,9 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   };
 
   const canMerge = user.permissions.includes('guests.merge');
+  /** Guest flags (migration 049) are manager-only — same gate as the
+      server-side PATCH /api/guests/:id/flags. */
+  const canSetFlags = user.permissions.includes('approvals.view');
 
   const load = async () => {
     const res = await apiFetch<{ guests: GuestRow[] }>(`/api/guests?q=${encodeURIComponent(q)}`);
@@ -315,7 +379,18 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 return (
                 <tr key={g.id} onClick={() => openDetail(g.id)} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="p-2.5 font-mono font-bold">{g.guest_code}</td>
-                  <td className="p-2.5 font-semibold">{g.full_name_ar || g.full_name}</td>
+                  <td className="p-2.5 font-semibold">
+                    {g.full_name_ar || g.full_name}
+                    {g.is_blacklisted ? (
+                      <span className="ms-1 px-1.5 py-0.5 rounded-full bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-extrabold text-[10px] whitespace-nowrap" title={g.blacklist_reason || ''}>
+                        ⚠ {lang === 'ar' ? 'قائمة سوداء' : 'Blacklist'}
+                      </span>
+                    ) : g.vip_level && g.vip_level !== 'STANDARD' ? (
+                      <span className="ms-1 px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 font-extrabold text-[10px] whitespace-nowrap" title={g.vip_reason || ''}>
+                        {g.vip_level === 'VIP' ? 'VIP' : lang === 'ar' ? 'ذهبي' : 'Gold'}
+                      </span>
+                    ) : null}
+                  </td>
                   <td className="p-2.5 font-mono">{g.id_number}</td>
                   <td className="p-2.5">{g.phone}</td>
                   <td className="p-2.5">
@@ -350,6 +425,15 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                     </span>
                   );
                 })()}
+                {/* Guest flags (migration 049): visible to every guests.view
+                    user — the VIP badge and, above all, the blacklist
+                    banner with its reason, never hidden. */}
+                {selected.guest.vip_level && selected.guest.vip_level !== 'STANDARD' && (
+                  <span className="inline-block mt-1 ms-1 px-2 py-0.5 rounded-full font-bold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200">
+                    {selected.guest.vip_level === 'VIP' ? 'VIP' : lang === 'ar' ? 'ذهبي' : 'Gold'}
+                    {selected.guest.vip_reason ? ` — ${selected.guest.vip_reason}` : ''}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-1.5">
                 {canScanId && (
@@ -396,6 +480,20 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 <div className="font-extrabold text-sm pt-0.5 break-words" title={selected.guest.created_by_name ?? undefined}>{selected.guest.created_by_name ?? '—'}</div>
               </div>
             </div>
+            {selected.guest.is_blacklisted ? (
+              <div className="p-3 rounded-xl border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200">
+                <div className="font-extrabold">⚠ {lang === 'ar' ? 'تحذير: هذا الضيف في القائمة السوداء' : 'Warning: this guest is blacklisted'}</div>
+                <div className="mt-0.5">{lang === 'ar' ? 'السبب: ' : 'Reason: '}{selected.guest.blacklist_reason || (lang === 'ar' ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}</div>
+              </div>
+            ) : null}
+            {canSetFlags && (
+              <GuestFlagsForm
+                key={selected.guest.id}
+                guest={selected.guest}
+                lang={lang}
+                onSaved={() => { load(); openDetail(selected.guest.id); }}
+              />
+            )}
             {selected.stays.map((s) => (
               <div key={s.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between">
                 <span>{s.booking_number} — #{s.room_number}</span>

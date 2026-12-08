@@ -4776,7 +4776,15 @@ export function updateBooking(
     if (g.nationality !== undefined) guestCols.push(['nationality', g.nationality]);
     if (g.dateOfBirth !== undefined) guestCols.push(['date_of_birth', g.dateOfBirth]);
     if (g.address !== undefined) guestCols.push(['address', g.address]);
-    if (g.vipLevel !== undefined) guestCols.push(['vip_level', g.vipLevel]);
+    if (g.vipLevel !== undefined) {
+      // Guest flags are manager-only (migration 049): a receptionist
+      // editing a booking cannot promote the guest to VIP — the edit
+      // modal never sends vipLevel, so reception is unaffected.
+      if (!params.user.permissions.includes('approvals.view')) {
+        throw new ReservationError('FORBIDDEN', 'تعيين مستوى VIP صلاحية مدير فقط', 403);
+      }
+      guestCols.push(['vip_level', g.vipLevel]);
+    }
     if (guestCols.length > 0) {
       db.prepare(
         `UPDATE guests SET ${guestCols.map(([c]) => `${c} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`

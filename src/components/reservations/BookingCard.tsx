@@ -96,6 +96,11 @@ export interface BookingRow {
   full_name: string;
   full_name_ar: string;
   phone: string;
+  /** Guest flags (migration 049), from the reservations list payload. */
+  is_blacklisted?: number | boolean;
+  blacklist_reason?: string;
+  vip_level?: string;
+  vip_reason?: string;
   group_code?: string;
   group_name?: string;
   source_name_ar?: string;

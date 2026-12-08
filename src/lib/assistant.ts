@@ -9,7 +9,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
 }
 
 export interface BriefingStayItem {
@@ -194,8 +194,168 @@ export interface AnomalyFlag {
   evidence: { text: string; ref: string };
 }
 
+/** One anomaly / attention alert: severity, reason, record, page link. */
+export type AlertSeverity = 'high' | 'medium' | 'low';
+
+export type AlertRule =
+  | 'odd_price'
+  | 'duplicate_payment'
+  | 'dirty_room'
+  | 'pending_aging'
+  | 'no_payment_arrival'
+  | 'unusual_expense';
+
+export interface AlertItem {
+  rule: AlertRule;
+  severity: AlertSeverity;
+  title: string;
+  text: string;
+  amount?: number;
+  currency?: string;
+  ref: string;
+  /** Page to open for this alert (a RouteKey). */
+  linkRoute: string;
+  linkLabel: string;
+  ageDays?: number;
+  deviationPct?: number;
+  roomNumber?: string;
+  bookingNumber?: string;
+}
+
+/** One alerts answer: most severe first, calm when empty. */
+export interface AlertsRich {
+  kind: 'alerts';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  ownOnly: boolean;
+  total: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  items: AlertItem[];
+  sections: string[];
+}
+
+/** One guest-CRM answer: visits, money, VIP/blacklist, preferences, complaints. */
+export interface GuestCrmStayItem {
+  bookingNumber: string;
+  roomNumber: string;
+  checkIn: string;
+  checkOut: string;
+  status: string;
+}
+
+export interface GuestCrmRich {
+  kind: 'guest_crm';
+  guestId: number;
+  guestCode: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  vipLevel: string;
+  vipLabel: string;
+  vipReason: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  visits: number;
+  lastVisit: string | null;
+  lastVisitLabel: string;
+  totalPaidBase: number;
+  baseCurrency: string;
+  openBalanceBase: number;
+  pendingAmountBase: number;
+  creditBalanceBase: number;
+  unconvertedCurrencies: string[];
+  preferences: string[];
+  openComplaints: Array<{ title: string }>;
+  openComplaintsCount: number;
+  currentStay: { roomNumber: string; checkOut: string } | null;
+  stays: GuestCrmStayItem[];
+  ownOnly: boolean;
+}
+
 export interface AnomalyFlagsResponse {
   flags: AnomalyFlag[];
+}
+
+/** One housekeeping answer: per-worker distribution, room status, absence + coverage, late rooms, points ranking. */
+export interface HousekeepingTaskItem {
+  taskId: number;
+  roomNumber: string;
+  taskType: string;
+  taskTypeAr: string;
+  status: string;
+  statusAr: string;
+  priority: string;
+  priorityAr: string;
+  assignedTo: number | null;
+  assignedName: string | null;
+  dueAt: string | null;
+}
+
+export interface HousekeepingWorkerGroup {
+  userId: number | null;
+  name: string;
+  tasks: HousekeepingTaskItem[];
+  openCount: number;
+  doneCount: number;
+}
+
+export interface HousekeepingCoveredRoom {
+  roomNumber: string;
+  coveredBy: string;
+}
+
+export interface HousekeepingSuggestedRoom {
+  roomNumber: string;
+  suggestedBy: string;
+  reason: string;
+}
+
+export interface HousekeepingAbsentRow {
+  employeeId: number;
+  userId: number | null;
+  name: string;
+  state: 'ABSENT';
+  openTaskRooms: string[];
+  covered: HousekeepingCoveredRoom[];
+  suggested: HousekeepingSuggestedRoom[];
+  uncovered: string[];
+}
+
+export interface HousekeepingLateRoom {
+  roomNumber: string;
+  ageDays: number;
+  assignedName: string | null;
+  taskStatus: string | null;
+  taskStatusAr: string | null;
+}
+
+export interface HousekeepingLeaderRow {
+  rank: number;
+  userId: number | null;
+  name: string;
+  points: number;
+  roomsCompleted: number;
+}
+
+export interface HousekeepingRich {
+  kind: 'housekeeping';
+  date: string;
+  dateLabel: string;
+  section: 'assignment' | 'room_status' | 'absence' | 'late_rooms' | 'points';
+  ownOnly: boolean;
+  summary: { totalTasks: number; openTasks: number; doneTasks: number; dirtyCount: number; readyCount: number };
+  workers?: HousekeepingWorkerGroup[];
+  unassigned?: HousekeepingTaskItem[];
+  roomStatus?: { roomNumber: string; hkStatus: string; hkStatusAr: string; task: HousekeepingTaskItem | null };
+  absent?: HousekeepingAbsentRow[];
+  onLeaveNames?: string[];
+  presentCount?: number;
+  lateRooms?: HousekeepingLateRoom[];
+  leaderboard?: HousekeepingLeaderRow[];
+  myRank?: number | null;
 }
 
 /**

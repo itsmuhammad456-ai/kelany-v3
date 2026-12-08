@@ -48,6 +48,22 @@ import {
   getCollectionsAnswer,
   type CollectionsRich
 } from './collectionsAssistantService.ts';
+import {
+  getAlertsAnswer,
+  type AlertsRich
+} from './alertsAssistantService.ts';
+import {
+  getGuestCrmAnswer,
+  type GuestCrmRich
+} from './guestCrmAssistantService.ts';
+import {
+  getAbsenceAnswer,
+  getAssignmentAnswer,
+  getLateRoomsAnswer,
+  getLeaderboardData,
+  getRoomStatusAnswer,
+  type HousekeepingRich
+} from './housekeepingAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -82,11 +98,17 @@ export type AssistantIntent =
   | 'hk_tasks_today'
   | 'hk_points_leader'
   | 'hk_blocked_arrivals'
+  | 'hk_assignment'
+  | 'hk_room_status'
+  | 'hk_absence'
+  | 'hk_late_rooms'
   | 'hk_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
   | 'collections'
+  | 'alerts'
+  | 'guest_crm'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -95,7 +117,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -251,7 +273,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // An interrogative ANYWHERE ("غرفة 103 مين بينضفها؟") is still a
   // question about who cleans, not an order to clean.
   const asksAboutAnywhere = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
-  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي') && hkContext))) {
+  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
     return { intent: 'hk_action' };
   }
 
@@ -266,6 +288,47 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
     if (rm && has('بينضف', 'بينظف', 'نضف', 'نظف', 'مسوول', 'مسؤول', 'نظاف', 'تنظيف', 'عامل')) {
       return { intent: 'hk_room_cleaner', roomNumber: rm[1] };
+    }
+  }
+  // 0c2. Housekeeping assignment / room status / absence / late rooms
+  // (wave-1 item 5) — before the generic rules below that would swallow
+  // them: «الغرفة 305 جاهزة؟» must not return the whole ready list,
+  // «غرف متسخة من أيام» must not return the plain dirty count, and
+  // «توزيع المهام» must not return the flat task list.
+  {
+    const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    // Specific room + ready/state words -> that room's status.
+    if (rm && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
+      return { intent: 'hk_room_status', roomNumber: rm[1] };
+    }
+    // Absence + coverage: «مين غايب ومين بيغطيه؟» — «بيغطي» is the
+    // coverage verb (HousekeepingPage «تغطية غياب»), so it fires on its
+    // own; «غايب» needs an HK word (bare «مين غايب؟» stays late_today,
+    // rule 8). A shift-only question («مين بيغطي الوردية؟») is not HK.
+    const hkWord = has('نظاف', 'تنظيف', 'غرف', 'غرفه', 'عامل', 'عاملات', 'مشرف', 'فريق');
+    const shiftOnly = has('ورديه', 'وردية') && !hkWord;
+    if (
+      !shiftOnly &&
+      ((has('غايب', 'غايبه', 'غايبين', 'متغيب', 'غياب') && hkWord) ||
+        has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا') ||
+        (has('تغطيه', 'تغطية') && hkWord))
+    ) {
+      return { intent: 'hk_absence', roomNumber: rm?.[1] };
+    }
+    // Late rooms: dirty for days — «الغرف المتأخرة» / «غرف وسخة من أيام».
+    if (
+      (has('متاخر', 'متأخر', 'متأخره', 'متأخرة') || has('منذ', 'من ايام', 'منذ ايام')) &&
+      has('غرف', 'غرفه', 'وسخ', 'متسخ', 'نظاف')
+    ) {
+      return { intent: 'hk_late_rooms' };
+    }
+    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام».
+    if (
+      has('ينظف', 'ينضف', 'بينظف', 'بينضف') ||
+      (has('توزيع', 'توزيعه') && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
+      (has('بيشتغل', 'يشتغل', 'بيشتغلوا') && hkWord)
+    ) {
+      return { intent: 'hk_assignment' };
     }
   }
   if (has('متسخ')) {
@@ -304,6 +367,39 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // contexts (خزنة/بوفيه/مخزن) are NOT availability; they fall
     // through to their own intents below.
     if (availWord && !has('خزن', 'خزينه', 'الخزنه', 'بوفيه', 'مخزن', 'نقدي')) return { intent: 'availability' };
+  }
+
+  // 0d2. Guest CRM — «الضيف ده جه كام مرة؟» / «أحمد ده VIP؟» /
+  // «الضيف ده فيه مشكلة؟» / «ضيف الغرفة 305». Placed after
+  // availability (0d) and BEFORE alerts (0e): «الضيف ده فيه مشكلة؟»
+  // carries «مشكله», which 0e would otherwise catch as a general
+  // alert — with a guest word it is a guest question. A bare «فيه
+  // مشكلة؟» (no guest) still falls through to alerts. «حجز أحمد عليه
+  // كام» stays booking_balance (rule 6): it has no CRM word and no
+  // guest word. «سجل الضيف» is deliberately NOT a trigger — rule 0
+  // already refuses a bare «سجل…» as a money action.
+  {
+    const guestWord = has('ضيف', 'نزيل', 'عميل');
+    const crmWord = has('مره', 'مرات', 'زياره', 'زيارات', 'vip', 'في اي بي', 'قائمه سوداء', 'القائمه السوداء', 'قائمه السوداء', 'بلاك', 'تفضيل', 'تفضيلات', 'ملف');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const roomGuest = roomMatch && guestWord;
+    const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة', 'دفع', 'دفعه', 'دفعة');
+    const problemWithGuest = guestWord && has('مشكله', 'مشاكل');
+    if (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord)) {
+      return { intent: 'guest_crm', guestQuery: extractGuestName(rawQuestion), roomNumber: roomMatch?.[1] };
+    }
+  }
+
+  // 0e. Anomaly / attention alerts — «فيه حاجة غلط؟» / «إيه اللي محتاج
+  // انتباه؟» / «نبّهني». Placed after availability: «فيه غرف فاضية؟»
+  // has no alert word and stays availability; a general "is something
+  // wrong" question lands here. Before collections rule 7b («إيه
+  // المتأخر؟») — no shared words, but the alerts question is broader
+  // and must win when both readings exist.
+  if (
+    has('غلط', 'مشكله', 'مشاكل', 'انتباه', 'تنبيه', 'نبهني', 'شذوذ', 'مش مظبوط', 'غير طبيعي', 'حاجه تمام')
+  ) {
+    return { intent: 'alerts' };
   }
 
   // 1. Journal trace — JE number, or an amount + "راحت فين".
@@ -496,6 +592,37 @@ function extractAmount(rawQuestion: string): number | null {
   if (!m) return null;
   const n = Number(m[1]);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Guest-name words left after removing CRM filler words. Short digit
+    tokens (room numbers) are dropped — the room is carried in
+    `roomNumber` instead; a long digit run (a phone number) is kept. */
+function extractGuestName(rawQuestion: string): string | undefined {
+  const q = normalizeArabic(rawQuestion);
+  const stop = new Set([
+    'ضيف', 'الضيف', 'نزيل', 'النزيل', 'عميل', 'العميل', 'ده', 'دي', 'دا',
+    'جه', 'جاي', 'كام', 'كم', 'مره', 'المره', 'مرات', 'المرات', 'زياره',
+    'الزياره', 'زيارات', 'الزيارات', 'vip', 'في', 'اي', 'بي', 'قائمه',
+    'القائمه', 'سوداء', 'السوداء', 'بلاك', 'مشكله', 'المشكله', 'مشاكل',
+    'المشاكل', 'تفضيل', 'التفضيل', 'تفضيلات', 'التفضيلات', 'عليه',
+    'عليها', 'عند', 'عنده', 'ملف', 'الملف', 'بتاع', 'اللي', 'من', 'اخر',
+    'امتي', 'فين', 'دفع', 'دفعه', 'دفعة', 'رصيد', 'مستحق', 'فاتوره',
+    'فاتورة', 'حجز', 'الحجز', 'غرفه', 'الغرفه', 'هل', 'سنه', 'سنة',
+    'ايه', 'هو', 'هي', 'كان', 'كانت', 'فيه', 'لسه', 'موجود', 'بقي',
+    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?'
+  ]);
+  // tokensOf keeps the Arabic question mark (U+061F sits inside the
+  // Arabic block) attached to the last word — strip it first, or
+  // «مره؟» survives the stop list and poisons the name lookup.
+  const words = tokensOf(q)
+    .map((t) => t.replace(/[؟?]/g, ''))
+    .filter((t) => t.length > 0)
+    .filter((t) => {
+      if (stop.has(t)) return false;
+      if (/^\d+$/.test(t) && t.length < 7) return false;
+      return true;
+    });
+  return words.length > 0 ? words.join(' ') : undefined;
 }
 
 /** Guest-name words left after removing booking/balance filler words. */
@@ -1683,19 +1810,36 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         }
         if (intent === 'hk_points_leader') {
           const board = hkLeaderboard(db, pid, 'day', today);
+          const lb = getLeaderboardData(db, pid, user);
+          const rich: HousekeepingRich = {
+            kind: 'housekeeping',
+            date: today,
+            dateLabel: formatDateAr(today),
+            section: 'points',
+            ownOnly: lb.ownOnly,
+            summary: {
+              totalTasks: hk.tasks.length,
+              openTasks: hk.tasks.filter((t) => HK_OPEN_STATUSES.includes(t.status)).length,
+              doneTasks: hk.tasks.filter((t) => t.status === 'READY').length,
+              dirtyCount: hk.dirtyCount,
+              readyCount: hk.readyCount
+            },
+            leaderboard: lb.rows,
+            myRank: lb.myRank
+          };
           if (hkCanSeeFullLeaderboard(user)) {
             if (board.length === 0) {
-              return { intent, answer: 'لا توجد نقاط مسجلة اليوم بعد — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح.', sources: src, refused: false };
+              return { intent, answer: 'لا توجد نقاط مسجلة اليوم بعد — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح.', sources: src, refused: false, rich };
             }
             const top = board[0];
             const rest = board.slice(1, 3).map((r, i) => `${i + 2}. ${r.full_name} — ${r.points} نقطة (أكمل ${r.rooms_completed} غرفة)`).join('، ');
-            return { intent, answer: `الأول في النقاط اليوم: ${top.full_name} — ${top.points} نقطة (أكمل ${top.rooms_completed} غرفة).${rest ? ` يليه: ${rest}.` : ''}`, sources: src, refused: false };
+            return { intent, answer: `الأول في النقاط اليوم: ${top.full_name} — ${top.points} نقطة (أكمل ${top.rooms_completed} غرفة).${rest ? ` يليه: ${rest}.` : ''}`, sources: src, refused: false, rich };
           }
           const mine = board.find((r) => r.user_id === user.id);
           if (!mine) {
-            return { intent, answer: 'لا توجد نقاط مسجلة باسمك اليوم. تفاصيل نقاط باقي الفريق من صلاحيات مشرفة النظافة.', sources: src, refused: false };
+            return { intent, answer: 'لا توجد نقاط مسجلة باسمك اليوم. تفاصيل نقاط باقي الفريق من صلاحيات مشرفة النظافة.', sources: src, refused: false, rich };
           }
-          return { intent, answer: `نقاطك اليوم: ${mine.points} نقطة (أكملت ${mine.rooms_completed} غرفة).`, sources: src, refused: false };
+          return { intent, answer: `نقاطك اليوم: ${mine.points} نقطة (أكملت ${mine.rooms_completed} غرفة).`, sources: src, refused: false, rich };
         }
         // hk_blocked_arrivals
         if (hk.blocking.length === 0) {
@@ -1712,6 +1856,31 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           sources: src,
           refused: false
         };
+      }
+      // Wave-1 item 5: assignment / room status / absence+coverage /
+      // late rooms. Same gate as the HK intents above; the answers are
+      // read-only — assigning and covering stay in the Housekeeping page.
+      case 'hk_assignment':
+      case 'hk_room_status':
+      case 'hk_absence':
+      case 'hk_late_rooms': {
+        if (!hasPerm(user, 'housekeeping.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'hk_assignment') {
+          const r = getAssignmentAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hk_room_status') {
+          const r = getRoomStatusAnswer(db, pid, detected.roomNumber || '', user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hk_absence') {
+          const r = getAbsenceAnswer(db, pid, detected.roomNumber, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getLateRoomsAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
       case 'group_availability': {
@@ -2147,11 +2316,142 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           rich: coll
         };
       }
+      case 'alerts': {
+        const al = getAlertsAnswer(db, user);
+        if (!al) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const src = [`تنبيهات المساعد • ${al.date}`];
+        const ownPart = al.ownOnly ? ' (حجوزاتك فقط)' : '';
+        if (al.total === 0) {
+          return {
+            intent,
+            answer: `كل حاجة تمام — لا توجد تنبيهات تستدعي الانتباه${ownPart} (اليوم ${al.dateLabel}).`,
+            sources: src,
+            refused: false,
+            rich: al
+          };
+        }
+        const sevPart = [
+          al.highCount > 0 ? `${al.highCount} ${al.highCount === 1 ? 'خطير' : 'خطيرة'}` : '',
+          al.mediumCount > 0 ? `${al.mediumCount} ${al.mediumCount === 1 ? 'متوسط' : 'متوسطة'}` : '',
+          al.lowCount > 0 ? `${al.lowCount} ${al.lowCount === 1 ? 'بسيط' : 'بسيطة'}` : ''
+        ]
+          .filter(Boolean)
+          .join(' و');
+        const lines = al.items.map((it) => `• ${it.text}`).join('\n');
+        const more = al.total > al.items.length ? `\nو${al.total - al.items.length} تنبيهات أخرى — راجع الصفحات المعنية.` : '';
+        return {
+          intent,
+          answer: `التنبيهات — اليوم ${al.dateLabel}${ownPart}: فيه ${al.total} تنبيهات (${sevPart})، مرتبة بالأخطر أولًا:\n${lines}${more}`,
+          sources: src,
+          refused: false,
+          rich: al
+        };
+      }
+      case 'guest_crm': {
+        const query = (detected.guestQuery || '').trim();
+        if (!query && !detected.roomNumber) {
+          return {
+            intent,
+            answer: 'حدد اسم الضيف — مثال: «الضيف أحمد محمد جه كام مرة؟» أو «أحمد ده VIP؟» أو «ضيف الغرفة 305».',
+            sources: [],
+            refused: false
+          };
+        }
+        const res = getGuestCrmAnswer(db, user, query, detected.roomNumber);
+        if (!res) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (res.status === 'not-found') {
+          return {
+            intent,
+            answer: res.query ? `لم أجد ضيفًا باسم «${res.query}».` : 'لم أجد ضيفًا بهذا الوصف.',
+            sources: [],
+            refused: false
+          };
+        }
+        if (res.status === 'ambiguous') {
+          const list = res.candidates
+            .map((c) => `${c.nameAr || c.name} (${c.code})`)
+            .join('، ');
+          return {
+            intent,
+            answer: `وجدت أكثر من ضيف بهذا الاسم: ${list} — حدد الضيف باسمه الكامل أو برقم هاتفه.`,
+            sources: [],
+            refused: false
+          };
+        }
+        const r = res.rich;
+        const ownPart = r.ownOnly ? ' (حجوزاتك فقط)' : '';
+        const src = [`ملف الضيف • ${r.guestCode}`];
+        const lines: string[] = [];
+        // Blacklist first — a warning that must never be missed.
+        if (r.isBlacklisted) {
+          lines.push(`⚠ تحذير: هذا الضيف في القائمة السوداء — السبب: ${r.blacklistReason || 'بدون سبب مسجل — راجع المدير'}.`);
+        }
+        lines.push(
+          r.visits > 0
+            ? `الزيارات: ${r.visits} — آخر زيارة ${r.lastVisitLabel}.`
+            : 'بلا زيارات سابقة — ضيف جديد.'
+        );
+        lines.push(`المدفوع المعتمد: ${fmtMoney(r.totalPaidBase, r.baseCurrency)}.`);
+        if (r.openBalanceBase > 0.005) {
+          lines.push(
+            `المتبقي عليه: ${fmtMoney(r.openBalanceBase, r.baseCurrency)}${r.pendingAmountBase > 0.005 ? ` — منها معلّق بانتظار التأكيد ${fmtMoney(r.pendingAmountBase, r.baseCurrency)} (لا يُحصَّل مرة أخرى)` : ''}.`
+          );
+        } else {
+          lines.push(
+            `المتبقي عليه: 0 — مدفوع بالكامل${r.pendingAmountBase > 0.005 ? ` (وفيه معلّق بانتظار التأكيد ${fmtMoney(r.pendingAmountBase, r.baseCurrency)})` : ''}.`
+          );
+        }
+        if (r.creditBalanceBase > 0.005) {
+          lines.push(`رصيد دائن له: ${fmtMoney(r.creditBalanceBase, r.baseCurrency)}.`);
+        }
+        lines.push(
+          r.vipLevel !== 'STANDARD'
+            ? `VIP: ${r.vipLabel}${r.vipReason ? ` — ${r.vipReason}` : ''}.`
+            : 'ليس VIP (مستوى عادي).'
+        );
+        lines.push(
+          r.preferences.length > 0
+            ? `التفضيلات: ${r.preferences.join('، ')}.`
+            : 'لا تفضيلات مسجلة.'
+        );
+        if (r.openComplaintsCount > 0) {
+          const titles = r.openComplaints.map((c) => c.title).filter(Boolean).join('، ');
+          lines.push(
+            `شكاوى مفتوحة (${r.openComplaintsCount})${titles ? `: ${titles}` : ''}${r.openComplaintsCount > r.openComplaints.length ? ' — وغيرها' : ''}.`
+          );
+        } else {
+          lines.push('لا شكاوى مفتوحة.');
+        }
+        lines.push(
+          r.currentStay
+            ? `مقيم الآن: غرفة ${r.currentStay.roomNumber} حتى ${r.currentStay.checkOut}.`
+            : 'ليس مقيمًا حاليًا.'
+        );
+        if (r.stays.length > 0) {
+          lines.push(
+            `آخر الإقامات: ${r.stays.map((s) => `${s.bookingNumber} — غرفة ${s.roomNumber} (${s.checkIn} → ${s.checkOut})`).join('، ')}.`
+          );
+        }
+        if (r.unconvertedCurrencies.length > 0) {
+          lines.push(`تنبيه: مبالغ بعملة ${r.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.`);
+        }
+        return {
+          intent,
+          answer: `ملف الضيف — ${r.guestNameAr || r.guestName} (${r.guestCode})${r.phone ? ` — ${r.phone}` : ''}${ownPart}:\n${lines.join('\n')}`,
+          sources: src,
+          refused: false,
+          rich: r
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
           sources: [],
           refused: false
         };

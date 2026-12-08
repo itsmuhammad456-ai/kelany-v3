@@ -45,6 +45,12 @@ export interface FrontDeskStay {
   booking_notes?: string | null;
   has_guest_note?: number | boolean;
   attention_reasons?: AttentionReason[];
+  // Guest flags (migration 049): VIP level + blacklist, from the board
+  // payload itself (g.vip_level / g.is_blacklisted / reasons).
+  vip_level?: string;
+  vip_reason?: string;
+  is_blacklisted?: number | boolean;
+  blacklist_reason?: string;
 }
 
 export interface BoardKpis {

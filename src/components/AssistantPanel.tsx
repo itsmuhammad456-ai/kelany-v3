@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
-import type { Lang, UserSession } from '../types';
-import { askAssistant, type AvailabilityRich, type BriefingRich, type CollectionsRich } from '../lib/assistant';
+import type { Lang, UserSession, RouteKey } from '../types';
+import { askAssistant, type AlertsRich, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -38,6 +38,8 @@ interface AssistantPanelProps {
   lang: Lang;
   /** Open the booking wizard prefilled with a draft room + dates. */
   onOpenDraft?: (draft: BookingDraftTarget) => void;
+  /** Open a page (alerts link) and close the panel. */
+  onNavigate?: (route: RouteKey) => void;
 }
 
 const MANAGER_ROLES = new Set([
@@ -53,10 +55,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -364,7 +366,360 @@ function CollectionsRichView({ rich }: { rich: CollectionsRich }) {
   );
 }
 
-export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft }) => {
+/** Rich anomaly / attention alerts: one severity-colored card per alert, with a link to its page. */
+function AlertsRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: AlertsRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sevWord = (s: string) => (s === 'high' ? 'خطير' : s === 'medium' ? 'متوسط' : 'بسيط');
+  const sevCard = (s: string) =>
+    s === 'high'
+      ? 'border-s-4 border-s-red-500'
+      : s === 'medium'
+        ? 'border-s-4 border-s-amber-500'
+        : 'border-s-4 border-s-slate-300 dark:border-s-slate-600';
+  const sevChip = (s: string) =>
+    s === 'high'
+      ? 'bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-200 border-red-200 dark:border-red-800'
+      : s === 'medium'
+        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {rich.total === 0
+            ? 'كل حاجة تمام — لا توجد تنبيهات'
+            : `التنبيهات (${rich.total}${rich.highCount > 0 ? ` — ${rich.highCount} خطيرة` : ''}${rich.mediumCount > 0 ? `، ${rich.mediumCount} متوسطة` : ''}${rich.ownOnly ? ' — حجوزاتك فقط' : ''})`}
+        </div>
+        {rich.items.map((it) => (
+          <div key={`${it.rule}-${it.ref}`} className={`px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60 leading-snug bg-white dark:bg-slate-800 ${sevCard(it.severity)}`}>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-bold ${sevChip(it.severity)}`}>{sevWord(it.severity)}</span>
+              <span className="font-bold">{it.title}</span>
+            </div>
+            <div className="mt-0.5 text-slate-600 dark:text-slate-300">{it.text}</div>
+            {onNavigate && (
+              <button
+                onClick={() => {
+                  onNavigate(it.linkRoute as RouteKey);
+                  onClose();
+                }}
+                className="mt-1 px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+              >
+                فتح {it.linkLabel}
+              </button>
+            )}
+          </div>
+        ))}
+        {rich.total === 0 && (
+          <div className="px-2 py-1.5 text-[12px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-700/60">لا توجد تنبيهات تستدعي الانتباه اليوم.</div>
+        )}
+        {rich.total > rich.items.length && (
+          <div className="px-2 py-1 text-[11px] text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-700/60">
+            و{rich.total - rich.items.length} تنبيهات أخرى
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Rich guest-CRM answer: guest card with visits, money, VIP/blacklist, preferences. */
+function GuestCrmRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: GuestCrmRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const money = (n: number) => `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{rich.guestNameAr || rich.guestName} ({rich.guestCode})</span>
+          {rich.vipLevel !== 'STANDARD' && (
+            <span className="px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 text-[10px]">
+              {rich.vipLabel === 'VIP' ? 'VIP' : `ذهبي${rich.vipReason ? ` — ${rich.vipReason}` : ''}`}
+            </span>
+          )}
+          {rich.ownOnly && <span className="text-slate-400 dark:text-slate-500">— حجوزاتك فقط</span>}
+        </div>
+        {rich.isBlacklisted && (
+          <div className="px-2 py-1.5 text-[12px] font-bold bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200 border-t border-red-200 dark:border-red-800">
+            ⚠ في القائمة السوداء — السبب: {rich.blacklistReason || 'بدون سبب مسجل — راجع المدير'}
+          </div>
+        )}
+        <div className="grid grid-cols-3 divide-x divide-x-reverse divide-slate-100 dark:divide-slate-700/60 text-center border-t border-slate-100 dark:border-slate-700/60">
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">الزيارات</div>
+            <div className="font-extrabold text-sm">{rich.visits}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">آخر زيارة</div>
+            <div className="font-extrabold text-[11px] pt-0.5">{rich.lastVisit ? rich.lastVisit : '—'}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">المدفوع المعتمد</div>
+            <div className="font-extrabold text-[11px] pt-0.5">{money(rich.totalPaidBase)}</div>
+          </div>
+        </div>
+        <div className="px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug space-y-0.5">
+          <div>
+            المتبقي عليه: <span className={rich.openBalanceBase > 0.005 ? 'font-bold text-red-600 dark:text-red-400' : 'font-bold'}>{money(rich.openBalanceBase)}</span>
+            {rich.pendingAmountBase > 0.005 && <span className="text-slate-500 dark:text-slate-400"> (منها معلّق بانتظار التأكيد {money(rich.pendingAmountBase)} — لا يُحصَّل مرة أخرى)</span>}
+          </div>
+          {rich.creditBalanceBase > 0.005 && <div>رصيد دائن له: <span className="font-bold">{money(rich.creditBalanceBase)}</span></div>}
+          {rich.currentStay && <div>مقيم الآن: غرفة {rich.currentStay.roomNumber} حتى {rich.currentStay.checkOut}.</div>}
+          {rich.preferences.length > 0 && <div>التفضيلات: {rich.preferences.join('، ')}.</div>}
+          {rich.openComplaintsCount > 0 && (
+            <div className="font-bold text-amber-700 dark:text-amber-300">
+              شكاوى مفتوحة ({rich.openComplaintsCount}){rich.openComplaints.length > 0 ? `: ${rich.openComplaints.map((c) => c.title).join('، ')}` : ''}
+            </div>
+          )}
+          {rich.stays.length > 0 && (
+            <div className="text-slate-500 dark:text-slate-400">
+              آخر الإقامات: {rich.stays.map((s) => `${s.bookingNumber} — غرفة ${s.roomNumber} (${s.checkIn} → ${s.checkOut})`).join('، ')}
+            </div>
+          )}
+          {rich.unconvertedCurrencies.length > 0 && (
+            <div className="text-amber-700 dark:text-amber-300">تنبيه: مبالغ بعملة {rich.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.</div>
+          )}
+        </div>
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('guests');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح ملف الضيف
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HousekeepingTaskChip({ task }: { task: HousekeepingTaskItem }) {
+  const tone =
+    task.status === 'READY'
+      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+      : task.status === 'NEEDS_RECLEAN'
+        ? 'bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200 border-red-200 dark:border-red-800'
+        : task.status === 'IN_PROGRESS'
+          ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 border-sky-200 dark:border-sky-800'
+          : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800';
+  return (
+    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg border text-[11px] font-bold ${tone}`}>
+      غرفة {task.roomNumber} · {task.taskTypeAr} · {task.statusAr}
+      {task.priority === 'HIGH' && <span>• أولوية عالية</span>}
+    </span>
+  );
+}
+
+/** One housekeeping answer: per-worker distribution, room status, absence + coverage, late rooms, points ranking. */
+function HousekeepingRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: HousekeepingRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'assignment'
+      ? 'توزيع مهام النهاردة'
+      : rich.section === 'room_status'
+        ? 'حالة الغرفة'
+        : rich.section === 'absence'
+          ? 'الغياب والتغطية'
+          : rich.section === 'late_rooms'
+            ? 'الغرف المتأخرة'
+            : 'ترتيب النقاط';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle} — {rich.dateLabel}</span>
+          {rich.ownOnly && <span className="text-slate-400 dark:text-slate-500">— مهامك فقط</span>}
+        </div>
+        <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-100 dark:divide-slate-700/60 text-center border-t border-slate-100 dark:border-slate-700/60">
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">مهام اليوم</div>
+            <div className="font-extrabold text-sm">{rich.summary.totalTasks}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">مفتوحة</div>
+            <div className="font-extrabold text-sm">{rich.summary.openTasks}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">جاهزة</div>
+            <div className="font-extrabold text-sm">{rich.summary.doneTasks}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">متسخة</div>
+            <div className="font-extrabold text-sm">{rich.summary.dirtyCount}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">جاهزة للسكن</div>
+            <div className="font-extrabold text-sm">{rich.summary.readyCount}</div>
+          </div>
+        </div>
+
+        {rich.section === 'assignment' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug space-y-1.5">
+            {(rich.workers || []).map((w) => (
+              <div key={w.userId ?? 'unassigned'} className="text-[12px]">
+                <span className="font-bold">{w.name}</span>
+                <span className="text-slate-500 dark:text-slate-400"> — {w.tasks.length} {w.tasks.length === 1 ? 'مهمة' : 'مهام'} ({w.openCount} مفتوحة، {w.doneCount} جاهزة):</span>
+                <span className="flex flex-wrap gap-1 mt-1">
+                  {w.tasks.map((t) => (
+                    <HousekeepingTaskChip key={t.taskId} task={t} />
+                  ))}
+                </span>
+              </div>
+            ))}
+            {(rich.unassigned || []).length > 0 && (
+              <div className="text-[12px]">
+                <span className="font-bold text-amber-700 dark:text-amber-300">بلا عامل معيّن:</span>
+                <span className="flex flex-wrap gap-1 mt-1">
+                  {(rich.unassigned || []).map((t) => (
+                    <HousekeepingTaskChip key={t.taskId} task={t} />
+                  ))}
+                </span>
+              </div>
+            )}
+            {(rich.workers || []).length === 0 && (rich.unassigned || []).length === 0 && (
+              <div className="text-[12px] text-slate-500 dark:text-slate-400">لا توجد مهام مسجلة لليوم.</div>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'room_status' && rich.roomStatus && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            <div>
+              غرفة {rich.roomStatus.roomNumber}: <span className="font-bold">{rich.roomStatus.hkStatusAr || 'غير موجودة'}</span>
+            </div>
+            {rich.roomStatus.task ? (
+              <div className="flex flex-wrap gap-1">
+                <HousekeepingTaskChip task={rich.roomStatus.task} />
+                {rich.roomStatus.task.assignedName && <span className="text-slate-500 dark:text-slate-400 pt-0.5">معيّنة لـ{rich.roomStatus.task.assignedName}</span>}
+              </div>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد مهمة نظافة مسجلة لها اليوم.</div>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'absence' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {(rich.absent || []).length === 0 ? (
+              <div>
+                لا يوجد غائبون في فريق النظافة — الحاضرون {rich.presentCount ?? 0}.
+                {(rich.onLeaveNames || []).length > 0 && <span className="text-slate-500 dark:text-slate-400"> في إجازة: {(rich.onLeaveNames || []).join('، ')}.</span>}
+              </div>
+            ) : (
+              (rich.absent || []).map((a) => (
+                <div key={a.employeeId} className="space-y-0.5">
+                  <div>
+                    <span className="font-bold">{a.name}</span>
+                    <span className="text-red-600 dark:text-red-400 font-bold"> — غائب</span>
+                    {a.openTaskRooms.length > 0 && (
+                      <span className="text-slate-500 dark:text-slate-400"> — عليها {a.openTaskRooms.length} {a.openTaskRooms.length === 1 ? 'غرفة مفتوحة' : 'غرف مفتوحة'} (غرفة {a.openTaskRooms.join('، غرفة ')})</span>
+                    )}
+                  </div>
+                  {a.covered.map((c) => (
+                    <div key={`c-${c.roomNumber}`} className="text-emerald-700 dark:text-emerald-300">
+                      ✓ غرفة {c.roomNumber} مغطاة بالفعل — {c.coveredBy}
+                    </div>
+                  ))}
+                  {a.suggested.map((s) => (
+                    <div key={`s-${s.roomNumber}`} className="text-amber-700 dark:text-amber-300">
+                      اقتراح التغطية: غرفة {s.roomNumber} ← {s.suggestedBy} ({s.reason})
+                    </div>
+                  ))}
+                  {a.uncovered.length > 0 && (
+                    <div className="text-red-600 dark:text-red-400 font-bold">بلا تغطية: غرفة {a.uncovered.join('، غرفة ')}</div>
+                  )}
+                </div>
+              ))
+            )}
+            {(rich.onLeaveNames || []).length > 0 && (rich.absent || []).length > 0 && (
+              <div className="text-slate-500 dark:text-slate-400">في إجازة: {(rich.onLeaveNames || []).join('، ')}.</div>
+            )}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">التغطية المقترحة اقتراح فقط — تُنفَّذ من صفحة النظافة وتجهيز الغرف.</div>
+          </div>
+        )}
+
+        {rich.section === 'late_rooms' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            {(rich.lateRooms || []).length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد غرف متأخرة — كل الغرف المتسخة منذ أقل من 3 أيام.</div>
+            ) : (
+              (rich.lateRooms || []).map((r) => (
+                <div key={r.roomNumber}>
+                  <span className="font-bold">غرفة {r.roomNumber}</span>
+                  <span className="text-red-600 dark:text-red-400 font-bold"> — متسخة منذ {r.ageDays} {r.ageDays === 1 ? 'يوم' : r.ageDays === 2 ? 'يومين' : 'أيام'}</span>
+                  {r.taskStatusAr && <span className="text-slate-500 dark:text-slate-400"> ({r.taskStatusAr})</span>}
+                  {r.assignedName && <span className="text-slate-500 dark:text-slate-400"> — معيّنة لـ{r.assignedName}</span>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rich.section === 'points' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+            {(rich.leaderboard || []).length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد نقاط مسجلة اليوم بعد.</div>
+            ) : (
+              (rich.leaderboard || []).map((r) => (
+                <div key={r.userId ?? r.name} className="flex items-center gap-2">
+                  <span className="font-extrabold w-5 text-center">{r.rank}.</span>
+                  <span className="font-bold flex-1">{r.name}</span>
+                  <span>{r.points} نقطة</span>
+                  <span className="text-slate-500 dark:text-slate-400">({r.roomsCompleted} غرفة)</span>
+                </div>
+              ))
+            )}
+            {rich.ownOnly && rich.myRank !== null && rich.myRank !== undefined && (
+              <div className="text-slate-500 dark:text-slate-400">ترتيبك اليوم: {rich.myRank}.</div>
+            )}
+          </div>
+        )}
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('housekeeping');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة النظافة وتجهيز الغرف
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -524,6 +879,9 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   )}
                   {m.rich && m.rich.kind === 'briefing' && <BriefingRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'collections' && <CollectionsRichView rich={m.rich} />}
+                  {m.rich && m.rich.kind === 'alerts' && <AlertsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'guest_crm' && <GuestCrmRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'housekeeping' && <HousekeepingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
