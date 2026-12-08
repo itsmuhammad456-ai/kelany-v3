@@ -1408,6 +1408,13 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req:
     }
   }
   const code = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+  // Guest flags are manager-only (migration 049): a receptionist may
+  // create a plain guest, but a VIP level is a manager decision — the
+  // booking wizard never sends vipLevel, so reception is unaffected.
+  if (b.vipLevel && String(b.vipLevel).toUpperCase() !== 'STANDARD' && !req.user!.permissions.includes('approvals.view')) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'تعيين مستوى VIP صلاحية مدير فقط' });
+    return;
+  }
   const r = db
     .prepare(
       `INSERT INTO guests (
@@ -1445,6 +1452,74 @@ pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manag
     .prepare('INSERT INTO guest_notes (property_id, guest_id, note_type, title, details, created_by) VALUES (?, ?, ?, ?, ?, ?)')
     .run(req.user!.propertyId, gid, noteType || 'NOTE', title || 'Note', details || '', req.user!.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+// Guest flags (migration 049): VIP level + blacklist, manager only.
+// This endpoint is the ONLY way to change the flags from the UI — the
+// receptionist sees them (badge + check-in warning) but cannot change
+// them. Blacklisting requires a non-empty reason; un-blacklisting
+// clears it. The change is audit-logged (who flagged whom, and why).
+pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const gid = Number(req.params.id);
+  if (!req.user!.permissions.includes('approvals.view')) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'تعيين VIP / القائمة السوداء صلاحية مدير فقط' });
+    return;
+  }
+  const b = req.body || {};
+  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ? AND merged_into_guest_id IS NULL').get(gid, pid) as Record<string, unknown> | undefined;
+  if (!guest) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    return;
+  }
+  const sets: string[] = [];
+  const vals: Array<string | number> = [];
+  if (b.vipLevel !== undefined) {
+    const v = String(b.vipLevel).toUpperCase();
+    if (!['STANDARD', 'GOLD', 'VIP'].includes(v)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'vipLevel must be STANDARD, GOLD or VIP' });
+      return;
+    }
+    sets.push('vip_level = ?');
+    vals.push(v);
+  }
+  if (b.vipReason !== undefined) {
+    sets.push('vip_reason = ?');
+    vals.push(String(b.vipReason || '').slice(0, 500));
+  }
+  if (b.isBlacklisted !== undefined) {
+    const flag = b.isBlacklisted === true || b.isBlacklisted === 1 || b.isBlacklisted === '1';
+    if (flag) {
+      const reason = String(b.blacklistReason || '').trim();
+      if (!reason) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سبب القائمة السوداء مطلوب' });
+        return;
+      }
+      sets.push('is_blacklisted = 1', 'blacklist_reason = ?');
+      vals.push(reason.slice(0, 500));
+    } else {
+      sets.push('is_blacklisted = 0', "blacklist_reason = ''");
+    }
+  } else if (b.blacklistReason !== undefined) {
+    // Reason edit without toggling the flag — only meaningful when
+    // the guest is already blacklisted.
+    if (Number(guest.is_blacklisted) !== 1) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الضيف ليس في القائمة السوداء' });
+      return;
+    }
+    sets.push('blacklist_reason = ?');
+    vals.push(String(b.blacklistReason || '').trim().slice(0, 500));
+  }
+  if (sets.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'لا توجد حقول للتحديث' });
+    return;
+  }
+  const before = { vip_level: guest.vip_level, vip_reason: guest.vip_reason, is_blacklisted: guest.is_blacklisted, blacklist_reason: guest.blacklist_reason };
+  db.prepare(`UPDATE guests SET ${sets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(...vals, gid);
+  const after = db.prepare('SELECT vip_level, vip_reason, is_blacklisted, blacklist_reason FROM guests WHERE id = ?').get(gid);
+  roomAudit(db, pid, req.user!, 'GUEST_FLAGS_UPDATED', 'GUEST', gid, String(guest.full_name_ar || guest.full_name || ''), `تم تحديث علامات النزيل ${guest.full_name_ar || guest.full_name}`, before, after);
+  res.json({ ok: true, flags: after });
 });
 
 pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), (req: AuthedRequest, res) => {
@@ -2214,6 +2289,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
   const stays = db
     .prepare(
       `SELECT s.*, bk.booking_number, bk.booking_group_id, bk.suite_mode, g.full_name, g.full_name_ar, g.vip_level,
+              g.is_blacklisted, g.blacklist_reason, g.vip_reason,
               su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
        FROM stays s
        JOIN bookings bk ON bk.id = s.booking_id
@@ -2851,7 +2927,7 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
 
   const bookings = db
     .prepare(
-      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, bg.group_code, bg.group_name,
+      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.is_blacklisted, g.blacklist_reason, g.vip_level, g.vip_reason, bg.group_code, bg.group_name,
               bs.name_ar AS source_name_ar, bs.name_en AS source_name_en,
               (SELECT GROUP_CONCAT(DISTINCT pm.payment_method) FROM payments pm WHERE pm.booking_id = bk.id AND pm.status != 'REJECTED') AS payment_methods
        FROM bookings bk
@@ -4281,7 +4357,8 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
            COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
            bk.booking_number, bk.currency AS booking_currency, bk.notes AS booking_notes,
            EXISTS(SELECT 1 FROM guest_notes gn WHERE gn.guest_id = g.id) AS has_guest_note,
-           g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+           g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level,
+           g.is_blacklisted, g.blacklist_reason, g.vip_reason
     FROM stays s
     JOIN rooms r ON r.id = s.room_id
     JOIN room_types rt ON rt.id = s.room_type_id
