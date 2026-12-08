@@ -347,12 +347,13 @@ test('1. routing: the five shift questions + action refusals + negatives', async
   // «مين استلم الدفعة؟» is a money receipt, never a shift handover.
   const money = await ask(api, mgr, 'مين استلم الدفعة؟');
   assert.notEqual(money.intent, 'shift_handover', 'a payment receipt must not route to shift_handover');
-  // Stock shortage is not a shift shortage. (Pre-existing quirk, not
-  // this track's rule: rule 13 matches the substring 'خزن' inside
-  // 'المخزن' before rule 15 low_stock, so it lands on cash_boxes.)
+  // Stock shortage is not a shift shortage. (Wave-1 item 8: the old
+  // rule-13 quirk that routed 'فيه ناقص في المخزن؟' to cash_boxes is
+  // gone — a stock-shortage question is now a buffet low-stock
+  // question, fb_low_stock, answered from the Buffet page's sources.)
   const stock = await ask(api, mgr, 'فيه ناقص في المخزن؟');
   assert.notEqual(stock.intent, 'shift_shortage', 'stock shortage must never route to shift_shortage');
-  assert.equal(stock.intent, 'cash_boxes');
+  assert.equal(stock.intent, 'fb_low_stock');
 });
 
 test('2. shift_now matches GET /api/shifts/current + attendance (manager, full view)', async (t) => {
