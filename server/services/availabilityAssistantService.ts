@@ -394,7 +394,7 @@ function collectUnits(
  * whole-suite unit; taking a suite removes its children — the suite
  * blocking rule, applied to the proposal itself.
  */
-function distribute(units: Unit[], guests: number): { placed: PlacedUnit[]; unplaced: number } {
+function distributeGreedy(units: Unit[], guests: number): { placed: PlacedUnit[]; unplaced: number } {
   const pool = [...units];
   const placed: PlacedUnit[] = [];
   const pickedFloors = new Set<number>();
@@ -450,6 +450,90 @@ function distribute(units: Unit[], guests: number): { placed: PlacedUnit[]; unpl
   return { placed, unplaced: remaining };
 }
 
+function placedPrice(placed: PlacedUnit[]): number {
+  return roundMoney(placed.reduce((s, p) => s + p.total, 0));
+}
+
+/**
+ * Distribution with a suite-vs-children repair.
+ *
+ * The greedy takes the largest unit first — a whole suite (capacity 10)
+ * beats its children (3+4+4 = 11). Taking the suite therefore LOSES one
+ * seat of total capacity: a group exactly equal to the hotel's total free
+ * capacity (58 in the seed) would come out one person short. So for every
+ * suite whose free children sum exceeds the suite capacity, the greedy is
+ * retried WITHOUT that suite (children individually) and the better run
+ * wins: more placed first, cheaper total on a tie. That keeps the v1
+ * behaviour for the common cases (group 10 → suite alone 3,000; group 50
+ * → suite + rooms, cheaper than children individually) while the
+ * distribution never places fewer people than the hotel can actually hold.
+ */
+function distribute(units: Unit[], guests: number): { placed: PlacedUnit[]; unplaced: number } {
+  let best = distributeGreedy(units, guests);
+  for (const suite of units.filter((u) => u.kind === 'suite')) {
+    const childrenSum = units
+      .filter((u) => u.kind === 'room' && suite.roomIds.includes(u.roomId!))
+      .reduce((s, u) => s + u.capacity, 0);
+    if (childrenSum <= suite.capacity) continue;
+    const alt = distributeGreedy(
+      units.filter((u) => u !== suite),
+      guests
+    );
+    if (alt.unplaced < best.unplaced || (alt.unplaced === best.unplaced && placedPrice(alt.placed) < placedPrice(best.placed))) {
+      best = alt;
+    }
+  }
+  return best;
+}
+
+export interface FreeRoomItem {
+  roomId: number;
+  roomNumber: string;
+  typeName: string;
+  floorName: string;
+  capacity: number;
+  nightlyRate: number;
+}
+
+function toFreeRoom(u: Unit): FreeRoomItem {
+  return {
+    roomId: u.roomId!,
+    roomNumber: u.roomNumber,
+    typeName: u.typeName,
+    floorName: u.floorName,
+    capacity: u.capacity,
+    nightlyRate: u.nightlyRate
+  };
+}
+
+function byRoomNumber(a: FreeRoomItem, b: FreeRoomItem): number {
+  const na = Number.parseInt(a.roomNumber, 10);
+  const nb = Number.parseInt(b.roomNumber, 10);
+  if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+  return a.roomNumber < b.roomNumber ? -1 : 1;
+}
+
+/**
+ * The free rooms for a range, as individual rooms (suite children stay
+ * individual rooms here — the suite whole lives in suitesWhole). Same
+ * source as the wizard endpoint (getAvailableRooms) and the distribution
+ * (collectUnits, authoritative pricing), so the list the assistant quotes
+ * matches the endpoint's room set exactly, with the same nightly rates
+ * the distribution charges.
+ */
+export function getFreeRooms(
+  db: DatabaseSync,
+  propertyId: number,
+  checkIn: string,
+  checkOut: string
+): FreeRoomItem[] {
+  const { units } = collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
+  return units
+    .filter((u) => u.kind === 'room')
+    .map(toFreeRoom)
+    .sort(byRoomNumber);
+}
+
 export function getDayAvailability(
   db: DatabaseSync,
   propertyId: number,
@@ -497,20 +581,25 @@ export function fitGroup(
   guests: number,
   checkIn: string,
   checkOut: string
-): Distribution & { day: DayAvailability } {
+): Distribution & { day: DayAvailability; freeRooms: FreeRoomItem[] } {
   if (guests <= 0) throw new AvailabilityError('عدد الأفراد غير صحيح.');
   if (checkOut <= checkIn) throw new AvailabilityError('تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول.');
   const { units, totalRooms, freeCount } = collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
   const { placed, unplaced } = distribute(units, guests);
   const totalPrice = roundMoney(placed.reduce((s, p) => s + p.total, 0));
   const day = getDayAvailability(db, propertyId, checkIn, checkOut);
+  const freeRooms = units
+    .filter((u) => u.kind === 'room')
+    .map(toFreeRoom)
+    .sort(byRoomNumber);
   return {
     placed,
     unplaced,
     totalPrice,
     currency: getBaseCurrency(db, propertyId),
     fits: unplaced === 0,
-    day: { ...day, totalRooms, freeCount }
+    day: { ...day, totalRooms, freeCount },
+    freeRooms
   };
 }
 
@@ -643,6 +732,8 @@ export interface AvailabilityRich {
   occupancyPct: number;
   freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
   suitesWhole: Array<{ name: string; available: boolean }>;
+  /** Individual free rooms (number, type, floor, capacity, nightly rate) — the rooms list, first in every answer. */
+  freeRooms: FreeRoomItem[];
   guests?: number;
   distribution?: PlacedUnit[];
   unplaced?: number;
