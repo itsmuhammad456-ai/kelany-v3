@@ -9,7 +9,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | null;
 }
 
 export interface BriefingStayItem {
@@ -192,6 +192,49 @@ export interface AnomalyFlag {
   rule: string;
   severity: string;
   evidence: { text: string; ref: string };
+}
+
+/** One anomaly / attention alert: severity, reason, record, page link. */
+export type AlertSeverity = 'high' | 'medium' | 'low';
+
+export type AlertRule =
+  | 'odd_price'
+  | 'duplicate_payment'
+  | 'dirty_room'
+  | 'pending_aging'
+  | 'no_payment_arrival'
+  | 'unusual_expense';
+
+export interface AlertItem {
+  rule: AlertRule;
+  severity: AlertSeverity;
+  title: string;
+  text: string;
+  amount?: number;
+  currency?: string;
+  ref: string;
+  /** Page to open for this alert (a RouteKey). */
+  linkRoute: string;
+  linkLabel: string;
+  ageDays?: number;
+  deviationPct?: number;
+  roomNumber?: string;
+  bookingNumber?: string;
+}
+
+/** One alerts answer: most severe first, calm when empty. */
+export interface AlertsRich {
+  kind: 'alerts';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  ownOnly: boolean;
+  total: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  items: AlertItem[];
+  sections: string[];
 }
 
 export interface AnomalyFlagsResponse {
