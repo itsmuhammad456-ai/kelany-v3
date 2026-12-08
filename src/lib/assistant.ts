@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -380,6 +380,100 @@ export interface HousekeepingRich {
   lateRooms?: HousekeepingLateRoom[];
   leaderboard?: HousekeepingLeaderRow[];
   myRank?: number | null;
+}
+
+/** One shifts & staff answer: current/next shift, shortage, handover, absence + cover. */
+export interface ShiftStaffItem {
+  employeeId: number;
+  name: string;
+  department: string;
+  jobTitle: string;
+  shiftKey: string;
+  shiftAr: string;
+  state: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE';
+  stateAr: string;
+  checkInAt: string | null;
+  minutesLate: number | null;
+}
+
+export interface ShiftGroupItem {
+  key: string;
+  labelAr: string;
+  expected: number;
+  present: number;
+  late: number;
+  absent: number;
+  onLeave: number;
+  missing: number;
+  staff: ShiftStaffItem[];
+}
+
+export interface ShiftChainItem {
+  shiftNumber: string;
+  shiftKey: string;
+  shiftAr: string;
+  status: string;
+  statusAr: string;
+  openedBy: string;
+  openedAt: string;
+  closedBy: string | null;
+  closedAt: string | null;
+  receivedBy: string | null;
+  receivedAt: string | null;
+  variance: number | null;
+}
+
+export interface CustodyHandoverItem {
+  fromName: string;
+  toName: string;
+  containerName: string;
+  amount: number;
+  currency: string;
+  status: string;
+  statusAr: string;
+  acceptedBy: string | null;
+  createdAt: string;
+}
+
+export interface ShiftAbsentItem {
+  employeeId: number;
+  name: string;
+  department: string;
+  jobTitle: string;
+  shiftAr: string;
+  suggestedCover: string[];
+}
+
+export interface ShiftsRich {
+  kind: 'shifts';
+  date: string;
+  dateLabel: string;
+  section: 'now' | 'next' | 'shortage' | 'handover' | 'absence';
+  ownOnly: boolean;
+  scopeShiftAr: string | null;
+  summary: {
+    currentShiftAr: string | null;
+    currentOpen: boolean;
+    expected: number;
+    present: number;
+    late: number;
+    absent: number;
+    onLeave: number;
+    missing: number;
+    nextShiftAr: string;
+    nextComing: number;
+    nextExpected: number;
+    hasShortage: boolean;
+  };
+  currentShift?: ShiftChainItem | null;
+  staff?: ShiftStaffItem[];
+  groups?: ShiftGroupItem[];
+  handovers?: CustodyHandoverItem[];
+  lastShift?: ShiftChainItem | null;
+  absent?: ShiftAbsentItem[];
+  onLeaveNames?: string[];
+  presentCount?: number;
+  totalStaff?: number;
 }
 
 /**
