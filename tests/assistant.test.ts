@@ -113,7 +113,16 @@ async function ask(api: ReturnType<typeof makeApi>, token: string, question: str
   assert.ok(Array.isArray(res.json.sources));
   assert.equal(typeof res.json.refused, 'boolean');
   assert.equal(typeof res.json.at, 'string');
-  return res.json as { ok: boolean; intent: string; answer: string; sources: string[]; refused: boolean; at: string };
+  return res.json as {
+    ok: boolean;
+    intent: string;
+    answer: string;
+    sources: string[];
+    refused: boolean;
+    at: string;
+    // Rich payload — shape depends on the intent (tests assert per-intent fields).
+    rich?: any;
+  };
 }
 
 async function loginAll(api: ReturnType<typeof makeApi>) {
@@ -410,17 +419,24 @@ test('8. Buffet: manager sees profit, receptionist sees sales only (profit/cost 
     assert.equal(fb.status, 200);
     const sales = Number(fb.json.sales || 0);
 
+    // Wave-1 item 8: «مبيعات البوفيه النهاردة» is now the rich
+    // fb_sales_today intent (same numbers, same direct source).
     const m = await ask(api, mgr, 'مبيعات البوفيه النهاردة والربح؟');
-    assert.equal(m.intent, 'buffet_sales');
+    assert.equal(m.intent, 'fb_sales_today');
     assert.ok(m.answer.includes(money(sales)), `Manager buffet sales must be ${money(sales)}: ${m.answer}`);
     assert.ok(m.answer.includes('الربح'), 'Manager must see profit');
 
     const r = await ask(api, rec, 'مبيعات البوفيه النهاردة والربح؟');
-    assert.equal(r.intent, 'buffet_sales');
+    assert.equal(r.intent, 'fb_sales_today');
     assert.equal(r.refused, false);
     assert.ok(r.answer.includes(money(sales)), `Receptionist buffet sales must be ${money(sales)}: ${r.answer}`);
     assert.ok(!r.answer.includes('الربح'), `Receptionist must NOT see profit: ${r.answer}`);
     assert.ok(!r.answer.includes('التكلفة'), `Receptionist must NOT see cost: ${r.answer}`);
+
+    // Regression: bare «مبيعات البوفيه النهاردة» hits fb_sales_today,
+    // not the old buffet_sales rule.
+    const bare = await ask(api, mgr, 'مبيعات البوفيه النهاردة');
+    assert.equal(bare.intent, 'fb_sales_today');
   } finally {
     await close();
   }
