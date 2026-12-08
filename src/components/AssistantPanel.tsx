@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { askAssistant, type AvailabilityRich, type BriefingRich } from '../lib/assistant';
+import { askAssistant, type AvailabilityRich, type BriefingRich, type CollectionsRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -53,10 +53,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -288,6 +288,82 @@ function BriefingRichView({ rich }: { rich: BriefingRich }) {
   );
 }
 
+/** Rich collections / debts answer: call-today list (oldest first), pending, pay-later follow-ups. */
+function CollectionsRichView({ rich }: { rich: CollectionsRich }) {
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          المستحق اليوم {rich.expectedToday.toLocaleString('en-US')} {rich.baseCurrency} على {rich.dueTodayCount} حجوزات — تم تحصيل {rich.collectedToday.toLocaleString('en-US')}، والمتأخر {rich.overdueTotal.toLocaleString('en-US')} على {rich.overdueCount}
+          {rich.ownOnly ? ' (حجوزاتك فقط)' : ''}
+        </div>
+        {rich.rows.map((r) => (
+          <div key={r.bookingNumber} className="flex items-center gap-1.5 px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60">
+            <span className="font-bold">غرفة {r.roomNumber}</span>
+            <span className="text-slate-500 dark:text-slate-400 truncate">{r.guestName}</span>
+            <span className="me-auto shrink-0 text-slate-600 dark:text-slate-300">
+              {r.totalDue.toLocaleString('en-US')} {r.currency}
+              {r.overdue > 0 && (
+                <span className="text-red-600 dark:text-red-400"> (متأخر {r.overdue.toLocaleString('en-US')} منذ {r.daysLate} {r.daysLate === 1 ? 'يوم' : 'أيام'})</span>
+              )}
+              {r.pendingAmount > 0 && (
+                <span className="text-amber-700 dark:text-amber-300"> + معلّق {r.pendingAmount.toLocaleString('en-US')}</span>
+              )}
+              {r.remindable === false && (
+                <span className="text-slate-400 dark:text-slate-500"> (سبق تذكيرها)</span>
+              )}
+            </span>
+          </div>
+        ))}
+        {rich.rowsTotal === 0 && (
+          <div className="px-2 py-1.5 text-[12px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-700/60">لا توجد ديون مستحقة اليوم</div>
+        )}
+        {rich.rowsTotal > rich.rows.length && (
+          <div className="px-2 py-1 text-[11px] text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-700/60">
+            و{rich.rowsTotal - rich.rows.length} حجوزات أخرى
+          </div>
+        )}
+      </div>
+      {rich.pendingRows.length > 0 && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 overflow-hidden">
+          <div className="px-2 py-1.5 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-bold text-amber-800 dark:text-amber-200">
+            بانتظار التأكيد {rich.pendingAwaitingConfirmation.toLocaleString('en-US')} {rich.baseCurrency} — مدفوعة على حساب النزيل ولا تُحصَّل مرة أخرى
+          </div>
+          {rich.pendingRows.map((r) => (
+            <div key={r.bookingNumber} className="flex items-center gap-1.5 px-2 py-1.5 text-[12px] border-t border-amber-100 dark:border-amber-900/60">
+              <span className="font-bold">غرفة {r.roomNumber}</span>
+              <span className="text-slate-500 dark:text-slate-400 truncate">{r.guestName}</span>
+              <span className="me-auto shrink-0 text-slate-600 dark:text-slate-300">{r.totalDue.toLocaleString('en-US')} {r.currency}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {rich.followUps.length > 0 && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+          <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+            ادفع لاحقًا — متابعة مدير ({rich.followUpCount})
+          </div>
+          {rich.followUps.map((f) => (
+            <div key={f.bookingNumber} className="px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60 leading-snug">
+              <span className="font-bold">غرفة {f.roomNumber}</span>
+              <span className="text-slate-500 dark:text-slate-400"> — {f.guestName} — عليه {f.balanceDue.toLocaleString('en-US')} {f.currency}</span>
+              {f.payLaterNote && (
+                <span className="block text-slate-500 dark:text-slate-400">ملاحظة: {f.payLaterNote}</span>
+              )}
+            </div>
+          ))}
+          {rich.followUpCount > rich.followUps.length && (
+            <div className="px-2 py-1 text-[11px] text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-700/60">
+              والإجمالي {rich.followUpCount} متابعات
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -447,6 +523,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                     <AvailabilityRichView rich={m.rich} canCreateBooking={canCreateBooking} onOpenDraft={onOpenDraft} onClose={onClose} sending={sending} send={send} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />
                   )}
                   {m.rich && m.rich.kind === 'briefing' && <BriefingRichView rich={m.rich} />}
+                  {m.rich && m.rich.kind === 'collections' && <CollectionsRichView rich={m.rich} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
