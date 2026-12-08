@@ -109,6 +109,16 @@ import {
   type WaDraftTemplate,
   type WhatsAppRich
 } from './whatsappDraftsAssistantService.ts';
+import {
+  canSeePrices,
+  getPriceAnomaliesAnswer,
+  getPriceChannelCompareAnswer,
+  getPriceSuggestAnswer,
+  getPriceWeekendAnswer,
+  resolvePriceDate,
+  resolvePriceTypeCode,
+  type PriceRich
+} from './priceSuggestionsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -172,6 +182,11 @@ export type AssistantIntent =
   | 'wa_thankyou'
   | 'wa_birthday'
   | 'wa_foreign'
+  | 'price_suggest'
+  | 'price_weekend'
+  | 'price_channel_compare'
+  | 'price_anomalies'
+  | 'price_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -187,7 +202,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -323,6 +338,9 @@ const CHANNEL_ACTION_REFUSAL =
 const FB_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا يطلب من البوفيه ولا يعدّل طلبًا ولا يلغي فاتورة ولا يسجّل دفعة بوفيه. اطلب وسجّل الدفع من صفحة البوفيه.';
 
+const PRICE_ACTION_REFUSAL =
+  'أنا بقترح أسعار بس — ما بغيرش أي سعر بنفسي. غيّر السعر من صفحة الغرف (تبويب «أنواع الغرف والأسعار»): تخفيض الاستقبال بيروح موافقة RATE_OVERRIDE والسعر القديم بيفضل لحد ما المدير يقرر، وتغيير مدير النظام فوري وموثّق بالكامل. وتغيير سعر الغرفة بيأثر على الحجوزات الجديدة بس.';
+
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
   CHECKOUT_CLEAN: 'تنظيف مغادرة', STAYOVER: 'خدمة إقامة', DEEP_CLEAN: 'تنظيف عميق',
@@ -362,6 +380,10 @@ export interface DetectedIntent {
   systemRoute?: string;
   /** wa_foreign only: which draft template to write in English. */
   waTemplate?: WaDraftTemplate;
+  /** Price intents only: resolved room-type code (STD/DLX/SUITE) or null. */
+  priceTypeCode?: string | null;
+  /** Price intents only: resolved ISO date (YYYY-MM-DD) or undefined. */
+  priceDate?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -423,6 +445,34 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       if (thankWord) return { intent: 'wa_thankyou', guestQuery, roomNumber };
       if (paymentWord) return { intent: 'wa_payment', guestQuery, roomNumber };
       return { intent: 'wa_welcome', guestQuery, roomNumber };
+    }
+  }
+
+  // 0c0b. Price ACTION (wave-1 item 10) — BEFORE money_action (rule
+  // 0): the price verbs («غيّر سعر…» / «ارفع سعر الدبل» / «اعمل سعر
+  // جديد») ARE the feature's refusal, not a generic money action —
+  // «اعمل» and «عدل» are in MONEY_ACTION_TOKENS, and «غيّر سعر
+  // غرفة 101 لـ 900» must get the specific PRICE_ACTION_REFUSAL.
+  // Only a bare imperative counts: a question word ANYWHERE or a
+  // trailing ؟ makes it a question, so «نرفع الأسعار في عطلة نهاية
+  // الأسبوع؟» and «إيه السعر المناسب؟» fall through to 0c7 below.
+  // «اقترح» is NOT an action verb — it is a suggestion request.
+  {
+    const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
+    const endsWithQuestion = /[؟?]\s*$/.test(rawQuestion.trim());
+    const anyQuestionWord = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+    // NOTE: «سعّر» is deliberately NOT an action verb here — it
+    // normalises to the noun «سعر», so listing it would refuse bare
+    // price questions («سعر الليلة»). A «سعّر غرفة 101» imperative
+    // falls through to 0c7 and gets a suggestion instead — a
+    // graceful answer, not a refusal.
+    if (
+      priceWord &&
+      !endsWithQuestion &&
+      !anyQuestionWord &&
+      hasToken('غير', 'غيري', 'ارفع', 'ارفعي', 'خفض', 'خفضي', 'عدل', 'عدلي', 'حدد', 'حددي', 'اعمل', 'اعملي', 'زود', 'زودي', 'قلل', 'قللي', 'نزل', 'نزلي')
+    ) {
+      return { intent: 'price_action' };
     }
   }
 
@@ -709,6 +759,54 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // Today's sales — «مبيعات البوفيه النهاردة كام؟».
     if (fbWord && salesWord) {
       return { intent: 'fb_sales_today' };
+    }
+  }
+
+  // 0c7. Price suggestions (wave-1 item 10, LAST wave-1 item) —
+  // suggestion ONLY: the assistant never changes a price. AFTER
+  // buffet (0c6) so «سعر البوفيه كام؟» stays a buffet question, and
+  // BEFORE availability (0d), rule 6 booking_balance («كام» + room
+  // number), rule 3 channel_receivable, and 0e alerts: «فيه غرف
+  // سعرها غلط؟» carries سعر + غلط and is a price question, while a
+  // bare «فيه حاجة غلط؟» (no سعر word) still falls through to
+  // alerts. Order inside: weekend → channel compare → anomalies →
+  // suggest. A price word + a currency word (دولار/يورو/صرف) with NO
+  // room/type word is NOT a room-price question (FX belongs to wave
+  // 3) — 0c7 skips it entirely.
+  {
+    const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
+    if (priceWord) {
+      const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+      const typeCode = resolvePriceTypeCode(rawQuestion);
+      const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
+      if (!currencyWord || roomMatch || typeCode) {
+        const weekendWord = has('ويك', 'عطله', 'عطلة', 'نهايه الاسبوع', 'نهاية الأسبوع', 'نهاية الاسبوع', 'جمعه', 'الجمعة', 'سبت', 'السبت');
+        const channelWordP = has('بوكينج', 'booking', 'اير بي', 'airbnb', 'ايربنب', 'قناه', 'قناة', 'قنوات');
+        const compareWord = has('ارخص', 'أرخص', 'اغلى', 'أغلى', 'مقارنه', 'مقارنة', 'قارن', 'فرق', 'ولا');
+        const oddWord = has('غلط', 'شاذ', 'شاذه', 'شاذة', 'غريب', 'غريبه', 'غريبة', 'مش مظبوط', 'مش طبيعي', 'مبالغ', 'اقل بكتير', 'أقل بكثير');
+        const suggestWord = has('اقترح', 'اقترحلي', 'المناسب', 'مناسب', 'ايه السعر', 'كام السعر', 'سعر الليله', 'سعر الليلة', 'راس السنه', 'رأس السنة');
+        const priceDate = resolvePriceDate(rawQuestion, formatDateISO());
+        if (weekendWord) {
+          return { intent: 'price_weekend' };
+        }
+        if (channelWordP && compareWord) {
+          return { intent: 'price_channel_compare', priceTypeCode: typeCode, priceDate: priceDate?.iso };
+        }
+        if (oddWord) {
+          return { intent: 'price_anomalies' };
+        }
+        if (suggestWord || roomMatch || typeCode || priceDate) {
+          return {
+            intent: 'price_suggest',
+            roomNumber: roomMatch?.[1],
+            priceTypeCode: typeCode,
+            priceDate: priceDate?.iso
+          };
+        }
+        // Any other price question («سعر الغرفة كام؟») still gets the
+        // per-type table for tonight — it IS a price question.
+        return { intent: 'price_suggest' };
+      }
     }
   }
 
@@ -2534,6 +2632,51 @@ export function answerQuestion(
         const r = getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'price_action': {
+        return refusalAnswer(intent, PRICE_ACTION_REFUSAL);
+      }
+      case 'price_suggest':
+      case 'price_weekend':
+      case 'price_channel_compare':
+      case 'price_anomalies': {
+        // Same gate as the Rooms page (rooms.view). Suggestion ONLY —
+        // the assistant never changes a price; applying one goes
+        // through the Rooms page / RATE_OVERRIDE path.
+        if (!canSeePrices(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'price_suggest') {
+          // A named past date is answered plainly, never suggested on.
+          const pd = detected.priceDate ? resolvePriceDate(question, today) : null;
+          if (detected.priceDate && pd?.past) {
+            return {
+              intent,
+              answer: `التاريخ ${formatDateAr(detected.priceDate)} مضى بالفعل — قولي تاريخًا قادمًا وأنا أقترحلك سعره.`,
+              sources: [`اقتراحات الأسعار • ${today}`],
+              refused: false
+            };
+          }
+          const r = getPriceSuggestAnswer(db, pid, user, {
+            roomNumber: detected.roomNumber,
+            typeCode: detected.priceTypeCode,
+            dateISO: detected.priceDate
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'price_weekend') {
+          const r = getPriceWeekendAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'price_channel_compare') {
+          const r = getPriceChannelCompareAnswer(db, pid, user, {
+            typeCode: detected.priceTypeCode,
+            dateISO: detected.priceDate
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getPriceAnomaliesAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'wa_welcome':
       case 'wa_payment':
       case 'wa_pre_arrival':
@@ -3191,7 +3334,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
