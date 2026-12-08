@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -656,6 +656,40 @@ export interface BuffetRich {
   }>;
   creditAccounts: Array<{ customerId: number; customerName: string; total: number; paid: number; remaining: number }>;
   unconvertedCurrencies: string[];
+}
+
+/** WhatsApp draft (wave-1 item 9) — a ready-to-copy draft, never a sent message. */
+export interface WhatsAppRich {
+  kind: 'whatsapp';
+  template: 'welcome' | 'payment' | 'pre_arrival' | 'thankyou' | 'birthday';
+  language: 'ar' | 'en';
+  guestId: number;
+  guestCode: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  waLink: string | null;
+  roomNumber: string;
+  bookingNumber: string;
+  checkIn: string;
+  checkOut: string;
+  checkInLabel: string;
+  checkOutLabel: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  vipLabel: string;
+  isForeign: boolean;
+  draft: string;
+  amountDue: number;
+  pendingAmount: number;
+  currency: string;
+  baseCurrency: string;
+  hasDue: boolean;
+  missingDocs: boolean;
+  docsPendingReview: boolean;
+  birthdayToday: boolean;
+  birthdayDate: string;
+  ownOnly: boolean;
 }
 
 /**
