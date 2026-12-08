@@ -9,7 +9,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
 }
 
 export interface BriefingStayItem {
@@ -86,6 +86,59 @@ export interface BriefingRich {
     inspectedCount: number;
     readyCount: number;
   } | null;
+}
+
+/** One collections / debts answer: call-today list, pending, pay-later follow-ups. */
+export interface CollectionsRowItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  dueToday: number;
+  overdue: number;
+  totalDue: number;
+  pendingAmount: number;
+  daysLate: number;
+  balanceDue: number;
+  earliestUnpaidDate: string;
+  /** False when already reminded within the booking's rhythm (shown with a «سبق تذكيرها» marker, not hidden). */
+  remindable: boolean;
+}
+
+export interface CollectionsFollowUpItem {
+  bookingNumber: string;
+  roomNumber: string;
+  guestName: string;
+  currency: string;
+  schedule: string;
+  balanceDue: number;
+  pendingAmount: number;
+  payLaterNote: string;
+  checkInDate: string;
+  checkOutDate: string;
+}
+
+export interface CollectionsRich {
+  kind: 'collections';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  ownOnly: boolean;
+  expectedToday: number;
+  collectedToday: number;
+  remaining: number;
+  overdueTotal: number;
+  overdueCount: number;
+  dueTodayCount: number;
+  followUpCount: number;
+  pendingAwaitingConfirmation: number;
+  pendingCount: number;
+  unconvertedCurrencies: string[];
+  rows: CollectionsRowItem[];
+  rowsTotal: number;
+  pendingRows: CollectionsRowItem[];
+  followUps: CollectionsFollowUpItem[];
 }
 
 export interface AvailabilityPlacedUnit {
