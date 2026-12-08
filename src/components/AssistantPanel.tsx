@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { askAssistant } from '../lib/assistant';
+import { askAssistant, type AvailabilityRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,6 +22,13 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
+  rich?: AvailabilityRich | null;
+}
+
+export interface BookingDraftTarget {
+  checkIn: string;
+  checkOut: string;
+  roomId: number;
 }
 
 interface AssistantPanelProps {
@@ -29,6 +36,8 @@ interface AssistantPanelProps {
   onClose: () => void;
   user: UserSession;
   lang: Lang;
+  /** Open the booking wizard prefilled with a draft room + dates. */
+  onOpenDraft?: (draft: BookingDraftTarget) => void;
 }
 
 const MANAGER_ROLES = new Set([
@@ -47,17 +56,39 @@ function quickChips(user: UserSession): string[] {
     return ['كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'ملخص الصباح'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
+  return ['مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'ملخص الصباح'];
 }
 
-export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang }) => {
+export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [copiedDraft, setCopiedDraft] = useState<number | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const idRef = useRef(0);
   const chips = quickChips(user);
+  const canCreateBooking = (user.permissions || []).includes('reservations.create');
+
+  const copyDraft = async (id: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Clipboard unavailable (older browsers): select-and-copy fallback.
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        /* ignore */
+      }
+      document.body.removeChild(ta);
+    }
+    setCopiedDraft(id);
+    window.setTimeout(() => setCopiedDraft((cur) => (cur === id ? null : cur)), 2000);
+  };
 
   // Close on Esc while open.
   useEffect(() => {
@@ -93,7 +124,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
         role: 'assistant',
         text: res.answer || FAILURE_LINE,
         sources: res.sources || [],
-        refused: !!res.refused
+        refused: !!res.refused,
+        rich: res.rich ?? null
       };
       setMessages((prev) => [...prev, assistantMsg]);
     } catch {
@@ -182,6 +214,91 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                     </div>
                   )}
                   <div>{m.text}</div>
+                  {m.rich && (m.rich.kind === 'availability' || m.rich.kind === 'group') && (
+                    <div className="mt-2 space-y-2">
+                      {m.rich.distribution && m.rich.distribution.length > 0 && (
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                          <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                            التوزيع على الغرف
+                          </div>
+                          {m.rich.distribution.map((u, i) => (
+                            <div
+                              key={`${u.kind}-${u.roomIds.join('-')}-${i}`}
+                              className="flex items-center gap-1.5 px-2 py-1.5 text-[12px] border-t border-slate-100 dark:border-slate-700/60"
+                            >
+                              <div className="flex-1 min-w-0 leading-snug">
+                                <span className="font-bold">{u.label}</span>
+                                <span className="text-slate-500 dark:text-slate-400"> — {u.typeName} · {u.guests} من سعة {u.capacity} · {u.total.toLocaleString('en-US')} {m.rich!.currency}</span>
+                              </div>
+                              {canCreateBooking && onOpenDraft && u.roomIds.length > 0 && (
+                                <button
+                                  onClick={() => {
+                                    onOpenDraft({ checkIn: m.rich!.checkIn, checkOut: m.rich!.checkOut, roomId: u.roomIds[0] });
+                                    onClose();
+                                  }}
+                                  className="shrink-0 px-2 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+                                >
+                                  احجز
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                          {typeof m.rich.totalPrice === 'number' && (
+                            <div className="px-2 py-1.5 bg-amber-50 dark:bg-amber-950/40 border-t border-amber-100 dark:border-amber-900 text-[12px] font-bold text-amber-800 dark:text-amber-200">
+                              الإجمالي التقديري: {m.rich.totalPrice.toLocaleString('en-US')} {m.rich.currency}
+                              {m.rich.unplaced !== undefined && m.rich.unplaced > 0 && (
+                                <span className="block text-amber-700 dark:text-amber-300 font-normal mt-0.5">
+                                  تنبيه: {m.rich.unplaced} {m.rich.unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة في هذا التاريخ
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {m.rich.cheapestShift && (
+                        <button
+                          onClick={() => send(`جروب ${m.rich!.guests ?? ''} فرد ${m.rich!.cheapestShift!.dateLabel} متاح؟`)}
+                          disabled={sending}
+                          className="block w-full text-start px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-[12px] leading-snug hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50"
+                        >
+                          ماذا لو {m.rich.cheapestShift.dateLabel}؟ يوفّر {m.rich.cheapestShift.saves.toLocaleString('en-US')} {m.rich.currency} — اضغط للسؤال عنه
+                        </button>
+                      )}
+                      {m.rich.alternatives && m.rich.alternatives.length > 0 && (
+                        <div>
+                          <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">تواريخ بديلة — اضغط للسؤال عنها:</div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {m.rich.alternatives.map((a) => (
+                              <button
+                                key={a.checkIn}
+                                onClick={() => send(a.question)}
+                                disabled={sending}
+                                className="px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 text-amber-800 dark:text-amber-200 text-[11px] font-bold hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-50"
+                              >
+                                {a.dateLabel} · {a.totalPrice.toLocaleString('en-US')} {m.rich!.currency}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {m.rich.draftText && (
+                        <details className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                          <summary className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 text-[12px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
+                            مسودة رسالة للجروب (راجعها قبل الإرسال — لا يُرسل شيء تلقائيًا)
+                          </summary>
+                          <div className="px-2.5 py-2 text-[12px] leading-relaxed whitespace-pre-wrap">{m.rich.draftText}</div>
+                          <div className="px-2 pb-2">
+                            <button
+                              onClick={() => copyDraft(m.id, m.rich!.draftText!)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                            >
+                              {copiedDraft === m.id ? 'تم النسخ ✓' : 'نسخ الرسالة'}
+                            </button>
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  )}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
