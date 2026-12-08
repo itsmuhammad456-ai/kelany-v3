@@ -56,6 +56,14 @@ import {
   getGuestCrmAnswer,
   type GuestCrmRich
 } from './guestCrmAssistantService.ts';
+import {
+  getAbsenceAnswer,
+  getAssignmentAnswer,
+  getLateRoomsAnswer,
+  getLeaderboardData,
+  getRoomStatusAnswer,
+  type HousekeepingRich
+} from './housekeepingAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -90,6 +98,10 @@ export type AssistantIntent =
   | 'hk_tasks_today'
   | 'hk_points_leader'
   | 'hk_blocked_arrivals'
+  | 'hk_assignment'
+  | 'hk_room_status'
+  | 'hk_absence'
+  | 'hk_late_rooms'
   | 'hk_action'
   | 'availability'
   | 'group_availability'
@@ -105,7 +117,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -261,7 +273,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // An interrogative ANYWHERE ("غرفة 103 مين بينضفها؟") is still a
   // question about who cleans, not an order to clean.
   const asksAboutAnywhere = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
-  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي') && hkContext))) {
+  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
     return { intent: 'hk_action' };
   }
 
@@ -276,6 +288,47 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
     if (rm && has('بينضف', 'بينظف', 'نضف', 'نظف', 'مسوول', 'مسؤول', 'نظاف', 'تنظيف', 'عامل')) {
       return { intent: 'hk_room_cleaner', roomNumber: rm[1] };
+    }
+  }
+  // 0c2. Housekeeping assignment / room status / absence / late rooms
+  // (wave-1 item 5) — before the generic rules below that would swallow
+  // them: «الغرفة 305 جاهزة؟» must not return the whole ready list,
+  // «غرف متسخة من أيام» must not return the plain dirty count, and
+  // «توزيع المهام» must not return the flat task list.
+  {
+    const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    // Specific room + ready/state words -> that room's status.
+    if (rm && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
+      return { intent: 'hk_room_status', roomNumber: rm[1] };
+    }
+    // Absence + coverage: «مين غايب ومين بيغطيه؟» — «بيغطي» is the
+    // coverage verb (HousekeepingPage «تغطية غياب»), so it fires on its
+    // own; «غايب» needs an HK word (bare «مين غايب؟» stays late_today,
+    // rule 8). A shift-only question («مين بيغطي الوردية؟») is not HK.
+    const hkWord = has('نظاف', 'تنظيف', 'غرف', 'غرفه', 'عامل', 'عاملات', 'مشرف', 'فريق');
+    const shiftOnly = has('ورديه', 'وردية') && !hkWord;
+    if (
+      !shiftOnly &&
+      ((has('غايب', 'غايبه', 'غايبين', 'متغيب', 'غياب') && hkWord) ||
+        has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا') ||
+        (has('تغطيه', 'تغطية') && hkWord))
+    ) {
+      return { intent: 'hk_absence', roomNumber: rm?.[1] };
+    }
+    // Late rooms: dirty for days — «الغرف المتأخرة» / «غرف وسخة من أيام».
+    if (
+      (has('متاخر', 'متأخر', 'متأخره', 'متأخرة') || has('منذ', 'من ايام', 'منذ ايام')) &&
+      has('غرف', 'غرفه', 'وسخ', 'متسخ', 'نظاف')
+    ) {
+      return { intent: 'hk_late_rooms' };
+    }
+    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام».
+    if (
+      has('ينظف', 'ينضف', 'بينظف', 'بينضف') ||
+      (has('توزيع', 'توزيعه') && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
+      (has('بيشتغل', 'يشتغل', 'بيشتغلوا') && hkWord)
+    ) {
+      return { intent: 'hk_assignment' };
     }
   }
   if (has('متسخ')) {
@@ -1757,19 +1810,36 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         }
         if (intent === 'hk_points_leader') {
           const board = hkLeaderboard(db, pid, 'day', today);
+          const lb = getLeaderboardData(db, pid, user);
+          const rich: HousekeepingRich = {
+            kind: 'housekeeping',
+            date: today,
+            dateLabel: formatDateAr(today),
+            section: 'points',
+            ownOnly: lb.ownOnly,
+            summary: {
+              totalTasks: hk.tasks.length,
+              openTasks: hk.tasks.filter((t) => HK_OPEN_STATUSES.includes(t.status)).length,
+              doneTasks: hk.tasks.filter((t) => t.status === 'READY').length,
+              dirtyCount: hk.dirtyCount,
+              readyCount: hk.readyCount
+            },
+            leaderboard: lb.rows,
+            myRank: lb.myRank
+          };
           if (hkCanSeeFullLeaderboard(user)) {
             if (board.length === 0) {
-              return { intent, answer: 'لا توجد نقاط مسجلة اليوم بعد — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح.', sources: src, refused: false };
+              return { intent, answer: 'لا توجد نقاط مسجلة اليوم بعد — النقاط تُحتسب عند اعتماد غرفة جاهزة بعد فحص ناجح.', sources: src, refused: false, rich };
             }
             const top = board[0];
             const rest = board.slice(1, 3).map((r, i) => `${i + 2}. ${r.full_name} — ${r.points} نقطة (أكمل ${r.rooms_completed} غرفة)`).join('، ');
-            return { intent, answer: `الأول في النقاط اليوم: ${top.full_name} — ${top.points} نقطة (أكمل ${top.rooms_completed} غرفة).${rest ? ` يليه: ${rest}.` : ''}`, sources: src, refused: false };
+            return { intent, answer: `الأول في النقاط اليوم: ${top.full_name} — ${top.points} نقطة (أكمل ${top.rooms_completed} غرفة).${rest ? ` يليه: ${rest}.` : ''}`, sources: src, refused: false, rich };
           }
           const mine = board.find((r) => r.user_id === user.id);
           if (!mine) {
-            return { intent, answer: 'لا توجد نقاط مسجلة باسمك اليوم. تفاصيل نقاط باقي الفريق من صلاحيات مشرفة النظافة.', sources: src, refused: false };
+            return { intent, answer: 'لا توجد نقاط مسجلة باسمك اليوم. تفاصيل نقاط باقي الفريق من صلاحيات مشرفة النظافة.', sources: src, refused: false, rich };
           }
-          return { intent, answer: `نقاطك اليوم: ${mine.points} نقطة (أكملت ${mine.rooms_completed} غرفة).`, sources: src, refused: false };
+          return { intent, answer: `نقاطك اليوم: ${mine.points} نقطة (أكملت ${mine.rooms_completed} غرفة).`, sources: src, refused: false, rich };
         }
         // hk_blocked_arrivals
         if (hk.blocking.length === 0) {
@@ -1786,6 +1856,31 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           sources: src,
           refused: false
         };
+      }
+      // Wave-1 item 5: assignment / room status / absence+coverage /
+      // late rooms. Same gate as the HK intents above; the answers are
+      // read-only — assigning and covering stay in the Housekeeping page.
+      case 'hk_assignment':
+      case 'hk_room_status':
+      case 'hk_absence':
+      case 'hk_late_rooms': {
+        if (!hasPerm(user, 'housekeeping.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'hk_assignment') {
+          const r = getAssignmentAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hk_room_status') {
+          const r = getRoomStatusAnswer(db, pid, detected.roomNumber || '', user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hk_absence') {
+          const r = getAbsenceAnswer(db, pid, detected.roomNumber, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getLateRoomsAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
       case 'group_availability': {
@@ -2356,7 +2451,7 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
           sources: [],
           refused: false
         };
