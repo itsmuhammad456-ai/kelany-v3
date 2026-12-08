@@ -93,6 +93,16 @@ import {
   parseChannelMonth,
   type ChannelsRich
 } from './channelsAssistantService.ts';
+import {
+  canSeeBuffet,
+  getFbLowStockAnswer,
+  getFbOpenInvoicesAnswer,
+  getFbRecipeAnswer,
+  getFbSalesAnswer,
+  getFbStaffAccountsAnswer,
+  getFbTopSellersAnswer,
+  type BuffetRich
+} from './buffetStockAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -143,6 +153,13 @@ export type AssistantIntent =
   | 'channel_airbnb'
   | 'channel_collection'
   | 'channel_action'
+  | 'fb_low_stock'
+  | 'fb_sales_today'
+  | 'fb_top_sellers'
+  | 'fb_open_invoices'
+  | 'fb_recipe_cost'
+  | 'fb_staff_accounts'
+  | 'fb_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -158,7 +175,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -290,6 +307,9 @@ const SHIFT_ACTION_REFUSAL =
 
 const CHANNEL_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا يولّد تسويات ولا يسجّل دفعات قنوات ولا يشطب فروقات. ولّد التسوية وسجّل الدفعة من صفحة القنوات.';
+
+const FB_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يطلب من البوفيه ولا يعدّل طلبًا ولا يلغي فاتورة ولا يسجّل دفعة بوفيه. اطلب وسجّل الدفع من صفحة البوفيه.';
 
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
@@ -554,6 +574,74 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // Monthly settlement — «بوكينج عليه كام الشهر ده؟» / «تسوية الشهر ده؟».
     if (settlementWord || monthWord) {
       return { intent: 'channel_monthly', channelCode, periodMonth };
+    }
+  }
+
+  // 0c6. Buffet & stock (wave-1 item 8) — read-only answers from the
+  // SAME sources as the Buffet page (/api/fb/manager + /fb/manage).
+  // AFTER channels (0c5) so «بوكينج متحصلة» stays a channel question,
+  // and BEFORE availability (0d) and the old buffet_sales/low_stock
+  // rules (14/15): «مبيعات البوفيه النهاردة» and «إيه اللي ناقص في
+  // البوفيه؟» get the rich answer now. Rule 14/15 stay as fallback
+  // for any buffet question this block misses. Money-action
+  // imperatives («اعمل طلب», «سجل طلب») were already refused by
+  // rule 0 — this block only refuses the remaining order verbs
+  // («اطلب», «ضيف») that rule 0 does not know.
+  {
+    const fbWord = has('بوفيه', 'بوفية', 'بوفيهات', 'البوفيه');
+    const stockWord = has('مخزن', 'مخزون', 'مخازن');
+    const lowWord = has('ناقص', 'ناقصه', 'ناقصة', 'نواقص', 'خلص', 'خلصت', 'خلصان', 'منخفض', 'منخفضه', 'منخفضة', 'صفر', 'نشتري', 'قايمه الشراء', 'قائمة الشراء');
+    const salesWord = has('مبيعات', 'بيع', 'ربح', 'ايراد', 'النهارده', 'اليوم', 'كام', 'دخل');
+    const topWord =
+      has('اكتر', 'أكتر', 'الأكثر', 'الاكثر', 'اعلي', 'أعلى', 'الأعلى') &&
+      has('بتتباع', 'بيتباع', 'يتباع', 'مبيع', 'مبيعات', 'بيع');
+    const invoiceWord = has('فاتوره', 'فاتورة', 'فواتير', 'طلبات', 'اوردر', 'اوردرات');
+    const openWord = has('متحصل', 'متحصله', 'مفتوح', 'مفتوحه', 'مفتوحة', 'مفتوحين', 'غير محصل', 'لسه ما اتحصل');
+    const recipeWord = has('وصفه', 'وصفة', 'وصفات', 'بيكسب', 'هامش');
+    const itemWord = has('صنف', 'الصنف', 'اصناف', 'الاصناف');
+    const staffWord = has('موظف', 'موظفين', 'موظفه', 'موظفة');
+    // Action: an imperative to order / add / void a buffet order.
+    // («اعمل طلب» / «سجل طلب» already hit rule 0 money_action.)
+    if (
+      !asksAbout &&
+      !asksAboutAnywhere &&
+      hasToken('اطلب', 'اطلبي', 'ضيف', 'ضيفي', 'اشطب', 'اشطبي', 'احذف', 'احذفي') &&
+      (fbWord || invoiceWord || has('طلب', 'اوردر'))
+    ) {
+      return { intent: 'fb_action' };
+    }
+    // Staff accounts: «حسابات الموظفين في البوفيه إيه؟» / «الموظفين
+    // عليهم كام بوفيه؟» — needs the buffet word (bare «حسابات
+    // الموظفين» could be payroll, so it falls through).
+    if (staffWord && fbWord) {
+      return { intent: 'fb_staff_accounts' };
+    }
+    // Recipe cost / margin: needs a recipe or item word — bare
+    // «تكلفة البوفيه كام؟» is today's cost, so it falls through to
+    // the sales answer below, not here.
+    if ((recipeWord || itemWord) && (fbWord || has('تكلفه', 'تكلفة'))) {
+      return { intent: 'fb_recipe_cost' };
+    }
+    // Top sellers — before sales (it shares the «مبيعات» word):
+    // «إيه أكتر حاجة بتتباع؟» / «أكتر صنف بيتباع في البوفيه؟».
+    if (topWord) {
+      return { intent: 'fb_top_sellers' };
+    }
+    // Open invoices — «الطلبات اللي لسه متحصلة كام؟» / «الفواتير
+    // المفتوحة في البوفيه». (A BK number + «متحصلة» already hit
+    // channel_collection in 0c5.)
+    if ((fbWord || invoiceWord) && openWord) {
+      return { intent: 'fb_open_invoices' };
+    }
+    // Low stock — buffet word or stock word + a low word. The only
+    // stock the assistant ever reports is FB, so «إيه ناقص في
+    // المخزن؟» is a buffet question too.
+    if ((fbWord || stockWord) && lowWord) {
+      return { intent: 'fb_low_stock' };
+    }
+    // Today's sales — «مبيعات البوفيه النهاردة كام؟».
+    if (fbWord && salesWord) {
+      return { intent: 'fb_sales_today' };
     }
   }
 
@@ -2315,6 +2403,45 @@ export function answerQuestion(
         if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'fb_action': {
+        return refusalAnswer(intent, FB_ACTION_REFUSAL);
+      }
+      case 'fb_low_stock':
+      case 'fb_sales_today':
+      case 'fb_top_sellers':
+      case 'fb_open_invoices':
+      case 'fb_recipe_cost':
+      case 'fb_staff_accounts': {
+        // Same gate as the Buffet page (/api/fb/manager + /fb/manage).
+        if (!canSeeBuffet(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const canSeeProfit = canSeeBuffetProfit(user);
+        if (intent === 'fb_low_stock') {
+          const r = getFbLowStockAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_sales_today') {
+          const r = getFbSalesAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_top_sellers') {
+          const qn = normalizeArabic(question);
+          const todayOnly = qn.includes('النهارده') || qn.includes('اليوم');
+          const r = getFbTopSellersAnswer(db, pid, user, canSeeProfit, todayOnly);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_open_invoices') {
+          const r = getFbOpenInvoicesAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_recipe_cost') {
+          const r = getFbRecipeAnswer(db, pid, user, canSeeProfit, question);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -2949,7 +3076,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
