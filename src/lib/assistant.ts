@@ -8,6 +8,55 @@ export interface AskAssistantResponse {
   sources: string[];
   refused: boolean;
   at: string;
+  /** Structured availability payload (distribution, alternatives, draft). */
+  rich?: AvailabilityRich | null;
+}
+
+export interface AvailabilityPlacedUnit {
+  kind: 'room' | 'suite';
+  roomId?: number;
+  suiteId?: number;
+  roomIds: number[];
+  label: string;
+  typeName: string;
+  floorName: string;
+  floorId: number;
+  guests: number;
+  capacity: number;
+  nightlyRate: number;
+  total: number;
+}
+
+export interface AvailabilityAlternative {
+  checkIn: string;
+  checkOut: string;
+  dateLabel: string;
+  totalPrice: number;
+  roomsCount: number;
+  fits: boolean;
+  question: string;
+}
+
+export interface AvailabilityRich {
+  kind: 'availability' | 'group';
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  dateLabel: string;
+  totalRooms: number;
+  freeCount: number;
+  occupancyPct: number;
+  freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
+  suitesWhole: Array<{ name: string; available: boolean }>;
+  guests?: number;
+  distribution?: AvailabilityPlacedUnit[];
+  unplaced?: number;
+  totalPrice?: number;
+  currency: string;
+  alternatives?: AvailabilityAlternative[];
+  cheapestShift?: { checkIn: string; dateLabel: string; totalPrice: number; saves: number } | null;
+  draftText?: string | null;
+  hints: string[];
 }
 
 export interface AnomalyFlag {
