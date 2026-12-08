@@ -842,6 +842,21 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 
             {stayWarn && <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold">{stayWarn}</div>}
 
+            {/* Blacklist warning (migration 049): shown before any
+                check-in confirm — a warning only; the decision stays
+                human, the confirm button below says so. */}
+            {stayModal.booking.is_blacklisted ? (
+              <div className="p-3 rounded-lg bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-800 text-red-800 dark:text-red-200 font-semibold space-y-1">
+                <div className="font-extrabold">⚠ {ar ? 'تحذير: هذا الضيف في القائمة السوداء' : 'Warning: this guest is blacklisted'}</div>
+                <div>{ar ? 'السبب: ' : 'Reason: '}{stayModal.booking.blacklist_reason || (ar ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}</div>
+              </div>
+            ) : stayModal.booking.vip_level && stayModal.booking.vip_level !== 'STANDARD' ? (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-bold">
+                {stayModal.booking.vip_level === 'VIP' ? 'VIP' : ar ? 'ذهبي' : 'Gold'}
+                {stayModal.booking.vip_reason ? ` — ${stayModal.booking.vip_reason}` : ''}
+              </div>
+            ) : null}
+
             {stayModal.action === 'cancel' && cancelPolicyFee !== null && (
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
                 {ar
@@ -971,7 +986,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                     (!checkoutOverride || !overrideReason.trim()))
                 }
                 className={`btn-primary ${stayModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : ''}`}>
-                {stayBusy ? '…' : (ar ? 'تأكيد' : 'Confirm')}
+                {stayBusy ? '…' : (stayModal.action === 'checkin' && stayModal.booking.is_blacklisted ? (ar ? 'تأكيد تسجيل الوصول رغم التحذير' : 'Confirm check-in despite warning') : (ar ? 'تأكيد' : 'Confirm'))}
               </button>
             </div>
           </div>
