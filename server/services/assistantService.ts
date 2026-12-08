@@ -23,6 +23,22 @@ import { getChannelOutstanding } from './channelService.ts';
 import { leaderboard as hkLeaderboard } from './housekeepingService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getBaseCurrency, getSetting, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
+import {
+  checkRoomAvailability,
+  extractGroupSize,
+  extractNights,
+  findAlternativeDates,
+  fitGroup,
+  formatDateAr,
+  getDayAvailability,
+  groupMessageDraft,
+  parseArabicDate,
+  parseArabicRange,
+  weekdayOfISO,
+  AvailabilityError,
+  type AlternativeDate,
+  type AvailabilityRich
+} from './availabilityAssistantService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
 
@@ -57,6 +73,8 @@ export type AssistantIntent =
   | 'hk_points_leader'
   | 'hk_blocked_arrivals'
   | 'hk_action'
+  | 'availability'
+  | 'group_availability'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -64,6 +82,8 @@ export interface AssistantAnswer {
   answer: string;
   sources: string[];
   refused: boolean;
+  /** Structured availability payload (AssistantPanel renders it rich). */
+  rich?: AvailabilityRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -186,6 +206,7 @@ export interface DetectedIntent {
   roomNumber?: string;
   guestQuery?: string;
   dateOffset?: number;
+  guests?: number;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -246,6 +267,31 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   }
   if (has('نقاط')) {
     return { intent: 'hk_points_leader' };
+  }
+
+  // 0d. Availability / group fit — before arrivals/occupancy (rules
+  // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
+  // are availability questions, not occupancy. Money-action
+  // imperatives («احجز…») were already refused by rule 0 above, so
+  // this block only ever ANSWERS — it never books anything.
+  {
+    const roomAv = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const guests = extractGroupSize(rawQuestion);
+    const isGroup = guests !== null || has('جروب', 'مجموعة', 'مجموعه', 'جروبات');
+    const availWord = has('متاح', 'متاحه', 'متاحة', 'فاضي', 'فاضيه', 'فاضية', 'شاغر', 'شاغره', 'اتاحه', 'إتاحة', 'الاتاحه', 'الإتاحة', 'متوفر', 'متوفره', 'متوفرة');
+    const dateHint = /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/\-]\s*\d{1,2}/.test(q) ||
+      has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
+    const roomWord = has('غرف', 'غرفه', 'غرفة');
+    if (roomAv && availWord) return { intent: 'availability', roomNumber: roomAv[1] };
+    if (isGroup && (availWord || dateHint || roomWord)) {
+      return { intent: 'group_availability', guests: guests ?? undefined };
+    }
+    if (availWord && (roomWord || dateHint)) return { intent: 'availability' };
+    if (roomWord && dateHint && has('فيه', 'هل')) return { intent: 'availability' };
+    // Bare «هل متاح؟» — the answer asks for the date. Money/HK
+    // contexts (خزنة/بوفيه/مخزن) are NOT availability; they fall
+    // through to their own intents below.
+    if (availWord && !has('خزن', 'خزينه', 'الخزنه', 'بوفيه', 'مخزن', 'نقدي')) return { intent: 'availability' };
   }
 
   // 1. Journal trace — JE number, or an amount + "راحت فين".
@@ -1606,11 +1652,251 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           refused: false
         };
       }
+      case 'availability':
+      case 'group_availability': {
+        // Same gate as GET /api/reservations/availability, the endpoint
+        // that owns these numbers.
+        if (!hasPerm(user, 'reservations.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const src = [`الإتاحة • ${today}`];
+        // Resolve the date(s) the user means — the resolved date is
+        // always shown in the answer, so a wrong guess is visible.
+        let checkIn: string;
+        let checkOut: string;
+        let dateNote = '';
+        const range = parseArabicRange(rawQuestion, today);
+        if (range) {
+          [checkIn, checkOut] = range;
+        } else {
+          const parsed = parseArabicDate(rawQuestion, today);
+          if (!parsed) {
+            return {
+              intent,
+              answer: 'في أي تاريخ؟ قولي اليوم — مثلًا «يوم 20» أو «20 ديسمبر» أو «بكرة» — وأنا أقولك المتاح. ولو جروب، قولي عدد الأفراد — مثلًا «جروب 50 فرد يوم 20».',
+              sources: src,
+              refused: false
+            };
+          }
+          if (parsed.note === 'past') {
+            return {
+              intent,
+              answer: `التاريخ ${formatDateAr(parsed.iso)} مضى بالفعل — قولي تاريخًا قادمًا.`,
+              sources: src,
+              refused: false
+            };
+          }
+          checkIn = parsed.iso;
+          if (parsed.note === 'next-month') dateNote = ' (التاريخ ده عدى الشهر ده — فحسبت الشهر الجاي)';
+          if (parsed.note === 'next-year') dateNote = ' (التاريخ ده عدى السنة دي — فحسبت السنة الجاية)';
+          checkOut = addDaysISO(checkIn, extractNights(rawQuestion));
+        }
+        const nights = Math.max(
+          1,
+          Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000)
+        );
+        const dateLabel = formatDateAr(checkIn);
+        const nightsLabel = nights === 1 ? 'ليلة واحدة' : `${nights} ليالٍ`;
+        const hints: string[] = [];
+        const wd = weekdayOfISO(checkIn);
+        if (wd === 5 || wd === 6) hints.push('يوم جمعة/سبت — عطلة نهاية الأسبوع، والطلب عادة أعلى.');
+        const hintText = () => (hints.length > 0 ? ` ${hints.join(' ')}` : '');
+
+        // One specific room: «غرفة 103 فاضية يوم 20؟»
+        if (intent === 'availability' && detected.roomNumber) {
+          try {
+            const rc = checkRoomAvailability(db, pid, detected.roomNumber, checkIn, checkOut);
+            if (rc.free) {
+              return {
+                intent,
+                answer: `غرفة ${rc.roomNumber} متاحة من ${dateLabel} إلى ${formatDateAr(checkOut)} (${nightsLabel}).${dateNote}`,
+                sources: src,
+                refused: false
+              };
+            }
+            const why =
+              rc.reason === 'maintenance'
+                ? 'خارج الخدمة/صيانة'
+                : rc.reason === 'channel'
+                  ? 'محجوزة من قناة حجز (Booking.com/Airbnb)'
+                  : 'محجوزة في هذه التواريخ';
+            const alts = findAlternativeDates(db, pid, 1, checkIn, checkOut);
+            const altText = alts.length > 0 ? ` أقرب التواريخ المتاحة لها: ${alts.map((a) => a.dateLabel).join('، ')}.` : '';
+            return {
+              intent,
+              answer: `غرفة ${rc.roomNumber} غير متاحة من ${dateLabel} إلى ${formatDateAr(checkOut)} — ${why}.${dateNote}${altText}`,
+              sources: src,
+              refused: false,
+              rich: {
+                kind: 'availability',
+                checkIn,
+                checkOut,
+                nights,
+                dateLabel,
+                totalRooms: 0,
+                freeCount: 0,
+                occupancyPct: 0,
+                freeByType: [],
+                suitesWhole: [],
+                currency: getBaseCurrency(db, pid),
+                alternatives: alts,
+                cheapestShift: null,
+                draftText: null,
+                hints
+              }
+            };
+          } catch (e) {
+            if (e instanceof AvailabilityError) {
+              return { intent, answer: e.message, sources: src, refused: false };
+            }
+            throw e;
+          }
+        }
+
+        // A group: «جروب 50 فرد يوم 20 متاح؟» — distribute, price,
+        // and always suggest alternatives when it does not fit.
+        if (intent === 'group_availability') {
+          const guests = detected.guests ?? extractGroupSize(rawQuestion);
+          if (!guests) {
+            return {
+              intent,
+              answer: `تمام — الجروب كام فرد؟ قولي العدد — مثلًا «جروب 50 فرد ${dateLabel}».`,
+              sources: src,
+              refused: false
+            };
+          }
+          const fit = fitGroup(db, pid, guests, checkIn, checkOut);
+          const day = fit.day;
+          if (day.occupancyPct >= 80) hints.push(`الإشغال مرتفع (${fmtPct(day.occupancyPct)}) — يُفضل تأكيد الحجز مبكرًا.`);
+          const distText = fit.placed
+            .map((p) => `${p.label} (${p.typeName}${p.floorName ? `، ${p.floorName}` : ''} — ${p.guests} ${p.guests === 1 ? 'فرد' : 'أفراد'}، سعة ${p.capacity})`)
+            .join('، ');
+          const perPerson = guests > 0 ? roundMoney(fit.totalPrice / guests) : 0;
+          let alternatives: AlternativeDate[] = [];
+          let cheapestShift: AvailabilityRich['cheapestShift'] = null;
+          if (!fit.fits) {
+            alternatives = findAlternativeDates(db, pid, guests, checkIn, checkOut);
+          } else {
+            // «ماذا لو» قبل/بعد بيوم: أرخص نافذة مناسبة.
+            for (const off of [-1, 1]) {
+              const altIn = addDaysISO(checkIn, off);
+              const altOut = addDaysISO(checkOut, off);
+              const altFit = fitGroup(db, pid, guests, altIn, altOut);
+              if (altFit.fits && altFit.totalPrice < fit.totalPrice) {
+                if (!cheapestShift || altFit.totalPrice < cheapestShift.totalPrice) {
+                  cheapestShift = {
+                    checkIn: altIn,
+                    dateLabel: formatDateAr(altIn),
+                    totalPrice: altFit.totalPrice,
+                    saves: roundMoney(fit.totalPrice - altFit.totalPrice)
+                  };
+                }
+              }
+            }
+          }
+          const draftText = groupMessageDraft(guests, checkIn, checkOut, nights, fit.placed, fit.unplaced, fit.totalPrice, fit.currency);
+          const rich: AvailabilityRich = {
+            kind: 'group',
+            checkIn,
+            checkOut,
+            nights,
+            dateLabel,
+            totalRooms: day.totalRooms,
+            freeCount: day.freeCount,
+            occupancyPct: day.occupancyPct,
+            freeByType: day.freeByType,
+            suitesWhole: day.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
+            guests,
+            distribution: fit.placed,
+            unplaced: fit.unplaced,
+            totalPrice: fit.totalPrice,
+            currency: fit.currency,
+            alternatives,
+            cheapestShift,
+            draftText,
+            hints
+          };
+          if (fit.fits) {
+            const shiftText = cheapestShift
+              ? ` ماذا لو وصل الجروب ${cheapestShift.dateLabel} بدلًا من ${dateLabel}؟ يوفّر ${fmtMoney(cheapestShift.saves, fit.currency)}.`
+              : '';
+            return {
+              intent,
+              answer: `جروب ${guests} فرد يوم ${dateLabel} يناسب ✓ — التوزيع (${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'}): ${distText}. الإجمالي التقديري ${fmtMoney(fit.totalPrice, fit.currency)} لـ${nightsLabel} (حوالي ${fmtMoney(perPerson, fit.currency)} للفرد في الليلة — بدون ضريبة، تُضاف فقط عند الطلب).${dateNote}${shiftText}${hintText()}`,
+              sources: src,
+              refused: false,
+              rich
+            };
+          }
+          const placedCount = guests - fit.unplaced;
+          const altText =
+            alternatives.length > 0
+              ? ` أقرب التواريخ التي يناسبها الجروب كاملًا: ${alternatives.map((a) => `${a.dateLabel} (${fmtMoney(a.totalPrice, fit.currency)}، ${a.roomsCount} غرف)`).join('، ')}.`
+              : '';
+          return {
+            intent,
+            answer: `جروب ${guests} فرد يوم ${dateLabel} لا يناسب كاملًا — يناسب ${placedCount} ${placedCount === 1 ? 'فرد' : 'فردًا'} في ${fit.placed.length} ${fit.placed.length === 1 ? 'غرفة' : 'غرف'} (${distText})، ويتبقى ${fit.unplaced} ${fit.unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة.${dateNote}${altText}${hintText()} مسودة رسالة للجروب جاهزة بالأسفل — راجعها قبل الإرسال.`,
+            sources: src,
+            refused: false,
+            rich
+          };
+        }
+
+        // Plain day availability: «هل متاح يوم 20؟»
+        const day = getDayAvailability(db, pid, checkIn, checkOut);
+        if (day.occupancyPct >= 80) hints.push(`الإشغال مرتفع (${fmtPct(day.occupancyPct)}) — يُفضل تأكيد الحجز مبكرًا.`);
+        const rich: AvailabilityRich = {
+          kind: 'availability',
+          checkIn,
+          checkOut,
+          nights,
+          dateLabel,
+          totalRooms: day.totalRooms,
+          freeCount: day.freeCount,
+          occupancyPct: day.occupancyPct,
+          freeByType: day.freeByType,
+          suitesWhole: day.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
+          currency: day.currency,
+          alternatives: [],
+          cheapestShift: null,
+          draftText: null,
+          hints
+        };
+        if (day.freeCount > 0) {
+          const byTypeText = day.freeByType.map((t) => `${t.typeName} ${t.count} (من ${fmtMoney(t.nightlyFrom, day.currency)})`).join('، ');
+          const suiteText =
+            day.suitesWhole.length > 0
+              ? ` ${day.suitesWhole
+                  .map((s) =>
+                    s.available
+                      ? `${s.name} متاح كاملًا`
+                      : `${s.name} غير متاح كاملًا${s.blockedRooms.length > 0 ? ` (محجوزة: غرفة ${s.blockedRooms.join('، ')})` : ''}`
+                  )
+                  .join('، ')}.`
+              : '';
+          return {
+            intent,
+            answer: `يوم ${dateLabel} متاح ✓ — ${day.freeCount} غرفة فاضية من أصل ${day.totalRooms}: ${byTypeText}.${suiteText}${dateNote}${hintText()}`,
+            sources: src,
+            refused: false,
+            rich
+          };
+        }
+        const alternatives = findAlternativeDates(db, pid, 1, checkIn, checkOut);
+        const altText = alternatives.length > 0 ? ` أقرب التواريخ المتاحة: ${alternatives.map((a) => a.dateLabel).join('، ')}.` : '';
+        return {
+          intent,
+          answer: `يوم ${dateLabel} غير متاح — مفيش غرف فاضية (الإشغال ${fmtPct(day.occupancyPct)}).${dateNote}${altText}${hintText()}`,
+          sources: src,
+          refused: false,
+          rich: { ...rich, alternatives }
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي. جرّب: «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: الوصول والمغادرة، التحصيل، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب). جرّب: «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
           sources: [],
           refused: false
         };
