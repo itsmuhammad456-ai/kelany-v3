@@ -52,6 +52,10 @@ import {
   getAlertsAnswer,
   type AlertsRich
 } from './alertsAssistantService.ts';
+import {
+  getGuestCrmAnswer,
+  type GuestCrmRich
+} from './guestCrmAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -92,6 +96,7 @@ export type AssistantIntent =
   | 'briefing'
   | 'collections'
   | 'alerts'
+  | 'guest_crm'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -100,7 +105,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -311,6 +316,27 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     if (availWord && !has('خزن', 'خزينه', 'الخزنه', 'بوفيه', 'مخزن', 'نقدي')) return { intent: 'availability' };
   }
 
+  // 0d2. Guest CRM — «الضيف ده جه كام مرة؟» / «أحمد ده VIP؟» /
+  // «الضيف ده فيه مشكلة؟» / «ضيف الغرفة 305». Placed after
+  // availability (0d) and BEFORE alerts (0e): «الضيف ده فيه مشكلة؟»
+  // carries «مشكله», which 0e would otherwise catch as a general
+  // alert — with a guest word it is a guest question. A bare «فيه
+  // مشكلة؟» (no guest) still falls through to alerts. «حجز أحمد عليه
+  // كام» stays booking_balance (rule 6): it has no CRM word and no
+  // guest word. «سجل الضيف» is deliberately NOT a trigger — rule 0
+  // already refuses a bare «سجل…» as a money action.
+  {
+    const guestWord = has('ضيف', 'نزيل', 'عميل');
+    const crmWord = has('مره', 'مرات', 'زياره', 'زيارات', 'vip', 'في اي بي', 'قائمه سوداء', 'القائمه السوداء', 'قائمه السوداء', 'بلاك', 'تفضيل', 'تفضيلات', 'ملف');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const roomGuest = roomMatch && guestWord;
+    const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة', 'دفع', 'دفعه', 'دفعة');
+    const problemWithGuest = guestWord && has('مشكله', 'مشاكل');
+    if (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord)) {
+      return { intent: 'guest_crm', guestQuery: extractGuestName(rawQuestion), roomNumber: roomMatch?.[1] };
+    }
+  }
+
   // 0e. Anomaly / attention alerts — «فيه حاجة غلط؟» / «إيه اللي محتاج
   // انتباه؟» / «نبّهني». Placed after availability: «فيه غرف فاضية؟»
   // has no alert word and stays availability; a general "is something
@@ -513,6 +539,37 @@ function extractAmount(rawQuestion: string): number | null {
   if (!m) return null;
   const n = Number(m[1]);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Guest-name words left after removing CRM filler words. Short digit
+    tokens (room numbers) are dropped — the room is carried in
+    `roomNumber` instead; a long digit run (a phone number) is kept. */
+function extractGuestName(rawQuestion: string): string | undefined {
+  const q = normalizeArabic(rawQuestion);
+  const stop = new Set([
+    'ضيف', 'الضيف', 'نزيل', 'النزيل', 'عميل', 'العميل', 'ده', 'دي', 'دا',
+    'جه', 'جاي', 'كام', 'كم', 'مره', 'المره', 'مرات', 'المرات', 'زياره',
+    'الزياره', 'زيارات', 'الزيارات', 'vip', 'في', 'اي', 'بي', 'قائمه',
+    'القائمه', 'سوداء', 'السوداء', 'بلاك', 'مشكله', 'المشكله', 'مشاكل',
+    'المشاكل', 'تفضيل', 'التفضيل', 'تفضيلات', 'التفضيلات', 'عليه',
+    'عليها', 'عند', 'عنده', 'ملف', 'الملف', 'بتاع', 'اللي', 'من', 'اخر',
+    'امتي', 'فين', 'دفع', 'دفعه', 'دفعة', 'رصيد', 'مستحق', 'فاتوره',
+    'فاتورة', 'حجز', 'الحجز', 'غرفه', 'الغرفه', 'هل', 'سنه', 'سنة',
+    'ايه', 'هو', 'هي', 'كان', 'كانت', 'فيه', 'لسه', 'موجود', 'بقي',
+    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?'
+  ]);
+  // tokensOf keeps the Arabic question mark (U+061F sits inside the
+  // Arabic block) attached to the last word — strip it first, or
+  // «مره؟» survives the stop list and poisons the name lookup.
+  const words = tokensOf(q)
+    .map((t) => t.replace(/[؟?]/g, ''))
+    .filter((t) => t.length > 0)
+    .filter((t) => {
+      if (stop.has(t)) return false;
+      if (/^\d+$/.test(t) && t.length < 7) return false;
+      return true;
+    });
+  return words.length > 0 ? words.join(' ') : undefined;
 }
 
 /** Guest-name words left after removing booking/balance filler words. */
@@ -2197,11 +2254,109 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           rich: al
         };
       }
+      case 'guest_crm': {
+        const query = (detected.guestQuery || '').trim();
+        if (!query && !detected.roomNumber) {
+          return {
+            intent,
+            answer: 'حدد اسم الضيف — مثال: «الضيف أحمد محمد جه كام مرة؟» أو «أحمد ده VIP؟» أو «ضيف الغرفة 305».',
+            sources: [],
+            refused: false
+          };
+        }
+        const res = getGuestCrmAnswer(db, user, query, detected.roomNumber);
+        if (!res) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (res.status === 'not-found') {
+          return {
+            intent,
+            answer: res.query ? `لم أجد ضيفًا باسم «${res.query}».` : 'لم أجد ضيفًا بهذا الوصف.',
+            sources: [],
+            refused: false
+          };
+        }
+        if (res.status === 'ambiguous') {
+          const list = res.candidates
+            .map((c) => `${c.nameAr || c.name} (${c.code})`)
+            .join('، ');
+          return {
+            intent,
+            answer: `وجدت أكثر من ضيف بهذا الاسم: ${list} — حدد الضيف باسمه الكامل أو برقم هاتفه.`,
+            sources: [],
+            refused: false
+          };
+        }
+        const r = res.rich;
+        const ownPart = r.ownOnly ? ' (حجوزاتك فقط)' : '';
+        const src = [`ملف الضيف • ${r.guestCode}`];
+        const lines: string[] = [];
+        // Blacklist first — a warning that must never be missed.
+        if (r.isBlacklisted) {
+          lines.push(`⚠ تحذير: هذا الضيف في القائمة السوداء — السبب: ${r.blacklistReason || 'بدون سبب مسجل — راجع المدير'}.`);
+        }
+        lines.push(
+          r.visits > 0
+            ? `الزيارات: ${r.visits} — آخر زيارة ${r.lastVisitLabel}.`
+            : 'بلا زيارات سابقة — ضيف جديد.'
+        );
+        lines.push(`المدفوع المعتمد: ${fmtMoney(r.totalPaidBase, r.baseCurrency)}.`);
+        if (r.openBalanceBase > 0.005) {
+          lines.push(
+            `المتبقي عليه: ${fmtMoney(r.openBalanceBase, r.baseCurrency)}${r.pendingAmountBase > 0.005 ? ` — منها معلّق بانتظار التأكيد ${fmtMoney(r.pendingAmountBase, r.baseCurrency)} (لا يُحصَّل مرة أخرى)` : ''}.`
+          );
+        } else {
+          lines.push(
+            `المتبقي عليه: 0 — مدفوع بالكامل${r.pendingAmountBase > 0.005 ? ` (وفيه معلّق بانتظار التأكيد ${fmtMoney(r.pendingAmountBase, r.baseCurrency)})` : ''}.`
+          );
+        }
+        if (r.creditBalanceBase > 0.005) {
+          lines.push(`رصيد دائن له: ${fmtMoney(r.creditBalanceBase, r.baseCurrency)}.`);
+        }
+        lines.push(
+          r.vipLevel !== 'STANDARD'
+            ? `VIP: ${r.vipLabel}${r.vipReason ? ` — ${r.vipReason}` : ''}.`
+            : 'ليس VIP (مستوى عادي).'
+        );
+        lines.push(
+          r.preferences.length > 0
+            ? `التفضيلات: ${r.preferences.join('، ')}.`
+            : 'لا تفضيلات مسجلة.'
+        );
+        if (r.openComplaintsCount > 0) {
+          const titles = r.openComplaints.map((c) => c.title).filter(Boolean).join('، ');
+          lines.push(
+            `شكاوى مفتوحة (${r.openComplaintsCount})${titles ? `: ${titles}` : ''}${r.openComplaintsCount > r.openComplaints.length ? ' — وغيرها' : ''}.`
+          );
+        } else {
+          lines.push('لا شكاوى مفتوحة.');
+        }
+        lines.push(
+          r.currentStay
+            ? `مقيم الآن: غرفة ${r.currentStay.roomNumber} حتى ${r.currentStay.checkOut}.`
+            : 'ليس مقيمًا حاليًا.'
+        );
+        if (r.stays.length > 0) {
+          lines.push(
+            `آخر الإقامات: ${r.stays.map((s) => `${s.bookingNumber} — غرفة ${s.roomNumber} (${s.checkIn} → ${s.checkOut})`).join('، ')}.`
+          );
+        }
+        if (r.unconvertedCurrencies.length > 0) {
+          lines.push(`تنبيه: مبالغ بعملة ${r.unconvertedCurrencies.join('، ')} لم تدخل الإجمالي لعدم وجود سعر صرف محفوظ.`);
+        }
+        return {
+          intent,
+          answer: `ملف الضيف — ${r.guestNameAr || r.guestName} (${r.guestCode})${r.phone ? ` — ${r.phone}` : ''}${ownPart}:\n${lines.join('\n')}`,
+          sources: src,
+          refused: false,
+          rich: r
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
           sources: [],
           refused: false
         };
