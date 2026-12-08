@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,10 +57,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -1451,6 +1451,157 @@ function WhatsAppRichView({
   );
 }
 
+/** Rich price-suggestion answer: anchors, suggested rate, channel compare, odd prices. Suggestion only — never changes a price. */
+function PriceRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: PriceRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number) => `${n.toLocaleString('en-US')} ${rich.baseCurrency}`;
+  const sectionTitle =
+    rich.section === 'suggest'
+      ? rich.roomNumber
+        ? `اقتراح سعر غرفة ${rich.roomNumber} — ${rich.dateLabel}`
+        : rich.roomTypeNameAr
+          ? `اقتراح سعر ${rich.roomTypeNameAr} — ${rich.dateLabel}`
+          : `اقتراحات الأسعار — ${rich.dateLabel}`
+      : rich.section === 'weekend'
+        ? `أسعار عطلة نهاية الأسبوع — ${rich.weekendDates.map((w) => `${w.weekdayAr} ${w.label}`).join(' و ')}`
+        : rich.section === 'channel_compare'
+          ? `مقارنة أسعار القنوات — ${rich.dateLabel}`
+          : 'أسعار شاذة تحتاج مراجعة';
+  const netName = (k: 'direct' | 'booking' | 'airbnb' | null) =>
+    k === 'direct' ? 'المباشر' : k === 'booking' ? 'بوكينج دوت كوم' : k === 'airbnb' ? 'إير بي إن بي' : '—';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+        </div>
+
+        {(rich.section === 'suggest' || rich.section === 'weekend') && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.suggestions.length === 0 && (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد أنواع غرف مسجلة.</div>
+            )}
+            {(rich.section === 'weekend' ? rich.weekendDates : [{ date: rich.date, label: rich.dateLabel, weekdayAr: '' }]).map((wd) => (
+              <div key={wd.date} className="space-y-1">
+                {rich.section === 'weekend' && (
+                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                    {wd.weekdayAr} {wd.label}
+                  </div>
+                )}
+                {rich.suggestions
+                  .filter((s) => s.date === wd.date)
+                  .map((s) => (
+                    <div key={`${s.roomTypeId}-${s.date}`} className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-bold">{s.typeNameAr}</span>
+                      <span>
+                        — اقترح <span className="font-extrabold">{fmt(s.suggested)}</span> (الأساسي {fmt(s.baseRate)}
+                        {s.realizedMedian !== null ? `، المتحقق ${fmt(s.realizedMedian)}` : '، بلا حجوزات سابقة'}
+                        {s.channelRate !== null ? `، ${s.channelNameAr} ${fmt(s.channelRate)}` : ''})
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">— {s.ruleAr}</span>
+                    </div>
+                  ))}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {rich.section === 'channel_compare' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.compare.length === 0 && (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد أنواع غرف مسجلة.</div>
+            )}
+            {rich.compare.map((c) => (
+              <div key={c.roomTypeId} className="space-y-0.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold">{c.typeNameAr}</span>
+                  <span>— المباشر {fmt(c.directBase)} (بلا عمولة)</span>
+                </div>
+                <div className="text-slate-500 dark:text-slate-400">
+                  {c.bookingRate !== null
+                    ? `بوكينج ${fmt(c.bookingRate)} (عمولة ${c.bookingCommissionRate}% — الصافي ${fmt(c.bookingNet ?? 0)})`
+                    : c.bookingUnconverted
+                      ? `بوكينج ${c.bookingUnconverted.rate.toLocaleString('en-US')} ${c.bookingUnconverted.currency} — بلا سعر تحويل محفوظ`
+                      : 'بوكينج: مش متسعر في التاريخ ده'}
+                  {' — '}
+                  {c.airbnbRate !== null
+                    ? `إير بي إن بي ${fmt(c.airbnbRate)} (عمولة ${c.airbnbCommissionRate}% — الصافي ${fmt(c.airbnbNet ?? 0)})`
+                    : c.airbnbUnconverted
+                      ? `إير بي إن بي ${c.airbnbUnconverted.rate.toLocaleString('en-US')} ${c.airbnbUnconverted.currency} — بلا سعر تحويل محفوظ`
+                      : 'إير بي إن بي: مش متسعر في التاريخ ده'}
+                  {' — '}
+                  <span className="font-bold text-slate-700 dark:text-slate-200">الأعلى صافيًا: {netName(c.cheapestNet)}</span>
+                </div>
+              </div>
+            ))}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">العمولة مصروف (حساب 5205) — بتتسجل على القناة، مش بتتخصم خفيةً من المستحق.</div>
+          </div>
+        )}
+
+        {rich.section === 'anomalies' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.anomalies.length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">مفيش أسعار شاذة دلوقتي — كل الأسعار قريبة من الأساسي.</div>
+            ) : (
+              rich.anomalies.map((a, i) => (
+                <div key={`${a.kind}-${i}`} className="flex items-center gap-1.5 flex-wrap">
+                  <span className={a.severity === 'high' ? 'text-red-600 dark:text-red-400 font-bold' : 'text-amber-700 dark:text-amber-300 font-bold'}>
+                    {a.severity === 'high' ? '⚠ فرق كبير' : 'فرق متوسط'}
+                  </span>
+                  {a.kind === 'stay' && (
+                    <span>غرفة {a.roomNumber} — الليلة {fmt(a.nightlyRate)} مقابل الأساسي {fmt(a.baseRate)} (فرق {a.deviationPct}%)</span>
+                  )}
+                  {a.kind === 'override' && (
+                    <span>غرفة {a.roomNumber} — سعرها المخصص {fmt(a.nightlyRate)} مقابل سعر النوع {fmt(a.baseRate)} (فرق {a.deviationPct}%)</span>
+                  )}
+                  {a.kind === 'pending' && <span>{a.note} (فرق {a.deviationPct}%)</span>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {rich.notes.map((n, i) => (
+              <div key={i}>{n}</div>
+            ))}
+          </div>
+        )}
+        {rich.unconvertedCurrencies.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-amber-50 dark:bg-amber-900/20 text-[11px] text-amber-700 dark:text-amber-300">
+            أسعار بعملة {rich.unconvertedCurrencies.join('، ')} بلا سعر تحويل محفوظ — ما دخلتش في الاقتراح، وما حوّلناش 1:1.
+          </div>
+        )}
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          ده اقتراح بس — المساعد ما بيغيّرش أي سعر.
+        </div>
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('rooms');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الغرف (أنواع الغرف والأسعار)
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -1659,6 +1810,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'channels' && <ChannelsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'buffet' && <BuffetRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'whatsapp' && <WhatsAppRichView rich={m.rich} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />}
+                  {m.rich && m.rich.kind === 'price' && <PriceRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
