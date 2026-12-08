@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type ShiftsRich, type SystemHelpRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type ChannelsRich, type CollectionsRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type ShiftsRich, type SystemHelpRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,10 +57,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -953,6 +953,138 @@ function ShiftsRichView({
   );
 }
 
+/** Rich channels answer: monthly receivable, commission, Airbnb settlement, collection status (wave-1 item 7). */
+function ChannelsRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ChannelsRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'monthly'
+      ? `تسوية ${rich.channelNameAr || 'بوكينج دوت كوم'} — شهر ${rich.periodLabel}`
+      : rich.section === 'commission'
+        ? `عمولة القنوات — شهر ${rich.periodLabel}`
+        : rich.section === 'airbnb'
+          ? 'تسوية إير بي إن بي — لكل حجز على حدة'
+          : rich.booking
+            ? `تحصيل حجز ${rich.booking.bookingNumber}`
+            : `تحصيل ${rich.channelNameAr || 'القنوات'}`;
+  const fmt = (n: number) => `${n.toLocaleString('en-US')} ${rich.baseCurrency}`;
+  const statusColor = (status: string) =>
+    status === 'RECEIVED'
+      ? 'text-emerald-700 dark:text-emerald-300 font-bold'
+      : status === 'PARTIAL'
+        ? 'text-amber-700 dark:text-amber-300 font-bold'
+        : status === 'VARIANCE'
+          ? 'text-red-600 dark:text-red-400 font-bold'
+          : 'text-slate-500 dark:text-slate-400';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+          {rich.ownOnly && <span className="text-slate-400 dark:text-slate-500">— حجوزاتك فقط</span>}
+        </div>
+
+        {/* Collection verdict banner — a single booking's status sits
+            ABOVE the detail, so it can never be buried under it. */}
+        {rich.section === 'collection' && rich.booking && (
+          <div className={`px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[12px] font-bold ${rich.booking.collected ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300' : 'bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300'}`}>
+            {rich.booking.collected ? 'متحصلة بالكامل ✓ — وصل الصافي كاملًا من القناة.' : `لسه ما اتحصلش — المتبقي ${fmt(rich.booking.outstanding)} من القناة.`}
+          </div>
+        )}
+
+        <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-100 dark:divide-slate-700/60 text-center border-t border-slate-100 dark:border-slate-700/60">
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">الإجمالي</div>
+            <div className="font-extrabold text-sm">{fmt(rich.summary.gross)}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">العمولة</div>
+            <div className="font-extrabold text-sm">{fmt(rich.summary.commission)}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">الصافي</div>
+            <div className="font-extrabold text-sm">{fmt(rich.summary.net)}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">وصل فعلًا</div>
+            <div className="font-extrabold text-sm">{fmt(rich.summary.received)}</div>
+          </div>
+          <div className="px-1 py-1.5">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">المتبقي</div>
+            <div className="font-extrabold text-sm">{fmt(rich.summary.remaining)}</div>
+          </div>
+        </div>
+
+        {rich.section === 'commission' && (rich.channels || []).length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {rich.channels.map((c) => (
+              <div key={c.code} className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold">{c.nameAr}</span>
+                <span>— النسبة {c.rate}% — عمولة الشهر {fmt(c.monthCommission)} على إجمالي {fmt(c.monthGross)} (صافي {fmt(c.monthNet)}) — والعمولة كل الفترات {fmt(c.allTimeCommission)}</span>
+              </div>
+            ))}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">العمولة مصروف (حساب 5205) — بتتسجل على القناة، مش بتتخصم خفيةً من المستحق.</div>
+          </div>
+        )}
+
+        {rich.section !== 'commission' && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+            {(rich.stays || []).length === 0 ? (
+              <div className="text-slate-500 dark:text-slate-400">لا توجد حجوزات قنوات في هذه الفترة.</div>
+            ) : (
+              (rich.stays || []).map((s) => (
+                <div key={s.stayId} className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold">غرفة {s.roomNumber}</span>
+                  <span className="text-slate-500 dark:text-slate-400">({s.bookingNumber})</span>
+                  <span>{s.guestName ? `— ${s.guestName} — ` : '— '}غادر {s.checkOut}</span>
+                  <span>— صافي {fmt(s.net)}، وصل {fmt(s.received)}</span>
+                  <span className={statusColor(s.status)}>{s.statusAr}</span>
+                  {!s.hasSettlement && <span className="text-slate-400 dark:text-slate-500">— بلا تسوية مسجلة</span>}
+                </div>
+              ))
+            )}
+            {rich.staysTotal > (rich.stays || []).length && (
+              <div className="text-slate-500 dark:text-slate-400 text-[11px]">و{rich.staysTotal - (rich.stays || []).length} حجوزات أخرى — التفاصيل الكاملة في صفحة القنوات.</div>
+            )}
+            {rich.settlement && (
+              <div className={rich.settlement.storedStale ? 'text-amber-700 dark:text-amber-300 font-bold' : ''}>
+                التسوية المسجلة: {rich.settlement.statusAr} — صافٍ {fmt(rich.settlement.netExpected)}، وواصل {fmt(rich.settlement.receivedTotal)}
+                {rich.settlement.storedStale ? ' — ⚠ قديمة: أرقامها مختلفة عن الأرقام الحالية أعلاه، أعد توليدها من صفحة القنوات.' : ' — مطابقة للأرقام أعلاه.'}
+              </div>
+            )}
+            {rich.booking && rich.booking.payouts.length > 0 && (
+              <div className="text-slate-500 dark:text-slate-400 text-[11px]">
+                الدفعات المسجلة: {rich.booking.payouts.map((p) => `${fmt(p.amount)} — مرجع ${p.reference} (${p.receivedDate})`).join('، ')}.
+              </div>
+            )}
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">ده مستحق من القناة مش من الضيف، ولا يُقال عنه «محصَّل» حتى يوصل فعلًا. توليد التسويات وتسجيل الدفعات يتم من صفحة القنوات فقط.</div>
+          </div>
+        )}
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('channels');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة القنوات
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Rich system-help answer: the page, what it does, its tabs, and a nav button (v2). */
 function SystemHelpRichView({
   rich,
@@ -1207,6 +1339,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'guest_crm' && <GuestCrmRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'housekeeping' && <HousekeepingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'shifts' && <ShiftsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'channels' && <ChannelsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
