@@ -9,7 +9,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | null;
 }
 
 export interface BriefingStayItem {
@@ -277,6 +277,85 @@ export interface GuestCrmRich {
 
 export interface AnomalyFlagsResponse {
   flags: AnomalyFlag[];
+}
+
+/** One housekeeping answer: per-worker distribution, room status, absence + coverage, late rooms, points ranking. */
+export interface HousekeepingTaskItem {
+  taskId: number;
+  roomNumber: string;
+  taskType: string;
+  taskTypeAr: string;
+  status: string;
+  statusAr: string;
+  priority: string;
+  priorityAr: string;
+  assignedTo: number | null;
+  assignedName: string | null;
+  dueAt: string | null;
+}
+
+export interface HousekeepingWorkerGroup {
+  userId: number | null;
+  name: string;
+  tasks: HousekeepingTaskItem[];
+  openCount: number;
+  doneCount: number;
+}
+
+export interface HousekeepingCoveredRoom {
+  roomNumber: string;
+  coveredBy: string;
+}
+
+export interface HousekeepingSuggestedRoom {
+  roomNumber: string;
+  suggestedBy: string;
+  reason: string;
+}
+
+export interface HousekeepingAbsentRow {
+  employeeId: number;
+  userId: number | null;
+  name: string;
+  state: 'ABSENT';
+  openTaskRooms: string[];
+  covered: HousekeepingCoveredRoom[];
+  suggested: HousekeepingSuggestedRoom[];
+  uncovered: string[];
+}
+
+export interface HousekeepingLateRoom {
+  roomNumber: string;
+  ageDays: number;
+  assignedName: string | null;
+  taskStatus: string | null;
+  taskStatusAr: string | null;
+}
+
+export interface HousekeepingLeaderRow {
+  rank: number;
+  userId: number | null;
+  name: string;
+  points: number;
+  roomsCompleted: number;
+}
+
+export interface HousekeepingRich {
+  kind: 'housekeeping';
+  date: string;
+  dateLabel: string;
+  section: 'assignment' | 'room_status' | 'absence' | 'late_rooms' | 'points';
+  ownOnly: boolean;
+  summary: { totalTasks: number; openTasks: number; doneTasks: number; dirtyCount: number; readyCount: number };
+  workers?: HousekeepingWorkerGroup[];
+  unassigned?: HousekeepingTaskItem[];
+  roomStatus?: { roomNumber: string; hkStatus: string; hkStatusAr: string; task: HousekeepingTaskItem | null };
+  absent?: HousekeepingAbsentRow[];
+  onLeaveNames?: string[];
+  presentCount?: number;
+  lateRooms?: HousekeepingLateRoom[];
+  leaderboard?: HousekeepingLeaderRow[];
+  myRank?: number | null;
 }
 
 /**
