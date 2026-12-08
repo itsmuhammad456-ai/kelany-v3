@@ -137,7 +137,10 @@ test('1. Contract: greeting, unknown, empty question, no auth, over-long questio
 
     const unknown = await ask(api, mgr, 'ما هي عاصمة فرنسا؟');
     assert.equal(unknown.intent, 'unknown');
-    assert.match(unknown.answer, /لا أعرف الإجابة من بيانات النظام/);
+    // v2 persona: Astro answers honestly in his own voice instead of
+    // the old «لا أعرف الإجابة من بيانات النظام» line — same contract
+    // (honest + example questions), new wording.
+    assert.match(unknown.answer, /مش فاهم قصدك بالظبط/);
     assert.match(unknown.answer, /مين واصل النهاردة/);
 
     const empty = await api('/api/assistant/ask', { method: 'POST', token: mgr, body: { question: '   ' } });
