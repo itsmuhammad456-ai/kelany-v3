@@ -171,6 +171,13 @@ export const WorkLists: React.FC<WorkListsProps> = ({
     <button
       onClick={(e) => {
         e.stopPropagation();
+        // Blacklist (migration 049): a blacklisted guest's check-in
+        // must go through the confirm modal with the red warning —
+        // never posted straight from the row button.
+        if (action === 'check-in' && stay.is_blacklisted) {
+          openStay(stay, 'check-in');
+          return;
+        }
         runAction(stay.id, action);
       }}
       className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 font-bold text-white ${
@@ -239,6 +246,15 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                       />
                     )}
                     #{st.room_number} ({st.room_type_name_ar}) — {guestName(st)}
+                    {st.is_blacklisted ? (
+                      <span className="ms-1 rounded-full bg-red-100 px-1.5 py-0.5 text-[10px] font-extrabold text-red-700 dark:bg-red-950/60 dark:text-red-300" title={st.blacklist_reason || (ar ? 'في القائمة السوداء' : 'Blacklisted')}>
+                        ⚠ {ar ? 'قائمة سوداء' : 'Blacklist'}
+                      </span>
+                    ) : st.vip_level && st.vip_level !== 'STANDARD' ? (
+                      <span className="ms-1 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-800 dark:bg-amber-950/60 dark:text-amber-200" title={st.vip_reason || ''}>
+                        {st.vip_level === 'VIP' ? 'VIP' : ar ? 'ذهبي' : 'Gold'}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                     {st.booking_number} • {st.check_in_date} → {st.check_out_date}
@@ -372,6 +388,27 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                   {sel.status}
                 </span>
               </div>
+              {/* Blacklist warning (migration 049): shown BEFORE any
+                  check-in confirm — a warning only; the decision stays
+                  human, the confirm button below says so. */}
+              {sel.is_blacklisted ? (
+                <div className="rounded-xl border border-red-300 bg-red-50 p-3 dark:border-red-700 dark:bg-red-950/50">
+                  <div className="font-extrabold text-red-800 dark:text-red-200">
+                    ⚠ {ar ? 'تحذير: هذا الضيف في القائمة السوداء' : 'Warning: this guest is blacklisted'}
+                  </div>
+                  <p className="mt-1 text-red-700 dark:text-red-300">
+                    {ar ? 'السبب: ' : 'Reason: '}{sel.blacklist_reason || (ar ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}
+                  </p>
+                </div>
+              ) : null}
+              {sel.vip_level && sel.vip_level !== 'STANDARD' ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-950/40">
+                  <div className="font-extrabold text-amber-800 dark:text-amber-300">
+                    {sel.vip_level === 'VIP' ? 'VIP' : ar ? 'ذهبي' : 'Gold'}
+                    {sel.vip_reason ? ` — ${sel.vip_reason}` : ''}
+                  </div>
+                </div>
+              ) : null}
               <div className="grid grid-cols-2 gap-2">
                 <div className="rounded-lg bg-slate-50 p-2.5 dark:bg-slate-800/70">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -467,9 +504,13 @@ export const WorkLists: React.FC<WorkListsProps> = ({
                     <LogOut className="h-4 w-4" />
                   )}
                   {selected.action === 'check-in'
-                    ? ar
-                      ? 'تسجيل الوصول'
-                      : 'Check-in'
+                    ? sel.is_blacklisted
+                      ? ar
+                        ? 'تسجيل الوصول رغم التحذير'
+                        : 'Check in despite warning'
+                      : ar
+                        ? 'تسجيل الوصول'
+                        : 'Check-in'
                     : ar
                       ? 'تسجيل المغادرة'
                       : 'Check-out'}
