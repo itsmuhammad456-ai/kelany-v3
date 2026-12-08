@@ -15,7 +15,7 @@ const MAX_QUESTION_CHARS = 500;
 
 function askResponse(
   res: Response,
-  result: { intent: AssistantIntent; answer: string; sources: string[]; refused: boolean }
+  result: { intent: AssistantIntent; answer: string; sources: string[]; refused: boolean; rich?: unknown }
 ): void {
   res.json({
     ok: true,
@@ -23,6 +23,7 @@ function askResponse(
     answer: result.answer,
     sources: result.sources,
     refused: result.refused,
+    rich: result.rich ?? null,
     at: new Date().toISOString()
   });
 }
