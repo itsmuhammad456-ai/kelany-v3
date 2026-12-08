@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -556,6 +556,105 @@ export interface ChannelsRich {
   settlement: StoredSettlementInfo | null;
   channels: ChannelCommissionRow[];
   booking: BookingChannelInfo | null;
+  unconvertedCurrencies: string[];
+}
+
+export interface BuffetRich {
+  kind: 'buffet';
+  section: 'low_stock' | 'sales' | 'top_sellers' | 'open_invoices' | 'recipe' | 'staff_accounts';
+  date: string;
+  baseCurrency: string;
+  canSeeProfit: boolean;
+  todayOnly: boolean;
+  summary: {
+    sales: number;
+    cost: number;
+    profit: number;
+    discounts: number;
+    ordersCount: number;
+    dueGuests: number;
+    dueStaff: number;
+    dueCredit: number;
+    dueTotal: number;
+    lowCount: number;
+    openInvoicesCount: number;
+    openInvoicesTotal: number;
+  };
+  lowStock: Array<{
+    itemId: number;
+    nameAr: string;
+    warehouseNameAr: string;
+    quantity: number;
+    totalQty: number;
+    uom: string;
+    reorderLevel: number;
+    toBuy: number;
+    packsToBuy: number;
+    packUnit: string;
+    estCost: number;
+    forecastQty: number;
+  }>;
+  zeroServing: Array<{ id: number; code: string; nameAr: string; itemType: string; salePrice: number }>;
+  forecast: { date: string; covers: number; rooms: number; boxName: string } | null;
+  topSellers: Array<{
+    id: number;
+    code: string;
+    nameAr: string;
+    salePrice: number;
+    qtySold: number;
+    revenue: number;
+    cost: number;
+    profit: number;
+    margin: number;
+  }>;
+  invoices: Array<{
+    orderId: number;
+    orderNumber: string;
+    bookingNumber: string;
+    roomNumber: string;
+    guestName: string;
+    total: number;
+    paid: number;
+    remaining: number;
+    createdAt: string;
+  }>;
+  recipe: {
+    id: number;
+    code: string;
+    nameAr: string;
+    categoryNameAr: string;
+    itemType: string;
+    salePrice: number;
+    cost: number;
+    profit: number;
+    margin: number;
+    recipeCost: number | null;
+    stockAvailable: number | null;
+    ingredients: Array<{ nameAr: string; quantity: number; uom: string; avgCost: number }>;
+  } | null;
+  recipeTop: Array<{
+    id: number;
+    code: string;
+    nameAr: string;
+    categoryNameAr: string;
+    itemType: string;
+    salePrice: number;
+    cost: number;
+    profit: number;
+    margin: number;
+    recipeCost: number | null;
+    stockAvailable: number | null;
+    ingredients: Array<{ nameAr: string; quantity: number; uom: string; avgCost: number }>;
+  }>;
+  staffAccounts: Array<{
+    employeeId: number;
+    employeeName: string;
+    total: number;
+    paid: number;
+    remaining: number;
+    ordersCount: number;
+  }>;
+  creditAccounts: Array<{ customerId: number; customerName: string; total: number; paid: number; remaining: number }>;
   unconvertedCurrencies: string[];
 }
 
