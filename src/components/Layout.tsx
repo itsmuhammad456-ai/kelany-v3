@@ -592,6 +592,7 @@ export const Layout: React.FC<LayoutProps> = ({
         user={user}
         lang={lang}
         onOpenDraft={onOpenBookingDraft}
+        onNavigate={onNavigate}
       />
     </div>
   );
