@@ -48,6 +48,10 @@ import {
   getCollectionsAnswer,
   type CollectionsRich
 } from './collectionsAssistantService.ts';
+import {
+  getAlertsAnswer,
+  type AlertsRich
+} from './alertsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -87,6 +91,7 @@ export type AssistantIntent =
   | 'group_availability'
   | 'briefing'
   | 'collections'
+  | 'alerts'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -95,7 +100,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | null;
 }
 
 /* ------------------------- text helpers ------------------------- */
@@ -304,6 +309,18 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // contexts (خزنة/بوفيه/مخزن) are NOT availability; they fall
     // through to their own intents below.
     if (availWord && !has('خزن', 'خزينه', 'الخزنه', 'بوفيه', 'مخزن', 'نقدي')) return { intent: 'availability' };
+  }
+
+  // 0e. Anomaly / attention alerts — «فيه حاجة غلط؟» / «إيه اللي محتاج
+  // انتباه؟» / «نبّهني». Placed after availability: «فيه غرف فاضية؟»
+  // has no alert word and stays availability; a general "is something
+  // wrong" question lands here. Before collections rule 7b («إيه
+  // المتأخر؟») — no shared words, but the alerts question is broader
+  // and must win when both readings exist.
+  if (
+    has('غلط', 'مشكله', 'مشاكل', 'انتباه', 'تنبيه', 'نبهني', 'شذوذ', 'مش مظبوط', 'غير طبيعي', 'حاجه تمام')
+  ) {
+    return { intent: 'alerts' };
   }
 
   // 1. Journal trace — JE number, or an amount + "راحت فين".
@@ -2147,11 +2164,44 @@ export function answerQuestion(db: DatabaseSync, user: AuthUser, rawQuestion: st
           rich: coll
         };
       }
+      case 'alerts': {
+        const al = getAlertsAnswer(db, user);
+        if (!al) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const src = [`تنبيهات المساعد • ${al.date}`];
+        const ownPart = al.ownOnly ? ' (حجوزاتك فقط)' : '';
+        if (al.total === 0) {
+          return {
+            intent,
+            answer: `كل حاجة تمام — لا توجد تنبيهات تستدعي الانتباه${ownPart} (اليوم ${al.dateLabel}).`,
+            sources: src,
+            refused: false,
+            rich: al
+          };
+        }
+        const sevPart = [
+          al.highCount > 0 ? `${al.highCount} ${al.highCount === 1 ? 'خطير' : 'خطيرة'}` : '',
+          al.mediumCount > 0 ? `${al.mediumCount} ${al.mediumCount === 1 ? 'متوسط' : 'متوسطة'}` : '',
+          al.lowCount > 0 ? `${al.lowCount} ${al.lowCount === 1 ? 'بسيط' : 'بسيطة'}` : ''
+        ]
+          .filter(Boolean)
+          .join(' و');
+        const lines = al.items.map((it) => `• ${it.text}`).join('\n');
+        const more = al.total > al.items.length ? `\nو${al.total - al.items.length} تنبيهات أخرى — راجع الصفحات المعنية.` : '';
+        return {
+          intent,
+          answer: `التنبيهات — اليوم ${al.dateLabel}${ownPart}: فيه ${al.total} تنبيهات (${sevPart})، مرتبة بالأخطر أولًا:\n${lines}${more}`,
+          sources: src,
+          refused: false,
+          rich: al
+        };
+      }
       case 'greeting': {
         return {
           intent,
           answer:
-            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟».',
+            'أهلًا بيك في مساعد كيلاني — أسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أوزعهم على الغرف وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي). جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».',
           sources: [],
           refused: false
         };
