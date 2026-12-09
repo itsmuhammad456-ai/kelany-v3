@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1959,6 +1959,61 @@ export interface HrRich {
   notFound: string | null;
   candidates: Array<{ id: number; name: string; department: string }>;
   noRecords: boolean;
+  notes: string[];
+}
+
+/** Shift reconciliation (wave-3 item 15) — read-only envelope figures. */
+export interface ReconMethodRow {
+  key: string;
+  labelAr: string;
+  currency: string;
+  in: number;
+  out: number;
+  net: number;
+  count: number;
+  pending: number;
+  approved: number;
+}
+
+export interface ReconShiftRow {
+  shiftNumber: string;
+  shiftAr: string;
+  shiftDate: string;
+  dateLabel: string;
+  status: string;
+  statusAr: string;
+  openedBy: string;
+  openedAt: string | null;
+  closedBy: string | null;
+  closedAt: string | null;
+  receivedBy: string | null;
+  receivedAt: string | null;
+  /** Stored close-time expected CASH (null = open shift). */
+  expected: number | null;
+  /** Stored close-time counted CASH (null = open shift). */
+  counted: number | null;
+  /** Stored close-time variance (null = open shift). */
+  variance: number | null;
+  varianceReason: string;
+  methodRows: ReconMethodRow[];
+  opsTotal: number;
+  opsPending: number;
+  opsApproved: number;
+  opsRejected: number;
+  ledgerUnmatched: number;
+  liveBreakdown: boolean;
+}
+
+export interface ShiftReconRich {
+  kind: 'shift_recon';
+  section: 'last' | 'variance' | 'open' | 'one';
+  rows: ReconShiftRow[];
+  totalShortage: number;
+  totalOverage: number;
+  checkedCount: number;
+  baseCurrency: string;
+  periodLabel: string | null;
+  notFound: string | null;
   notes: string[];
 }
 
