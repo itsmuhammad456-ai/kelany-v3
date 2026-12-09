@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -3288,6 +3288,198 @@ function ShareRichView({
   );
 }
 
+/** Guest documents (wave-3 item 6) — read-only. Shows which current
+ * guests are missing documents, what one guest is missing, and the
+ * pending OCR review queue. No national ID number is ever rendered
+ * here — only the guest names already visible in the directory, the
+ * document types, and counts. */
+const DOC_SLOT_LABEL_AR: Record<string, string> = {
+  front: 'بطاقة — الوجه',
+  back: 'بطاقة — الظهر',
+  passport: 'جواز السفر',
+  marriage: 'قسيمة زواج'
+};
+
+const DOC_STATUS_LABEL_AR: Record<string, string> = {
+  HAS_DOC: 'موجودة',
+  NO_DOC: 'بدون وثيقة',
+  NEEDS_REVIEW: 'يحتاج مراجعة'
+};
+
+function DocGuestLine({ r }: { r: DocGuestRow }) {
+  return (
+    <span className="block">
+      <span className="font-bold text-slate-700 dark:text-slate-200">{r.nameAr}</span>
+      {r.roomNumbers.length > 0 && (
+        <span className="text-slate-500 dark:text-slate-400"> — غرفة {r.roomNumbers.join('، ')} ({r.stayStatus})</span>
+      )}
+      {r.roomNumbers.length === 0 && (
+        <span className="text-slate-500 dark:text-slate-400"> — بلا إقامة حالية</span>
+      )}
+      <span className="block text-slate-700 dark:text-slate-200">
+        {r.missing.length > 0
+          ? <>ناقصه: {r.missing.map((m) => DOC_SLOT_LABEL_AR[m] || m).join('، ')}</>
+          : 'مستنداته كاملة ✓'}
+      </span>
+      {r.pending.length > 0 && (
+        <span className="block text-amber-700 dark:text-amber-300">
+          بانتظار المراجعة: {r.pending.map((m) => DOC_SLOT_LABEL_AR[m] || m).join('، ')} — المسح المعلق لسه مش مستند مؤكد
+        </span>
+      )}
+    </span>
+  );
+}
+
+function DocRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: DocRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'missing'
+      ? `النزلاء الناقصهم مستندات (${rich.totalMissing} من ${rich.totalActiveGuests})`
+      : rich.section === 'pending'
+        ? `مستندات معلّقة للمراجعة (${rich.pendingTotal})`
+        : rich.guest
+          ? `مستندات ${rich.guest.nameAr}`
+          : 'مستندات الضيوف';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+        </div>
+
+        {rich.notFound && rich.notFound !== 'no-name' && !rich.notFound.startsWith('room-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            {rich.notFound === 'no-partners'
+              ? 'مفيش ضيوف مسجلين في النظام.'
+              : `مفيش ضيف بالاسم «${rich.notFound}» في النظام.`}
+            {rich.knownGuests.length > 0 && (
+              <span className="block font-normal text-slate-600 dark:text-slate-300">
+                النزلاء الحاليون: {rich.knownGuests.map((c) => c.name).join('، ')}
+              </span>
+            )}
+          </div>
+        )}
+        {rich.notFound && rich.notFound.startsWith('room-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            الغرفة {rich.notFound.slice(5)} مفيش فيها نزيل حالي — لا مقيم ولا وصول.
+          </div>
+        )}
+        {rich.notFound === 'no-name' && rich.guests.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+            أنهِي ضيف؟ النزلاء الحاليون الناقصهم مستندات:
+          </div>
+        )}
+
+        {rich.section === 'guest' && rich.guest && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <DocGuestLine r={rich.guest} />
+            <span className="block text-slate-500 dark:text-slate-400">
+              حالة المستندات في صفحة الضيوف: {DOC_STATUS_LABEL_AR[rich.guest.docStatus] || rich.guest.docStatus}
+              {rich.guest.documentType === 'PASSPORT' ? ' — جواز سفر' : ' — بطاقة قومية'}
+              {rich.guest.spouseOnFile ? ' — اسم الزوج/الزوجة مسجل (قسيمة الزواج مطلوبة)' : ''}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'guest' && rich.guests.length > 1 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <span className="block font-bold text-slate-600 dark:text-slate-300">ضيوف آخرون في نفس الإقامة:</span>
+            {rich.guests.filter((g) => g.id !== rich.guest?.id).map((g) => (
+              <DocGuestLine key={g.id} r={g} />
+            ))}
+          </div>
+        )}
+
+        {rich.section === 'missing' && rich.guests.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.guests.map((g) => (
+                <tr key={g.id} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <DocGuestLine r={g} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {rich.section === 'missing' && rich.guests.length === 0 && rich.totalActiveGuests > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            كل النزلاء الحاليين ({rich.totalActiveGuests}) مستنداتهم كاملة ✓ — مفيش حد ناقصه مستند.
+          </div>
+        )}
+        {rich.section === 'missing' && rich.totalActiveGuests === 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مفيش نزلاء حاليين في الفندق دلوقتي.
+          </div>
+        )}
+
+        {rich.section === 'pending' && rich.pending.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.pending.map((d) => (
+                <tr key={d.id} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold text-slate-700 dark:text-slate-200">#{d.id} — {d.docTypeLabel}</span>
+                    <span className="block text-slate-500 dark:text-slate-400">
+                      {d.guestName ? `ضيف: ${d.guestName}` : 'غير مربوط بضيف'} — مسحها {d.scannedByName} — {d.createdAt}
+                      {d.confidence > 0 ? ` — ثقة ${Math.round(d.confidence)}٪` : ''}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {rich.section === 'pending' && rich.pending.length === 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مفيش مستندات معلّقة للمراجعة دلوقتي.
+          </div>
+        )}
+        {rich.section === 'pending' && rich.pendingTotal > rich.pending.length && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-500 dark:text-slate-400">
+            أقدم {rich.pending.length} من {rich.pendingTotal} معروضين — الباقي في صفحة الضيوف («مسودات معلقة»).
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('guests'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة الضيوف
+        </button>
+      )}
+      {onNavigate && rich.section === 'pending' && (
+        <button
+          onClick={() => { onNavigate('ocr'); onClose(); }}
+          className="w-full rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-[12px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+        >
+          فتح صفحة المسح (OCR) للمراجعة
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط من صفحة الضيوف والمسح — المساعد ما بيطلبش مستند ولا بيغيّر حالة أي مستند، والمسح المعلق لسه مش مستند مؤكد.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -3610,6 +3802,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'audit' && <AuditRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'corp' && <CorpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'share' && <ShareRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'doc' && <DocRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
