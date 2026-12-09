@@ -172,6 +172,15 @@ import {
   type OpsPeriod,
   type OpsRich
 } from './nightAuditOpsAssistantService.ts';
+import {
+  canSeeReviewReplies,
+  canSeeReviewReplyManager,
+  extractReviewRating,
+  extractReviewText,
+  getReviewReplyAnswer,
+  type ReviewReplyLanguage,
+  type ReviewReplyRich
+} from './reviewRepliesAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -263,6 +272,11 @@ export type AssistantIntent =
   | 'ops_leaderboard'
   | 'ops_lost_found'
   | 'ops_action'
+  | 'rr_foreign_reply'
+  | 'rr_farewell'
+  | 'rr_review_negative'
+  | 'rr_review_positive'
+  | 'rr_review'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -278,7 +292,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -473,6 +487,12 @@ export interface DetectedIntent {
   opsPeriod?: OpsPeriod;
   /** ops_lost_found only: which status slice the question asks about. */
   opsLostStatus?: OpsLostFilter;
+  /** Review-reply intents only: draft language (ar/en/fr). */
+  rrLanguage?: ReviewReplyLanguage;
+  /** Review-reply intents only: quoted review / message text. */
+  reviewText?: string;
+  /** Review-reply intents only: 1–5 rating parsed from the question. */
+  reviewRating?: number | null;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -483,6 +503,17 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const tokens = tokensOf(q);
   const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
   const hasToken = (...words: string[]) => words.some((w) => tokens.includes(normalizeArabic(w)));
+
+  // Review-reply questions (wave-2 item 6) — «رد على تقييم…» / «جهّز
+  // رد بالإنجليزي…» / «رسالة وداع»: the 0c0 WhatsApp block, 0c9
+  // folio, 0c7 price and 0c11 search must not steal them — a quoted
+  // review text may contain «رسالة» / «سعر» / «فاتورة» / «شكوى»
+  // words. The 0c13 block below owns them. «رد» is matched as a
+  // WORD (boundary regex): plain has('رد') would also match «فرد»
+  // in «جروب 50 فرد».
+  const reviewReplyWord =
+    has('تقييم', 'تقييمات', 'ريفيو', 'review', 'وداع', 'وداعا', 'وداعًا', 'توديع') ||
+    /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -515,7 +546,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // path — «فكرني أبعت رسالة لخالد» — still routes).
     const selfReminder = hasToken('فكرني', 'فكرينى', 'فكرنى', 'ذكرني', 'ذكرينى', 'ذكرنى');
     const paymentCtx = has('عليه', 'عليها', 'فلوس', 'مستحق');
-    if (msgWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
+    if (msgWord && !reviewReplyWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
       const birthdayWord = has('عيد ميلاد');
       const preArrivalWord = has('قبل الوصول', 'قبل ما يوصل', 'قبل وصول');
       const thankWord = has('شكر', 'بعد المغادره', 'بعد المغادرة', 'غادر', 'مغادره', 'مغادرة');
@@ -612,7 +643,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // An interrogative ANYWHERE ("غرفة 103 مين بينضفها؟") is still a
   // question about who cleans, not an order to clean.
   const asksAboutAnywhere = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
-  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
+  if (!asksAbout && !asksAboutAnywhere && !reviewReplyWord && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
     return { intent: 'hk_action' };
   }
 
@@ -848,20 +879,20 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // through to 0c11 search_booking instead of failing to find a
     // guest named «رقم inv».
     const invMatch9 = rawQuestion.match(/INV-\d{4}-\d{4}/i);
-    if (upgradeWord && !invMatch9) {
+    if (upgradeWord && !invMatch9 && !reviewReplyWord) {
       return { intent: 'folio_upgrade', ...folioTarget };
     }
     // A bare guest name also counts as a target («إيه تفضيلات خالد
     // منصور السيد؟» / «ليه خالد عليه كذا؟» have no «ضيف» word):
     // extractGuestName already strips the folio verbs.
     const namedTarget = target || folioTarget.guestQuery;
-    if (namedTarget && prefWord && !invMatch9) {
+    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord) {
       return { intent: 'folio_preferences', ...folioTarget };
     }
-    if (namedTarget && whyWord && moneyWord && !invMatch9) {
+    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord) {
       return { intent: 'folio_why_due', ...folioTarget };
     }
-    if (!invMatch9 && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
+    if (!invMatch9 && !reviewReplyWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
       return { intent: 'folio_explain', ...folioTarget };
     }
   }
@@ -947,7 +978,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // 3) — 0c7 skips it entirely.
   {
     const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
-    if (priceWord) {
+    if (priceWord && !reviewReplyWord) {
       const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
       const typeCode = resolvePriceTypeCode(rawQuestion);
       const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
@@ -1132,10 +1163,10 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // word («حجز BK-2026-0001 كم عليه؟») is a BALANCE question — it
     // stays in rule 6 booking_balance, which answers the official due
     // and the pending-as-paid due, not a search card.
-    if (bkMatch11 && !moneyWord) {
+    if (bkMatch11 && !moneyWord && !reviewReplyWord) {
       return { intent: 'search_booking', bookingNumber: bkMatch11[0].toUpperCase() };
     }
-    if (invMatch11) {
+    if (invMatch11 && !reviewReplyWord) {
       return { intent: 'search_booking', invoiceNumber: invMatch11[0].toUpperCase() };
     }
     // A room's bookings — «إيه حجوزات الغرفة 101؟» — but NOT when a
@@ -1151,7 +1182,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
     // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
     const notesWord = has('ملاحظات', 'ملاحظه', 'شكاوي', 'شكوى', 'طلبات');
-    if (notesWord) {
+    if (notesWord && !reviewReplyWord) {
       const keyword = extractNotesKeyword(rawQuestion);
       if (keyword) {
         return { intent: 'search_notes', searchQuery: keyword };
@@ -1248,6 +1279,66 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
           ? 'DISPOSED'
           : null;
       return { intent: 'ops_lost_found', opsLostStatus: lostStatus };
+    }
+  }
+
+  // 0c13. Foreign-guest + review reply drafts (wave-2 item 6) —
+  // DRAFTS ONLY, never sent or published. AFTER ops (0c12) and BEFORE
+  // availability (0d): a reply question names a room («ضيف غرفة
+  // 202») but is a draft, not an availability check. The 0c0/0c9/0c7/
+  // 0c11 guards above (reviewReplyWord) keep a quoted review text
+  // from being stolen by WhatsApp / folio / price / search.
+  // - «جهّز رد بالإنجليزي على رسالة إيلينا» → rr_foreign_reply (en)
+  // - «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202» → rr_farewell
+  // - «رد على تقييم سلبي: الغرفة كانت وسخة» → rr_review_negative
+  //   (the text + rating come FROM the question — there are no review
+  //   records in the system, so nothing is invented)
+  // - «رد على تقييم إيجابي» → rr_review_positive
+  // - «رد على تقييم» (no sentiment word) → rr_review, which asks
+  //   for the sentiment + text.
+  // Language: an explicit English/French word wins; otherwise the
+  // guest's language (foreign → English, Egyptian → Arabic); review
+  // replies default to Arabic unless the question names a language.
+  {
+    const reviewWord = has('تقييم', 'تقييمات', 'ريفيو', 'review');
+    const replyWord = /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
+    const farewellWord = has('وداع', 'وداعا', 'وداعًا', 'توديع');
+    if (reviewWord || replyWord || farewellWord) {
+      const englishWord = has('انجليزي', 'إنجليزي', 'english');
+      const frenchWord = has('فرنسي', 'فرنساوي', 'فرانساوي', 'french');
+      const rrLanguage: ReviewReplyLanguage | undefined = frenchWord
+        ? 'fr'
+        : englishWord
+          ? 'en'
+          : undefined;
+      const roomMatch13 =
+        q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+      const guestWord13 = has('ضيف', 'نزيل', 'عميل', 'اجنبي', 'الأجنبي', 'اجنبيه', 'الأجنبيه');
+      // The name comes from the part BEFORE any ':' or quote — a
+      // quoted review text («الغرفة كانت وسخة») must never leak
+      // words into the guest name.
+      const nameSource = rawQuestion.split(/[:«"]/)[0];
+      const guestQuery = extractGuestName(nameSource, REVIEW_STOP_WORDS);
+      const reviewText = extractReviewText(rawQuestion);
+      const reviewRating = extractReviewRating(rawQuestion);
+      const target = guestWord13 || roomMatch13 || guestQuery;
+      if (reviewWord) {
+        const negativeWord = has('سلبي', 'سلبية', 'سلبيه', 'سيئ', 'سيء', 'وحش', 'غاضب', 'زعلان', 'مستاء');
+        const positiveWord = has('ايجابي', 'إيجابي', 'ايجابيه', 'إيجابية', 'ممتاز', 'رائع', 'جميل', 'مبهر', 'مدهش', 'حلو');
+        if (negativeWord) {
+          return { intent: 'rr_review_negative', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+        }
+        if (positiveWord) {
+          return { intent: 'rr_review_positive', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+        }
+        return { intent: 'rr_review', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
+      if (farewellWord && target) {
+        return { intent: 'rr_farewell', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
+      if (replyWord && (has('رسال', 'رسالة', 'رساله') || target || englishWord || frenchWord)) {
+        return { intent: 'rr_foreign_reply', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
     }
   }
 
@@ -1710,6 +1801,24 @@ const SEARCH_STOP_WORDS = [
   'كلمه', 'علي', 'لي', 'لل', 'ل', 'رقم',
   'حجوزات', 'الحجوزات', 'ملاحظات', 'الملاحظات',
   'موظف', 'الموظف', 'موظفين', 'الموظفين', 'موظفه', 'الموظفه'
+];
+
+/** Review-reply name words: the reply/review verbs and type words must
+ * not pollute the guest-name query («جهّز رد بالإنجليزي على رسالة
+ * إيلينا» → «إيلينا»). The name is taken from the part of the
+ * question BEFORE any ':' or quote — a quoted review text («الغرفة
+ * كانت وسخة») must never leak words into the name. */
+const REVIEW_STOP_WORDS = [
+  'رد', 'الرد', 'ردود', 'اجب', 'أجب', 'تقييم', 'التقييم', 'تقييمات',
+  'التقييمات', 'سلبي', 'السلبية', 'سلبية', 'سلبيه', 'ايجابي', 'إيجابي',
+  'الايجابي', 'الايجابيه', 'ايجابيه', 'رساله', 'الرساله', 'رسايل',
+  'وداع', 'الوداع', 'وداعا', 'توديع', 'جهز', 'جهزي', 'ابعت', 'ابعتي',
+  'اعمل', 'اعملي', 'انجليزي', 'الانجليزي', 'بالانجليزي', 'فرنسي',
+  'الفرنسي', 'بالفرنسي', 'فرنساوي', 'french', 'english', 'اجنبي',
+  'الاجنبي', 'اجنبيه', 'الاجنبيه', 'رسالة', 'قبل', 'بعد', 'على', 'عن',
+  'مع', 'يا', 'لو', 'سمحت', 'ممكن', 'لغرفه', 'للغرفه', 'لضيف', 'للضيف',
+  'من', 'الي', 'إلى', 'في', 'فى', 'ل', 'لل', 'نجوم', 'نجمه', 'نجمة',
+  'واحده', 'واحدة', 'نجمتين', 'ثلاث', 'اربع', 'خمس', 'نص', 'النص',
 ];
 
 /** Notes keyword words: everything but the searched word itself
@@ -3301,6 +3410,45 @@ export function answerQuestion(
         });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'rr_foreign_reply':
+      case 'rr_farewell':
+      case 'rr_review_negative':
+      case 'rr_review_positive':
+      case 'rr_review': {
+        // Foreign-guest + review reply drafts (wave-2 item 6) — DRAFTS
+        // ONLY, never sent or published. Guest-message replies +
+        // farewell use the WhatsApp gate (guests.view, reception
+        // scoped to her own bookings); review replies are
+        // MANAGER-ONLY (the hotel's public face) via approvals.view.
+        const isReview =
+          intent === 'rr_review_negative' || intent === 'rr_review_positive' || intent === 'rr_review';
+        if (isReview) {
+          if (!canSeeReviewReplyManager(user)) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
+          }
+        } else if (!canSeeReviewReplies(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const kind =
+          intent === 'rr_foreign_reply'
+            ? 'foreign_reply'
+            : intent === 'rr_farewell'
+              ? 'farewell'
+              : intent === 'rr_review_negative'
+                ? 'review_negative'
+                : intent === 'rr_review_positive'
+                  ? 'review_positive'
+                  : 'review_ask';
+        const r = getReviewReplyAnswer(db, user, {
+          kind,
+          language: detected.rrLanguage,
+          guestQuery: detected.guestQuery,
+          roomNumber: detected.roomNumber,
+          reviewText: detected.reviewText,
+          reviewRating: detected.reviewRating,
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -3976,7 +4124,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
