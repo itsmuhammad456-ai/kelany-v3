@@ -199,6 +199,16 @@ import {
   getApprUrgentAnswer,
   type ApprRich
 } from './approvalsTriageAssistantService.ts';
+import {
+  canSeeAudit,
+  detectAuditIntent,
+  getAuditApprovalDecisionsAnswer,
+  getAuditBookingHistoryAnswer,
+  getAuditLoginsAnswer,
+  getAuditPriceChangeAnswer,
+  getAuditTodayAnswer,
+  type AuditRich
+} from './auditQuestionsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -304,6 +314,11 @@ export type AssistantIntent =
   | 'appr_urgent'
   | 'appr_by_requester'
   | 'appr_detail'
+  | 'audit_today'
+  | 'audit_booking_history'
+  | 'audit_price_change'
+  | 'audit_logins'
+  | 'audit_approval_decisions'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -319,7 +334,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -535,6 +550,14 @@ export interface DetectedIntent {
   fxAmount?: number;
   /** Approvals-triage intents only: the APR-… number the question names. */
   approvalNumber?: string;
+  /** Audit intents only: the BK-… number the question names. */
+  auditBookingNumber?: string;
+  /** Audit intents only: the room number the question names. */
+  auditRoomNumber?: string;
+  /** Audit intents only: 0 = today, -1 = yesterday. */
+  auditDateOffset?: number;
+  /** Audit approval-decisions only: which decisions the question asks about. */
+  auditDecisionFilter?: 'approved' | 'rejected' | 'all';
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -556,6 +579,15 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const reviewReplyWord =
     has('تقييم', 'تقييمات', 'ريفيو', 'review', 'وداع', 'وداعا', 'وداعًا', 'توديع') ||
     /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
+
+  // Audit-log questions (wave-3 item 3) — computed once, used as a
+  // guard in the 0c7 price block and the 0c11 search block (same
+  // pattern as reviewReplyWord): «مين غيّر سعر غرفة 101؟» is a
+  // who-changed-it question, not a price suggestion, and «إيه اللي
+  // اتغير في الحجز BK-2026-0001؟» is a what-changed question, not a
+  // search card. The 0c15 block below owns them.
+  const auditDetected = detectAuditIntent(q, rawQuestion);
+  const auditWord = auditDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1051,7 +1083,9 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // 3) — 0c7 skips it entirely.
   {
     const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
-    if (priceWord && !reviewReplyWord) {
+    // An audit question («مين غيّر سعر غرفة 101؟») asks WHO changed
+    // the price — it is not a price suggestion (0c15 owns it).
+    if (priceWord && !reviewReplyWord && !auditWord) {
       const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
       const typeCode = resolvePriceTypeCode(rawQuestion);
       const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
@@ -1235,8 +1269,10 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // a bare number question lands here. But a BK number WITH a money
     // word («حجز BK-2026-0001 كم عليه؟») is a BALANCE question — it
     // stays in rule 6 booking_balance, which answers the official due
-    // and the pending-as-paid due, not a search card.
-    if (bkMatch11 && !moneyWord && !reviewReplyWord) {
+    // and the pending-as-paid due, not a search card. And a BK number
+    // with a what-changed word («إيه اللي اتغير في الحجز BK-…؟») is
+    // an audit question (0c15 owns it), not a search card.
+    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord) {
       return { intent: 'search_booking', bookingNumber: bkMatch11[0].toUpperCase() };
     }
     if (invMatch11 && !reviewReplyWord) {
@@ -1245,12 +1281,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // A room's bookings — «إيه حجوزات الغرفة 101؟» — but NOT when a
     // money word is present («حجز غرفة 101 عليه كام؟» is rule 6) and
     // NOT when it is an availability question («حجز غرفة 101 متاح
-    // يوم 20؟» is 0d).
+    // يوم 20؟» is 0d) and NOT when it is an audit question («إيه
+    // اللي اتغير في حجز غرفة 101؟» is 0c15).
     const availWord11 = has('متاح', 'متاحه', 'متاحة', 'فاضي', 'فاضيه', 'فاضية', 'شاغر', 'شاغره', 'متوفر', 'متوفره', 'متوفرة');
     const dateHint11 =
       /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/-]\s*\d{1,2}/.test(q) ||
       has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
-    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11) {
+    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord) {
       return { intent: 'search_room', roomNumber: roomMatch11[1] };
     }
     // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
@@ -1431,6 +1468,34 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const appr = detectApprovalsTriageIntent(q, rawQuestion);
     if (appr) {
       return { intent: appr.intent, approvalNumber: appr.approvalNumber };
+    }
+  }
+
+  // 0c15. Audit-log questions (wave-3 item 3) — READ-ONLY answers
+  // from the same live source as the Audit Log page (`audit_logs`).
+  // AFTER triage (0c14) and BEFORE availability (0d). The detection
+  // was already computed up top as `auditDetected` (it also guards
+  // the 0c7 price block and the 0c11 search block, so «مين غيّر سعر
+  // غرفة 101؟» never becomes a price suggestion and «إيه اللي اتغير
+  // في الحجز BK-2026-0001؟» never becomes a search card). The
+  // generic «إيه الموافقات؟» never matches here and still falls
+  // through to `approvals_pending` (rule 9); «التدقيق الليلي جاهز
+  // يتقفل؟» never matches here («تدقيق ليلي» is not an audit-log
+  // word) and still reaches `ops_night_audit` (0c12).
+  // - «مين عمل إيه النهاردة؟» → audit_today
+  // - «إيه اللي اتغير في الحجز BK-2026-0001؟» → audit_booking_history
+  // - «مين غيّر سعر غرفة 101؟» → audit_price_change
+  // - «مين دخل على النظام امبارح؟» → audit_logins
+  // - «فيه حد رفض موافقة النهاردة؟» → audit_approval_decisions
+  {
+    if (auditDetected) {
+      return {
+        intent: auditDetected.intent,
+        auditBookingNumber: auditDetected.bookingNumber,
+        auditRoomNumber: auditDetected.roomNumber,
+        auditDateOffset: auditDetected.dateOffset,
+        auditDecisionFilter: auditDetected.decisionFilter
+      };
     }
   }
 
@@ -3606,6 +3671,39 @@ export function answerQuestion(
         const r = getApprListAnswer(db, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'audit_today':
+      case 'audit_booking_history':
+      case 'audit_price_change':
+      case 'audit_logins':
+      case 'audit_approval_decisions': {
+        // Audit-log questions (wave-3 item 3) — READ-ONLY.
+        // Gate `admin.audit` — the same gate as the Audit Log page;
+        // anyone without it gets the standard refusal with NO rows,
+        // names or numbers. The assistant never creates, edits or
+        // deletes an audit row, and payroll rows are shown by run
+        // number + period only (never a salary figure).
+        if (!canSeeAudit(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'audit_booking_history') {
+          const r = getAuditBookingHistoryAnswer(db, user, detected.auditBookingNumber, detected.auditRoomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_price_change') {
+          const r = getAuditPriceChangeAnswer(db, user, detected.auditRoomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_logins') {
+          const r = getAuditLoginsAnswer(db, user, detected.auditDateOffset ?? 0);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_approval_decisions') {
+          const r = getAuditApprovalDecisionsAnswer(db, user, detected.auditDateOffset ?? 0, detected.auditDecisionFilter ?? 'all');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getAuditTodayAnswer(db, user, detected.auditDateOffset ?? 0);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -4281,7 +4379,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
