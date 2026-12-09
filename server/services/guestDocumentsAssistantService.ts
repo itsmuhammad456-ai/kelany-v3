@@ -458,6 +458,29 @@ function guestSlots(
   return { approved, pending, docStatus };
 }
 
+/** Missing + pending document slots for one guest — the same slot
+ * model as guestRow (APPROVED only counts; PENDING shown
+ * separately; REJECTED still missing). Exported for the pre-arrival
+ * track (wave-3 item 7), which reuses it for the arrival checklist
+ * instead of duplicating the classification. */
+export function getGuestDocSlots(
+  db: DatabaseSync,
+  propertyId: number,
+  guestId: number
+): { missing: DocSlot[]; pending: DocSlot[]; docStatus: GuestDocStatus } {
+  const guest = db.prepare(
+    'SELECT document_type, spouse_full_name FROM guests WHERE id = ?'
+  ).get(guestId) as { document_type: string | null; spouse_full_name: string | null } | undefined;
+  if (!guest) return { missing: [], pending: [], docStatus: 'NO_DOC' };
+  const { approved, pending, docStatus } = guestSlots(db, propertyId, guestId);
+  const required = requiredSlots(guest);
+  return {
+    missing: required.filter((s) => !approved.has(s)),
+    pending: required.filter((s) => pending.has(s)),
+    docStatus
+  };
+}
+
 function guestRow(
   db: DatabaseSync,
   propertyId: number,
