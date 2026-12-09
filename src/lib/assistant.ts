@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -2090,6 +2090,54 @@ export type MonthComparisonMetric =
   | 'collections'
   | 'buffet'
   | 'all';
+
+/** Cash-flow forecast (wave-3 item 19) — read-only: expected collections / outflows and the projected cash position per day. */
+export interface CashFlowForecastItem {
+  kind: 'collection' | 'expense_template' | 'payable' | 'commission';
+  label: string;
+  amount: number;
+  currency: string;
+  overdue?: boolean;
+  bookingNumber?: string;
+  roomNumber?: string;
+}
+
+export interface CashFlowForecastDay {
+  date: string;
+  label: string;
+  expectedIn: number;
+  expectedOut: number;
+  projected: number;
+  shortage: number;
+  overdueIn: number;
+  items: CashFlowForecastItem[];
+}
+
+export interface CashFlowForecastRich {
+  kind: 'cashflow_forecast';
+  section: 'forecast' | 'collections' | 'outflows' | 'shortage' | 'channel' | 'guest';
+  baseCurrency: string;
+  rangeLabel: string;
+  openingBalance: number;
+  days: CashFlowForecastDay[];
+  totalIn: number;
+  totalOut: number;
+  shortageDays: Array<{ date: string; label: string; gap: number }>;
+  payrollNote: string | null;
+  payrollRuns: Array<{ periodMonth: string; status: string }>;
+  pendingExpensesTotal: number;
+  payLaterTotal: number;
+  beyondWindowTotal: number;
+  channelDueNow: number | null;
+  channelDueLater: number | null;
+  channelName: string | null;
+  guestName: string | null;
+  guestCode: string | null;
+  guestSchedule: Array<{ date: string; label: string; amount: number; currency: string; bookingNumber: string; roomNumber: string }>;
+  unconvertedCurrencies: string[];
+  notes: string[];
+  hasData: boolean;
+}
 
 export interface MonthComparisonFigures {
   month: string;
