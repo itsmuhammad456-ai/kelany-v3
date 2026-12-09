@@ -243,6 +243,15 @@ import {
   getPrepGuestAnswer,
   type PrepRich
 } from './preArrivalAssistantService.ts';
+import {
+  canSeeBirthdays,
+  detectBirthdayIntent,
+  getBirthdayGuestAnswer,
+  getBirthdaysTodayAnswer,
+  getBirthdaysWeekAnswer,
+  getBirthdaysYesterdayAnswer,
+  type BirthdayRich
+} from './guestBirthdaysAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -364,6 +373,10 @@ export type AssistantIntent =
   | 'docs_pending'
   | 'arrivals_tomorrow'
   | 'prep_guest'
+  | 'birthdays_today'
+  | 'birthdays_yesterday'
+  | 'birthdays_week'
+  | 'birthday_guest'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -379,7 +392,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -627,6 +640,14 @@ export interface DetectedIntent {
   prepRoomNumber?: string;
   /** prep_guest only: the booking number the question names. */
   prepBookingNumber?: string;
+  /** Guest-birthday intents only: the guest name the question names. */
+  birthdayQuery?: string;
+  /** birthday_guest only: the room number the question names. */
+  birthdayRoomNumber?: string;
+  /** birthday_guest only: the booking number the question names. */
+  birthdayBookingNumber?: string;
+  /** birthdays_week only: true = «الأسبوع الجاي». */
+  birthdayNextWeek?: boolean;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -699,6 +720,18 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const prepDetected = detectPrepIntent(q, rawQuestion);
   const prepWord = prepDetected !== null;
 
+  // Guest birthdays (wave-3 item 8) — computed once, used as a
+  // guard in the 0c0 WhatsApp block and the 0c11 search block
+  // (same pattern as docWord / prepWord): «عيد ميلاد» is a strong
+  // draft word in 0c0, so without the guard «مين عيد ميلاده
+  // النهاردة؟» would draft a greeting instead of answering, and
+  // «دوّر على خالد عيد ميلاده امتى؟» is a birthday question, not
+  // a guest search. A draft question («ابعت تهنئة عيد ميلاد…»)
+  // returns null from detectBirthdayIntent, so the guard never
+  // blocks a real draft. The 0c20 block below owns them.
+  const birthdayDetected = detectBirthdayIntent(q, rawQuestion);
+  const birthdayWord = birthdayDetected !== null;
+
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
   // feature, not a money action — «اعمل» is in MONEY_ACTION_TOKENS,
@@ -730,7 +763,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // path — «فكرني أبعت رسالة لخالد» — still routes).
     const selfReminder = hasToken('فكرني', 'فكرينى', 'فكرنى', 'ذكرني', 'ذكرينى', 'ذكرنى');
     const paymentCtx = has('عليه', 'عليها', 'فلوس', 'مستحق');
-    if (msgWord && !reviewReplyWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
+    if (msgWord && !reviewReplyWord && !birthdayWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
       const birthdayWord = has('عيد ميلاد');
       const preArrivalWord = has('قبل الوصول', 'قبل ما يوصل', 'قبل وصول', 'تاكيد وصول', 'تأكيد وصول', 'تاكيد الحجز', 'تأكيد الحجز');
       const thankWord = has('شكر', 'بعد المغادره', 'بعد المغادرة', 'غادر', 'مغادره', 'مغادرة');
@@ -1402,7 +1435,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // and the pending-as-paid due, not a search card. And a BK number
     // with a what-changed word («إيه اللي اتغير في الحجز BK-…؟») is
     // an audit question (0c15 owns it), not a search card.
-    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord && !docWord && !prepWord) {
+    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord && !docWord && !prepWord && !birthdayWord) {
       return { intent: 'search_booking', bookingNumber: bkMatch11[0].toUpperCase() };
     }
     if (invMatch11 && !reviewReplyWord) {
@@ -1417,7 +1450,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const dateHint11 =
       /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/-]\s*\d{1,2}/.test(q) ||
       has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
-    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord) {
+    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord) {
       return { intent: 'search_room', roomNumber: roomMatch11[1] };
     }
     // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
@@ -1448,7 +1481,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // never search.
     const searchVerb =
       /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
-    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord) {
+    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord) {
       const name = extractGuestName(rawQuestion, SEARCH_STOP_WORDS);
       if (name) {
         return { intent: 'search_guest', searchQuery: name };
@@ -1745,6 +1778,34 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         prepQuery: prepDetected.query,
         prepRoomNumber: prepDetected.roomNumber,
         prepBookingNumber: prepDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c20. Guest birthdays (wave-3 item 8) — READ-ONLY answers
+  // from the live guest files (`guests.date_of_birth`) joined to
+  // the live stays. AFTER pre-arrival (0c19) and BEFORE
+  // availability (0d). The detection was already computed up top
+  // as `birthdayDetected` (it also guards the 0c0 WhatsApp block
+  // — «عيد ميلاد» is a strong draft word there — and the 0c11
+  // search block, so «دوّر على خالد عيد ميلاده امتى؟» never
+  // becomes a guest search). Day + month only — the birth year
+  // is never shown. Employee birthdays are HR data, out of scope.
+  // - «مين عيد ميلاده النهاردة؟» → birthdays_today (current
+  //   guests: checked-in + arriving today)
+  // - «مين عيد ميلاده امبارح؟» → birthdays_yesterday
+  // - «مين عيد ميلاده الأسبوع ده؟» → birthdays_week (today..+6;
+  //   «الأسبوع الجاي» = +7..+13)
+  // - «الضيف في غرفة 101 عيد ميلاده امتى؟» → birthday_guest (one
+  //   guest by room, booking number or name)
+  {
+    if (birthdayDetected) {
+      return {
+        intent: birthdayDetected.intent,
+        birthdayQuery: birthdayDetected.query,
+        birthdayRoomNumber: birthdayDetected.roomNumber,
+        birthdayBookingNumber: birthdayDetected.bookingNumber,
+        birthdayNextWeek: birthdayDetected.nextWeek
       };
     }
   }
@@ -4091,6 +4152,38 @@ export function answerQuestion(
         });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'birthdays_today':
+      case 'birthdays_yesterday':
+      case 'birthdays_week':
+      case 'birthday_guest': {
+        // Guest birthdays (wave-3 item 8) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page /
+        // guest documents; anyone without it gets the standard
+        // refusal with NO figures and NO guest names. Day + month
+        // only — the birth year and national ID numbers never
+        // appear; employee birthdays are HR data, out of scope.
+        if (!canSeeBirthdays(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'birthdays_today') {
+          const r = getBirthdaysTodayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'birthdays_yesterday') {
+          const r = getBirthdaysYesterdayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'birthdays_week') {
+          const r = getBirthdaysWeekAnswer(db, user, detected.birthdayNextWeek ?? false);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getBirthdayGuestAnswer(db, user, {
+          query: detected.birthdayQuery,
+          roomNumber: detected.birthdayRoomNumber,
+          bookingNumber: detected.birthdayBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -4766,7 +4859,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
