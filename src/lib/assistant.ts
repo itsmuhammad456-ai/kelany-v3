@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1312,6 +1312,97 @@ export interface CorpRich {
   candidates: Array<{ id: number; code: string; name: string }>;
   knownCompanies: Array<{ id: number; code: string; name: string }>;
   fxUnknownCurrencies: string[];
+  notes: string[];
+}
+
+/** Partner profit shares (wave-3 item 5) — read-only. Mirrors the
+ * server-side ShareRich in partnerSharesAssistantService.ts exactly
+ * (same field names). All money figures are in the hotel base
+ * currency (distributions and withdrawals are base-only by design);
+ * a pending distribution has posted nothing and a pending withdrawal
+ * is a reservation only — both are shown separately, never inside
+ * the withdrawn total. */
+export interface SharePartnerRow {
+  id: number;
+  nameAr: string;
+  nameEn: string;
+  sharePercent: number;
+  isActive: boolean;
+  distributed: number;
+  withdrawn: number;
+  pendingWithdrawal: number;
+  available: number;
+  remaining: number;
+}
+
+export interface ShareDistributionLineRow {
+  partnerId: number;
+  partnerNameAr: string;
+  sharePercent: number;
+  amount: number;
+  withdrawn: number;
+  remaining: number;
+}
+
+export interface ShareDistributionRow {
+  id: number;
+  distributionNumber: string;
+  periodName: string;
+  periodStart: string;
+  periodEnd: string;
+  totalProfit: number;
+  totalDistributed: number;
+  status: string;
+  statusAr: string;
+  journalEntryNumber: string | null;
+  createdByName: string | null;
+  approvedByName: string | null;
+  createdAt: string;
+  approvedAt: string | null;
+  rejectionReason: string;
+  lines: ShareDistributionLineRow[];
+}
+
+export interface ShareWithdrawalRow {
+  id: number;
+  withdrawalNumber: string;
+  partnerId: number;
+  partnerNameAr: string;
+  amount: number;
+  currency: string;
+  containerNameAr: string;
+  status: string;
+  statusAr: string;
+  journalEntryNumber: string | null;
+  rejectionReason: string;
+  date: string;
+}
+
+export interface ShareRich {
+  kind: 'share';
+  section: 'partner' | 'status' | 'withdrawals';
+  baseCurrency: string;
+  partner: SharePartnerRow | null;
+  partners: SharePartnerRow[];
+  distributions: ShareDistributionRow[];
+  withdrawals: ShareWithdrawalRow[];
+  payable2305: number;
+  retained3102Credit: number;
+  sharesSum: number;
+  sharesOk: boolean;
+  remainingSum: number;
+  checksOk: boolean;
+  withdrawnApprovedTotal: number;
+  withdrawnPendingTotal: number;
+  withdrawnRejectedTotal: number;
+  withdrawnReversedTotal: number;
+  periodLabel: string;
+  periodStart: string;
+  periodEnd: string;
+  statusFilter: 'pending' | 'approved' | 'rejected' | 'reversed' | 'all';
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownPartners: Array<{ id: number; name: string }>;
   notes: string[];
 }
 
