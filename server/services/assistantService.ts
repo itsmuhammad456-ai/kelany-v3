@@ -261,6 +261,14 @@ import {
   getComplaintsYesterdayAnswer,
   type ComplaintRich
 } from './guestComplaintsAssistantService.ts';
+import {
+  canSeePolice,
+  detectPoliceIntent,
+  getPoliceGuestAnswer,
+  getPoliceListAnswer,
+  getPoliceMissingAnswer,
+  type PoliceRich
+} from './policeRegistryAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -390,6 +398,9 @@ export type AssistantIntent =
   | 'complaints_today'
   | 'complaints_yesterday'
   | 'complaint_guest'
+  | 'police_unregistered'
+  | 'police_guest'
+  | 'police_missing'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -405,7 +416,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -667,6 +678,12 @@ export interface DetectedIntent {
   complaintRoomNumber?: string;
   /** complaint_guest only: the booking number the question names. */
   complaintBookingNumber?: string;
+  /** Foreign-guest police-registry intents only: the guest name the question names. */
+  policeQuery?: string;
+  /** police_guest only: the room number the question names. */
+  policeRoomNumber?: string;
+  /** police_guest only: the booking number the question names. */
+  policeBookingNumber?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -770,6 +787,24 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // The 0c21 block below owns them.
   const complaintDetected = detectComplaintIntent(q, rawQuestion);
   const complaintWord = complaintDetected !== null;
+
+  // Foreign-guest police registry (wave-3 item 10) — computed
+  // once, used as a guard in the 0c2 housekeeping room-status /
+  // ready-rooms branches, the 0c6 buffet branches, the 0c7 price
+  // block, the 0c9 folio block, the 0c11 search block, the 0c12
+  // lost-found branch, the 0c18 documents block, the 0c19
+  // pre-arrival block, the 0d2 guest-CRM block and the generic
+  // pending / low-stock rules (same pattern as docWord / prepWord
+  // / birthdayWord / complaintWord): «الضيف الأجنبي في غرفة 101
+  // متسجل؟» is a police question, not a guest-CRM card, «إيه اللي
+  // ناقص للتسجيل؟» is a police question, not the stock list, and
+  // «جواز سفر الأجنبي» is a police question, not a documents
+  // question. A draft («ابعت رسالة ترحيب للضيفة الأجنبية») /
+  // a birthday («عيد ميلاد الضيف الأجنبي امتى؟») returns null
+  // from detectPoliceIntent, so the guard never blocks a real
+  // draft or a birthday answer. The 0c22 block below owns them.
+  const policeDetected = detectPoliceIntent(q, rawQuestion);
+  const policeWord = policeDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -961,7 +996,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // 0c19 — the prepWord guard keeps it out of here. A complaints
     // question («إيه حالة شكوى غرفة 101؟») is owned by 0c21 —
     // the complaintWord guard keeps it out of here.
-    if (rm && !docWord && !prepWord && !complaintWord && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
+    if (rm && !docWord && !prepWord && !complaintWord && !policeWord && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
       return { intent: 'hk_room_status', roomNumber: rm[1] };
     }
     // Absence + coverage: «مين غايب ومين بيغطيه؟» — «بيغطي» is the
@@ -1000,7 +1035,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   if (has('متسخ')) {
     return { intent: 'hk_dirty_count' };
   }
-  if (has('جاهز') && has('غرف', 'غرفه') && !docWord && !prepWord && !complaintWord) {
+  if (has('جاهز') && has('غرف', 'غرفه') && !docWord && !prepWord && !complaintWord && !policeWord) {
     return { intent: 'hk_ready_rooms' };
   }
   if (has('مهام')) {
@@ -1175,20 +1210,20 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // through to 0c11 search_booking instead of failing to find a
     // guest named «رقم inv».
     const invMatch9 = rawQuestion.match(/INV-\d{4}-\d{4}/i);
-    if (upgradeWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord) {
+    if (upgradeWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord) {
       return { intent: 'folio_upgrade', ...folioTarget };
     }
     // A bare guest name also counts as a target («إيه تفضيلات خالد
     // منصور السيد؟» / «ليه خالد عليه كذا؟» have no «ضيف» word):
     // extractGuestName already strips the folio verbs.
     const namedTarget = target || folioTarget.guestQuery;
-    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord) {
+    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord) {
       return { intent: 'folio_preferences', ...folioTarget };
     }
-    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord) {
+    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord) {
       return { intent: 'folio_why_due', ...folioTarget };
     }
-    if (!invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
+    if (!invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
       return { intent: 'folio_explain', ...folioTarget };
     }
   }
@@ -1253,13 +1288,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // it out of here. A complaints question («فيه شكاوى مفتوحة في
     // البوفيه؟») is a complaints question (0c21 owns it) — the
     // complaintWord guard keeps it out of here.
-    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord && !complaintWord) {
+    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord && !complaintWord && !policeWord) {
       return { intent: 'fb_open_invoices' };
     }
     // Low stock — buffet word or stock word + a low word. The only
     // stock the assistant ever reports is FB, so «إيه ناقص في
     // المخزن؟» is a buffet question too.
-    if ((fbWord || stockWord) && lowWord && !complaintWord) {
+    if ((fbWord || stockWord) && lowWord && !complaintWord && !policeWord) {
       return { intent: 'fb_low_stock' };
     }
     // Today's sales — «مبيعات البوفيه النهاردة كام؟». A company
@@ -1270,7 +1305,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // it out. A complaints question («شكاوى البوفيه عليها كام؟»)
     // is a complaints question (0c21 owns it) — the complaintWord
     // guard keeps it out.
-    if (fbWord && salesWord && !corpWord && !shareWord && !complaintWord) {
+    if (fbWord && salesWord && !corpWord && !shareWord && !complaintWord && !policeWord) {
       return { intent: 'fb_sales_today' };
     }
   }
@@ -1293,7 +1328,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // complaints question («الضيف اشتكى من سعر الغرفة 101») asks
     // about the complaint — it is not a price suggestion either
     // (0c21 owns it).
-    if (priceWord && !reviewReplyWord && !auditWord && !complaintWord) {
+    if (priceWord && !reviewReplyWord && !auditWord && !complaintWord && !policeWord) {
       const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
       const typeCode = resolvePriceTypeCode(rawQuestion);
       const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
@@ -1483,7 +1518,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // and the pending-as-paid due, not a search card. And a BK number
     // with a what-changed word («إيه اللي اتغير في الحجز BK-…؟») is
     // an audit question (0c15 owns it), not a search card.
-    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord && !docWord && !prepWord && !birthdayWord && !complaintWord) {
+    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord) {
       return { intent: 'search_booking', bookingNumber: bkMatch11[0].toUpperCase() };
     }
     if (invMatch11 && !reviewReplyWord) {
@@ -1498,12 +1533,12 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const dateHint11 =
       /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/-]\s*\d{1,2}/.test(q) ||
       has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
-    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord && !complaintWord) {
+    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord && !complaintWord && !policeWord) {
       return { intent: 'search_room', roomNumber: roomMatch11[1] };
     }
     // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
     const notesWord = has('ملاحظات', 'ملاحظه', 'شكاوي', 'شكوى', 'طلبات');
-    if (notesWord && !reviewReplyWord && !complaintWord) {
+    if (notesWord && !reviewReplyWord && !complaintWord && !policeWord) {
       const keyword = extractNotesKeyword(rawQuestion);
       if (keyword) {
         return { intent: 'search_notes', searchQuery: keyword };
@@ -1529,7 +1564,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // never search.
     const searchVerb =
       /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
-    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord && !complaintWord) {
+    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord) {
       const name = extractGuestName(rawQuestion, SEARCH_STOP_WORDS);
       if (name) {
         return { intent: 'search_guest', searchQuery: name };
@@ -1597,7 +1632,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // by 0c18 — the docWord guard keeps it out of here. A
     // complaints question («إيه الشكاوى المفقودة؟») is owned by
     // 0c21 — the complaintWord guard keeps it out of here.
-    if (lostWord && !docWord && !complaintWord) {
+    if (lostWord && !docWord && !complaintWord && !policeWord) {
       const lostStatus: OpsLostFilter = has('اتسلم', 'اتسلمت', 'مستلمه', 'مستلمة', 'استلم')
         ? 'RETURNED'
         : has('اتلف', 'أتلف', 'اتلفت', 'اتلفت')
@@ -1794,7 +1829,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // A complaints question («الضيف اشتكى إن مستنداته ناقصة») is
   // owned by 0c21 — the complaintWord guard keeps it out of here.
   {
-    if (docDetected && !complaintWord) {
+    if (docDetected && !complaintWord && !policeWord) {
       return {
         intent: docDetected.intent,
         docQuery: docDetected.query,
@@ -1824,7 +1859,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // - «الضيف ده محتاج إيه قبل ما ييجي؟» → prep_guest (one
   //   guest's checklist by room, booking number or name)
   {
-    if (prepDetected) {
+    if (prepDetected && !policeWord) {
       return {
         intent: prepDetected.intent,
         prepQuery: prepDetected.query,
@@ -1893,6 +1928,43 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
   }
 
+  // 0c22. Foreign-guest police registry (wave-3 item 10) —
+  // READ-ONLY answers from the live guest files (`guests.
+  // nationality` / `document_type` / `date_of_birth`) joined to
+  // the live stays + the passport scans in `ocr_documents`.
+  // AFTER open complaints (0c21) and BEFORE availability (0d).
+  // The detection was already computed up top as
+  // `policeDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch, the 0c18 documents block,
+  // the 0c19 pre-arrival block, the 0d2 guest-CRM block and the
+  // generic pending / low-stock rules, so «الضيف الأجنبي في غرفة
+  // 101 متسجل؟» never becomes a guest-CRM card and «إيه اللي
+  // ناقص للتسجيل؟» never becomes the stock list). There is NO
+  // police registry in the system — no registration-status field
+  // anywhere — so the answers are REGISTRATION READINESS
+  // (approved passport scan on file + nationality + date of
+  // birth recorded), and every answer says the actual filing
+  // happens in the police register outside the system.
+  // - «مين من الأجانب لسه متسجلش في الشرطة؟» → police_unregistered
+  //   (current foreign guests, not-ready first)
+  // - «الضيف الأجنبي في غرفة 101 متسجل؟» → police_guest (one
+  //   guest by room, booking number or name; an Egyptian guest
+  //   answers «مصري — لا يحتاج تسجيل شرطة»)
+  // - «إيه اللي ناقص للتسجيل؟» → police_missing (hotel-wide
+  //   missing items with counts)
+  {
+    if (policeDetected) {
+      return {
+        intent: policeDetected.intent,
+        policeQuery: policeDetected.query,
+        policeRoomNumber: policeDetected.roomNumber,
+        policeBookingNumber: policeDetected.bookingNumber
+      };
+    }
+  }
+
   // 0d. Availability / group fit — before arrivals/occupancy (rules
   // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
   // are availability questions, not occupancy. Money-action
@@ -1939,7 +2011,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const roomGuest = roomMatch && guestWord;
     const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة', 'دفع', 'دفعه', 'دفعة');
     const problemWithGuest = guestWord && has('مشكله', 'مشاكل');
-    if (!complaintWord && (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord))) {
+    if (!complaintWord && !policeWord && (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord))) {
       return { intent: 'guest_crm', guestQuery: extractGuestName(rawQuestion), roomNumber: roomMatch?.[1] };
     }
   }
@@ -2064,7 +2136,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // بكره؟») is owned by 0c19 — the prepWord guard keeps it out
   // of here. A complaints question («فيه شكاوى معلقة؟») is owned
   // by 0c21 — the complaintWord guard keeps it out of here.
-  if (has('معلق', 'المعلق', 'معلقه') && !shareWord && !docWord && !prepWord && !complaintWord) {
+  if (has('معلق', 'المعلق', 'معلقه') && !shareWord && !docWord && !prepWord && !complaintWord && !policeWord) {
     return { intent: 'pending' };
   }
 
@@ -2085,7 +2157,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // by 0c19 — the prepWord guard keeps it out of here. A
   // complaints question («إيه اللي ناقص في شكوى غرفة 101؟») is
   // owned by 0c21 — the complaintWord guard keeps it out of here.
-  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء') && !docWord && !prepWord && !complaintWord) {
+  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء') && !docWord && !prepWord && !complaintWord && !policeWord) {
     return { intent: 'low_stock' };
   }
 
@@ -4301,6 +4373,36 @@ export function answerQuestion(
         });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'police_unregistered':
+      case 'police_guest':
+      case 'police_missing': {
+        // Foreign-guest police registry (wave-3 item 10) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page /
+        // guest documents / birthdays / complaints; anyone without
+        // it gets the standard refusal with NO figures and NO guest
+        // names. The assistant never registers anyone and never
+        // shows a passport number, a national ID number or a birth
+        // year — the answers are registration READINESS only, and
+        // every answer says the system records no registration
+        // status.
+        if (!canSeePolice(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'police_unregistered') {
+          const r = getPoliceListAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'police_missing') {
+          const r = getPoliceMissingAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getPoliceGuestAnswer(db, user, {
+          query: detected.policeQuery,
+          roomNumber: detected.policeRoomNumber,
+          bookingNumber: detected.policeBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -4976,7 +5078,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
