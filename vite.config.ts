@@ -51,10 +51,10 @@ export default defineConfig({
       // src/sw.ts with workbox-routing instead (same behaviour).
       injectManifest: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
-        // Bundle is 2.86 MB after the 027–037 tracks (OCR/Tesseract + HR +
-        // Channels + Assistant); the Workbox default precache cap is 2 MiB,
-        // which fails the build. 4 MiB is the standard raise;
-        // proper code-splitting (manualChunks) is a separate later track.
+        // Code-splitting (route-based React.lazy in App.tsx + the vendor
+        // chunk below) keeps the initial bundle small; the Workbox
+        // default precache cap is 2 MiB, which the precache still
+        // exceeds. 4 MiB is the standard raise.
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024
       },
       devOptions: {
@@ -62,6 +62,22 @@ export default defineConfig({
       }
     })
   ],
+  // Code-splitting: React ships as stable vendor chunks (cached across
+  // deploys), while each page is its own lazy chunk (see App.tsx).
+  // Function form: the object form only matches the bare 'react' /
+  // 'react-dom' specifiers, and react-dom is imported as
+  // 'react-dom/client', so it would stay in the entry chunk.
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react-dom')) return 'vendor-react-dom';
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react\\')) return 'vendor-react';
+          return undefined;
+        }
+      }
+    }
+  },
   server: {
     port: 5173,
     proxy: {
