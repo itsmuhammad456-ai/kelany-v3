@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1916,6 +1916,49 @@ export interface WorkOrderRich {
   totalCost: number;
   filterLabel: string | null;
   notFound: string | null;
+  notes: string[];
+}
+
+/** HR absence & performance (wave-3 item 14) — read-only: one employee's month (attendance + HK points). No salary, no national ID, dates day + month only. */
+export interface HrDayPoint {
+  date: string;
+  label: string;
+  minutes?: number;
+}
+
+export interface HrEmployeeRow {
+  employeeId: number;
+  fullName: string;
+  department: string;
+  jobTitle: string;
+  presentDays: number;
+  lateDays: number;
+  lateMinutesTotal: number;
+  absentDays: number;
+  leaveDays: number;
+  paidLeaveDays: number;
+  unpaidLeaveDays: number;
+  points: number;
+  roomsCompleted: number;
+  avgScore: number | null;
+  lateDates: HrDayPoint[];
+  absentDates: HrDayPoint[];
+}
+
+export interface HrRich {
+  kind: 'hr';
+  section: 'absence_month' | 'performance' | 'points_month';
+  periodMonth: string;
+  periodLabel: string;
+  daysSoFar: number;
+  ownOnly: boolean;
+  sortBy: 'absent' | 'late';
+  departmentFilter: string | null;
+  rows: HrEmployeeRow[];
+  employee: HrEmployeeRow | null;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string; department: string }>;
+  noRecords: boolean;
   notes: string[];
 }
 
