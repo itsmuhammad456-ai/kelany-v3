@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MessageCircle, Send, X } from 'lucide-react';
+import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
+import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
 import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
@@ -42,6 +43,9 @@ interface AssistantPanelProps {
   onNavigate?: (route: RouteKey) => void;
   /** The page the user is standing on (v2: «الصفحة دي فيها إيه؟»). */
   currentRoute?: string;
+  /** A question to ask once when the panel opens (e.g. the morning
+      briefing notification) — sent once per nonce, then consumed. */
+  initialQuestion?: { text: string; nonce: number } | null;
 }
 
 const MANAGER_ROLES = new Set([
@@ -2391,11 +2395,20 @@ function ReviewReplyRichView({
   );
 }
 
-export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
+export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState<number | null>(null);
+  // Voice input (wave 2, item 7, part 2): mic button + explicit consent
+  // (Chrome's SpeechRecognition sends audio to Google — the consent
+  // popover says so before recognition ever starts).
+  const [listening, setListening] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const [showVoiceConsent, setShowVoiceConsent] = useState(false);
+  const voiceHandleRef = useRef<{ stop: () => void } | null>(null);
+  const initialQuestionSentRef = useRef<number | null>(null);
+  const voiceNoteTimerRef = useRef<number | null>(null);
   // Open-chat context (v2): kept here, sent back with every question,
   // cleared with «من الأول». Never persisted — it lives only while the
   // panel is open.
@@ -2490,6 +2503,91 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
       inputRef.current?.focus();
     }
   };
+
+  // ---- Voice input (wave 2, item 7, part 2) ----
+
+  const showVoiceNote = (text: string) => {
+    setVoiceNote(text);
+    if (voiceNoteTimerRef.current !== null) window.clearTimeout(voiceNoteTimerRef.current);
+    voiceNoteTimerRef.current = window.setTimeout(() => setVoiceNote(null), 6000);
+  };
+
+  const voiceErrorText = (code: string): string => {
+    if (lang === 'en') {
+      if (code === 'not-allowed') return 'Microphone is blocked — allow it in the browser settings and try again.';
+      if (code === 'no-speech') return 'Did not hear anything — please try again.';
+      return 'Voice recognition is unavailable right now — please type your question.';
+    }
+    if (code === 'not-allowed') return 'الميكروفون مرفوض — اسمح به من إعدادات المتصفح ثم حاول مجددًا.';
+    if (code === 'no-speech') return 'لم أسمع شيئًا — حاول مجددًا.';
+    return 'تعذّر التعرّف الصوتي الآن — اكتب سؤالك.';
+  };
+
+  const startListening = () => {
+    const handle = startVoiceInput({
+      lang: lang === 'ar' ? 'ar-EG' : 'en-US',
+      onInterim: (t) => setInput(t),
+      onFinal: (t) => {
+        setInput('');
+        void send(t);
+      },
+      onError: (code) => {
+        setListening(false);
+        showVoiceNote(voiceErrorText(code));
+      },
+      onEnd: () => setListening(false)
+    });
+    if (!handle) {
+      showVoiceNote(
+        lang === 'ar'
+          ? 'التعرّف الصوتي غير متاح في هذا المتصفح — اكتب سؤالك.'
+          : 'Voice input is not available in this browser — please type your question.'
+      );
+      return;
+    }
+    voiceHandleRef.current = handle;
+    setListening(true);
+  };
+
+  const handleMicClick = () => {
+    if (listening) {
+      voiceHandleRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    if (!isVoiceInputAvailable()) {
+      showVoiceNote(
+        lang === 'ar'
+          ? 'التعرّف الصوتي غير متاح في هذا المتصفح — اكتب سؤالك.'
+          : 'Voice input is not available in this browser — please type your question.'
+      );
+      return;
+    }
+    if (getVoiceConsent() !== 'granted') {
+      setShowVoiceConsent(true);
+      return;
+    }
+    startListening();
+  };
+
+  // Stop recognition when the panel closes mid-listen.
+  useEffect(() => {
+    if (!open) {
+      voiceHandleRef.current?.stop();
+      voiceHandleRef.current = null;
+      setListening(false);
+      setShowVoiceConsent(false);
+    }
+  }, [open]);
+
+  // Pre-asked question (morning briefing notification): send once.
+  useEffect(() => {
+    if (!open || !initialQuestion) return;
+    if (initialQuestionSentRef.current === initialQuestion.nonce) return;
+    initialQuestionSentRef.current = initialQuestion.nonce;
+    void send(initialQuestion.text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQuestion, open]);
 
   if (!open) return null;
 
@@ -2639,6 +2737,48 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
           ))}
         </div>
 
+        {/* Voice note — transient hint above the input bar */}
+        {voiceNote && (
+          <div className="shrink-0 px-3 pt-1.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">{voiceNote}</div>
+        )}
+
+        {/* Voice consent popover — shown once before the mic ever starts:
+            Chrome's SpeechRecognition sends audio to Google's service. */}
+        {showVoiceConsent && (
+          <div className="shrink-0 px-3 pb-1.5">
+            <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 p-2.5 text-[12px] leading-relaxed text-slate-700 dark:text-slate-200">
+              <p className="font-bold mb-1">{lang === 'ar' ? 'الإدخال الصوتي' : 'Voice input'}</p>
+              <p>
+                {lang === 'ar'
+                  ? 'التعرّف الصوتي في Chrome يستخدم خدمة Google — صوتك يُرسل إليها لتحويله إلى نص، ولا يُحفظ عندنا. يمكنك التراجع في أي وقت.'
+                  : 'Voice recognition in Chrome uses Google’s service — your audio is sent to it for transcription and is not stored by us. You can withdraw consent anytime.'}
+              </p>
+              <div className="flex gap-2 mt-2">
+                <button
+                  onClick={() => {
+                    setVoiceConsent('granted');
+                    setShowVoiceConsent(false);
+                    startListening();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-[12px] font-bold"
+                >
+                  {lang === 'ar' ? 'موافق، شغّل الميكروفون' : 'OK, start the microphone'}
+                </button>
+                <button
+                  onClick={() => {
+                    setVoiceConsent('denied');
+                    setShowVoiceConsent(false);
+                    showVoiceNote(lang === 'ar' ? 'تمام — الكتابة متاحة دائمًا.' : 'OK — typing is always available.');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-[12px] font-bold"
+                >
+                  {lang === 'ar' ? 'لا، هكتب' : 'No, I’ll type'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Input bar — fixed */}
         <div className="shrink-0 px-3 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 bg-white dark:bg-slate-900">
           <input
@@ -2653,6 +2793,19 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
             placeholder={lang === 'ar' ? 'اكتب سؤالك عن شغل اليوم…' : 'Ask about today’s work…'}
             className="flex-1 min-w-0 px-3 py-2 text-[13px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
           />
+          <button
+            onClick={handleMicClick}
+            disabled={sending}
+            className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center ${
+              listening
+                ? 'bg-rose-500 text-white animate-pulse'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+            } disabled:opacity-40`}
+            title={lang === 'ar' ? 'إدخال صوتي' : 'Voice input'}
+            aria-label={lang === 'ar' ? 'إدخال صوتي' : 'Voice input'}
+          >
+            <Mic className="w-4 h-4" />
+          </button>
           <button
             onClick={() => send(input)}
             disabled={sending || !input.trim()}
