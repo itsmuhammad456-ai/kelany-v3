@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -2505,6 +2505,303 @@ function FxRichView({
   );
 }
 
+const APPR_METHOD_AR: Record<string, string> = {
+  CASH: 'نقدي',
+  INSTAPAY: 'إنستا باي',
+  VODAFONE: 'فودافون كاش',
+  FAWRY: 'فوري',
+  CARD: 'بطاقة',
+  BANK_TRANSFER: 'تحويل بنكي',
+  CHEQUE: 'شيك',
+  WALLET: 'محفظة',
+  CORPORATE_AR: 'آجل — حساب شركة'
+};
+
+function ApprRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ApprRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'list'
+      ? 'الموافقات المعلقة'
+      : rich.section === 'urgent'
+        ? 'أهم موافقة معلقة'
+        : rich.section === 'by_requester'
+          ? 'الموافقات المعلقة حسب المُسجِّل'
+          : 'تفاصيل موافقة';
+  const fmt = (n: number, currency: string) =>
+    `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+  const methodAr = (key: string | null) => (key ? APPR_METHOD_AR[key] || key : '');
+  const flagsOf = (row: ApprRich['rows'][number]) => {
+    const out: string[] = [];
+    if (row.flags.includes('blocks_checkout')) out.push('⚠️ تحجب مغادرة');
+    if (row.flags.includes('old')) out.push(`⚠️ معلقة ${row.ageDays} أيام`);
+    if (row.flags.includes('largest')) out.push('أكبر مبلغ معلق');
+    return out;
+  };
+  const totalText =
+    rich.totalBase !== null
+      ? fmt(rich.totalBase, rich.baseCurrency)
+      : rich.totalsByCurrency.map((t) => fmt(t.amount, t.currency)).join(' + ');
+  const d = rich.detail;
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+          {rich.scope === 'own' ? ' — معلقاتك أنت بس' : ''}
+        </div>
+
+        {rich.section === 'detail' && rich.notFoundNumber && (
+          <div className="px-2.5 py-1.5 bg-red-50 dark:bg-red-950/40 border-t border-red-100 dark:border-red-900/50 text-[11px] font-bold text-red-700 dark:text-red-300">
+            لم أجد موافقة برقم {rich.notFoundNumber} — تأكد من الرقم.
+          </div>
+        )}
+
+        {rich.section === 'detail' && d && (
+          <div className="border-t border-slate-100 dark:border-slate-700/60">
+            <div className="px-2.5 py-2 text-[13px] font-extrabold text-slate-800 dark:text-slate-100" dir="ltr">
+              {d.requestNumber}
+              <span className="ms-2 text-[11px] font-bold text-slate-500 dark:text-slate-400" dir="rtl">
+                {d.typeLabel} — {d.statusAr}
+              </span>
+            </div>
+            <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+              <tbody>
+                <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">المبلغ</td>
+                  <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400" dir="ltr">{fmt(d.amount, d.currency)}</td>
+                </tr>
+                {d.methodDisplay && (
+                  <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                    <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">طريقة الدفع</td>
+                    <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">{methodAr(d.methodDisplay)}</td>
+                  </tr>
+                )}
+                {d.cashBoxName && (
+                  <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                    <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">الخزنة</td>
+                    <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">{d.cashBoxName}</td>
+                  </tr>
+                )}
+                <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">سجّلها</td>
+                  <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">{d.requesterName} — {d.ageLabel}</td>
+                </tr>
+                {d.reason && (
+                  <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                    <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">السبب</td>
+                    <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">{d.reason}</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+            {d.booking && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                الحجز: {d.booking.number}{d.booking.guestName ? ` — ${d.booking.guestName}` : ''}{d.booking.roomNumber ? ` — غرفة ${d.booking.roomNumber}` : ''}{d.booking.checkIn ? ` — من ${d.booking.checkIn} إلى ${d.booking.checkOut || ''}` : ''}
+                <span className="block text-slate-500 dark:text-slate-400">
+                  إجمالي الحجز {fmt(d.booking.total, d.currency)} — المحصَّل المعتمد {fmt(d.booking.approvedPaid, d.currency)} — المعلق {fmt(d.booking.pending, d.currency)} — المتبقي {fmt(d.booking.due, d.currency)}
+                </span>
+              </div>
+            )}
+            {d.payment && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                الدفعة: {d.payment.number} — {methodAr(d.payment.methodDisplay)}{d.payment.containerName ? ` (${d.payment.containerName})` : ''} — <span dir="ltr">{fmt(d.payment.amount, d.payment.currency)}</span>
+                {d.payment.fxRate !== undefined && (
+                  <span className="block text-slate-500 dark:text-slate-400">بسعر صرف {d.payment.fxRate}{d.payment.fxSource ? ` (${d.payment.fxSource})` : ''}</span>
+                )}
+              </div>
+            )}
+            {d.buffet && (
+              <div className="border-t border-slate-100 dark:border-slate-700/60">
+                <div className="px-2.5 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                  تحصيل بوفيه ({d.buffet.collectionNumber}) — إجمالي {fmt(d.buffet.ordersTotal, d.currency)}
+                </div>
+                {d.buffet.orders.map((o) => (
+                  <div key={o.orderNumber} className="px-2.5 pb-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    <div className="font-bold">طلب {o.orderNumber}{o.guestName ? ` — ${o.guestName}` : ''}{o.roomNumber ? ` — غرفة ${o.roomNumber}` : ''} — إجمالي الطلب {fmt(o.orderTotal, d.currency)}</div>
+                    <table className="w-full text-[11px] leading-snug mt-0.5">
+                      <tbody>
+                        {o.items.map((it, i) => (
+                          <tr key={i} className="border-t border-slate-100 dark:border-slate-700/60">
+                            <td className="px-1 py-1">{it.name} × {it.qty}</td>
+                            <td className="px-1 py-1 text-slate-500 dark:text-slate-400" dir="ltr">{fmt(it.unitPrice, d.currency)}</td>
+                            <td className="px-1 py-1 font-bold" dir="ltr">{fmt(it.total, d.currency)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ))}
+              </div>
+            )}
+            {d.expense && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                المصروف: فئة {d.expense.category} — المستلم {d.expense.payee} — سجّله {d.expense.recordedBy}
+              </div>
+            )}
+            {d.exchange && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                الصرافة: {fmt(d.exchange.fromAmount, d.exchange.fromCurrency)} ← {fmt(d.exchange.toAmount, d.exchange.toCurrency)} — بسعر {d.exchange.rate} — قسيمة {d.exchange.voucherNumber}
+              </div>
+            )}
+            {d.advance && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                السلفة: {d.advance.employeeName} — {fmt(d.advance.amount, d.currency)} على {d.advance.installments} قسط — المتبقي {fmt(d.advance.remaining, d.currency)} — قسيمة {d.advance.voucherNumber}
+              </div>
+            )}
+            {d.payroll && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                مسير رواتب: {d.payroll.runNumber} — شهر {d.payroll.period} — {d.payroll.employeeCount} موظف — إجمالي الصافي {fmt(d.payroll.totalNet, d.currency)}
+                <span className="block text-slate-500 dark:text-slate-400">تفاصيل الرواتب الفردية لا تظهر هنا.</span>
+              </div>
+            )}
+            {d.profitDistribution && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                توزيع أرباح: {d.profitDistribution.distributionNumber} — {d.profitDistribution.periodName} — ربح {fmt(d.profitDistribution.totalProfit, d.currency)}، الموزَّع {fmt(d.profitDistribution.totalDistributed, d.currency)}
+                {d.profitDistribution.lines.map((l, i) => (
+                  <span key={i} className="block text-slate-500 dark:text-slate-400">
+                    {l.partnerName}: {l.sharePercent}% = {fmt(l.amount, d.currency)} (سحب {fmt(l.withdrawn, d.currency)}، متبقي {fmt(l.remaining, d.currency)})
+                  </span>
+                ))}
+              </div>
+            )}
+            {d.partnerWithdrawal && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                سحب أرباح شريك: {d.partnerWithdrawal.partnerName} — {fmt(d.partnerWithdrawal.amount, d.partnerWithdrawal.currency)}{d.partnerWithdrawal.containerName ? ` — من ${d.partnerWithdrawal.containerName}` : ''} — {d.partnerWithdrawal.withdrawalNumber}
+              </div>
+            )}
+            {d.shift && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                استلام وردية: {d.shift.shiftName} — المتوقع {fmt(d.shift.totalExpected, d.currency)}، المعدود {fmt(d.shift.totalCounted, d.currency)}، الفرق {fmt(d.shift.totalDifference, d.currency)}
+              </div>
+            )}
+            {d.discount && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                الخصم: {fmt(d.discount.discount, d.currency)}{d.discount.bookingNumber ? ` على حجز ${d.discount.bookingNumber}` : ''}{d.discount.guestName ? ` (${d.discount.guestName})` : ''}{d.discount.original !== undefined ? ` — الأصل ${fmt(d.discount.original, d.currency)} والنهائي ${fmt(d.discount.final ?? 0, d.currency)}` : ''}
+              </div>
+            )}
+            {d.rateChange && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                تجاوز سعر الغرفة: {d.rateChange.roomNumber ? `غرفة ${d.rateChange.roomNumber}` : ''}{d.rateChange.bookingNumber ? ` — حجز ${d.rateChange.bookingNumber}` : ''}{d.rateChange.guestName ? ` (${d.rateChange.guestName})` : ''} — الأساسي {fmt(d.rateChange.baseNightlyRate, d.rateChange.currency)} لليلة، القديم {fmt(d.rateChange.oldNightlyRate, d.rateChange.currency)}، المطلوب {fmt(d.rateChange.requestedNightlyRate, d.rateChange.currency)} (فرق {fmt(d.rateChange.nightlyDifference, d.rateChange.currency)} لليلة × {d.rateChange.nights} ليالي) — الأثر الكلي {fmt(d.rateChange.totalImpact, d.rateChange.currency)}
+              </div>
+            )}
+            {d.cancelFee && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                رسوم إلغاء حجز: {fmt(d.cancelFee.fee, d.currency)}{d.cancelFee.bookingNumber ? ` — حجز ${d.cancelFee.bookingNumber}` : ''}{d.cancelFee.guestName ? ` (${d.cancelFee.guestName})` : ''}
+              </div>
+            )}
+            {d.journal && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                القيد اليدوي:
+                {d.journal.lines.map((l, i) => (
+                  <span key={i} className="block text-slate-500 dark:text-slate-400">
+                    {l.accountCode} {l.accountName} — مدين {fmt(l.debit, d.currency)} / دائن {fmt(l.credit, d.currency)}
+                  </span>
+                ))}
+              </div>
+            )}
+            {d.unresolvedNote && (
+              <div className="px-2.5 py-1.5 border-t border-amber-100 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                {d.unresolvedNote}
+              </div>
+            )}
+            {d.lastCorrection && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                تصحيح طريقة الدفع: من {methodAr(d.lastCorrection.fromMethod)} إلى {methodAr(d.lastCorrection.toMethod)} — صحّحها {d.lastCorrection.correctedByName} ({d.lastCorrection.correctedAt})
+              </div>
+            )}
+            {d.decisions.length > 0 && (
+              <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+                {d.decisions.map((dec, i) => (
+                  <span key={i} className="block">
+                    قرار سابق: {dec.decision === 'APPROVED' ? 'موافقة' : 'رفض'} من {dec.deciderName} ({dec.decidedAt}){dec.reason ? ` — ${dec.reason}` : ''}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {rich.section !== 'detail' && rich.totalCount > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[13px] font-extrabold text-slate-800 dark:text-slate-100">
+            {rich.totalCount === 1 ? 'موافقة واحدة معلقة' : rich.totalCount === 2 ? 'موافقتين معلقتين' : `${rich.totalCount} موافقات معلقة`}
+            <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              الإجمالي المعلق: <span dir="ltr">{totalText}</span>{rich.totalBase !== null ? ' (بالعملة الأساسية)' : ''}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'urgent' && rich.urgentReason && (
+          <div className="px-2.5 py-1.5 border-t border-amber-100 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            ليه دي الأول؟ {rich.urgentReason}
+          </div>
+        )}
+
+        {rich.section === 'by_requester' && rich.groups.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.groups.map((g) => (
+                <tr key={g.requesterName} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">{g.requesterName}</td>
+                  <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">
+                    {g.count === 1 ? 'طلب واحد' : g.count === 2 ? 'طلبين' : `${g.count} طلبات`} — أقدم واحد {g.oldestRequestNumber} (منذ {g.oldestAgeDays === 1 ? 'يوم واحد' : g.oldestAgeDays === 2 ? 'يومين' : g.oldestAgeDays <= 10 ? `${g.oldestAgeDays} أيام` : `${g.oldestAgeDays} يومًا`})
+                  </td>
+                  <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200" dir="ltr">
+                    {g.totalBase !== null ? fmt(g.totalBase, rich.baseCurrency) : g.totalsByCurrency.map((t) => fmt(t.amount, t.currency)).join(' + ')}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {(rich.section === 'list' || rich.section === 'urgent') && rich.rows.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.rows.map((row) => (
+                <tr key={row.requestNumber} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold text-slate-700 dark:text-slate-200" dir="ltr">{row.requestNumber}</span>
+                    <span className="block text-slate-700 dark:text-slate-200">
+                      {row.typeLabel} — <span dir="ltr">{fmt(row.amount, row.currency)}</span>
+                      {row.methodDisplay ? ` — ${methodAr(row.methodDisplay)}` : ''}
+                    </span>
+                    <span className="block text-slate-500 dark:text-slate-400">
+                      {row.requesterName} — {row.ageLabel}
+                      {row.bookingNumber ? ` — ${row.bookingNumber}${row.guestName ? ` (${row.guestName})` : ''}` : ''}
+                    </span>
+                    {flagsOf(row).length > 0 && (
+                      <span className="block font-bold text-amber-700 dark:text-amber-300">{flagsOf(row).join(' • ')}</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 flex flex-wrap gap-1.5">
+          <button
+            onClick={() => { onNavigate?.('approvals'); onClose(); }}
+            className="px-2.5 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+          >
+            فتح مركز الموافقات
+          </button>
+        </div>
+      </div>
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط من مركز الموافقات — المساعد ما بيوافقش ولا بيرفضش ولا بيصحّحش أي معاملة، والمبلغ المعلق مش مال مؤكد لحد ما المدير يقرر.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -2815,6 +3112,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'ops' && <OpsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'review_reply' && <ReviewReplyRichView rich={m.rich} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />}
                   {m.rich && m.rich.kind === 'fx' && <FxRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'appr' && <ApprRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
