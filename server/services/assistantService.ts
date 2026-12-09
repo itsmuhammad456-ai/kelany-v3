@@ -297,6 +297,15 @@ import {
   hasWorkOrderPhrase,
   type WorkOrderRich
 } from './workOrdersAssistantService.ts';
+import {
+  detectHrIntent,
+  getHrAbsenceMonthAnswer,
+  getHrPerformanceAnswer,
+  getHrPointsMonthAnswer,
+  type HrPeriod,
+  type HrRich,
+  type HrSortBy
+} from './hrAbsenceAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -441,6 +450,9 @@ export type AssistantIntent =
   | 'wo_oldest'
   | 'wo_room'
   | 'wo_ticket'
+  | 'hr_absence_month'
+  | 'hr_performance'
+  | 'hr_points_month'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -456,7 +468,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -750,6 +762,14 @@ export interface DetectedIntent {
   woOverdueOnly?: boolean;
   /** wo_open only: the question asks about recorded costs. */
   woCostWord?: boolean;
+  /** hr_absence_month only: this_month / last_month. */
+  hrPeriod?: HrPeriod;
+  /** hr_absence_month only: absent / late ranking. */
+  hrSortBy?: HrSortBy;
+  /** hr_performance only: the employee name the question names. */
+  hrEmployeeQuery?: string;
+  /** hr_absence_month / hr_performance only: department filter. */
+  hrDepartment?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -907,6 +927,20 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // the ops-action refusal. The 0c25 block below owns them.
   const workDetected = detectWorkOrderIntent(q, rawQuestion);
   const workWord = workDetected !== null;
+
+  // HR absence & performance (wave-3 item 14) — computed early for
+  // the same reason as workWord above: «مين غاب أكتر الشهر ده؟» is
+  // a monthly HR ranking, not today's shift absence (0c4) or the
+  // housekeeping absence (0c2), «مين الأول في النقاط الشهر ده؟»
+  // is a monthly points ranking, not today's HK points leader
+  // (0c), and «أداء الموظف مصطفى عامل إزاي؟» is a performance
+  // question, not an employee search (0c11) or a review reply
+  // (0c13). «مين غايب النهاردة؟» / «مين متأخر النهاردة؟» /
+  // «مين الأول في النقاط النهاردة؟» return null from
+  // detectHrIntent, so the guard never blocks the today answers.
+  // The 0c26 block below owns them.
+  const hrDetected = detectHrIntent(q, rawQuestion);
+  const hrWord = hrDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1112,6 +1146,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const shiftOnly = has('ورديه', 'وردية') && !hkWord;
     if (
       !shiftOnly &&
+      !hrWord &&
       ((has('غايب', 'غايبه', 'غايبين', 'متغيب', 'غياب') && hkWord) ||
         has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا') ||
         (has('تغطيه', 'تغطية') && hkWord))
@@ -1146,7 +1181,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   if (has('مهام')) {
     return { intent: 'hk_tasks_today' };
   }
-  if (has('نقاط')) {
+  if (has('نقاط') && !hrWord) {
     return { intent: 'hk_points_leader' };
   }
 
@@ -1224,8 +1259,9 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // «مين بيغطي الوردية؟». Bare «مين غايب؟» has no today/staff/shift
     // word and stays late_today (rule 8).
     if (
-      (has('غايب', 'غايبه', 'غايبين', 'غائب', 'غياب', 'متغيب') && (todayWord || staffWord || shiftWord)) ||
-      (has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا', 'تغطيه', 'تغطية') && shiftWord)
+      !hrWord &&
+      ((has('غايب', 'غايبه', 'غايبين', 'غائب', 'غياب', 'متغيب') && (todayWord || staffWord || shiftWord)) ||
+        (has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا', 'تغطيه', 'تغطية') && shiftWord))
     ) {
       return { intent: 'shift_absence' };
     }
@@ -1660,7 +1696,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // are stopped too, so «موظف الاستقبال مين؟» (a role question)
     // never searches for a person called «الاستقبال».
     const employeeWord = has('موظف', 'موظفين', 'موظفه');
-    if (employeeWord) {
+    if (employeeWord && !hrWord) {
       const name = extractGuestName(rawQuestion, [
         ...SEARCH_STOP_WORDS,
         'استقبال', 'الاستقبال', 'محاسب', 'المحاسب', 'مدير', 'المدير',
@@ -1777,7 +1813,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const reviewWord = has('تقييم', 'تقييمات', 'ريفيو', 'review');
     const replyWord = /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
     const farewellWord = has('وداع', 'وداعا', 'وداعًا', 'توديع');
-    if (reviewWord || replyWord || farewellWord) {
+    if ((reviewWord && !hrWord) || replyWord || farewellWord) {
       const englishWord = has('انجليزي', 'إنجليزي', 'english');
       const frenchWord = has('فرنسي', 'فرنساوي', 'فرانساوي', 'french');
       const rrLanguage: ReviewReplyLanguage | undefined = frenchWord
@@ -2190,6 +2226,40 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         woStopSaleOnly: workDetected.stopSaleOnly,
         woOverdueOnly: workDetected.overdueOnly,
         woCostWord: workDetected.costWord
+      };
+    }
+  }
+
+  // 0c26. HR absence & performance (wave-3 item 14) — READ-ONLY
+  // answers from the live HR sources (attendance_events + approved
+  // leaves via computeMonthAttendance(), housekeeping points
+  // ledger via leaderboard()). AFTER work orders (0c25) and
+  // BEFORE availability (0d). The detection was already computed
+  // up top as `hrDetected` (it also guards the 0c HK points-leader
+  // branch, the 0c2 housekeeping absence branch, the 0c4 shift
+  // absence branch, the 0c11 employee-search branch and the 0c13
+  // review-reply branch, so «مين غاب أكتر الشهر ده؟» never
+  // becomes today's shift absence and «أداء الموظف مصطفى عامل
+  // إزاي؟» never becomes an employee search). «مين متأخر
+  // النهاردة؟» and «مين غايب النهاردة؟» are NOT built here —
+  // rule 8 late_today and shifts 0c4 shift_absence already answer
+  // them, and detectHrIntent returns null for them. No salaries
+  // ever — the answers carry no payroll amount; another
+  // employee's figures are manager/HR-manager only, an employee
+  // sees only his own (the scoping lives in the service).
+  // - «مين غاب أكتر الشهر ده؟» → hr_absence_month (most-absent
+  //   this/last month; «مين متأخر الشهر ده؟» sorts by lateness)
+  // - «أداء الموظف فلان عامل إزاي؟» → hr_performance (one
+  //   employee's month: attendance + HK points)
+  // - «مين الأول في النقاط الشهر ده؟» → hr_points_month
+  {
+    if (hrDetected) {
+      return {
+        intent: hrDetected.intent,
+        hrPeriod: hrDetected.period,
+        hrSortBy: hrDetected.sortBy,
+        hrEmployeeQuery: hrDetected.employeeQuery,
+        hrDepartment: hrDetected.departmentFilter
       };
     }
   }
@@ -4762,6 +4832,37 @@ export function answerQuestion(
           bookingNumber: detected.woBookingNumber,
           costWord: detected.woCostWord
         });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'hr_absence_month':
+      case 'hr_performance':
+      case 'hr_points_month': {
+        // HR absence & performance (wave-3 item 14) — READ-ONLY.
+        // No permission refusal here: everyone may see their OWN
+        // absence/performance, and the service scopes the answer —
+        // a non-manager asking about a colleague gets his own
+        // figures plus a plain note, never the colleague's. No
+        // salaries ever appear (the service never selects a salary
+        // column), no national IDs (lookup by name only), dates
+        // are day + month labels only. "مين متأخر النهاردة؟" /
+        // "مين غايب النهاردة؟" stay with rule 8 / 0c4.
+        if (intent === 'hr_absence_month') {
+          const r = getHrAbsenceMonthAnswer(db, user, {
+            period: detected.hrPeriod || 'this_month',
+            sortBy: detected.hrSortBy || 'absent',
+            departmentFilter: detected.hrDepartment
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hr_performance') {
+          const r = getHrPerformanceAnswer(db, user, {
+            period: detected.hrPeriod || 'this_month',
+            employeeQuery: detected.hrEmployeeQuery,
+            departmentFilter: detected.hrDepartment
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getHrPointsMonthAnswer(db, user, { period: detected.hrPeriod || 'this_month' });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
