@@ -131,6 +131,13 @@ import {
   prevMonth,
   type MoneyRich
 } from './deeperMoneyAssistantService.ts';
+import {
+  getFolioExplainAnswer,
+  getFolioPreferencesAnswer,
+  getFolioUpgradeAnswer,
+  getFolioWhyDueAnswer,
+  type FolioRich
+} from './guestFolioAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -204,6 +211,10 @@ export type AssistantIntent =
   | 'money_top_expense'
   | 'money_payables'
   | 'money_profit_distribution'
+  | 'folio_explain'
+  | 'folio_why_due'
+  | 'folio_upgrade'
+  | 'folio_preferences'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -219,7 +230,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -713,6 +724,57 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
   }
 
+  // 0c9. Guest folio (wave-2 item 2) — folio explanation / why-due /
+  // free-upgrade suggestion / preferences. AFTER channels (0c5) and
+  // BEFORE buffet (0c6): the 0c6 fb_action rule treats the noun
+  // «ضيف» as the verb «ضيف» (add) whenever «فاتورة» is present, so
+  // «اشرح فاتورة ضيف غرفة 101» would be refused as a buffet order
+  // if this block came later. Also BEFORE availability (0d) and
+  // guest CRM (0d2): 0d2 already catches guest+money words
+  // («فاتورة», «عليه») and «تفضيلات», so the folio phrasings must
+  // win here first. «حجز أحمد عليه كام» has no guest word and no
+  // folio word — it falls through to rule 6 booking_balance.
+  // «سعر غرفة 101» has no folio word and stays price. A bare
+  // «اشرح الفاتورة» (folio + explain words, no target) routes here
+  // too so the handler can ask for the room/name.
+  {
+    const guestWord = has('ضيف', 'نزيل', 'عميل');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const bkMatch = rawQuestion.match(BK_RE);
+    const folioWord = has('فاتوره', 'فاتورة', 'كشف حساب', 'كشف الحساب');
+    const explainWord = has('اشرح', 'شرح', 'فسر');
+    // «ليه» as a WORD, not a substring: plain has('ليه') also matches
+    // «عليه» (ع+ليه), which would steal the old «حجز أحمد عليه كام»
+    // booking_balance question. The boundary regex needs a real word
+    // start (space, ؟, or the و- conjunction) before «ليه».
+    const whyWord = /(?:^|[\s؟?و])(ليه|لماذا|ليش)(?:[\s؟?]|$)/.test(q);
+    const upgradeWord = has('ترقيه', 'ترقية');
+    const prefWord = has('تفضيل', 'تفضيلات');
+    const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'دفع', 'دفعه', 'دفعة');
+    const target = guestWord || roomMatch || bkMatch;
+    const folioTarget = {
+      guestQuery: extractGuestName(rawQuestion, FOLIO_STOP_WORDS),
+      roomNumber: roomMatch?.[1],
+      bookingNumber: bkMatch?.[0].toUpperCase()
+    };
+    if (upgradeWord) {
+      return { intent: 'folio_upgrade', ...folioTarget };
+    }
+    // A bare guest name also counts as a target («إيه تفضيلات خالد
+    // منصور السيد؟» / «ليه خالد عليه كذا؟» have no «ضيف» word):
+    // extractGuestName already strips the folio verbs.
+    const namedTarget = target || folioTarget.guestQuery;
+    if (namedTarget && prefWord) {
+      return { intent: 'folio_preferences', ...folioTarget };
+    }
+    if (namedTarget && whyWord && moneyWord) {
+      return { intent: 'folio_why_due', ...folioTarget };
+    }
+    if ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord)))) {
+      return { intent: 'folio_explain', ...folioTarget };
+    }
+  }
+
   // 0c6. Buffet & stock (wave-1 item 8) — read-only answers from the
   // SAME sources as the Buffet page (/api/fb/manager + /fb/manage).
   // AFTER channels (0c5) so «بوكينج متحصلة» stays a channel question,
@@ -895,6 +957,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       }
     }
   }
+
 
   // 0d. Availability / group fit — before arrivals/occupancy (rules
   // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
@@ -1334,6 +1397,15 @@ const WA_STOP_WORDS = [
   'مغادره', 'غادر', 'لضيف', 'للضيف', 'ضيفه', 'الضيفه', 'للضيفه', 'لغرفه', 'للغرفه', 'بغرفه',
   'اجنبي', 'الاجنبي', 'اجنبيه', 'الاجنبيه', 'في', 'فى',
   'من', 'الي', 'إلى', 'على', 'عن', 'مع', 'يا', 'لو', 'سمحت', 'ممكن',
+];
+
+/** Folio name words: the folio verbs and type words must not pollute
+ * the guest-name query («اشرح فاتورة ضيف غرفة 101» → no name, room
+ * resolution instead; «ليه خالد عليه كذا؟» → «خالد»). */
+const FOLIO_STOP_WORDS = [
+  'اشرح', 'شرح', 'فسر', 'فاتوره', 'فاتورة', 'كشف', 'حساب',
+  'ترقيه', 'ترقية', 'مجانيه', 'مجانية', 'مجانا', 'اقترح', 'اقترحي',
+  'ليه', 'لماذا', 'ليش', 'كذا', 'كده'
 ];
 
 function extractWaGuestName(rawQuestion: string): string | undefined {
@@ -3415,12 +3487,53 @@ export function answerQuestion(
           rich: r
         };
       }
+      case 'folio_explain':
+      case 'folio_why_due':
+      case 'folio_upgrade':
+      case 'folio_preferences': {
+        const query = (detected.guestQuery || '').trim();
+        if (!query && !detected.roomNumber && !detected.bookingNumber) {
+          return {
+            intent,
+            answer: 'حدد الضيف — مثال: «اشرح فاتورة ضيف غرفة 101» أو «ليه ضيف غرفة 101 عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101» أو «إيه تفضيلات الضيف ده؟».',
+            sources: [],
+            refused: false
+          };
+        }
+        const opts = { query, roomNumber: detected.roomNumber, bookingNumber: detected.bookingNumber };
+        const res =
+          intent === 'folio_explain'
+            ? getFolioExplainAnswer(db, user, opts)
+            : intent === 'folio_why_due'
+              ? getFolioWhyDueAnswer(db, user, opts)
+              : intent === 'folio_upgrade'
+                ? getFolioUpgradeAnswer(db, user, opts)
+                : getFolioPreferencesAnswer(db, user, opts);
+        if (!res) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (res.status === 'not-found') {
+          return { intent, answer: res.message, sources: [], refused: false };
+        }
+        if (res.status === 'ambiguous') {
+          const list = res.candidates
+            .map((c) => `${c.nameAr || c.name} (${c.code})`)
+            .join('، ');
+          return {
+            intent,
+            answer: `وجدت أكثر من ضيف بهذا الاسم: ${list} — حدد الضيف باسمه الكامل أو برقم هاتفه أو برقم غرفته.`,
+            sources: [],
+            refused: false
+          };
+        }
+        return { intent, answer: res.answer, sources: res.sources, refused: false, rich: res.rich };
+      }
       case 'greeting': {
         const name = firstNameOf(user);
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
