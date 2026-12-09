@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,10 +57,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -2001,6 +2001,113 @@ function FolioRichView({
   );
 }
 
+/** Rich forecasting answer: occupancy forecast, empty nights, peak demand, offer suggestion — estimate + suggestion only, never applied. */
+function ForecastRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ForecastRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmtMoney = (n: number) =>
+    `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  const sectionTitle =
+    rich.section === 'occupancy'
+      ? `الإشغال المتوقع — ${rich.nights[0]?.dateLabel || ''} إلى ${rich.nights[rich.nights.length - 1]?.dateLabel || ''}`
+      : rich.section === 'empty_nights'
+        ? 'الليالي الفاضية الأسبوع الجاي'
+        : rich.section === 'peak'
+          ? 'الطلب العالي المتوقع — الأسبوعين الجايين'
+          : 'اقتراح عرض لليالي الفاضية';
+  const levelBadge = (level: 'empty' | 'normal' | 'peak') =>
+    level === 'peak'
+      ? { label: 'طلب عالي', cls: 'text-red-600 dark:text-red-400 font-bold' }
+      : level === 'empty'
+        ? { label: 'فاضية', cls: 'text-amber-700 dark:text-amber-300 font-bold' }
+        : { label: 'عادي', cls: 'text-slate-500 dark:text-slate-400' };
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+        </div>
+
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1.5">
+          {rich.nights.length === 0 && (
+            <div className="text-slate-500 dark:text-slate-400">لا توجد ليالٍ في النطاق.</div>
+          )}
+          {rich.nights.map((n) => {
+            const badge = levelBadge(n.level);
+            return (
+              <div key={n.date} className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold">{n.dateLabel}</span>
+                <span>
+                  — محجوز {n.bookedPct}% ({n.bookedRooms}/{n.totalRooms})
+                  {n.histAvgPct !== null
+                    ? `، متوسط نفس اليوم ${n.histAvgPct}%`
+                    : '، بلا تاريخ سابق'}
+                </span>
+                <span>
+                  — التوقع <span className="font-extrabold">{n.forecastPct}%</span>
+                </span>
+                <span className={badge.cls}>{badge.label}</span>
+              </div>
+            );
+          })}
+          {rich.avgForecastPct !== null && (
+            <div className="text-slate-500 dark:text-slate-400 text-[11px]">
+              متوسط التوقع {rich.avgForecastPct}% — التوقع تقدير مش وعد.
+            </div>
+          )}
+        </div>
+
+        {rich.offer && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-emerald-50 dark:bg-emerald-900/20 leading-snug text-[12px] space-y-1">
+            <div className="font-bold text-emerald-800 dark:text-emerald-200">
+              اقتراح عرض — {rich.offer.dateLabel}
+            </div>
+            <div>
+              خصم {rich.offer.discountPct}% على {rich.offer.typeNameAr}: الليلة {fmtMoney(rich.offer.baseRate)} ←{' '}
+              <span className="font-extrabold">{fmtMoney(rich.offer.offerRate)}</span> ({rich.offer.freeRooms} غرفة فاضية، الإشغال المتوقع{' '}
+              {rich.offer.forecastPct}%).
+            </div>
+            <div>
+              لو العرض باع غرفة إضافية واحدة بس، الإيراد من الليلة يزيد {fmtMoney(rich.offer.extraRoomRevenue)} بدل صفر لو فضلت فاضية.
+            </div>
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {rich.notes.map((n, i) => (
+              <div key={i}>{n}</div>
+            ))}
+          </div>
+        )}
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          تقدير واقتراح بس — المساعد ما بيطبّقش عروض ولا بيغيّر أسعار.
+        </div>
+
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('rooms');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الغرف (أنواع الغرف والأسعار)
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -2212,6 +2319,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'price' && <PriceRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'money' && <MoneyRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'folio' && <FolioRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'forecast' && <ForecastRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
