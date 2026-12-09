@@ -348,6 +348,15 @@ import {
   type MonthComparisonRich,
   type MonthMetric
 } from './monthComparisonAssistantService.ts';
+import {
+  canSeeCashFlowForecast,
+  detectCashFlowIntent,
+  getCashFlowChannelAnswer,
+  getCashFlowForecastAnswer,
+  getCashFlowGuestAnswer,
+  type CashFlowForecastDetected,
+  type CashFlowForecastRich
+} from './cashFlowForecastAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -513,6 +522,12 @@ export type AssistantIntent =
   | 'month_compare'
   | 'month_best'
   | 'month_worst'
+  | 'cashflow_forecast'
+  | 'cashflow_collections'
+  | 'cashflow_outflows'
+  | 'cashflow_shortage'
+  | 'cashflow_channel'
+  | 'cashflow_guest'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -528,7 +543,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -738,6 +753,14 @@ export interface DetectedIntent {
   monthRange?: string[];
   /** month_best / month_worst only: range label for the answer. */
   monthRangeLabel?: string;
+  /** cashflow_* only: window length in days (1 | 7 | 14 | 30). */
+  cashFlowDays?: number;
+  /** cashflow_* only: window start offset from today (0 | 1 | 7). */
+  cashFlowStartOffset?: number;
+  /** cashflow_channel only: which channel the question names. */
+  cashFlowChannelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
+  /** cashflow_guest only: the guest-name query. */
+  cashFlowGuestQuery?: string;
   /** search_booking only: the invoice number (INV-…) the user asked about. */
   invoiceNumber?: string;
   /** search_guest / search_notes / search_employee only: the search query. */
@@ -1094,6 +1117,16 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // owns them; 0c6 and 0c8 are guarded with !monthCompareWord.
   const monthCompareDetected: MonthCompareDetected | null = detectMonthComparisonIntent(rawQuestion);
   const monthCompareWord = monthCompareDetected !== null;
+
+  // Cash-flow forecast (wave-3 item 19) — computed early for the same
+  // reason as monthCompareWord: «الفلوس الداخلة والخارجة الأسبوع
+  // الجاي؟» is a forecast, not this month's actual flow (0c8), and
+  // «الفلوس المتوقعة من الإشغال الأسبوع الجاي؟» is a cash forecast,
+  // not an occupancy forecast (0c10). The 0c31 block below owns them;
+  // 0c8 and the 0c10 occupancy-forecast line are guarded with
+  // !cashFlowForecastWord.
+  const cashFlowForecastDetected: CashFlowForecastDetected | null = detectCashFlowIntent(q, rawQuestion);
+  const cashFlowForecastWord = cashFlowForecastDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1682,7 +1715,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // فات» and «أعلى إيراد في شهر؟» are month comparisons (0c30),
     // not this month's P&L — the (revenueWord && monthWord) trigger
     // would otherwise steal them.
-    if (!namedMonth && !monthCompareWord) {
+    if (!namedMonth && !monthCompareWord && !cashFlowForecastWord) {
       const moneyWord = has('فلوس', 'نقود', 'كاش', 'نقدي', 'نقد');
       const profitWord = has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي');
       const revenueWord = has('ايراد', 'ايرادات', 'الإيرادات', 'دخل');
@@ -1793,7 +1826,9 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       return { intent: 'forecast_empty_nights' };
     }
     // Occupancy forecast — «إيه الإشغال المتوقع الأسبوع الجاي؟».
-    if ((forecastWord && occWord) || (occWord && rangeWord)) {
+    // Guarded out when the question is really about CASH («الفلوس
+    // المتوقعة من الإشغال الأسبوع الجاي؟» → 0c31 cash-flow forecast).
+    if (((forecastWord && occWord) || (occWord && rangeWord)) && !cashFlowForecastWord) {
       return { intent: 'forecast_occupancy' };
     }
   }
@@ -2574,6 +2609,54 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         monthRange: monthCompareDetected.rangeMonths,
         monthRangeLabel: monthCompareDetected.rangeLabel,
         monthMetric: monthCompareDetected.metric || 'revenue'
+      };
+    }
+  }
+
+  // 0c31. Cash-flow forecast (wave-3 item 19) — READ-ONLY answers
+  // from the live data, same sources as the cash / collections pages
+  // (payment schedules + upcoming dues, scheduled expense templates,
+  // supplier payables 2101 + channel commission 2110, current
+  // cash-box balances). AFTER month comparison (0c30) and BEFORE
+  // availability (0d): the generic rules below (rule 7b collections
+  // fires on «تحصيل», rule 11 collected_today fires on ANY «تحصيل»)
+  // must not steal a forecast question, and 0c8 / the 0c10
+  // occupancy-forecast line are guarded with !cashFlowForecastWord
+  // (see the up-top computation). Every figure is labelled a
+  // forecast / estimate — never a promise. Payroll runs appear by
+  // period + status only, never with amounts, and are EXCLUDED from
+  // the projected position (see the service header).
+  // - «الفلوس هتكفي الأسبوع الجاي؟» → cashflow_forecast (7 days)
+  // - «التحصيلات المتوقعة الأسبوع الجاي؟» → cashflow_collections
+  // - «المصروفات المتوقعة الأسبوع الجاي؟» → cashflow_outflows
+  // - «فيه عجز متوقع الأسبوع الجاي؟» → cashflow_shortage
+  // - «بوكينج هيدفع امتى؟» → cashflow_channel
+  // - «الضيف أحمد هيدفع امتى؟» → cashflow_guest
+  // NOT built here: «الفلوس الداخلة والخارجة النهاردة؟» stays 0c8
+  // (actual, today); «مين عليه فلوس؟» stays the collections rule;
+  // «علينا كام للموردين؟» stays 0c8 payables.
+  {
+    if (cashFlowForecastDetected) {
+      if (cashFlowForecastDetected.intent === 'cashflow_channel') {
+        return {
+          intent: 'cashflow_channel',
+          cashFlowDays: cashFlowForecastDetected.days,
+          cashFlowStartOffset: cashFlowForecastDetected.startOffset,
+          cashFlowChannelCode: cashFlowForecastDetected.channelCode
+        };
+      }
+      if (cashFlowForecastDetected.intent === 'cashflow_guest') {
+        return {
+          intent: 'cashflow_guest',
+          cashFlowDays: cashFlowForecastDetected.days,
+          cashFlowStartOffset: cashFlowForecastDetected.startOffset,
+          cashFlowGuestQuery: cashFlowForecastDetected.guestQuery
+        };
+      }
+      return {
+        intent: cashFlowForecastDetected.intent,
+        cashFlowDays: cashFlowForecastDetected.days,
+        cashFlowStartOffset: cashFlowForecastDetected.startOffset
       };
     }
   }
@@ -5327,6 +5410,45 @@ export function answerQuestion(
           rangeLabel: detected.monthRangeLabel || 'آخر 12 شهر',
           metric: detected.monthMetric || 'revenue'
         });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'cashflow_forecast':
+      case 'cashflow_collections':
+      case 'cashflow_outflows':
+      case 'cashflow_shortage':
+      case 'cashflow_channel':
+      case 'cashflow_guest': {
+        // Cash-flow forecast (wave-3 item 19) — READ-ONLY. Same gate
+        // as the deeper-money answers and the month comparison:
+        // accounting.view — the forecast combines cash balances
+        // (cash.view) with supplier payables (accounting.view) and
+        // payroll timing, so the strictest combined source wins.
+        // No salaries ever appear (payroll runs by period + status
+        // only, never amounts, never per employee; amounts are
+        // EXCLUDED from the projected position), no national IDs,
+        // dates are day + month labels only. The assistant never
+        // posts, approves or moves money; never changes a price, a
+        // booking or a schedule. Every figure is labelled a forecast
+        // / estimate — never a promise.
+        if (!canSeeCashFlowForecast(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const cfDetected = {
+          intent,
+          days: detected.cashFlowDays ?? 7,
+          startOffset: detected.cashFlowStartOffset ?? 0,
+          channelCode: detected.cashFlowChannelCode ?? null,
+          guestQuery: detected.cashFlowGuestQuery
+        };
+        if (intent === 'cashflow_channel') {
+          const r = getCashFlowChannelAnswer(db, pid, detected.cashFlowChannelCode || 'BOOKING_COM');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'cashflow_guest') {
+          const r = getCashFlowGuestAnswer(db, pid, user, detected.cashFlowGuestQuery || '', cfDetected);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getCashFlowForecastAnswer(db, pid, cfDetected);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
