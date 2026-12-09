@@ -181,6 +181,15 @@ import {
   type ReviewReplyLanguage,
   type ReviewReplyRich
 } from './reviewRepliesAssistantService.ts';
+import {
+  canSeeFx,
+  detectFxIntent,
+  getFxConvertAnswer,
+  getFxCurrenciesAnswer,
+  getFxExchangeAnswer,
+  getFxRateAnswer,
+  type FxRich
+} from './fxCurrencyAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -277,6 +286,11 @@ export type AssistantIntent =
   | 'rr_review_negative'
   | 'rr_review_positive'
   | 'rr_review'
+  | 'fx_rate'
+  | 'fx_convert'
+  | 'fx_currencies'
+  | 'fx_exchange'
+  | 'fx_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -292,7 +306,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -434,6 +448,13 @@ const OPS_ACTION_REFUSAL =
 const PRICE_ACTION_REFUSAL =
   'أنا بقترح أسعار بس — ما بغيرش أي سعر بنفسي. غيّر السعر من صفحة الغرف (تبويب «أنواع الغرف والأسعار»): تخفيض الاستقبال بيروح موافقة RATE_OVERRIDE والسعر القديم بيفضل لحد ما المدير يقرر، وتغيير مدير النظام فوري وموثّق بالكامل. وتغيير سعر الغرفة بيأثر على الحجوزات الجديدة بس.';
 
+/** FX action refusal — the assistant never changes or sets a rate:
+ * rates refresh from the Cash page FX strip; a manual rate needs
+ * the payments.fx_override permission and stays within range of the
+ * last known rate. */
+const FX_ACTION_REFUSAL =
+  'أنا بقرأ أسعار الصرف بس — ما بحدّثش سعر ولا بثبّت سعر يدوي بنفسي. حدّث الأسعار من صفحة الخزنة (شريط «أسعار الصرف» — زر التحديث بيجيب السعر من المصدر المباشر)، والتعديل اليدوي لسعر معين بيحتاج صلاحية تعديل سعر الصرف يدويًا وبيفضل ضمن نطاق معقول من آخر سعر معروف. ولو سألتني «سعر الدولار كام؟» أقولك السعر المخزّن الحالي بمصدره ووقته.';
+
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
   CHECKOUT_CLEAN: 'تنظيف مغادرة', STAYOVER: 'خدمة إقامة', DEEP_CLEAN: 'تنظيف عميق',
@@ -493,6 +514,12 @@ export interface DetectedIntent {
   reviewText?: string;
   /** Review-reply intents only: 1–5 rating parsed from the question. */
   reviewRating?: number | null;
+  /** FX intents only: currency the amount / question is in (ISO code). */
+  fxFromCurrency?: string;
+  /** FX intents only: target currency (ISO code), or undefined (= base). */
+  fxToCurrency?: string;
+  /** FX intents only: amount named in the question. */
+  fxAmount?: number;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -577,10 +604,16 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // trailing ؟ makes it a question, so «نرفع الأسعار في عطلة نهاية
   // الأسبوع؟» and «إيه السعر المناسب؟» fall through to 0c7 below.
   // «اقترح» is NOT an action verb — it is a suggestion request.
+  // A currency word with NO room/type word is NOT a room-price
+  // action («غيّر سعر الدولار» is an FX action — 0c0d below), so
+  // this block skips it — same currency guard 0c7 uses.
   {
     const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
     const endsWithQuestion = /[؟?]\s*$/.test(rawQuestion.trim());
     const anyQuestionWord = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+    const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const typeCode = resolvePriceTypeCode(rawQuestion);
     // NOTE: «سعّر» is deliberately NOT an action verb here — it
     // normalises to the noun «سعر», so listing it would refuse bare
     // price questions («سعر الليلة»). A «سعّر غرفة 101» imperative
@@ -590,6 +623,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       priceWord &&
       !endsWithQuestion &&
       !anyQuestionWord &&
+      (!currencyWord || roomMatch || typeCode) &&
       hasToken('غير', 'غيري', 'ارفع', 'ارفعي', 'خفض', 'خفضي', 'عدل', 'عدلي', 'حدد', 'حددي', 'اعمل', 'اعملي', 'زود', 'زودي', 'قلل', 'قللي', 'نزل', 'نزلي')
     ) {
       return { intent: 'price_action' };
@@ -619,6 +653,30 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         (lostWord && hasToken('سجل', 'سجلي', 'سلم', 'سلمي', 'اعمل', 'اعملي', 'انشئ', 'انشئي')))
     ) {
       return { intent: 'ops_action' };
+    }
+  }
+
+  // 0c0d. FX / currency + guest exchange (wave-3 item 1) — READ-ONLY
+  // answers from the STORED rates (source + time). BEFORE money_action
+  // (rule 0): «حوّل» IS in MONEY_ACTION_TOKENS, so a conversion
+  // question would otherwise be refused as a money action. AFTER
+  // the price action (0c0b) so «غيّر سعر الدولار» gets the specific
+  // FX refusal here, and AFTER the review-reply guard (a quoted
+  // review text containing «سعر الدولار» stays a review question).
+  // Room/type words keep room-price questions with 0c7 («سعر الدبل
+  // بالدولار») and folio words keep invoice questions with 0c9 —
+  // both guards live inside detectFxIntent.
+  {
+    if (!reviewReplyWord) {
+      const fx = detectFxIntent(q, rawQuestion);
+      if (fx) {
+        return {
+          intent: fx.intent,
+          fxFromCurrency: fx.fxFromCurrency,
+          fxToCurrency: fx.fxToCurrency,
+          fxAmount: fx.fxAmount
+        };
+      }
     }
   }
 
@@ -3449,6 +3507,38 @@ export function answerQuestion(
         });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'fx_rate':
+      case 'fx_convert':
+      case 'fx_currencies':
+      case 'fx_exchange':
+      case 'fx_action': {
+        // FX / currency + guest exchange (wave-3 item 1) — READ-ONLY.
+        // Gate `cash.view` — the same gate the Cash page FX strip is
+        // read under (manager / accountant / reception all hold it;
+        // housekeeping does not). The assistant never changes a rate
+        // or executes an exchange; fx_action is a specific refusal
+        // pointing at the Cash page FX strip.
+        if (!canSeeFx(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'fx_action') {
+          return { intent, answer: FX_ACTION_REFUSAL, sources: [`أسعار الصرف • ${today}`], refused: false, rich: null };
+        }
+        if (intent === 'fx_rate') {
+          const r = getFxRateAnswer(db, user, { from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fx_convert') {
+          const r = getFxConvertAnswer(db, user, { amount: detected.fxAmount, from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fx_currencies') {
+          const r = getFxCurrenciesAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getFxExchangeAnswer(db, user, { amount: detected.fxAmount, fromCurrency: detected.fxFromCurrency, toCurrency: detected.fxToCurrency });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -4124,7 +4214,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
