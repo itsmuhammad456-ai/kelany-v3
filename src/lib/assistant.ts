@@ -1617,6 +1617,63 @@ export interface BirthdayRich {
   notes: string[];
 }
 
+/** Open complaints (wave-3 item 9) — READ-ONLY. A complaint is a
+ * guest note (`guest_notes` note_type='COMPLAINT') — there is no
+ * standalone complaints system. No national ID number anywhere
+ * in this payload: the service never selects `id_number`, and any
+ * 14-digit run inside a note's free text is scrubbed before it is
+ * shown. Dates are day + month only in labels. */
+export interface ComplaintRow {
+  noteId: number;
+  guestId: number;
+  guestName: string;
+  roomNumber: string;
+  roomTypeNameAr: string;
+  checkIn: string;
+  checkOut: string;
+  stayStatus: string;
+  title: string;
+  details: string;
+  status: 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
+  statusAr: string;
+  /** Property (Cairo) date the complaint was filed, ISO. */
+  createdDate: string;
+  /** '7 ديسمبر' — day + month only, never the year. */
+  createdLabel: string;
+  ageDays: number;
+  ageLabel: string;
+}
+
+export interface ComplaintGuestDetail {
+  guestId: number;
+  guestName: string;
+  /** '' when the guest has no current / next stay. */
+  roomNumber: string;
+  roomTypeNameAr: string;
+  checkIn: string;
+  checkOut: string;
+  stayStatus: string;
+  openCount: number;
+  resolvedCount: number;
+}
+
+export interface ComplaintRich {
+  kind: 'complaint';
+  section: 'open' | 'today' | 'yesterday' | 'guest';
+  /** Today (property date, ISO). */
+  date: string;
+  dateLabel: string;
+  guest: ComplaintGuestDetail | null;
+  complaints: ComplaintRow[];
+  total: number;
+  /** Open complaints hotel-wide (context for the guest view). */
+  openTotal: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
 export interface MoneyRich {  kind: 'money';  section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
   periodLabel: string;
