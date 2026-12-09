@@ -1029,3 +1029,18 @@ export async function askAssistant(
 export async function getAnomalyFlags(): Promise<AnomalyFlagsResponse> {
   return apiFetch<AnomalyFlagsResponse>('/api/assistant/anomaly-flags');
 }
+
+/**
+ * Open the assistant panel with a question pre-asked (wave 2, item 7).
+ * Used by notification clicks (the morning briefing links to
+ * '/assistant'): Layout listens for this event, opens the panel and
+ * hands the question to it. The panel sends it once per nonce.
+ */
+export const ASSISTANT_OPEN_EVENT = 'kelany:open-assistant';
+
+export function openAssistantWithQuestion(question: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent(ASSISTANT_OPEN_EVENT, { detail: { question, nonce: Date.now() } })
+  );
+}
