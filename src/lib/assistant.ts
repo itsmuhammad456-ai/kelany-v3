@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -690,6 +690,68 @@ export interface WhatsAppRich {
   birthdayToday: boolean;
   birthdayDate: string;
   ownOnly: boolean;
+}
+
+/** One guest-folio answer (wave-2 item 2): folio explanation, why-due, free-upgrade suggestion, preferences — read-only. */
+export interface FolioRich {
+  kind: 'folio';
+  section: 'explain' | 'why_due' | 'upgrade' | 'preferences';
+  guestId: number;
+  guestCode: string;
+  guestName: string;
+  guestNameAr: string;
+  phone: string;
+  vipLevel: string;
+  vipLabel: string;
+  vipReason: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  roomNumber: string | null;
+  bookingNumber: string;
+  bookingStatus: string;
+  currency: string;
+  baseCurrency: string;
+  checkIn: string | null;
+  checkOut: string | null;
+  checkInLabel: string;
+  checkOutLabel: string;
+  ownOnly: boolean;
+  chargeRows: Array<{ label: string; type: string; amount: number }>;
+  chargesTruncated: number;
+  roomTotal: number;
+  halfDayTotal: number;
+  servicesTotal: number;
+  taxTotal: number;
+  serviceTotal: number;
+  cityTaxTotal: number;
+  grossTotal: number;
+  discountAmount: number;
+  totalAmount: number;
+  payments: Array<{ methodLabel: string; statusLabel: string; status: string; direction: string; amount: number; createdAt: string }>;
+  approvedPaid: number;
+  pendingAmount: number;
+  creditSpendApproved: number;
+  creditSpendPending: number;
+  creditBalance: number;
+  creditAvailable: number;
+  pendingTopUp: number;
+  officialDue: number;
+  guestDue: number;
+  pendingCoveredDue: number;
+  overpayment: number;
+  isChannelCollected: boolean;
+  channelNameAr: string | null;
+  legacyFxUnknown: boolean;
+  legacyFxCurrencies: string[];
+  currentRoom: { roomNumber: string; typeNameAr: string; nightlyRate: number } | null;
+  nights: number;
+  candidates: Array<{ roomNumber: string; typeNameAr: string; nightlyRate: number; capacity: number; diffPerNight: number; diffTotal: number }>;
+  noUpgradeReason: string | null;
+  preferences: Array<{ label: string; value: string; source: 'field' | 'note' | 'request' }>;
+  visits: number;
+  lastVisitLabel: string;
+  openComplaintsCount: number;
+  notes: string[];
 }
 
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
