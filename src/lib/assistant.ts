@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -871,6 +871,38 @@ export interface FolioRich {
   lastVisitLabel: string;
   openComplaintsCount: number;
   notes: string[];
+}
+
+/** One foreign-guest / review reply draft (wave-2 item 6): a reply to a
+ * foreign guest's message, a farewell, or a reply to a post-stay
+ * review — DRAFT ONLY, never sent or published. This mirrors the
+ * server-side ReviewReplyRich in reviewRepliesAssistantService.ts
+ * exactly (same field names). No money figure is ever carried here. */
+export interface ReviewReplyRich {
+  kind: 'review_reply';
+  section: 'foreign_reply' | 'farewell' | 'review_negative' | 'review_positive' | 'review_ask';
+  language: 'ar' | 'en' | 'fr';
+  guestId: number;
+  guestCode: string;
+  guestName: string;
+  guestNameAr: string;
+  roomNumber: string;
+  bookingNumber: string;
+  checkIn: string;
+  checkOut: string;
+  checkInLabel: string;
+  checkOutLabel: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  vipLabel: string;
+  isForeign: boolean;
+  draft: string;
+  /** The quoted review / guest message the draft replies to (from the question). */
+  reviewText: string;
+  /** Rating 1–5 parsed from the question, or null. */
+  reviewRating: number | null;
+  sentiment: 'positive' | 'negative' | null;
+  ownOnly: boolean;
 }
 
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
