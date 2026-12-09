@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -729,6 +729,26 @@ export interface ForecastRich {
     extraRoomRevenue: number;
   } | null;
   notes: string[];
+}
+
+/** One natural-language search answer (wave-2 item 4): guests, bookings,
+ * a room's bookings, guest notes, or employees — read-only, with
+ * navigation to the record. No salary figure is ever carried here. */
+export interface SearchRich {
+  kind: 'search';
+  section: 'guest' | 'booking' | 'room' | 'notes' | 'employee';
+  query: string;
+  ownOnly: boolean;
+  items: Array<{
+    kind: 'guest' | 'booking' | 'note' | 'employee';
+    title: string;
+    subtitle: string;
+    badge?: string;
+    route: 'guests' | 'reservations' | 'rooms' | 'hr_employees' | 'accounting';
+    blacklisted?: boolean;
+  }>;
+  total: number;
+  truncated: number;
 }
 
 /** One guest-folio answer (wave-2 item 2): folio explanation, why-due, free-upgrade suggestion, preferences — read-only. */
