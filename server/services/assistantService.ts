@@ -160,6 +160,18 @@ import {
   canSeeSearchEmployee,
   type SearchRich
 } from './naturalSearchAssistantService.ts';
+import {
+  canSeeNightAudit,
+  canSeeMaintenance,
+  canSeeOpsHousekeeping,
+  getNightAuditAnswer,
+  getMaintenanceAnswer,
+  getLeaderboardAnswer,
+  getLostFoundAnswer,
+  type OpsLostFilter,
+  type OpsPeriod,
+  type OpsRich
+} from './nightAuditOpsAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -246,6 +258,11 @@ export type AssistantIntent =
   | 'search_room'
   | 'search_notes'
   | 'search_employee'
+  | 'ops_night_audit'
+  | 'ops_maintenance'
+  | 'ops_leaderboard'
+  | 'ops_lost_found'
+  | 'ops_action'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -261,7 +278,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -397,6 +414,9 @@ const CHANNEL_ACTION_REFUSAL =
 const FB_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا يطلب من البوفيه ولا يعدّل طلبًا ولا يلغي فاتورة ولا يسجّل دفعة بوفيه. اطلب وسجّل الدفع من صفحة البوفيه.';
 
+const OPS_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يغلق التدقيق الليلي ولا ينشئ طلب صيانة ولا يسلّم مفقودات. أغلق الورديات من صفحة الورديات، واعتمد الموافقات من مركز الموافقات، وسجّل الصيانة والمفقودات من صفحة النظافة وتجهيز الغرف.';
+
 const PRICE_ACTION_REFUSAL =
   'أنا بقترح أسعار بس — ما بغيرش أي سعر بنفسي. غيّر السعر من صفحة الغرف (تبويب «أنواع الغرف والأسعار»): تخفيض الاستقبال بيروح موافقة RATE_OVERRIDE والسعر القديم بيفضل لحد ما المدير يقرر، وتغيير مدير النظام فوري وموثّق بالكامل. وتغيير سعر الغرفة بيأثر على الحجوزات الجديدة بس.';
 
@@ -449,6 +469,10 @@ export interface DetectedIntent {
   invoiceNumber?: string;
   /** search_guest / search_notes / search_employee only: the search query. */
   searchQuery?: string;
+  /** ops_leaderboard only: which period the question means. */
+  opsPeriod?: OpsPeriod;
+  /** ops_lost_found only: which status slice the question asks about. */
+  opsLostStatus?: OpsLostFilter;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -538,6 +562,32 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       hasToken('غير', 'غيري', 'ارفع', 'ارفعي', 'خفض', 'خفضي', 'عدل', 'عدلي', 'حدد', 'حددي', 'اعمل', 'اعملي', 'زود', 'زودي', 'قلل', 'قللي', 'نزل', 'نزلي')
     ) {
       return { intent: 'price_action' };
+    }
+  }
+
+  // 0c0c. Smart-operations ACTION (wave-2 item 5) — BEFORE money_action
+  // (rule 0): the ops verbs («اقفل التدقيق الليلي» / «اعمل صيانة» /
+  // «سجل مفقود») ARE the feature's refusal, not a generic money action
+  // — «اعمل» and «سجل» are in MONEY_ACTION_TOKENS, and «سلم المفقود»
+  // must get the specific OPS_ACTION_REFUSAL. Only a bare imperative
+  // counts: a question word ANYWHERE or a trailing ؟ makes it a
+  // question, so «اقفل التدقيق الليلي؟» and «التدقيق الليلي جاهز
+  // يتقفل؟» fall through to 0c12 below. «سلم الوردية» is NOT caught
+  // here (no lost word) — it stays shift_handover / shift_action.
+  {
+    const auditWord = has('تدقيق ليلي', 'التدقيق الليلي', 'اغلاق اليوم', 'إغلاق اليوم', 'قفل اليوم', 'اقفل اليوم');
+    const maintWord = has('صيانه', 'صيانة');
+    const lostWord = has('مفقود', 'مفقودات', 'ضايع', 'ضايعه', 'ضايعة');
+    const endsWithQuestion = /[؟?]\s*$/.test(rawQuestion.trim());
+    const anyQuestionWord = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+    if (
+      !endsWithQuestion &&
+      !anyQuestionWord &&
+      ((auditWord && hasToken('اقفل', 'اقفلي', 'اغلق', 'اغلقي', 'اعمل', 'اعملي', 'انهي', 'أنهي', 'ابدا', 'ابدأ')) ||
+        (maintWord && hasToken('اعمل', 'اعملي', 'سجل', 'سجلي', 'انشئ', 'انشئي', 'صلح', 'اصلح', 'أصلح')) ||
+        (lostWord && hasToken('سجل', 'سجلي', 'سلم', 'سلمي', 'اعمل', 'اعملي', 'انشئ', 'انشئي')))
+    ) {
+      return { intent: 'ops_action' };
     }
   }
 
@@ -1132,6 +1182,72 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       if (name) {
         return { intent: 'search_guest', searchQuery: name };
       }
+    }
+  }
+
+  // 0c12. Smart operations (wave-2 item 5) — night-audit readiness,
+  // repeated (preventive) maintenance, housekeeping leaderboard, lost &
+  // found. AFTER search (0c11) so «موظف الصيانة مين؟» stays an
+  // employee search and «دوّر على مفقود» stays a guest search, and
+  // BEFORE availability (0d) so «فيه مفقودات في غرفة 101؟» is a
+  // lost-found question, not an availability check. The leaderboard
+  // here is period-aware (day/week/month) — the existing
+  // `hk_points_leader` (0c, word «نقاط») only ever shows today, so
+  // «مين الأول في النقاط؟» keeps its existing answer and «مين الأول
+  // في النظافة؟» / «لوحة صدارة النظافة» land here.
+  {
+    const roomMatch12 =
+      q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    // Night audit — «التدقيق الليلي جاهز يتقفل؟» / «نقفل اليوم؟» /
+    // «إغلاق اليوم» / «إيه اللي ناقص عشان نقفل اليوم؟». Imperatives
+    // («اقفل التدقيق الليلي») were already refused by 0c0c above.
+    const auditWord =
+      (has('تدقيق') && has('ليلي')) ||
+      ((has('قفل') || has('اغلاق', 'إغلاق')) && has('اليوم', 'النهارده', 'النهاردة'));
+    if (auditWord) {
+      return { intent: 'ops_night_audit' };
+    }
+    // Repeated (preventive) maintenance — «إيه الصيانة المتكررة
+    // المستحقة؟» / «فيه صيانة متأخرة؟» / «إيه طلبات الصيانة؟» /
+    // «صيانة غرفة 302». «موظف الصيانة مين؟» never reaches here (0c11
+    // employee search runs first, and it carries no maintenance
+    // context word below).
+    const maintWord = has('صيانه', 'صيانة');
+    const maintCtx = has(
+      'مستحق', 'مستحقه', 'متاخر', 'متأخر', 'متأخره', 'مفتوح', 'مفتوحه',
+      'دوري', 'دوريه', 'متكرر', 'متكرره', 'وقائي', 'وقائيه', 'طلبات',
+      'اعطال', 'أعطال', 'ايه', 'فيه', 'هل', 'كام', 'كم'
+    );
+    if (maintWord && (maintCtx || roomMatch12)) {
+      return { intent: 'ops_maintenance', roomNumber: roomMatch12?.[1] };
+    }
+    // Housekeeping leaderboard — «مين الأول في النظافة؟» / «لوحة
+    // صدارة النظافة» / «ترتيب النظافة الأسبوع ده؟». Period from the
+    // question: week («الأسبوع») / month («الشهر») / day (default).
+    // «مين الأول في النقاط؟» never reaches here — 0c fires first.
+    const boardWord =
+      (has('صداره', 'صدارة') && has('نظاف', 'تنظيف', 'نقاط')) ||
+      (has('ترتيب') && has('نظاف', 'تنظيف')) ||
+      (has('الاول', 'الأول') && has('نظاف', 'تنظيف'));
+    if (boardWord) {
+      const period: OpsPeriod = has('الاسبوع', 'الأسبوع')
+        ? 'week'
+        : has('الشهر')
+          ? 'month'
+          : 'day';
+      return { intent: 'ops_leaderboard', opsPeriod: period };
+    }
+    // Lost & found — «فيه مفقودات؟» / «إيه المفقودات اللي لسه عندنا؟»
+    // / «فيه حاجات ضايعة؟». Status slice: returned («اتسلمت») /
+    // disposed («اتلفت») / held (default overview).
+    const lostWord = has('مفقود', 'مفقودات', 'ضايع', 'ضايعه', 'ضايعة', 'ضايعين');
+    if (lostWord) {
+      const lostStatus: OpsLostFilter = has('اتسلم', 'اتسلمت', 'مستلمه', 'مستلمة', 'استلم')
+        ? 'RETURNED'
+        : has('اتلف', 'أتلف', 'اتلفت', 'اتلفت')
+          ? 'DISPOSED'
+          : null;
+      return { intent: 'ops_lost_found', opsLostStatus: lostStatus };
     }
   }
 
@@ -3129,6 +3245,39 @@ export function answerQuestion(
           ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
           : notFound(r.message);
       }
+      case 'ops_action': {
+        return refusalAnswer('ops_action', OPS_ACTION_REFUSAL);
+      }
+      case 'ops_night_audit':
+      case 'ops_maintenance':
+      case 'ops_leaderboard':
+      case 'ops_lost_found': {
+        // Smart operations (wave-2 item 5) — read-only, from the same
+        // live sources as the pages they report on. Each section
+        // mirrors its own page gate (night audit → shifts.view,
+        // maintenance → maintenance.view, leaderboard + lost & found →
+        // housekeeping.view). A user without the gate gets the
+        // standard permission refusal — no names, no numbers.
+        if (intent === 'ops_night_audit') {
+          if (!canSeeNightAudit(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getNightAuditAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'ops_maintenance') {
+          if (!canSeeMaintenance(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getMaintenanceAnswer(db, pid, user, detected.roomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'ops_leaderboard') {
+          if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getLeaderboardAnswer(db, pid, user, detected.opsPeriod || 'day');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        // ops_lost_found
+        if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        const r = getLostFoundAnswer(db, pid, user, detected.opsLostStatus ?? null);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'wa_welcome':
       case 'wa_payment':
       case 'wa_pre_arrival':
@@ -3827,7 +3976,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
