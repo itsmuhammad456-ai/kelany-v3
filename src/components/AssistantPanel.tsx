@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -4495,6 +4495,122 @@ function WorkOrderRichView({
   );
 }
 
+function HrRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: HrRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'absence_month'
+      ? `${rich.sortBy === 'late' ? 'أكثر المتأخرين' : 'أكثر الغائبين'} — ${rich.periodLabel}${rich.departmentFilter ? ` — قسم ${rich.departmentFilter}` : ''}`
+      : rich.section === 'performance' && rich.employee
+        ? `أداء ${rich.employee.fullName} — ${rich.periodLabel}`
+        : rich.section === 'points_month'
+          ? `ترتيب النقاط — ${rich.periodLabel}`
+          : `الغياب والأداء — ${rich.periodLabel}`;
+  const empRow = (r: HrEmployeeRow) => (
+    <tr key={r.employeeId} className="border-t border-slate-100 dark:border-slate-700/60">
+      <td className="px-2 py-1.5">
+        <span className="font-bold">{r.fullName}</span>
+        <span className="text-slate-500 dark:text-slate-400">
+          {' — '}
+          {r.department || '—'}{r.jobTitle ? ` — ${r.jobTitle}` : ''}
+        </span>
+        <span className="block text-slate-600 dark:text-slate-300">
+          حاضر {r.presentDays} • غاب {r.absentDays} • متأخر {r.lateDays} ({r.lateMinutesTotal} دقيقة) • إجازة {r.leaveDays}
+          {r.points > 0 ? ` • ${r.points} نقطة` : ''}
+        </span>
+      </td>
+    </tr>
+  );
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50/70 dark:bg-slate-900/40">
+        <div className="px-2.5 py-2 text-[12px] font-bold text-slate-800 dark:text-slate-100">
+          {sectionTitle}
+          {rich.ownOnly && <span className="block text-[11px] font-normal text-slate-500 dark:text-slate-400">أرقامك أنت فقط — أداء وغياب موظف تاني للمدير ومسؤول الموارد البشرية بس.</span>}
+        </div>
+        {rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.notFound === 'no-employee'
+              ? 'مفيش ملف موظف مربوط بحسابك — ارجع للمدير أو مسؤول الموارد البشرية يربط حسابك بملف موظف.'
+              : `مفيش موظف نشط بالاسم «${rich.notFound}».`}
+          </div>
+        )}
+        {rich.candidates.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            فيه أكتر من موظف بنفس الاسم: {rich.candidates.map((c) => `${c.name} (${c.department || '—'})`).join('، ')} — حدّد الاسم الكامل.
+          </div>
+        )}
+        {rich.section === 'performance' && rich.employee && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug space-y-1">
+            <div className="text-slate-600 dark:text-slate-300">
+              {rich.employee.jobTitle || '—'} — {rich.employee.department || '—'}
+            </div>
+            <div className="text-slate-600 dark:text-slate-300">
+              حاضر {rich.employee.presentDays} • غاب {rich.employee.absentDays} • متأخر {rich.employee.lateDays} (إجمالي {rich.employee.lateMinutesTotal} دقيقة) • إجازة {rich.employee.leaveDays} ({rich.employee.paidLeaveDays} مدفوعة، {rich.employee.unpaidLeaveDays} غير مدفوعة)
+            </div>
+            {rich.employee.absentDates.length > 0 && (
+              <div className="text-slate-600 dark:text-slate-300">
+                أيام الغياب: {rich.employee.absentDates.map((d) => d.label).join('، ')}.
+              </div>
+            )}
+            {rich.employee.lateDates.length > 0 && (
+              <div className="text-slate-600 dark:text-slate-300">
+                أيام التأخير: {rich.employee.lateDates.map((d) => `${d.label} (${d.minutes} دقيقة)`).join('، ')}.
+              </div>
+            )}
+            <div className="text-slate-600 dark:text-slate-300">
+              {rich.employee.points > 0
+                ? `نقاط النظافة: ${rich.employee.points} نقطة (${rich.employee.roomsCompleted} ${rich.employee.roomsCompleted === 1 ? 'غرفة' : 'غرف'} مكتملة${rich.employee.avgScore !== null ? `، متوسط تقييم التفتيش ${rich.employee.avgScore}` : ''}).`
+                : 'مفيش نقاط تدبير منزلي مسجلة الشهر ده (النقاط تُحسب على مهام النظافة فقط).'}
+            </div>
+          </div>
+        )}
+        {(rich.section === 'absence_month' || rich.section === 'points_month') && rich.rows.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.rows.map((r) => empRow(r))}
+            </tbody>
+          </table>
+        )}
+        {(rich.section === 'absence_month' || rich.section === 'points_month') && rich.rows.length === 0 && !rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مفيش نقاط مسجلة في الفترة دي.
+          </div>
+        )}
+        {rich.noRecords && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-amber-700 dark:text-amber-300 font-bold">
+            مفيش أي تسجيل حضور مسجّل في الفترة دي — الأرقام دي كلها صفر لحد ما يتسجل حضور.
+          </div>
+        )}
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('hr'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة الموارد البشرية
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط — الغياب والأداء من سجلات الحضور ونقاط النظافة الحية؛ لا مرتبات ولا أرقام قومية تظهر هنا أبدًا.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -4764,7 +4880,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
               <MessageCircle className="w-8 h-8 mx-auto mb-2 text-amber-500/70" />
               <p className="font-bold text-slate-600 dark:text-slate-300">اسألني عن شغل اليوم</p>
               <p className="mt-1">
-                وصول ومغادرة، تحصيل، معلق، خزنة، بوفيه — أجيب من بيانات النظام الحية،
+                وصول ومغادرة، تحصيل، معلق، خزنة، بوفيه، غياب وأداء الموظفين — أجيب من بيانات النظام الحية،
                 وإن لم أعرف أقول «لا أعرف» بدل التخمين.
               </p>
             </div>
@@ -4825,6 +4941,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'laundry' && <LaundryRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'tour' && <TourRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'workorder' && <WorkOrderRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'hr' && <HrRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
