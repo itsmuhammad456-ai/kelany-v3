@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,7 +61,7 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
   return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟'];
@@ -3121,10 +3121,183 @@ function CorpRichView({
   );
 }
 
+/** Partner profit shares (wave-3 item 5) — read-only. */
+function ShareRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ShareRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number) =>
+    n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sectionTitle =
+    rich.section === 'partner' && rich.partner
+      ? `نصيب ${rich.partner.nameAr} (${rich.partner.sharePercent}٪)`
+      : rich.section === 'status'
+        ? 'توزيعات الأرباح'
+        : rich.section === 'withdrawals' && rich.partner
+          ? `سحوبات ${rich.partner.nameAr} — ${rich.periodLabel}`
+          : 'حصص الشركاء';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+        </div>
+
+        {rich.notFound && (rich.knownPartners.length > 0 || rich.notFound === 'no-partners') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            {rich.notFound === 'no-name'
+              ? 'أنهي شريك؟ الشركاء المسجلون:'
+              : rich.notFound === 'no-partners'
+                ? 'مفيش شركاء مسجلين في النظام.'
+                : rich.candidates.length > 0
+                  ? `الاسم «${rich.notFound}» بيشاور على أكتر من شريك — أنهِي واحد؟`
+                  : rich.notFound.startsWith('PD-')
+                    ? `مفيش توزيع بالرقم ${rich.notFound} في النظام.`
+                    : `مفيش شريك بالاسم «${rich.notFound}» في النظام. الشركاء المسجلون:`}
+            <span className="block font-normal text-slate-600 dark:text-slate-300">
+              {rich.candidates.length > 0
+                ? rich.candidates.map((c) => c.name).join('، ')
+                : rich.knownPartners.map((c) => c.name).join('، ')}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'partner' && rich.partner && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <span className="block">الموزَّع <b dir="ltr">{fmt(rich.partner.distributed)} {rich.baseCurrency}</b> — المسحوب <b dir="ltr">{fmt(rich.partner.withdrawn)} {rich.baseCurrency}</b> — المتبقي <b dir="ltr">{fmt(rich.partner.remaining)} {rich.baseCurrency}</b> — المتاح <b dir="ltr">{fmt(rich.partner.available)} {rich.baseCurrency}</b></span>
+            {rich.partner.pendingWithdrawal > 0 && (
+              <span className="block text-amber-700 dark:text-amber-300">
+                سحوبات معلّقة (محجوزة — مش محسوبة مسحوبة) {fmt(rich.partner.pendingWithdrawal)} {rich.baseCurrency}
+              </span>
+            )}
+            {!rich.partner.isActive && (
+              <span className="block text-slate-500 dark:text-slate-400">الشريك ده موقوف — مستحقه القائم زي ما هو.</span>
+            )}
+          </div>
+        )}
+
+        {rich.section === 'status' && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <span className="block">مستحق للشركاء (2305) <b dir="ltr">{fmt(rich.payable2305)} {rich.baseCurrency}</b> — أرباح محتجزة متبقية (3102) <b dir="ltr">{fmt(rich.retained3102Credit)} {rich.baseCurrency}</b></span>
+            <span className="block text-slate-500 dark:text-slate-400">
+              مجموع نسب الشركاء {rich.sharesSum}٪{rich.sharesOk ? ' ✓' : ' — ⚠ لازم يساوي 100٪'}
+              {rich.checksOk ? ' — ✓ مطابق للدفتر' : ' — ⚠ فرق مع الدفتر'}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'status' && rich.distributions.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.distributions.map((d) => (
+                <tr key={d.distributionNumber} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold text-slate-700 dark:text-slate-200" dir="ltr">{d.distributionNumber}</span>
+                    <span className="block text-slate-700 dark:text-slate-200">
+                      {d.periodName} — {d.statusAr} — ربح الفترة {fmt(d.totalProfit)} {rich.baseCurrency} — الموزَّع {fmt(d.totalDistributed)} {rich.baseCurrency}
+                      {d.journalEntryNumber ? ` — قيد ${d.journalEntryNumber}` : ''}
+                    </span>
+                    {d.lines.map((l) => (
+                      <span key={l.partnerId} className="block text-slate-500 dark:text-slate-400">
+                        {l.partnerNameAr} {l.sharePercent}٪ — نصيبه {fmt(l.amount)} {rich.baseCurrency} — مسحوب منها {fmt(l.withdrawn)} {rich.baseCurrency} — متبقٍّ منها {fmt(l.remaining)} {rich.baseCurrency}
+                      </span>
+                    ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {rich.section === 'status' && rich.partners.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.partners.map((p) => (
+                <tr key={p.id} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold text-slate-700 dark:text-slate-200">{p.nameAr} {p.sharePercent}٪{p.isActive ? '' : ' (موقوف)'}</span>
+                    <span className="block text-slate-500 dark:text-slate-400" dir="ltr">
+                      موزَّع {fmt(p.distributed)} {rich.baseCurrency} — مسحوب {fmt(p.withdrawn)} {rich.baseCurrency}{p.pendingWithdrawal > 0 ? ` — معلّق ${fmt(p.pendingWithdrawal)} ${rich.baseCurrency}` : ''} — متبقٍّ {fmt(p.remaining)} {rich.baseCurrency} — متاح {fmt(p.available)} {rich.baseCurrency}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {rich.section === 'withdrawals' && rich.partner && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <span className="block">سحب في {rich.periodLabel}: <b dir="ltr">{fmt(rich.withdrawnApprovedTotal)} {rich.baseCurrency}</b> (معتمد ومرحَّل — النقد خرج فعلًا)</span>
+            {rich.withdrawnPendingTotal > 0 && (
+              <span className="block text-amber-700 dark:text-amber-300">معلّق (محجوز — مش محسوب مسحوب) {fmt(rich.withdrawnPendingTotal)} {rich.baseCurrency}</span>
+            )}
+            {rich.withdrawnReversedTotal > 0 && (
+              <span className="block text-slate-500 dark:text-slate-400">معكوس (النقد رجع) {fmt(rich.withdrawnReversedTotal)} {rich.baseCurrency}</span>
+            )}
+            <span className="block text-slate-500 dark:text-slate-400">
+              رصيده دلوقتي: موزَّع {fmt(rich.partner.distributed)} {rich.baseCurrency} — مسحوب {fmt(rich.partner.withdrawn)} {rich.baseCurrency} — متبقٍّ {fmt(rich.partner.remaining)} {rich.baseCurrency} — متاح {fmt(rich.partner.available)} {rich.baseCurrency}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'withdrawals' && rich.withdrawals.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.withdrawals.map((w) => (
+                <tr key={w.withdrawalNumber} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className={`font-bold ${w.status === 'PENDING_APPROVAL' ? 'text-amber-700 dark:text-amber-300' : w.status === 'REJECTED' ? 'text-red-700 dark:text-red-300' : 'text-slate-700 dark:text-slate-200'}`}>
+                      {w.statusAr} — <span dir="ltr">{fmt(w.amount)} {rich.baseCurrency}</span>
+                    </span>
+                    <span className="block text-slate-500 dark:text-slate-400">
+                      {w.date} — {w.withdrawalNumber}{w.containerNameAr ? ` — من حاوية ${w.containerNameAr}` : ''}{w.journalEntryNumber ? ` — قيد ${w.journalEntryNumber}` : ''}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('profit_distribution'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة توزيع الأرباح
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط من صفحة توزيع الأرباح والدفتر (2305) — المساعد ما بيوزّعش ولا بيسحب ولا بيعتمد، والمعلّق مش محسوب مسحوب.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  // Quick chips collapse (wave 3, item 5): 28 manager chips in a
+  // 560px panel crushed the message list to ~25px, so the answers
+  // were unreadable. Chips stay open in the empty state; once the
+  // user starts chatting they collapse to one line, and the toggle
+  // brings them back.
+  const [chipsOpen, setChipsOpen] = useState(true);
   const [copiedDraft, setCopiedDraft] = useState<number | null>(null);
   // Voice input (wave 2, item 7, part 2): mic button + explicit consent
   // (Chrome's SpeechRecognition sends audio to Google — the consent
@@ -3202,6 +3375,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
     const question = raw.trim();
     if (!question || sending) return;
     setInput('');
+    // Chatting starts → collapse the chips so the answer gets room.
+    setChipsOpen(false);
     const userMsg: ChatMessage = { id: ++idRef.current, role: 'user', text: question };
     setMessages((prev) => [...prev, userMsg]);
     setSending(true);
@@ -3434,6 +3609,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'appr' && <ApprRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'audit' && <AuditRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'corp' && <CorpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'share' && <ShareRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
@@ -3453,18 +3629,31 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
           )}
         </div>
 
-        {/* Quick chips — fixed above the input */}
-        <div className="shrink-0 px-3 pt-2 pb-1 flex flex-wrap gap-1.5 border-t border-slate-100 dark:border-slate-800">
-          {chips.map((chip) => (
-            <button
-              key={chip}
-              onClick={() => send(chip)}
-              disabled={sending}
-              className="px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 text-amber-800 dark:text-amber-200 text-[11px] font-bold hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-50"
-            >
-              {chip}
-            </button>
-          ))}
+        {/* Quick chips — collapsible, fixed above the input. Open in
+            the empty state; once the user starts chatting they
+            collapse to one line (see the chipsOpen state above) so
+            the message list — not the chips — owns the panel. */}
+        <div className="shrink-0 px-3 pt-2 pb-1 border-t border-slate-100 dark:border-slate-800">
+          <button
+            onClick={() => setChipsOpen((v) => !v)}
+            className="text-[11px] font-bold text-amber-800 dark:text-amber-200 hover:underline"
+          >
+            {chipsOpen ? '▴ إخفاء الأسئلة السريعة' : '▾ أسئلة سريعة'}
+          </button>
+          {chipsOpen && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {chips.map((chip) => (
+                <button
+                  key={chip}
+                  onClick={() => send(chip)}
+                  disabled={sending}
+                  className="px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 text-amber-800 dark:text-amber-200 text-[11px] font-bold hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-50"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Voice note — transient hint above the input bar */}
