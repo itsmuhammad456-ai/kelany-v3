@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1403,6 +1403,72 @@ export interface ShareRich {
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
   knownPartners: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/**
+ * Guest documents (wave-3 item 6) — read-only. Mirrors the
+ * server-side DocRich in guestDocumentsAssistantService.ts exactly
+ * (same field names). A slot is «on file» only with an APPROVED
+ * scan; a PENDING_REVIEW scan is shown separately and never counted
+ * as on file; a REJECTED scan is still missing. No national ID
+ * number is ever carried here — only the guest names already
+ * visible in the directory, the document types, and counts.
+ */
+export type DocSlot = 'front' | 'back' | 'passport' | 'marriage';
+
+export interface DocGuestRow {
+  id: number;
+  nameAr: string;
+  nameEn: string;
+  guestCode: string;
+  documentType: string;
+  /** Same rule as src/lib/guestDocStatus.ts. */
+  docStatus: 'HAS_DOC' | 'NO_DOC' | 'NEEDS_REVIEW';
+  roomNumbers: string[];
+  bookingNumbers: string[];
+  /** 'مقيم' / 'وصول اليوم' / 'وصول قادم' / '' (no active stay). */
+  stayStatus: string;
+  /** Required slots with no APPROVED scan on file. */
+  missing: DocSlot[];
+  /** Slots with a PENDING_REVIEW scan. */
+  pending: DocSlot[];
+  hasFront: boolean;
+  hasBack: boolean;
+  hasPassport: boolean;
+  hasMarriage: boolean;
+  /** A spouse name is on file, so a marriage certificate is required. */
+  spouseOnFile: boolean;
+}
+
+export interface DocPendingRow {
+  id: number;
+  docTypeLabel: string;
+  guestId: number | null;
+  guestName: string | null;
+  scannedByName: string;
+  createdAt: string;
+  confidence: number;
+}
+
+export interface DocRich {
+  kind: 'doc';
+  section: 'missing' | 'guest' | 'pending';
+  guest: DocGuestRow | null;
+  /** Missing list (section 'missing'), or the other guests of the
+   * same stay (section 'guest'), or [] otherwise. */
+  guests: DocGuestRow[];
+  pending: DocPendingRow[];
+  pendingTotal: number;
+  pendingLinked: number;
+  pendingUnlinked: number;
+  totalActiveGuests: number;
+  totalMissing: number;
+  totalComplete: number;
+  totalNeedsReview: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
   notes: string[];
 }
 
