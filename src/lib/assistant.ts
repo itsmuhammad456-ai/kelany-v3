@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -905,9 +905,62 @@ export interface ReviewReplyRich {
   ownOnly: boolean;
 }
 
+/** One currency row of the hotel's configured currencies (wave-3
+ * item 1): its stored rate vs the base currency, or «unknown» when
+ * nothing stored is known. Mirrors the server-side FxRateRow in
+ * fxCurrencyAssistantService.ts exactly (same field names). */
+export interface FxRateRow {
+  code: string;
+  nameAr: string;
+  /** Rate vs the base currency (1 <code> = rate <base>), or null when unknown. */
+  rate: number | null;
+  source: string;
+  fetchedAt: string;
+  /** Pre-formatted age label («منذ 3 ساعات» / «منذ يومين»). */
+  ageLabel: string;
+  stale: boolean;
+  staleHours: number | null;
+  isManual: boolean;
+  known: boolean;
+  isBase: boolean;
+}
+
+/** FX / currency + guest exchange (wave-3 item 1) — READ-ONLY: a rate,
+ * a conversion, the currencies list, or a guest-exchange quote at
+ * the stored rate. The assistant never changes a rate or executes an
+ * exchange. Mirrors the server-side FxRich in
+ * fxCurrencyAssistantService.ts exactly (same field names). */
+export interface FxRich {
+  kind: 'fx';
+  section: 'rate' | 'convert' | 'currencies' | 'exchange';
+  baseCurrency: string;
+  fromCurrency: string | null;
+  toCurrency: string | null;
+  /** Resolved stored rate (1 from = rate to), or null when unknown. */
+  rate: number | null;
+  rateSource: string;
+  rateFetchedAt: string;
+  /** Pre-formatted age label for the rate. */
+  rateAgeLabel: string;
+  stale: boolean;
+  staleHours: number | null;
+  isManual: boolean;
+  /** True when the rate was built cross-currency through the base (from → base → to). */
+  cross: boolean;
+  /** Amount the question named (convert / exchange), or null. */
+  amount: number | null;
+  /** Converted amount (convert: in `to`; exchange FOREIGN_TO_BASE: in base). */
+  convertedAmount: number | null;
+  /** Currencies list (currencies section only). */
+  rows: FxRateRow[];
+  direction: 'FOREIGN_TO_BASE' | 'BASE_TO_FOREIGN' | null;
+  /** Front-desk drawer note for an exchange quote (sufficiency / missing container). */
+  drawerNote: string;
+  unknown: boolean;
+}
+
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
-export interface MoneyRich {
-  kind: 'money';
+export interface MoneyRich {  kind: 'money';
   section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
   periodLabel: string;
   baseCurrency: string;
