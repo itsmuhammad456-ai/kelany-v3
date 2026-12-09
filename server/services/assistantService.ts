@@ -339,6 +339,15 @@ import {
   type DishCostingRich,
   type DishDetected
 } from './dishCostingAssistantService.ts';
+import {
+  canSeeMonthComparison,
+  detectMonthComparisonIntent,
+  getMonthBestWorstAnswer,
+  getMonthCompareAnswer,
+  type MonthCompareDetected,
+  type MonthComparisonRich,
+  type MonthMetric
+} from './monthComparisonAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -498,10 +507,12 @@ export type AssistantIntent =
   | 'purch_po_one'
   | 'dish_cost'
   | 'dish_most_expensive'
-  | 'dish_cheapest'
-  | 'dish_margin'
+  | 'dish_cheapest'  | 'dish_margin'
   | 'dish_uses_ingredient'
   | 'dish_whatif'
+  | 'month_compare'
+  | 'month_best'
+  | 'month_worst'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -517,7 +528,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -717,6 +728,16 @@ export interface DetectedIntent {
   priceDate?: string;
   /** Deeper-money intents only: which period the question means. */
   moneyPeriod?: 'today' | 'month' | 'last_month';
+  /** month_compare only: first month (YYYY-MM). */
+  monthA?: string;
+  /** month_compare only: second month (YYYY-MM). */
+  monthB?: string;
+  /** month_compare / month_best / month_worst only: which metric ('all' = every metric). */
+  monthMetric?: MonthMetric;
+  /** month_best / month_worst only: months to rank (YYYY-MM list). */
+  monthRange?: string[];
+  /** month_best / month_worst only: range label for the answer. */
+  monthRangeLabel?: string;
   /** search_booking only: the invoice number (INV-…) the user asked about. */
   invoiceNumber?: string;
   /** search_guest / search_notes / search_employee only: the search query. */
@@ -1063,6 +1084,16 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // بيكسب كام؟»).
   const dishDetected: DishDetected | null = detectDishIntent(rawQuestion);
   const dishWord = dishDetected !== null;
+
+  // Month-over-month comparison (wave-3 item 18) — computed early
+  // for the same reason as purchWord/dishWord: «قارن إيرادات الشهر
+  // ده بالشهر اللي فات» is a comparison, not this month's P&L (0c8),
+  // «مبيعات البوفيه الشهر ده مقابل اللي فات» is a comparison, not
+  // today's buffet sales (0c6), and «أعلى إيراد في شهر؟» is the
+  // best month, not this month's P&L (0c8). The 0c30 block below
+  // owns them; 0c6 and 0c8 are guarded with !monthCompareWord.
+  const monthCompareDetected: MonthCompareDetected | null = detectMonthComparisonIntent(rawQuestion);
+  const monthCompareWord = monthCompareDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1574,7 +1605,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // it out. A complaints question («شكاوى البوفيه عليها كام؟»)
     // is a complaints question (0c21 owns it) — the complaintWord
     // guard keeps it out.
-    if (fbWord && salesWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+    if (fbWord && salesWord && !monthCompareWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
       return { intent: 'fb_sales_today' };
     }
   }
@@ -1647,7 +1678,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   {
     const namedMonth =
       /يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر|20\d{2}-\d{2}/.test(q);
-    if (!namedMonth) {
+    // monthCompareWord guard: «قارن إيرادات الشهر ده بالشهر اللي
+    // فات» and «أعلى إيراد في شهر؟» are month comparisons (0c30),
+    // not this month's P&L — the (revenueWord && monthWord) trigger
+    // would otherwise steal them.
+    if (!namedMonth && !monthCompareWord) {
       const moneyWord = has('فلوس', 'نقود', 'كاش', 'نقدي', 'نقد');
       const profitWord = has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي');
       const revenueWord = has('ايراد', 'ايرادات', 'الإيرادات', 'دخل');
@@ -2502,6 +2537,43 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         dishMarginDir: dishDetected.marginDir,
         dishNewPrice: dishDetected.newPrice,
         dishPercentChange: dishDetected.percentChange
+      };
+    }
+  }
+
+  // 0c30. Month-over-month comparison (wave-3 item 18) — READ-ONLY
+  // answers from the live data, same sources as Reports/GL (journals
+  // for revenue/expenses/profit, stays for occupancy, APPROVED
+  // payments for collections, pos_orders for buffet sales). AFTER
+  // dish costing (0c29) and BEFORE availability (0d): the generic
+  // rules below (rule 11 collected_today fires on ANY «تحصيل») must
+  // not steal a collections comparison, and 0c6/0c8 are guarded with
+  // !monthCompareWord (see the up-top computation). A month with no
+  // data answers «مفيش بيانات» — never an invented figure — and a
+  // zero previous month has NO percentage (never divide by zero).
+  // - «الشهر ده مقابل الشهر اللي فات؟» → month_compare (all metrics)
+  // - «قارن إيرادات الشهر ده بالشهر اللي فات» → month_compare (revenue)
+  // - «نوفمبر مقابل أكتوبر؟» → month_compare (named months)
+  // - «أحسن شهر في الإيرادات؟» → month_best (last 12 months)
+  // - «أسوأ شهر في آخر 6 شهور؟» → month_worst
+  // NOT built here: a single month with no comparison word
+  // («إيرادات الشهر ده كام؟» → 0c8 money_pnl_detail;
+  // «إيرادات نوفمبر كام؟» → nobody yet, a known follow-up).
+  {
+    if (monthCompareDetected) {
+      if (monthCompareDetected.intent === 'month_compare') {
+        return {
+          intent: 'month_compare',
+          monthA: monthCompareDetected.monthA,
+          monthB: monthCompareDetected.monthB,
+          monthMetric: monthCompareDetected.metric || 'all'
+        };
+      }
+      return {
+        intent: monthCompareDetected.intent,
+        monthRange: monthCompareDetected.rangeMonths,
+        monthRangeLabel: monthCompareDetected.rangeLabel,
+        monthMetric: monthCompareDetected.metric || 'revenue'
       };
     }
   }
@@ -5222,6 +5294,41 @@ export function answerQuestion(
         const r = getDishWhatIfAnswer(db, pid, user, canSeeProfit, question, { newPrice: detected.dishNewPrice, percentChange: detected.dishPercentChange });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'month_compare':
+      case 'month_best':
+      case 'month_worst': {
+        // Month-over-month comparison (wave-3 item 18) — READ-ONLY.
+        // Same gate as the monthly-P&L endpoint (GET
+        // /accounting/monthly-pnl) and the deeper-money answers:
+        // accounting.view. No salaries ever appear (the service
+        // touches journals / stays / payments / pos_orders only —
+        // never employees / payroll; expense figures are totals
+        // only, never itemised per account), no national IDs,
+        // dates are month labels only. The assistant never posts,
+        // approves or moves money; never changes a price or a
+        // booking. Whether to open this to reports.view holders
+        // (receptionists, storekeepers — they can open the Reports
+        // page but not the monthly P&L) is Muhammad's call, not
+        // this track's.
+        if (!canSeeMonthComparison(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'month_compare') {
+          const r = getMonthCompareAnswer(db, pid, {
+            monthA: detected.monthA || formatDateISO().slice(0, 7),
+            monthB: detected.monthB || prevMonth(formatDateISO().slice(0, 7)),
+            metric: detected.monthMetric || 'all'
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getMonthBestWorstAnswer(db, pid, {
+          direction: intent === 'month_best' ? 'best' : 'worst',
+          months: detected.monthRange || [],
+          rangeLabel: detected.monthRangeLabel || 'آخر 12 شهر',
+          metric: detected.monthMetric || 'revenue'
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -5897,7 +6004,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟»، والمشتريات والموردين (قراءة بس — ما بطلبش ولا بغير سعر): «أرخص مورد للسكر؟» أو «آخر سعر اشترينا بيه الرز؟» أو «اشترينا إيه الشهر ده؟» أو «إيه أوامر الشراء المفتوحة؟» أو «المورد الدلتا ورد لنا إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» أو «الشهر ده مقابل الشهر اللي فات؟» أو «أحسن شهر في الإيرادات؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟»، والمشتريات والموردين (قراءة بس — ما بطلبش ولا بغير سعر): «أرخص مورد للسكر؟» أو «آخر سعر اشترينا بيه الرز؟» أو «اشترينا إيه الشهر ده؟» أو «إيه أوامر الشراء المفتوحة؟» أو «المورد الدلتا ورد لنا إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
