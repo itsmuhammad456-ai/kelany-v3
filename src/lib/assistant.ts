@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1466,6 +1466,93 @@ export interface DocRich {
   totalMissing: number;
   totalComplete: number;
   totalNeedsReview: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/**
+ * Pre-arrival preparation (wave-3 item 7) — read-only. Mirrors the
+ * server-side PrepRich in preArrivalAssistantService.ts exactly
+ * (same field names). One row per arriving stay: room readiness
+ * (housekeeping status + open task), document slots, deposit,
+ * special requests, phone, VIP / blacklist, and the money the guest
+ * still owes (pending-as-paid). Ready = room ready AND documents
+ * complete — an unpaid deposit is a «to collect» line, never a
+ * readiness failure. No national ID number is ever carried here.
+ */
+export interface PrepHkTask {
+  type: string;
+  typeAr: string;
+  status: string;
+  statusAr: string;
+  assignee: string;
+}
+
+export interface PrepCheck {
+  key: 'room' | 'docs' | 'deposit' | 'requests' | 'phone' | 'vip' | 'blacklist';
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
+export interface PrepArrivalRow {
+  bookingId: number;
+  bookingNumber: string;
+  guestId: number;
+  guestName: string;
+  guestNameEn: string;
+  guestCode: string;
+  phone: string;
+  hasPhone: boolean;
+  vipLevel: string;
+  vipReason: string;
+  isBlacklisted: boolean;
+  blacklistReason: string;
+  roomNumber: string;
+  roomTypeNameAr: string;
+  roomStatus: string;
+  hkStatus: string;
+  hkStatusAr: string;
+  openHkTask: PrepHkTask | null;
+  roomReady: boolean;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  adults: number;
+  children: number;
+  mealPlan: string;
+  stayStatus: string;
+  /** Required slots with no APPROVED scan on file. */
+  missingDocs: DocSlot[];
+  /** Slots with a PENDING_REVIEW scan. */
+  pendingDocs: DocSlot[];
+  specialRequests: string;
+  depositExpected: number;
+  depositPaid: number;
+  depositRemaining: number;
+  depositStatus: string;
+  guestDue: number;
+  pendingCoveredDue: number;
+  totalAmount: number;
+  currency: string;
+  ready: boolean;
+  needsAttention: boolean;
+  checks: PrepCheck[];
+}
+
+export interface PrepRich {
+  kind: 'prep';
+  section: 'arrivals' | 'guest';
+  date: string;
+  dateLabel: string;
+  dateNote: string | null;
+  guest: PrepArrivalRow | null;
+  arrivals: PrepArrivalRow[];
+  totalArrivals: number;
+  readyCount: number;
+  needsAttentionCount: number;
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
   knownGuests: Array<{ id: number; name: string }>;
