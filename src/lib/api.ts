@@ -1,5 +1,35 @@
 const TOKEN_STORAGE_KEY = 'kelany_hms_token';
 
+/**
+ * Base URL of the Kelany backend API.
+ *
+ * - Local dev / the all-in-one server: leave `VITE_API_URL` unset and the
+ *   frontend talks to the same origin (relative `/api/...`, as before).
+ * - Deployed frontend (Vercel static hosting): set `VITE_API_URL` to the
+ *   always-on backend's public URL (e.g. `https://kelany-api.onrender.com`)
+ *   in the Vercel dashboard — the built frontend then calls the backend
+ *   cross-origin instead of `<vercel-domain>/api/...`, which would 404.
+ * The value is a build-time Vite env var, baked into the bundle at build.
+ */
+export const API_BASE: string = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '');
+
+/**
+ * Resolve an API path against {@link API_BASE}. Absolute URLs (e.g. a
+ * Supabase signed URL) pass through unchanged; relative paths are
+ * prefixed with the base only when one is configured.
+ */
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  if (!API_BASE) return path;
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+/**
+ * WebSocket URL of the backend (`/ws`). Empty when no `VITE_API_URL` is
+ * set — callers then fall back to the same-origin host.
+ */
+export const WS_URL: string = API_BASE ? `${API_BASE.replace(/^http/i, 'ws')}/ws` : '';
+
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY);
 }
@@ -54,7 +84,7 @@ export async function apiFetch<T = unknown>(
     headers.set('Idempotency-Key', generateIdempotencyKey());
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(apiUrl(path), { ...options, headers });
   const text = await res.text();
   let json: Record<string, unknown> = {};
   try {

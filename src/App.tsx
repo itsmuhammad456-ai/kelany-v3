@@ -1,41 +1,55 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from './types';
-import { apiFetch, getStoredToken, setStoredToken } from './lib/api';
+import { apiFetch, WS_URL, getStoredToken, setStoredToken } from './lib/api';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
-import { HomePage } from './pages/HomePage';
-import { ReservationsPage } from './pages/ReservationsPage';
-import { CalendarPage } from './pages/CalendarPage';
-import { FrontDeskPage } from './pages/FrontDeskPage';
-import { ShiftsPage } from './pages/ShiftsPage';
-import { RoomingPage } from './pages/RoomingPage';
-import { RoomsPage } from './pages/RoomsPage';
-import { GuestsPage } from './pages/GuestsPage';
-import { OcrPage } from './pages/OcrPage';
-import { ApprovalsPage } from './pages/ApprovalsPage';
-import { ProfitDistributionPage } from './pages/ProfitDistributionPage';
-import { AccountingPage } from './pages/AccountingPage';
-import { CashPage } from './pages/CashPage';
-import { ExpensesPage } from './pages/ExpensesPage';
-import { ContainersPage } from './pages/ContainersPage';
-import { InventoryPage } from './pages/InventoryPage';
-import { FbPage, LaundryPage, ToursPage } from './pages/DepartmentsPages';
-import { AdminPage, HrPage } from './pages/OperationsAdminPages';
-import { ReportsPage } from './pages/ReportsPage';
-import { HousekeepingPage } from './pages/HousekeepingPage';
-import { HrEmployeesPage } from './pages/HrEmployeesPage';
-import { HrAttendancePage } from './pages/HrAttendancePage';
-import { HrAdvancesPage } from './pages/HrAdvancesPage';
-import { HrPayrollPage } from './pages/HrPayrollPage';
-import { UsersPage } from './pages/UsersPage';
-import { RolesPage } from './pages/RolesPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { ChannelsPage } from './pages/ChannelsPage';
-import { NotificationsPage } from './pages/NotificationsPage';
-import { MyDevicesPage } from './pages/MyDevicesPage';
-import { MyBoardPage } from './pages/MyBoardPage';
-import { CheckInPage } from './pages/CheckInPage';
+// Code-splitting (Vercel pre-cutover): every page except the login entry
+// is lazy-loaded by route, so the initial bundle no longer carries all
+// 30+ pages. Pages use named exports, so each lazy() maps the export to
+// a default. LoginPage stays eager — it is the first paint.
+const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
+const ReservationsPage = lazy(() => import('./pages/ReservationsPage').then((m) => ({ default: m.ReservationsPage })));
+const CalendarPage = lazy(() => import('./pages/CalendarPage').then((m) => ({ default: m.CalendarPage })));
+const FrontDeskPage = lazy(() => import('./pages/FrontDeskPage').then((m) => ({ default: m.FrontDeskPage })));
+const ShiftsPage = lazy(() => import('./pages/ShiftsPage').then((m) => ({ default: m.ShiftsPage })));
+const RoomingPage = lazy(() => import('./pages/RoomingPage').then((m) => ({ default: m.RoomingPage })));
+const RoomsPage = lazy(() => import('./pages/RoomsPage').then((m) => ({ default: m.RoomsPage })));
+const GuestsPage = lazy(() => import('./pages/GuestsPage').then((m) => ({ default: m.GuestsPage })));
+const OcrPage = lazy(() => import('./pages/OcrPage').then((m) => ({ default: m.OcrPage })));
+const ApprovalsPage = lazy(() => import('./pages/ApprovalsPage').then((m) => ({ default: m.ApprovalsPage })));
+const ProfitDistributionPage = lazy(() => import('./pages/ProfitDistributionPage').then((m) => ({ default: m.ProfitDistributionPage })));
+const AccountingPage = lazy(() => import('./pages/AccountingPage').then((m) => ({ default: m.AccountingPage })));
+const CashPage = lazy(() => import('./pages/CashPage').then((m) => ({ default: m.CashPage })));
+const ExpensesPage = lazy(() => import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage })));
+const ContainersPage = lazy(() => import('./pages/ContainersPage').then((m) => ({ default: m.ContainersPage })));
+const InventoryPage = lazy(() => import('./pages/InventoryPage').then((m) => ({ default: m.InventoryPage })));
+const FbPage = lazy(() => import('./pages/DepartmentsPages').then((m) => ({ default: m.FbPage })));
+const LaundryPage = lazy(() => import('./pages/DepartmentsPages').then((m) => ({ default: m.LaundryPage })));
+const ToursPage = lazy(() => import('./pages/DepartmentsPages').then((m) => ({ default: m.ToursPage })));
+const AdminPage = lazy(() => import('./pages/OperationsAdminPages').then((m) => ({ default: m.AdminPage })));
+const HrPage = lazy(() => import('./pages/OperationsAdminPages').then((m) => ({ default: m.HrPage })));
+const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const HousekeepingPage = lazy(() => import('./pages/HousekeepingPage').then((m) => ({ default: m.HousekeepingPage })));
+const HrEmployeesPage = lazy(() => import('./pages/HrEmployeesPage').then((m) => ({ default: m.HrEmployeesPage })));
+const HrAttendancePage = lazy(() => import('./pages/HrAttendancePage').then((m) => ({ default: m.HrAttendancePage })));
+const HrAdvancesPage = lazy(() => import('./pages/HrAdvancesPage').then((m) => ({ default: m.HrAdvancesPage })));
+const HrPayrollPage = lazy(() => import('./pages/HrPayrollPage').then((m) => ({ default: m.HrPayrollPage })));
+const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
+const RolesPage = lazy(() => import('./pages/RolesPage').then((m) => ({ default: m.RolesPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const ChannelsPage = lazy(() => import('./pages/ChannelsPage').then((m) => ({ default: m.ChannelsPage })));
+const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
+const MyDevicesPage = lazy(() => import('./pages/MyDevicesPage').then((m) => ({ default: m.MyDevicesPage })));
+const MyBoardPage = lazy(() => import('./pages/MyBoardPage').then((m) => ({ default: m.MyBoardPage })));
+const CheckInPage = lazy(() => import('./pages/CheckInPage').then((m) => ({ default: m.CheckInPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
+
+/** Shown while a lazy page chunk loads (first navigation to a route). */
+const PageLoading: React.FC = () => (
+  <div className="min-h-[50vh] flex items-center justify-center text-sm font-bold text-slate-400">
+    جاري تحميل الصفحة...
+  </div>
+);
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('kelany_lang') as Lang) || 'ar');
@@ -220,7 +234,10 @@ export default function App() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     // Security: token is never put in the URL. It is sent once as an AUTH
     // WebSocket message after the connection opens.
-    const wsUrl = `${proto}//${window.location.host}/ws`;
+    // Deployed frontend: the backend lives on another origin, so the
+    // socket goes to VITE_API_URL when set (WS_URL); same-origin fallback
+    // keeps local dev and the all-in-one server working unchanged.
+    const wsUrl = WS_URL || `${proto}//${window.location.host}/ws`;
     const BACKOFF_MS = [3500, 7000, 15000, 30000];
     let ws: WebSocket | null = null;
     let alive = true;
@@ -337,7 +354,11 @@ export default function App() {
     typeof window !== 'undefined' &&
     window.location.pathname.replace(/\/$/, '') === '/check-in';
   if (isCheckInRoute) {
-    return <CheckInPage lang={lang} setLang={setLang} />;
+    return (
+      <Suspense fallback={<PageLoading />}>
+        <CheckInPage lang={lang} setLang={setLang} />
+      </Suspense>
+    );
   }
 
   if (booting) {
@@ -372,6 +393,7 @@ export default function App() {
       onInstallPwa={handleInstallPwa}
       onOpenBookingDraft={(d) => { setDraftBooking(d); navigate('reservations'); }}
     >
+      <Suspense fallback={<PageLoading />}>
       {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} onOpenBooking={(id) => { setFocusBookingId(id); navigate('reservations'); }} onOpenGuest={(id) => { setFocusGuestId(id); navigate('guests'); }} onOpenRoom={(id) => { setFocusRoomId(id); navigate('rooming'); }} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
       {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} initialDraftBooking={draftBooking} onClearDraftBooking={() => setDraftBooking(null)} />}
       {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
@@ -406,6 +428,7 @@ export default function App() {
       {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
       {activeRoute === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
       {activeRoute === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
+      </Suspense>
     </Layout>
   );
 }

@@ -4,7 +4,7 @@ import {
   ShieldAlert, RotateCcw, Loader2, Trash2, User, Users, Printer
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { OcrCropper } from './OcrCropper';
 import { OcrCameraCapture } from './OcrCameraCapture';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
@@ -527,7 +527,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         void (async () => {
           try {
             const token = getStoredToken();
-            const imgRes = await fetch(`/api/ocr/image/${existingDoc.documentId}`, {
+            const imgRes = await fetch(apiUrl(`/api/ocr/image/${existingDoc.documentId}`), {
               headers: token ? { Authorization: `Bearer ${token}` } : {}
             });
             if (imgRes.ok) {
@@ -667,7 +667,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       if (perspective && canViewPii) {
         try {
           const token = getStoredToken();
-          const imgRes = await fetch(`/api/ocr/image/${res.documentId}`, {
+          const imgRes = await fetch(apiUrl(`/api/ocr/image/${res.documentId}`), {
             headers: token ? { Authorization: `Bearer ${token}` } : {}
           });
           if (imgRes.ok) {

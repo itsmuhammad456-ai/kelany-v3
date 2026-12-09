@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer, FileWarning, FileCheck } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
@@ -24,7 +24,7 @@ const GuestDocThumb: React.FC<{ docId: number; label: string; onEnlarge: (url: s
     let cancelled = false;
     let objectUrl: string | null = null;
     const token = getStoredToken();
-    fetch(`/api/ocr/image/${docId}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    fetch(apiUrl(`/api/ocr/image/${docId}`), { headers: token ? { Authorization: `Bearer ${token}` } : {} })
       .then((r) => { if (!r.ok) throw new Error('load failed'); return r.blob(); })
       .then((b) => { if (cancelled) return; objectUrl = URL.createObjectURL(b); setUrl(objectUrl); })
       .catch(() => { if (!cancelled) setFailed(true); });

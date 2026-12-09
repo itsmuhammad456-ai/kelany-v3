@@ -39,6 +39,39 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   }
 
   const app = express();
+
+  // CORS for the deployed frontend (Vercel static hosting): the frontend
+  // calls the backend cross-origin when VITE_API_URL is set. Without
+  // these headers the browser blocks the preflight — the Authorization
+  // header and JSON bodies make every API call non-simple. Allowed
+  // origins come from KELANY_ALLOWED_ORIGINS (comma-separated, e.g.
+  // https://kelany-v3.vercel.app); unset = same-origin only, no CORS
+  // headers are added and local behaviour is unchanged. Credentials are
+  // never used (Bearer token header), so no Allow-Credentials is needed.
+  // The WebSocket handshake needs no CORS (the ws library does not
+  // enforce Origin; the AUTH message with the JWT is the gate).
+  const allowedOrigins = new Set(
+    (process.env.KELANY_ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean)
+  );
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {

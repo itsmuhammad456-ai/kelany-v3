@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ScanText, Trash2, Eye, ScanLine } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest, type OcrExistingDoc } from '../components/OcrScanModal';
 import { OcrImageLightbox } from '../components/OcrImageLightbox';
@@ -140,7 +140,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
   const viewImage = async (id: number) => {
     try {
       const token = getStoredToken();
-      const res = await fetch(`/api/ocr/image/${id}`, {
+      const res = await fetch(apiUrl(`/api/ocr/image/${id}`), {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       if (!res.ok) throw new Error(ar ? 'تعذّر عرض صورة المستند' : 'Could not view the document image');

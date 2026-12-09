@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Settings2, Printer, AlertTriangle, ImageOff } from 'lucide-react';
 import { PrintModal } from './PrintModal';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import type { HotelProperty, Lang } from '../types';
 
 /**
@@ -109,7 +109,7 @@ const DocFace: React.FC<{
     let objectUrl: string | null = null;
     setState('loading');
     const token = getStoredToken();
-    fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    fetch(apiUrl(url), { headers: token ? { Authorization: `Bearer ${token}` } : {} })
       .then((r) => {
         if (!r.ok) throw new Error('image load failed');
         return r.blob();

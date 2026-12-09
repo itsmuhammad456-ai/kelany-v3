@@ -4,7 +4,7 @@ import {
   Link2, CalendarClock, Wallet, ChevronLeft, ChevronRight, X, Info, Ban, Eye
 } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, apiUrl } from '../lib/api';
 import { fmtMoney } from '../i18n';
 
 // ─── Channels & Sync (Booking.com + Airbnb, iCal step (a)) ──────────────────
@@ -191,7 +191,7 @@ export const ChannelsPage: React.FC<{
   const copyText = async (text: string, key: string) => {
     try { await navigator.clipboard.writeText(text); setCopied(key); setTimeout(() => setCopied(''), 1500); } catch { /* clipboard unavailable */ }
   };
-  const exportUrl = (token: string) => `${window.location.origin}/api/channels/ical/${token}.ics`;
+  const exportUrl = (token: string) => apiUrl(`/api/channels/ical/${token}.ics`);
 
   const syncListing = async (id: number) => {
     setBusy(true);

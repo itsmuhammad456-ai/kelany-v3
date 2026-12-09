@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Camera, Check, CheckCircle2, Clock, Wallet, X } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
-import { apiFetch, getStoredToken } from '../../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { fetchContainers, type ContainerOption } from '../../lib/containers';
 import { MethodButtons, type MethodChoice } from '../../components/payments/MethodButtons';
@@ -115,7 +115,7 @@ const ProofThumb: React.FC<{ path: string; ar: boolean; onOpen: (url: string) =>
     (async () => {
       try {
         const token = getStoredToken();
-        const res = await fetch(`/api/files/${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        const res = await fetch(apiUrl(`/api/files/${path}`), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
         if (!res.ok) throw new Error('load failed');
         objectUrl = URL.createObjectURL(await res.blob());
         if (alive) setUrl(objectUrl);
