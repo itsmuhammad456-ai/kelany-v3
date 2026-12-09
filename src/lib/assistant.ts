@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1788,6 +1788,80 @@ export interface LaundryRich {
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
   knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/** Tour manifests (wave-3 item 12) — read-only: who is going on a tour, how many, how many seats are left. */
+export interface TourBookingRow {
+  id: number;
+  bookingNumber: string;
+  tourId: number;
+  tourNameAr: string;
+  tourNameEn: string;
+  tourDate: string;
+  dateLabel: string;
+  customerName: string;
+  guestNameAr: string;
+  guestNameEn: string;
+  roomNumber: string;
+  hotelBookingNumber: string;
+  adults: number;
+  children: number;
+  pax: number;
+  participants: string[];
+  totalAmount: number;
+  billingMode: string;
+  billingLabel: string;
+  /** GUEST_CREDIT spend still PENDING_APPROVAL — never counted as paid. */
+  creditPending: number;
+  status: 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+  statusLabel: string;
+}
+
+export interface TourManifestRow {
+  tourId: number;
+  code: string;
+  nameAr: string;
+  nameEn: string;
+  guideName: string;
+  transportInfo: string;
+  capacity: number;
+  adultPrice: number;
+  childPrice: number;
+  isActive: boolean;
+  date: string;
+  dateLabel: string;
+  bookings: TourBookingRow[];
+  totalBookings: number;
+  pax: number;
+  remainingSeats: number;
+  overbooked: boolean;
+}
+
+export interface TourUpcomingDate {
+  date: string;
+  dateLabel: string;
+  bookings: number;
+  pax: number;
+}
+
+export interface TourRich {
+  kind: 'tour';
+  section: 'day' | 'named' | 'booking' | 'prices';
+  /** The date the answer is about (property date, ISO). */
+  date: string;
+  /** '10 ديسمبر' — day + month only, never the year. */
+  dateLabel: string;
+  baseCurrency: string;
+  tour: TourManifestRow | null;
+  tours: TourManifestRow[];
+  booking: TourBookingRow | null;
+  totalPax: number;
+  totalBookings: number;
+  totalTours: number;
+  upcomingDates: TourUpcomingDate[];
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
   notes: string[];
 }
 
