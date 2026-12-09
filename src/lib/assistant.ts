@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -749,6 +749,66 @@ export interface SearchRich {
   }>;
   total: number;
   truncated: number;
+}
+
+/** One smart-operations answer (wave-2 item 5): night-audit readiness,
+ * repeated maintenance, housekeeping leaderboard, lost & found —
+ * read-only, from the same live sources as the pages they report on.
+ * This mirrors the server-side OpsRich in
+ * nightAuditOpsAssistantService.ts exactly (same field names).
+ * No salary figure is ever carried here. */
+export interface OpsRich {
+  kind: 'ops';
+  section: 'night_audit' | 'maintenance' | 'leaderboard' | 'lost_found';
+  date: string;
+  dateLabel: string;
+  /** Night-audit verdict — true when every blocker is clear. */
+  ready?: boolean;
+  /** Night-audit checklist rows: label + the live detail behind it. */
+  checks?: Array<{ label: string; ok: boolean; detail: string; blocker: boolean }>;
+  /** Maintenance tickets (ticket number / room / priority / schedule). */
+  tickets?: Array<{
+    ticketNumber: string;
+    roomNumber: string | null;
+    category: string;
+    priority: string;
+    priorityLabel: string;
+    title: string;
+    status: string;
+    statusLabel: string;
+    scheduledDate: string | null;
+    overdue: boolean;
+    isPreventive: boolean;
+    stopSale: boolean;
+    assignedName: string | null;
+  }>;
+  /** Maintenance counts: preventive due / overdue / upcoming / open. */
+  preventiveDue?: number;
+  preventiveOverdue?: number;
+  preventiveUpcoming?: number;
+  openTickets?: number;
+  /** Leaderboard period («day» / «week» / «month») and its label. */
+  period?: 'day' | 'week' | 'month';
+  periodLabel?: string;
+  /** Leaderboard rows (rank / name / points / rooms completed). */
+  rows?: Array<{ rank: number; name: string; points: number; roomsCompleted: number }>;
+  /** Caller’s own rank when the board is scoped to self. */
+  myRank?: number | null;
+  /** True when the board shows the caller's own row only. */
+  ownOnly?: boolean;
+  /** Lost-found items (name / room / status / finder / claimant). */
+  items?: Array<{
+    itemName: string;
+    roomNumber: string | null;
+    status: string;
+    statusLabel: string;
+    foundAt: string;
+    foundByName: string | null;
+    claimedByName: string;
+  }>;
+  /** Lost-found counts: held / total (returned = total − held). */
+  heldCount?: number;
+  totalCount?: number;
 }
 
 /** One guest-folio answer (wave-2 item 2): folio explanation, why-due, free-upgrade suggestion, preferences — read-only. */
