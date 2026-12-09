@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -4330,6 +4330,171 @@ function TourRichView({
   );
 }
 
+function WorkOrderRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: WorkOrderRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmtMoney = (n: number) =>
+    Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sectionTitle =
+    rich.section === 'open'
+      ? `أوامر الشغل المفتوحة (${rich.tickets.length}${rich.totalOpen !== rich.tickets.length ? ` من ${rich.totalOpen}` : ''})${rich.filterLabel ? ` — ${rich.filterLabel}` : ''}`
+      : rich.section === 'oldest' && rich.ticket
+        ? `أقدم أمر شغل مفتوح — ${rich.ticket.ticketNumber}`
+        : rich.section === 'room'
+          ? `أوامر الشغل — غرفة ${rich.roomNumber} (${rich.tickets.filter((t) => t.status === 'OPEN' || t.status === 'IN_PROGRESS').length} مفتوحة)`
+          : rich.ticket
+            ? `تذكرة ${rich.ticket.ticketNumber} — ${rich.ticket.title}`
+            : 'أوامر الشغل';
+  const ticketRow = (t: WorkOrderRow) => (
+    <tr key={t.id} className="border-t border-slate-100 dark:border-slate-700/60">
+      <td className="px-2 py-1.5">
+        <span className="font-bold">{t.ticketNumber}</span>
+        <span className="text-slate-500 dark:text-slate-400">
+          {' — '}
+          {t.roomNumber ? `غرفة ${t.roomNumber}` : (t.locationText || 'مرافق عامة')}
+          {' — '}
+          {t.title}
+          {' — '}
+          {t.statusLabel}
+        </span>
+        <span className="block text-slate-600 dark:text-slate-300">
+          {t.categoryLabel} — أولوية {t.priorityLabel} — {t.ageLabel}
+          {t.assignedName ? ` — المكلَّف: ${t.assignedName}` : ' — لم يُكلَّف بها أحد بعد'}
+          {t.stopSale ? ' — ⚠ إيقاف بيع' : ''}
+          {t.overdue ? ` — متأخرة (كان المفروض ${t.scheduledLabel})` : ''}
+          {t.isPreventive ? ' — دورية' : ''}
+        </span>
+      </td>
+    </tr>
+  );
+  const openTickets = rich.tickets.filter((t) => t.status === 'OPEN' || t.status === 'IN_PROGRESS');
+  const historyTickets = rich.tickets.filter((t) => t.status !== 'OPEN' && t.status !== 'IN_PROGRESS');
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+        </div>
+
+        {rich.section === 'open' && (
+          <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.openCount} مفتوحة • {rich.inProgressCount} قيد التنفيذ • {rich.urgentCount} عاجلة • {rich.stopSaleCount} موقوف بيعها • {rich.overdueCount} متأخرة — بالأقدم أولًا.
+          </div>
+        )}
+        {rich.notFound && rich.notFound !== 'no-room' && !rich.notFound.startsWith('MNT-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            مفيش غرفة بالرقم {rich.notFound} في النظام.
+          </div>
+        )}
+        {rich.notFound && rich.notFound.startsWith('MNT-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            مفيش تذكرة صيانة بالرقم {rich.notFound} في النظام.
+          </div>
+        )}
+        {rich.notFound === 'no-room' && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+            أنهي غرفة؟ قولي رقمها — مثال: «أمر الشغل في الغرفة 101 إيه؟».
+          </div>
+        )}
+        {rich.notFound && rich.notFound.startsWith('BK-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            الحجز {rich.notFound} مفيهوش غرفة مسجلة — مفيش أوامر شغل عليه.
+          </div>
+        )}
+
+        {(rich.section === 'oldest' || rich.section === 'ticket') && rich.ticket && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            <div>
+              <span className="font-bold">{rich.ticket.ticketNumber}</span>
+              {' — '}
+              {rich.ticket.roomNumber ? `غرفة ${rich.ticket.roomNumber}` : (rich.ticket.locationText || 'مرافق عامة')}
+              {' — '}
+              {rich.ticket.title}
+            </div>
+            <div className="text-slate-600 dark:text-slate-300">
+              التصنيف: {rich.ticket.categoryLabel} — الأولوية: {rich.ticket.priorityLabel} — الحالة: {rich.ticket.statusLabel}
+              {rich.ticket.isPreventive ? ' — صيانة دورية' : ''}
+            </div>
+            <div className="text-slate-600 dark:text-slate-300">
+              أُبلغت {rich.ticket.createdLabel} ({rich.ticket.ageLabel})
+              {rich.ticket.reportedByName ? ` — بلَّغ عنها: ${rich.ticket.reportedByName}` : ''}
+              {rich.ticket.assignedName ? ` — المكلَّف بها: ${rich.ticket.assignedName}` : ' — لم يُكلَّف بها أحد بعد'}
+            </div>
+            {rich.ticket.scheduledDate && (
+              <div className="text-slate-600 dark:text-slate-300">
+                الموعد المجدول: {rich.ticket.scheduledLabel}{rich.ticket.overdue ? ' — متأخرة' : ''}
+              </div>
+            )}
+            {rich.ticket.stopSale && (
+              <div className="text-amber-700 dark:text-amber-300 font-bold">الغرفة موقوف بيعها لحين إتمام الصيانة.</div>
+            )}
+            {rich.ticket.description && (
+              <div className="text-slate-600 dark:text-slate-300">التفاصيل: {rich.ticket.description}</div>
+            )}
+            <div className="text-slate-600 dark:text-slate-300">
+              {rich.ticket.totalCost > 0
+                ? `التكلفة المسجلة على التذكرة: ${fmtMoney(rich.ticket.totalCost)} ${rich.baseCurrency} (قطع غيار ${fmtMoney(rich.ticket.partsCost)} + عمالة ${fmtMoney(rich.ticket.laborCost)}).`
+                : 'لا توجد تكلفة مسجلة على التذكرة بعد.'}
+            </div>
+            {rich.ticket.status === 'COMPLETED' && rich.ticket.completedDate && (
+              <div className="text-slate-600 dark:text-slate-300">اكتملت {rich.ticket.completedLabel}.</div>
+            )}
+          </div>
+        )}
+
+        {(rich.section === 'open' || rich.section === 'room') && rich.tickets.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {openTickets.map((t) => ticketRow(t))}
+              {historyTickets.length > 0 && (
+                <tr className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">
+                    السابقة: {historyTickets.map((t) => `${t.ticketNumber} — ${t.title} (${t.statusLabel}${t.completedDate ? `، ${t.completedLabel}` : ''})`).join('، ')}.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        )}
+        {(rich.section === 'open' || rich.section === 'room') && rich.tickets.length === 0 && !rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.section === 'open' ? 'مفيش أوامر شغل مفتوحة.' : `مفيش أوامر شغل على غرفة ${rich.roomNumber}.`}
+          </div>
+        )}
+        {rich.section === 'open' && rich.totalCost > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            التكلفة المسجلة على الطلبات المفتوحة حتى الآن: {fmtMoney(rich.totalCost)} {rich.baseCurrency} (قطع غيار + عمالة كما هي مسجلة على التذاكر).
+          </div>
+        )}
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('housekeeping'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة النظافة والصيانة
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط — تسجيل الصيانة وتغيير حالتها من صفحة النظافة وتجهيز الغرف (تبويب «الصيانة»)؛ التكلفة المعروضة هي المسجلة على التذكرة فقط.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -4659,6 +4824,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'police' && <PoliceRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'laundry' && <LaundryRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'tour' && <TourRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'workorder' && <WorkOrderRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
