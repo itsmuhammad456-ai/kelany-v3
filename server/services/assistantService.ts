@@ -328,6 +328,17 @@ import {
   type PurchPeriod,
   type PurchasingRich
 } from './purchasingAssistantService.ts';
+import {
+  detectDishIntent,
+  getDishCheapestAnswer,
+  getDishCostAnswer,
+  getDishMarginAnswer,
+  getDishMostExpensiveAnswer,
+  getDishUsesIngredientAnswer,
+  getDishWhatIfAnswer,
+  type DishCostingRich,
+  type DishDetected
+} from './dishCostingAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -485,6 +496,12 @@ export type AssistantIntent =
   | 'purch_open_pos'
   | 'purch_supplier'
   | 'purch_po_one'
+  | 'dish_cost'
+  | 'dish_most_expensive'
+  | 'dish_cheapest'
+  | 'dish_margin'
+  | 'dish_uses_ingredient'
+  | 'dish_whatif'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -500,7 +517,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -822,6 +839,16 @@ export interface DetectedIntent {
   purchPeriod?: PurchPeriod;
   /** purch_po_one only: the PO number (PO-YYYY-NNNN) or __BY_SUFFIX__:N. */
   purchPoNumber?: string;
+  /** dish_cost / dish_margin only: the dish name the question names. */
+  dishQuery?: string;
+  /** dish_uses_ingredient only: the ingredient name the question names. */
+  dishIngredientQuery?: string;
+  /** dish_margin ranking only: highest / lowest. */
+  dishMarginDir?: 'highest' | 'lowest';
+  /** dish_whatif only: the proposed new unit price (absolute form). */
+  dishNewPrice?: number;
+  /** dish_whatif only: the proposed change in percent (+10 / -5). */
+  dishPercentChange?: number;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -1022,6 +1049,20 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // keeps answering the shopping list. The 0c28 block below owns them.
   const purchDetected: PurchDetected | null = detectPurchIntent(rawQuestion);
   const purchWord = purchDetected !== null;
+
+  // Dish costing (wave-3 item 17) — computed early for the same
+  // reason as purchWord: «تكلفة طبق شاي حليب كام؟» is a dish-cost
+  // question, not a room-price suggestion (0c7), «لو سعر السكر
+  // زاد 10%» is a what-if, not a price suggestion, «إيه الأطباق
+  // اللي فيها سكر؟» is not a notes/guest search (0c11), and «أغلى
+  // طبق؟» is not the generic pending list (rule 12) or the
+  // shopping list (rule 15). The 0c29 block below owns them. The
+  // 0c6 fb_recipe_cost trigger ((وصفة/صنف/هامش/بيكسب) + (بوفيه/
+  // تكلفة)) runs BEFORE 0c29 and stays untouched — existing tests
+  // pin it («تكلفة وصفة شاي حليب كام؟», «شاي أسود فتلة في البوفيه
+  // بيكسب كام؟»).
+  const dishDetected: DishDetected | null = detectDishIntent(rawQuestion);
+  const dishWord = dishDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1516,7 +1557,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // it out of here. A complaints question («فيه شكاوى مفتوحة في
     // البوفيه؟») is a complaints question (0c21 owns it) — the
     // complaintWord guard keeps it out of here.
-    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
       return { intent: 'fb_open_invoices' };
     }
     // Low stock — buffet word or stock word + a low word. The only
@@ -1556,7 +1597,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // complaints question («الضيف اشتكى من سعر الغرفة 101») asks
     // about the complaint — it is not a price suggestion either
     // (0c21 owns it).
-    if (priceWord && !reviewReplyWord && !auditWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+    if (priceWord && !reviewReplyWord && !auditWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
       const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
       const typeCode = resolvePriceTypeCode(rawQuestion);
       const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
@@ -1638,7 +1679,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       // purchWord guard keeps it out of here (detectPurchIntent
       // returns null for «علينا كام للموردين؟», so the guard never
       // blocks the real payables question).
-      if (supplierWord && has('علينا', 'كام', 'كم', 'مستحق', 'مديون', 'دين') && !purchWord) {
+      if (supplierWord && has('علينا', 'كام', 'كم', 'مستحق', 'مديون', 'دين') && !purchWord && !dishWord) {
         return { intent: 'money_payables' };
       }
       // Cash flow — «الفلوس الداخلة والخارجة النهاردة/الشهر ده؟».
@@ -1777,7 +1818,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const notesSearchVerb =
       /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
     const maintWithoutNotes = has('صيانه') && !has('ملاحظات', 'ملاحظه') && !notesSearchVerb;
-    if (notesWord && !maintWithoutNotes && !reviewReplyWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+    if (notesWord && !maintWithoutNotes && !reviewReplyWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
       const keyword = extractNotesKeyword(rawQuestion);
       if (keyword) {
         return { intent: 'search_notes', searchQuery: keyword };
@@ -1803,7 +1844,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // never search.
     const searchVerb =
       /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
-    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
       const name = extractGuestName(rawQuestion, SEARCH_STOP_WORDS);
       if (name) {
         return { intent: 'search_guest', searchQuery: name };
@@ -2427,6 +2468,44 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
   }
 
+  // 0c29. Dish costing (wave-3 item 17) — READ-ONLY answers from
+  // the live dish/recipe data (menu_items, recipe_ingredients,
+  // inventory_items — the same sources as the Buffet page). AFTER
+  // purchasing (0c28) and BEFORE availability (0d). The detection
+  // was already computed up top as `dishDetected` (it also guards
+  // the 0c7 price block, the 0c8 payables branch, 0c6
+  // fb_open_invoices, the 0c11 notes/search branches, and generic
+  // rules 12 pending / 15 low_stock, so a dish-cost question never
+  // becomes a room price, a payables total, a buffet invoice list,
+  // a notes search, a guest search, a pending list or the shopping
+  // list). The 0c6 fb_recipe_cost trigger ((وصفة/صنف/هامش/بيكسب) +
+  // (بوفيه/تكلفة)) runs BEFORE this block and stays untouched.
+  // - «تكلفة طبق شاي حليب كام؟» → dish_cost (ingredient-by-
+  //   ingredient breakdown: qty × unit price = line, total)
+  // - «أغلى طبق؟» → dish_most_expensive (by live cost)
+  // - «أرخص طبق؟» → dish_cheapest (by live cost)
+  // - «هامش شاي حليب كام؟» / «أعلى الأطباق هامشًا؟» → dish_margin
+  // - «إيه الأطباق اللي فيها سكر؟» → dish_uses_ingredient
+  // - «لو السكر بقى 0.10، شاي حليب هيكلف كام؟» → dish_whatif
+  //   (hypothetical only — nothing is written to the DB)
+  // NOT built here: bare «سعر <dish> كام؟» stays 0c7 price_suggest
+  // (a known follow-up, same as item 16's «سعر السكر كام؟»);
+  // price-change imperatives («غيّر سعر…») are refused by rule 0 /
+  // price_action; room costs («تكلفة غرفة 101؟») are excluded by
+  // detectDishIntent (a room is not a dish).
+  {
+    if (dishDetected) {
+      return {
+        intent: dishDetected.intent,
+        dishQuery: dishDetected.dishQuery,
+        dishIngredientQuery: dishDetected.ingredientQuery,
+        dishMarginDir: dishDetected.marginDir,
+        dishNewPrice: dishDetected.newPrice,
+        dishPercentChange: dishDetected.percentChange
+      };
+    }
+  }
+
   // 0d. Availability / group fit — before arrivals/occupancy (rules
   // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
   // are availability questions, not occupancy. Money-action
@@ -2598,7 +2677,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // بكره؟») is owned by 0c19 — the prepWord guard keeps it out
   // of here. A complaints question («فيه شكاوى معلقة؟») is owned
   // by 0c21 — the complaintWord guard keeps it out of here.
-  if (has('معلق', 'المعلق', 'معلقه') && !shareWord && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+  if (has('معلق', 'المعلق', 'معلقه') && !shareWord && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
     return { intent: 'pending' };
   }
 
@@ -2619,7 +2698,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // by 0c19 — the prepWord guard keeps it out of here. A
   // complaints question («إيه اللي ناقص في شكوى غرفة 101؟») is
   // owned by 0c21 — the complaintWord guard keeps it out of here.
-  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء') && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord) {
+  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء') && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !purchWord && !dishWord) {
     return { intent: 'low_stock' };
   }
 
@@ -5096,6 +5175,51 @@ export function answerQuestion(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         const r = getPurchPoOneAnswer(db, pid, user, { poNumber: detected.purchPoNumber });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'dish_cost':
+      case 'dish_most_expensive':
+      case 'dish_cheapest':
+      case 'dish_margin':
+      case 'dish_uses_ingredient':
+      case 'dish_whatif': {
+        // Dish costing (wave-3 item 17) — READ-ONLY. Same gate as
+        // GET /api/fb/menu and /fb/manage (the Buffet page):
+        // fb.view. Cost/profit/margin figures are shown only to
+        // manager/accountant-side roles (canSeeBuffetProfit:
+        // accounting.view, HOTEL_MANAGER or RESTAURANT_MANAGER);
+        // everyone else sees sale prices only. No salaries ever
+        // appear (the service touches menu/recipe/inventory tables
+        // only — never employees / payroll), no national IDs, dates
+        // are day + month labels only. A what-if is hypothetical
+        // only — it never writes a price or a recipe. Price-change
+        // imperatives never reach here — rule 0 / price_action
+        // refuse them.
+        if (!canSeeBuffet(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const canSeeProfit = canSeeBuffetProfit(user);
+        if (intent === 'dish_cost') {
+          const r = getDishCostAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'dish_most_expensive') {
+          const r = getDishMostExpensiveAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'dish_cheapest') {
+          const r = getDishCheapestAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'dish_margin') {
+          const r = getDishMarginAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery, marginDir: detected.dishMarginDir });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'dish_uses_ingredient') {
+          const r = getDishUsesIngredientAnswer(db, pid, user, canSeeProfit, { ingredientQuery: detected.dishIngredientQuery });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getDishWhatIfAnswer(db, pid, user, canSeeProfit, question, { newPrice: detected.dishNewPrice, percentChange: detected.dishPercentChange });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
