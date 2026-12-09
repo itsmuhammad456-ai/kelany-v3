@@ -138,6 +138,15 @@ import {
   getFolioWhyDueAnswer,
   type FolioRich
 } from './guestFolioAssistantService.ts';
+import {
+  canSeeForecast,
+  canSeeForecastOffer,
+  getForecastEmptyNightsAnswer,
+  getForecastOccupancyAnswer,
+  getForecastOfferAnswer,
+  getForecastPeakAnswer,
+  type ForecastRich
+} from './forecastingAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -215,6 +224,10 @@ export type AssistantIntent =
   | 'folio_why_due'
   | 'folio_upgrade'
   | 'folio_preferences'
+  | 'forecast_occupancy'
+  | 'forecast_empty_nights'
+  | 'forecast_peak'
+  | 'forecast_offer'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -230,7 +243,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -955,6 +968,63 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       ) {
         return { intent: 'money_pnl_detail', moneyPeriod: period };
       }
+    }
+  }
+
+
+  // 0c10. Forecasting & offers (wave-2 item 3) — occupancy forecast
+  // / empty nights / peak demand / offer suggestion. AFTER price
+  // (0c7) so «نرفع الأسعار في عطلة نهاية الأسبوع؟» stays
+  // price_weekend, and AFTER deeper money (0c8) so «الفلوس الداخلة
+  // والخارجة» stays cash flow. BEFORE availability (0d) and the old
+  // occupancy rule (19): «إيه الإشغال المتوقع الأسبوع الجاي؟» carries
+  // «إشغال» and would otherwise fall to plain occupancy, and «فيه
+  // ليالي فاضية الأسبوع الجاي؟» carries «فاضية» and would otherwise
+  // fall to plain availability. The triggers are narrow on purpose:
+  // - a forecast word («متوقع»/«توقع»/«تنبؤ») + an occupancy word, or
+  //   an occupancy word + a RANGE word («الأسبوع الجاي»/«الأيام
+  //   الجاية») — so «إيه الإشغال النهاردة؟» (today, no range, no
+  //   forecast word) still falls through to rule 19 occupancy;
+  // - empty nights need the range word too, so «هل فيه غرف فاضية
+  //   يوم 20؟» (a single named date) and bare «هل فيه غرف فاضية؟»
+  //   still fall through to 0d availability;
+  // - «عرض» is matched as a WORD (boundary regex), not a substring —
+  //   plain has('عرض') would also match «اعرض» («اعرض لي
+  //   الحجوزات»). Same for the peak-demand word «الطلب» («اطلب»
+  //   must not trigger it).
+  {
+    const forecastWord = has('متوقع', 'توقع', 'توقعات', 'تنبو', 'تنبؤ', 'تتنبا', 'تتنبأ');
+    const occWord = has('اشغال', 'إشغال');
+    const rangeWord = has(
+      'الاسبوع الجاي', 'الأسبوع الجاي', 'الاسبوع القادم', 'الأسبوع القادم',
+      'الايام الجايه', 'الأيام الجاية', 'الايام الجاية', 'الأيام الجايه',
+      'الشهر الجاي', 'الشهر القادم', 'الاسبوع ده', 'الأسبوع ده', 'الاسبوع دا'
+    );
+    const emptyWord = has('فاضي', 'فاضيه', 'فاضية', 'فاضيين', 'خاليه', 'خالية');
+    // «عرض»/«خصم» as a real word: «اعرض» must not match.
+    const offerWord = /(?:^|[\s؟?و])(عروض|عرض|خصم|تخفيضات|تخفيض)(?:[\s؟?]|$)/.test(q);
+    // Peak demand: «الطلب» as a real word («اطلب» must not match) +
+    // a high-demand word.
+    const peakWord =
+      /(?:^|[\s؟?و])(الطلب|طلب)(?:[\s؟?]|$)/.test(q) &&
+      has('عالي', 'عالى', 'مرتفع', 'قوي', 'ذروه', 'ذروة', 'موسم', 'زحمه', 'زحمة');
+    const weekWord = has('الاسبوع', 'الأسبوع', 'الايام', 'الأيام');
+    // Offer — «اقترح عرض لليالي الفاضية» — needs an offer word +
+    // an empty/range/forecast/week context.
+    if (offerWord && (emptyWord || rangeWord || forecastWord || weekWord)) {
+      return { intent: 'forecast_offer' };
+    }
+    // Peak — «إمتى الطلب هيكون عالي؟».
+    if (peakWord) {
+      return { intent: 'forecast_peak' };
+    }
+    // Empty nights — «فيه ليالي فاضية الأسبوع الجاي؟».
+    if (emptyWord && rangeWord) {
+      return { intent: 'forecast_empty_nights' };
+    }
+    // Occupancy forecast — «إيه الإشغال المتوقع الأسبوع الجاي؟».
+    if ((forecastWord && occWord) || (occWord && rangeWord)) {
+      return { intent: 'forecast_occupancy' };
     }
   }
 
@@ -2835,6 +2905,35 @@ export function answerQuestion(
         const r = getPriceAnomaliesAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'forecast_occupancy':
+      case 'forecast_empty_nights':
+      case 'forecast_peak':
+      case 'forecast_offer': {
+        // Occupancy / empty-nights / peak forecasts mirror the Rooms
+        // page (rooms.view). Offer suggestions are a pricing decision
+        // — MANAGER ONLY. Read-only + suggestion only either way: the
+        // assistant never applies an offer or changes a price.
+        if (intent === 'forecast_offer') {
+          if (!canSeeForecastOffer(user)) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
+          }
+          const r = getForecastOfferAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (!canSeeForecast(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'forecast_occupancy') {
+          const r = getForecastOccupancyAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'forecast_empty_nights') {
+          const r = getForecastEmptyNightsAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getForecastPeakAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'wa_welcome':
       case 'wa_payment':
       case 'wa_pre_arrival':
@@ -3533,7 +3632,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
