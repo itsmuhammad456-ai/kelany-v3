@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,7 +61,7 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
   return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟'];
@@ -2959,6 +2959,168 @@ function AuditRichView({
   );
 }
 
+/** Corporate balances (wave-3 item 4): one company's balance, all
+ * companies, or what one company paid in a period — read-only, from
+ * the folio totals + payment rows of the company's linked bookings.
+ * Pending is shown as pending and never counted as paid; a booking
+ * in a currency with no stored rate is listed in its own currency
+ * and excluded from the base totals (never converted 1:1). */
+function CorpRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: CorpRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number | null) =>
+    n === null ? '؟' : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sectionTitle =
+    rich.section === 'balance' && rich.company
+      ? `رصيد ${rich.company.name} (${rich.company.code})`
+      : rich.section === 'all'
+        ? 'أرصدة الشركات'
+        : rich.section === 'paid' && rich.company
+          ? `مدفوعات ${rich.company.name} — ${rich.periodLabel}`
+          : 'أرصدة الشركات';
+  const kindLabel = (kind: string) =>
+    kind === 'paid' ? 'دفع' : kind === 'charged' ? 'تحميل آجل' : kind === 'refund' ? 'مرتجع' : 'معلّق';
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+        </div>
+
+        {rich.notFound && rich.knownCompanies.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            {rich.notFound === 'no-name'
+              ? 'أنهي شركة؟ الشركات المسجلة:'
+              : rich.candidates.length > 0
+                ? `الاسم «${rich.notFound}» بيشاور على أكتر من شركة — أنهِي واحدة؟`
+                : `مفيش شركة بالاسم «${rich.notFound}» في النظام. الشركات المسجلة:`}
+            <span className="block font-normal text-slate-600 dark:text-slate-300">
+              {rich.candidates.length > 0
+                ? rich.candidates.map((c) => `${c.name} (${c.code})`).join('، ')
+                : rich.knownCompanies.map((c) => `${c.name} (${c.code})`).join('، ')}
+            </span>
+          </div>
+        )}
+
+        {rich.section === 'all' && rich.companies.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.companies.map((c) => (
+                <tr key={c.id} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold text-slate-700 dark:text-slate-200">{c.name} ({c.code})</span>
+                    <span className="block text-slate-700 dark:text-slate-200" dir="ltr">
+                      المتبقي {fmt(c.balanceDueBase)} {rich.baseCurrency} — الفواتير {fmt(c.folioTotalBase)} — اتدفع {fmt(c.paidBase)} — اتحمل آجل {fmt(c.chargedBase)} — معلّق {fmt(c.pendingBase)}
+                    </span>
+                    <span className="block text-slate-500 dark:text-slate-400">
+                      {c.bookingCount === 0 ? 'مفيش حجوزات مربوطة' : c.bookingCount === 1 ? `حجز واحد (${c.bookings[0]?.bookingNumber || ''})` : `${c.bookingCount} حجوزات`}
+                      {c.creditLimit !== null ? ` — حد الائتمان ${fmt(c.creditLimit)} ${rich.baseCurrency} (${c.creditUsagePct === null ? '؟' : `${c.creditUsagePct.toLocaleString('en-US')}%`})` : ''}
+                      {c.overLimit ? ' — ⚠ تجاوز حد الائتمان!' : ''}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {rich.section === 'balance' && rich.company && (
+          <>
+            <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+              <span className="block">إجمالي الفواتير <b dir="ltr">{fmt(rich.company.folioTotalBase)} {rich.baseCurrency}</b> — اتدفع <b dir="ltr">{fmt(rich.company.paidBase)} {rich.baseCurrency}</b> — اتحمل آجل <b dir="ltr">{fmt(rich.company.chargedBase)} {rich.baseCurrency}</b> — معلّق <b dir="ltr">{fmt(rich.company.pendingBase)} {rich.baseCurrency}</b></span>
+              {rich.company.creditLimit !== null && (
+                <span className="block text-slate-500 dark:text-slate-400">
+                  حد الائتمان {fmt(rich.company.creditLimit)} {rich.baseCurrency} ({rich.company.creditUsagePct === null ? '؟' : `${rich.company.creditUsagePct.toLocaleString('en-US')}%`}){rich.company.overLimit ? ' — ⚠ تجاوز حد الائتمان!' : ''}
+                  {rich.company.discountPercent !== null && rich.company.discountPercent > 0 ? ` — خصم الشركة ${rich.company.discountPercent}%` : ''}
+                </span>
+              )}
+            </div>
+            {rich.company.bookings.length > 0 && (
+              <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+                <tbody>
+                  {rich.company.bookings.map((b) => (
+                    <tr key={b.bookingNumber} className="border-t border-slate-100 dark:border-slate-700/60">
+                      <td className="px-2 py-1.5">
+                        <span className="font-bold text-slate-700 dark:text-slate-200" dir="ltr">{b.bookingNumber}</span>
+                        <span className="block text-slate-700 dark:text-slate-200">
+                          {b.guestName || 'ضيف'}{b.rooms.length > 0 ? ` — غرفة ${b.rooms.join('، ')}` : ''}{b.checkIn && b.checkOut ? ` (${b.checkIn} إلى ${b.checkOut})` : ''}
+                        </span>
+                        <span className="block text-slate-500 dark:text-slate-400" dir="ltr">
+                          الفاتورة {b.folioTotalBase === null ? `${fmt(b.folioTotal)} ${b.currency} (بلا سعر صرف)` : `${fmt(b.folioTotalBase)} ${rich.baseCurrency}`} — المتبقي {b.balanceDueBase === null ? '؟' : `${fmt(b.balanceDueBase)} ${rich.baseCurrency}`}
+                          {b.pendingBase > 0 ? ` — معلّق ${fmt(b.pendingBase)} ${rich.baseCurrency}` : ''}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
+
+        {rich.section === 'paid' && rich.company && (
+          <>
+            <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+              <span className="block">دفعت في {rich.periodLabel} ({rich.periodStart} إلى {rich.periodEnd}): <b dir="ltr">{fmt(rich.paidTotalBase)} {rich.baseCurrency}</b></span>
+              <span className="block text-slate-500 dark:text-slate-400">
+                اتحمل عليها آجل شركات {fmt(rich.chargedTotalBase)} {rich.baseCurrency}
+                {(rich.refundTotalBase || 0) > 0 ? ` — مرتجعات ${fmt(rich.refundTotalBase)} ${rich.baseCurrency}` : ''}
+                {(rich.pendingTotalBase || 0) > 0 ? ` — معلّق ${fmt(rich.pendingTotalBase)} ${rich.baseCurrency}` : ''}
+                {' — '}رصيدها المستحق دلوقتي {fmt(rich.company.balanceDueBase)} {rich.baseCurrency}
+              </span>
+            </div>
+            {rich.paidRows.length > 0 && (
+              <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+                <tbody>
+                  {rich.paidRows.map((p) => (
+                    <tr key={`${p.paymentNumber}-${p.kind}`} className="border-t border-slate-100 dark:border-slate-700/60">
+                      <td className="px-2 py-1.5">
+                        <span className={`font-bold ${p.kind === 'pending' ? 'text-amber-700 dark:text-amber-300' : p.kind === 'refund' ? 'text-red-700 dark:text-red-300' : 'text-slate-700 dark:text-slate-200'}`}>
+                          {kindLabel(p.kind)} — {p.methodLabel} <span dir="ltr">{fmt(p.amountBase)} {rich.baseCurrency}</span>
+                        </span>
+                        <span className="block text-slate-500 dark:text-slate-400">
+                          {p.date} — الحجز <span dir="ltr">{p.bookingNumber}</span> ({p.paymentNumber})
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
+
+        {(rich.section === 'all' || rich.section === 'balance') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[13px] font-extrabold text-slate-800 dark:text-slate-100">
+            {rich.section === 'all'
+              ? `المتبقي الإجمالي ${fmt(rich.totalBalanceDueBase)} ${rich.baseCurrency} — الفواتير ${fmt(rich.totalFolioBase)} — اتدفع ${fmt(rich.totalPaidBase)} — معلّق ${fmt(rich.totalPendingBase)}`
+              : rich.company
+                ? `عليها ${fmt(rich.company.balanceDueBase)} ${rich.baseCurrency}${rich.company.guestDueBase !== rich.company.balanceDueBase ? ` — بعد المعلّق ${fmt(rich.company.guestDueBase)} ${rich.baseCurrency}` : ''}`
+                : ''}
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط من فواتير الحجوزات والمدفوعات — المساعد ما بيغيّرش رصيد ولا بيحرّك فلوس، والمعلّق مش محسوب مدفوع.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -3271,6 +3433,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'fx' && <FxRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'appr' && <ApprRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'audit' && <AuditRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'corp' && <CorpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
