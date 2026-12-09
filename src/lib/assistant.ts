@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1722,6 +1722,69 @@ export interface PoliceRich {
   missingPassport: number;
   missingNationality: number;
   missingDob: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/** Laundry status (wave-3 item 11) — READ-ONLY. The assistant
+ * never changes an order's status: it reads the live Kanban
+ * pipeline (RECEIVED → PROCESSING → READY → DELIVERED) and the
+ * live price list. Amounts are the order totals the Laundry
+ * page itself shows to the same roles; no national ID number
+ * and no salary ever appears in this payload. */
+export type LaundryStatus = 'RECEIVED' | 'PROCESSING' | 'READY' | 'DELIVERED' | 'CANCELLED';
+
+export interface LaundryOrderRow {
+  id: number;
+  orderNumber: string;
+  status: LaundryStatus;
+  guestId: number | null;
+  guestNameAr: string;
+  guestNameEn: string;
+  roomNumber: string;
+  bookingNumber: string;
+  receivedDate: string;
+  receivedLabel: string;
+  expectedDeliveryDate: string;
+  expectedLabel: string;
+  deliveredAt: string | null;
+  deliveredLabel: string;
+  itemsSummary: string;
+  itemCount: number;
+  totalAmount: number;
+  billingMode: string;
+  billingLabel: string;
+  hasIncident: boolean;
+  overdue: boolean;
+  ageDays: number;
+}
+
+export interface LaundryServiceRow {
+  code: string;
+  nameAr: string;
+  nameEn: string;
+  price: number;
+}
+
+export interface LaundryRich {
+  kind: 'laundry';
+  section: 'open' | 'room' | 'order' | 'prices';
+  /** Today (property date, ISO). */
+  date: string;
+  /** '9 ديسمبر' — day + month only, never the year. */
+  dateLabel: string;
+  baseCurrency: string;
+  order: LaundryOrderRow | null;
+  orders: LaundryOrderRow[];
+  totalOpen: number;
+  byStatus: { RECEIVED: number; PROCESSING: number; READY: number };
+  totalOpenAmount: number;
+  totalOverdue: number;
+  /** GUEST_CREDIT open orders — pending manager approval, never counted as paid/collected. */
+  totalPendingCredit: number;
+  services: LaundryServiceRow[];
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
   knownGuests: Array<{ id: number; name: string }>;
