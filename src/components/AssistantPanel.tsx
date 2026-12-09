@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type OpsRich, type PriceRich, type ReviewReplyRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -2395,6 +2395,116 @@ function ReviewReplyRichView({
   );
 }
 
+/** FX / currency + guest exchange (wave-3 item 1) — READ-ONLY rich
+ * card: a stored rate, a conversion, the currencies list, or a
+ * guest-exchange quote with the front-desk drawer check. The
+ * assistant never changes a rate or executes an exchange. */
+function FxRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: FxRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'rate'
+      ? 'سعر الصرف'
+      : rich.section === 'convert'
+        ? 'تحويل عملة'
+        : rich.section === 'currencies'
+          ? 'عملات الفندق'
+          : 'صرافة ضيف';
+  const fmt = (n: number, currency: string) =>
+    `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+  const fmtRate = (r: number) => (r >= 1 ? r.toFixed(2) : r.toFixed(4));
+  const headline =
+    rich.section === 'convert' && rich.amount !== null && rich.convertedAmount !== null && rich.fromCurrency && rich.toCurrency
+      ? `${fmt(rich.amount, rich.fromCurrency)} = ${fmt(rich.convertedAmount, rich.toCurrency)}`
+      : rich.section === 'exchange' && rich.amount !== null && rich.convertedAmount !== null && rich.fromCurrency && rich.toCurrency
+        ? rich.direction === 'FOREIGN_TO_BASE'
+          ? `${fmt(rich.amount, rich.fromCurrency)} → ${fmt(rich.convertedAmount, rich.toCurrency)}`
+          : `${fmt(rich.amount, rich.toCurrency)} → ${fmt(rich.convertedAmount, rich.fromCurrency)}`
+        : rich.rate !== null && rich.fromCurrency && rich.toCurrency
+          ? `1 ${rich.fromCurrency} = ${fmtRate(rich.rate)} ${rich.toCurrency}`
+          : null;
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+          {rich.isManual ? ' — سعر يدوي' : ''}
+          {rich.cross ? ' — عبر العملة الأساسية' : ''}
+        </div>
+        {rich.unknown && (
+          <div className="px-2.5 py-1.5 bg-red-50 dark:bg-red-950/40 border-t border-red-100 dark:border-red-900/50 text-[11px] font-bold text-red-700 dark:text-red-300">
+            مفيش سعر صرف مخزّن معروف — حدّث الأسعار من صفحة الخزنة قبل ما تعتمد على أي تحويل أو صرافة.
+          </div>
+        )}
+        {rich.stale && !rich.unknown && (
+          <div className="px-2.5 py-1.5 bg-amber-50 dark:bg-amber-950/40 border-t border-amber-100 dark:border-amber-900/50 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            ⚠️ السعر ده قديم — آخر تحديث {rich.rateAgeLabel}. حدّث الأسعار من صفحة الخزنة قبل ما تعتمد عليه.
+          </div>
+        )}
+        {headline && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[13px] font-extrabold text-slate-800 dark:text-slate-100" dir="ltr">
+            {headline}
+          </div>
+        )}
+        {rich.rate !== null && rich.section !== 'currencies' && (
+          <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-500 dark:text-slate-400">
+            المصدر: {rich.rateSource || '—'}{rich.rateAgeLabel ? ` — ${rich.rateAgeLabel}` : ''}
+          </div>
+        )}
+        {rich.section === 'currencies' && rich.rows.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.rows.map((row) => (
+                <tr key={row.code} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5 font-bold text-slate-700 dark:text-slate-200">{row.nameAr} ({row.code})</td>
+                  <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400" dir="ltr">
+                    {row.isBase
+                      ? 'العملة الأساسية'
+                      : !row.known || row.rate === null
+                        ? 'مفيش سعر مخزّن'
+                        : `1 = ${fmtRate(row.rate)} ${rich.baseCurrency}${row.stale ? ' — ⚠️ قديم' : ''}${row.isManual ? ' — يدوي' : ''}`}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {rich.section === 'exchange' && rich.drawerNote && (
+          <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+            {rich.drawerNote}
+          </div>
+        )}
+        <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 flex flex-wrap gap-1.5">
+          {rich.section === 'exchange' ? (
+            <button
+              onClick={() => { onNavigate?.('frontdesk'); onClose(); }}
+              className="px-2.5 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الاستقبال (الصرافة)
+            </button>
+          ) : (
+            <button
+              onClick={() => { onNavigate?.('cash'); onClose(); }}
+              className="px-2.5 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة الخزنة (أسعار الصرف)
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط من أسعار الصرف المخزّنة — المساعد ما بيبدّلش عملة ولا بيثبّت سعر ولا بيحرّك مال أبدًا.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -2704,6 +2814,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'search' && <SearchRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'ops' && <OpsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'review_reply' && <ReviewReplyRichView rich={m.rich} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />}
+                  {m.rich && m.rich.kind === 'fx' && <FxRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
