@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1155,9 +1155,84 @@ export interface ApprRich {
   notFoundNumber: string | null;
 }
 
+/** Audit-log questions (wave-3 item 3) — read-only. Mirrors the
+ * server-side AuditRich in auditQuestionsAssistantService.ts exactly
+ * (same field names). Payroll rows carry message null and are shown
+ * by run number + period only — never a salary figure. */
+export interface AuditRow {
+  id: number;
+  username: string;
+  action: string;
+  actionLabel: string;
+  entityType: string;
+  entityId: number;
+  entityLabel: string | null;
+  message: string | null;
+  reason: string | null;
+  date: string;
+  time: string;
+  isPayroll: boolean;
+  payrollPeriod: string | null;
+}
+
+export interface AuditPriceRow {
+  id: number;
+  username: string;
+  action: string;
+  actionLabel: string;
+  bookingNumber: string | null;
+  roomNumber: string;
+  oldRate: number | null;
+  newRate: number | null;
+  currency: string | null;
+  oldHalfDay: number | null;
+  newHalfDay: number | null;
+  approvalNumber: string | null;
+  reason: string | null;
+  date: string;
+  time: string;
+}
+
+export interface AuditLoginGroup {
+  username: string;
+  count: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+export interface AuditDecisionRow {
+  id: number;
+  username: string;
+  decision: 'approved' | 'rejected';
+  requestNumber: string | null;
+  operationType: string | null;
+  typeLabel: string;
+  reason: string | null;
+  date: string;
+  time: string;
+  selfDecision: boolean;
+}
+
+export interface AuditRich {
+  kind: 'audit';
+  section: 'today' | 'booking_history' | 'price_change' | 'logins' | 'approval_decisions';
+  dateLabel: string;
+  date: string;
+  rows: AuditRow[];
+  totalCount: number;
+  bookingNumber: string | null;
+  roomNumber: string | null;
+  bookingHeader: string | null;
+  priceRows: AuditPriceRow[];
+  loginGroups: AuditLoginGroup[];
+  totalLogins: number;
+  decisions: AuditDecisionRow[];
+  decisionFilter: 'approved' | 'rejected' | 'all';
+  notFound: string | null;
+}
+
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
-export interface MoneyRich {  kind: 'money';
-  section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
+export interface MoneyRich {  kind: 'money';  section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
   periodLabel: string;
   baseCurrency: string;
   totalRevenue: number | null;
