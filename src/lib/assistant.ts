@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -957,6 +957,202 @@ export interface FxRich {
   /** Front-desk drawer note for an exchange quote (sufficiency / missing container). */
   drawerNote: string;
   unknown: boolean;
+}
+
+/** Pending-approvals triage (wave-3 item 2) — read-only. Mirrors the
+ * server-side ApprRich in approvalsTriageAssistantService.ts exactly
+ * (same field names). */
+export interface ApprRow {
+  requestNumber: string;
+  operationType: string;
+  typeLabel: string;
+  amount: number;
+  currency: string;
+  /** Amount converted to the base currency at the stored rate, or null when the currency has no stored rate. */
+  amountBase: number | null;
+  requesterName: string;
+  requestedAt: string;
+  ageDays: number;
+  /** Pre-formatted age label («منذ يوم واحد» / «منذ 7 أيام»). */
+  ageLabel: string;
+  bookingNumber: string | null;
+  guestName: string | null;
+  paymentMethod: string | null;
+  /** Display method key (CASH / INSTAPAY / …) or null. */
+  methodDisplay: string | null;
+  flags: Array<'old' | 'blocks_checkout' | 'largest'>;
+  blocksCheckout: boolean;
+  checkoutDate: string | null;
+  tier2Days: number;
+}
+
+export interface ApprRequesterGroup {
+  requesterName: string;
+  count: number;
+  /** Per-currency subtotals (exact, no conversion). */
+  totalsByCurrency: Array<{ currency: string; amount: number }>;
+  /** Total converted to base, or null when any row lacks a stored rate. */
+  totalBase: number | null;
+  oldestAgeDays: number;
+  oldestRequestNumber: string;
+}
+
+export interface ApprBuffetOrder {
+  orderNumber: string;
+  guestName: string;
+  roomNumber?: string;
+  items: Array<{ name: string; qty: number; unitPrice: number; total: number }>;
+  orderTotal: number;
+}
+
+/** Salary-safe detail: a PAYROLL_RUN shows run number, period,
+ * employee COUNT and run total only — never per-employee salary lines. */
+export interface ApprDetail {
+  requestNumber: string;
+  operationType: string;
+  typeLabel: string;
+  kind: string;
+  amount: number;
+  currency: string;
+  paymentMethod: string | null;
+  methodDisplay: string | null;
+  cashBoxName: string | null;
+  status: string;
+  statusAr: string;
+  reason: string;
+  requesterName: string;
+  requestedAt: string;
+  ageDays: number;
+  ageLabel: string;
+  booking?: {
+    number: string;
+    guestName: string;
+    roomNumber?: string;
+    checkIn?: string;
+    checkOut?: string;
+    total: number;
+    approvedPaid: number;
+    pending: number;
+    due: number;
+  };
+  payment?: {
+    number: string;
+    method: string;
+    methodDisplay: string;
+    containerName?: string;
+    currency: string;
+    amount: number;
+    fxRate?: number;
+    fxSource?: string;
+    fxAt?: string;
+    reference?: string;
+    direction: string;
+  };
+  buffet?: {
+    collectionNumber: string;
+    orders: ApprBuffetOrder[];
+    ordersTotal: number;
+    ordersCount: number;
+  };
+  expense?: { category: string; payee: string; recordedBy: string };
+  exchange?: {
+    direction: string;
+    fromAmount: number;
+    fromCurrency: string;
+    toAmount: number;
+    toCurrency: string;
+    rate: number;
+    rateSource?: string;
+    rateAt?: string;
+    voucherNumber: string;
+  };
+  advance?: {
+    employeeName: string;
+    amount: number;
+    installments: number;
+    remaining: number;
+    voucherNumber: string;
+  };
+  payroll?: { runNumber: string; period: string; employeeCount: number; totalNet: number };
+  profitDistribution?: {
+    distributionNumber: string;
+    periodName: string;
+    totalProfit: number;
+    totalDistributed: number;
+    lines: Array<{ partnerName: string; sharePercent: number; amount: number; withdrawn: number; remaining: number }>;
+  };
+  partnerWithdrawal?: {
+    withdrawalNumber: string;
+    partnerName: string;
+    amount: number;
+    currency: string;
+    containerName?: string;
+    status: string;
+    notes?: string;
+  };
+  shift?: {
+    shiftName: string;
+    lines: Array<{ method: string; expected: number; counted: number; difference: number }>;
+    totalExpected: number;
+    totalCounted: number;
+    totalDifference: number;
+  };
+  discount?: {
+    bookingNumber?: string;
+    guestName?: string;
+    original?: number;
+    discount: number;
+    final?: number;
+  };
+  rateChange?: {
+    bookingNumber?: string;
+    guestName?: string;
+    roomNumber: string;
+    baseNightlyRate: number;
+    oldNightlyRate: number;
+    requestedNightlyRate: number;
+    nightlyDifference: number;
+    nights: number;
+    halfDayOld: number;
+    halfDayNew: number;
+    halfDayImpact: number;
+    totalImpact: number;
+    currency: string;
+    reason: string;
+  };
+  cancelFee?: { bookingNumber?: string; guestName?: string; fee: number };
+  journal?: {
+    lines: Array<{ accountCode: string; accountName: string; debit: number; credit: number }>;
+  };
+  decisions: Array<{ level: number; decision: string; reason: string; deciderName: string; decidedAt: string }>;
+  lastCorrection?: {
+    fromMethod: string;
+    toMethod: string;
+    correctedByName: string;
+    correctedAt: string;
+    reason?: string;
+  };
+  unresolvedNote?: string;
+}
+
+export interface ApprRich {
+  kind: 'appr';
+  section: 'list' | 'urgent' | 'by_requester' | 'detail';
+  baseCurrency: string;
+  /** 'all' = manager sees every pending request; 'own' = employee sees only their own. */
+  scope: 'all' | 'own';
+  tier1Days: number;
+  tier2Days: number;
+  rows: ApprRow[];
+  totalCount: number;
+  /** Sum of amounts converted to base at stored rates, or null when any row lacks a stored rate. */
+  totalBase: number | null;
+  totalsByCurrency: Array<{ currency: string; amount: number }>;
+  groups: ApprRequesterGroup[];
+  urgent: ApprRow | null;
+  urgentReason: string;
+  detail: ApprDetail | null;
+  notFoundNumber: string | null;
 }
 
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
