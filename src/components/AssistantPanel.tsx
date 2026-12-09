@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -5009,6 +5009,185 @@ function DishCostingRichView({
   );
 }
 
+/** Month-over-month comparison (wave-3 item 18) — read-only: two months' figures + deltas, or a best/worst ranking. */
+function MonthComparisonRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: MonthComparisonRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  const fmtPct = (n: number) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  const fmtSigned = (n: number) => `${n > 0 ? '+' : ''}${fmt(n)}`;
+  const fmtSignedPct = (n: number) => `${n > 0 ? '+' : ''}${fmtPct(n)}`;
+  const fmtSignedPoints = (n: number) =>
+    `${n > 0 ? '+' : ''}${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const rankValue = (f: MonthComparisonFigures) => {
+    switch (rich.metric) {
+      case 'occupancy':
+        return fmtPct(f.occupancyPct);
+      case 'expenses':
+        return fmt(f.expense);
+      case 'profit':
+        return fmt(f.netIncome);
+      case 'collections':
+        return fmt(f.collections);
+      case 'buffet':
+        return fmt(f.buffetSales);
+      default:
+        return fmt(f.revenue);
+    }
+  };
+  const metricLabel =
+    rich.metric === 'occupancy'
+      ? 'الإشغال'
+      : rich.metric === 'expenses'
+        ? 'المصروفات'
+        : rich.metric === 'profit'
+          ? 'صافي الربح'
+          : rich.metric === 'collections'
+            ? 'التحصيلات'
+            : rich.metric === 'buffet'
+              ? 'مبيعات البوفيه'
+              : 'الإيرادات';
+  const sectionTitle =
+    rich.section === 'compare'
+      ? `مقارنة ${rich.a?.label || ''} مع ${rich.b?.label || ''}`
+      : rich.section === 'best'
+        ? `أحسن شهر ${rich.rangeLabel || ''} — ${metricLabel}`
+        : `أسوأ شهر ${rich.rangeLabel || ''} — ${metricLabel}`;
+  const deltaRow = (d: (typeof rich.deltas)[number], i: number) => {
+    const bothHaveData = Boolean(rich.a?.hasData && rich.b?.hasData);
+    if (d.points) {
+      const other = !rich.a?.hasData ? rich.b : rich.a;
+      const missing = !rich.a?.hasData ? rich.a : rich.b;
+      return (
+        <div key={`${d.key}-${i}`} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-bold">{d.labelAr}</span>
+            {bothHaveData && rich.a && rich.b ? (
+              <span>
+                {rich.a.label} <span className="font-extrabold">{fmtPct(rich.a.occupancyPct)}</span> ({rich.a.roomNights} ليلة) — {rich.b.label}{' '}
+                <span className="font-extrabold">{fmtPct(rich.b.occupancyPct)}</span> ({rich.b.roomNights} ليلة) — الفرق{' '}
+                <span className="font-extrabold">{fmtSignedPoints(d.delta)} نقطة مئوية</span>
+              </span>
+            ) : (
+              <span>
+                {other && <span>{other.label} <span className="font-extrabold">{fmtPct(other.occupancyPct)}</span> ({other.roomNights} ليلة) — </span>}
+                {missing && <span className="text-slate-500 dark:text-slate-400">{missing.label}: مفيش بيانات</span>}
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div key={`${d.key}-${i}`} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="font-bold">{d.labelAr}</span>
+          {bothHaveData && rich.a && rich.b ? (
+            <span>
+              {rich.a.label} <span className="font-extrabold">{fmt(d.a)}</span> — {rich.b.label} <span className="font-extrabold">{fmt(d.b)}</span> — الفرق{' '}
+              <span className="font-extrabold">{fmtSigned(d.delta)}</span>{' '}
+              {d.pct !== null ? <span>({fmtSignedPct(d.pct)})</span> : d.pctNote ? <span className="text-slate-500 dark:text-slate-400">({d.pctNote})</span> : null}
+            </span>
+          ) : (
+            <span>
+              {rich.a?.hasData && <span>{rich.a.label} <span className="font-extrabold">{fmt(d.a)}</span> — </span>}
+              {rich.b?.hasData && <span>{rich.b.label} <span className="font-extrabold">{fmt(d.b)}</span> — </span>}
+              {!rich.a?.hasData && rich.a && <span className="text-slate-500 dark:text-slate-400">{rich.a.label}: مفيش بيانات</span>}
+              {!rich.b?.hasData && rich.b && <span className="text-slate-500 dark:text-slate-400">{rich.b.label}: مفيش بيانات</span>}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+        </div>
+
+        {rich.section === 'compare' && rich.a && rich.b && (
+          <div>
+            {!rich.a.hasData && !rich.b.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن {rich.a.label} ولا عن {rich.b.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه في الشهرين.
+              </div>
+            )}
+            {!rich.a.hasData && rich.b.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن {rich.a.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه.
+              </div>
+            )}
+            {rich.a.hasData && !rich.b.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن {rich.b.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه.
+              </div>
+            )}
+            {rich.deltas.map((d, i) => deltaRow(d, i))}
+          </div>
+        )}
+
+        {(rich.section === 'best' || rich.section === 'worst') && (
+          <div>
+            {rich.ranked.length > 0 ? (
+              <div>
+                {rich.ranked.map((f, i) => (
+                  <div key={f.month} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+                    <span className="font-bold">{i + 1}. {f.label}</span>
+                    <span> — {rankValue(f)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن أي شهر {rich.rangeLabel || ''} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه.
+              </div>
+            )}
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {rich.notes.map((n, i) => (
+              <div key={i}>{n}</div>
+            ))}
+          </div>
+        )}
+        {rich.unconvertedCurrencies.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-amber-50 dark:bg-amber-900/20 text-[11px] text-amber-700 dark:text-amber-300">
+            حركة بعملة {rich.unconvertedCurrencies.join('، ')} بلا سعر تحويل محفوظ — ما دخلتش في الإجمالي، وما حوّلناش 1:1.
+          </div>
+        )}
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          قراءة فقط من نفس مصادر صفحة التقارير والأستاذ العام — المساعد ما بينشرش ولا بيعتمد ولا بيحرّك مالًا.
+        </div>
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('reports');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة التقارير
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -5343,6 +5522,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'shift_recon' && <ShiftReconRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'purchasing' && <PurchasingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'dish_costing' && <DishCostingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'month_comparison' && <MonthComparisonRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
