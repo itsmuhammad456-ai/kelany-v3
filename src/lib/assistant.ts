@@ -1559,6 +1559,64 @@ export interface PrepRich {
   notes: string[];
 }
 
+/** Guest birthdays (wave-3 item 8) — READ-ONLY. Privacy is
+ * structural: the payload carries day + month ONLY
+ * (`birthdayLabel` like '14 مايو', `monthDay` 'MM-DD') — the
+ * birth year is never sent to the client, so no UI code can
+ * display it. No national ID number anywhere in this payload. */
+export interface BirthdayRow {
+  guestId: number;
+  guestName: string;
+  roomNumber: string;
+  roomTypeNameAr: string;
+  checkIn: string;
+  checkOut: string;
+  /** Day + month only, e.g. '14 مايو'. */
+  birthdayLabel: string;
+  /** 'MM-DD' — ordering only, never rendered. */
+  monthDay: string;
+  /** Days from today to this occurrence (0 = today, -1 = yesterday). */
+  daysUntil: number;
+  whenLabel: string;
+}
+
+export interface BirthdayGuestDetail {
+  guestId: number;
+  guestName: string;
+  /** '' when the guest has no current/upcoming stay. */
+  roomNumber: string;
+  roomTypeNameAr: string;
+  checkIn: string;
+  checkOut: string;
+  stayStatus: string;
+  hasDob: boolean;
+  /** Day + month only, e.g. '14 مايو' — '' when no DOB on file. */
+  birthdayLabel: string;
+  /** 'MM-DD' or ''. */
+  monthDay: string;
+  /** Days to the NEXT occurrence (0 = today); null when no DOB. */
+  daysUntil: number | null;
+  whenLabel: string;
+}
+
+export interface BirthdayRich {
+  kind: 'birthday';
+  section: 'today' | 'yesterday' | 'week' | 'guest';
+  /** Today (property date, ISO) — the reference date, not a birth date. */
+  date: string;
+  dateLabel: string;
+  /** Week window labels, day + month only (e.g. '9 ديسمبر'). */
+  weekStartLabel: string;
+  weekEndLabel: string;
+  guest: BirthdayGuestDetail | null;
+  birthdays: BirthdayRow[];
+  total: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
 export interface MoneyRich {  kind: 'money';  section: 'pnl_detail' | 'cash_flow' | 'top_expense' | 'payables' | 'profit_distribution';
   periodLabel: string;
