@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -690,6 +690,45 @@ export interface WhatsAppRich {
   birthdayToday: boolean;
   birthdayDate: string;
   ownOnly: boolean;
+}
+
+/** One forecasting answer (wave-2 item 3): occupancy forecast, empty nights, peak demand, offer suggestion — estimate + suggestion only, never applied. */
+export interface ForecastRich {
+  kind: 'forecast';
+  section: 'occupancy' | 'empty_nights' | 'peak' | 'offer';
+  startDate: string;
+  endDate: string;
+  baseCurrency: string;
+  totalRooms: number;
+  nights: Array<{
+    date: string;
+    dateLabel: string;
+    weekdayAr: string;
+    totalRooms: number;
+    bookedRooms: number;
+    bookedPct: number;
+    histAvgPct: number | null;
+    histSamples: number;
+    forecastPct: number;
+    freeRooms: number;
+    level: 'empty' | 'normal' | 'peak';
+  }>;
+  avgForecastPct: number | null;
+  histAvailable: boolean;
+  offer: {
+    date: string;
+    dateLabel: string;
+    weekdayAr: string;
+    typeCode: string;
+    typeNameAr: string;
+    baseRate: number;
+    discountPct: number;
+    offerRate: number;
+    freeRooms: number;
+    forecastPct: number;
+    extraRoomRevenue: number;
+  } | null;
+  notes: string[];
 }
 
 /** One guest-folio answer (wave-2 item 2): folio explanation, why-due, free-upgrade suggestion, preferences — read-only. */
