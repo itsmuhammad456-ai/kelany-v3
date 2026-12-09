@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1229,6 +1229,90 @@ export interface AuditRich {
   decisions: AuditDecisionRow[];
   decisionFilter: 'approved' | 'rejected' | 'all';
   notFound: string | null;
+}
+
+/** Corporate balances (wave-3 item 4) — read-only. Mirrors the
+ * server-side CorpRich in corporateBalancesAssistantService.ts
+ * exactly (same field names). All money figures are in the hotel
+ * base currency; a booking in a currency with no stored rate keeps
+ * its folioTotal in its own currency with folioTotalBase null and
+ * is excluded from the base totals (never converted 1:1). */
+export interface CorpBookingRow {
+  bookingNumber: string;
+  guestName: string | null;
+  rooms: string[];
+  checkIn: string | null;
+  checkOut: string | null;
+  status: string;
+  currency: string;
+  folioTotal: number;
+  folioTotalBase: number | null;
+  chargedBase: number;
+  paidBase: number;
+  pendingBase: number;
+  creditSpendBase: number;
+  balanceDueBase: number | null;
+  guestDueBase: number | null;
+  awaitingGatewayBase: number;
+  fxUnknown: boolean;
+}
+
+export interface CorpCompanyRow {
+  id: number;
+  code: string;
+  name: string;
+  contactPerson: string | null;
+  creditLimit: number | null;
+  discountPercent: number | null;
+  bookingCount: number;
+  guestLinkedCount: number;
+  folioTotalBase: number;
+  chargedBase: number;
+  paidBase: number;
+  pendingBase: number;
+  balanceDueBase: number;
+  guestDueBase: number;
+  creditUsagePct: number | null;
+  overLimit: boolean;
+  fxUnknownCurrencies: string[];
+  bookings: CorpBookingRow[];
+}
+
+export interface CorpPaidRow {
+  paymentNumber: string;
+  bookingNumber: string;
+  method: string;
+  methodLabel: string;
+  amountBase: number;
+  currency: string;
+  originalAmount: number;
+  date: string;
+  kind: 'paid' | 'charged' | 'refund' | 'pending';
+}
+
+export interface CorpRich {
+  kind: 'corp';
+  section: 'balance' | 'all' | 'paid';
+  baseCurrency: string;
+  company: CorpCompanyRow | null;
+  companies: CorpCompanyRow[];
+  totalFolioBase: number | null;
+  totalBalanceDueBase: number | null;
+  totalPaidBase: number | null;
+  totalPendingBase: number | null;
+  paidTotalBase: number | null;
+  chargedTotalBase: number | null;
+  refundTotalBase: number | null;
+  pendingTotalBase: number | null;
+  periodLabel: string;
+  periodStart: string;
+  periodEnd: string;
+  paidRows: CorpPaidRow[];
+  notFound: string | null;
+  candidates: Array<{ id: number; code: string; name: string }>;
+  knownCompanies: Array<{ id: number; code: string; name: string }>;
+  fxUnknownCurrencies: string[];
+  notes: string[];
 }
 
 /** Price suggestion (wave-1 item 10) — suggestion ONLY, the assistant never changes a price. */
