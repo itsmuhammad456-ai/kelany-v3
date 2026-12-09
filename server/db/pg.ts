@@ -1,0 +1,268 @@
+import { Pool, types } from 'pg';
+import type { PoolClient } from 'pg';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+types.setTypeParser(1700, (v) => parseFloat(v)); // numeric -> number
+types.setTypeParser(20, (v) => parseInt(v, 10)); // int8 -> number
+types.setTypeParser(1114, (v) => v); // timestamp -> ISO string
+types.setTypeParser(1184, (v) => v); // timestamptz -> ISO string
+types.setTypeParser(1082, (v) => v); // date -> 'YYYY-MM-DD' string
+types.setTypeParser(114, (v) => v); // json -> raw text
+types.setTypeParser(3802, (v) => v); // jsonb -> raw text
+
+export interface RunResult {
+  changes: number;
+  lastInsertRowid?: number;
+}
+
+export interface PreparedStatement {
+  get(...params: unknown[]): Promise<any | undefined>;
+  all(...params: unknown[]): Promise<any[]>;
+  run(...params: unknown[]): Promise<RunResult>;
+}
+
+export interface PgAdapter {
+  prepare(sql: string): PreparedStatement;
+  exec(sql: string): Promise<void>;
+}
+
+interface TxContext {
+  client: PoolClient;
+  depth: number;
+}
+
+const txStore = new AsyncLocalStorage<TxContext>();
+
+let pool: Pool | null = null;
+
+function getPool(): Pool {
+  if (pool) return pool;
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error(
+      'DATABASE_URL is not set — set it to the Postgres connection string (e.g. postgresql://postgres@127.0.0.1:5432/kelany) before using the database.'
+    );
+  }
+  pool = new Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
+  });
+  return pool;
+}
+
+function getExecutor(): Pool | PoolClient {
+  return txStore.getStore()?.client ?? getPool();
+}
+
+/**
+ * Translate SQLite-style `?` placeholders to Postgres `$1..$n`.
+ * The scanner understands SQL text so a `?` inside a single-quoted
+ * string, a double-quoted identifier, a `--` / `/* ... *\/` comment,
+ * or a dollar-quoted body (`$$...$$`, `$tag$...$tag$`) is left alone.
+ */
+export function translatePlaceholders(sql: string): string {
+  let out = '';
+  let n = 0;
+  let i = 0;
+  const len = sql.length;
+
+  const isIdentChar = (ch: string): boolean =>
+    (ch >= 'a' && ch <= 'z') ||
+    (ch >= 'A' && ch <= 'Z') ||
+    (ch >= '0' && ch <= '9') ||
+    ch === '_' ||
+    ch === '$';
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    // -- line comment (to end of line, newline kept)
+    if (ch === '-' && next === '-') {
+      const end = sql.indexOf('\n', i);
+      const stop = end === -1 ? len : end;
+      out += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+
+    // /* block comment */
+    if (ch === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      const stop = end === -1 ? len : end + 2;
+      out += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+
+    // Dollar-quoted string: $tag$ ... $tag$ (tag may be empty)
+    if (ch === '$') {
+      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sql.slice(i));
+      if (m) {
+        const delim = m[0];
+        const end = sql.indexOf(delim, i + delim.length);
+        const stop = end === -1 ? len : end + delim.length;
+        out += sql.slice(i, stop);
+        i = stop;
+        continue;
+      }
+    }
+
+    // Single-quoted string '...' ('' is an escaped quote; E'...' uses backslash escapes)
+    if (ch === "'") {
+      const prev = i > 0 ? sql[i - 1] : '';
+      const prevPrev = i > 1 ? sql[i - 2] : '';
+      const isEscapeString =
+        (prev === 'E' || prev === 'e') && !isIdentChar(prevPrev);
+      let j = i + 1;
+      while (j < len) {
+        const c = sql[j];
+        if (isEscapeString && c === '\\') {
+          j += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (sql[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Double-quoted identifier "..." ("" is an escaped quote)
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (sql[j] === '"') {
+          if (sql[j + 1] === '"') {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    if (ch === '?') {
+      n += 1;
+      out += `$${n}`;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+const INSERT_RE = /^\s*INSERT\b/i;
+const RETURNING_RE = /\bRETURNING\b/i;
+const ON_CONFLICT_DO_NOTHING_RE = /\bON\s+CONFLICT\b[^;]*\bDO\s+NOTHING\b/i;
+
+function prepareStatement(sql: string): PreparedStatement {
+  const pgSql = translatePlaceholders(sql);
+  const isInsert = INSERT_RE.test(sql);
+  const needsReturningId =
+    isInsert && !RETURNING_RE.test(sql) && !ON_CONFLICT_DO_NOTHING_RE.test(sql);
+  const runSql = needsReturningId ? `${pgSql} RETURNING id` : pgSql;
+
+  return {
+    async get(...params: unknown[]): Promise<any | undefined> {
+      const res = await getExecutor().query(pgSql, [...params]);
+      return res.rows[0] ?? undefined;
+    },
+    async all(...params: unknown[]): Promise<any[]> {
+      const res = await getExecutor().query(pgSql, [...params]);
+      return res.rows;
+    },
+    async run(...params: unknown[]): Promise<RunResult> {
+      const res = await getExecutor().query(runSql, [...params]);
+      const changes = res.rowCount ?? 0;
+      if (isInsert) {
+        const row = res.rows?.[0];
+        const lastInsertRowid =
+          row && typeof row.id === 'number' ? row.id : undefined;
+        return lastInsertRowid === undefined
+          ? { changes }
+          : { changes, lastInsertRowid };
+      }
+      return { changes };
+    },
+  };
+}
+
+export function getDb(): PgAdapter {
+  // Force pool creation (and the DATABASE_URL check) up front.
+  getPool();
+  return {
+    prepare: prepareStatement,
+    exec: async (sql: string): Promise<void> => {
+      await getPool().query(sql);
+    },
+  };
+}
+
+export async function withTransaction<T>(
+  db: unknown,
+  fn: () => Promise<T>
+): Promise<T> {
+  void db; // signature kept for call-site compatibility; the client comes from AsyncLocalStorage
+  const existing = txStore.getStore();
+  if (existing) {
+    const depth = existing.depth + 1;
+    const savepoint = `sp_${depth}`;
+    await existing.client.query(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = await txStore.run(
+        { client: existing.client, depth },
+        fn
+      );
+      await existing.client.query(`RELEASE SAVEPOINT ${savepoint}`);
+      return result;
+    } catch (err) {
+      await existing.client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      throw err;
+    }
+  }
+
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const result = await txStore.run({ client, depth: 1 }, fn);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // already aborted; the original error is what matters
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function closePool(): Promise<void> {
+  if (pool) {
+    const p = pool;
+    pool = null;
+    await p.end();
+  }
+}

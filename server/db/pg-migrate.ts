@@ -1,0 +1,69 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getDb } from './pg.ts';
+
+const MIGRATIONS_DIR = fileURLToPath(
+  new URL('./migrations-pg/', import.meta.url)
+);
+
+interface PgMigrationFile {
+  file: string;
+  name: string;
+  ids: string[];
+}
+
+const FILES: PgMigrationFile[] = [
+  {
+    file: 'schema-a.sql',
+    name: 'schema-a.sql',
+    ids: Array.from({ length: 21 }, (_, i) => String(i + 1).padStart(3, '0')),
+  },
+  {
+    file: 'schema-b.sql',
+    name: 'schema-b.sql',
+    ids: Array.from({ length: 21 }, (_, i) => String(i + 22).padStart(3, '0')),
+  },
+  {
+    file: 'schema-c.sql',
+    name: 'schema-c.sql',
+    ids: Array.from({ length: 7 }, (_, i) => String(i + 43).padStart(3, '0')),
+  },
+];
+
+export async function runPgMigrations(): Promise<string[]> {
+  const db = getDb();
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at timestamptz NOT NULL DEFAULT now()
+    );
+  `);
+
+  const appliedRows = await db
+    .prepare('SELECT id FROM schema_migrations')
+    .all();
+  const appliedSet = new Set<string>(appliedRows.map((r: any) => r.id as string));
+
+  const newlyApplied: string[] = [];
+
+  for (const { file, name, ids } of FILES) {
+    const missing = ids.filter((id) => !appliedSet.has(id));
+    if (missing.length === 0) continue;
+
+    const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
+    await db.exec(sql);
+
+    for (const id of missing) {
+      await db
+        .prepare('INSERT INTO schema_migrations (id, name) VALUES (?, ?)')
+        .run(id, name);
+      appliedSet.add(id);
+      newlyApplied.push(id);
+    }
+  }
+
+  return newlyApplied;
+}
