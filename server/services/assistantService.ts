@@ -218,6 +218,16 @@ import {
   type CorpPeriod,
   type CorpRich
 } from './corporateBalancesAssistantService.ts';
+import {
+  canSeeShares,
+  detectShareIntent,
+  getSharePartnerAnswer,
+  getShareStatusAnswer,
+  getShareWithdrawalsAnswer,
+  type SharePeriod,
+  type ShareRich,
+  type ShareStatusFilter
+} from './partnerSharesAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -331,6 +341,9 @@ export type AssistantIntent =
   | 'corp_balance'
   | 'corp_all'
   | 'corp_paid'
+  | 'share_partner'
+  | 'share_status'
+  | 'share_withdrawals'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -346,7 +359,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -574,6 +587,14 @@ export interface DetectedIntent {
   corpQuery?: string;
   /** corp_paid only: which period the question means. */
   corpPeriod?: CorpPeriod;
+  /** Partner-share intents only: the partner name the question names. */
+  shareQuery?: string;
+  /** share_withdrawals / share_status only: which period the question means. */
+  sharePeriod?: SharePeriod;
+  /** share_status only: which distribution state the question means. */
+  shareStatusFilter?: ShareStatusFilter;
+  /** share_status only: a PD-YYYY-NNNN number the question names. */
+  shareDistributionNumber?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -613,6 +634,15 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // not a guest search. The 0c16 block below owns them.
   const corpDetected = detectCorpIntent(q, rawQuestion);
   const corpWord = corpDetected !== null;
+
+  // Partner-share questions (wave-3 item 5) — computed once, used
+  // as a guard in the 0c8 deeper-money profit-distribution branch,
+  // the 0c9 folio block and the 0c11 search block (same pattern as
+  // corpWord): «نصيب الشريك الأول كام؟» is a partner question, not
+  // a folio explanation, and «دوّر على الشريك الأول» is a partner
+  // question, not a guest search. The 0c17 block below owns them.
+  const shareDetected = detectShareIntent(q, rawQuestion);
+  const shareWord = shareDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -822,10 +852,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     ) {
       return { intent: 'hk_late_rooms' };
     }
-    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام».
+    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام». A
+    // partner-share question («توزيع الأرباح الشهر ده عامل
+    // إزاي؟») also carries «توزيع» + «عامل» (an HK word here) —
+    // the shareWord guard keeps it out of here (0c17 owns it).
     if (
       has('ينظف', 'ينضف', 'بينظف', 'بينضف') ||
-      (has('توزيع', 'توزيعه') && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
+      (has('توزيع', 'توزيعه') && !shareWord && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
       (has('بيشتغل', 'يشتغل', 'بيشتغلوا') && hkWord)
     ) {
       return { intent: 'hk_assignment' };
@@ -1009,20 +1042,20 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // through to 0c11 search_booking instead of failing to find a
     // guest named «رقم inv».
     const invMatch9 = rawQuestion.match(/INV-\d{4}-\d{4}/i);
-    if (upgradeWord && !invMatch9 && !reviewReplyWord && !corpWord) {
+    if (upgradeWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord) {
       return { intent: 'folio_upgrade', ...folioTarget };
     }
     // A bare guest name also counts as a target («إيه تفضيلات خالد
     // منصور السيد؟» / «ليه خالد عليه كذا؟» have no «ضيف» word):
     // extractGuestName already strips the folio verbs.
     const namedTarget = target || folioTarget.guestQuery;
-    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord && !corpWord) {
+    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord) {
       return { intent: 'folio_preferences', ...folioTarget };
     }
-    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord && !corpWord) {
+    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord) {
       return { intent: 'folio_why_due', ...folioTarget };
     }
-    if (!invMatch9 && !reviewReplyWord && !corpWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
+    if (!invMatch9 && !reviewReplyWord && !corpWord && !shareWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
       return { intent: 'folio_explain', ...folioTarget };
     }
   }
@@ -1081,8 +1114,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // المفتوحة في البوفيه». (A BK number + «متحصلة» already hit
     // channel_collection in 0c5.) A company question («الفواتير
     // المفتوحة لشركة النيل في البوفيه؟») is a corporate question
-    // (0c16 owns it) — the corpWord guard keeps it out of here.
-    if ((fbWord || invoiceWord) && openWord && !corpWord) {
+    // (0c16 owns it) — the corpWord guard keeps it out of here. A
+    // partner question («الشريك الأول في البوفيه عليه كام؟») is a
+    // partner question (0c17 owns it) — the shareWord guard keeps
+    // it out of here.
+    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord) {
       return { intent: 'fb_open_invoices' };
     }
     // Low stock — buffet word or stock word + a low word. The only
@@ -1093,8 +1129,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
     // Today's sales — «مبيعات البوفيه النهاردة كام؟». A company
     // question («شركة النيل في البوفيه عليها كام؟») is a corporate
-    // question (0c16 owns it) — the corpWord guard keeps it out.
-    if (fbWord && salesWord && !corpWord) {
+    // question (0c16 owns it) — the corpWord guard keeps it out. A
+    // partner question («الشريك الأول في البوفيه عليه كام؟») is a
+    // partner question (0c17 owns it) — the shareWord guard keeps
+    // it out.
+    if (fbWord && salesWord && !corpWord && !shareWord) {
       return { intent: 'fb_sales_today' };
     }
   }
@@ -1184,8 +1223,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         : todayWord
           ? 'today'
           : 'month';
-      // Profit distribution — «توزيعات الأرباح وصلت لفين؟».
-      if (distWord && profitWord) {
+      // Profit distribution — «توزيعات الأرباح وصلت لفين؟». A
+      // partner-share question («توزيع الأرباح الشهر ده عامل
+      // إزاي؟») is owned by 0c17 — the shareWord guard keeps it
+      // out of here.
+      if (distWord && profitWord && !shareWord) {
         return { intent: 'money_profit_distribution' };
       }
       // Supplier payables — «علينا كام للموردين؟».
@@ -1347,7 +1389,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // never search.
     const searchVerb =
       /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
-    if (searchVerb && !corpWord) {
+    if (searchVerb && !corpWord && !shareWord) {
       const name = extractGuestName(rawQuestion, SEARCH_STOP_WORDS);
       if (name) {
         return { intent: 'search_guest', searchQuery: name };
@@ -1554,6 +1596,38 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
   }
 
+  // 0c17. Partner profit shares (wave-3 item 5) — READ-ONLY answers
+  // from the same live sources as the Profit Distribution page
+  // (partners + distributions + withdrawals + the 2305 ledger).
+  // AFTER corporate (0c16) and BEFORE availability (0d). The
+  // detection was already computed up top as `shareDetected` (it
+  // also guards the 0c8 deeper-money profit-distribution branch,
+  // the 0c9 folio block and the 0c11 search block, so «نصيب الشريك
+  // الأول كام؟» never becomes a folio explanation and «دوّر على
+  // الشريك الأول» never becomes a guest search). The deeper-money
+  // «توزيعات الأرباح وصلت لفين؟» is deliberately NOT caught here
+  // and stays `money_profit_distribution`.
+  // - «نصيب الشريك الأول كام؟» → share_partner
+  // - «توزيع الأرباح الشهر ده عامل إزاي؟» → share_status (the
+  //   period word routes the question; the answer always shows the
+  //   latest distributions with their periods named. «إيه
+  //   التوزيعات المعلقة؟» → pending only; a PD-… number → that
+  //   distribution)
+  // - «الشريك الأول سحب كام الشهر ده؟» → share_withdrawals (this
+  //   month; «الشهر اللي فات» → last month, «النهاردة» → today,
+  //   no period → all time)
+  {
+    if (shareDetected) {
+      return {
+        intent: shareDetected.intent,
+        shareQuery: shareDetected.query,
+        sharePeriod: shareDetected.period,
+        shareStatusFilter: shareDetected.statusFilter,
+        shareDistributionNumber: shareDetected.distributionNumber
+      };
+    }
+  }
+
   // 0d. Availability / group fit — before arrivals/occupancy (rules
   // 18–19): «هل فيه غرف فاضية يوم 20؟» and «جروب 50 فرد يوم 20 متاح؟»
   // are availability questions, not occupancy. Money-action
@@ -1716,8 +1790,10 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     return { intent: 'collected_today' };
   }
 
-  // 12. Pending.
-  if (has('معلق', 'المعلق', 'معلقه')) {
+  // 12. Pending. A partner-share question about pending
+  // distributions («إيه التوزيعات المعلقة؟») is owned by 0c17 —
+  // the shareWord guard keeps it out of here.
+  if (has('معلق', 'المعلق', 'معلقه') && !shareWord) {
     return { intent: 'pending' };
   }
 
@@ -3783,6 +3859,37 @@ export function answerQuestion(
         const r = getCorpBalanceAnswer(db, user, detected.corpQuery);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'share_partner':
+      case 'share_status':
+      case 'share_withdrawals': {
+        // Partner profit shares (wave-3 item 5) — READ-ONLY.
+        // Gate `profit_distribution.manage` — the same gate as the
+        // Profit Distribution page; anyone without it gets the
+        // standard refusal with NO figures. The assistant never
+        // distributes, approves, withdraws or moves money; a pending
+        // distribution has posted nothing and a pending withdrawal
+        // is a reservation only — both are shown separately and
+        // never counted as withdrawn.
+        if (!canSeeShares(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'share_status') {
+          const r = getShareStatusAnswer(
+            db,
+            user,
+            detected.sharePeriod ?? 'all',
+            detected.shareStatusFilter ?? 'all',
+            detected.shareDistributionNumber
+          );
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'share_withdrawals') {
+          const r = getShareWithdrawalsAnswer(db, user, detected.shareQuery, detected.sharePeriod ?? 'all');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getSharePartnerAnswer(db, user, detected.shareQuery);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -4458,7 +4565,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
