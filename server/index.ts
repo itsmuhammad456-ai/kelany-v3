@@ -2,7 +2,8 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { initDatabase, runMigrations } from './db/connection.ts';
+import { initDatabase, getDb, runMigrations } from './db/connection.ts';
+import { startMorningBriefingScheduler } from './services/proactiveBriefingService.ts';
 import { ALL_MIGRATIONS } from './db/migrations/index.ts';
 import { seedDatabase } from './db/seed.ts';
 import { setupWebSocket } from './ws.ts';
@@ -103,6 +104,10 @@ if (isMainModule) {
   setupWebSocket(server);
   server.listen(port, () => {
     console.log(`[Kelany HMS] Server running on http://localhost:${port} (version ${APP_VERSION})`);
+    // Proactive morning briefing (wave 2, item 7): 08:00 bell-only
+    // delivery. Started ONLY here (main module) — createApp() never
+    // starts it, so tests importing the app stay deterministic.
+    startMorningBriefingScheduler(getDb());
     // OCR fingerprint at startup: proves which build is running AND
     // whether the bundled language packs are present and intact — the
     // two facts needed when a scan reads 0% on some machine.
