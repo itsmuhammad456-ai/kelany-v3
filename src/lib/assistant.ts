@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1862,6 +1862,60 @@ export interface TourRich {
   upcomingDates: TourUpcomingDate[];
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/** Open work orders (wave-3 item 13) — read-only triage: the open list oldest-first, the oldest order, per-room orders, one ticket by number. */
+export interface WorkOrderRow {
+  id: number;
+  ticketNumber: string;
+  roomNumber: string;
+  locationText: string;
+  category: string;
+  categoryLabel: string;
+  priority: string;
+  priorityLabel: string;
+  title: string;
+  description: string;
+  assignedName: string;
+  reportedByName: string;
+  stopSale: boolean;
+  isPreventive: boolean;
+  scheduledDate: string;
+  scheduledLabel: string;
+  partsCost: number;
+  laborCost: number;
+  totalCost: number;
+  status: 'OPEN' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+  statusLabel: string;
+  createdDate: string;
+  createdLabel: string;
+  ageDays: number;
+  ageLabel: string;
+  overdue: boolean;
+  completedDate: string;
+  completedLabel: string;
+}
+
+export interface WorkOrderRich {
+  kind: 'workorder';
+  section: 'open' | 'oldest' | 'room' | 'ticket';
+  date: string;
+  dateLabel: string;
+  baseCurrency: string;
+  ticket: WorkOrderRow | null;
+  tickets: WorkOrderRow[];
+  roomNumber: string;
+  bookingNumber: string;
+  openCount: number;
+  inProgressCount: number;
+  urgentCount: number;
+  stopSaleCount: number;
+  overdueCount: number;
+  totalOpen: number;
+  totalCost: number;
+  filterLabel: string | null;
+  notFound: string | null;
   notes: string[];
 }
 
