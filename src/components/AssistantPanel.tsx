@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -4012,6 +4012,12 @@ const LAUNDRY_STATUS_LABEL: Record<string, string> = {
   CANCELLED: 'ملغي'
 };
 
+const TOUR_STATUS_LABEL: Record<string, string> = {
+  CONFIRMED: 'مؤكدة',
+  COMPLETED: 'تمت',
+  CANCELLED: 'ملغاة'
+};
+
 function LaundryRichView({
   rich,
   onNavigate,
@@ -4158,6 +4164,167 @@ function LaundryRichView({
       )}
       <div className="text-[11px] text-slate-400 dark:text-slate-500">
         قراءة فقط — تغيير مرحلة الطلب يتم من صفحة اللاندري؛ المبلغ المعروض هو إجمالي الطلب كما في الصفحة.
+      </div>
+    </div>
+  );
+}
+
+function TourRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: TourRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmtMoney = (n: number) =>
+    Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sectionTitle =
+    rich.section === 'day'
+      ? `جولات يوم ${rich.dateLabel} (${rich.totalTours} جولة — ${rich.totalPax} فرد)`
+      : rich.section === 'prices'
+        ? `أسعار الرحلات (${rich.tours.length})`
+        : rich.section === 'booking' && rich.booking
+          ? `حجز الجولة ${rich.booking.bookingNumber} — ${rich.booking.tourNameAr}`
+          : rich.tour
+            ? `${rich.tour.nameAr} — ${rich.tour.dateLabel} (${rich.tour.pax} فرد)`
+            : 'قائمة الجولة';
+  const bookingRow = (b: TourBookingRow) => (
+    <tr key={b.id} className="border-t border-slate-100 dark:border-slate-700/60">
+      <td className="px-2 py-1.5">
+        <span className="font-bold">{b.bookingNumber}</span>
+        <span className="text-slate-500 dark:text-slate-400">
+          {' — '}
+          {b.guestNameAr || b.customerName || 'بلا اسم مسجل'}
+          {b.roomNumber ? ` — غرفة ${b.roomNumber}` : ''}
+          {' — '}
+          {TOUR_STATUS_LABEL[b.status] || b.status}
+        </span>
+        <span className="block text-slate-600 dark:text-slate-300">
+          {b.adults} بالغ + {b.children} طفل = {b.pax} فرد
+          {b.participants.length > 0 ? ` — المشاركون: ${b.participants.join('، ')}` : ''}
+          {' — '}
+          {fmtMoney(b.totalAmount)} {rich.baseCurrency} ({b.billingLabel})
+        </span>
+        {b.creditPending > 0 && (
+          <span className="block text-amber-700 dark:text-amber-300">
+            معلّق — رصيد ضيف {fmtMoney(b.creditPending)} {rich.baseCurrency} بانتظار اعتماد المدير، مش مدفوع.
+          </span>
+        )}
+      </td>
+    </tr>
+  );
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+          {sectionTitle}
+        </div>
+
+        {rich.notFound && rich.notFound !== 'no-name' && !rich.notFound.startsWith('TUR-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            {rich.section === 'prices'
+              ? `مفيش جولة بالاسم «${rich.notFound}» — دي قائمة الرحلات الحالية.`
+              : `مفيش جولة بالاسم «${rich.notFound}» في النظام.`}
+            {rich.candidates.length > 0 && (
+              <span className="block font-normal text-slate-600 dark:text-slate-300">
+                تقصد: {rich.candidates.map((c) => c.name).join('، ')}؟
+              </span>
+            )}
+          </div>
+        )}
+        {rich.notFound && rich.notFound.startsWith('TUR-') && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+            مفيش حجز جولة بالرقم {rich.notFound} في النظام.
+          </div>
+        )}
+        {rich.notFound === 'no-name' && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300">
+            أنهِي جولة؟ قولي اسمها — مثال: «جولة الأهرامات فيها كام؟».
+          </div>
+        )}
+
+        {rich.section === 'prices' && rich.tours.length > 0 && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>
+              {rich.tours.map((t) => (
+                <tr key={t.tourId} className="border-t border-slate-100 dark:border-slate-700/60">
+                  <td className="px-2 py-1.5">
+                    <span className="font-bold">{t.nameAr}</span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {' — '}
+                      بالغ {fmtMoney(t.adultPrice)} {rich.baseCurrency} / طفل {fmtMoney(t.childPrice)} {rich.baseCurrency}
+                      {' — '}
+                      السعة {t.capacity}
+                      {t.guideName ? ` — المرشد: ${t.guideName}` : ''}
+                      {!t.isActive ? ' — موقوفة' : ''}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {rich.section === 'booking' && rich.booking && (
+          <table className="w-full text-[11px] leading-snug border-t border-slate-100 dark:border-slate-700/60">
+            <tbody>{bookingRow(rich.booking)}</tbody>
+          </table>
+        )}
+
+        {(rich.section === 'day' || rich.section === 'named') && rich.tours.length > 0 && (
+          <div>
+            {rich.tours.map((t) => (
+              <div key={`${t.tourId}-${t.date}`} className="border-t border-slate-100 dark:border-slate-700/60">
+                <div className="px-2 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                  {t.nameAr} — {t.dateLabel} — {t.pax} فرد في {t.totalBookings} حجز — السعة {t.capacity} — المتبقي {t.remainingSeats} مقعد
+                  {t.overbooked ? ' ⚠ فوق السعة!' : ''}
+                  {t.guideName ? ` — المرشد: ${t.guideName}` : ''}
+                  {t.transportInfo ? ` — المواصلات: ${t.transportInfo}` : ''}
+                </div>
+                {t.bookings.length > 0 && (
+                  <table className="w-full text-[11px] leading-snug">
+                    <tbody>{t.bookings.map((b) => bookingRow(b))}</tbody>
+                  </table>
+                )}
+                {t.bookings.length === 0 && (
+                  <div className="px-2.5 py-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    مفيش حجوزات على الجولة دي في اليوم ده.
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {rich.section === 'day' && rich.tours.length === 0 && !rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مفيش جولات محجوزة يوم {rich.dateLabel}.
+          </div>
+        )}
+        {rich.section === 'named' && rich.upcomingDates.length > 1 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مواعيد جاية تانية: {rich.upcomingDates.slice(1).map((d) => `${d.dateLabel} (${d.pax} فرد، ${d.bookings} حجز)`).join('، ')}.
+          </div>
+        )}
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('tours'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة الرحلات
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط — الحجز والإلغاء من صفحة الرحلات؛ المبلغ المعروض هو إجمالي الحجز كما في الصفحة، والدفع يُحصَّل عند الحجز مش يوم الجولة.
       </div>
     </div>
   );
@@ -4491,6 +4658,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'complaint' && <ComplaintRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'police' && <PoliceRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'laundry' && <LaundryRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'tour' && <TourRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
