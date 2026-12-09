@@ -306,6 +306,16 @@ import {
   type HrRich,
   type HrSortBy
 } from './hrAbsenceAssistantService.ts';
+import {
+  detectReconIntent,
+  getReconCurrentAnswer,
+  getReconLastAnswer,
+  getReconOneAnswer,
+  getReconOpenAnswer,
+  getReconVarianceAnswer,
+  type ReconScope,
+  type ShiftReconRich
+} from './shiftReconAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -453,6 +463,10 @@ export type AssistantIntent =
   | 'hr_absence_month'
   | 'hr_performance'
   | 'hr_points_month'
+  | 'shift_recon_last'
+  | 'shift_recon_variance'
+  | 'shift_recon_open'
+  | 'shift_recon_one'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -468,7 +482,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -770,6 +784,12 @@ export interface DetectedIntent {
   hrEmployeeQuery?: string;
   /** hr_absence_month / hr_performance only: department filter. */
   hrDepartment?: string;
+  /** shift_recon_variance only: yesterday / week / this_month / all. */
+  reconScope?: ReconScope;
+  /** shift_recon_one only: the shift number (SH-YYYY-NNNN). */
+  reconShiftNumber?: string;
+  /** shift_recon_last only: the question is about the CURRENT open shift. */
+  reconCurrent?: boolean;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -941,6 +961,17 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // The 0c26 block below owns them.
   const hrDetected = detectHrIntent(q, rawQuestion);
   const hrWord = hrDetected !== null;
+
+  // Shift reconciliation (wave-3 item 15) — computed early for the
+  // same reason as hrWord: «فيه عجز في وردية امبارح؟» is a money
+  // reconciliation, not today's staffing shortage (0c4), and
+  // «الوردية الحالية المتوقع فيها كام؟» is a live-envelope money
+  // question, not today's staffing (0c4 shift_now). Bare
+  // «فيه نقص في الورديات؟» and «مين استلم الوردية؟» return null
+  // from detectReconIntent, so the guard never blocks them.
+  // The 0c27 block below owns them.
+  const reconDetected = detectReconIntent(q, rawQuestion);
+  const reconWord = reconDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1235,9 +1266,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       return { intent: 'shift_handover' };
     }
     // Current shift: «مين في الوردية دلوقتي؟» / «الوردية الحالية مين
-    // فيها؟» / «مين شغال في الوردية؟».
+    // فيها؟» / «مين شغال في الوردية؟». A money question about the
+    // current shift («الوردية الحالية المتوقع فيها كام؟») is a
+    // live-envelope reconciliation (0c27), not staffing — guarded
+    // by reconWord.
     if (
       shiftWord &&
+      !reconWord &&
       (has('دلوقتي', 'دلوقتى', 'الحاليه', 'الحالية', 'حاليا', 'حالياً', 'شغال', 'موجود', 'بيشتغل', 'يشتغل', 'بيشتغلوا', 'يشتغلوا') ||
         has('مين في', 'مين فى', 'مين بال', 'مين اللي في', 'مين اللى فى'))
     ) {
@@ -1252,7 +1287,9 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       return { intent: 'shift_next' };
     }
     // Shortage: «فيه نقص في الورديات؟» — never stock («ناقص في المخزن»).
-    if (has('نقص', 'ناقص', 'ناقصه', 'ناقصة', 'عجز') && (shiftWord || staffWord)) {
+    // A money reconciliation («فيه عجز في وردية امبارح؟») is guarded
+    // out by reconWord and answered by 0c27 instead.
+    if (has('نقص', 'ناقص', 'ناقصه', 'ناقصة', 'عجز') && (shiftWord || staffWord) && !reconWord) {
       return { intent: 'shift_shortage' };
     }
     // Absence + cover: «مين غايب النهاردة؟» / «مين غايب من الموظفين؟» /
@@ -2260,6 +2297,36 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         hrSortBy: hrDetected.sortBy,
         hrEmployeeQuery: hrDetected.employeeQuery,
         hrDepartment: hrDetected.departmentFilter
+      };
+    }
+  }
+
+  // 0c27. Shift reconciliation (wave-3 item 15) — READ-ONLY answers
+  // from the live fd_shifts envelope data (stored close-time figures:
+  // expected/counted/variance + per-method breakdown). AFTER HR
+  // (0c26) and BEFORE availability (0d). The detection was already
+  // computed up top as `reconDetected` (it also guards the 0c4
+  // shift-shortage and shift-now branches, so «فيه عجز في وردية
+  // امبارح؟» never becomes today's staffing shortage and «الوردية
+  // الحالية المتوقع فيها كام؟» never becomes today's staffing list).
+  // «مين استلم الوردية؟» is NOT built here — 0c4 shift_handover
+  // already answers the last shift's receiver (+ time), and
+  // detectReconIntent returns null for استلم/تسليم questions.
+  // - «الوردية اللي فاتت اتقفلت صح؟» → shift_recon_last (last closed
+  //   shift: expected vs counted, variance, per-method breakdown,
+  //   who closed / who received)
+  // - «فيه عجز في وردية امبارح؟» → shift_recon_variance (money
+  //   shortage/overage scan: yesterday / week / this month / last 10)
+  // - «إيه الورديات اللي لسه متقفلتش؟» → shift_recon_open (open +
+  //   closed-but-not-received shifts)
+  // - «وردية SH-2026-0003 اتقفلت صح؟» → shift_recon_one
+  {
+    if (reconDetected) {
+      return {
+        intent: reconDetected.intent,
+        reconScope: reconDetected.scope,
+        reconShiftNumber: reconDetected.shiftNumber,
+        reconCurrent: reconDetected.current
       };
     }
   }
@@ -4863,6 +4930,36 @@ export function answerQuestion(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         const r = getHrPointsMonthAnswer(db, user, { period: detected.hrPeriod || 'this_month' });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'shift_recon_last':
+      case 'shift_recon_variance':
+      case 'shift_recon_open':
+      case 'shift_recon_one': {
+        // Shift reconciliation (wave-3 item 15) — READ-ONLY. Same
+        // gate as GET /api/shifts (the Shifts page): shifts.view.
+        // No salaries ever appear (the service never selects a salary
+        // column), no national IDs, dates are day + month labels only.
+        if (!hasPerm(user, 'shifts.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'shift_recon_last') {
+          if (detected.reconCurrent) {
+            const r = getReconCurrentAnswer(db, pid, user);
+            return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+          }
+          const r = getReconLastAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_recon_variance') {
+          const r = getReconVarianceAnswer(db, pid, user, { scope: detected.reconScope || 'all' });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_recon_open') {
+          const r = getReconOpenAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getReconOneAnswer(db, pid, user, detected.reconShiftNumber || '');
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
