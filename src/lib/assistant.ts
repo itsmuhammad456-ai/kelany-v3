@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -2013,6 +2013,99 @@ export interface ShiftReconRich {
   checkedCount: number;
   baseCurrency: string;
   periodLabel: string | null;
+  notFound: string | null;
+  notes: string[];
+}
+
+/** Purchasing / cheapest supplier (wave-3 item 16) — read-only live purchasing data. */
+export interface PurchPriceRow {
+  supplierName: string;
+  supplierCode: string;
+  price: number;
+  priceDate: string;
+  dateLabel: string;
+  poNumber: string;
+}
+
+export interface PurchPoRow {
+  poNumber: string;
+  supplierName: string;
+  orderDate: string;
+  dateLabel: string;
+  status: string;
+  statusAr: string;
+  total: number;
+  itemsCount: number;
+  orderedQty: number;
+  receivedQty: number;
+}
+
+export interface PurchInvoiceRow {
+  invoiceNumber: string;
+  supplierName: string;
+  invoiceDate: string;
+  dateLabel: string;
+  total: number;
+  paid: number;
+  status: string;
+  statusAr: string;
+}
+
+export interface PurchLineRow {
+  itemName: string;
+  sku: string;
+  uom: string;
+  quantity: number;
+  receivedQty: number;
+  unitCost: number;
+  lineTotal: number;
+}
+
+export interface PurchLastPrice {
+  price: number;
+  priceDate: string;
+  dateLabel: string;
+  supplierName: string | null;
+  poNumber: string | null;
+  source: 'PO' | 'RECEIPT';
+}
+
+export interface PurchSupplierTotals {
+  poCount: number;
+  poTotal: number;
+  invoiceCount: number;
+  invoiceTotal: number;
+  paidTotal: number;
+  openPoCount: number;
+  cancelledPoCount: number;
+  returnedInvoiceCount: number;
+}
+
+export interface PurchasingRich {
+  kind: 'purchasing';
+  section: 'cheapest' | 'last_price' | 'month' | 'open_pos' | 'supplier' | 'po_one';
+  itemName: string | null;
+  itemSku: string | null;
+  supplierName: string | null;
+  supplierCode: string | null;
+  /** Cheapest comparison, cheapest first (one row per supplier). */
+  priceRows: PurchPriceRow[];
+  /** Last price of the item (or null when there is no history). */
+  lastPrice: PurchLastPrice | null;
+  monthLabel: string | null;
+  monthInvoiceTotal: number;
+  monthInvoiceCount: number;
+  monthPaidTotal: number;
+  monthPoTotal: number;
+  monthPoCount: number;
+  monthInvoices: PurchInvoiceRow[];
+  monthPos: PurchPoRow[];
+  openPos: PurchPoRow[];
+  supplierTotals: PurchSupplierTotals | null;
+  supplierPos: PurchPoRow[];
+  supplierInvoices: PurchInvoiceRow[];
+  poOne: { po: PurchPoRow; lines: PurchLineRow[] } | null;
+  baseCurrency: string;
   notFound: string | null;
   notes: string[];
 }
