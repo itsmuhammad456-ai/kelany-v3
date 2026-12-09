@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -1668,6 +1668,60 @@ export interface ComplaintRich {
   total: number;
   /** Open complaints hotel-wide (context for the guest view). */
   openTotal: number;
+  notFound: string | null;
+  candidates: Array<{ id: number; name: string }>;
+  knownGuests: Array<{ id: number; name: string }>;
+  notes: string[];
+}
+
+/** Foreign-guest police registry (wave-3 item 10) — READ-ONLY.
+ * There is NO police registry in the system: no registration
+ * status exists anywhere, so the answers are REGISTRATION
+ * READINESS (approved passport scan on file + nationality +
+ * date of birth recorded). No passport number and no national
+ * ID number anywhere in this payload: the service never selects
+ * `id_number`, and no birth year is ever sent (the date of
+ * birth VALUE is never included — only «تاريخ الميلاد» as a
+ * missing label). */
+export type PoliceMissingItem = 'passport' | 'nationality' | 'dob';
+
+export interface PoliceGuestRow {
+  id: number;
+  nameAr: string;
+  nameEn: string;
+  guestCode: string;
+  /** Nationality as recorded in the guest file ('' when missing). */
+  nationality: string;
+  documentType: string;
+  isForeign: boolean;
+  roomNumbers: string[];
+  bookingNumbers: string[];
+  /** 'مقيم' / 'وصول اليوم' / 'وصول قادم' / '' (no active stay). */
+  stayStatus: string;
+  hasPassport: boolean;
+  /** A passport scan is waiting for review (not on file yet). */
+  pendingPassport: boolean;
+  /** Registration items still missing (empty = ready). */
+  missing: PoliceMissingItem[];
+  /** All three readiness items hold. */
+  ready: boolean;
+}
+
+export interface PoliceRich {
+  kind: 'police';
+  section: 'list' | 'guest' | 'missing';
+  /** Today (property date, ISO). */
+  date: string;
+  /** '9 ديسمبر' — day + month only, never the year. */
+  dateLabel: string;
+  guest: PoliceGuestRow | null;
+  guests: PoliceGuestRow[];
+  totalForeign: number;
+  totalReady: number;
+  totalNotReady: number;
+  missingPassport: number;
+  missingNationality: number;
+  missingDob: number;
   notFound: string | null;
   candidates: Array<{ id: number; name: string }>;
   knownGuests: Array<{ id: number; name: string }>;
