@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
-import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type PriceRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type AssistantContext, type AvailabilityRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type FolioRich, type ForecastRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type MoneyRich, type PriceRich, type SearchRich, type ShiftsRich, type SystemHelpRich, type WhatsAppRich } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -22,7 +22,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -57,10 +57,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -2108,6 +2108,70 @@ function ForecastRichView({
   );
 }
 
+/** Rich natural-language search answer: result cards with a link to the record. */
+function SearchRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: SearchRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const sectionTitle =
+    rich.section === 'guest'
+      ? `بحث الضيوف — «${rich.query}»`
+      : rich.section === 'booking'
+        ? `بحث الحجوزات / الفواتير — ${rich.query}`
+        : rich.section === 'room'
+          ? `حجوزات الغرفة ${rich.query}`
+          : rich.section === 'notes'
+            ? `ملاحظات الضيوف — «${rich.query}»`
+            : `بحث الموظفين — «${rich.query}»`;
+  const anyBlacklisted = rich.items.some((i) => i.blacklisted);
+  return (
+    <div className="mt-2 space-y-2">
+      {anyBlacklisted && (
+        <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-2 py-1 text-[12px] font-bold text-red-700 dark:text-red-300">
+          ⚠ تحذير: من النتائج ضيف في القائمة السوداء — راجع السبب قبل أي تعامل.
+        </div>
+      )}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[12px] font-bold">
+          {sectionTitle}
+          {rich.ownOnly && <span className="text-slate-500 dark:text-slate-400 font-normal"> — حجوزاتك فقط</span>}
+        </div>
+        {rich.items.length === 0 ? (
+          <div className="px-2 py-2 text-[12px] text-slate-500 dark:text-slate-400">لا توجد نتائج.</div>
+        ) : (
+          rich.items.map((item, idx) => (
+            <div key={idx} className="px-2 py-1.5 border-b border-slate-100 dark:border-slate-800 last:border-b-0 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[12px] font-bold">
+                  {item.blacklisted ? '⚠ ' : ''}{item.title}
+                  {item.badge && <span className="ms-1 text-[11px] font-normal text-slate-500 dark:text-slate-400">({item.badge})</span>}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">{item.subtitle}</div>
+              </div>
+              {onNavigate && (
+                <button
+                  onClick={() => { onNavigate(item.route); onClose(); }}
+                  className="shrink-0 px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+                >
+                  فتح السجل
+                </button>
+              )}
+            </div>
+          ))
+        )}
+      </div>
+      {rich.total >= 5 && (
+        <div className="text-[11px] text-slate-500 dark:text-slate-400">أعرض أول 5 نتائج — حدد الاسم أكتر لو لقيت أكتر من واحد.</div>
+      )}
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -2320,6 +2384,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'money' && <MoneyRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'folio' && <FolioRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'forecast' && <ForecastRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'search' && <SearchRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
