@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -4877,6 +4877,138 @@ function PurchasingRichView({
   );
 }
 
+/** Dish costing (wave-3 item 17): one dish's breakdown, rankings, uses, or a what-if. */
+function DishCostingRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: DishCostingRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number, cur: string) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${cur}`;
+  const fmtQty = (n: number) =>
+    Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  const fmtPct = (n: number) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  const sectionTitle =
+    rich.section === 'cost'
+      ? `تكلفة «${rich.dish?.dishName || ''}»`
+      : rich.section === 'most_expensive'
+        ? 'أغلى الأطباق تكلفة'
+        : rich.section === 'cheapest'
+          ? 'أرخص الأطباق تكلفة'
+          : rich.section === 'margin'
+            ? 'هامش الأطباق'
+            : rich.section === 'uses_ingredient'
+              ? `الأطباق اللي فيها «${rich.ingredientName || ''}»`
+              : `لو «${rich.ingredientName || ''}» ${rich.whatifPercent !== null ? (rich.whatifPercent > 0 ? `زاد ${Math.abs(rich.whatifPercent)}%` : `نقص ${Math.abs(rich.whatifPercent)}%`) : `بقى ${rich.ingredientNewPrice !== null ? fmt(rich.ingredientNewPrice, rich.baseCurrency) : ''} للـ${rich.ingredientUom || ''}`}`;
+  // Cost/profit/margin figures render ONLY for manager/accountant-side
+  // roles (rich.canSeeProfit); everyone else sees sale prices only —
+  // the payload may carry the figures, the panel never shows them.
+  const dishRow = (d: { dishName: string; salePrice: number; cost: number; profit: number; margin: number }, i: number) => (
+    <div key={`${d.dishName}-${i}`} className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug">
+      <span className="font-bold text-slate-800 dark:text-slate-100">{i + 1}. {d.dishName}</span>
+      {rich.canSeeProfit ? (
+        <span className="text-slate-600 dark:text-slate-300"> — التكلفة {fmt(d.cost, rich.baseCurrency)}، البيع {fmt(d.salePrice, rich.baseCurrency)}، الربح {fmt(d.profit, rich.baseCurrency)} ({fmtPct(d.margin)})</span>
+      ) : (
+        <span className="text-slate-600 dark:text-slate-300"> — سعر البيع {fmt(d.salePrice, rich.baseCurrency)}</span>
+      )}
+    </div>
+  );
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50/70 dark:bg-slate-900/40">
+        <div className="px-2.5 py-2 text-[12px] font-bold text-slate-800 dark:text-slate-100">{sectionTitle}</div>
+        {rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.notFound}
+          </div>
+        )}
+        {rich.section === 'cost' && rich.dish && (
+          <div>
+            <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+              {rich.dish.itemType === 'RECIPE' && 'وصفة — التكلفة من مكوناتها الحية.'}
+              {rich.dish.itemType === 'STOCK' && 'مخزني جاهز — قطعة واحدة لكل بيع.'}
+              {rich.dish.itemType === 'NON_STOCK' && 'من غير وصفة — التكلفة سعر الشراء الخارجي المسجل.'}
+              {rich.canSeeProfit && (
+                <span className="block">الإجمالي {fmt(rich.dish.cost, rich.baseCurrency)} — سعر البيع {fmt(rich.dish.salePrice, rich.baseCurrency)}، الربح {fmt(rich.dish.profit, rich.baseCurrency)} (هامش {fmtPct(rich.dish.margin)}).</span>
+              )}
+              {!rich.canSeeProfit && (
+                <span className="block">سعر البيع {fmt(rich.dish.salePrice, rich.baseCurrency)} — التكلفة والهامش بيظهروا لمدير الفندق / مدير المطعم بس.</span>
+              )}
+            </div>
+            {rich.canSeeProfit && rich.dish.lines.map((l) => (
+              <div key={l.sku} className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                {l.ingredientName}: {fmtQty(l.quantity)} {l.uom} × {fmt(l.unitCost, rich.baseCurrency)} = {fmt(l.lineCost, rich.baseCurrency)}
+              </div>
+            ))}
+            {rich.canSeeProfit && rich.dish.itemType === 'STOCK' && rich.dish.liveLineTotal !== null && rich.dish.liveLineTotal !== rich.dish.cost && (
+              <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                ملحوظة: الحساب الحي من متوسط التكلفة الحالي {fmt(rich.dish.liveLineTotal, rich.baseCurrency)}، والسعر المسجل في القائمة {fmt(rich.dish.cost, rich.baseCurrency)}.
+              </div>
+            )}
+          </div>
+        )}
+        {(rich.section === 'most_expensive' || rich.section === 'cheapest' || rich.section === 'margin') && rich.ranked.length > 0 && (
+          <div>
+            {rich.ranked.map((d, i) => dishRow(d, i))}
+            {!rich.canSeeProfit && (
+              <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                الترتيب حسب التكلفة / الهامش، والتكلفة والهامش بيظهروا لمدير الفندق / مدير المطعم بس.
+              </div>
+            )}
+          </div>
+        )}
+        {rich.section === 'uses_ingredient' && rich.dishes.length > 0 && (
+          <div>
+            {rich.dishes.map((u) => (
+              <div key={u.dishId} className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+                <span className="font-bold">{u.dishName}</span>
+                {rich.canSeeProfit ? (
+                  <span className="text-slate-600 dark:text-slate-300"> — {fmtQty(u.quantity)} {u.uom} (تكلفة الخط {fmt(u.lineCost, rich.baseCurrency)}) — تكلفة الطبق {fmt(u.cost, rich.baseCurrency)}، البيع {fmt(u.salePrice, rich.baseCurrency)}</span>
+                ) : (
+                  <span className="text-slate-600 dark:text-slate-300"> — {fmtQty(u.quantity)} {u.uom} — سعر البيع {fmt(u.salePrice, rich.baseCurrency)}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {rich.section === 'whatif' && rich.whatifRows.length > 0 && (
+          <div>
+            {rich.whatifRows.map((r) => (
+              <div key={r.dishId} className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+                <span className="font-bold">{r.dishName}</span>
+                {rich.canSeeProfit ? (
+                  <span className="text-slate-600 dark:text-slate-300"> — التكلفة {fmt(r.oldCost, rich.baseCurrency)} ← {fmt(r.newCost, rich.baseCurrency)}، الهامش {fmtPct(r.oldMargin)} ← {fmtPct(r.newMargin)}</span>
+                ) : (
+                  <span className="text-slate-600 dark:text-slate-300"> — سعر البيع {fmt(r.salePrice, rich.baseCurrency)}</span>
+                )}
+              </div>
+            ))}
+            <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+              ده افتراض بس — مفيش حاجة اتغيرت في النظام، ولا سعر ولا وصفة.
+            </div>
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('fb'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة البوفيه
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط — التكلفة من متوسط سعر الشراء الحالي لكل خامة؛ تغيير سعر أو وصفة بيتم من صفحة البوفيه فقط.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -5210,6 +5342,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'hr' && <HrRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'shift_recon' && <ShiftReconRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'purchasing' && <PurchasingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'dish_costing' && <DishCostingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
