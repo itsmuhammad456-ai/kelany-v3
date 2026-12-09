@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -2079,6 +2079,71 @@ export interface PurchSupplierTotals {
   openPoCount: number;
   cancelledPoCount: number;
   returnedInvoiceCount: number;
+}
+
+/** Dish costing (wave-3 item 17) — read-only: live dish cost, margin, and what-if. */
+export interface DishCostingRich {
+  kind: 'dish_costing';
+  section: 'cost' | 'most_expensive' | 'cheapest' | 'margin' | 'uses_ingredient' | 'whatif';
+  dish: DishCostingDish | null;
+  ranked: DishCostingDish[];
+  dishes: DishCostingUsesRow[];
+  ingredientName: string | null;
+  ingredientSku: string | null;
+  ingredientUom: string | null;
+  ingredientOldPrice: number | null;
+  ingredientNewPrice: number | null;
+  whatifPercent: number | null;
+  whatifRows: DishCostingWhatIfRow[];
+  baseCurrency: string;
+  canSeeProfit: boolean;
+  notFound: string | null;
+}
+
+export interface DishCostingLine {
+  ingredientName: string;
+  sku: string;
+  uom: string;
+  quantity: number;
+  unitCost: number;
+  lineCost: number;
+}
+
+export interface DishCostingDish {
+  dishId: number;
+  code: string;
+  dishName: string;
+  categoryNameAr: string;
+  itemType: 'RECIPE' | 'STOCK' | 'NON_STOCK';
+  salePrice: number;
+  cost: number;
+  profit: number;
+  margin: number;
+  lines: DishCostingLine[];
+  liveLineTotal: number | null;
+  storedCost: number;
+}
+
+export interface DishCostingUsesRow {
+  dishId: number;
+  dishName: string;
+  salePrice: number;
+  cost: number;
+  quantity: number;
+  uom: string;
+  lineCost: number;
+  itemType: 'RECIPE' | 'STOCK' | 'NON_STOCK';
+}
+
+export interface DishCostingWhatIfRow {
+  dishId: number;
+  dishName: string;
+  oldCost: number;
+  newCost: number;
+  delta: number;
+  oldMargin: number;
+  newMargin: number;
+  salePrice: number;
 }
 
 export interface PurchasingRich {
