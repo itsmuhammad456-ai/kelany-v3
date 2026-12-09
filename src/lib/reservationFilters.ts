@@ -38,6 +38,16 @@
  * per-page number persisted in localStorage) is re-interpreted as a
  * columns choice and capped at what fits, so a manual choice can
  * never clip the page (the no-scroll rule).
+ *
+ * Explicit counts (bookings UX track): the receptionist may also
+ * choose exactly 10 or 20 cards per page. Those counts only fit
+ * because the card SHRINKS with the count — 10 uses the compact card
+ * (~260px wide, ~180px tall: 5 cols × 2 rows at 1366×768) and 20
+ * uses the dense card (~180px wide, ~116px tall: 7 cols × 3 rows).
+ * The same measure effect reads the first card's real height, so the
+ * fit is verified live, not assumed. `explicitPerPage` recognises
+ * only 10/20; any other stored number is the legacy columns
+ * preference (or auto) — see `perPageFromStored`.
  */
 
 import { DUE_EPS, guestDueOf, type GuestDueFinancials } from './guestDue.ts';
@@ -160,10 +170,34 @@ export function filterBookingsByQuick<T extends FilterBookingLike>(bookings: T[]
 }
 
 /* ------------------------------------------------------------------ */
+/* KPI quick scope (today's guests / arrivals / departures)           */
+/* ------------------------------------------------------------------ */
+
+/** The shift-driving scopes the KPI strip and the filters panel's
+ *  quick chips share: ARRIVALS = confirmed arrival today,
+ *  DEPARTURES = in-house check-out today, INHOUSE = currently
+ *  checked in (today's guests). Pure function: unit-tested in
+ *  tests/bookings_ux_payment.test.ts. */
+export type KpiFilterKey = '' | 'ARRIVALS' | 'DEPARTURES' | 'INHOUSE';
+
+export function filterBookingsByKpi<T extends FilterBookingLike>(bookings: T[], key: KpiFilterKey, today: string): T[] {
+  switch (key) {
+    case '':
+      return [...bookings];
+    case 'ARRIVALS':
+      return bookings.filter((b) => b.stays.some((s) => s.check_in_date === today && s.status === 'CONFIRMED'));
+    case 'DEPARTURES':
+      return bookings.filter((b) => b.stays.some((s) => s.check_out_date === today && s.status === 'CHECKED_IN'));
+    case 'INHOUSE':
+      return bookings.filter((b) => b.stays.some((s) => s.status === 'CHECKED_IN'));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Sort (incl. smart)                                                  */
 /* ------------------------------------------------------------------ */
 
-export type ReservationSortKey = 'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status' | 'smart';
+export type ReservationSortKey = 'created_desc' | 'checkin_asc' | 'checkout_asc' | 'status' | 'smart' | 'due_desc';
 
 function firstStay(b: FilterBookingLike) {
   return b.stays?.[0];
@@ -182,6 +216,12 @@ export function sortBookings<T extends FilterBookingLike>(bookings: T[], sortBy:
   }
   if (sortBy === 'status') {
     return list.sort((a, b) => a.status.localeCompare(b.status));
+  }
+  if (sortBy === 'due_desc') {
+    // Highest remaining first — the collections order («أعلى متبقي»):
+    // the guest's remaining (guestDue — pending already counts as
+    // collected), then newest first.
+    return list.sort((a, b) => (dueOf(b) - dueOf(a)) || (b.id - a.id));
   }
   if (sortBy === 'smart') {
     const rank = (b: T): number => {
@@ -211,12 +251,25 @@ export function sortBookings<T extends FilterBookingLike>(bookings: T[], sortBy:
 /** How many card columns fit: a booking card needs ~300px. Mobile 1,
     tablet 2, desktop 3–6 by width — the same breakpoints the grid
     used before (1 / 2 / 4), now stretched on wide screens instead of
-    leaving a 380px empty band under one row of 4. */
-export function columnsForWidth(width: number): number {
+    leaving a 380px empty band under one row of 4. `minCardW` is the
+    card's own minimum width: the compact card needs ~260px and the
+    dense card ~180px, so the same width fits more (narrower) cards —
+    that is how 10 / 20 per page fit without scrolling. */
+export function columnsForWidth(width: number, minCardW = 300): number {
   if (width < 640) return 1;
   if (width < 1024) return 2;
-  return Math.min(6, Math.max(3, Math.floor((width - 32) / 300)));
+  // Cap 6 for full cards (the f45fc975 rule — 2560 stays 6, not 8);
+  // the shrunken variants need more columns to fit 10/20 per page
+  // (dense needs 7 at 1366 and 10 at 1920), so the cap is 10 when
+  // the card itself is narrower than 300px.
+  const cap = minCardW < 300 ? 10 : 6;
+  return Math.min(cap, Math.max(3, Math.floor((width - 32) / minCardW)));
 }
+
+/** Minimum card widths (px) for the shrunken variants — the card
+ *  shrinks when the per-page count grows. */
+export const COMPACT_CARD_MIN_W = 260;
+export const DENSE_CARD_MIN_W = 180;
 
 /** Rows that fit in the measured available height (viewport − grid
     top − pagination reserve) for the measured card height. Never 0,
@@ -248,6 +301,18 @@ export function perPageFromStored(
   if (stored == null || !(stored > 0)) return { perPage: colsMax * rows, cols: colsMax };
   const cols = Math.min(colsMax, Math.max(1, Math.round(stored / Math.max(1, rows))));
   return { perPage: cols * rows, cols };
+}
+
+/**
+ * The explicit per-page choice (bookings UX track): only 10 or 20
+ * are exact counts — the card shrinks to fit them. Any other stored
+ * value is NOT an explicit count (legacy columns preference, or
+ * auto) and returns null, so the caller falls back to auto density.
+ * Pure function: unit-tested in tests/bookings_ux_payment.test.ts.
+ */
+export function explicitPerPage(stored: number | 'auto' | null): 10 | 20 | null {
+  if (stored === 10 || stored === 20) return stored;
+  return null;
 }
 
 export const CARDS_PER_PAGE_STORAGE_KEY = 'kelany:reservations:cardsPerPage';

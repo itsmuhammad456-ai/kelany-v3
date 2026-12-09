@@ -74,6 +74,248 @@ import {
   getRoomStatusAnswer,
   type HousekeepingRich
 } from './housekeepingAssistantService.ts';
+import {
+  getHandoverAnswer,
+  getShiftAbsenceAnswer,
+  getShiftNextAnswer,
+  getShiftNowAnswer,
+  getShortageAnswer,
+  type ShiftsRich
+} from './shiftsAssistantService.ts';
+import {
+  canSeeChannels,
+  channelsSeeAll,
+  getChannelAirbnbAnswer,
+  getChannelCollectionAnswer,
+  getChannelCommissionAnswer,
+  getChannelsMonthlyAnswer,
+  parseChannelCode,
+  parseChannelMonth,
+  type ChannelsRich
+} from './channelsAssistantService.ts';
+import {
+  canSeeBuffet,
+  getFbLowStockAnswer,
+  getFbOpenInvoicesAnswer,
+  getFbRecipeAnswer,
+  getFbSalesAnswer,
+  getFbStaffAccountsAnswer,
+  getFbTopSellersAnswer,
+  type BuffetRich
+} from './buffetStockAssistantService.ts';
+import {
+  canSeeWhatsApp,
+  getWhatsAppDraftAnswer,
+  type WaDraftTemplate,
+  type WhatsAppRich
+} from './whatsappDraftsAssistantService.ts';
+import {
+  canSeePrices,
+  getPriceAnomaliesAnswer,
+  getPriceChannelCompareAnswer,
+  getPriceSuggestAnswer,
+  getPriceWeekendAnswer,
+  resolvePriceDate,
+  resolvePriceTypeCode,
+  type PriceRich
+} from './priceSuggestionsAssistantService.ts';
+import {
+  canSeeDeeperMoney,
+  getCashFlowAnswer,
+  getPayablesAnswer,
+  getPnlDetailAnswer,
+  getProfitDistributionAnswer,
+  getTopExpenseAnswer,
+  monthLabelAr,
+  monthRange,
+  prevMonth,
+  type MoneyRich
+} from './deeperMoneyAssistantService.ts';
+import {
+  getFolioExplainAnswer,
+  getFolioPreferencesAnswer,
+  getFolioUpgradeAnswer,
+  getFolioWhyDueAnswer,
+  type FolioRich
+} from './guestFolioAssistantService.ts';
+import {
+  canSeeForecast,
+  canSeeForecastOffer,
+  getForecastEmptyNightsAnswer,
+  getForecastOccupancyAnswer,
+  getForecastOfferAnswer,
+  getForecastPeakAnswer,
+  type ForecastRich
+} from './forecastingAssistantService.ts';
+import {
+  searchGuestsAnswer,
+  searchBookingAnswer,
+  searchInvoiceAnswer,
+  searchRoomBookingsAnswer,
+  searchNotesAnswer,
+  searchEmployeesAnswer,
+  canSeeSearchGuest,
+  canSeeSearchBooking,
+  canSeeSearchInvoice,
+  canSeeSearchEmployee,
+  type SearchRich
+} from './naturalSearchAssistantService.ts';
+import {
+  canSeeNightAudit,
+  canSeeMaintenance,
+  canSeeOpsHousekeeping,
+  getNightAuditAnswer,
+  getMaintenanceAnswer,
+  getLeaderboardAnswer,
+  getLostFoundAnswer,
+  type OpsLostFilter,
+  type OpsPeriod,
+  type OpsRich
+} from './nightAuditOpsAssistantService.ts';
+import {
+  canSeeReviewReplies,
+  canSeeReviewReplyManager,
+  extractReviewRating,
+  extractReviewText,
+  getReviewReplyAnswer,
+  type ReviewReplyLanguage,
+  type ReviewReplyRich
+} from './reviewRepliesAssistantService.ts';
+import {
+  canSeeFx,
+  detectFxIntent,
+  getFxConvertAnswer,
+  getFxCurrenciesAnswer,
+  getFxExchangeAnswer,
+  getFxRateAnswer,
+  type FxRich
+} from './fxCurrencyAssistantService.ts';
+import {
+  canSeeApprovals,
+  detectApprovalsTriageIntent,
+  getApprByRequesterAnswer,
+  getApprDetailAnswer,
+  getApprListAnswer,
+  getApprUrgentAnswer,
+  type ApprRich
+} from './approvalsTriageAssistantService.ts';
+import {
+  canSeeAudit,
+  detectAuditIntent,
+  getAuditApprovalDecisionsAnswer,
+  getAuditBookingHistoryAnswer,
+  getAuditLoginsAnswer,
+  getAuditPriceChangeAnswer,
+  getAuditTodayAnswer,
+  type AuditRich
+} from './auditQuestionsAssistantService.ts';
+import {
+  canSeeCorp,
+  detectCorpIntent,
+  getCorpAllAnswer,
+  getCorpBalanceAnswer,
+  getCorpPaidAnswer,
+  type CorpPeriod,
+  type CorpRich
+} from './corporateBalancesAssistantService.ts';
+import {
+  canSeeShares,
+  detectShareIntent,
+  getSharePartnerAnswer,
+  getShareStatusAnswer,
+  getShareWithdrawalsAnswer,
+  type SharePeriod,
+  type ShareRich,
+  type ShareStatusFilter
+} from './partnerSharesAssistantService.ts';
+import {
+  canSeeDocs,
+  detectDocIntent,
+  getDocsGuestAnswer,
+  getDocsMissingAnswer,
+  getDocsPendingAnswer,
+  type DocRich
+} from './guestDocumentsAssistantService.ts';
+import {
+  canSeePrep,
+  detectPrepIntent,
+  getArrivalsTomorrowAnswer,
+  getPrepGuestAnswer,
+  type PrepRich
+} from './preArrivalAssistantService.ts';
+import {
+  canSeeBirthdays,
+  detectBirthdayIntent,
+  getBirthdayGuestAnswer,
+  getBirthdaysTodayAnswer,
+  getBirthdaysWeekAnswer,
+  getBirthdaysYesterdayAnswer,
+  type BirthdayRich
+} from './guestBirthdaysAssistantService.ts';
+import {
+  canSeeComplaints,
+  detectComplaintIntent,
+  getComplaintGuestAnswer,
+  getComplaintsOpenAnswer,
+  getComplaintsTodayAnswer,
+  getComplaintsYesterdayAnswer,
+  type ComplaintRich
+} from './guestComplaintsAssistantService.ts';
+import {
+  canSeePolice,
+  detectPoliceIntent,
+  getPoliceGuestAnswer,
+  getPoliceListAnswer,
+  getPoliceMissingAnswer,
+  type PoliceRich
+} from './policeRegistryAssistantService.ts';
+import {
+  canSeeLaundry,
+  detectLaundryIntent,
+  getLaundryOpenAnswer,
+  getLaundryRoomAnswer,
+  getLaundryOrderAnswer,
+  getLaundryPricesAnswer,
+  type LaundryRich
+} from './laundryStatusAssistantService.ts';
+import {
+  canSeeTours,
+  detectTourIntent,
+  getTourDayAnswer,
+  getTourNamedAnswer,
+  getTourBookingAnswer,
+  getTourPricesAnswer,
+  type TourRich
+} from './tourManifestsAssistantService.ts';
+import {
+  canSeeWorkOrders,
+  detectWorkOrderIntent,
+  getWorkOpenAnswer,
+  getWorkOldestAnswer,
+  getWorkRoomAnswer,
+  getWorkTicketAnswer,
+  hasWorkOrderPhrase,
+  type WorkOrderRich
+} from './workOrdersAssistantService.ts';
+import {
+  detectHrIntent,
+  getHrAbsenceMonthAnswer,
+  getHrPerformanceAnswer,
+  getHrPointsMonthAnswer,
+  type HrPeriod,
+  type HrRich,
+  type HrSortBy
+} from './hrAbsenceAssistantService.ts';
+import {
+  detectReconIntent,
+  getReconCurrentAnswer,
+  getReconLastAnswer,
+  getReconOneAnswer,
+  getReconOpenAnswer,
+  getReconVarianceAnswer,
+  type ReconScope,
+  type ShiftReconRich
+} from './shiftReconAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -113,6 +355,118 @@ export type AssistantIntent =
   | 'hk_absence'
   | 'hk_late_rooms'
   | 'hk_action'
+  | 'shift_now'
+  | 'shift_next'
+  | 'shift_shortage'
+  | 'shift_handover'
+  | 'shift_absence'
+  | 'shift_action'
+  | 'channel_monthly'
+  | 'channel_commission'
+  | 'channel_airbnb'
+  | 'channel_collection'
+  | 'channel_action'
+  | 'fb_low_stock'
+  | 'fb_sales_today'
+  | 'fb_top_sellers'
+  | 'fb_open_invoices'
+  | 'fb_recipe_cost'
+  | 'fb_staff_accounts'
+  | 'fb_action'
+  | 'wa_welcome'
+  | 'wa_payment'
+  | 'wa_pre_arrival'
+  | 'wa_thankyou'
+  | 'wa_birthday'
+  | 'wa_foreign'
+  | 'price_suggest'
+  | 'price_weekend'
+  | 'price_channel_compare'
+  | 'price_anomalies'
+  | 'price_action'
+  | 'money_pnl_detail'
+  | 'money_cash_flow'
+  | 'money_top_expense'
+  | 'money_payables'
+  | 'money_profit_distribution'
+  | 'folio_explain'
+  | 'folio_why_due'
+  | 'folio_upgrade'
+  | 'folio_preferences'
+  | 'forecast_occupancy'
+  | 'forecast_empty_nights'
+  | 'forecast_peak'
+  | 'forecast_offer'
+  | 'search_guest'
+  | 'search_booking'
+  | 'search_room'
+  | 'search_notes'
+  | 'search_employee'
+  | 'ops_night_audit'
+  | 'ops_maintenance'
+  | 'ops_leaderboard'
+  | 'ops_lost_found'
+  | 'ops_action'
+  | 'rr_foreign_reply'
+  | 'rr_farewell'
+  | 'rr_review_negative'
+  | 'rr_review_positive'
+  | 'rr_review'
+  | 'fx_rate'
+  | 'fx_convert'
+  | 'fx_currencies'
+  | 'fx_exchange'
+  | 'fx_action'
+  | 'appr_list'
+  | 'appr_urgent'
+  | 'appr_by_requester'
+  | 'appr_detail'
+  | 'audit_today'
+  | 'audit_booking_history'
+  | 'audit_price_change'
+  | 'audit_logins'
+  | 'audit_approval_decisions'
+  | 'corp_balance'
+  | 'corp_all'
+  | 'corp_paid'
+  | 'share_partner'
+  | 'share_status'
+  | 'share_withdrawals'
+  | 'docs_missing'
+  | 'docs_guest'
+  | 'docs_pending'
+  | 'arrivals_tomorrow'
+  | 'prep_guest'
+  | 'birthdays_today'
+  | 'birthdays_yesterday'
+  | 'birthdays_week'
+  | 'birthday_guest'
+  | 'complaints_open'
+  | 'complaints_today'
+  | 'complaints_yesterday'
+  | 'complaint_guest'
+  | 'police_unregistered'
+  | 'police_guest'
+  | 'police_missing'
+  | 'laundry_open'
+  | 'laundry_room'
+  | 'laundry_order'
+  | 'laundry_prices'
+  | 'tour_day'
+  | 'tour_named'
+  | 'tour_booking'
+  | 'tour_prices'
+  | 'wo_open'
+  | 'wo_oldest'
+  | 'wo_room'
+  | 'wo_ticket'
+  | 'hr_absence_month'
+  | 'hr_performance'
+  | 'hr_points_month'
+  | 'shift_recon_last'
+  | 'shift_recon_variance'
+  | 'shift_recon_open'
+  | 'shift_recon_one'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -128,7 +482,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -255,6 +609,28 @@ const MONEY_ACTION_REFUSAL =
 const HK_ACTION_REFUSAL =
   'المساعد للقراءة فقط في الوقت الحالي — لا ينفّذ مهام نظافة ولا يغيّر حالة غرفة ولا يعيّن عاملًا. نفّذ من صفحة النظافة وتجهيز الغرف.';
 
+const SHIFT_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يفتح وردية ولا يغلقها ولا يستلمها ولا يسلّم عهدة. نفّذ من صفحة الورديات.';
+
+const CHANNEL_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يولّد تسويات ولا يسجّل دفعات قنوات ولا يشطب فروقات. ولّد التسوية وسجّل الدفعة من صفحة القنوات.';
+
+const FB_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يطلب من البوفيه ولا يعدّل طلبًا ولا يلغي فاتورة ولا يسجّل دفعة بوفيه. اطلب وسجّل الدفع من صفحة البوفيه.';
+
+const OPS_ACTION_REFUSAL =
+  'المساعد للقراءة فقط في الوقت الحالي — لا يغلق التدقيق الليلي ولا ينشئ طلب صيانة ولا يسلّم مفقودات. أغلق الورديات من صفحة الورديات، واعتمد الموافقات من مركز الموافقات، وسجّل الصيانة والمفقودات من صفحة النظافة وتجهيز الغرف.';
+
+const PRICE_ACTION_REFUSAL =
+  'أنا بقترح أسعار بس — ما بغيرش أي سعر بنفسي. غيّر السعر من صفحة الغرف (تبويب «أنواع الغرف والأسعار»): تخفيض الاستقبال بيروح موافقة RATE_OVERRIDE والسعر القديم بيفضل لحد ما المدير يقرر، وتغيير مدير النظام فوري وموثّق بالكامل. وتغيير سعر الغرفة بيأثر على الحجوزات الجديدة بس.';
+
+/** FX action refusal — the assistant never changes or sets a rate:
+ * rates refresh from the Cash page FX strip; a manual rate needs
+ * the payments.fx_override permission and stays within range of the
+ * last known rate. */
+const FX_ACTION_REFUSAL =
+  'أنا بقرأ أسعار الصرف بس — ما بحدّثش سعر ولا بثبّت سعر يدوي بنفسي. حدّث الأسعار من صفحة الخزنة (شريط «أسعار الصرف» — زر التحديث بيجيب السعر من المصدر المباشر)، والتعديل اليدوي لسعر معين بيحتاج صلاحية تعديل سعر الصرف يدويًا وبيفضل ضمن نطاق معقول من آخر سعر معروف. ولو سألتني «سعر الدولار كام؟» أقولك السعر المخزّن الحالي بمصدره ووقته.';
+
 /** Arabic labels copied from HousekeepingPage.tsx (TASK_TYPE_AR / TASK_STATUS_AR / HK_AR). */
 const HK_TASK_TYPE_AR: Record<string, string> = {
   CHECKOUT_CLEAN: 'تنظيف مغادرة', STAYOVER: 'خدمة إقامة', DEEP_CLEAN: 'تنظيف عميق',
@@ -289,7 +665,131 @@ export interface DetectedIntent {
   dateOffset?: number;
   guests?: number;
   /** Route a «where/how» question names (system_help only); '__current__' = the page the user is on. */
+  channelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
+  periodMonth?: string;
   systemRoute?: string;
+  /** wa_foreign only: which draft template to write in English. */
+  waTemplate?: WaDraftTemplate;
+  /** Price intents only: resolved room-type code (STD/DLX/SUITE) or null. */
+  priceTypeCode?: string | null;
+  /** Price intents only: resolved ISO date (YYYY-MM-DD) or undefined. */
+  priceDate?: string;
+  /** Deeper-money intents only: which period the question means. */
+  moneyPeriod?: 'today' | 'month' | 'last_month';
+  /** search_booking only: the invoice number (INV-…) the user asked about. */
+  invoiceNumber?: string;
+  /** search_guest / search_notes / search_employee only: the search query. */
+  searchQuery?: string;
+  /** ops_leaderboard only: which period the question means. */
+  opsPeriod?: OpsPeriod;
+  /** ops_lost_found only: which status slice the question asks about. */
+  opsLostStatus?: OpsLostFilter;
+  /** Review-reply intents only: draft language (ar/en/fr). */
+  rrLanguage?: ReviewReplyLanguage;
+  /** Review-reply intents only: quoted review / message text. */
+  reviewText?: string;
+  /** Review-reply intents only: 1–5 rating parsed from the question. */
+  reviewRating?: number | null;
+  /** FX intents only: currency the amount / question is in (ISO code). */
+  fxFromCurrency?: string;
+  /** FX intents only: target currency (ISO code), or undefined (= base). */
+  fxToCurrency?: string;
+  /** FX intents only: amount named in the question. */
+  fxAmount?: number;
+  /** Approvals-triage intents only: the APR-… number the question names. */
+  approvalNumber?: string;
+  /** Audit intents only: the BK-… number the question names. */
+  auditBookingNumber?: string;
+  /** Audit intents only: the room number the question names. */
+  auditRoomNumber?: string;
+  /** Audit intents only: 0 = today, -1 = yesterday. */
+  auditDateOffset?: number;
+  /** Audit approval-decisions only: which decisions the question asks about. */
+  auditDecisionFilter?: 'approved' | 'rejected' | 'all';
+  /** Corporate-balance intents only: the company name/code the question names. */
+  corpQuery?: string;
+  /** corp_paid only: which period the question means. */
+  corpPeriod?: CorpPeriod;
+  /** Partner-share intents only: the partner name the question names. */
+  shareQuery?: string;
+  /** share_withdrawals / share_status only: which period the question means. */
+  sharePeriod?: SharePeriod;
+  /** share_status only: which distribution state the question means. */
+  shareStatusFilter?: ShareStatusFilter;
+  /** share_status only: a PD-YYYY-NNNN number the question names. */
+  shareDistributionNumber?: string;
+  /** Guest-document intents only: the guest name the question names. */
+  docQuery?: string;
+  /** docs_guest only: the room number the question names. */
+  docRoomNumber?: string;
+  /** docs_guest only: the booking number the question names. */
+  docBookingNumber?: string;
+  /** Pre-arrival intents only: the guest name the question names. */
+  prepQuery?: string;
+  /** prep_guest only: the room number the question names. */
+  prepRoomNumber?: string;
+  /** prep_guest only: the booking number the question names. */
+  prepBookingNumber?: string;
+  /** Guest-birthday intents only: the guest name the question names. */
+  birthdayQuery?: string;
+  /** birthday_guest only: the room number the question names. */
+  birthdayRoomNumber?: string;
+  /** birthday_guest only: the booking number the question names. */
+  birthdayBookingNumber?: string;
+  /** birthdays_week only: true = «الأسبوع الجاي». */
+  birthdayNextWeek?: boolean;
+  /** Open-complaint intents only: the guest name the question names. */
+  complaintQuery?: string;
+  /** complaint_guest only: the room number the question names. */
+  complaintRoomNumber?: string;
+  /** complaint_guest only: the booking number the question names. */
+  complaintBookingNumber?: string;
+  /** Foreign-guest police-registry intents only: the guest name the question names. */
+  policeQuery?: string;
+  /** police_guest only: the room number the question names. */
+  policeRoomNumber?: string;
+  /** police_guest only: the booking number the question names. */
+  policeBookingNumber?: string;
+  /** Laundry intents only: the guest / service name the question names. */
+  laundryQuery?: string;
+  /** laundry_room only: the room number the question names. */
+  laundryRoomNumber?: string;
+  /** laundry_room only: the booking number the question names. */
+  laundryBookingNumber?: string;
+  /** laundry_order only: the order number the question names. */
+  laundryOrderNumber?: string;
+  /** Tour intents only: the tour name the question names. */
+  tourQuery?: string;
+  /** tour_booking only: the tour booking number the question names. */
+  tourBookingNumber?: string;
+  /** Work-order intents only: the room number the question names. */
+  woRoomNumber?: string;
+  /** wo_room only: the booking number the question names. */
+  woBookingNumber?: string;
+  /** wo_ticket only: the ticket number the question names. */
+  woTicketNumber?: string;
+  /** wo_open only: priority filter (URGENT / HIGH / MEDIUM / LOW). */
+  woPriority?: string;
+  /** wo_open only: only tickets that block their room from sale. */
+  woStopSaleOnly?: boolean;
+  /** wo_open only: only tickets whose scheduled date has passed. */
+  woOverdueOnly?: boolean;
+  /** wo_open only: the question asks about recorded costs. */
+  woCostWord?: boolean;
+  /** hr_absence_month only: this_month / last_month. */
+  hrPeriod?: HrPeriod;
+  /** hr_absence_month only: absent / late ranking. */
+  hrSortBy?: HrSortBy;
+  /** hr_performance only: the employee name the question names. */
+  hrEmployeeQuery?: string;
+  /** hr_absence_month / hr_performance only: department filter. */
+  hrDepartment?: string;
+  /** shift_recon_variance only: yesterday / week / this_month / all. */
+  reconScope?: ReconScope;
+  /** shift_recon_one only: the shift number (SH-YYYY-NNNN). */
+  reconShiftNumber?: string;
+  /** shift_recon_last only: the question is about the CURRENT open shift. */
+  reconCurrent?: boolean;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -300,6 +800,319 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const tokens = tokensOf(q);
   const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
   const hasToken = (...words: string[]) => words.some((w) => tokens.includes(normalizeArabic(w)));
+
+  // Review-reply questions (wave-2 item 6) — «رد على تقييم…» / «جهّز
+  // رد بالإنجليزي…» / «رسالة وداع»: the 0c0 WhatsApp block, 0c9
+  // folio, 0c7 price and 0c11 search must not steal them — a quoted
+  // review text may contain «رسالة» / «سعر» / «فاتورة» / «شكوى»
+  // words. The 0c13 block below owns them. «رد» is matched as a
+  // WORD (boundary regex): plain has('رد') would also match «فرد»
+  // in «جروب 50 فرد».
+  const reviewReplyWord =
+    has('تقييم', 'تقييمات', 'ريفيو', 'review', 'وداع', 'وداعا', 'وداعًا', 'توديع') ||
+    /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
+
+  // Audit-log questions (wave-3 item 3) — computed once, used as a
+  // guard in the 0c7 price block and the 0c11 search block (same
+  // pattern as reviewReplyWord): «مين غيّر سعر غرفة 101؟» is a
+  // who-changed-it question, not a price suggestion, and «إيه اللي
+  // اتغير في الحجز BK-2026-0001؟» is a what-changed question, not a
+  // search card. The 0c15 block below owns them.
+  const auditDetected = detectAuditIntent(q, rawQuestion);
+  const auditWord = auditDetected !== null;
+
+  // Corporate-balance questions (wave-3 item 4) — computed once,
+  // used as a guard in the 0c6 buffet-sales branch, the 0c9 folio
+  // block and the 0c11 search block (same pattern as auditWord):
+  // «اشرح فاتورة شركة النيل» is a corporate question, not a folio
+  // explanation, and «دوّر على شركة النيل» is a corporate question,
+  // not a guest search. The 0c16 block below owns them.
+  const corpDetected = detectCorpIntent(q, rawQuestion);
+  const corpWord = corpDetected !== null;
+
+  // Partner-share questions (wave-3 item 5) — computed once, used
+  // as a guard in the 0c8 deeper-money profit-distribution branch,
+  // the 0c9 folio block and the 0c11 search block (same pattern as
+  // corpWord): «نصيب الشريك الأول كام؟» is a partner question, not
+  // a folio explanation, and «دوّر على الشريك الأول» is a partner
+  // question, not a guest search. The 0c17 block below owns them.
+  const shareDetected = detectShareIntent(q, rawQuestion);
+  const shareWord = shareDetected !== null;
+
+  // Guest-document questions (wave-3 item 6) — computed once, used
+  // as a guard in the 0c2 housekeeping room-status / ready-rooms
+  // branches, the 0c9 folio block, the 0c11 search block, the 0c12
+  // lost-found branch and the generic pending / low-stock rules
+  // (same pattern as corpWord / shareWord): «إيه حالة مستندات
+  // غرفة 101؟» is a documents question, not a housekeeping room
+  // status, «فيه مستندات معلّقة للمراجعة؟» is a documents
+  // question, not the approvals-pending list, and «دوّر على خالد
+  // ناقصه مستندات» is a documents question, not a guest search.
+  // The 0c18 block below owns them.
+  const docDetected = detectDocIntent(q, rawQuestion);
+  const docWord = docDetected !== null;
+
+  // Pre-arrival preparation (wave-3 item 7) — computed once, used
+  // as a guard in the 0c2 housekeeping room-status / ready-rooms
+  // branches, the 0c11 search block and the generic pending /
+  // low-stock rules (same pattern as docWord): «غرفة 202 جاهزة
+  // لبكره؟» is a preparation question, not a housekeeping room
+  // status, and «إيه اللي ناقص لوصول بكره؟» is a preparation
+  // question, not the stock list. The 0c19 block below owns them.
+  const prepDetected = detectPrepIntent(q, rawQuestion);
+  const prepWord = prepDetected !== null;
+
+  // Guest birthdays (wave-3 item 8) — computed once, used as a
+  // guard in the 0c0 WhatsApp block and the 0c11 search block
+  // (same pattern as docWord / prepWord): «عيد ميلاد» is a strong
+  // draft word in 0c0, so without the guard «مين عيد ميلاده
+  // النهاردة؟» would draft a greeting instead of answering, and
+  // «دوّر على خالد عيد ميلاده امتى؟» is a birthday question, not
+  // a guest search. A draft question («ابعت تهنئة عيد ميلاد…»)
+  // returns null from detectBirthdayIntent, so the guard never
+  // blocks a real draft. The 0c20 block below owns them.
+  const birthdayDetected = detectBirthdayIntent(q, rawQuestion);
+  const birthdayWord = birthdayDetected !== null;
+
+  // Open complaints (wave-3 item 9) — computed once, used as a
+  // guard in the 0c2 housekeeping room-status / ready-rooms
+  // branches, the 0c6 buffet open-invoices / sales / low-stock
+  // branches, the 0c7 price block, the 0c9 folio block, the 0c11
+  // search block, the 0c12 lost-found branch, the 0c18 documents
+  // block, the 0d2 guest-CRM block and the generic pending /
+  // low-stock rules (same pattern as docWord / prepWord /
+  // birthdayWord): «فيه شكاوى مفتوحة في البوفيه؟» is a complaints
+  // question, not a buffet open-invoices question, «شكوى الغرفة
+  // 101 دي إيه؟» is a complaints question, not a housekeeping room
+  // status, and «الضيف في غرفة 101 اشتكى من إيه؟» is a complaints
+  // question, not a guest-CRM card. A draft / reply («ابعت رسالة
+  // اعتذار للضيف اللي اشتكى» / «رد على شكوى خالد») returns null
+  // from detectComplaintIntent, so the guard never blocks a real
+  // draft, and a keyword search («دوّر على كلمة شكوى في ملاحظات
+  // الضيوف») returns null too, so the 0c11 notes search keeps it.
+  // The 0c21 block below owns them.
+  const complaintDetected = detectComplaintIntent(q, rawQuestion);
+  const complaintWord = complaintDetected !== null;
+
+  // Foreign-guest police registry (wave-3 item 10) — computed
+  // once, used as a guard in the 0c2 housekeeping room-status /
+  // ready-rooms branches, the 0c6 buffet branches, the 0c7 price
+  // block, the 0c9 folio block, the 0c11 search block, the 0c12
+  // lost-found branch, the 0c18 documents block, the 0c19
+  // pre-arrival block, the 0d2 guest-CRM block and the generic
+  // pending / low-stock rules (same pattern as docWord / prepWord
+  // / birthdayWord / complaintWord): «الضيف الأجنبي في غرفة 101
+  // متسجل؟» is a police question, not a guest-CRM card, «إيه اللي
+  // ناقص للتسجيل؟» is a police question, not the stock list, and
+  // «جواز سفر الأجنبي» is a police question, not a documents
+  // question. A draft («ابعت رسالة ترحيب للضيفة الأجنبية») /
+  // a birthday («عيد ميلاد الضيف الأجنبي امتى؟») returns null
+  // from detectPoliceIntent, so the guard never blocks a real
+  // draft or a birthday answer. The 0c22 block below owns them.
+  const policeDetected = detectPoliceIntent(q, rawQuestion);
+  const policeWord = policeDetected !== null;
+
+  // Laundry status (wave-3 item 11) — computed early for the
+  // same reason as policeWord above: «غسيل غرفة 101 جاهز؟» is a
+  // laundry question, not a housekeeping ready-room, and «إيه
+  // الغسيل اللي لسه مخلصش؟» is a laundry question, not the stock
+  // list. A money question about laundry («غسيل غرفة 101 عليه
+  // كام؟») returns null from detectLaundryIntent, so the guard
+  // never blocks a folio / CRM answer. The 0c23 block below owns
+  // them.
+  const laundryDetected = detectLaundryIntent(q, rawQuestion);
+  const laundryWord = laundryDetected !== null;
+
+  // Tour manifests (wave-3 item 12) — computed early for the
+  // same reason as laundryWord above: «جولة بكرة جاهزة؟» is a
+  // tour question, not a housekeeping ready-room, and «رحلة
+  // الأهرامات بكام؟» is a tour price, not a room-price
+  // suggestion. A money question about a tour («جولة بكرة عليها
+  // كام؟») returns null from detectTourIntent, so the guard
+  // never blocks a folio / CRM answer. The 0c24 block below owns
+  // them.
+  const tourDetected = detectTourIntent(q, rawQuestion);
+  const tourWord = tourDetected !== null;
+
+  // Open work orders (wave-3 item 13) — computed early for the
+  // same reason as tourWord above: «إيه حالة أمر الشغل في غرفة
+  // 101؟» is a work-order question, not a housekeeping room
+  // status, and «إيه طلبات الصيانة المفتوحة؟» is a triage list,
+  // not the ops summary (0c12). A bare «صيانة» question («إيه
+  // الصيانة المتكررة المستحقة؟» / «إيه طلبات الصيانة؟» /
+  // «صيانة غرفة 302») returns null from detectWorkOrderIntent,
+  // so the guard never blocks the ops answer; a draft («ابعت
+  // رسالة لفني الصيانة») and an imperative («اعمل أمر شغل»)
+  // return null too, so the guard never blocks a real draft or
+  // the ops-action refusal. The 0c25 block below owns them.
+  const workDetected = detectWorkOrderIntent(q, rawQuestion);
+  const workWord = workDetected !== null;
+
+  // HR absence & performance (wave-3 item 14) — computed early for
+  // the same reason as workWord above: «مين غاب أكتر الشهر ده؟» is
+  // a monthly HR ranking, not today's shift absence (0c4) or the
+  // housekeeping absence (0c2), «مين الأول في النقاط الشهر ده؟»
+  // is a monthly points ranking, not today's HK points leader
+  // (0c), and «أداء الموظف مصطفى عامل إزاي؟» is a performance
+  // question, not an employee search (0c11) or a review reply
+  // (0c13). «مين غايب النهاردة؟» / «مين متأخر النهاردة؟» /
+  // «مين الأول في النقاط النهاردة؟» return null from
+  // detectHrIntent, so the guard never blocks the today answers.
+  // The 0c26 block below owns them.
+  const hrDetected = detectHrIntent(q, rawQuestion);
+  const hrWord = hrDetected !== null;
+
+  // Shift reconciliation (wave-3 item 15) — computed early for the
+  // same reason as hrWord: «فيه عجز في وردية امبارح؟» is a money
+  // reconciliation, not today's staffing shortage (0c4), and
+  // «الوردية الحالية المتوقع فيها كام؟» is a live-envelope money
+  // question, not today's staffing (0c4 shift_now). Bare
+  // «فيه نقص في الورديات؟» and «مين استلم الوردية؟» return null
+  // from detectReconIntent, so the guard never blocks them.
+  // The 0c27 block below owns them.
+  const reconDetected = detectReconIntent(q, rawQuestion);
+  const reconWord = reconDetected !== null;
+
+  // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
+  // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
+  // feature, not a money action — «اعمل» is in MONEY_ACTION_TOKENS,
+  // and «ابعت رسالة ترحيب» must draft, never refuse. Strong message
+  // words («رسالة»، «واتساب»، «ترحيب»…) route even with no guest
+  // named — the service then asks «لمين؟» with suggestions. Weak
+  // words («فكر»، «شكر»، «إنجليزي») need a guest/room context or a
+  // strong draft-type phrase, so a bare «شكرًا» to the assistant and
+  // «فكرني أدفع بكرة» fall through.
+  {
+    const strongMsgWord = has(
+      'رساله', 'رسالة', 'رسايل', 'واتساب', 'whatsapp', 'مسج', 'مسجات',
+      'ترحيب', 'تهنئه', 'تهنئة', 'عيد ميلاد', 'تذكير'
+    );
+    const weakMsgWord = has('فكر', 'فكّر', 'ذكر', 'ذكّر', 'شكر', 'انجليزي', 'إنجليزي', 'english');
+    const msgWord = strongMsgWord || weakMsgWord;
+    const roomMatch0 = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const bkMatch0 = rawQuestion.match(BK_RE);
+    const guestCtx =
+      has('ضيف', 'نزيل', 'عميل', 'غرفه', 'الغرفه') || !!roomMatch0 || !!bkMatch0;
+    const strongType = has(
+      'قبل الوصول', 'قبل ما يوصل', 'بعد المغادره', 'بعد المغادرة',
+      'عيد ميلاد', 'ترحيب', 'تهنئه', 'تهنئة'
+    );
+    // A weak draft word («فكر») with a money context («عليه فلوس»)
+    // names a debtor even with no «ضيف» word — «فكّر خالد اللي عليه
+    // فلوس». A self-reminder («فكرني أدفع بكرة») is not a guest
+    // draft: the «فكرني/ذكرني» token blocks the weak path (the strong
+    // path — «فكرني أبعت رسالة لخالد» — still routes).
+    const selfReminder = hasToken('فكرني', 'فكرينى', 'فكرنى', 'ذكرني', 'ذكرينى', 'ذكرنى');
+    const paymentCtx = has('عليه', 'عليها', 'فلوس', 'مستحق');
+    if (msgWord && !reviewReplyWord && !birthdayWord && (strongMsgWord || guestCtx || strongType || (weakMsgWord && paymentCtx && !selfReminder))) {
+      const birthdayWord = has('عيد ميلاد');
+      const preArrivalWord = has('قبل الوصول', 'قبل ما يوصل', 'قبل وصول', 'تاكيد وصول', 'تأكيد وصول', 'تاكيد الحجز', 'تأكيد الحجز');
+      const thankWord = has('شكر', 'بعد المغادره', 'بعد المغادرة', 'غادر', 'مغادره', 'مغادرة');
+      const paymentWord = has('دفع', 'دفعه', 'دفعة', 'عليه', 'عليها', 'فلوس', 'مستحق', 'رصيد', 'تذكير');
+      const englishWord = has('انجليزي', 'إنجليزي', 'english');
+      let template: WaDraftTemplate = 'welcome';
+      if (birthdayWord) template = 'birthday';
+      else if (preArrivalWord) template = 'pre_arrival';
+      else if (thankWord) template = 'thankyou';
+      else if (paymentWord) template = 'payment';
+      const guestQuery = extractWaGuestName(rawQuestion);
+      const roomNumber = roomMatch0?.[1];
+      if (englishWord) return { intent: 'wa_foreign', waTemplate: template, guestQuery, roomNumber };
+      if (birthdayWord) return { intent: 'wa_birthday', guestQuery, roomNumber };
+      if (preArrivalWord) return { intent: 'wa_pre_arrival', guestQuery, roomNumber };
+      if (thankWord) return { intent: 'wa_thankyou', guestQuery, roomNumber };
+      if (paymentWord) return { intent: 'wa_payment', guestQuery, roomNumber };
+      return { intent: 'wa_welcome', guestQuery, roomNumber };
+    }
+  }
+
+  // 0c0b. Price ACTION (wave-1 item 10) — BEFORE money_action (rule
+  // 0): the price verbs («غيّر سعر…» / «ارفع سعر الدبل» / «اعمل سعر
+  // جديد») ARE the feature's refusal, not a generic money action —
+  // «اعمل» and «عدل» are in MONEY_ACTION_TOKENS, and «غيّر سعر
+  // غرفة 101 لـ 900» must get the specific PRICE_ACTION_REFUSAL.
+  // Only a bare imperative counts: a question word ANYWHERE or a
+  // trailing ؟ makes it a question, so «نرفع الأسعار في عطلة نهاية
+  // الأسبوع؟» and «إيه السعر المناسب؟» fall through to 0c7 below.
+  // «اقترح» is NOT an action verb — it is a suggestion request.
+  // A currency word with NO room/type word is NOT a room-price
+  // action («غيّر سعر الدولار» is an FX action — 0c0d below), so
+  // this block skips it — same currency guard 0c7 uses.
+  {
+    const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
+    const endsWithQuestion = /[؟?]\s*$/.test(rawQuestion.trim());
+    const anyQuestionWord = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+    const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const typeCode = resolvePriceTypeCode(rawQuestion);
+    // NOTE: «سعّر» is deliberately NOT an action verb here — it
+    // normalises to the noun «سعر», so listing it would refuse bare
+    // price questions («سعر الليلة»). A «سعّر غرفة 101» imperative
+    // falls through to 0c7 and gets a suggestion instead — a
+    // graceful answer, not a refusal.
+    if (
+      priceWord &&
+      !endsWithQuestion &&
+      !anyQuestionWord &&
+      (!currencyWord || roomMatch || typeCode) &&
+      hasToken('غير', 'غيري', 'ارفع', 'ارفعي', 'خفض', 'خفضي', 'عدل', 'عدلي', 'حدد', 'حددي', 'اعمل', 'اعملي', 'زود', 'زودي', 'قلل', 'قللي', 'نزل', 'نزلي')
+    ) {
+      return { intent: 'price_action' };
+    }
+  }
+
+  // 0c0c. Smart-operations ACTION (wave-2 item 5) — BEFORE money_action
+  // (rule 0): the ops verbs («اقفل التدقيق الليلي» / «اعمل صيانة» /
+  // «سجل مفقود») ARE the feature's refusal, not a generic money action
+  // — «اعمل» and «سجل» are in MONEY_ACTION_TOKENS, and «سلم المفقود»
+  // must get the specific OPS_ACTION_REFUSAL. Only a bare imperative
+  // counts: a question word ANYWHERE or a trailing ؟ makes it a
+  // question, so «اقفل التدقيق الليلي؟» and «التدقيق الليلي جاهز
+  // يتقفل؟» fall through to 0c12 below. «سلم الوردية» is NOT caught
+  // here (no lost word) — it stays shift_handover / shift_action.
+  {
+    const auditWord = has('تدقيق ليلي', 'التدقيق الليلي', 'اغلاق اليوم', 'إغلاق اليوم', 'قفل اليوم', 'اقفل اليوم');
+    // A work-order create command («اعمل أمر شغل» / «سجل تذكرة
+    // صيانة») is refused here too — the phrase check (not the
+    // detection result, which returns null for imperatives).
+    const maintWord = has('صيانه', 'صيانة') || hasWorkOrderPhrase(q);
+    const lostWord = has('مفقود', 'مفقودات', 'ضايع', 'ضايعه', 'ضايعة');
+    const endsWithQuestion = /[؟?]\s*$/.test(rawQuestion.trim());
+    const anyQuestionWord = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
+    if (
+      !endsWithQuestion &&
+      !anyQuestionWord &&
+      ((auditWord && hasToken('اقفل', 'اقفلي', 'اغلق', 'اغلقي', 'اعمل', 'اعملي', 'انهي', 'أنهي', 'ابدا', 'ابدأ')) ||
+        (maintWord && hasToken('اعمل', 'اعملي', 'سجل', 'سجلي', 'انشئ', 'انشئي', 'صلح', 'اصلح', 'أصلح')) ||
+        (lostWord && hasToken('سجل', 'سجلي', 'سلم', 'سلمي', 'اعمل', 'اعملي', 'انشئ', 'انشئي')))
+    ) {
+      return { intent: 'ops_action' };
+    }
+  }
+
+  // 0c0d. FX / currency + guest exchange (wave-3 item 1) — READ-ONLY
+  // answers from the STORED rates (source + time). BEFORE money_action
+  // (rule 0): «حوّل» IS in MONEY_ACTION_TOKENS, so a conversion
+  // question would otherwise be refused as a money action. AFTER
+  // the price action (0c0b) so «غيّر سعر الدولار» gets the specific
+  // FX refusal here, and AFTER the review-reply guard (a quoted
+  // review text containing «سعر الدولار» stays a review question).
+  // Room/type words keep room-price questions with 0c7 («سعر الدبل
+  // بالدولار») and folio words keep invoice questions with 0c9 —
+  // both guards live inside detectFxIntent.
+  {
+    if (!reviewReplyWord) {
+      const fx = detectFxIntent(q, rawQuestion);
+      if (fx) {
+        return {
+          intent: fx.intent,
+          fxFromCurrency: fx.fxFromCurrency,
+          fxToCurrency: fx.fxToCurrency,
+          fxAmount: fx.fxAmount
+        };
+      }
+    }
+  }
 
   // 0. Money action — a verb asking the assistant to DO something.
   // A question that starts with مين/من/متي/فين/كم/ايه asks ABOUT a past
@@ -322,7 +1135,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // An interrogative ANYWHERE ("غرفة 103 مين بينضفها؟") is still a
   // question about who cleans, not an order to clean.
   const asksAboutAnywhere = /(مين|كم|كام|ايه|فين|هل|ليه|ازاي|كيف)/.test(q);
-  if (!asksAbout && !asksAboutAnywhere && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
+  if (!asksAbout && !asksAboutAnywhere && !reviewReplyWord && !prepWord && (has('نضف', 'نظف') || (hasToken('جهز', 'جهزي', 'عين', 'عيني', 'ابدا', 'ابداي', 'ابدئي', 'وزع', 'وزعي') && hkContext))) {
     return { intent: 'hk_action' };
   }
 
@@ -347,7 +1160,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   {
     const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
     // Specific room + ready/state words -> that room's status.
-    if (rm && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
+    // A documents question («إيه حالة مستندات غرفة 101؟») is
+    // owned by 0c18 — the docWord guard keeps it out of here. A
+    // pre-arrival question («غرفة 202 جاهزة لبكره؟») is owned by
+    // 0c19 — the prepWord guard keeps it out of here. A complaints
+    // question («إيه حالة شكوى غرفة 101؟») is owned by 0c21 —
+    // the complaintWord guard keeps it out of here.
+    if (rm && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && (has('جاهز') || has('حال', 'حاله', 'حالة', 'وضع'))) {
       return { intent: 'hk_room_status', roomNumber: rm[1] };
     }
     // Absence + coverage: «مين غايب ومين بيغطيه؟» — «بيغطي» is the
@@ -358,6 +1177,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const shiftOnly = has('ورديه', 'وردية') && !hkWord;
     if (
       !shiftOnly &&
+      !hrWord &&
       ((has('غايب', 'غايبه', 'غايبين', 'متغيب', 'غياب') && hkWord) ||
         has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا') ||
         (has('تغطيه', 'تغطية') && hkWord))
@@ -371,10 +1191,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     ) {
       return { intent: 'hk_late_rooms' };
     }
-    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام».
+    // Assignment: «مين ينظف إيه النهاردة؟» / «توزيع المهام». A
+    // partner-share question («توزيع الأرباح الشهر ده عامل
+    // إزاي؟») also carries «توزيع» + «عامل» (an HK word here) —
+    // the shareWord guard keeps it out of here (0c17 owns it).
     if (
       has('ينظف', 'ينضف', 'بينظف', 'بينضف') ||
-      (has('توزيع', 'توزيعه') && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
+      (has('توزيع', 'توزيعه') && !shareWord && (hkWord || has('مهام', 'مهمه', 'مهمة'))) ||
       (has('بيشتغل', 'يشتغل', 'بيشتغلوا') && hkWord)
     ) {
       return { intent: 'hk_assignment' };
@@ -383,13 +1206,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   if (has('متسخ')) {
     return { intent: 'hk_dirty_count' };
   }
-  if (has('جاهز') && has('غرف', 'غرفه')) {
+  if (has('جاهز') && has('غرف', 'غرفه') && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
     return { intent: 'hk_ready_rooms' };
   }
   if (has('مهام')) {
     return { intent: 'hk_tasks_today' };
   }
-  if (has('نقاط')) {
+  if (has('نقاط') && !hrWord) {
     return { intent: 'hk_points_leader' };
   }
 
@@ -412,6 +1235,1099 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       if (thisPage) return { intent: 'system_help', systemRoute: '__current__' };
       const page = matchSystemPageAny(q);
       if (page) return { intent: 'system_help', systemRoute: page.route };
+    }
+  }
+
+  // 0c4. Shifts & staff (wave-1 item 6) — read-only answers from the
+  // live FD shifts + attendance + approved leave. Placed after system
+  // help (0c3) and before availability (0d) and rule 8 (late_today):
+  // «مين غايب النهاردة؟» must reach the absence view, while bare
+  // «مين غايب؟» stays late_today. Imperatives («افتح وردية») are refused.
+  {
+    const shiftWord = has('ورديه', 'وردية', 'ورديات', 'شيفت', 'شيفتات');
+    const todayWord = has('النهارده', 'النهاردة', 'اليوم');
+    const staffWord = has('موظف', 'موظفين', 'موظفه', 'موظفة', 'شغل', 'شغالين');
+    // Action: an imperative to open/close/receive/hand over a shift.
+    if (
+      !asksAbout &&
+      !asksAboutAnywhere &&
+      shiftWord &&
+      hasToken('افتح', 'افتحي', 'اقفل', 'اقفلي', 'اغلق', 'اغلقي', 'سلم', 'سلمي', 'استلم', 'استلمي', 'ابدا', 'ابدأ', 'ابداي', 'انهي', 'أنهي')
+    ) {
+      return { intent: 'shift_action' };
+    }
+    // Handover: «مين استلم من مين؟» / «مين سلم الوردية لمين؟» / «مين
+    // استلم العهدة؟» — never a money receipt («مين استلم الدفعة؟»).
+    if (
+      has('استلم', 'استلمت', 'استلام', 'سلم', 'سلمت', 'تسليم', 'تسلم', 'تسلمت') &&
+      (has('من مين', 'ورديه', 'وردية', 'ورديات', 'عهد', 'عهده', 'عهدة') || hasToken('مين', 'من')) &&
+      !has('دفعه', 'دفعة', 'فلوس', 'مبلغ', 'حجز', 'فاتوره', 'فاتورة')
+    ) {
+      return { intent: 'shift_handover' };
+    }
+    // Current shift: «مين في الوردية دلوقتي؟» / «الوردية الحالية مين
+    // فيها؟» / «مين شغال في الوردية؟». A money question about the
+    // current shift («الوردية الحالية المتوقع فيها كام؟») is a
+    // live-envelope reconciliation (0c27), not staffing — guarded
+    // by reconWord.
+    if (
+      shiftWord &&
+      !reconWord &&
+      (has('دلوقتي', 'دلوقتى', 'الحاليه', 'الحالية', 'حاليا', 'حالياً', 'شغال', 'موجود', 'بيشتغل', 'يشتغل', 'بيشتغلوا', 'يشتغلوا') ||
+        has('مين في', 'مين فى', 'مين بال', 'مين اللي في', 'مين اللى فى'))
+    ) {
+      return { intent: 'shift_now' };
+    }
+    // Next shift: «مين جاي الوردية اللي جاية؟» / «الوردية الجاية مين فيها؟».
+    if (
+      shiftWord &&
+      (has('اللي جايه', 'اللى جايه', 'اللي جاية', 'الجايه', 'الجاية', 'التالية', 'الجاي', 'جايه', 'جاية', 'هييجي', 'هييجى') ||
+        has('مين جاي', 'مين اللي جاي', 'مين اللى جاي'))
+    ) {
+      return { intent: 'shift_next' };
+    }
+    // Shortage: «فيه نقص في الورديات؟» — never stock («ناقص في المخزن»).
+    // A money reconciliation («فيه عجز في وردية امبارح؟») is guarded
+    // out by reconWord and answered by 0c27 instead.
+    if (has('نقص', 'ناقص', 'ناقصه', 'ناقصة', 'عجز') && (shiftWord || staffWord) && !reconWord) {
+      return { intent: 'shift_shortage' };
+    }
+    // Absence + cover: «مين غايب النهاردة؟» / «مين غايب من الموظفين؟» /
+    // «مين بيغطي الوردية؟». Bare «مين غايب؟» has no today/staff/shift
+    // word and stays late_today (rule 8).
+    if (
+      !hrWord &&
+      ((has('غايب', 'غايبه', 'غايبين', 'غائب', 'غياب', 'متغيب') && (todayWord || staffWord || shiftWord)) ||
+        (has('بيغطي', 'يغطي', 'بيغطوا', 'يغطوا', 'تغطيه', 'تغطية') && shiftWord))
+    ) {
+      return { intent: 'shift_absence' };
+    }
+  }
+
+  // 0c5. Channels — Booking.com monthly receivable + commission,
+  // Airbnb per-reservation settlement, collection status (wave-1 item
+  // 7). AFTER shifts (0c4) so «مناوبة» questions stay shifts, and
+  // BEFORE availability (0d) and the channel-receivable rule (3):
+  // «بوكينج عليه كام الشهر ده؟» and «تسوية اير بي ان بي ايه؟» are
+  // settlement questions, not a plain total. Money-action
+  // (rule 0) already refused imperative settlement/payout verbs.
+  const channelWord = has('بوكينج', 'booking', 'اير بي', 'airbnb', 'ايربنب', 'قناه', 'قناة', 'قنوات', 'القناه');
+  const monthWord = has('شهر', 'شهري', 'الشهر');
+  const commissionWord = has('عموله', 'عمولة', 'كوميشن', 'commission');
+  const settlementWord = has('تسويه', 'تسوية', 'تسويات', 'مستحق', 'مستحقه', 'عليه كام', 'عليها كام');
+  const collectionWord = has('متحصل', 'متحصله', 'اتحصل', 'اتحصلت', 'وصل', 'وصلت', 'استلم', 'استلمنا', 'محصل', 'محصله', 'تحصيل');
+  const channelCode = parseChannelCode(q);
+  const periodMonth = parseChannelMonth(q, formatDateISO());
+  const bookingNumber = rawQuestion.match(BK_RE)?.[0]?.toUpperCase() || null;
+  const roomNumber = (q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i))?.[1] || null;
+  if (channelWord || (monthWord && settlementWord) || (commissionWord && (channelWord || monthWord)) || (collectionWord && (bookingNumber || roomNumber))) {
+    // Action verbs aimed at a settlement/payout («سجّل دفعة بوكينج»,
+    // «اعمل تسوية») are refused, not executed — never write money.
+    // NOTE: no short verb like «سوي» here — it is a substring of
+    // «تسوية» itself and would refuse plain settlement questions.
+    if (
+      has('سجل', 'سجلي', 'سجّل', 'اعمل', 'اعملي', 'انشئ', 'انشئي', 'ولد', 'ولّد', 'اشطب', 'شطب') &&
+      (settlementWord || has('دفعه', 'دفعة', 'تحويل'))
+    ) {
+      return { intent: 'channel_action' };
+    }
+    // Airbnb + settlement/month/money words → per-reservation settlement.
+    if (channelCode === 'AIRBNB' && (settlementWord || monthWord || commissionWord || has('ايه', 'ايه؟'))) {
+      return { intent: 'channel_airbnb', periodMonth: /الشهر اللي فات|الشهر الماضي|الشهر الفائت|الشهر اللى فات|شهر\s*\d|20\d{2}|يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر/.test(q) ? periodMonth : undefined };
+    }
+    // Commission — «عمولة بوكينج كام؟» / «عمولة القنوات كام الشهر ده؟».
+    if (commissionWord) {
+      return { intent: 'channel_commission', channelCode, periodMonth };
+    }
+    // Collection — «حجز BK-… اتحصل ولا لسه؟» / «بوكينج متحصلة ولا لسه؟».
+    if (collectionWord && (channelWord || bookingNumber || roomNumber)) {
+      return { intent: 'channel_collection', channelCode, bookingNumber: bookingNumber || undefined, roomNumber: roomNumber || undefined };
+    }
+    // Monthly settlement — «بوكينج عليه كام الشهر ده؟» / «تسوية الشهر ده؟».
+    if (settlementWord || monthWord) {
+      return { intent: 'channel_monthly', channelCode, periodMonth };
+    }
+  }
+
+  // 0c9. Guest folio (wave-2 item 2) — folio explanation / why-due /
+  // free-upgrade suggestion / preferences. AFTER channels (0c5) and
+  // BEFORE buffet (0c6): the 0c6 fb_action rule treats the noun
+  // «ضيف» as the verb «ضيف» (add) whenever «فاتورة» is present, so
+  // «اشرح فاتورة ضيف غرفة 101» would be refused as a buffet order
+  // if this block came later. Also BEFORE availability (0d) and
+  // guest CRM (0d2): 0d2 already catches guest+money words
+  // («فاتورة», «عليه») and «تفضيلات», so the folio phrasings must
+  // win here first. «حجز أحمد عليه كام» has no guest word and no
+  // folio word — it falls through to rule 6 booking_balance.
+  // «سعر غرفة 101» has no folio word and stays price. A bare
+  // «اشرح الفاتورة» (folio + explain words, no target) routes here
+  // too so the handler can ask for the room/name.
+  {
+    const guestWord = has('ضيف', 'نزيل', 'عميل');
+    const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const bkMatch = rawQuestion.match(BK_RE);
+    const folioWord = has('فاتوره', 'فاتورة', 'كشف حساب', 'كشف الحساب');
+    const explainWord = has('اشرح', 'شرح', 'فسر');
+    // «ليه» as a WORD, not a substring: plain has('ليه') also matches
+    // «عليه» (ع+ليه), which would steal the old «حجز أحمد عليه كام»
+    // booking_balance question. The boundary regex needs a real word
+    // start (space, ؟, or the و- conjunction) before «ليه».
+    const whyWord = /(?:^|[\s؟?و])(ليه|لماذا|ليش)(?:[\s؟?]|$)/.test(q);
+    const upgradeWord = has('ترقيه', 'ترقية');
+    const prefWord = has('تفضيل', 'تفضيلات');
+    const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'دفع', 'دفعه', 'دفعة');
+    const target = guestWord || roomMatch || bkMatch;
+    const folioTarget = {
+      guestQuery: extractGuestName(rawQuestion, FOLIO_STOP_WORDS),
+      roomNumber: roomMatch?.[1],
+      bookingNumber: bkMatch?.[0].toUpperCase()
+    };
+    // An invoice NUMBER (INV-…) is a search question, not a folio
+    // explanation: the folio handler resolves BK numbers / rooms /
+    // names only, so «اشرح فاتورة رقم INV-2026-0001؟» must fall
+    // through to 0c11 search_booking instead of failing to find a
+    // guest named «رقم inv».
+    const invMatch9 = rawQuestion.match(/INV-\d{4}-\d{4}/i);
+    if (upgradeWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'folio_upgrade', ...folioTarget };
+    }
+    // A bare guest name also counts as a target («إيه تفضيلات خالد
+    // منصور السيد؟» / «ليه خالد عليه كذا؟» have no «ضيف» word):
+    // extractGuestName already strips the folio verbs.
+    const namedTarget = target || folioTarget.guestQuery;
+    if (namedTarget && prefWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'folio_preferences', ...folioTarget };
+    }
+    if (namedTarget && whyWord && moneyWord && !invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'folio_why_due', ...folioTarget };
+    }
+    if (!invMatch9 && !reviewReplyWord && !corpWord && !shareWord && !docWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && ((folioWord && explainWord) || (target && (folioWord || (explainWord && moneyWord))))) {
+      return { intent: 'folio_explain', ...folioTarget };
+    }
+  }
+
+  // 0c6. Buffet & stock (wave-1 item 8) — read-only answers from the
+  // SAME sources as the Buffet page (/api/fb/manager + /fb/manage).
+  // AFTER channels (0c5) so «بوكينج متحصلة» stays a channel question,
+  // and BEFORE availability (0d) and the old buffet_sales/low_stock
+  // rules (14/15): «مبيعات البوفيه النهاردة» and «إيه اللي ناقص في
+  // البوفيه؟» get the rich answer now. Rule 14/15 stay as fallback
+  // for any buffet question this block misses. Money-action
+  // imperatives («اعمل طلب», «سجل طلب») were already refused by
+  // rule 0 — this block only refuses the remaining order verbs
+  // («اطلب», «ضيف») that rule 0 does not know.
+  {
+    const fbWord = has('بوفيه', 'بوفية', 'بوفيهات', 'البوفيه');
+    const stockWord = has('مخزن', 'مخزون', 'مخازن');
+    const lowWord = has('ناقص', 'ناقصه', 'ناقصة', 'نواقص', 'خلص', 'خلصت', 'خلصان', 'منخفض', 'منخفضه', 'منخفضة', 'صفر', 'نشتري', 'قايمه الشراء', 'قائمة الشراء');
+    const salesWord = has('مبيعات', 'بيع', 'ربح', 'ايراد', 'النهارده', 'اليوم', 'كام', 'دخل');
+    const topWord =
+      has('اكتر', 'أكتر', 'الأكثر', 'الاكثر', 'اعلي', 'أعلى', 'الأعلى') &&
+      has('بتتباع', 'بيتباع', 'يتباع', 'مبيع', 'مبيعات', 'بيع');
+    const invoiceWord = has('فاتوره', 'فاتورة', 'فواتير', 'طلبات', 'اوردر', 'اوردرات');
+    const openWord = has('متحصل', 'متحصله', 'مفتوح', 'مفتوحه', 'مفتوحة', 'مفتوحين', 'غير محصل', 'لسه ما اتحصل');
+    const recipeWord = has('وصفه', 'وصفة', 'وصفات', 'بيكسب', 'هامش');
+    const itemWord = has('صنف', 'الصنف', 'اصناف', 'الاصناف');
+    const staffWord = has('موظف', 'موظفين', 'موظفه', 'موظفة');
+    // Action: an imperative to order / add / void a buffet order.
+    // («اعمل طلب» / «سجل طلب» already hit rule 0 money_action.)
+    if (
+      !asksAbout &&
+      !asksAboutAnywhere &&
+      hasToken('اطلب', 'اطلبي', 'ضيف', 'ضيفي', 'اشطب', 'اشطبي', 'احذف', 'احذفي') &&
+      (fbWord || invoiceWord || has('طلب', 'اوردر'))
+    ) {
+      return { intent: 'fb_action' };
+    }
+    // Staff accounts: «حسابات الموظفين في البوفيه إيه؟» / «الموظفين
+    // عليهم كام بوفيه؟» — needs the buffet word (bare «حسابات
+    // الموظفين» could be payroll, so it falls through).
+    if (staffWord && fbWord) {
+      return { intent: 'fb_staff_accounts' };
+    }
+    // Recipe cost / margin: needs a recipe or item word — bare
+    // «تكلفة البوفيه كام؟» is today's cost, so it falls through to
+    // the sales answer below, not here.
+    if ((recipeWord || itemWord) && (fbWord || has('تكلفه', 'تكلفة'))) {
+      return { intent: 'fb_recipe_cost' };
+    }
+    // Top sellers — before sales (it shares the «مبيعات» word):
+    // «إيه أكتر حاجة بتتباع؟» / «أكتر صنف بيتباع في البوفيه؟».
+    if (topWord) {
+      return { intent: 'fb_top_sellers' };
+    }
+    // Open invoices — «الطلبات اللي لسه متحصلة كام؟» / «الفواتير
+    // المفتوحة في البوفيه». (A BK number + «متحصلة» already hit
+    // channel_collection in 0c5.) A company question («الفواتير
+    // المفتوحة لشركة النيل في البوفيه؟») is a corporate question
+    // (0c16 owns it) — the corpWord guard keeps it out of here. A
+    // partner question («الشريك الأول في البوفيه عليه كام؟») is a
+    // partner question (0c17 owns it) — the shareWord guard keeps
+    // it out of here. A complaints question («فيه شكاوى مفتوحة في
+    // البوفيه؟») is a complaints question (0c21 owns it) — the
+    // complaintWord guard keeps it out of here.
+    if ((fbWord || invoiceWord) && openWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'fb_open_invoices' };
+    }
+    // Low stock — buffet word or stock word + a low word. The only
+    // stock the assistant ever reports is FB, so «إيه ناقص في
+    // المخزن؟» is a buffet question too.
+    if ((fbWord || stockWord) && lowWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'fb_low_stock' };
+    }
+    // Today's sales — «مبيعات البوفيه النهاردة كام؟». A company
+    // question («شركة النيل في البوفيه عليها كام؟») is a corporate
+    // question (0c16 owns it) — the corpWord guard keeps it out. A
+    // partner question («الشريك الأول في البوفيه عليه كام؟») is a
+    // partner question (0c17 owns it) — the shareWord guard keeps
+    // it out. A complaints question («شكاوى البوفيه عليها كام؟»)
+    // is a complaints question (0c21 owns it) — the complaintWord
+    // guard keeps it out.
+    if (fbWord && salesWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'fb_sales_today' };
+    }
+  }
+
+  // 0c7. Price suggestions (wave-1 item 10, LAST wave-1 item) —
+  // suggestion ONLY: the assistant never changes a price. AFTER
+  // buffet (0c6) so «سعر البوفيه كام؟» stays a buffet question, and
+  // BEFORE availability (0d), rule 6 booking_balance («كام» + room
+  // number), rule 3 channel_receivable, and 0e alerts: «فيه غرف
+  // سعرها غلط؟» carries سعر + غلط and is a price question, while a
+  // bare «فيه حاجة غلط؟» (no سعر word) still falls through to
+  // alerts. Order inside: weekend → channel compare → anomalies →
+  // suggest. A price word + a currency word (دولار/يورو/صرف) with NO
+  // room/type word is NOT a room-price question (FX belongs to wave
+  // 3) — 0c7 skips it entirely.
+  {
+    const priceWord = has('سعر', 'أسعار', 'اسعار', 'تسعير', 'التسعير');
+    // An audit question («مين غيّر سعر غرفة 101؟») asks WHO changed
+    // the price — it is not a price suggestion (0c15 owns it). A
+    // complaints question («الضيف اشتكى من سعر الغرفة 101») asks
+    // about the complaint — it is not a price suggestion either
+    // (0c21 owns it).
+    if (priceWord && !reviewReplyWord && !auditWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      const roomMatch = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+      const typeCode = resolvePriceTypeCode(rawQuestion);
+      const currencyWord = has('دولار', 'يورو', 'عمله', 'عملة', 'صرف', 'usd', 'eur', 'جنيه استرليني');
+      if (!currencyWord || roomMatch || typeCode) {
+        const weekendWord = has('ويك', 'عطله', 'عطلة', 'نهايه الاسبوع', 'نهاية الأسبوع', 'نهاية الاسبوع', 'جمعه', 'الجمعة', 'سبت', 'السبت');
+        const channelWordP = has('بوكينج', 'booking', 'اير بي', 'airbnb', 'ايربنب', 'قناه', 'قناة', 'قنوات');
+        const compareWord = has('ارخص', 'أرخص', 'اغلى', 'أغلى', 'مقارنه', 'مقارنة', 'قارن', 'فرق', 'ولا');
+        const oddWord = has('غلط', 'شاذ', 'شاذه', 'شاذة', 'غريب', 'غريبه', 'غريبة', 'مش مظبوط', 'مش طبيعي', 'مبالغ', 'اقل بكتير', 'أقل بكثير');
+        const suggestWord = has('اقترح', 'اقترحلي', 'المناسب', 'مناسب', 'ايه السعر', 'كام السعر', 'سعر الليله', 'سعر الليلة', 'راس السنه', 'رأس السنة');
+        const priceDate = resolvePriceDate(rawQuestion, formatDateISO());
+        if (weekendWord) {
+          return { intent: 'price_weekend' };
+        }
+        if (channelWordP && compareWord) {
+          return { intent: 'price_channel_compare', priceTypeCode: typeCode, priceDate: priceDate?.iso };
+        }
+        if (oddWord) {
+          return { intent: 'price_anomalies' };
+        }
+        if (suggestWord || roomMatch || typeCode || priceDate) {
+          return {
+            intent: 'price_suggest',
+            roomNumber: roomMatch?.[1],
+            priceTypeCode: typeCode,
+            priceDate: priceDate?.iso
+          };
+        }
+        // Any other price question («سعر الغرفة كام؟») still gets the
+        // per-type table for tonight — it IS a price question.
+        return { intent: 'price_suggest' };
+      }
+    }
+  }
+
+  // 0c8. Deeper money (wave-2 item 1) — read-only answers from the
+  // SAME sources as the GL page. AFTER price (0c7) so «سعر» questions
+  // stay price questions, and BEFORE availability (0d) and the old
+  // money rules below: «كسبنا كام الشهر ده؟» (rule 5) and «مصروفات
+  // الشهر» (rule 16) and «إيراد اليوم» (rule 17) keep their existing
+  // answers — this block only catches the DEEPER phrasings (detail /
+  // revenue+expense together / cash flow in-out / biggest expense /
+  // supplier payables / profit distribution). Only this month and
+  // last month are supported: a NAMED month («ديسمبر»، «2026-11»)
+  // is deliberately NOT routed here, so the assistant never answers
+  // a named month with this month's numbers — it falls through and
+  // says it does not understand instead of giving a wrong figure.
+  {
+    const namedMonth =
+      /يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر|20\d{2}-\d{2}/.test(q);
+    if (!namedMonth) {
+      const moneyWord = has('فلوس', 'نقود', 'كاش', 'نقدي', 'نقد');
+      const profitWord = has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي');
+      const revenueWord = has('ايراد', 'ايرادات', 'الإيرادات', 'دخل');
+      const expenseWord = has('مصروف', 'مصروفات', 'مصاريف', 'صرفنا');
+      const detailWord = has('تفصيل', 'بالتفصيل', 'تفصيلي', 'تفاصيل');
+      const supplierWord = has('مورد', 'موردين', 'الموردين');
+      const distWord = has('توزيع', 'توزيعات');
+      const flowWord = has('داخل', 'داخله', 'الداخله', 'خارج', 'خارجه', 'الخارجه', 'تدفق');
+      const topWord = has('اكبر', 'أكبر', 'اعلي', 'أعلى');
+      const monthWord = has('الشهر', 'شهر');
+      const todayWord = has('النهارده', 'اليوم', 'النهاردة');
+      const lastMonthWord = has(
+        'الشهر اللي فات', 'الشهر الماضي', 'الشهر الفائت', 'الشهر اللى فات', 'الشهر السابق'
+      );
+      const period: 'today' | 'month' | 'last_month' = lastMonthWord
+        ? 'last_month'
+        : todayWord
+          ? 'today'
+          : 'month';
+      // Profit distribution — «توزيعات الأرباح وصلت لفين؟». A
+      // partner-share question («توزيع الأرباح الشهر ده عامل
+      // إزاي؟») is owned by 0c17 — the shareWord guard keeps it
+      // out of here.
+      if (distWord && profitWord && !shareWord) {
+        return { intent: 'money_profit_distribution' };
+      }
+      // Supplier payables — «علينا كام للموردين؟».
+      if (supplierWord && has('علينا', 'كام', 'كم', 'مستحق', 'مديون', 'دين')) {
+        return { intent: 'money_payables' };
+      }
+      // Cash flow — «الفلوس الداخلة والخارجة النهاردة/الشهر ده؟».
+      if (flowWord && (moneyWord || has('خزن', 'خزينه', 'الخزنه'))) {
+        return { intent: 'money_cash_flow', moneyPeriod: period };
+      }
+      // Top expense — «أكبر مصروف الشهر ده إيه؟» (month only: a
+      // TODAY question must fall through to the old rules).
+      if (topWord && expenseWord && period !== 'today') {
+        return { intent: 'money_top_expense', moneyPeriod: period };
+      }
+      // P&L detail — «إيرادات الشهر ده كام؟ ومصروفاته؟» / «كسبنا كام
+      // الشهر ده بالتفصيل؟» / «إيراد الشهر ده كام؟» (month only:
+      // «كم إيراد اليوم ومصروف اليوم؟» must stay revenue_today —
+      // never answer a today question with month numbers).
+      if (
+        period !== 'today' &&
+        ((detailWord && (profitWord || revenueWord || expenseWord)) ||
+          (revenueWord && expenseWord) ||
+          (revenueWord && monthWord))
+      ) {
+        return { intent: 'money_pnl_detail', moneyPeriod: period };
+      }
+    }
+  }
+
+
+  // 0c10. Forecasting & offers (wave-2 item 3) — occupancy forecast
+  // / empty nights / peak demand / offer suggestion. AFTER price
+  // (0c7) so «نرفع الأسعار في عطلة نهاية الأسبوع؟» stays
+  // price_weekend, and AFTER deeper money (0c8) so «الفلوس الداخلة
+  // والخارجة» stays cash flow. BEFORE availability (0d) and the old
+  // occupancy rule (19): «إيه الإشغال المتوقع الأسبوع الجاي؟» carries
+  // «إشغال» and would otherwise fall to plain occupancy, and «فيه
+  // ليالي فاضية الأسبوع الجاي؟» carries «فاضية» and would otherwise
+  // fall to plain availability. The triggers are narrow on purpose:
+  // - a forecast word («متوقع»/«توقع»/«تنبؤ») + an occupancy word, or
+  //   an occupancy word + a RANGE word («الأسبوع الجاي»/«الأيام
+  //   الجاية») — so «إيه الإشغال النهاردة؟» (today, no range, no
+  //   forecast word) still falls through to rule 19 occupancy;
+  // - empty nights need the range word too, so «هل فيه غرف فاضية
+  //   يوم 20؟» (a single named date) and bare «هل فيه غرف فاضية؟»
+  //   still fall through to 0d availability;
+  // - «عرض» is matched as a WORD (boundary regex), not a substring —
+  //   plain has('عرض') would also match «اعرض» («اعرض لي
+  //   الحجوزات»). Same for the peak-demand word «الطلب» («اطلب»
+  //   must not trigger it).
+  {
+    const forecastWord = has('متوقع', 'توقع', 'توقعات', 'تنبو', 'تنبؤ', 'تتنبا', 'تتنبأ');
+    const occWord = has('اشغال', 'إشغال');
+    const rangeWord = has(
+      'الاسبوع الجاي', 'الأسبوع الجاي', 'الاسبوع القادم', 'الأسبوع القادم',
+      'الايام الجايه', 'الأيام الجاية', 'الايام الجاية', 'الأيام الجايه',
+      'الشهر الجاي', 'الشهر القادم', 'الاسبوع ده', 'الأسبوع ده', 'الاسبوع دا'
+    );
+    const emptyWord = has('فاضي', 'فاضيه', 'فاضية', 'فاضيين', 'خاليه', 'خالية');
+    // «عرض»/«خصم» as a real word: «اعرض» must not match.
+    const offerWord = /(?:^|[\s؟?و])(عروض|عرض|خصم|تخفيضات|تخفيض)(?:[\s؟?]|$)/.test(q);
+    // Peak demand: «الطلب» as a real word («اطلب» must not match) +
+    // a high-demand word.
+    const peakWord =
+      /(?:^|[\s؟?و])(الطلب|طلب)(?:[\s؟?]|$)/.test(q) &&
+      has('عالي', 'عالى', 'مرتفع', 'قوي', 'ذروه', 'ذروة', 'موسم', 'زحمه', 'زحمة');
+    const weekWord = has('الاسبوع', 'الأسبوع', 'الايام', 'الأيام');
+    // Offer — «اقترح عرض لليالي الفاضية» — needs an offer word +
+    // an empty/range/forecast/week context.
+    if (offerWord && (emptyWord || rangeWord || forecastWord || weekWord)) {
+      return { intent: 'forecast_offer' };
+    }
+    // Peak — «إمتى الطلب هيكون عالي؟».
+    if (peakWord) {
+      return { intent: 'forecast_peak' };
+    }
+    // Empty nights — «فيه ليالي فاضية الأسبوع الجاي؟».
+    if (emptyWord && rangeWord) {
+      return { intent: 'forecast_empty_nights' };
+    }
+    // Occupancy forecast — «إيه الإشغال المتوقع الأسبوع الجاي؟».
+    if ((forecastWord && occWord) || (occWord && rangeWord)) {
+      return { intent: 'forecast_occupancy' };
+    }
+  }
+
+  // 0c11. Natural-language search (wave-2 item 4) — find things by
+  // name/number/keyword from the SAME live sources as the top-bar
+  // global search (GET /api/search): guests, bookings, invoices, a
+  // room's bookings, guest notes, employees. AFTER folio (0c9) so
+  // «فين فاتورة رقم BK-…؟» keeps its folio explanation, and AFTER
+  // forecast (0c10) so «اعرض لي الحجوزات» (the «اعرض» verb) never
+  // lands here. BEFORE availability (0d) so «إيه حجوزات الغرفة 101؟»
+  // is a search of THAT room's bookings, not an availability check.
+  // The search verb «دور» is a word-boundary match followed by
+  // على/عن/لي or a guest word — plain has('دور') would also match the
+  // noun in «دور الموظف» (the employee's role). A money word keeps a
+  // room question in rule 6 booking_balance, and an availability
+  // word / date hint keeps it in 0d availability.
+  {
+    const bkMatch11 = rawQuestion.match(BK_RE);
+    const invMatch11 = rawQuestion.match(/INV-\d{4}-\d{4}/i);
+    const roomMatch11 =
+      q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    const bookingsWord = has('حجز', 'حجوزات');
+    const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة', 'دفع', 'دفعه', 'دفعة');
+    // Booking / invoice by number — «فين فاتورة رقم BK-2026-0001؟»
+    // was already handled by folio (0c9) when it carries a folio word;
+    // a bare number question lands here. But a BK number WITH a money
+    // word («حجز BK-2026-0001 كم عليه؟») is a BALANCE question — it
+    // stays in rule 6 booking_balance, which answers the official due
+    // and the pending-as-paid due, not a search card. And a BK number
+    // with a what-changed word («إيه اللي اتغير في الحجز BK-…؟») is
+    // an audit question (0c15 owns it), not a search card.
+    if (bkMatch11 && !moneyWord && !reviewReplyWord && !auditWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'search_booking', bookingNumber: bkMatch11[0].toUpperCase() };
+    }
+    if (invMatch11 && !reviewReplyWord) {
+      return { intent: 'search_booking', invoiceNumber: invMatch11[0].toUpperCase() };
+    }
+    // A room's bookings — «إيه حجوزات الغرفة 101؟» — but NOT when a
+    // money word is present («حجز غرفة 101 عليه كام؟» is rule 6) and
+    // NOT when it is an availability question («حجز غرفة 101 متاح
+    // يوم 20؟» is 0d) and NOT when it is an audit question («إيه
+    // اللي اتغير في حجز غرفة 101؟» is 0c15).
+    const availWord11 = has('متاح', 'متاحه', 'متاحة', 'فاضي', 'فاضيه', 'فاضية', 'شاغر', 'شاغره', 'متوفر', 'متوفره', 'متوفرة');
+    const dateHint11 =
+      /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/-]\s*\d{1,2}/.test(q) ||
+      has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
+    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return { intent: 'search_room', roomNumber: roomMatch11[1] };
+    }
+    // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
+    // A maintenance question is not a notes search: «إيه طلبات
+    // الصيانة؟» is the ops maintenance summary (0c12 owns it) —
+    // unless it explicitly asks about notes («… في ملاحظات
+    // الضيوف») or carries a search verb.
+    const notesWord = has('ملاحظات', 'ملاحظه', 'شكاوي', 'شكوى', 'طلبات');
+    const notesSearchVerb =
+      /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
+    const maintWithoutNotes = has('صيانه') && !has('ملاحظات', 'ملاحظه') && !notesSearchVerb;
+    if (notesWord && !maintWithoutNotes && !reviewReplyWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      const keyword = extractNotesKeyword(rawQuestion);
+      if (keyword) {
+        return { intent: 'search_notes', searchQuery: keyword };
+      }
+    }
+    // Employees by name — «مين الموظف اللي اسمه مصطفى؟». Job words
+    // are stopped too, so «موظف الاستقبال مين؟» (a role question)
+    // never searches for a person called «الاستقبال».
+    const employeeWord = has('موظف', 'موظفين', 'موظفه');
+    if (employeeWord && !hrWord) {
+      const name = extractGuestName(rawQuestion, [
+        ...SEARCH_STOP_WORDS,
+        'استقبال', 'الاستقبال', 'محاسب', 'المحاسب', 'مدير', 'المدير',
+        'شيف', 'الشيف', 'نظافه', 'النظافه', 'صيانه', 'الصيانه', 'امن', 'الامن'
+      ]);
+      if (name) {
+        return { intent: 'search_employee', searchQuery: name };
+      }
+    }
+    // Guests by name / phone — «دوّر على أحمد». The verb (optionally
+    // with a ت/ي prefix: «تدوّر») must be followed by على/عن/لي or a
+    // guest word, so «دور الموظف» and «إيه دور موظف الاستقبال؟»
+    // never search.
+    const searchVerb =
+      /(?:^|[\s؟?و])(?:ت|ي)?(دور|ابحث|بحث|لاقي|اوجد|فتش)(?:\s+(علي|عن|لي|لل|ضيف|نزيل|عميل|الضيف|النزيل|العميل))/.test(q);
+    if (searchVerb && !corpWord && !shareWord && !docWord && !prepWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      const name = extractGuestName(rawQuestion, SEARCH_STOP_WORDS);
+      if (name) {
+        return { intent: 'search_guest', searchQuery: name };
+      }
+    }
+  }
+
+  // 0c12. Smart operations (wave-2 item 5) — night-audit readiness,
+  // repeated (preventive) maintenance, housekeeping leaderboard, lost &
+  // found. AFTER search (0c11) so «موظف الصيانة مين؟» stays an
+  // employee search and «دوّر على مفقود» stays a guest search, and
+  // BEFORE availability (0d) so «فيه مفقودات في غرفة 101؟» is a
+  // lost-found question, not an availability check. The leaderboard
+  // here is period-aware (day/week/month) — the existing
+  // `hk_points_leader` (0c, word «نقاط») only ever shows today, so
+  // «مين الأول في النقاط؟» keeps its existing answer and «مين الأول
+  // في النظافة؟» / «لوحة صدارة النظافة» land here.
+  {
+    const roomMatch12 =
+      q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+    // Night audit — «التدقيق الليلي جاهز يتقفل؟» / «نقفل اليوم؟» /
+    // «إغلاق اليوم» / «إيه اللي ناقص عشان نقفل اليوم؟». Imperatives
+    // («اقفل التدقيق الليلي») were already refused by 0c0c above.
+    const auditWord =
+      (has('تدقيق') && has('ليلي')) ||
+      ((has('قفل') || has('اغلاق', 'إغلاق')) && has('اليوم', 'النهارده', 'النهاردة'));
+    if (auditWord) {
+      return { intent: 'ops_night_audit' };
+    }
+    // Repeated (preventive) maintenance — «إيه الصيانة المتكررة
+    // المستحقة؟» / «فيه صيانة متأخرة؟» / «إيه طلبات الصيانة؟» /
+    // «صيانة غرفة 302». «موظف الصيانة مين؟» never reaches here (0c11
+    // employee search runs first, and it carries no maintenance
+    // context word below). A work-order TRIAGE question («إيه طلبات
+    // الصيانة المفتوحة؟» / «أقدم طلب صيانة؟») is owned by 0c25 —
+    // the workWord guard keeps it out of here.
+    const maintWord = has('صيانه', 'صيانة');
+    const maintCtx = has(
+      'مستحق', 'مستحقه', 'متاخر', 'متأخر', 'متأخره', 'مفتوح', 'مفتوحه',
+      'دوري', 'دوريه', 'متكرر', 'متكرره', 'وقائي', 'وقائيه', 'طلبات',
+      'اعطال', 'أعطال', 'ايه', 'فيه', 'هل', 'كام', 'كم'
+    );
+    if (maintWord && (maintCtx || roomMatch12) && !workWord) {
+      return { intent: 'ops_maintenance', roomNumber: roomMatch12?.[1] };
+    }
+    // Housekeeping leaderboard — «مين الأول في النظافة؟» / «لوحة
+    // صدارة النظافة» / «ترتيب النظافة الأسبوع ده؟». Period from the
+    // question: week («الأسبوع») / month («الشهر») / day (default).
+    // «مين الأول في النقاط؟» never reaches here — 0c fires first.
+    const boardWord =
+      (has('صداره', 'صدارة') && has('نظاف', 'تنظيف', 'نقاط')) ||
+      (has('ترتيب') && has('نظاف', 'تنظيف')) ||
+      (has('الاول', 'الأول') && has('نظاف', 'تنظيف'));
+    if (boardWord) {
+      const period: OpsPeriod = has('الاسبوع', 'الأسبوع')
+        ? 'week'
+        : has('الشهر')
+          ? 'month'
+          : 'day';
+      return { intent: 'ops_leaderboard', opsPeriod: period };
+    }
+    // Lost & found — «فيه مفقودات؟» / «إيه المفقودات اللي لسه عندنا؟»
+    // / «فيه حاجات ضايعة؟». Status slice: returned («اتسلمت») /
+    // disposed («اتلفت») / held (default overview).
+    const lostWord = has('مفقود', 'مفقودات', 'ضايع', 'ضايعه', 'ضايعة', 'ضايعين');
+    // A documents question («إيه المستندات المفقودة؟») is owned
+    // by 0c18 — the docWord guard keeps it out of here. A
+    // complaints question («إيه الشكاوى المفقودة؟») is owned by
+    // 0c21 — the complaintWord guard keeps it out of here.
+    if (lostWord && !docWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      const lostStatus: OpsLostFilter = has('اتسلم', 'اتسلمت', 'مستلمه', 'مستلمة', 'استلم')
+        ? 'RETURNED'
+        : has('اتلف', 'أتلف', 'اتلفت', 'اتلفت')
+          ? 'DISPOSED'
+          : null;
+      return { intent: 'ops_lost_found', opsLostStatus: lostStatus };
+    }
+  }
+
+  // 0c13. Foreign-guest + review reply drafts (wave-2 item 6) —
+  // DRAFTS ONLY, never sent or published. AFTER ops (0c12) and BEFORE
+  // availability (0d): a reply question names a room («ضيف غرفة
+  // 202») but is a draft, not an availability check. The 0c0/0c9/0c7/
+  // 0c11 guards above (reviewReplyWord) keep a quoted review text
+  // from being stolen by WhatsApp / folio / price / search.
+  // - «جهّز رد بالإنجليزي على رسالة إيلينا» → rr_foreign_reply (en)
+  // - «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202» → rr_farewell
+  // - «رد على تقييم سلبي: الغرفة كانت وسخة» → rr_review_negative
+  //   (the text + rating come FROM the question — there are no review
+  //   records in the system, so nothing is invented)
+  // - «رد على تقييم إيجابي» → rr_review_positive
+  // - «رد على تقييم» (no sentiment word) → rr_review, which asks
+  //   for the sentiment + text.
+  // Language: an explicit English/French word wins; otherwise the
+  // guest's language (foreign → English, Egyptian → Arabic); review
+  // replies default to Arabic unless the question names a language.
+  {
+    const reviewWord = has('تقييم', 'تقييمات', 'ريفيو', 'review');
+    const replyWord = /(?:^|[\s؟?و])(رد|الرد|ردود|أجب|اجب)(?:[\s؟?]|$)/.test(q);
+    const farewellWord = has('وداع', 'وداعا', 'وداعًا', 'توديع');
+    if ((reviewWord && !hrWord) || replyWord || farewellWord) {
+      const englishWord = has('انجليزي', 'إنجليزي', 'english');
+      const frenchWord = has('فرنسي', 'فرنساوي', 'فرانساوي', 'french');
+      const rrLanguage: ReviewReplyLanguage | undefined = frenchWord
+        ? 'fr'
+        : englishWord
+          ? 'en'
+          : undefined;
+      const roomMatch13 =
+        q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
+      const guestWord13 = has('ضيف', 'نزيل', 'عميل', 'اجنبي', 'الأجنبي', 'اجنبيه', 'الأجنبيه');
+      // The name comes from the part BEFORE any ':' or quote — a
+      // quoted review text («الغرفة كانت وسخة») must never leak
+      // words into the guest name.
+      const nameSource = rawQuestion.split(/[:«"]/)[0];
+      const guestQuery = extractGuestName(nameSource, REVIEW_STOP_WORDS);
+      const reviewText = extractReviewText(rawQuestion);
+      const reviewRating = extractReviewRating(rawQuestion);
+      const target = guestWord13 || roomMatch13 || guestQuery;
+      if (reviewWord) {
+        const negativeWord = has('سلبي', 'سلبية', 'سلبيه', 'سيئ', 'سيء', 'وحش', 'غاضب', 'زعلان', 'مستاء');
+        const positiveWord = has('ايجابي', 'إيجابي', 'ايجابيه', 'إيجابية', 'ممتاز', 'رائع', 'جميل', 'مبهر', 'مدهش', 'حلو');
+        if (negativeWord) {
+          return { intent: 'rr_review_negative', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+        }
+        if (positiveWord) {
+          return { intent: 'rr_review_positive', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+        }
+        return { intent: 'rr_review', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
+      if (farewellWord && target) {
+        return { intent: 'rr_farewell', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
+      if (replyWord && (has('رسال', 'رسالة', 'رساله') || target || englishWord || frenchWord)) {
+        return { intent: 'rr_foreign_reply', rrLanguage, reviewText, reviewRating, guestQuery, roomNumber: roomMatch13?.[1] };
+      }
+    }
+  }
+
+  // 0c14. Pending-approvals triage (wave-3 item 2) — READ-ONLY.
+  // AFTER review replies (0c13) and BEFORE availability (0d), and
+  // after rule 0, so an approval imperative («اعتمد الموافقة دي»)
+  // is already refused as money_action before it can reach the
+  // detail intent. The generic «إيه الموافقات؟» (no «معلقة» /
+  // «أهم» / «من مين» / APR number) does NOT match here and still
+  // falls through to the existing `approvals_pending` intent
+  // (rule 9) unchanged.
+  // - «إيه الموافقات المعلقة؟» → appr_list
+  // - «إيه أهم موافقة معلقة؟» → appr_urgent
+  // - «الموافقات المعلقة من مين؟» → appr_by_requester
+  // - «الموافقة APR-2026-0001 دي بتاعت إيه؟» → appr_detail
+  {
+    const appr = detectApprovalsTriageIntent(q, rawQuestion);
+    if (appr) {
+      return { intent: appr.intent, approvalNumber: appr.approvalNumber };
+    }
+  }
+
+  // 0c15. Audit-log questions (wave-3 item 3) — READ-ONLY answers
+  // from the same live source as the Audit Log page (`audit_logs`).
+  // AFTER triage (0c14) and BEFORE availability (0d). The detection
+  // was already computed up top as `auditDetected` (it also guards
+  // the 0c7 price block and the 0c11 search block, so «مين غيّر سعر
+  // غرفة 101؟» never becomes a price suggestion and «إيه اللي اتغير
+  // في الحجز BK-2026-0001؟» never becomes a search card). The
+  // generic «إيه الموافقات؟» never matches here and still falls
+  // through to `approvals_pending` (rule 9); «التدقيق الليلي جاهز
+  // يتقفل؟» never matches here («تدقيق ليلي» is not an audit-log
+  // word) and still reaches `ops_night_audit` (0c12).
+  // - «مين عمل إيه النهاردة؟» → audit_today
+  // - «إيه اللي اتغير في الحجز BK-2026-0001؟» → audit_booking_history
+  // - «مين غيّر سعر غرفة 101؟» → audit_price_change
+  // - «مين دخل على النظام امبارح؟» → audit_logins
+  // - «فيه حد رفض موافقة النهاردة؟» → audit_approval_decisions
+  {
+    if (auditDetected) {
+      return {
+        intent: auditDetected.intent,
+        auditBookingNumber: auditDetected.bookingNumber,
+        auditRoomNumber: auditDetected.roomNumber,
+        auditDateOffset: auditDetected.dateOffset,
+        auditDecisionFilter: auditDetected.decisionFilter
+      };
+    }
+  }
+
+  // 0c16. Corporate balances (wave-3 item 4) — READ-ONLY answers
+  // from the same live sources as the booking card / folio (folio
+  // totals + payment rows of the company's linked bookings). AFTER
+  // audit (0c15) and BEFORE availability (0d). The detection was
+  // already computed up top as `corpDetected` (it also guards the
+  // 0c6 buffet-sales branch, the 0c9 folio block and the 0c11 search
+  // block, so «اشرح فاتورة شركة النيل» never becomes a folio
+  // explanation and «دوّر على شركة النيل» never becomes a guest
+  // search). The generic «إيه الشركات؟» (a company word with no
+  // balance word) does NOT match here and falls through to unknown
+  // — the assistant asks what the user wants to know about the
+  // company instead of guessing a balance.
+  // - «شركة النيل عليها كام؟» → corp_balance
+  // - «إيه أرصدة الشركات؟» → corp_all
+  // - «شركة النيل دفعت كام الشهر ده؟» → corp_paid (this month;
+  //   «الشهر اللي فات» → last month, «النهاردة» → today)
+  {
+    if (corpDetected) {
+      return {
+        intent: corpDetected.intent,
+        corpQuery: corpDetected.query,
+        corpPeriod: corpDetected.period
+      };
+    }
+  }
+
+  // 0c17. Partner profit shares (wave-3 item 5) — READ-ONLY answers
+  // from the same live sources as the Profit Distribution page
+  // (partners + distributions + withdrawals + the 2305 ledger).
+  // AFTER corporate (0c16) and BEFORE availability (0d). The
+  // detection was already computed up top as `shareDetected` (it
+  // also guards the 0c8 deeper-money profit-distribution branch,
+  // the 0c9 folio block and the 0c11 search block, so «نصيب الشريك
+  // الأول كام؟» never becomes a folio explanation and «دوّر على
+  // الشريك الأول» never becomes a guest search). The deeper-money
+  // «توزيعات الأرباح وصلت لفين؟» is deliberately NOT caught here
+  // and stays `money_profit_distribution`.
+  // - «نصيب الشريك الأول كام؟» → share_partner
+  // - «توزيع الأرباح الشهر ده عامل إزاي؟» → share_status (the
+  //   period word routes the question; the answer always shows the
+  //   latest distributions with their periods named. «إيه
+  //   التوزيعات المعلقة؟» → pending only; a PD-… number → that
+  //   distribution)
+  // - «الشريك الأول سحب كام الشهر ده؟» → share_withdrawals (this
+  //   month; «الشهر اللي فات» → last month, «النهاردة» → today,
+  //   no period → all time)
+  {
+    if (shareDetected) {
+      return {
+        intent: shareDetected.intent,
+        shareQuery: shareDetected.query,
+        sharePeriod: shareDetected.period,
+        shareStatusFilter: shareDetected.statusFilter,
+        shareDistributionNumber: shareDetected.distributionNumber
+      };
+    }
+  }
+
+  // 0c18. Guest documents (wave-3 item 6) — READ-ONLY answers
+  // from the same live sources as the Guests page / OCR page
+  // (ocr_documents + active stays). AFTER partner shares (0c17)
+  // and BEFORE availability (0d). The detection was already
+  // computed up top as `docDetected` (it also guards the 0c2
+  // housekeeping room-status / ready-rooms branches, the 0c9 folio
+  // block, the 0c11 search block, the 0c12 lost-found branch and
+  // the generic pending / low-stock rules, so «إيه حالة مستندات
+  // غرفة 101؟» never becomes a housekeeping room status and «فيه
+  // مستندات معلّقة للمراجعة؟» never becomes the approvals-pending
+  // list). The assistant never asks for a document and never
+  // changes a document's state.
+  // - «مين من الضيوف ناقصه مستندات؟» → docs_missing (current
+  //   guests missing a front / back / passport / marriage
+  //   certificate, pending scans shown separately)
+  // - «الضيف في غرفة 101 ناقصه إيه؟» → docs_guest (one guest by
+  //   room, booking number or name)
+  // - «فيه مستندات معلّقة للمراجعة؟» → docs_pending (the OCR
+  //   review queue, oldest first, unlinked drafts included)
+  // A complaints question («الضيف اشتكى إن مستنداته ناقصة») is
+  // owned by 0c21 — the complaintWord guard keeps it out of here.
+  {
+    if (docDetected && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return {
+        intent: docDetected.intent,
+        docQuery: docDetected.query,
+        docRoomNumber: docDetected.roomNumber,
+        docBookingNumber: docDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c19. Pre-arrival preparation (wave-3 item 7) — READ-ONLY
+  // answers from the same live sources as the front-desk board
+  // (CONFIRMED stays + rooms.hk_status + open housekeeping tasks +
+  // document slots + the booking financial summary). AFTER guest
+  // documents (0c18) and BEFORE availability (0d). The detection
+  // was already computed up top as `prepDetected` (it also guards
+  // the 0c2 housekeeping room-status / ready-rooms branches, the
+  // 0c11 search block and the generic pending / low-stock rules,
+  // so «غرفة 202 جاهزة لبكره؟» never becomes a housekeeping room
+  // status and «إيه اللي ناقص لوصول بكره؟» never becomes the
+  // stock list). A bare «مين جاي؟» (no future date) is NOT prep
+  // — rule 18 owns today's arrivals. The welcome / pre-arrival
+  // MESSAGE draft already exists (wave-1 item 9, 0c0 WhatsApp) —
+  // this track adds no second draft system; it only routes
+  // «رسالة تأكيد وصول» to the pre_arrival template there.
+  // - «مين جاي بكره؟» → arrivals_tomorrow (tomorrow, the day
+  //   after, or a named date — the dispatch resolves the date)
+  // - «الضيف ده محتاج إيه قبل ما ييجي؟» → prep_guest (one
+  //   guest's checklist by room, booking number or name)
+  {
+    if (prepDetected && !policeWord && !laundryWord && !tourWord && !workWord) {
+      return {
+        intent: prepDetected.intent,
+        prepQuery: prepDetected.query,
+        prepRoomNumber: prepDetected.roomNumber,
+        prepBookingNumber: prepDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c20. Guest birthdays (wave-3 item 8) — READ-ONLY answers
+  // from the live guest files (`guests.date_of_birth`) joined to
+  // the live stays. AFTER pre-arrival (0c19) and BEFORE
+  // availability (0d). The detection was already computed up top
+  // as `birthdayDetected` (it also guards the 0c0 WhatsApp block
+  // — «عيد ميلاد» is a strong draft word there — and the 0c11
+  // search block, so «دوّر على خالد عيد ميلاده امتى؟» never
+  // becomes a guest search). Day + month only — the birth year
+  // is never shown. Employee birthdays are HR data, out of scope.
+  // - «مين عيد ميلاده النهاردة؟» → birthdays_today (current
+  //   guests: checked-in + arriving today)
+  // - «مين عيد ميلاده امبارح؟» → birthdays_yesterday
+  // - «مين عيد ميلاده الأسبوع ده؟» → birthdays_week (today..+6;
+  //   «الأسبوع الجاي» = +7..+13)
+  // - «الضيف في غرفة 101 عيد ميلاده امتى؟» → birthday_guest (one
+  //   guest by room, booking number or name)
+  {
+    if (birthdayDetected) {
+      return {
+        intent: birthdayDetected.intent,
+        birthdayQuery: birthdayDetected.query,
+        birthdayRoomNumber: birthdayDetected.roomNumber,
+        birthdayBookingNumber: birthdayDetected.bookingNumber,
+        birthdayNextWeek: birthdayDetected.nextWeek
+      };
+    }
+  }
+
+  // 0c21. Open complaints (wave-3 item 9) — READ-ONLY answers
+  // from the live guest notes (`guest_notes` note_type =
+  // 'COMPLAINT'). AFTER birthdays (0c20) and BEFORE availability
+  // (0d). The detection was already computed up top as
+  // `complaintDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch, the 0c18 documents block,
+  // the 0d2 guest-CRM block and the generic pending / low-stock
+  // rules, so «فيه شكاوى مفتوحة في البوفيه؟» never becomes a
+  // buffet open-invoices question and «شكوى الغرفة 101 دي إيه؟»
+  // never becomes a housekeeping room status). There is NO
+  // standalone complaints system — a complaint is a guest note,
+  // and the CRM already shows one guest's open complaints; this
+  // is the hotel-wide list + one guest's detail + today's list.
+  // - «فيه شكاوى مفتوحة؟» → complaints_open (oldest first)
+  // - «مين اشتكى النهاردة؟» → complaints_today
+  // - «مين اشتكى امبارح؟» → complaints_yesterday
+  // - «شكوى الغرفة 101 دي إيه؟» → complaint_guest (one guest by
+  //   room, booking number or name; open first, resolved as history)
+  {
+    if (complaintDetected) {
+      return {
+        intent: complaintDetected.intent,
+        complaintQuery: complaintDetected.query,
+        complaintRoomNumber: complaintDetected.roomNumber,
+        complaintBookingNumber: complaintDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c22. Foreign-guest police registry (wave-3 item 10) —
+  // READ-ONLY answers from the live guest files (`guests.
+  // nationality` / `document_type` / `date_of_birth`) joined to
+  // the live stays + the passport scans in `ocr_documents`.
+  // AFTER open complaints (0c21) and BEFORE availability (0d).
+  // The detection was already computed up top as
+  // `policeDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch, the 0c18 documents block,
+  // the 0c19 pre-arrival block, the 0d2 guest-CRM block and the
+  // generic pending / low-stock rules, so «الضيف الأجنبي في غرفة
+  // 101 متسجل؟» never becomes a guest-CRM card and «إيه اللي
+  // ناقص للتسجيل؟» never becomes the stock list). There is NO
+  // police registry in the system — no registration-status field
+  // anywhere — so the answers are REGISTRATION READINESS
+  // (approved passport scan on file + nationality + date of
+  // birth recorded), and every answer says the actual filing
+  // happens in the police register outside the system.
+  // - «مين من الأجانب لسه متسجلش في الشرطة؟» → police_unregistered
+  //   (current foreign guests, not-ready first)
+  // - «الضيف الأجنبي في غرفة 101 متسجل؟» → police_guest (one
+  //   guest by room, booking number or name; an Egyptian guest
+  //   answers «مصري — لا يحتاج تسجيل شرطة»)
+  // - «إيه اللي ناقص للتسجيل؟» → police_missing (hotel-wide
+  //   missing items with counts)
+  {
+    if (policeDetected) {
+      return {
+        intent: policeDetected.intent,
+        policeQuery: policeDetected.query,
+        policeRoomNumber: policeDetected.roomNumber,
+        policeBookingNumber: policeDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c23. Laundry status (wave-3 item 11) — READ-ONLY answers
+  // from the live laundry orders (`laundry_orders` +
+  // `laundry_order_items` + the price list `laundry_services`).
+  // AFTER police registry (0c22) and BEFORE availability (0d).
+  // The detection was already computed up top as
+  // `laundryDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch, the 0c18 documents block,
+  // the 0c19 pre-arrival block, the 0d2 guest-CRM block and the
+  // generic pending / low-stock rules, so «غسيل غرفة 101 جاهز؟»
+  // never becomes a housekeeping ready-room and «إيه الغسيل اللي
+  // لسه مخلصش؟» never becomes the stock list). A money question
+  // about laundry («غسيل غرفة 101 عليه كام؟») returns null from
+  // detection, so the folio / CRM blocks own it — the laundry
+  // answers carry the order TOTAL (what the Laundry page shows)
+  // but never answer "how much does the guest owe".
+  // - «إيه الغسيل اللي لسه مخلصش؟» → laundry_open (unfinished
+  //   orders, oldest first, with per-stage counts + overdue flags)
+  // - «غسيل الغرفة 305 فين؟» → laundry_room (one room's / guest's
+  //   orders by room, booking number or name, newest first)
+  // - «طلب الغسيل LND-2026-0001 فين؟» → laundry_order (one order
+  //   by number)
+  // - «أسعار الغسيل إيه؟» → laundry_prices (the live price list,
+  //   optionally filtered to one service)
+  {
+    if (laundryDetected) {
+      return {
+        intent: laundryDetected.intent,
+        laundryQuery: laundryDetected.query,
+        laundryRoomNumber: laundryDetected.roomNumber,
+        laundryBookingNumber: laundryDetected.bookingNumber,
+        laundryOrderNumber: laundryDetected.orderNumber
+      };
+    }
+  }
+
+  // 0c24. Tour manifests (wave-3 item 12) — READ-ONLY answers
+  // from the live tour bookings (`tour_bookings` joined to
+  // `tours` / `guests` / `bookings` / `stays` / `rooms`).
+  // AFTER laundry (0c23) and BEFORE availability (0d).
+  // The detection was already computed up top as
+  // `tourDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch, the 0c18 documents block,
+  // the 0c19 pre-arrival block, the 0d2 guest-CRM block and the
+  // generic pending / low-stock rules, so «جولة بكرة جاهزة؟»
+  // never becomes a housekeeping ready-room and «رحلة الأهرامات
+  // بكام؟» never becomes a room-price suggestion). A money
+  // question about a tour («جولة بكرة عليها كام؟») returns null
+  // from detection, so the folio / CRM blocks own it — the
+  // manifest answers carry each booking's TOTAL (what the Tours
+  // page shows) but never answer "how much does the guest owe".
+  // - «جولة بكرة فيها كام فرد؟» → tour_day (all tours on the
+  //   date, per-tour manifest + remaining seats)
+  // - «جولة الأهرامات فيها كام؟» → tour_named (one tour by
+  //   name, next occurrence or the named date)
+  // - «حجز الجولة TUR-2026-0001» → tour_booking (one booking
+  //   by number)
+  // - «أسعار الرحلات إيه؟» → tour_prices (the live tour
+  //   catalogue, optionally filtered to one tour)
+  {
+    if (tourDetected) {
+      return {
+        intent: tourDetected.intent,
+        tourQuery: tourDetected.query,
+        tourBookingNumber: tourDetected.bookingNumber
+      };
+    }
+  }
+
+  // 0c25. Open work orders (wave-3 item 13) — READ-ONLY triage
+  // answers from the live maintenance requests
+  // (`maintenance_requests`). AFTER tour manifests (0c24) and
+  // BEFORE availability (0d). The detection was already computed
+  // up top as `workDetected` (it also guards the 0c2 housekeeping
+  // room-status / ready-rooms branches, the 0c6 buffet branches,
+  // the 0c7 price block, the 0c9 folio block, the 0c11 search
+  // block, the 0c12 lost-found branch and the 0c12 ops-maintenance
+  // branch, the 0c18 documents block, the 0c19 pre-arrival block,
+  // the 0d2 guest-CRM block and the generic pending / low-stock
+  // rules, so «إيه حالة أمر الشغل في غرفة 101؟» never becomes a
+  // housekeeping room status and «إيه طلبات الصيانة المفتوحة؟»
+  // never becomes the ops summary). A bare «صيانة» question
+  // («إيه الصيانة المتكررة المستحقة؟» / «إيه طلبات الصيانة؟» /
+  // «صيانة غرفة 302») returns null from detection, so the ops
+  // block (0c12) keeps it; a complaint ABOUT maintenance stays
+  // a complaint (0c21); «موظف الصيانة مين؟» stays an employee
+  // search (0c11). Costs come from the ticket's own recorded
+  // parts + labor — never from the guest folio.
+  // - «إيه أوامر الشغل المفتوحة؟» → wo_open (the open list,
+  //   oldest first, with age / priority / assignee / stop-sale,
+  //   optionally filtered by priority / stop-sale / overdue)
+  // - «أقدم أمر شغل إيه؟» → wo_oldest (the single oldest open
+  //   order, full detail)
+  // - «أمر الشغل في الغرفة 101 إيه؟» → wo_room (one room's
+  //   orders — open first, completed as history — by room or BK)
+  // - «تذكرة MNT-2026-0001 دي إيه؟» → wo_ticket (one ticket
+  //   by number, full detail)
+  {
+    if (workDetected) {
+      return {
+        intent: workDetected.intent,
+        woRoomNumber: workDetected.roomNumber,
+        woBookingNumber: workDetected.bookingNumber,
+        woTicketNumber: workDetected.ticketNumber,
+        woPriority: workDetected.priority,
+        woStopSaleOnly: workDetected.stopSaleOnly,
+        woOverdueOnly: workDetected.overdueOnly,
+        woCostWord: workDetected.costWord
+      };
+    }
+  }
+
+  // 0c26. HR absence & performance (wave-3 item 14) — READ-ONLY
+  // answers from the live HR sources (attendance_events + approved
+  // leaves via computeMonthAttendance(), housekeeping points
+  // ledger via leaderboard()). AFTER work orders (0c25) and
+  // BEFORE availability (0d). The detection was already computed
+  // up top as `hrDetected` (it also guards the 0c HK points-leader
+  // branch, the 0c2 housekeeping absence branch, the 0c4 shift
+  // absence branch, the 0c11 employee-search branch and the 0c13
+  // review-reply branch, so «مين غاب أكتر الشهر ده؟» never
+  // becomes today's shift absence and «أداء الموظف مصطفى عامل
+  // إزاي؟» never becomes an employee search). «مين متأخر
+  // النهاردة؟» and «مين غايب النهاردة؟» are NOT built here —
+  // rule 8 late_today and shifts 0c4 shift_absence already answer
+  // them, and detectHrIntent returns null for them. No salaries
+  // ever — the answers carry no payroll amount; another
+  // employee's figures are manager/HR-manager only, an employee
+  // sees only his own (the scoping lives in the service).
+  // - «مين غاب أكتر الشهر ده؟» → hr_absence_month (most-absent
+  //   this/last month; «مين متأخر الشهر ده؟» sorts by lateness)
+  // - «أداء الموظف فلان عامل إزاي؟» → hr_performance (one
+  //   employee's month: attendance + HK points)
+  // - «مين الأول في النقاط الشهر ده؟» → hr_points_month
+  {
+    if (hrDetected) {
+      return {
+        intent: hrDetected.intent,
+        hrPeriod: hrDetected.period,
+        hrSortBy: hrDetected.sortBy,
+        hrEmployeeQuery: hrDetected.employeeQuery,
+        hrDepartment: hrDetected.departmentFilter
+      };
+    }
+  }
+
+  // 0c27. Shift reconciliation (wave-3 item 15) — READ-ONLY answers
+  // from the live fd_shifts envelope data (stored close-time figures:
+  // expected/counted/variance + per-method breakdown). AFTER HR
+  // (0c26) and BEFORE availability (0d). The detection was already
+  // computed up top as `reconDetected` (it also guards the 0c4
+  // shift-shortage and shift-now branches, so «فيه عجز في وردية
+  // امبارح؟» never becomes today's staffing shortage and «الوردية
+  // الحالية المتوقع فيها كام؟» never becomes today's staffing list).
+  // «مين استلم الوردية؟» is NOT built here — 0c4 shift_handover
+  // already answers the last shift's receiver (+ time), and
+  // detectReconIntent returns null for استلم/تسليم questions.
+  // - «الوردية اللي فاتت اتقفلت صح؟» → shift_recon_last (last closed
+  //   shift: expected vs counted, variance, per-method breakdown,
+  //   who closed / who received)
+  // - «فيه عجز في وردية امبارح؟» → shift_recon_variance (money
+  //   shortage/overage scan: yesterday / week / this month / last 10)
+  // - «إيه الورديات اللي لسه متقفلتش؟» → shift_recon_open (open +
+  //   closed-but-not-received shifts)
+  // - «وردية SH-2026-0003 اتقفلت صح؟» → shift_recon_one
+  {
+    if (reconDetected) {
+      return {
+        intent: reconDetected.intent,
+        reconScope: reconDetected.scope,
+        reconShiftNumber: reconDetected.shiftNumber,
+        reconCurrent: reconDetected.current
+      };
     }
   }
 
@@ -461,7 +2377,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const roomGuest = roomMatch && guestWord;
     const moneyWord = has('عليه', 'عليها', 'كام', 'كم', 'رصيد', 'مستحق', 'فاتوره', 'فاتورة', 'دفع', 'دفعه', 'دفعة');
     const problemWithGuest = guestWord && has('مشكله', 'مشاكل');
-    if (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord)) {
+    if (!complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && (crmWord || roomGuest || problemWithGuest || (guestWord && moneyWord))) {
       return { intent: 'guest_crm', guestQuery: extractGuestName(rawQuestion), roomNumber: roomMatch?.[1] };
     }
   }
@@ -577,8 +2493,16 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     return { intent: 'collected_today' };
   }
 
-  // 12. Pending.
-  if (has('معلق', 'المعلق', 'معلقه')) {
+  // 12. Pending. A partner-share question about pending
+  // distributions («إيه التوزيعات المعلقة؟») is owned by 0c17 —
+  // the shareWord guard keeps it out of here. A documents
+  // question about pending scans («فيه مستندات معلّقة
+  // للمراجعة؟») is owned by 0c18 — the docWord guard keeps it
+  // out of here. A pre-arrival question («فيه حاجة معلقة لوصول
+  // بكره؟») is owned by 0c19 — the prepWord guard keeps it out
+  // of here. A complaints question («فيه شكاوى معلقة؟») is owned
+  // by 0c21 — the complaintWord guard keeps it out of here.
+  if (has('معلق', 'المعلق', 'معلقه') && !shareWord && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
     return { intent: 'pending' };
   }
 
@@ -592,8 +2516,14 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     return { intent: 'buffet_sales' };
   }
 
-  // 15. Low stock.
-  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء')) {
+  // 15. Low stock. A documents question («الضيف ناقصه إيه؟» /
+  // «مين من الضيوف ناقصه مستندات؟») is owned by 0c18 — the
+  // docWord guard keeps the «ناقص» substring out of here. A
+  // pre-arrival question («إيه اللي ناقص لوصول بكره؟») is owned
+  // by 0c19 — the prepWord guard keeps it out of here. A
+  // complaints question («إيه اللي ناقص في شكوى غرفة 101؟») is
+  // owned by 0c21 — the complaintWord guard keeps it out of here.
+  if (has('نواقص', 'ناقص', 'مخزن', 'نشتري', 'قايمه الشراء', 'قائمة الشراء') && !docWord && !prepWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
     return { intent: 'low_stock' };
   }
 
@@ -806,8 +2736,9 @@ function extractAmount(rawQuestion: string): number | null {
 /** Guest-name words left after removing CRM filler words. Short digit
     tokens (room numbers) are dropped — the room is carried in
     `roomNumber` instead; a long digit run (a phone number) is kept. */
-function extractGuestName(rawQuestion: string): string | undefined {
+function extractGuestName(rawQuestion: string, extraStop: string[] = []): string | undefined {
   const q = normalizeArabic(rawQuestion);
+  const extraStopSet = new Set(extraStop.map((w) => normalizeArabic(w)));
   const stop = new Set([
     'ضيف', 'الضيف', 'نزيل', 'النزيل', 'عميل', 'العميل', 'ده', 'دي', 'دا',
     'جه', 'جاي', 'كام', 'كم', 'مره', 'المره', 'مرات', 'المرات', 'زياره',
@@ -818,7 +2749,8 @@ function extractGuestName(rawQuestion: string): string | undefined {
     'امتي', 'فين', 'دفع', 'دفعه', 'دفعة', 'رصيد', 'مستحق', 'فاتوره',
     'فاتورة', 'حجز', 'الحجز', 'غرفه', 'الغرفه', 'هل', 'سنه', 'سنة',
     'ايه', 'هو', 'هي', 'كان', 'كانت', 'فيه', 'لسه', 'موجود', 'بقي',
-    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?'
+    'بقى', 'اسمه', 'اسم', 'مين', 'معلومات', 'عنه', 'عن', '؟', '?',
+    'فلوس', 'الدفع'
   ]);
   // tokensOf keeps the Arabic question mark (U+061F sits inside the
   // Arabic block) attached to the last word — strip it first, or
@@ -827,11 +2759,89 @@ function extractGuestName(rawQuestion: string): string | undefined {
     .map((t) => t.replace(/[؟?]/g, ''))
     .filter((t) => t.length > 0)
     .filter((t) => {
-      if (stop.has(t)) return false;
+      // A stop word with a clitic prefix («لتذكير»، «بالدفع») is the
+      // same stop word. Only the stop CHECK strips the prefix — the
+      // token itself is kept, so a real name starting with ل/ب
+      // («ليلى»، «بدر») is never corrupted.
+      if (stop.has(t) || extraStopSet.has(t)) return false;
+      const stripped = t.replace(/^[لب]/, '');
+      if (stripped !== t && (stop.has(stripped) || extraStopSet.has(stripped))) return false;
       if (/^\d+$/.test(t) && t.length < 7) return false;
       return true;
     });
   return words.length > 0 ? words.join(' ') : undefined;
+}
+
+/** WhatsApp-draft name words: the draft verbs and type words must not
+ * pollute the guest-name query («ابعت رسالة ترحيب لخالد» → «خالد»). */
+const WA_STOP_WORDS = [
+  'رساله', 'الرساله', 'رسايل', 'واتساب', 'مسج', 'مسجات',
+  'ابعت', 'ابعتي', 'اعمل', 'اعملي', 'جهز', 'جهزي', 'فكر', 'فكّر', 'فكري',
+  'ذكر', 'ذكّر', 'تذكير', 'التذكير', 'ترحيب', 'الترحيب', 'تهنئه', 'التهنئه',
+  'تهنئة', 'شكر', 'الشكر', 'عيد', 'ميلاد', 'الميلاد', 'انجليزي', 'الانجليزي',
+  'بالانجليزي', 'إنجليزي', 'english', 'قبل', 'الوصول', 'وصول', 'بعد', 'المغادره', 'المغادرة',
+  'مغادره', 'غادر', 'لضيف', 'للضيف', 'ضيفه', 'الضيفه', 'للضيفه', 'لغرفه', 'للغرفه', 'بغرفه',
+  'اجنبي', 'الاجنبي', 'اجنبيه', 'الاجنبيه', 'في', 'فى',
+  'من', 'الي', 'إلى', 'على', 'عن', 'مع', 'يا', 'لو', 'سمحت', 'ممكن',
+];
+
+/** Folio name words: the folio verbs and type words must not pollute
+ * the guest-name query («اشرح فاتورة ضيف غرفة 101» → no name, room
+ * resolution instead; «ليه خالد عليه كذا؟» → «خالد»). */
+const FOLIO_STOP_WORDS = [
+  'اشرح', 'شرح', 'فسر', 'فاتوره', 'فاتورة', 'كشف', 'حساب',
+  'ترقيه', 'ترقية', 'مجانيه', 'مجانية', 'مجانا', 'اقترح', 'اقترحي',
+  'ليه', 'لماذا', 'ليش', 'كذا', 'كده'
+];
+
+/** Natural-search name words: the search verbs and type words must not
+ * pollute the name query («دوّر على أحمد» → «أحمد»، «مين الموظف اللي
+ * اسمه مصطفى؟» → «مصطفى»). The verb itself is matched separately
+ * (see 0c11) and only counts when followed by على/عن/لي or a guest
+ * word — so «دور الموظف» (the employee's ROLE) never searches. */
+const SEARCH_STOP_WORDS = [
+  'دور', 'ابحث', 'لاقي', 'اوجد', 'فتش',
+  'كلمه', 'علي', 'لي', 'لل', 'ل', 'رقم',
+  'حجوزات', 'الحجوزات', 'ملاحظات', 'الملاحظات',
+  'موظف', 'الموظف', 'موظفين', 'الموظفين', 'موظفه', 'الموظفه'
+];
+
+/** Review-reply name words: the reply/review verbs and type words must
+ * not pollute the guest-name query («جهّز رد بالإنجليزي على رسالة
+ * إيلينا» → «إيلينا»). The name is taken from the part of the
+ * question BEFORE any ':' or quote — a quoted review text («الغرفة
+ * كانت وسخة») must never leak words into the name. */
+const REVIEW_STOP_WORDS = [
+  'رد', 'الرد', 'ردود', 'اجب', 'أجب', 'تقييم', 'التقييم', 'تقييمات',
+  'التقييمات', 'سلبي', 'السلبية', 'سلبية', 'سلبيه', 'ايجابي', 'إيجابي',
+  'الايجابي', 'الايجابيه', 'ايجابيه', 'رساله', 'الرساله', 'رسايل',
+  'وداع', 'الوداع', 'وداعا', 'توديع', 'جهز', 'جهزي', 'ابعت', 'ابعتي',
+  'اعمل', 'اعملي', 'انجليزي', 'الانجليزي', 'بالانجليزي', 'فرنسي',
+  'الفرنسي', 'بالفرنسي', 'فرنساوي', 'french', 'english', 'اجنبي',
+  'الاجنبي', 'اجنبيه', 'الاجنبيه', 'رسالة', 'قبل', 'بعد', 'على', 'عن',
+  'مع', 'يا', 'لو', 'سمحت', 'ممكن', 'لغرفه', 'للغرفه', 'لضيف', 'للضيف',
+  'من', 'الي', 'إلى', 'في', 'فى', 'ل', 'لل', 'نجوم', 'نجمه', 'نجمة',
+  'واحده', 'واحدة', 'نجمتين', 'ثلاث', 'اربع', 'خمس', 'نص', 'النص',
+];
+
+/** Notes keyword words: everything but the searched word itself
+ * («دوّر على كلمة عسل في ملاحظات الضيوف» → «عسل»). */
+function extractNotesKeyword(rawQuestion: string): string | undefined {
+  const q = normalizeArabic(rawQuestion);
+  const stop = new Set([
+    'دور', 'ابحث', 'لاقي', 'اوجد', 'فتش', 'كلمه', 'ملاحظات', 'الملاحظات',
+    'ملاحظه', 'شكاوي', 'الشكاوي', 'شكوى', 'الشكوى', 'ضيوف', 'الضيوف',
+    'ضيف', 'الضيف', 'في', 'من', 'عن', 'علي', 'لي', 'لل', 'يا', 'ايه',
+    'طلبات', 'الطلبات', 'تفضيلات', 'التفضيلات', 'قايمه', 'القايمه'
+  ]);
+  const words = tokensOf(q)
+    .map((t) => t.replace(/[؟?]/g, ''))
+    .filter((t) => t.length > 0 && !stop.has(t));
+  return words.length > 0 ? words.join(' ') : undefined;
+}
+
+function extractWaGuestName(rawQuestion: string): string | undefined {
+  return extractGuestName(rawQuestion, WA_STOP_WORDS);
 }
 
 /** Guest-name words left after removing booking/balance filler words. */
@@ -2101,6 +4111,857 @@ export function answerQuestion(
         const r = getLateRoomsAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      // Wave-1 item 6: shifts & staff. Same gate as GET /api/shifts
+      // (shifts.view); the answers are read-only — opening, closing,
+      // receiving and handing over stay in the Shifts page.
+      case 'shift_action': {
+        return refusalAnswer(intent, SHIFT_ACTION_REFUSAL);
+      }
+      case 'shift_now':
+      case 'shift_next':
+      case 'shift_shortage':
+      case 'shift_handover':
+      case 'shift_absence': {
+        if (!hasPerm(user, 'shifts.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'shift_now') {
+          const r = getShiftNowAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_next') {
+          const r = getShiftNextAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_shortage') {
+          const r = getShortageAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_handover') {
+          const r = getHandoverAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getShiftAbsenceAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      // Wave-1 item 7: channels — Booking.com monthly receivable +
+      // commission, Airbnb per-reservation settlement, collection
+      // status. Gate: reservations.view (the Channels page gate) or
+      // accounting.view (the accountant settles payouts). The answers
+      // are read-only — generating settlements and recording payouts
+      // stay in the Channels page.
+      case 'channel_action': {
+        return refusalAnswer(intent, CHANNEL_ACTION_REFUSAL);
+      }
+      case 'channel_monthly':
+      case 'channel_commission':
+      case 'channel_airbnb':
+      case 'channel_collection': {
+        if (!canSeeChannels(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'channel_monthly') {
+          const r = getChannelsMonthlyAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'channel_commission') {
+          const r = getChannelCommissionAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'channel_airbnb') {
+          const r = getChannelAirbnbAnswer(db, pid, user, { periodMonth: detected.periodMonth });
+          if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getChannelCollectionAnswer(db, pid, user, {
+          channelCode: detected.channelCode,
+          bookingNumber: detected.bookingNumber,
+          roomNumber: detected.roomNumber
+        });
+        if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'fb_action': {
+        return refusalAnswer(intent, FB_ACTION_REFUSAL);
+      }
+      case 'fb_low_stock':
+      case 'fb_sales_today':
+      case 'fb_top_sellers':
+      case 'fb_open_invoices':
+      case 'fb_recipe_cost':
+      case 'fb_staff_accounts': {
+        // Same gate as the Buffet page (/api/fb/manager + /fb/manage).
+        if (!canSeeBuffet(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const canSeeProfit = canSeeBuffetProfit(user);
+        if (intent === 'fb_low_stock') {
+          const r = getFbLowStockAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_sales_today') {
+          const r = getFbSalesAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_top_sellers') {
+          const qn = normalizeArabic(question);
+          const todayOnly = qn.includes('النهارده') || qn.includes('اليوم');
+          const r = getFbTopSellersAnswer(db, pid, user, canSeeProfit, todayOnly);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_open_invoices') {
+          const r = getFbOpenInvoicesAnswer(db, pid, user, canSeeProfit);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fb_recipe_cost') {
+          const r = getFbRecipeAnswer(db, pid, user, canSeeProfit, question);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'price_action': {
+        return refusalAnswer(intent, PRICE_ACTION_REFUSAL);
+      }
+      case 'price_suggest':
+      case 'price_weekend':
+      case 'price_channel_compare':
+      case 'price_anomalies': {
+        // Same gate as the Rooms page (rooms.view). Suggestion ONLY —
+        // the assistant never changes a price; applying one goes
+        // through the Rooms page / RATE_OVERRIDE path.
+        if (!canSeePrices(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'price_suggest') {
+          // A named past date is answered plainly, never suggested on.
+          const pd = detected.priceDate ? resolvePriceDate(question, today) : null;
+          if (detected.priceDate && pd?.past) {
+            return {
+              intent,
+              answer: `التاريخ ${formatDateAr(detected.priceDate)} مضى بالفعل — قولي تاريخًا قادمًا وأنا أقترحلك سعره.`,
+              sources: [`اقتراحات الأسعار • ${today}`],
+              refused: false
+            };
+          }
+          const r = getPriceSuggestAnswer(db, pid, user, {
+            roomNumber: detected.roomNumber,
+            typeCode: detected.priceTypeCode,
+            dateISO: detected.priceDate
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'price_weekend') {
+          const r = getPriceWeekendAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'price_channel_compare') {
+          const r = getPriceChannelCompareAnswer(db, pid, user, {
+            typeCode: detected.priceTypeCode,
+            dateISO: detected.priceDate
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getPriceAnomaliesAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'forecast_occupancy':
+      case 'forecast_empty_nights':
+      case 'forecast_peak':
+      case 'forecast_offer': {
+        // Occupancy / empty-nights / peak forecasts mirror the Rooms
+        // page (rooms.view). Offer suggestions are a pricing decision
+        // — MANAGER ONLY. Read-only + suggestion only either way: the
+        // assistant never applies an offer or changes a price.
+        if (intent === 'forecast_offer') {
+          if (!canSeeForecastOffer(user)) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
+          }
+          const r = getForecastOfferAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (!canSeeForecast(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'forecast_occupancy') {
+          const r = getForecastOccupancyAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'forecast_empty_nights') {
+          const r = getForecastEmptyNightsAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getForecastPeakAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'search_guest':
+      case 'search_booking':
+      case 'search_room':
+      case 'search_notes':
+      case 'search_employee': {
+        // Natural-language search (wave-2 item 4) — read-only, from the
+        // same live sources as the top-bar global search. Each section
+        // mirrors its own page gate (guests → guests.view, bookings /
+        // rooms → reservations.view, invoices → invoices.view,
+        // employees → hr.view). A user without the gate gets the
+        // standard permission refusal — no names, no numbers. A
+        // not-found result is an honest «لم أجد…» answer, not a
+        // refusal.
+        const notFound = (message: string): AssistantAnswer => ({
+          intent,
+          answer: message,
+          sources: [],
+          refused: false
+        });
+        if (intent === 'search_guest') {
+          if (!canSeeSearchGuest(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = searchGuestsAnswer(db, user, detected.searchQuery || '');
+          return r.status === 'ok'
+            ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+            : notFound(r.message);
+        }
+        if (intent === 'search_booking') {
+          if (detected.invoiceNumber) {
+            if (!canSeeSearchInvoice(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+            const r = searchInvoiceAnswer(db, user, detected.invoiceNumber);
+            return r.status === 'ok'
+              ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+              : notFound(r.message);
+          }
+          if (!canSeeSearchBooking(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = searchBookingAnswer(db, user, detected.bookingNumber || '');
+          return r.status === 'ok'
+            ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+            : notFound(r.message);
+        }
+        if (intent === 'search_room') {
+          if (!canSeeSearchBooking(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = searchRoomBookingsAnswer(db, user, detected.roomNumber || '');
+          return r.status === 'ok'
+            ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+            : notFound(r.message);
+        }
+        if (intent === 'search_notes') {
+          if (!canSeeSearchGuest(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = searchNotesAnswer(db, user, detected.searchQuery || '');
+          return r.status === 'ok'
+            ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+            : notFound(r.message);
+        }
+        // search_employee
+        if (!canSeeSearchEmployee(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        const r = searchEmployeesAnswer(db, user, detected.searchQuery || '');
+        return r.status === 'ok'
+          ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
+          : notFound(r.message);
+      }
+      case 'ops_action': {
+        return refusalAnswer('ops_action', OPS_ACTION_REFUSAL);
+      }
+      case 'ops_night_audit':
+      case 'ops_maintenance':
+      case 'ops_leaderboard':
+      case 'ops_lost_found': {
+        // Smart operations (wave-2 item 5) — read-only, from the same
+        // live sources as the pages they report on. Each section
+        // mirrors its own page gate (night audit → shifts.view,
+        // maintenance → maintenance.view, leaderboard + lost & found →
+        // housekeeping.view). A user without the gate gets the
+        // standard permission refusal — no names, no numbers.
+        if (intent === 'ops_night_audit') {
+          if (!canSeeNightAudit(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getNightAuditAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'ops_maintenance') {
+          if (!canSeeMaintenance(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getMaintenanceAnswer(db, pid, user, detected.roomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'ops_leaderboard') {
+          if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+          const r = getLeaderboardAnswer(db, pid, user, detected.opsPeriod || 'day');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        // ops_lost_found
+        if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        const r = getLostFoundAnswer(db, pid, user, detected.opsLostStatus ?? null);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'wa_welcome':
+      case 'wa_payment':
+      case 'wa_pre_arrival':
+      case 'wa_thankyou':
+      case 'wa_birthday':
+      case 'wa_foreign': {
+        // Drafts only — the assistant never sends a message. Same gate
+        // as guest CRM (guests.view); reception sees her own bookings.
+        if (!canSeeWhatsApp(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const template: WaDraftTemplate =
+          intent === 'wa_foreign'
+            ? detected.waTemplate || 'welcome'
+            : (intent.slice(3) as WaDraftTemplate);
+        const r = getWhatsAppDraftAnswer(db, user, {
+          template,
+          language: intent === 'wa_foreign' ? 'en' : 'ar',
+          guestQuery: detected.guestQuery,
+          roomNumber: detected.roomNumber,
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'rr_foreign_reply':
+      case 'rr_farewell':
+      case 'rr_review_negative':
+      case 'rr_review_positive':
+      case 'rr_review': {
+        // Foreign-guest + review reply drafts (wave-2 item 6) — DRAFTS
+        // ONLY, never sent or published. Guest-message replies +
+        // farewell use the WhatsApp gate (guests.view, reception
+        // scoped to her own bookings); review replies are
+        // MANAGER-ONLY (the hotel's public face) via approvals.view.
+        const isReview =
+          intent === 'rr_review_negative' || intent === 'rr_review_positive' || intent === 'rr_review';
+        if (isReview) {
+          if (!canSeeReviewReplyManager(user)) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
+          }
+        } else if (!canSeeReviewReplies(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const kind =
+          intent === 'rr_foreign_reply'
+            ? 'foreign_reply'
+            : intent === 'rr_farewell'
+              ? 'farewell'
+              : intent === 'rr_review_negative'
+                ? 'review_negative'
+                : intent === 'rr_review_positive'
+                  ? 'review_positive'
+                  : 'review_ask';
+        const r = getReviewReplyAnswer(db, user, {
+          kind,
+          language: detected.rrLanguage,
+          guestQuery: detected.guestQuery,
+          roomNumber: detected.roomNumber,
+          reviewText: detected.reviewText,
+          reviewRating: detected.reviewRating,
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'fx_rate':
+      case 'fx_convert':
+      case 'fx_currencies':
+      case 'fx_exchange':
+      case 'fx_action': {
+        // FX / currency + guest exchange (wave-3 item 1) — READ-ONLY.
+        // Gate `cash.view` — the same gate the Cash page FX strip is
+        // read under (manager / accountant / reception all hold it;
+        // housekeeping does not). The assistant never changes a rate
+        // or executes an exchange; fx_action is a specific refusal
+        // pointing at the Cash page FX strip.
+        if (!canSeeFx(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'fx_action') {
+          return { intent, answer: FX_ACTION_REFUSAL, sources: [`أسعار الصرف • ${today}`], refused: false, rich: null };
+        }
+        if (intent === 'fx_rate') {
+          const r = getFxRateAnswer(db, user, { from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fx_convert') {
+          const r = getFxConvertAnswer(db, user, { amount: detected.fxAmount, from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'fx_currencies') {
+          const r = getFxCurrenciesAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getFxExchangeAnswer(db, user, { amount: detected.fxAmount, fromCurrency: detected.fxFromCurrency, toCurrency: detected.fxToCurrency });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'appr_list':
+      case 'appr_urgent':
+      case 'appr_by_requester':
+      case 'appr_detail': {
+        // Pending-approvals triage (wave-3 item 2) — READ-ONLY.
+        // Gate `approvals.view` — the same gate as the Approvals
+        // Center list; anyone without it gets the standard refusal
+        // with NO numbers. Scoping mirrors the Center (§7.5):
+        // a manager sees every pending request, anyone else only
+        // their own. The assistant never approves, rejects,
+        // corrects or reverses — decisions happen in the Approvals
+        // Center only.
+        if (!canSeeApprovals(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'appr_detail') {
+          if (!detected.approvalNumber) {
+            return { intent, answer: 'قولي رقم الموافقة — مثال APR-2026-0001 — أو اسألني «إيه الموافقات المعلقة؟» عشان تشوف الأرقام الموجودة.', sources: [`مركز الموافقات • ${today}`], refused: false, rich: null };
+          }
+          const r = getApprDetailAnswer(db, user, detected.approvalNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: r.refused, rich: r.rich };
+        }
+        if (intent === 'appr_urgent') {
+          const r = getApprUrgentAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'appr_by_requester') {
+          const r = getApprByRequesterAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getApprListAnswer(db, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'audit_today':
+      case 'audit_booking_history':
+      case 'audit_price_change':
+      case 'audit_logins':
+      case 'audit_approval_decisions': {
+        // Audit-log questions (wave-3 item 3) — READ-ONLY.
+        // Gate `admin.audit` — the same gate as the Audit Log page;
+        // anyone without it gets the standard refusal with NO rows,
+        // names or numbers. The assistant never creates, edits or
+        // deletes an audit row, and payroll rows are shown by run
+        // number + period only (never a salary figure).
+        if (!canSeeAudit(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'audit_booking_history') {
+          const r = getAuditBookingHistoryAnswer(db, user, detected.auditBookingNumber, detected.auditRoomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_price_change') {
+          const r = getAuditPriceChangeAnswer(db, user, detected.auditRoomNumber);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_logins') {
+          const r = getAuditLoginsAnswer(db, user, detected.auditDateOffset ?? 0);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'audit_approval_decisions') {
+          const r = getAuditApprovalDecisionsAnswer(db, user, detected.auditDateOffset ?? 0, detected.auditDecisionFilter ?? 'all');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getAuditTodayAnswer(db, user, detected.auditDateOffset ?? 0);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'corp_balance':
+      case 'corp_all':
+      case 'corp_paid': {
+        // Corporate balances (wave-3 item 4) — READ-ONLY.
+        // Gate `accounting.view` — the same gate as the deeper-money
+        // intents; anyone without it gets the standard refusal with
+        // NO figures. The assistant never posts, approves or moves
+        // money and never changes a balance; pending is shown
+        // separately and never counted as paid, and FX is by stored
+        // rate only, never 1:1.
+        if (!canSeeCorp(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'corp_all') {
+          const r = getCorpAllAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'corp_paid') {
+          const r = getCorpPaidAnswer(db, user, detected.corpQuery, detected.corpPeriod ?? 'month');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getCorpBalanceAnswer(db, user, detected.corpQuery);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'share_partner':
+      case 'share_status':
+      case 'share_withdrawals': {
+        // Partner profit shares (wave-3 item 5) — READ-ONLY.
+        // Gate `profit_distribution.manage` — the same gate as the
+        // Profit Distribution page; anyone without it gets the
+        // standard refusal with NO figures. The assistant never
+        // distributes, approves, withdraws or moves money; a pending
+        // distribution has posted nothing and a pending withdrawal
+        // is a reservation only — both are shown separately and
+        // never counted as withdrawn.
+        if (!canSeeShares(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'share_status') {
+          const r = getShareStatusAnswer(
+            db,
+            user,
+            detected.sharePeriod ?? 'all',
+            detected.shareStatusFilter ?? 'all',
+            detected.shareDistributionNumber
+          );
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'share_withdrawals') {
+          const r = getShareWithdrawalsAnswer(db, user, detected.shareQuery, detected.sharePeriod ?? 'all');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getSharePartnerAnswer(db, user, detected.shareQuery);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'docs_missing':
+      case 'docs_guest':
+      case 'docs_pending': {
+        // Guest documents (wave-3 item 6) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page;
+        // anyone without it gets the standard refusal with NO
+        // figures. The assistant never asks for a document and
+        // never changes a document's state; a pending scan is shown
+        // separately and never counted as a document on file, and
+        // no national ID number is ever shown.
+        if (!canSeeDocs(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'docs_missing') {
+          const r = getDocsMissingAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'docs_pending') {
+          const r = getDocsPendingAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getDocsGuestAnswer(db, user, {
+          query: detected.docQuery,
+          roomNumber: detected.docRoomNumber,
+          bookingNumber: detected.docBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'arrivals_tomorrow':
+      case 'prep_guest': {
+        // Pre-arrival preparation (wave-3 item 7) — READ-ONLY.
+        // Gate `reservations.view` — the same gate as the board /
+        // availability; anyone without it gets the standard refusal
+        // with NO figures and NO guest names. The assistant never
+        // changes a booking, never checks anyone in and never sends
+        // a message; a pending payment is shown separately and never
+        // counted as paid, and an unpaid deposit is a «to collect»
+        // line, never a readiness failure.
+        if (!canSeePrep(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'arrivals_tomorrow') {
+          // Resolve the date the user means — the resolved date is
+          // always shown in the answer, so a wrong guess is visible.
+          // The property date (not UTC) is the reference, so a
+          // «بكره» asked at 01:00 EET still means tomorrow in Cairo.
+          const pid = user.propertyId;
+          const propToday = todayInPropertyTimezone(db, pid);
+          const parsed = parseArabicDate(question, propToday);
+          if (!parsed) {
+            return {
+              intent,
+              answer: 'في أي تاريخ؟ قولي اليوم — مثلًا «بكره» أو «بعد بكره» أو «يوم 20» — وأنا أقولك مين جاي وحالته إيه.',
+              sources: [`تجهيز الوصول • ${propToday}`],
+              refused: false,
+              rich: null
+            };
+          }
+          const r = getArrivalsTomorrowAnswer(db, user, parsed.iso, parsed.note);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const propToday = todayInPropertyTimezone(db, user.propertyId);
+        const parsed = parseArabicDate(question, propToday);
+        const r = getPrepGuestAnswer(db, user, {
+          query: detected.prepQuery,
+          roomNumber: detected.prepRoomNumber,
+          bookingNumber: detected.prepBookingNumber,
+          dateISO: parsed && parsed.iso >= propToday ? parsed.iso : undefined
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'birthdays_today':
+      case 'birthdays_yesterday':
+      case 'birthdays_week':
+      case 'birthday_guest': {
+        // Guest birthdays (wave-3 item 8) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page /
+        // guest documents; anyone without it gets the standard
+        // refusal with NO figures and NO guest names. Day + month
+        // only — the birth year and national ID numbers never
+        // appear; employee birthdays are HR data, out of scope.
+        if (!canSeeBirthdays(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'birthdays_today') {
+          const r = getBirthdaysTodayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'birthdays_yesterday') {
+          const r = getBirthdaysYesterdayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'birthdays_week') {
+          const r = getBirthdaysWeekAnswer(db, user, detected.birthdayNextWeek ?? false);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getBirthdayGuestAnswer(db, user, {
+          query: detected.birthdayQuery,
+          roomNumber: detected.birthdayRoomNumber,
+          bookingNumber: detected.birthdayBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'complaints_open':
+      case 'complaints_today':
+      case 'complaints_yesterday':
+      case 'complaint_guest': {
+        // Open complaints (wave-3 item 9) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page /
+        // guest documents / birthdays; anyone without it gets the
+        // standard refusal with NO figures and NO guest names. The
+        // assistant never opens, closes or edits a complaint.
+        if (!canSeeComplaints(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'complaints_open') {
+          const r = getComplaintsOpenAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'complaints_today') {
+          const r = getComplaintsTodayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'complaints_yesterday') {
+          const r = getComplaintsYesterdayAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getComplaintGuestAnswer(db, user, {
+          query: detected.complaintQuery,
+          roomNumber: detected.complaintRoomNumber,
+          bookingNumber: detected.complaintBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'police_unregistered':
+      case 'police_guest':
+      case 'police_missing': {
+        // Foreign-guest police registry (wave-3 item 10) — READ-ONLY.
+        // Gate `guests.view` — the same gate as the Guests page /
+        // guest documents / birthdays / complaints; anyone without
+        // it gets the standard refusal with NO figures and NO guest
+        // names. The assistant never registers anyone and never
+        // shows a passport number, a national ID number or a birth
+        // year — the answers are registration READINESS only, and
+        // every answer says the system records no registration
+        // status.
+        if (!canSeePolice(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'police_unregistered') {
+          const r = getPoliceListAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'police_missing') {
+          const r = getPoliceMissingAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getPoliceGuestAnswer(db, user, {
+          query: detected.policeQuery,
+          roomNumber: detected.policeRoomNumber,
+          bookingNumber: detected.policeBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'laundry_open':
+      case 'laundry_room':
+      case 'laundry_order':
+      case 'laundry_prices': {
+        // Laundry status (wave-3 item 11) — READ-ONLY. Gate
+        // `laundry.view` — the same gate as the Laundry page /
+        // GET /api/laundry/orders; anyone without it gets the
+        // standard refusal with NO figures and NO guest names.
+        // The assistant never changes an order's status and never
+        // shows a national ID number — the answers are the live
+        // Kanban pipeline (RECEIVED → PROCESSING → READY →
+        // DELIVERED) and the live price list.
+        if (!canSeeLaundry(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'laundry_open') {
+          const r = getLaundryOpenAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'laundry_prices') {
+          const r = getLaundryPricesAnswer(db, user, detected.laundryQuery);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'laundry_order') {
+          const r = getLaundryOrderAnswer(db, user, detected.laundryOrderNumber || '');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getLaundryRoomAnswer(db, user, {
+          query: detected.laundryQuery,
+          roomNumber: detected.laundryRoomNumber,
+          bookingNumber: detected.laundryBookingNumber
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'tour_day':
+      case 'tour_named':
+      case 'tour_booking':
+      case 'tour_prices': {
+        // Tour manifests (wave-3 item 12) — READ-ONLY. Gate
+        // `tours.view` — the same gate as the Tours page /
+        // GET /api/tours/bookings; anyone without it gets the
+        // standard refusal with NO figures and NO guest names.
+        // The assistant never books, cancels or changes a tour
+        // and never shows a national ID number — the answers are
+        // the live manifests (who is going, how many, how many
+        // seats are left) and the live tour catalogue.
+        if (!canSeeTours(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'tour_prices') {
+          const r = getTourPricesAnswer(db, user, detected.tourQuery);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'tour_booking') {
+          const r = getTourBookingAnswer(db, user, detected.tourBookingNumber || '');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        // Resolve the date the user means — the resolved date is
+        // always shown in the answer, so a wrong guess is visible.
+        // The property date (not UTC) is the reference, so a
+        // «بكره» asked at 01:00 EET still means tomorrow in Cairo.
+        const propToday = todayInPropertyTimezone(db, user.propertyId);
+        const parsed = parseArabicDate(question, propToday);
+        if (intent === 'tour_day') {
+          if (!parsed) {
+            return {
+              intent,
+              answer: 'في أي تاريخ؟ قولي اليوم — مثلًا «بكره» أو «بعد بكره» أو «يوم 20» — وأنا أقولك الجولات اللي فيه ومين رايح.',
+              sources: [`الرحلات — قوائم الجولات • ${propToday}`],
+              refused: false,
+              rich: null
+            };
+          }
+          if (parsed.note === 'past') {
+            return {
+              intent,
+              answer: `التاريخ ${formatDateAr(parsed.iso)} مضى بالفعل — قولي تاريخًا قادمًا.`,
+              sources: [`الرحلات — قوائم الجولات • ${propToday}`],
+              refused: false,
+              rich: null
+            };
+          }
+          const r = getTourDayAnswer(db, user, parsed.iso);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getTourNamedAnswer(db, user, {
+          query: detected.tourQuery,
+          dateISO: parsed && parsed.iso >= propToday ? parsed.iso : undefined
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'wo_open':
+      case 'wo_oldest':
+      case 'wo_room':
+      case 'wo_ticket': {
+        // Open work orders (wave-3 item 13) — READ-ONLY. Gate
+        // `maintenance.view` — the same gate as GET
+        // /api/maintenance/tickets and the Housekeeping page
+        // route map; anyone without it gets the standard refusal
+        // with NO figures and NO ticket numbers. The assistant
+        // never opens, closes or edits a work order and never
+        // shows a national ID number — the answers are the live
+        // triage (open list oldest-first, oldest order, per-room
+        // orders, one ticket by number) with recorded costs only
+        // in the single-ticket detail.
+        if (!canSeeWorkOrders(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'wo_open') {
+          const r = getWorkOpenAnswer(db, user, {
+            priority: detected.woPriority,
+            stopSaleOnly: detected.woStopSaleOnly,
+            overdueOnly: detected.woOverdueOnly,
+            costWord: detected.woCostWord
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'wo_oldest') {
+          const r = getWorkOldestAnswer(db, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'wo_ticket') {
+          const r = getWorkTicketAnswer(db, user, detected.woTicketNumber || '');
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getWorkRoomAnswer(db, user, {
+          roomNumber: detected.woRoomNumber,
+          bookingNumber: detected.woBookingNumber,
+          costWord: detected.woCostWord
+        });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'hr_absence_month':
+      case 'hr_performance':
+      case 'hr_points_month': {
+        // HR absence & performance (wave-3 item 14) — READ-ONLY.
+        // No permission refusal here: everyone may see their OWN
+        // absence/performance, and the service scopes the answer —
+        // a non-manager asking about a colleague gets his own
+        // figures plus a plain note, never the colleague's. No
+        // salaries ever appear (the service never selects a salary
+        // column), no national IDs (lookup by name only), dates
+        // are day + month labels only. "مين متأخر النهاردة؟" /
+        // "مين غايب النهاردة؟" stay with rule 8 / 0c4.
+        if (intent === 'hr_absence_month') {
+          const r = getHrAbsenceMonthAnswer(db, user, {
+            period: detected.hrPeriod || 'this_month',
+            sortBy: detected.hrSortBy || 'absent',
+            departmentFilter: detected.hrDepartment
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'hr_performance') {
+          const r = getHrPerformanceAnswer(db, user, {
+            period: detected.hrPeriod || 'this_month',
+            employeeQuery: detected.hrEmployeeQuery,
+            departmentFilter: detected.hrDepartment
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getHrPointsMonthAnswer(db, user, { period: detected.hrPeriod || 'this_month' });
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'shift_recon_last':
+      case 'shift_recon_variance':
+      case 'shift_recon_open':
+      case 'shift_recon_one': {
+        // Shift reconciliation (wave-3 item 15) — READ-ONLY. Same
+        // gate as GET /api/shifts (the Shifts page): shifts.view.
+        // No salaries ever appear (the service never selects a salary
+        // column), no national IDs, dates are day + month labels only.
+        if (!hasPerm(user, 'shifts.view')) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'shift_recon_last') {
+          if (detected.reconCurrent) {
+            const r = getReconCurrentAnswer(db, pid, user);
+            return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+          }
+          const r = getReconLastAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_recon_variance') {
+          const r = getReconVarianceAnswer(db, pid, user, { scope: detected.reconScope || 'all' });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        if (intent === 'shift_recon_open') {
+          const r = getReconOpenAnswer(db, pid, user);
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getReconOneAnswer(db, pid, user, detected.reconShiftNumber || '');
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -2730,12 +5591,53 @@ export function answerQuestion(
           rich: r
         };
       }
+      case 'folio_explain':
+      case 'folio_why_due':
+      case 'folio_upgrade':
+      case 'folio_preferences': {
+        const query = (detected.guestQuery || '').trim();
+        if (!query && !detected.roomNumber && !detected.bookingNumber) {
+          return {
+            intent,
+            answer: 'حدد الضيف — مثال: «اشرح فاتورة ضيف غرفة 101» أو «ليه ضيف غرفة 101 عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101» أو «إيه تفضيلات الضيف ده؟».',
+            sources: [],
+            refused: false
+          };
+        }
+        const opts = { query, roomNumber: detected.roomNumber, bookingNumber: detected.bookingNumber };
+        const res =
+          intent === 'folio_explain'
+            ? getFolioExplainAnswer(db, user, opts)
+            : intent === 'folio_why_due'
+              ? getFolioWhyDueAnswer(db, user, opts)
+              : intent === 'folio_upgrade'
+                ? getFolioUpgradeAnswer(db, user, opts)
+                : getFolioPreferencesAnswer(db, user, opts);
+        if (!res) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (res.status === 'not-found') {
+          return { intent, answer: res.message, sources: [], refused: false };
+        }
+        if (res.status === 'ambiguous') {
+          const list = res.candidates
+            .map((c) => `${c.nameAr || c.name} (${c.code})`)
+            .join('، ');
+          return {
+            intent,
+            answer: `وجدت أكثر من ضيف بهذا الاسم: ${list} — حدد الضيف باسمه الكامل أو برقم هاتفه أو برقم غرفته.`,
+            sources: [],
+            refused: false
+          };
+        }
+        return { intent, answer: res.answer, sources: res.sources, refused: false, rich: res.rich };
+      }
       case 'greeting': {
         const name = firstNameOf(user);
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء). ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
@@ -3130,6 +6032,57 @@ export function answerQuestion(
           sources: [`تقرير الربح/الخسارة الشهري • ${month}`],
           refused: false
         };
+      }
+      case 'money_pnl_detail': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const res = getPnlDetailAnswer(db, pid, user, { month });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_cash_flow': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (detected.moneyPeriod === 'today') {
+          const res = getCashFlowAnswer(db, pid, user, {
+            start: today,
+            end: today,
+            periodLabel: `اليوم (${formatDateAr(today)})`
+          });
+          return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const range = monthRange(month);
+        const res = getCashFlowAnswer(db, pid, user, {
+          start: range.start,
+          end: range.end,
+          periodLabel: `في شهر ${monthLabelAr(month)}`
+        });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_top_expense': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
+        const res = getTopExpenseAnswer(db, pid, user, { month });
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_payables': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const res = getPayablesAnswer(db, pid, user);
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
+      }
+      case 'money_profit_distribution': {
+        if (!canSeeDeeperMoney(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const res = getProfitDistributionAnswer(db, pid, user);
+        return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'channel_receivable': {
         if (!hasPerm(user, 'accounting.view')) {

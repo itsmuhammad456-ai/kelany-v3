@@ -45,6 +45,7 @@ export type NotificationType =
   | 'NEW_BOOKING'
   | 'ROOM_READY_CLEANING'
   | 'NO_SHOW'
+  | 'MORNING_BRIEFING'
   | 'ADVANCE_REQUESTED'
   | 'ADVANCE_DECIDED'
   | 'PAYROLL_AWAITING_APPROVAL'
@@ -112,6 +113,7 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',
   NO_SHOW: 'warning',
+  MORNING_BRIEFING: 'info',
   SYSTEM: 'info',
   APPROVAL: 'warning',
   INVENTORY: 'warning',

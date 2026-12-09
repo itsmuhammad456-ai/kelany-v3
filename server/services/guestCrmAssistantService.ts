@@ -137,8 +137,22 @@ interface GuestRow {
  * only guests who have a booking they created (primary or stay guest)
  * — the disambiguation list must not leak other receptionists' guests.
  */
+/** Arabic-letter normalisation for name matching (ى→ي، ة→ه، أ/إ/آ→ا). */
+function normName(s: string): string {
+  return (s || '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه');
+}
+
 export function findGuestCandidates(db: DatabaseSync, pid: number, query: string, seeAll: boolean, userId: number): GuestCandidate[] {
-  const like = `%${query}%`;
+  // The query arrives normalised (the extractor folds ى→ي, ة→ه) but the
+  // stored names are raw — a guest called «نهى» would never match
+  // «نهي» with a plain LIKE. Normalise both sides in SQL so a
+  // normalised query matches the raw stored name (and vice versa).
+  const like = `%${normName(query)}%`;
+  const normExpr = (col: string) =>
+    `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${col}, 'ى', 'ي'), 'ة', 'ه'), 'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا')`;
   const scope = seeAll
     ? ''
     : `AND EXISTS (
@@ -154,7 +168,7 @@ export function findGuestCandidates(db: DatabaseSync, pid: number, query: string
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone FROM guests g
        WHERE property_id = ? AND merged_into_guest_id IS NULL
-         AND (full_name LIKE ? OR full_name_ar LIKE ? OR phone LIKE ?)
+         AND (${normExpr('full_name')} LIKE ? OR ${normExpr('full_name_ar')} LIKE ? OR phone LIKE ?)
          ${scope}
        ORDER BY id ASC LIMIT 5`
     )

@@ -3,6 +3,7 @@ import { getBookingFinancialSummary } from './reservationService.ts';
 import { computeCollections, getWindowState } from './collectionService.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getStoredRate, rateAgeHours } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
+import { runMorningBriefing } from './proactiveBriefingService.ts';
 import { runPendingAgingEscalations } from './pendingAgingService.ts';
 import { roundMoney } from '../utils/crypto.ts';
 
@@ -384,6 +385,15 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // anything else here.
   const aging = runPendingAgingEscalations(db, propertyId, today);
   for (const t of aging.created) created.push(t);
+
+  // --- Proactive morning briefing (wave 2, item 7): bell-only, 08:00+.
+  // Same idempotent function the 8am timer calls; here it is the
+  // catch-up for a server that was off (or restarted) at 08:00 — the
+  // first login after 08:00 delivers the briefing instead of losing
+  // it. Before 08:00 it is a no-op; after 08:00 the dedup key keeps
+  // it to one row per role per day.
+  const briefing = runMorningBriefing(db, propertyId);
+  if (briefing.created) created.push('MORNING_BRIEFING');
 
   return { created, checkedAt: new Date().toISOString() };
 }

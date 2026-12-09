@@ -15,6 +15,7 @@ import {
   type NotificationItem
 } from '../lib/notifications';
 import { Pagination, usePagination, useViewportPerPage } from '../components/Pagination';
+import { openAssistantWithQuestion } from '../lib/assistant';
 
 /**
  * Notification Center (/notifications) — the calm list.
@@ -135,6 +136,13 @@ export const NotificationsPage: React.FC<{
       } catch {
         // ignore — navigation still happens
       }
+    }
+    if (n.link_route === '/assistant') {
+      // Morning briefing: open the assistant and ask the briefing
+      // question once, instead of navigating.
+      openAssistantWithQuestion('إيه أخبار النهاردة؟');
+      load();
+      return;
     }
     if (n.link_route) {
       const route = n.link_route.replace('/', '') as RouteKey;

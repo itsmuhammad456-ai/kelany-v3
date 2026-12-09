@@ -52,7 +52,7 @@ import {
   severityMeta,
   useNotifications
 } from '../lib/notifications';
-import { getAnomalyFlags } from '../lib/assistant';
+import { getAnomalyFlags, ASSISTANT_OPEN_EVENT, openAssistantWithQuestion } from '../lib/assistant';
 import { AssistantPanel, type BookingDraftTarget } from './AssistantPanel';
 
 interface LayoutProps {
@@ -151,6 +151,27 @@ export const Layout: React.FC<LayoutProps> = ({
     }
   });
   const [hasAnomalyFlags, setHasAnomalyFlags] = useState(false);
+  // Pre-asked question for the assistant (wave 2, item 7): a
+  // notification click (morning briefing) opens the panel and asks
+  // the question once. Consumed per nonce by AssistantPanel.
+  const [assistantInitialQuestion, setAssistantInitialQuestion] = useState<{ text: string; nonce: number } | null>(null);
+
+  // Listen for 'kelany:open-assistant' (notification clicks, etc.).
+  useEffect(() => {
+    const onOpenAssistant = (e: Event) => {
+      const detail = (e as CustomEvent<{ question: string; nonce: number }>).detail;
+      if (!detail?.question) return;
+      setAssistantInitialQuestion({ text: detail.question, nonce: detail.nonce || Date.now() });
+      setAssistantOpen(true);
+      try {
+        localStorage.setItem('kelany_assistant_open', '1');
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener(ASSISTANT_OPEN_EVENT, onOpenAssistant);
+    return () => window.removeEventListener(ASSISTANT_OPEN_EVENT, onOpenAssistant);
+  }, []);
 
   const toggleAssistant = () => {
     setAssistantOpen((prev) => {
@@ -261,6 +282,12 @@ export const Layout: React.FC<LayoutProps> = ({
       }
     }
     setNotifOpen(false);
+    if (n.link_route === '/assistant') {
+      // Morning briefing (and similar): open the assistant and ask the
+      // briefing question once, instead of navigating.
+      openAssistantWithQuestion('إيه أخبار النهاردة؟');
+      return;
+    }
     if (n.link_route) {
       const route = n.link_route.replace('/', '') as RouteKey;
       if (route) onNavigate(route);
@@ -469,16 +496,25 @@ export const Layout: React.FC<LayoutProps> = ({
                   </button>
                 </div>
                 {/* Quick triage: max 5 rows, severity dot + label,
-                    relative time, per-row read on click. */}
+                    relative time, per-row read on click. The morning
+                    briefing (wave 2, item 7) is pinned first when present:
+                    the login digest refreshes the FX warnings to "now" on
+                    every login, so without the pin the briefing would sit
+                    below the 5 FX rows and never be seen in the bell. */}
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {notifications.length === 0 ? (
                     <div className="p-4 text-center text-xs text-slate-500">
                       {lang === 'ar' ? 'لا توجد إشعارات — كل شيء هادئ' : 'No notifications — all clear'}
                     </div>
                   ) : (
-                    notifications.slice(0, 5).map((n) => {
-                      const sev = severityMeta(n.severity);
-                      return (
+                    [
+                      ...notifications.filter((n) => n.category === 'MORNING_BRIEFING'),
+                      ...notifications.filter((n) => n.category !== 'MORNING_BRIEFING')
+                    ]
+                      .slice(0, 5)
+                      .map((n) => {
+                        const sev = severityMeta(n.severity);
+                        return (
                         <div
                           key={n.id}
                           onClick={() => openNotification(n)}
@@ -594,6 +630,7 @@ export const Layout: React.FC<LayoutProps> = ({
         onOpenDraft={onOpenBookingDraft}
         onNavigate={onNavigate}
         currentRoute={activeRoute}
+        initialQuestion={assistantInitialQuestion}
       />
     </div>
   );

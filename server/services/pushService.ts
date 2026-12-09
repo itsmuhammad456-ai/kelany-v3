@@ -74,6 +74,7 @@ export const NOTIFICATION_TYPE_LABELS_AR: Record<string, string> = {
   NEW_BOOKING: 'حجز جديد',
   ROOM_READY_CLEANING: 'غرفة جاهزة بعد التنظيف',
   NO_SHOW: 'عدم حضور (No-show)',
+  MORNING_BRIEFING: 'إحاطة الصباح',
   ADVANCE_REQUESTED: 'طلب سلفة',
   ADVANCE_DECIDED: 'قرار سلفة',
   PAYROLL_AWAITING_APPROVAL: 'مسير رواتب بانتظار الاعتماد',
