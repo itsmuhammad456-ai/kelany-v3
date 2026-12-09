@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -2079,6 +2079,55 @@ export interface PurchSupplierTotals {
   openPoCount: number;
   cancelledPoCount: number;
   returnedInvoiceCount: number;
+}
+
+/** Month-over-month comparison (wave-3 item 18) — read-only: two months' figures + deltas, or a best/worst ranking. */
+export type MonthComparisonMetric =
+  | 'revenue'
+  | 'expenses'
+  | 'profit'
+  | 'occupancy'
+  | 'collections'
+  | 'buffet'
+  | 'all';
+
+export interface MonthComparisonFigures {
+  month: string;
+  label: string;
+  hasData: boolean;
+  revenue: number;
+  expense: number;
+  netIncome: number;
+  occupancyPct: number;
+  roomNights: number;
+  collections: number;
+  buffetSales: number;
+  unconvertedCurrencies: string[];
+}
+
+export interface MonthComparisonDelta {
+  key: Exclude<MonthComparisonMetric, 'all'>;
+  labelAr: string;
+  a: number;
+  b: number;
+  delta: number;
+  pct: number | null;
+  pctNote: string | null;
+  points: boolean;
+}
+
+export interface MonthComparisonRich {
+  kind: 'month_comparison';
+  section: 'compare' | 'best' | 'worst';
+  baseCurrency: string;
+  metric: MonthComparisonMetric;
+  a: MonthComparisonFigures | null;
+  b: MonthComparisonFigures | null;
+  deltas: MonthComparisonDelta[];
+  ranked: MonthComparisonFigures[];
+  rangeLabel: string | null;
+  unconvertedCurrencies: string[];
+  notes: string[];
 }
 
 /** Dish costing (wave-3 item 17) — read-only: live dish cost, margin, and what-if. */
