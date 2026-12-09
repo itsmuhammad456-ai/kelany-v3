@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type OpsRich, type PoliceRich, type PriceRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -4611,6 +4611,130 @@ function HrRichView({
   );
 }
 
+function ShiftReconRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: ShiftReconRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number, cur: string) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${cur}`;
+  const sectionTitle =
+    rich.section === 'last'
+      ? 'مطابقة آخر وردية مقفولة'
+      : rich.section === 'variance'
+        ? `العجز والزيادة${rich.periodLabel ? ` — ${rich.periodLabel}` : ''}`
+        : rich.section === 'open'
+          ? 'الورديات اللي لسه متقفلتش'
+          : 'مطابقة وردية';
+  const shiftRow = (r: ReconShiftRow) => {
+    const v = r.variance ?? 0;
+    const verdict =
+      r.variance === null
+        ? 'لسه مفتوحة'
+        : v === 0
+          ? 'اتقفلت مظبوط'
+          : v < 0
+            ? `عجز ${fmt(Math.abs(v), rich.baseCurrency)}`
+            : `زيادة ${fmt(v, rich.baseCurrency)}`;
+    return (
+      <div key={r.shiftNumber} className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug space-y-1">
+        <div className="text-slate-800 dark:text-slate-100">
+          <span className="font-bold">وردية {r.shiftAr} ({r.shiftNumber}) — {r.dateLabel}</span>
+          <span className="text-slate-500 dark:text-slate-400"> — {r.statusAr}</span>
+        </div>
+        <div className="text-slate-600 dark:text-slate-300">
+          فتحها {r.openedBy}{r.openedAt ? ` الساعة ${r.openedAt.slice(11, 16)}` : ''}
+          {r.closedBy ? `، وقفلها ${r.closedBy}${r.closedAt ? ` الساعة ${r.closedAt.slice(11, 16)}` : ''}` : ''}
+          {r.receivedBy ? `، واستلمها ${r.receivedBy}${r.receivedAt ? ` الساعة ${r.receivedAt.slice(11, 16)}` : ''}` : r.status !== 'OPEN' ? '، ولسه ما اتسلمتش' : ''}
+        </div>
+        {r.variance !== null && (
+          <div className={v === 0 ? 'text-slate-600 dark:text-slate-300' : v < 0 ? 'font-bold text-red-600 dark:text-red-400' : 'font-bold text-emerald-600 dark:text-emerald-400'}>
+            {verdict} — المتوقع (نقدي) {fmt(r.expected ?? 0, rich.baseCurrency)}، والمعدود {fmt(r.counted ?? 0, rich.baseCurrency)}.
+          </div>
+        )}
+        {r.varianceReason && (
+          <div className="text-slate-600 dark:text-slate-300">سبب الفرق: {r.varianceReason}</div>
+        )}
+        {r.methodRows.length > 0 && (
+          <div className="text-slate-600 dark:text-slate-300">
+            {r.methodRows.map((m) => (
+              <span key={m.key} className="block">
+                {m.labelAr}: داخل {fmt(m.in, m.currency || rich.baseCurrency)} — خارج {fmt(m.out, m.currency || rich.baseCurrency)} — صافي {fmt(m.net, m.currency || rich.baseCurrency)} ({m.count} {m.count === 1 ? 'عملية' : 'عمليات'})
+              </span>
+            ))}
+            {r.liveBreakdown && <span className="block text-slate-500 dark:text-slate-400">(التفصيل ده محسوب لحظيًا.)</span>}
+          </div>
+        )}
+        <div className="text-slate-600 dark:text-slate-300">
+          {r.opsTotal === 0
+            ? 'مفيش عمليات في الظرف.'
+            : `العمليات: ${r.opsTotal} (${[
+                r.opsApproved > 0 ? `معتمدة ${r.opsApproved}` : '',
+                r.opsPending > 0 ? `معلقة ${r.opsPending}` : '',
+                r.opsRejected > 0 ? `مرفوضة ${r.opsRejected}` : '',
+                r.ledgerUnmatched > 0 ? `غير مطابقة للدفتر ${r.ledgerUnmatched}` : ''
+              ]
+                .filter(Boolean)
+                .join('، ') || 'بدون تفصيل'}).`}
+        </div>
+      </div>
+    );
+  };
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50/70 dark:bg-slate-900/40">
+        <div className="px-2.5 py-2 text-[12px] font-bold text-slate-800 dark:text-slate-100">{sectionTitle}</div>
+        {rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            مفيش وردية بالرقم «{rich.notFound}» — اتأكد من الرقم (مثال: SH-2026-0003).
+          </div>
+        )}
+        {rich.rows.length === 0 && !rich.notFound && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.section === 'open'
+              ? 'مفيش وردية مفتوحة دلوقتي، وكل الورديات المقفولة اتسلمت.'
+              : rich.section === 'variance'
+                ? rich.checkedCount === 0
+                  ? 'مفيش ورديات مقفولة في الفترة دي.'
+                  : `مفيش عجز في الورديات — ${rich.checkedCount} ${rich.checkedCount === 1 ? 'وردية مقفولة' : 'ورديات مقفولة'} كلها اتقفلت مظبوط.`
+                : 'مفيش ورديات مقفولة لسه.'}
+          </div>
+        )}
+        {rich.rows.map((r) => shiftRow(r))}
+        {rich.section === 'variance' && rich.rows.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+            {rich.totalShortage > 0 && <span className="block">إجمالي العجز: {fmt(rich.totalShortage, rich.baseCurrency)}.</span>}
+            {rich.totalOverage > 0 && <span className="block">إجمالي الزيادة: {fmt(rich.totalOverage, rich.baseCurrency)}.</span>}
+            <span className="block">اتقفلت {rich.checkedCount} {rich.checkedCount === 1 ? 'وردية' : 'ورديات'} في الفترة دي.</span>
+          </div>
+        )}
+        {rich.notes.length > 0 && (
+          <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-700/60 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {rich.notes.map((n, i) => (
+              <span key={i} className="block">{n}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {onNavigate && (
+        <button
+          onClick={() => { onNavigate('shifts'); onClose(); }}
+          className="w-full rounded-lg bg-[#0d2a45] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#143a5e]"
+        >
+          فتح صفحة الورديات
+        </button>
+      )}
+      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+        قراءة فقط — المطابقة من أرقام الإغلاق المخزنة في الظرف الرقمي؛ الفتح والإغلاق والاستلام بيتم من صفحة الورديات فقط.
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -4942,6 +5066,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'tour' && <TourRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'workorder' && <WorkOrderRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'hr' && <HrRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'shift_recon' && <ShiftReconRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
