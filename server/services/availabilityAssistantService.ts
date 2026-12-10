@@ -8,6 +8,7 @@ import {
   getSuiteWithChildren
 } from './reservationService.ts';
 import { getBaseCurrency } from './fxService.ts';
+import { roomPhotoUrls } from './roomPhotosAssistantService.ts';
 import { addDaysISO, roundMoney } from '../utils/crypto.ts';
 
 /**
@@ -288,6 +289,9 @@ interface Unit {
   capacity: number;
   nightlyRate: number;
   total: number;
+  /** Raw rooms.images_json for this unit (rooms only) — the room's
+   * stored photos, turned into URLs by toFreeRoom. */
+  imagesJson?: unknown;
 }
 
 type PriceMode = 'authoritative' | 'rateMap';
@@ -341,7 +345,8 @@ function collectUnits(
       roomNumber: String(r.room_number),
       capacity,
       nightlyRate: nightly,
-      total
+      total,
+      imagesJson: r.images_json
     });
   }
   const suites = db
@@ -493,6 +498,9 @@ export interface FreeRoomItem {
   floorName: string;
   capacity: number;
   nightlyRate: number;
+  /** Stored photos of this room, as /api/rooms/{id}/image/{i} URLs
+   * (wave-3 item 22) — [] when the room has none registered. */
+  photos: string[];
 }
 
 function toFreeRoom(u: Unit): FreeRoomItem {
@@ -502,7 +510,8 @@ function toFreeRoom(u: Unit): FreeRoomItem {
     typeName: u.typeName,
     floorName: u.floorName,
     capacity: u.capacity,
-    nightlyRate: u.nightlyRate
+    nightlyRate: u.nightlyRate,
+    photos: roomPhotoUrls(u.roomId!, u.imagesJson)
   };
 }
 
@@ -734,6 +743,19 @@ export interface AvailabilityRich {
   suitesWhole: Array<{ name: string; available: boolean }>;
   /** Individual free rooms (number, type, floor, capacity, nightly rate) — the rooms list, first in every answer. */
   freeRooms: FreeRoomItem[];
+  /** The single room a one-room check named (wave-3 item 22) — with
+   * its stored photos — so the panel can show the room even when it
+   * is NOT free (freeRooms only ever lists free rooms). */
+  checkedRoom?: {
+    roomId: number;
+    roomNumber: string;
+    typeName: string;
+    floorName: string;
+    capacity: number;
+    nightlyRate: number;
+    status: string;
+    photos: string[];
+  };
   guests?: number;
   distribution?: PlacedUnit[];
   unplaced?: number;
