@@ -68,6 +68,7 @@ import { checkFrame, type FrameCheckResult } from '../services/frameCheck.ts';
 import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
+import { parseRoomImagePaths } from '../services/roomPhotosAssistantService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
@@ -591,6 +592,50 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: Auth
     )
     .all(pid);
   res.json({ rooms });
+});
+
+// Room photo (wave-3 item 22) — GET /api/rooms/:id/image/:index.
+// Same pattern as GET /api/ocr/image/:id: requireAuth + the Rooms
+// page gate (rooms.view), the file is read from disk and served
+// inline with its real format detected from magic bytes. The stored
+// paths are relative to the uploads dir (see
+// roomPhotosAssistantService.ts for the format contract);
+// parseRoomImagePaths drops absolute paths and `..` escapes, and the
+// resolve below refuses anything that would escape the uploads dir.
+pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const roomId = Number(req.params.id);
+  const index = Number(req.params.index);
+  const room = db
+    .prepare('SELECT id, images_json FROM rooms WHERE id = ? AND property_id = ? AND is_active = 1')
+    .get(roomId, req.user!.propertyId) as { id: number; images_json: unknown } | undefined;
+  if (!room) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
+  const paths = parseRoomImagePaths(room.images_json);
+  if (!Number.isInteger(index) || index < 0 || index >= paths.length) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
+  const resolved = path.resolve(uploadDir, paths[index]);
+  if (!resolved.startsWith(uploadDir + path.sep)) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
+  const imageBytes = fs.readFileSync(resolved);
+  const fmt = detectImageFormat(imageBytes.subarray(0, 12));
+  if (!fmt) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
+  res.set('Content-Type', `image/${fmt}`);
+  res.set('Content-Disposition', `inline; filename="room-${roomId}-${index}.${fmt === 'jpeg' ? 'jpg' : fmt}"`);
+  res.send(imageBytes);
 });
 
 pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
