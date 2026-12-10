@@ -47,6 +47,7 @@ import { migration046 } from './046_fb_repeat_last_order.ts';
 import { migration047 } from './047_tours_financial_control.ts';
 import { migration048 } from './048_pending_aging.ts';
 import { migration049 } from './049_guest_flags_reason.ts';
+import { migration050 } from './050_assistant_corrections.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -97,5 +98,6 @@ export const ALL_MIGRATIONS = [
   migration046,
   migration047,
   migration048,
-  migration049
+  migration049,
+  migration050
 ];
