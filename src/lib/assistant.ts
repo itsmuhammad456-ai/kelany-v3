@@ -2499,11 +2499,17 @@ export interface PriceRich {
 export async function askAssistant(
   question: string,
   context?: AssistantContext | null,
-  currentPage?: string
+  currentPage?: string,
+  lastAnswer?: string
 ): Promise<AskAssistantResponse> {
   return apiFetch<AskAssistantResponse>('/api/assistant/ask', {
     method: 'POST',
-    body: JSON.stringify({ question: question.trim().slice(0, 500), context: context ?? null, currentPage })
+    body: JSON.stringify({
+      question: question.trim().slice(0, 500),
+      context: context ?? null,
+      currentPage,
+      lastAnswer: lastAnswer ? lastAnswer.slice(0, 2000) : undefined
+    })
   });
 }
 
