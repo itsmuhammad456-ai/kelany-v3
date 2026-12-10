@@ -1,10 +1,11 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getGuestCreditBalance } from './guestCreditService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
 import { roundMoney } from '../utils/crypto.ts';
+
 
 /**
  * Guest CRM for the Kelany assistant (read-only).
@@ -145,7 +146,7 @@ function normName(s: string): string {
     .replace(/ة/g, 'ه');
 }
 
-export function findGuestCandidates(db: DatabaseSync, pid: number, query: string, seeAll: boolean, userId: number): GuestCandidate[] {
+export async function findGuestCandidates(db: Db, pid: number, query: string, seeAll: boolean, userId: number): Promise<GuestCandidate[]> {
   // The query arrives normalised (the extractor folds ى→ي, ة→ه) but the
   // stored names are raw — a guest called «نهى» would never match
   // «نهي» with a plain LIKE. Normalise both sides in SQL so a
@@ -164,11 +165,11 @@ export function findGuestCandidates(db: DatabaseSync, pid: number, query: string
        )`;
   const params: Array<string | number> = [pid, like, like, like];
   if (!seeAll) params.push(userId);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone FROM guests g
        WHERE property_id = ? AND merged_into_guest_id IS NULL
-         AND (${normExpr('full_name')} LIKE ? OR ${normExpr('full_name_ar')} LIKE ? OR phone LIKE ?)
+         AND (lower(${normExpr('full_name')}) LIKE lower(?) OR lower(${normExpr('full_name_ar')}) LIKE lower(?) OR phone LIKE ?)
          ${scope}
        ORDER BY id ASC LIMIT 5`
     )
@@ -183,8 +184,8 @@ export function findGuestCandidates(db: DatabaseSync, pid: number, query: string
 }
 
 /** The primary guest of the active stay in a room (CHECKED_IN first, then CONFIRMED). */
-function findGuestByRoom(db: DatabaseSync, pid: number, roomNumber: string): number | null {
-  const row = db
+async function findGuestByRoom(db: Db, pid: number, roomNumber: string): Promise<number | null> {
+  const row = await db
     .prepare(
       `SELECT b.primary_guest_id AS guest_id
        FROM stays s
@@ -199,9 +200,9 @@ function findGuestByRoom(db: DatabaseSync, pid: number, roomNumber: string): num
   return row ? Number(row.guest_id) : null;
 }
 
-function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAll: boolean): GuestCrmRich | null {
+async function buildGuestRich(db: Db, user: AuthUser, guestId: number, seeAll: boolean): Promise<GuestCrmRich | null> {
   const pid = user.propertyId;
-  const guest = db
+  const guest = await db
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone, vip_level, vip_reason,
               is_blacklisted, blacklist_reason, preferences_json
@@ -209,7 +210,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
     )
     .get(guestId, pid) as GuestRow | undefined;
   if (!guest) return null;
-  const baseCurrency = getBaseCurrency(db, pid);
+  const baseCurrency = await getBaseCurrency(db, pid);
   const userId = user.id;
 
   // Visits + last visit — the item-16 subqueries of GET /api/guests,
@@ -218,7 +219,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
     ? ''
     : `AND EXISTS (SELECT 1 FROM bookings b WHERE b.id = s.booking_id AND b.created_by = ?)`;
   const scopeParams: Array<number> = seeAll ? [] : [userId];
-  const visitsRow = db
+  const visitsRow = await db
     .prepare(
       `SELECT COUNT(*) AS n,
               MAX(s.check_in_date) AS last_visit
@@ -231,7 +232,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
 
   // Money — primary bookings only (the folio owner), via the canonical
   // per-booking financial summary. Own-only: bookings the user created.
-  const bookingRows = db
+  const bookingRows = await db
     .prepare(
       `SELECT id, currency FROM bookings
        WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
@@ -244,7 +245,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
   let openBalanceBase = 0;
   const unconverted = new Set<string>();
   for (const b of bookingRows) {
-    const fin = getBookingFinancialSummary(db, Number(b.id));
+    const fin = await getBookingFinancialSummary(db, Number(b.id));
     totalPaidBase = roundMoney(totalPaidBase + Number(fin.netCollectedBase || 0));
     pendingAmountBase = roundMoney(pendingAmountBase + Number(fin.pendingApprovalAmountBase || 0));
     const cur = String(fin.currency || b.currency || baseCurrency).toUpperCase();
@@ -253,7 +254,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
     if (cur === baseCurrency.toUpperCase()) {
       openBalanceBase = roundMoney(openBalanceBase + due);
     } else {
-      const rate = storedRateOrNull(db, pid, cur, baseCurrency);
+      const rate = await storedRateOrNull(db, pid, cur, baseCurrency);
       if (rate === null) {
         unconverted.add(cur);
         continue;
@@ -263,7 +264,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
   }
 
   // Guest credit balance — the booking card's own source (base currency).
-  const credit = getGuestCreditBalance(db, pid, guestId);
+  const credit = await getGuestCreditBalance(db, pid, guestId);
 
   // Preferences: the JSON field (when filled) + open PREFERENCE notes.
   const preferences: string[] = [];
@@ -278,7 +279,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
     // A malformed preferences blob is ignored — the notes below still answer.
   }
   if (preferences.length < 3) {
-    const prefNotes = db
+    const prefNotes = await db
       .prepare(
         `SELECT title FROM guest_notes
          WHERE guest_id = ? AND note_type = 'PREFERENCE' AND status IN ('OPEN','IN_PROGRESS')
@@ -289,7 +290,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
   }
 
   // Open complaints — the «فيه مشكلة؟» answer.
-  const complaintRows = db
+  const complaintRows = await db
     .prepare(
       `SELECT title FROM guest_notes
        WHERE guest_id = ? AND note_type = 'COMPLAINT' AND status IN ('OPEN','IN_PROGRESS')
@@ -297,7 +298,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
     )
     .all(guestId) as Array<{ title: string }>;
   const complaintCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS n FROM guest_notes
          WHERE guest_id = ? AND note_type = 'COMPLAINT' AND status IN ('OPEN','IN_PROGRESS')`
@@ -309,7 +310,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
   const stayScope = seeAll
     ? ''
     : `AND EXISTS (SELECT 1 FROM bookings b WHERE b.id = s.booking_id AND b.created_by = ?)`;
-  const currentRow = db
+  const currentRow = await db
     .prepare(
       `SELECT r.room_number, s.check_out_date
        FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id
@@ -318,7 +319,7 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
        ORDER BY s.check_in_date DESC LIMIT 1`
     )
     .get(guestId, pid, ...scopeParams) as { room_number: string; check_out_date: string } | undefined;
-  const recentRows = db
+  const recentRows = await db
     .prepare(
       `SELECT b.booking_number, r.room_number, s.check_in_date, s.check_out_date, s.status
        FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id
@@ -379,25 +380,25 @@ function buildGuestRich(db: DatabaseSync, user: AuthUser, guestId: number, seeAl
  * empty), `roomNumber` resolves «ضيف الغرفة N». Returns null when the
  * caller may not see guests at all — the handler refuses then.
  */
-export function getGuestCrmAnswer(
-  db: DatabaseSync,
+export async function getGuestCrmAnswer(
+  db: Db,
   user: AuthUser,
   query: string,
   roomNumber?: string
-): GuestCrmResult | null {
+): Promise<GuestCrmResult | null> {
   if (!canSeeGuestCrm(user)) return null;
   const pid = user.propertyId;
   const seeAll = guestCrmSeeAll(user);
   if (roomNumber) {
-    const guestId = findGuestByRoom(db, pid, roomNumber);
+    const guestId = await findGuestByRoom(db, pid, roomNumber);
     if (guestId === null) return { status: 'not-found', query: `غرفة ${roomNumber}` };
-    const rich = buildGuestRich(db, user, guestId, seeAll);
+    const rich = await buildGuestRich(db, user, guestId, seeAll);
     if (!rich) return { status: 'not-found', query: `غرفة ${roomNumber}` };
     return { status: 'ok', rich };
   }
   const q = String(query || '').trim();
   if (!q) return { status: 'not-found', query: '' };
-  const candidates = findGuestCandidates(db, pid, q, seeAll, user.id);
+  const candidates = await findGuestCandidates(db, pid, q, seeAll, user.id);
   if (candidates.length === 0) return { status: 'not-found', query: q };
   if (candidates.length > 1) {
     // An exact full-name match wins over the disambiguation list.
@@ -405,12 +406,12 @@ export function getGuestCrmAnswer(
       (c) => c.name.toLowerCase() === q.toLowerCase() || c.nameAr === q
     );
     if (exact.length === 1) {
-      const rich = buildGuestRich(db, user, exact[0].id, seeAll);
+      const rich = await buildGuestRich(db, user, exact[0].id, seeAll);
       if (rich) return { status: 'ok', rich };
     }
     return { status: 'ambiguous', candidates };
   }
-  const rich = buildGuestRich(db, user, candidates[0].id, seeAll);
+  const rich = await buildGuestRich(db, user, candidates[0].id, seeAll);
   if (!rich) return { status: 'not-found', query: q };
   return { status: 'ok', rich };
 }

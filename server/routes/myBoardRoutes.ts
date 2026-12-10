@@ -1,5 +1,5 @@
 import { Router, type Response } from 'express';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import {
   type AuthedRequest,
   type AuthUser,
@@ -21,9 +21,9 @@ import { getEmployeeOrThrow } from '../services/hrService.ts';
 export const myBoardRouter = Router();
 
 /** Resolve the caller's linked employee or answer 404 (no board). */
-function requireLinkedEmployee(req: AuthedRequest, res: Response) {
+async function requireLinkedEmployee(req: AuthedRequest, res: Response) {
   const db = getDb();
-  const emp = getEmployeeForUser(db, req.user!.propertyId, req.user!.id);
+  const emp = await getEmployeeForUser(db, req.user!.propertyId, req.user!.id);
   if (!emp) {
     res.status(404).json({
       error: 'EMPLOYEE_NOT_LINKED',
@@ -34,25 +34,25 @@ function requireLinkedEmployee(req: AuthedRequest, res: Response) {
   return emp;
 }
 
-myBoardRouter.get('/board/me', requireAuth, requirePermission('board.view'), (req: AuthedRequest, res) => {
+myBoardRouter.get('/board/me', requireAuth, requirePermission('board.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const emp = requireLinkedEmployee(req, res);
+  const emp = await requireLinkedEmployee(req, res);
   if (!emp) return;
-  res.json(getMyBoard(db, req.user!.propertyId, emp));
+  res.json(await getMyBoard(db, req.user!.propertyId, emp));
 });
 
-myBoardRouter.get('/board/me/payslip', requireAuth, requirePermission('board.view'), (req: AuthedRequest, res) => {
+myBoardRouter.get('/board/me/payslip', requireAuth, requirePermission('board.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const emp = requireLinkedEmployee(req, res);
+  const emp = await requireLinkedEmployee(req, res);
   if (!emp) return;
-  if (!employeeSeesOwnSalary(db, req.user!.propertyId)) {
+  if (!await employeeSeesOwnSalary(db, req.user!.propertyId)) {
     res.status(403).json({
       error: 'SALARY_HIDDEN',
       message: 'عرض المرتب معطّل من الإدارة — راجع المدير أو الموارد البشرية'
     });
     return;
   }
-  const slip = getLatestOwnPayslip(db, req.user!.propertyId, emp.id);
+  const slip = await getLatestOwnPayslip(db, req.user!.propertyId, emp.id);
   if (!slip) {
     res.status(404).json({ error: 'NO_PAYSLIP', message: 'لا يوجد مسير رواتب لك بعد' });
     return;
@@ -71,21 +71,21 @@ myBoardRouter.get('/board/me/payslip', requireAuth, requirePermission('board.vie
  * employee name + code — never the token, never any other data.
  * Invalid/expired/revoked token → 401 INVALID_QR.
  */
-myBoardRouter.get('/board/check-in/verify', (req: AuthedRequest, res: Response) => {
+myBoardRouter.get('/board/check-in/verify', async (req: AuthedRequest, res: Response) => {
   const db = getDb();
   const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
   if (!token) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رابط التسجيل غير صالح — لا يوجد رمز في الرابط' });
     return;
   }
-  const pid = propertyIdForToken(db, token);
+  const pid = await propertyIdForToken(db, token);
   if (pid === null) {
     res.status(401).json({ error: 'INVALID_QR', message: 'رابط التسجيل منتهي أو ملغى — اطلب رابطًا جديدًا من الاستقبال' });
     return;
   }
   try {
-    const verified = verifyQrToken(db, pid, token);
-    const emp = getEmployeeOrThrow(db, pid, verified.employeeId);
+    const verified = await verifyQrToken(db, pid, token);
+    const emp = await getEmployeeOrThrow(db, pid, verified.employeeId);
     res.json({ employee: { name: emp.full_name, code: emp.employee_code } });
   } catch (err) {
     const e = err as { code?: string; statusCode?: number; message?: string };
@@ -105,7 +105,7 @@ myBoardRouter.get('/board/check-in/verify', (req: AuthedRequest, res: Response) 
  * without logging in. A Bearer header that is present but invalid is
  * a 401 — never silently ignored.
  */
-function authFromHeader(req: AuthedRequest): AuthUser | null {
+async function authFromHeader(req: AuthedRequest): Promise<AuthUser | null> {
   const h = req.headers.authorization || '';
   if (!h) return null;
   if (!h.startsWith('Bearer ')) {
@@ -114,7 +114,7 @@ function authFromHeader(req: AuthedRequest): AuthUser | null {
     err.code = 'UNAUTHENTICATED';
     throw err;
   }
-  const user = getAuthUserByToken(getDb(), h.slice('Bearer '.length).trim());
+  const user = await getAuthUserByToken(getDb(), h.slice('Bearer '.length).trim());
   if (!user) {
     const err = new Error('Invalid or expired session') as Error & { statusCode: number; code: string };
     err.statusCode = 401;
@@ -130,7 +130,7 @@ function authFromHeader(req: AuthedRequest): AuthUser | null {
  * to verify against — the token itself is never trusted here; a bad
  * token still fails HMAC verification inside boardCheckInOut.
  */
-function propertyIdForToken(db: ReturnType<typeof getDb>, token: string | undefined): number | null {
+async function propertyIdForToken(db: ReturnType<typeof getDb>, token: string | undefined): Promise<number | null> {
   if (!token) return null;
   try {
     const parts = token.split('.');
@@ -139,7 +139,7 @@ function propertyIdForToken(db: ReturnType<typeof getDb>, token: string | undefi
       eid?: number;
     };
     if (!payload.eid) return null;
-    const row = db.prepare('SELECT property_id FROM employees WHERE id = ?').get(Number(payload.eid)) as
+    const row = await db.prepare('SELECT property_id FROM employees WHERE id = ?').get(Number(payload.eid)) as
       | { property_id: number }
       | undefined;
     return row ? row.property_id : null;
@@ -149,11 +149,11 @@ function propertyIdForToken(db: ReturnType<typeof getDb>, token: string | undefi
 }
 
 function boardCheckHandler(kind: BoardCheckKind) {
-  return (req: AuthedRequest, res: Response) => {
+  return async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     let actor: AuthUser | null;
     try {
-      actor = authFromHeader(req);
+      actor = await authFromHeader(req);
     } catch (err) {
       const e = err as { statusCode?: number; code?: string; message?: string };
       res.status(e.statusCode || 401).json({ error: e.code || 'UNAUTHENTICATED', message: e.message || 'Authentication required' });
@@ -169,14 +169,15 @@ function boardCheckHandler(kind: BoardCheckKind) {
       res.status(403).json({ error: 'FORBIDDEN', message: 'Missing required permission: board.view' });
       return;
     }
-    const pid = actor ? actor.propertyId : propertyIdForToken(db, token);
+    const pid = actor ? actor.propertyId : await propertyIdForToken(db, token);
     if (pid === null) {
       res.status(401).json({ error: 'UNAUTHENTICATED', message: 'رابط الحضور غير صالح' });
       return;
     }
-    const authedEmployeeId = actor ? getEmployeeForUser(db, actor.propertyId, actor.id)?.id ?? null : null;
-    const out = withTransaction(db, () =>
-      boardCheckInOut(db, pid, {
+    const authedEmployeeId = actor ? (await getEmployeeForUser(db, actor.propertyId, actor.id))?.id ?? null : null;
+    const out = await withTransaction(async () => {
+      const db = getDb();
+      return await boardCheckInOut(db, pid, {
         kind,
         authedEmployeeId,
         actor,
@@ -185,8 +186,8 @@ function boardCheckHandler(kind: BoardCheckKind) {
         longitude: b.longitude,
         deviceLabel: typeof b.deviceLabel === 'string' ? b.deviceLabel : undefined,
         userAgent: req.headers['user-agent'] || ''
-      })
-    );
+      });
+    });
     if (!out.ok) {
       res.status(out.status).json(out.body);
       return;

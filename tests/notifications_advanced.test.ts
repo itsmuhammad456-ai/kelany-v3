@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { emitNotification } from '../server/services/notificationService.ts';
 import { processPushOutbox } from '../server/services/pushService.ts';
 
@@ -36,7 +36,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -133,7 +133,7 @@ test('1. VAPID public key is generated once and stable; private key never appear
     // The private key exists in the DB (server-side only) — prove no
     // API response anywhere leaks it.
     const db = getDb();
-    const cfg = db.prepare('SELECT private_key FROM push_config WHERE property_id = 1').get() as {
+    const cfg = await db.prepare('SELECT private_key FROM push_config WHERE property_id = 1').get() as {
       private_key: string;
     };
     assert.ok(cfg.private_key.length > 20, 'Private key is stored in push_config');
@@ -331,7 +331,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
     // (a) DELETE route: subscribe, send once so a 'sent' log row
     // references the subscription, then DELETE the device.
     const sub = await subscribe(api, rec, 'https://example.com/ep-del-log', 'هاتف مع سجل');
-    const ids = emitNotification(db, {
+    const ids = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -341,7 +341,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
       bodyEn: 'Room 201 owes 500'
     });
     await processPushOutbox(db, okSender);
-    const logBefore = db
+    const logBefore = await db
       .prepare('SELECT id, subscription_id, status FROM push_delivery_log WHERE notification_id = ?')
       .all(ids[0]) as Array<{ id: number; subscription_id: number | null; status: string }>;
     assert.equal(logBefore.length, 1, 'One delivery-log row must exist before delete');
@@ -352,7 +352,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
     assert.equal(del.status, 200, `DELETE with a log row must not fail FK: ${JSON.stringify(del.json)}`);
     const mine = await api('/api/notifications/push/devices', { token: rec });
     assert.equal((mine.json.devices as Array<unknown>).length, 0, 'Device is gone');
-    const logAfter = db
+    const logAfter = await db
       .prepare('SELECT subscription_id, status FROM push_delivery_log WHERE id = ?')
       .get(logBefore[0].id) as { subscription_id: number | null; status: string };
     assert.equal(logAfter.status, 'sent', 'History is kept');
@@ -362,7 +362,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
     // log row goes 410 on the next send — the drain's delete must
     // succeed instead of dying on the FK.
     const sub2 = await subscribe(api, rec, 'https://example.com/ep-gone-log', 'هاتف قديم مع سجل');
-    const ids2 = emitNotification(db, {
+    const ids2 = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -379,7 +379,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
         throw err;
       }
     };
-    const ids3 = emitNotification(db, {
+    const ids3 = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -389,16 +389,16 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
       bodyEn: 'Second send — gone'
     });
     await processPushOutbox(db, goneSender);
-    const goneRow = db
+    const goneRow = await db
       .prepare('SELECT id FROM push_subscriptions WHERE id = ?')
       .get(sub2.id) as { id: number } | undefined;
     assert.equal(goneRow, undefined, '410 subscription must be deleted even with a prior log row');
-    const goneLog = db
+    const goneLog = await db
       .prepare("SELECT status, subscription_id FROM push_delivery_log WHERE notification_id = ? AND status = 'gone'")
       .get(ids3[0]) as { status: string; subscription_id: number | null } | undefined;
     assert.ok(goneLog, 'Gone delivery is logged');
     assert.equal(goneLog.subscription_id, null);
-    const oldLog = db
+    const oldLog = await db
       .prepare('SELECT subscription_id FROM push_delivery_log WHERE notification_id = ?')
       .get(ids2[0]) as { subscription_id: number | null };
     assert.equal(oldLog.subscription_id, null, 'Earlier sent log row is unlinked, not deleted');
@@ -456,8 +456,8 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     const { mgr, rec } = await loginAll(api);
     const db = getDb();
 
-    const recUser = db.prepare(`SELECT id FROM users WHERE username = 'reception'`).get() as { id: number };
-    const mgrUser = db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number };
+    const recUser = await db.prepare(`SELECT id FROM users WHERE username = 'reception'`).get() as { id: number };
+    const mgrUser = await db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number };
 
     // Receptionist: one enabled phone + one disabled phone + one gone endpoint.
     const recPhone = await subscribe(api, rec, 'https://example.com/ep-rec-on', 'هاتف الاستقبال');
@@ -485,18 +485,18 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       }
     };
 
-    const outboxStatus = (notificationId: number) =>
-      (db.prepare('SELECT status FROM push_outbox WHERE notification_id = ?').get(notificationId) as { status: string })
+    const outboxStatus = async (notificationId: number) =>
+      (await db.prepare('SELECT status FROM push_outbox WHERE notification_id = ?').get(notificationId) as { status: string })
         .status;
-    const logStatuses = (notificationId: number) =>
+    const logStatuses = async (notificationId: number) =>
       (
-        db
+        await db
           .prepare('SELECT status FROM push_delivery_log WHERE notification_id = ? ORDER BY id ASC')
           .all(notificationId) as Array<{ status: string }>
       ).map((r) => r.status);
 
     // (a) Bell-only type → no push at all, outbox still marked sent.
-    const bellIds = emitNotification(db, {
+    const bellIds = await emitNotification(db, {
       propertyId: 1,
       type: 'ARRIVALS_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -508,10 +508,10 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     assert.equal(bellIds.length, 1);
     await processPushOutbox(db, fakeSender);
     assert.equal(sent.length, 0, 'Bell-only type must not push');
-    assert.equal(outboxStatus(bellIds[0]), 'sent');
+    assert.equal(await outboxStatus(bellIds[0]), 'sent');
 
     // (b) both → receptionist devices only (manager phone untouched).
-    const dueIds = emitNotification(db, {
+    const dueIds = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -526,18 +526,18 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       ['https://example.com/ep-gone', 'https://example.com/ep-rec-on'].sort(),
       'Only the receptionist enabled + gone endpoints are pushed'
     );
-    assert.equal(outboxStatus(dueIds[0]), 'sent');
+    assert.equal(await outboxStatus(dueIds[0]), 'sent');
     assert.deepEqual(
-      logStatuses(dueIds[0]).sort(),
+      (await logStatuses(dueIds[0])).sort(),
       ['gone', 'sent', 'skipped_disabled'].sort(),
       'Disabled device is logged skipped_disabled, gone endpoint logged gone'
     );
     // The gone subscription is deleted; the disabled one stays.
-    const goneRow = db
+    const goneRow = await db
       .prepare('SELECT id FROM push_subscriptions WHERE id = ?')
       .get(recGone.id) as { id: number } | undefined;
     assert.equal(goneRow, undefined, '410 subscription must be deleted');
-    const offRow = db
+    const offRow = await db
       .prepare('SELECT id FROM push_subscriptions WHERE id = ?')
       .get(recOff.id) as { id: number } | undefined;
     assert.ok(offRow, 'Disabled subscription must NOT be deleted');
@@ -552,7 +552,7 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
 
     // (c) Manager-only type → only the manager phone.
     sent.length = 0;
-    const mgrIds = emitNotification(db, {
+    const mgrIds = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_OVERDUE',
       audience: { roleCode: 'HOTEL_MANAGER' },
@@ -563,11 +563,11 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     });
     await processPushOutbox(db, fakeSender);
     assert.deepEqual(sent.map((s) => s.endpoint), ['https://example.com/ep-mgr-on']);
-    assert.equal(outboxStatus(mgrIds[0]), 'sent');
+    assert.equal(await outboxStatus(mgrIds[0]), 'sent');
 
     // (d) User-targeted notification → that user's devices, via their role.
     sent.length = 0;
-    const userIds = emitNotification(db, {
+    const userIds = await emitNotification(db, {
       propertyId: 1,
       type: 'CHECKED_OUT_WITH_BALANCE',
       audience: { userId: recUser.id },
@@ -578,14 +578,14 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     });
     await processPushOutbox(db, fakeSender);
     assert.deepEqual(sent.map((s) => s.endpoint), ['https://example.com/ep-rec-on']);
-    assert.equal(outboxStatus(userIds[0]), 'sent');
+    assert.equal(await outboxStatus(userIds[0]), 'sent');
     void mgrUser;
 
     // (e) Always-failing sender → failed, retried, then dead after 3 attempts.
     const failingSender = async () => {
       throw new Error('push service down');
     };
-    const failIds = emitNotification(db, {
+    const failIds = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -595,13 +595,13 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       bodyEn: 'Retry me'
     });
     await processPushOutbox(db, failingSender);
-    assert.equal(outboxStatus(failIds[0]), 'failed');
+    assert.equal(await outboxStatus(failIds[0]), 'failed');
     await processPushOutbox(db, failingSender);
-    assert.equal(outboxStatus(failIds[0]), 'failed');
+    assert.equal(await outboxStatus(failIds[0]), 'failed');
     await processPushOutbox(db, failingSender);
-    assert.equal(outboxStatus(failIds[0]), 'dead', '3 attempts → dead');
+    assert.equal(await outboxStatus(failIds[0]), 'dead', '3 attempts → dead');
     const attempts = (
-      db.prepare('SELECT attempts FROM push_outbox WHERE notification_id = ?').get(failIds[0]) as {
+      await db.prepare('SELECT attempts FROM push_outbox WHERE notification_id = ?').get(failIds[0]) as {
         attempts: number;
       }
     ).attempts;

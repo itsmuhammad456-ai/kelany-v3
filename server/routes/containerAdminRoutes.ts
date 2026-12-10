@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import { getContainerOrThrow, getContainerTotal } from '../services/cashContainerService.ts';
@@ -22,34 +23,34 @@ export const containerAdminRouter = Router();
  * Idempotent: clicking again links nothing new.
  * Returns { linked, alreadyLinked, containers, boxes }.
  */
-containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const out = withTransaction(db, () => {
-    const containers = db
-      .prepare('SELECT id, code, name_ar FROM cash_containers WHERE property_id = ? AND is_active = 1 ORDER BY id ASC')
+  const out = await withTransaction(async () => {
+    const containers = await db
+      .prepare('SELECT id, code, name_ar FROM cash_containers WHERE property_id = ? AND is_active = true ORDER BY id ASC')
       .all(pid) as Array<{ id: number; code: string; name_ar: string }>;
-    const boxes = db
-      .prepare('SELECT id, code, name_ar FROM cash_boxes WHERE property_id = ? AND is_active = 1 ORDER BY id ASC')
+    const boxes = await db
+      .prepare('SELECT id, code, name_ar FROM cash_boxes WHERE property_id = ? AND is_active = true ORDER BY id ASC')
       .all(pid) as Array<{ id: number; code: string; name_ar: string }>;
     let linked = 0;
     let alreadyLinked = 0;
     const insert = db.prepare(
-      'INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0)'
+      'INSERT INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0) ON CONFLICT DO NOTHING'
     );
     for (const c of containers) {
       for (const b of boxes) {
-        const r = insert.run(pid, b.id, c.id);
+        const r = await insert.run(pid, b.id, c.id);
         if (r.changes > 0) linked += 1;
         else alreadyLinked += 1;
       }
       // A container linked to >1 box is shared (counted once).
-      const cnt = db
+      const cnt = await db
         .prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?')
         .get(pid, c.id) as { cnt: number };
-      db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(cnt.cnt > 1 ? 1 : 0, c.id);
+      await db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(cnt.cnt > 1 ? true : false, c.id);
     }
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -72,13 +73,13 @@ containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePerm
  * payment ever referenced it. Anything else → 409 with an Arabic
  * message explaining what blocks the delete.
  */
-containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
-  const out = withTransaction(db, () => {
-    const c = getContainerOrThrow(db, pid, containerId);
-    const total = getContainerTotal(db, pid, containerId);
+  const out = await withTransaction(async () => {
+    const c = await getContainerOrThrow(db, pid, containerId);
+    const total = await getContainerTotal(db, pid, containerId);
     if (total !== 0) {
       throw new AccountingError(
         'NON_ZERO_BALANCE',
@@ -86,7 +87,7 @@ containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePer
         409
       );
     }
-    const moves = db
+    const moves = await db
       .prepare('SELECT COUNT(*) AS cnt FROM cash_container_transactions WHERE property_id = ? AND container_id = ?')
       .get(pid, containerId) as { cnt: number };
     if (moves.cnt > 0) {
@@ -96,7 +97,7 @@ containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePer
         409
       );
     }
-    const pays = db
+    const pays = await db
       .prepare('SELECT COUNT(*) AS cnt FROM payments WHERE property_id = ? AND container_id = ?')
       .get(pid, containerId) as { cnt: number };
     if (pays.cnt > 0) {
@@ -106,9 +107,9 @@ containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePer
         409
       );
     }
-    db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND container_id = ?').run(pid, containerId);
-    db.prepare('DELETE FROM cash_containers WHERE id = ? AND property_id = ?').run(containerId, pid);
-    writeArabicAuditLog(db, {
+    await db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND container_id = ?').run(pid, containerId);
+    await db.prepare('DELETE FROM cash_containers WHERE id = ? AND property_id = ?').run(containerId, pid);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,

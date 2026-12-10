@@ -67,7 +67,7 @@
  * (buildEnvelope) and says so.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -250,13 +250,13 @@ function toMethodRows(bd: MethodBreakdown | null): ReconMethodRow[] {
     }));
 }
 
-function opsCounts(db: DatabaseSync, shiftId: number): {
+async function opsCounts(db: Db, shiftId: number): Promise<{
   total: number;
   pending: number;
   approved: number;
   rejected: number;
-} {
-  const rows = db
+}> {
+  const rows = await db
     .prepare(
       `SELECT status, COUNT(*) AS c FROM fd_shift_operations WHERE shift_id = ? GROUP BY status`
     )
@@ -276,12 +276,12 @@ function opsCounts(db: DatabaseSync, shiftId: number): {
 }
 
 /** One recon row for a shift — stored close-time figures, never recomputed. */
-function toReconRow(db: DatabaseSync, shift: ShiftRow, base: string): ReconShiftRow {
+async function toReconRow(db: Db, shift: ShiftRow, base: string): Promise<ReconShiftRow> {
   // fd_shifts stores user IDs (opened_by / closed_by / received_by) —
   // resolve the display names here; there is no joined name column.
-  const nameOf = (id: unknown): string | null => {
+  const nameOf = async (id: unknown): Promise<string | null> => {
     if (id === null || id === undefined) return null;
-    const u = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(id)) as
+    const u = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(id)) as
       | { full_name: string }
       | undefined;
     return u ? String(u.full_name) : null;
@@ -293,14 +293,14 @@ function toReconRow(db: DatabaseSync, shift: ShiftRow, base: string): ReconShift
     // Legacy closed shift without a stored breakdown: fall back to the
     // live envelope and say so — never invent a breakdown.
     try {
-      const env = buildEnvelope(db, shift.property_id, shift);
+      const env = await buildEnvelope(db, shift.property_id, shift);
       methodRows = toMethodRows(env.breakdown);
       liveBreakdown = methodRows.length > 0;
     } catch {
       liveBreakdown = false;
     }
   }
-  const ops = opsCounts(db, shift.id);
+  const ops = await opsCounts(db, shift.id);
   const closed = shift.status !== 'OPEN';
   return {
     shiftNumber: shift.shift_number,
@@ -309,11 +309,11 @@ function toReconRow(db: DatabaseSync, shift: ShiftRow, base: string): ReconShift
     dateLabel: dayMonthLabel(shift.shift_date),
     status: shift.status,
     statusAr: SHIFT_STATUS_AR[shift.status] || shift.status,
-    openedBy: nameOf(shift.opened_by) || '—',
+    openedBy: await nameOf(shift.opened_by) || '—',
     openedAt: shift.opened_at,
-    closedBy: nameOf(shift.closed_by),
+    closedBy: await nameOf(shift.closed_by),
     closedAt: shift.closed_at,
-    receivedBy: nameOf(shift.received_by),
+    receivedBy: await nameOf(shift.received_by),
     receivedAt: shift.received_at,
     expected: closed ? num(shift.expected_cash) : null,
     counted: closed ? num(shift.counted_cash) : null,
@@ -403,14 +403,14 @@ function emptyRich(section: ReconSection, base: string): ShiftReconRich {
 
 // ---------------------------------------------------------------- last
 
-export function getReconLastAnswer(
-  db: DatabaseSync,
+export async function getReconLastAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): { answer: string; rich: ShiftReconRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
-  const last = db
+): Promise<{ answer: string; rich: ShiftReconRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const last = await db
     .prepare(
       `SELECT * FROM fd_shifts WHERE property_id = ? AND status != 'OPEN'
        ORDER BY closed_at DESC, opened_at DESC, id DESC LIMIT 1`
@@ -424,7 +424,7 @@ export function getReconLastAnswer(
       rich,
     };
   }
-  const row = toReconRow(db, last, base);
+  const row = await toReconRow(db, last, base);
   rich.rows = [row];
   rich.checkedCount = 1;
   const lines = [`آخر وردية مقفولة:`, ...detailLines(row, base)];
@@ -434,15 +434,15 @@ export function getReconLastAnswer(
 
 // ------------------------------------------------------- current (live)
 
-export function getReconCurrentAnswer(
-  db: DatabaseSync,
+export async function getReconCurrentAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): { answer: string; rich: ShiftReconRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
+): Promise<{ answer: string; rich: ShiftReconRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const rich = emptyRich('last', base);
-  const current = getCurrentShift(db, pid);
+  const current = await getCurrentShift(db, pid);
   if (!current || current.status !== 'OPEN') {
     return {
       answer: 'مفيش وردية مفتوحة دلوقتي — آخر وردية اتقفلت، اسألني «الوردية اللي فاتت اتقفلت صح؟» وأنا أطابقها لك.',
@@ -450,8 +450,8 @@ export function getReconCurrentAnswer(
       rich,
     };
   }
-  const env = buildEnvelope(db, pid, current);
-  const row = toReconRow(db, current, base);
+  const env = await buildEnvelope(db, pid, current);
+  const row = await toReconRow(db, current, base);
   // Live breakdown for the open shift (toReconRow leaves methodRows
   // empty for OPEN — the stored JSON is only written at close).
   row.methodRows = toMethodRows(env.breakdown);
@@ -481,8 +481,8 @@ export function getReconCurrentAnswer(
 
 // ---------------------------------------------------------------- variance
 
-function scopeWindow(db: DatabaseSync, pid: number, scope: ReconScope): { from: string; to: string; label: string } {
-  const today = todayInPropertyTimezone(db, pid);
+async function scopeWindow(db: Db, pid: number, scope: ReconScope): Promise<{ from: string; to: string; label: string }> {
+  const today = await todayInPropertyTimezone(db, pid);
   if (scope === 'yesterday') {
     const y = addDaysISO(today, -1);
     return { from: y, to: y, label: `امبارح (${dayMonthLabel(y)})` };
@@ -498,27 +498,27 @@ function scopeWindow(db: DatabaseSync, pid: number, scope: ReconScope): { from: 
   return { from: '', to: '', label: 'آخر 10 ورديات مقفولة' };
 }
 
-export function getReconVarianceAnswer(
-  db: DatabaseSync,
+export async function getReconVarianceAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { scope: ReconScope }
-): { answer: string; rich: ShiftReconRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
-  const win = scopeWindow(db, pid, opts.scope);
+): Promise<{ answer: string; rich: ShiftReconRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const win = await scopeWindow(db, pid, opts.scope);
   const rich = emptyRich('variance', base);
   rich.periodLabel = win.label;
   let rows: ShiftRow[];
   if (opts.scope === 'all') {
-    rows = db
+    rows = await db
       .prepare(
         `SELECT * FROM fd_shifts WHERE property_id = ? AND status != 'OPEN'
          ORDER BY closed_at DESC, opened_at DESC, id DESC LIMIT 10`
       )
       .all(pid) as unknown as ShiftRow[];
   } else {
-    rows = db
+    rows = await db
       .prepare(
         `SELECT * FROM fd_shifts WHERE property_id = ? AND status != 'OPEN'
          AND shift_date >= ? AND shift_date <= ?
@@ -526,7 +526,7 @@ export function getReconVarianceAnswer(
       )
       .all(pid, win.from, win.to) as unknown as ShiftRow[];
   }
-  const reconRows = rows.map((s) => toReconRow(db, s, base));
+  const reconRows = await Promise.all(rows.map(async (s) => await toReconRow(db, s, base)));
   rich.checkedCount = reconRows.length;
   const withVariance = reconRows.filter((r) => (r.variance ?? 0) !== 0);
   const shortages = withVariance.filter((r) => (r.variance ?? 0) < 0);
@@ -561,28 +561,28 @@ export function getReconVarianceAnswer(
 
 // ---------------------------------------------------------------- open
 
-export function getReconOpenAnswer(
-  db: DatabaseSync,
+export async function getReconOpenAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): { answer: string; rich: ShiftReconRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
+): Promise<{ answer: string; rich: ShiftReconRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const rich = emptyRich('open', base);
-  const open = db
+  const open = await db
     .prepare(
       `SELECT * FROM fd_shifts WHERE property_id = ? AND status = 'OPEN'
        ORDER BY opened_at DESC, id DESC`
     )
     .all(pid) as unknown as ShiftRow[];
-  const awaiting = db
+  const awaiting = await db
     .prepare(
       `SELECT * FROM fd_shifts WHERE property_id = ? AND status = 'CLOSED'
        ORDER BY closed_at DESC, opened_at DESC, id DESC LIMIT 10`
     )
     .all(pid) as unknown as ShiftRow[];
-  const openRows = open.map((s) => toReconRow(db, s, base));
-  const awaitingRows = awaiting.map((s) => toReconRow(db, s, base));
+  const openRows = await Promise.all(open.map(async (s) => await toReconRow(db, s, base)));
+  const awaitingRows = await Promise.all(awaiting.map(async (s) => await toReconRow(db, s, base)));
   rich.rows = [...openRows, ...awaitingRows];
   rich.checkedCount = rich.rows.length;
   if (openRows.length === 0 && awaitingRows.length === 0) {
@@ -611,14 +611,14 @@ export function getReconOpenAnswer(
 
 // ---------------------------------------------------------------- one
 
-export function getReconOneAnswer(
-  db: DatabaseSync,
+export async function getReconOneAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   shiftNumber: string
-): { answer: string; rich: ShiftReconRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
+): Promise<{ answer: string; rich: ShiftReconRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const rich = emptyRich('one', base);
   const wanted = String(shiftNumber || '').trim().toUpperCase();
   let shift: ShiftRow | undefined;
@@ -626,14 +626,14 @@ export function getReconOneAnswer(
     // «وردية رقم N» without a year: the latest shift whose number
     // ends with -NNNN (padded to 4 digits, like the sequence helper).
     const suffix = `-${wanted.slice('__BY_SUFFIX__:'.length).padStart(4, '0')}`;
-    shift = db
+    shift = await db
       .prepare(
-        `SELECT * FROM fd_shifts WHERE property_id = ? AND shift_number LIKE ?
+        `SELECT * FROM fd_shifts WHERE property_id = ? AND lower(shift_number) LIKE lower(?)
          ORDER BY opened_at DESC, id DESC LIMIT 1`
       )
       .get(pid, `%${suffix}`) as ShiftRow | undefined;
   } else {
-    shift = db
+    shift = await db
       .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? AND UPPER(shift_number) = ? LIMIT 1`)
       .get(pid, wanted) as ShiftRow | undefined;
   }
@@ -648,7 +648,7 @@ export function getReconOneAnswer(
       rich,
     };
   }
-  const row = toReconRow(db, shift, base);
+  const row = await toReconRow(db, shift, base);
   rich.rows = [row];
   rich.checkedCount = 1;
   const lines = [...detailLines(row, base)];

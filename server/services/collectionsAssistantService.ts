@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import {
@@ -9,6 +9,7 @@ import {
 } from './collectionService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
 import { roundMoney } from '../utils/crypto.ts';
+
 
 /**
  * Collections / debts answer for the Kelany assistant (read-only).
@@ -167,13 +168,13 @@ function byLate(a: CollectionRow, b: CollectionRow): number {
  * when the caller may not see the board at all — the handler refuses
  * then. Otherwise always returns a payload, even when nothing is due.
  */
-export function getCollectionsAnswer(db: DatabaseSync, user: AuthUser): CollectionsRich | null {
+export async function getCollectionsAnswer(db: Db, user: AuthUser): Promise<CollectionsRich | null> {
   if (!canSeeCollections(user)) return null;
   const pid = user.propertyId;
-  const baseCurrency = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
+  const baseCurrency = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const seeAll = collectionsSeeAll(user);
-  const coll = computeCollections(db, pid, today, seeAll ? undefined : { createdBy: user.id });
+  const coll = await computeCollections(db, pid, today, seeAll ? undefined : { createdBy: user.id });
   const m = coll.monitor;
   const rows = [...coll.allRows].sort(byLate);
   const pendingRows = [...coll.pendingRows].sort(byLate);

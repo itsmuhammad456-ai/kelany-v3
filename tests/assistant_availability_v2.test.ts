@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { resolveFollowUp } from '../server/services/assistantService.ts';
 import { fitGroup } from '../server/services/availabilityAssistantService.ts';
 
@@ -40,7 +40,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -118,29 +118,29 @@ function freeCapacity(endpointJson: Record<string, any>): number {
 
 /** Insert a CONFIRMED booking+stay directly (deterministic seeding). */
 let seedN = 0;
-function seedStay(opts: {
+async function seedStay(opts: {
   roomNumber: string;
   checkIn: string;
   checkOut: string;
   halfDayBefore?: number;
   halfDayAfter?: number;
   status?: string;
-}): void {
+}): Promise<void> {
   seedN += 1;
   const db = getDb();
-  const room = db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
+  const room = await db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
     id: number;
     room_type_id: number;
   };
   assert.ok(room, `seed room ${opts.roomNumber} must exist`);
-  const guest = db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
+  const guest = await db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
   const bk = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO bookings (property_id, booking_number, primary_guest_id, status, currency, created_by)
        VALUES (1, ?, ?, 'CONFIRMED', 'EGP', 1)`
-    ).run(`BK-AV2-${seedN}`, guest.id).lastInsertRowid
+    ).run(`BK-AV2-${seedN}`, guest.id)).lastInsertRowid
   );
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, check_in_date, check_out_date,
                         adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount,
                         status, half_day_before, half_day_after)
@@ -254,9 +254,9 @@ test('(a2) fully-booked date: group 50 gets a recommendation with a reason', asy
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const db = getDb();
-    const rooms = db.prepare("SELECT room_number FROM rooms WHERE property_id = 1 AND is_active = 1").all() as Array<{ room_number: string }>;
+    const rooms = await db.prepare("SELECT room_number FROM rooms WHERE property_id = 1 AND is_active = 1").all() as Array<{ room_number: string }>;
     assert.equal(rooms.length, 15);
-    for (const r of rooms) seedStay({ roomNumber: r.room_number, checkIn: '2027-06-25', checkOut: '2027-06-26' });
+    for (const r of rooms) await seedStay({ roomNumber: r.room_number, checkIn: '2027-06-25', checkOut: '2027-06-26' });
     const res = await ask(api, rec, 'جروب 50 فرد يوم 25 يونيو 2027 متاح؟');
     assert.equal(res.intent, 'group_availability');
     assert.ok(String(res.answer).startsWith('مش هينفع كده'), 'verdict must lead');
@@ -283,7 +283,7 @@ test('(b) group == total capacity fits exactly (suite-vs-children repair)', asyn
     const ep = await endpointAvailability(api, rec, IN, OUT);
     const cap = freeCapacity(ep);
     // Direct service check: the repair must place the whole capacity.
-    const fit = fitGroup(getDb(), 1, cap, IN, OUT);
+    const fit = await fitGroup(getDb(), 1, cap, IN, OUT);
     assert.equal(fit.unplaced, 0, 'fitGroup(capacity) must place everyone');
     assert.equal(
       fit.placed.reduce((s, p) => s + p.guests, 0),

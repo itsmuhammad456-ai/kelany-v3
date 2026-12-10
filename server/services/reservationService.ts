@@ -1,13 +1,19 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
-import { withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
+
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
+function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
 
 export class ReservationError extends Error {
   statusCode: number;
@@ -94,8 +100,8 @@ function rangesOverlap(aIn: string, aOut: string, bIn: string, bOut: string): bo
   return aIn < bOut && aOut > bIn;
 }
 
-export function checkRoomOverlap(
-  db: DatabaseSync,
+export async function checkRoomOverlap(
+  db: Db,
   propertyId: number,
   roomId: number,
   checkInDate: string,
@@ -104,7 +110,7 @@ export function checkRoomOverlap(
   halfDayBefore = false,
   halfDayAfter = false
 ) {
-  const room = db
+  const room = await db
     .prepare('SELECT id, room_number, status, is_active FROM rooms WHERE id = ? AND property_id = ?')
     .get(roomId, propertyId) as { id: number; room_number: string; status: string; is_active: number } | undefined;
 
@@ -122,11 +128,11 @@ export function checkRoomOverlap(
   // Widen the SQL pre-filter by one day on each side: a neighbouring stay
   // with a half-day can block this room even when the plain dates do not
   // overlap. The exact test below uses effective ranges.
-  const candidates = db
+  const candidates = await db
     .prepare(
       `SELECT s.id, s.stay_number, s.check_in_date, s.check_out_date,
-              COALESCE(s.half_day_before, 0) AS half_day_before,
-              COALESCE(s.half_day_after, 0) AS half_day_after,
+              COALESCE(s.half_day_before, false) AS half_day_before,
+              COALESCE(s.half_day_after, false) AS half_day_after,
               b.booking_number
        FROM stays s
        JOIN bookings b ON b.id = s.booking_id
@@ -176,7 +182,7 @@ export function checkRoomOverlap(
   // channel block is refused with CHANNEL_BLOCKED. Kelany stays are never
   // moved by a feed — the overlap the other way round is a conflict, not
   // a refusal (see channelService.detectConflictsForBlock).
-  const channelBlock = findBlockingBlock(db, propertyId, roomId, candidateRange.effectiveIn, candidateRange.effectiveOut);
+  const channelBlock = await findBlockingBlock(db, propertyId, roomId, candidateRange.effectiveIn, candidateRange.effectiveOut);
   if (channelBlock) {
     throw new ReservationError(
       'CHANNEL_BLOCKED',
@@ -186,8 +192,8 @@ export function checkRoomOverlap(
   }
 }
 
-export function getAvailableRooms(
-  db: DatabaseSync,
+export async function getAvailableRooms(
+  db: Db,
   propertyId: number,
   checkInDate: string,
   checkOutDate: string,
@@ -199,7 +205,7 @@ export function getAvailableRooms(
   const roomParams: (string | number)[] = [propertyId];
   if (roomTypeId) roomParams.push(roomTypeId);
 
-  const rooms = db
+  const rooms = await db
     .prepare(
       `SELECT r.*, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
               rt.base_rate, rt.max_adults, rt.max_children,
@@ -212,8 +218,8 @@ export function getAvailableRooms(
        JOIN buildings b ON b.id = r.building_id
        JOIN floors f ON f.id = r.floor_id
        LEFT JOIN suite_rooms sr ON sr.room_id = r.id AND sr.property_id = r.property_id
-       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = 1
-       WHERE r.property_id = ? AND r.is_active = 1
+       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = true
+       WHERE r.property_id = ? AND r.is_active = true
          AND r.status NOT IN ('MAINTENANCE','OUT_OF_SERVICE')
          ${typeFilter}
        ORDER BY r.room_number ASC`
@@ -226,11 +232,11 @@ export function getAvailableRooms(
   // below uses effective ranges, so a stay with NO half-day does NOT
   // block its checkout day — back-to-back stays stay available — while
   // a stay with half_day_after still blocks its checkout day.
-  const candidates = db
+  const candidates = await db
     .prepare(
       `SELECT s.room_id, s.check_in_date, s.check_out_date,
-              COALESCE(s.half_day_before, 0) AS half_day_before,
-              COALESCE(s.half_day_after, 0) AS half_day_after
+              COALESCE(s.half_day_before, false) AS half_day_before,
+              COALESCE(s.half_day_after, false) AS half_day_after
        FROM stays s
        WHERE s.property_id = ?
          AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
@@ -259,7 +265,7 @@ export function getAvailableRooms(
   }
   // Channel blocks occupy their room for their night range, exactly like
   // a CONFIRMED stay (design §6.7).
-  const channelBlocks = db
+  const channelBlocks = await db
     .prepare(
       `SELECT room_id FROM channel_blocks
        WHERE property_id = ? AND status IN ('ACTIVE','CONFLICT')
@@ -307,8 +313,8 @@ export interface SuiteRow {
   children: SuiteChild[];
 }
 
-export function getSuiteChildren(db: DatabaseSync, propertyId: number, suiteId: number): SuiteChild[] {
-  return db
+export async function getSuiteChildren(db: Db, propertyId: number, suiteId: number): Promise<SuiteChild[]> {
+  return await db
     .prepare(
       `SELECT sr.room_id, sr.sort_order, r.room_number, r.room_type_id, r.building_id, r.floor_id,
               r.status, COALESCE(r.bathroom_type, 'PRIVATE') AS bathroom_type,
@@ -318,14 +324,14 @@ export function getSuiteChildren(db: DatabaseSync, propertyId: number, suiteId: 
        FROM suite_rooms sr
        JOIN rooms r ON r.id = sr.room_id
        JOIN room_types rt ON rt.id = r.room_type_id
-       WHERE sr.property_id = ? AND sr.suite_id = ? AND r.is_active = 1
+       WHERE sr.property_id = ? AND sr.suite_id = ? AND r.is_active = true
        ORDER BY sr.sort_order ASC, r.room_number ASC`
     )
     .all(propertyId, suiteId) as unknown as SuiteChild[];
 }
 
-export function getSuiteWithChildren(db: DatabaseSync, propertyId: number, suiteId: number): SuiteRow | undefined {
-  const suite = db
+export async function getSuiteWithChildren(db: Db, propertyId: number, suiteId: number): Promise<SuiteRow | undefined> {
+  const suite = await db
     .prepare(
       `SELECT s.*, b.name_ar AS building_name_ar, f.name_ar AS floor_name_ar
        FROM suites s
@@ -335,7 +341,7 @@ export function getSuiteWithChildren(db: DatabaseSync, propertyId: number, suite
     )
     .get(suiteId, propertyId) as (Omit<SuiteRow, 'children'> & { children?: SuiteChild[] }) | undefined;
   if (!suite) return undefined;
-  return { ...suite, children: getSuiteChildren(db, propertyId, suiteId) };
+  return { ...suite, children: await getSuiteChildren(db, propertyId, suiteId) };
 }
 
 /**
@@ -344,8 +350,8 @@ export function getSuiteWithChildren(db: DatabaseSync, propertyId: number, suite
  * booked child makes the whole suite unavailable, while the other
  * children stay individually bookable.
  */
-export function getSuiteAvailability(
-  db: DatabaseSync,
+export async function getSuiteAvailability(
+  db: Db,
   propertyId: number,
   suiteId: number,
   checkInDate: string,
@@ -353,43 +359,43 @@ export function getSuiteAvailability(
   halfDayBefore = false,
   halfDayAfter = false,
   excludeStayId?: number
-): { available: boolean; blockedRooms: string[]; unavailableRooms: string[]; children: Array<SuiteChild & { available: boolean }> } {
-  const children = getSuiteChildren(db, propertyId, suiteId);
+): Promise<{ available: boolean; blockedRooms: string[]; unavailableRooms: string[]; children: Array<SuiteChild & { available: boolean }> }> {
+  const children = await getSuiteChildren(db, propertyId, suiteId);
   const blockedRooms: string[] = [];
   // A room in maintenance is NOT "booked" — report it separately so the
   // caller (and the guest) is not told a free room is already taken.
   const unavailableRooms: string[] = [];
-  const childrenWithAvailability = children.map((c) => {
+  const childrenWithAvailability = await Promise.all(children.map(async (c) => {
     let available = true;
     try {
-      checkRoomOverlap(db, propertyId, c.room_id, checkInDate, checkOutDate, excludeStayId, halfDayBefore, halfDayAfter);
+      await checkRoomOverlap(db, propertyId, c.room_id, checkInDate, checkOutDate, excludeStayId, halfDayBefore, halfDayAfter);
     } catch (e) {
       available = false;
       if (e instanceof ReservationError && e.code === 'ROOM_UNAVAILABLE') unavailableRooms.push(c.room_number);
       else blockedRooms.push(c.room_number);
     }
     return { ...c, available };
-  });
+  }));
   return { available: blockedRooms.length === 0 && unavailableRooms.length === 0 && children.length > 0, blockedRooms, unavailableRooms, children: childrenWithAvailability };
 }
 
-export function checkSuiteOverlap(
-  db: DatabaseSync,
+export async function checkSuiteOverlap(
+  db: Db,
   propertyId: number,
   suiteId: number,
   checkInDate: string,
   checkOutDate: string,
   halfDayBefore = false,
   halfDayAfter = false
-): SuiteRow {
-  const suite = getSuiteWithChildren(db, propertyId, suiteId);
+): Promise<SuiteRow> {
+  const suite = await getSuiteWithChildren(db, propertyId, suiteId);
   if (!suite || !suite.is_active) {
     throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
   }
   if (suite.children.length === 0) {
     throw new ReservationError('SUITE_EMPTY', 'Suite has no rooms', 409);
   }
-  const avail = getSuiteAvailability(db, propertyId, suiteId, checkInDate, checkOutDate, halfDayBefore, halfDayAfter);
+  const avail = await getSuiteAvailability(db, propertyId, suiteId, checkInDate, checkOutDate, halfDayBefore, halfDayAfter);
   if (!avail.available) {
     const parts: string[] = [];
     if (avail.blockedRooms.length > 0) {
@@ -520,8 +526,8 @@ export interface SuitePricing {
  * and the three amounts are distributed across the child stays so the
  * per-stay rows still sum exactly to the suite-level figures.
  */
-export function calculateWholeSuitePricing(
-  db: DatabaseSync,
+export async function calculateWholeSuitePricing(
+  db: Db,
   propertyId: number,
   suiteId: number,
   checkInDate: string,
@@ -534,15 +540,15 @@ export function calculateWholeSuitePricing(
   // 1,800 EGP as 1,800 USD). The split math below then runs entirely in
   // the booking currency, so the parts still sum exactly.
   currencyRate = 1
-): SuitePricing {
-  const suite = getSuiteWithChildren(db, propertyId, suiteId);
+): Promise<SuitePricing> {
+  const suite = await getSuiteWithChildren(db, propertyId, suiteId);
   if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
   if (suite.children.length === 0) throw new ReservationError('SUITE_EMPTY', 'السويت لا يضم أي غرف', 400);
   const nights = validateDateRange(checkInDate, checkOutDate);
   // Tax/service apply ONLY when the hotel enabled them in Settings AND
   // the booking opts in (taxExempt=false). A hotel that never charges tax
   // (tax_enabled=0) never adds it, whatever the booking says.
-  const taxPolicy = getTaxPolicy(db, propertyId);
+  const taxPolicy = await getTaxPolicy(db, propertyId);
   const suiteRate = roundMoney(suite.whole_rate * currencyRate);
   const subtotal = roundMoney(suiteRate * nights);
   const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotal * taxPolicy.taxRate) / 100);
@@ -568,8 +574,8 @@ export function calculateWholeSuitePricing(
   return { nights, suiteRate, subtotalRoom: subtotal, taxAmount, serviceChargeAmount, cityTaxAmount, totalRoomAmount: totalAmount, perRoom };
 }
 
-export function calculateStayPricing(
-  db: DatabaseSync,
+export async function calculateStayPricing(
+  db: Db,
   propertyId: number,
   roomId: number,
   ratePlanId: number | null,
@@ -586,9 +592,9 @@ export function calculateStayPricing(
   const nights = validateDateRange(checkInDate, checkOutDate);
   // Settings-driven tax: the hotel-level toggles are the master switch;
   // the per-booking opt-in (taxExempt) is the second gate.
-  const taxPolicy = getTaxPolicy(db, propertyId);
+  const taxPolicy = await getTaxPolicy(db, propertyId);
 
-  const roomRow = db
+  const roomRow = await db
     .prepare(
       `SELECT r.base_rate_override, rt.base_rate
        FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
@@ -602,7 +608,7 @@ export function calculateStayPricing(
   let mealPlan = 'RO';
 
   if (ratePlanId) {
-    const rp = db
+    const rp = await db
       .prepare('SELECT meal_plan, multiplier, fixed_rate FROM rate_plans WHERE id = ? AND property_id = ?')
       .get(ratePlanId, propertyId) as { meal_plan: string; multiplier: number; fixed_rate: number | null } | undefined;
     if (rp) {
@@ -706,8 +712,8 @@ export function resolveExplicitHalfDayAmount(opts: {
   return roundMoney(beforeAmt + afterAmt);
 }
 
-export function createBooking(
-  db: DatabaseSync,
+export async function createBooking(
+  db: Db,
   params: {
     propertyId: number;
     primaryGuestId: number;
@@ -800,7 +806,7 @@ export function createBooking(
   const suiteMode: SuiteMode = params.suiteMode || 'NONE';
   let suite: SuiteRow | undefined;
   if (params.suiteId) {
-    suite = getSuiteWithChildren(db, params.propertyId, params.suiteId);
+    suite = await getSuiteWithChildren(db, params.propertyId, params.suiteId);
     if (!suite || !suite.is_active) {
       throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
     }
@@ -818,7 +824,7 @@ export function createBooking(
     }
     const first = params.stays[0];
     const modeFlags0 = halfDayFlagsFromMode(params.halfDayMode);
-    checkSuiteOverlap(
+    await checkSuiteOverlap(
       db,
       params.propertyId,
       suite.id,
@@ -834,18 +840,18 @@ export function createBooking(
   // stored flag and amounts exactly as they were.
   const taxExempt = params.taxExempt ?? true;
 
-  const bookingNumber = nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
+  const bookingNumber = await nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
   // Channel identity: a booking with a channel defaults to the channel's
   // default collection mode; a DIRECT booking is always PROPERTY_COLLECTED
   // (the field is hidden for direct bookings — design §7.7).
-  const bookingChannel = params.channelId ? getChannelById(db, params.propertyId, params.channelId) : undefined;
+  const bookingChannel = params.channelId ? await getChannelById(db, params.propertyId, params.channelId) : undefined;
   if (params.channelId && !bookingChannel) {
     throw new ReservationError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
   }
   const bookingCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = bookingChannel
     ? params.collectionMode || bookingChannel.default_collection_mode
     : 'PROPERTY_COLLECTED';
-  const bkRes = db
+  const bkRes = await db
     .prepare(
       `INSERT INTO bookings (
         property_id, booking_number, booking_group_id, primary_guest_id,
@@ -867,7 +873,7 @@ export function createBooking(
       params.discountType || 'NONE',
       roundMoney(params.discountValue || 0),
       roundMoney(params.depositExpected || 0),
-      taxExempt ? 1 : 0,
+      taxExempt ? true : false,
       params.notes || '',
       params.halfDayMode || 'NONE',
       params.user.id,
@@ -878,7 +884,7 @@ export function createBooking(
       params.externalReservationCode || '',
       normalizePaymentSchedule(params.paymentSchedule),
       clampReminderInterval(params.reminderIntervalDays),
-      params.payLater ? 1 : 0,
+      params.payLater ? true : false,
       params.payLater && params.payLaterNote ? params.payLaterNote.trim() : ''
     );
 
@@ -904,7 +910,7 @@ export function createBooking(
   // distributed across the child stays — never priced per room.
   const suitePricing =
     suiteMode === 'WHOLE' && suite && params.stays.length > 0
-      ? calculateWholeSuitePricing(
+      ? await calculateWholeSuitePricing(
           db,
           params.propertyId,
           suite.id,
@@ -915,13 +921,13 @@ export function createBooking(
         )
       : null;
 
-  params.stays.forEach((st, idx) => {
+  for (const [idx, st] of params.stays.entries()) {
     validateDateRange(st.checkInDate, st.checkOutDate);
     const hdBefore = st.halfDayBefore ?? modeFlags.before;
     const hdAfter = st.halfDayAfter ?? modeFlags.after;
-    checkRoomOverlap(db, params.propertyId, st.roomId, st.checkInDate, st.checkOutDate, undefined, hdBefore, hdAfter);
+    await checkRoomOverlap(db, params.propertyId, st.roomId, st.checkInDate, st.checkOutDate, undefined, hdBefore, hdAfter);
 
-    const room = db
+    const room = await db
       .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
       .get(st.roomId) as { id: number; room_type_id: number; room_number: string; status: string };
 
@@ -938,7 +944,7 @@ export function createBooking(
     let effectiveOverride = st.nightlyRateOverride;
     const stayChannelId = st.channelId !== undefined ? st.channelId : bookingChannel?.id ?? null;
     if (stayChannelId && effectiveOverride === undefined && !suitePerRoom) {
-      const chRate = getChannelNightlyRate(db, params.propertyId, stayChannelId, room.room_type_id, st.checkInDate);
+      const chRate = await getChannelNightlyRate(db, params.propertyId, stayChannelId, room.room_type_id, st.checkInDate);
       if (chRate !== null && chRate > 0) effectiveOverride = chRate;
     }
     const pricing = suitePerRoom
@@ -952,7 +958,7 @@ export function createBooking(
           cityTaxAmount: suitePerRoom.cityTaxAmount,
           totalRoomAmount: suitePerRoom.totalRoomAmount
         }
-      : calculateStayPricing(
+      : await calculateStayPricing(
           db,
           params.propertyId,
           st.roomId,
@@ -972,10 +978,10 @@ export function createBooking(
     // reconciliation below overwrites their half-day from the suite price.
     const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
     const stayHalfDayAmount = suitePerRoom
-      ? halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount)
+      ? halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, params.propertyId), hdCount)
       : resolveExplicitHalfDayAmount({
           nightlyRate: pricing.nightlyRate,
-          percent: getHalfDayPercent(db, params.propertyId),
+          percent: await getHalfDayPercent(db, params.propertyId),
           before: hdBefore,
           after: hdAfter,
           halfDayAmount: st.halfDayAmount,
@@ -1005,7 +1011,7 @@ export function createBooking(
     // standard otherwise. The override itself never becomes the base.
     const baseNightlyRate = suitePerRoom
       ? suitePerRoom.nightlyRate
-      : computeStandardNightlyRate(db, params.propertyId, {
+      : await computeStandardNightlyRate(db, params.propertyId, {
           roomId: st.roomId,
           ratePlanId: st.ratePlanId ?? params.ratePlanId ?? null,
           checkInDate: st.checkInDate,
@@ -1017,7 +1023,7 @@ export function createBooking(
           suiteId: suiteMode === 'WHOLE' ? suite?.id ?? null : null,
           suiteMode
         });
-    const stayRes = db
+    const stayRes = await db
       .prepare(
         `INSERT INTO stays (
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
@@ -1047,8 +1053,8 @@ export function createBooking(
         pricing.serviceCharge,
         pricing.cityTaxAmount ?? 0,
         pricing.totalRoomAmount,
-        hdBefore ? 1 : 0,
-        hdAfter ? 1 : 0,
+        hdBefore ? true : false,
+        hdAfter ? true : false,
         stayHalfDayAmount,
         st.notes || '',
         suite ? suite.id : null,
@@ -1066,7 +1072,7 @@ export function createBooking(
     // change records the derived default vs the explicit amount.
     const hasExplicitHdAtCreate =
       st.halfDayAmount !== undefined || st.halfDayBeforeAmount !== undefined || st.halfDayAfterAmount !== undefined;
-    const defaultHdAtCreate = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+    const defaultHdAtCreate = halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, params.propertyId), hdCount);
     if (
       params.user.roleCode === 'SYSTEM_ADMIN' &&
       !suitePerRoom &&
@@ -1082,20 +1088,20 @@ export function createBooking(
       });
     }
     const assignedGuests = st.guestIds && st.guestIds.length > 0 ? st.guestIds : [params.primaryGuestId];
-    assignedGuests.forEach((gid, gIdx) => {
-      db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?)').run(
+    for (const [gIdx, gid] of assignedGuests.entries()) {
+      await db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(
         stayId,
         gid,
-        gIdx === 0 ? 1 : 0
+        gIdx === 0
       );
-    });
+    }
 
     // If room was AVAILABLE and check-in is today, mark RESERVED
     if (room.status === 'AVAILABLE' && st.checkInDate <= formatDateISO()) {
-      db.prepare("UPDATE rooms SET status = 'RESERVED' WHERE id = ?").run(room.id);
+      await db.prepare("UPDATE rooms SET status = 'RESERVED' WHERE id = ?").run(room.id);
     }
 
-    db.prepare(
+    await db.prepare(
       `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, new_data_json, performed_by)
        VALUES (?, ?, ?, 'CREATED', ?, ?, ?)`
     ).run(
@@ -1118,7 +1124,7 @@ export function createBooking(
       suiteMode,
       ...pricing
     });
-  });
+  }
 
   // Whole-suite half-day: reconcile the per-child amounts so they sum
   // exactly to the suite-level half-day (see suiteHalfDayAmounts).
@@ -1134,18 +1140,18 @@ export function createBooking(
     });
     const fixed = suiteHalfDayAmounts(
       suitePricing.suiteRate,
-      getHalfDayPercent(db, params.propertyId),
+      await getHalfDayPercent(db, params.propertyId),
       hdBefores,
       hdAfters,
       splitRates
     );
-    createdStays.forEach((s, i) => {
+    for (const [i, s] of createdStays.entries()) {
       const fixedAmount = roundMoney(fixed[i] || 0);
       if (fixedAmount !== Number(s.halfDayAmount || 0)) {
-        db.prepare('UPDATE stays SET half_day_amount = ? WHERE id = ?').run(fixedAmount, Number(s.id));
+        await db.prepare('UPDATE stays SET half_day_amount = ? WHERE id = ?').run(fixedAmount, Number(s.id));
         (s as { halfDayAmount?: number }).halfDayAmount = fixedAmount;
       }
-    });
+    }
   }
 
   // Deposit cannot exceed the total the guest will actually owe: the
@@ -1180,7 +1186,7 @@ export function createBooking(
     );
   }
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -1204,7 +1210,7 @@ export function createBooking(
       roundMoney(ch.requestedRate) !== roundMoney(ch.baseNightlyRate)
         ? `سعر الليلة للغرفة ${ch.roomNumber} من ${ch.baseNightlyRate} إلى ${ch.requestedRate} ${bookingCurrency}`
         : `نصف اليوم للغرفة ${ch.roomNumber}`;
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -1221,7 +1227,7 @@ export function createBooking(
 
   // Audience widened: the receptionist who works the desk sees new
   // bookings too, not only the front-desk manager.
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId: params.propertyId,
     type: 'NEW_BOOKING',
     audience: { roleCodes: ['FRONT_DESK_MANAGER', 'RECEPTIONIST'] },
@@ -1246,7 +1252,7 @@ export function createBooking(
     const todayStr = formatDateISO();
     if (earliestCheckIn <= addDaysISO(todayStr, 1)) {
       const currency = params.currency || 'EGP';
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId: params.propertyId,
         type: 'DEPOSIT_UNPAID',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -1336,8 +1342,8 @@ type StayRow = {
  * This is the "السعر القياسي" the rate-override gate compares against,
  * and the value frozen into stays.base_nightly_rate at creation.
  */
-export function computeStandardNightlyRate(
-  db: DatabaseSync,
+export async function computeStandardNightlyRate(
+  db: Db,
   propertyId: number,
   args: {
     roomId: number;
@@ -1351,9 +1357,9 @@ export function computeStandardNightlyRate(
     suiteId?: number | null;
     suiteMode?: string;
   }
-): number {
+): Promise<number> {
   if (args.suiteId && args.suiteMode === 'WHOLE') {
-    const sp = calculateWholeSuitePricing(
+    const sp = await calculateWholeSuitePricing(
       db,
       propertyId,
       args.suiteId,
@@ -1368,15 +1374,15 @@ export function computeStandardNightlyRate(
   if (args.channelId) {
     const roomTypeId =
       args.roomTypeId ??
-      (db.prepare('SELECT room_type_id FROM rooms WHERE id = ?').get(args.roomId) as
+      (await db.prepare('SELECT room_type_id FROM rooms WHERE id = ?').get(args.roomId) as
         | { room_type_id: number }
         | undefined)?.room_type_id;
     if (roomTypeId) {
-      const chRate = getChannelNightlyRate(db, propertyId, args.channelId, roomTypeId, args.checkInDate);
+      const chRate = await getChannelNightlyRate(db, propertyId, args.channelId, roomTypeId, args.checkInDate);
       if (chRate !== null && chRate > 0) return roundMoney(chRate);
     }
   }
-  return calculateStayPricing(
+  return (await calculateStayPricing(
     db,
     propertyId,
     args.roomId,
@@ -1386,7 +1392,7 @@ export function computeStandardNightlyRate(
     undefined,
     args.taxExempt ?? true,
     args.fxRate ?? 1
-  ).nightlyRate;
+  )).nightlyRate;
 }
 
 /**
@@ -1403,8 +1409,8 @@ export function computeStandardNightlyRate(
  * slack (a few piastres) — the response always returns the stored
  * figures, never the typed ones.
  */
-export function deriveNightlyFromTotal(
-  db: DatabaseSync,
+export async function deriveNightlyFromTotal(
+  db: Db,
   propertyId: number,
   args: {
     roomId: number;
@@ -1415,12 +1421,12 @@ export function deriveNightlyFromTotal(
     fxRate?: number;
     targetTotalRoomAmount: number;
   }
-): number {
+): Promise<number> {
   const nights = validateDateRange(args.checkInDate, args.checkOutDate);
   if (!(args.targetTotalRoomAmount > 0)) {
     throw new ReservationError('INVALID_TOTAL', 'الإجمالي يجب أن يكون أكبر من صفر', 400);
   }
-  const standard = calculateStayPricing(
+  const standard = await calculateStayPricing(
     db,
     propertyId,
     args.roomId,
@@ -1501,13 +1507,13 @@ export interface StayChannelBadge {
   channelOutstanding: number;
 }
 
-export function getBookingChannelBadge(
-  db: DatabaseSync,
+export async function getBookingChannelBadge(
+  db: Db,
   propertyId: number,
   bookingId: number
-): { channel: BookingChannelBadge | null; stays: Record<number, StayChannelBadge> } {
+): Promise<{ channel: BookingChannelBadge | null; stays: Record<number, StayChannelBadge> }> {
   const empty = { channel: null as BookingChannelBadge | null, stays: {} as Record<number, StayChannelBadge> };
-  const booking = db
+  const booking = await db
     .prepare(
       `SELECT bk.*, c.code AS channel_code, c.name_ar AS channel_name_ar, c.name_en AS channel_name_en,
               c.settlement_mode AS channel_settlement_mode,
@@ -1537,7 +1543,7 @@ export function getBookingChannelBadge(
     | undefined;
   if (!booking) return empty;
 
-  const stays = db.prepare('SELECT * FROM stays WHERE booking_id = ? AND property_id = ? ORDER BY id ASC').all(bookingId, propertyId) as Array<{
+  const stays = await db.prepare('SELECT * FROM stays WHERE booking_id = ? AND property_id = ? ORDER BY id ASC').all(bookingId, propertyId) as Array<{
     id: number;
     room_id: number;
     room_type_id: number;
@@ -1560,7 +1566,7 @@ export function getBookingChannelBadge(
   const receivedByStay = new Map<number, number>();
   if (stayIds.length > 0) {
     const placeholders = stayIds.map(() => '?').join(',');
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT stay_id, COALESCE(SUM(received), 0) AS received FROM channel_settlement_lines
          WHERE property_id = ? AND stay_id IN (${placeholders}) GROUP BY stay_id`
@@ -1569,23 +1575,23 @@ export function getBookingChannelBadge(
     for (const r of rows) receivedByStay.set(r.stay_id, roundMoney(Number(r.received || 0)));
   }
 
-  const baseCurrency = getBaseCurrency(db, propertyId);
+  const baseCurrency = await getBaseCurrency(db, propertyId);
   const currency = String(booking.currency || baseCurrency).toUpperCase();
-  const fxRate = currency === baseCurrency ? 1 : storedRateOrNull(db, propertyId, baseCurrency, currency);
+  const fxRate = currency === baseCurrency ? 1 : await storedRateOrNull(db, propertyId, baseCurrency, currency);
   const isChannelBooking = booking.channel_id !== null && booking.channel_id !== undefined;
 
-  const stayBadge = (s: (typeof stays)[number]): StayChannelBadge => {
+  const stayBadge = async (s: (typeof stays)[number]): Promise<StayChannelBadge> => {
     const isChannelStay = isChannelBooking && s.collection_mode === 'CHANNEL_COLLECTED' && !s.extension_of_stay_id;
     const channelNightlyRate = isChannelStay ? Number(s.base_nightly_rate ?? s.nightly_rate) : null;
     let directNightlyRate: number | null = null;
     if (fxRate !== null) {
       try {
-        directNightlyRate = computeStandardNightlyRate(db, propertyId, {
+        directNightlyRate = await computeStandardNightlyRate(db, propertyId, {
           roomId: s.room_id,
           ratePlanId: s.rate_plan_id,
           checkInDate: s.check_in_date,
           checkOutDate: s.check_out_date,
-          taxExempt: booking.tax_exempt === 1,
+          taxExempt: Boolean(booking.tax_exempt),
           fxRate,
           channelId: null,
           roomTypeId: s.room_type_id,
@@ -1607,7 +1613,7 @@ export function getBookingChannelBadge(
   };
 
   const badges: Record<number, StayChannelBadge> = {};
-  for (const s of stays) badges[s.id] = stayBadge(s);
+  for (const s of stays) badges[s.id] = await stayBadge(s);
 
   if (!isChannelBooking && (booking.booking_source_id === null || booking.booking_source_id === undefined)) {
     // Old booking, source never recorded: explicit null, never a guess.
@@ -1673,8 +1679,8 @@ export function getBookingChannelBadge(
  * sign dictates, so debits always equal credits. Returns the journal
  * entry id, or null when there is nothing to post.
  */
-function postStayAdjustmentJournal(
-  db: DatabaseSync,
+async function postStayAdjustmentJournal(
+  db: Db,
   args: {
     propertyId: number;
     stay: StayRow;
@@ -1686,12 +1692,12 @@ function postStayAdjustmentJournal(
     /** Signed revenue-side split of the total. */
     components: Array<{ role: 'REV_ROOM' | 'VAT_PAYABLE' | 'SERVICE_PAYABLE' | 'CITY_TAX_PAYABLE'; amount: number }>;
   }
-): number | null {
+): Promise<number | null> {
   const diff = roundMoney(args.totalDiff);
   if (Math.abs(diff) <= 0.01) return null;
   const lines: JournalLineInput[] = [];
-  const arAccount = getAccountIdByRole(db, args.propertyId, 'GUEST_AR');
-  const roomsCc = getCostCenterIdByCode(db, args.propertyId, 'CC-ROOMS');
+  const arAccount = await getAccountIdByRole(db, args.propertyId, 'GUEST_AR');
+  const roomsCc = await getCostCenterIdByCode(db, args.propertyId, 'CC-ROOMS');
   const guestId = (args.stay as { primary_guest_id?: number }).primary_guest_id ?? null;
   if (diff > 0) {
     lines.push({ accountId: arAccount, debit: diff, credit: 0, description: args.description, partyType: 'GUEST', partyId: guestId });
@@ -1701,7 +1707,7 @@ function postStayAdjustmentJournal(
   for (const comp of args.components) {
     const amt = roundMoney(comp.amount);
     if (amt === 0) continue;
-    const accountId = getAccountIdByRole(db, args.propertyId, comp.role);
+    const accountId = await getAccountIdByRole(db, args.propertyId, comp.role);
     // Same sign as the total -> opposite side from the AR line;
     // opposite sign -> same side as the AR line.
     const sameSideAsAr = (amt > 0) !== (diff > 0);
@@ -1712,7 +1718,7 @@ function postStayAdjustmentJournal(
     }
   }
   if (lines.length < 2) return null;
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId: args.propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'FRONT_DESK',
@@ -1725,8 +1731,8 @@ function postStayAdjustmentJournal(
   return je.id;
 }
 
-function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
-  const stay = db
+async function updateStayCore(db: Db, params: StayUpdateInput) {
+  const stay = await db
     .prepare(
       `SELECT s.*, b.tax_exempt, b.channel_id AS booking_channel_id, r.room_number
        FROM stays s
@@ -1747,13 +1753,13 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   const targetAdults = params.newAdults ?? stay.adults;
   const targetChildren = params.newChildren ?? stay.children;
   const targetRatePlanId = params.newRatePlanId !== undefined ? params.newRatePlanId : stay.rate_plan_id;
-  const targetHdBefore = params.halfDayBefore ?? stay.half_day_before === 1;
-  const targetHdAfter = params.halfDayAfter ?? stay.half_day_after === 1;
+  const targetHdBefore = params.halfDayBefore ?? Boolean(stay.half_day_before);
+  const targetHdAfter = params.halfDayAfter ?? Boolean(stay.half_day_after);
 
   validateDateRange(targetIn, targetOut);
-  checkRoomOverlap(db, params.propertyId, targetRoomId, targetIn, targetOut, stay.id, targetHdBefore, targetHdAfter);
+  await checkRoomOverlap(db, params.propertyId, targetRoomId, targetIn, targetOut, stay.id, targetHdBefore, targetHdAfter);
 
-  const newRoom = db
+  const newRoom = await db
     .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
     .get(targetRoomId) as { id: number; room_type_id: number; room_number: string; status: string };
 
@@ -1761,7 +1767,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   // cast) — needed both for pricing and for the half-day reconciliation.
   const staySuiteId = (stay as unknown as { suite_id?: number | null }).suite_id;
   const bookingSuiteMode = staySuiteId
-    ? (db.prepare('SELECT suite_mode FROM bookings WHERE id = ?').get(stay.booking_id) as
+    ? (await db.prepare('SELECT suite_mode FROM bookings WHERE id = ?').get(stay.booking_id) as
         | { suite_mode: string }
         | undefined)?.suite_mode
     : undefined;
@@ -1773,20 +1779,20 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   // - Currency change (forceReprice): the stored rate is in the OLD
   //   currency, so it must NOT be reused — reprice from base rates, and
   //   for a whole-suite stay from the suite split (never the per-room rate).
-  let pricing: ReturnType<typeof calculateStayPricing>;
+  let pricing: Awaited<ReturnType<typeof calculateStayPricing>>;
   if (
     params.forceReprice &&
     staySuiteId &&
     bookingSuiteMode === 'WHOLE' &&
     (params.newRoomId === undefined || params.newRoomId === stay.room_id)
   ) {
-    const sp = calculateWholeSuitePricing(
+    const sp = await calculateWholeSuitePricing(
       db,
       params.propertyId,
       staySuiteId,
       targetIn,
       targetOut,
-      stay.tax_exempt === 1,
+      Boolean(stay.tax_exempt),
       params.fxRate ?? 1
     );
     const per = sp.perRoom.find((p) => p.roomId === targetRoomId);
@@ -1802,7 +1808,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
       totalRoomAmount: per.totalRoomAmount
     };
   } else {
-    pricing = calculateStayPricing(
+    pricing = await calculateStayPricing(
       db,
       params.propertyId,
       targetRoomId,
@@ -1814,7 +1820,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
         : !params.forceReprice && targetRoomId === stay.room_id
           ? stay.nightly_rate
           : undefined,
-      stay.tax_exempt === 1,
+      Boolean(stay.tax_exempt),
       params.fxRate ?? 1
     );
   }
@@ -1834,14 +1840,14 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
       : hasExplicitHalfDay
         ? resolveExplicitHalfDayAmount({
             nightlyRate: pricing.nightlyRate,
-            percent: getHalfDayPercent(db, params.propertyId),
+            percent: await getHalfDayPercent(db, params.propertyId),
             before: targetHdBefore,
             after: targetHdAfter,
             halfDayAmount: params.halfDayAmount,
             halfDayBeforeAmount: params.halfDayBeforeAmount,
             halfDayAfterAmount: params.halfDayAfterAmount
           })
-        : halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, params.propertyId), hdCount);
+        : halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, params.propertyId), hdCount);
   if (newHalfDayAmount < 0) {
     throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
   }
@@ -1866,12 +1872,12 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     ) {
       newBaseRate = pricing.nightlyRate;
     } else {
-      newBaseRate = computeStandardNightlyRate(db, params.propertyId, {
+      newBaseRate = await computeStandardNightlyRate(db, params.propertyId, {
         roomId: targetRoomId,
         ratePlanId: targetRatePlanId,
         checkInDate: targetIn,
         checkOutDate: targetOut,
-        taxExempt: stay.tax_exempt === 1,
+        taxExempt: Boolean(stay.tax_exempt),
         fxRate: params.fxRate ?? 1,
         channelId: isChannelCollectedStay ? stay.booking_channel_id : null,
         roomTypeId: newRoom.room_type_id,
@@ -1892,11 +1898,11 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
       // Direct read (not getSuiteWithChildren, which throws for an
       // inactive suite): a missing/inactive suite just skips the
       // reconciliation instead of breaking the stay edit.
-      const suiteRow = db
-        .prepare('SELECT whole_rate FROM suites WHERE id = ? AND is_active = 1')
+      const suiteRow = await db
+        .prepare('SELECT whole_rate FROM suites WHERE id = ? AND is_active = true')
         .get(staySuiteId) as { whole_rate: number } | undefined;
       if (suiteRow) {
-        const siblings = db
+        const siblings = await db
           .prepare(
             `SELECT id, half_day_before, half_day_after, half_day_amount FROM stays
            WHERE booking_id = ? AND suite_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')`
@@ -1907,14 +1913,14 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
           half_day_after: number;
           half_day_amount: number;
         }>;
-        const pct = getHalfDayPercent(db, params.propertyId);
+        const pct = await getHalfDayPercent(db, params.propertyId);
         // Suite-level half-day = ONE slot (before/after) on the whole
         // rate, not one per child (see suiteHalfDayAmounts). Only
         // reconcile when the siblings' flags are uniform — the case the
         // wizard and the sibling propagation produce.
         const flags = siblings.map((sib) => ({
-          before: sib.id === stay.id ? targetHdBefore : sib.half_day_before === 1,
-          after: sib.id === stay.id ? targetHdAfter : sib.half_day_after === 1
+          before: sib.id === stay.id ? targetHdBefore : Boolean(sib.half_day_before),
+          after: sib.id === stay.id ? targetHdAfter : Boolean(sib.half_day_after)
         }));
         const uniform = flags.every((f) => f.before === flags[0].before && f.after === flags[0].after);
         if (uniform) {
@@ -1936,14 +1942,14 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     }
   }
 
-  db.prepare(
+  await db.prepare(
     `UPDATE stays
      SET room_id = ?, room_type_id = ?, rate_plan_id = ?, check_in_date = ?, check_out_date = ?,
          adults = ?, children = ?, nightly_rate = ?, base_nightly_rate = COALESCE(?, base_nightly_rate),
          subtotal_room = ?, tax_amount = ?,
          service_charge_amount = ?, city_tax_amount = ?, total_room_amount = ?,
          half_day_before = ?, half_day_after = ?, half_day_amount = ?,
-         updated_at = datetime('now')
+         updated_at = ?
      WHERE id = ?`
   ).run(
     targetRoomId,
@@ -1960,9 +1966,10 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     pricing.serviceCharge,
     pricing.cityTaxAmount ?? 0,
     pricing.totalRoomAmount,
-    targetHdBefore ? 1 : 0,
-    targetHdAfter ? 1 : 0,
+    targetHdBefore ? true : false,
+    targetHdAfter ? true : false,
     newHalfDayAmount,
+    nowSql(),
     stay.id
   );
 
@@ -1976,17 +1983,17 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
       (stay as unknown as { channel_commission_rate?: number }).channel_commission_rate &&
       Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate) > 0
         ? Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate)
-        : (getChannelById(db, params.propertyId, stay.booking_channel_id!)?.commission_rate ?? 0);
+        : ((await getChannelById(db, params.propertyId, stay.booking_channel_id!))?.commission_rate ?? 0);
     const money = computeChannelMoney(roundMoney(pricing.subtotalRoom + newHalfDayAmount), chRate);
-    db.prepare(
+    await db.prepare(
       `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
     ).run(money.gross, money.commission, chRate, money.net, stay.id);
   }
 
   // If checked in and room changed, swap physical room statuses
   if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
-    db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
-    db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(targetRoomId);
+    await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+    await db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(targetRoomId);
   }
 
   // If room folio charge already posted, adjust difference cleanly.
@@ -1998,7 +2005,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   // here by description and counted in the half-day block below.
   // The adjustment also posts a balanced journal entry (like check-in):
   // without it the folio balance moved while GL Guest AR did not.
-  const existingRoomCharge = db
+  const existingRoomCharge = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS posted FROM folio_charges
        WHERE stay_id = ? AND status = 'POSTED'
@@ -2019,7 +2026,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
     const svcDiff = roundMoney(pricing.serviceCharge - (stayPricing.service_charge_amount || 0));
     const cityDiff = roundMoney((pricing.cityTaxAmount ?? 0) - (stayPricing.city_tax_amount || 0));
     const adjDesc = `تعديل إقامة ${stay.stay_number} (${newRoom.room_number}: ${targetIn} → ${targetOut})`;
-    const jeId = postStayAdjustmentJournal(db, {
+    const jeId = await postStayAdjustmentJournal(db, {
       propertyId: params.propertyId,
       stay,
       user: params.user,
@@ -2033,7 +2040,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
         { role: 'CITY_TAX_PAYABLE', amount: cityDiff }
       ]
     });
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -2057,7 +2064,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   // counting earlier half-day ADJUSTMENT rows so a second edit does not
   // double-count. Half-day carries no tax and joins the room revenue
   // line in the journal, exactly like check-in does.
-  const existingHalfDay = db
+  const existingHalfDay = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS posted FROM folio_charges
        WHERE stay_id = ? AND status = 'POSTED'
@@ -2068,7 +2075,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
   const hdDiff = roundMoney(newHalfDayAmount - existingHalfDay.posted);
   if (existingHalfDay.posted > 0 && Math.abs(hdDiff) > 0.01) {
     const hdDesc = `تعديل نصف يوم إقامة ${stay.stay_number}`;
-    const hdJeId = postStayAdjustmentJournal(db, {
+    const hdJeId = await postStayAdjustmentJournal(db, {
       propertyId: params.propertyId,
       stay,
       user: params.user,
@@ -2077,7 +2084,7 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
       totalDiff: hdDiff,
       components: [{ role: 'REV_ROOM', amount: hdDiff }]
     });
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -2132,8 +2139,8 @@ function updateStayCore(db: DatabaseSync, params: StayUpdateInput) {
  *   RATE_CHANGE_APPROVED row lives on the BOOKING.
  * - Does NOT re-check the deposit cap (§8): the deposit was agreed money.
  */
-export function applyApprovedRateChange(
-  db: DatabaseSync,
+export async function applyApprovedRateChange(
+  db: Db,
   params: {
     propertyId: number;
     stayId: number;
@@ -2151,7 +2158,7 @@ export function applyApprovedRateChange(
     expectedOldHalfDayAmount?: number;
   }
 ) {
-  const stay = db
+  const stay = await db
     .prepare(
       `SELECT s.*, b.booking_number, b.currency, b.suite_mode AS booking_suite_mode, r.room_number
        FROM stays s
@@ -2215,7 +2222,7 @@ export function applyApprovedRateChange(
 
   const oldTotal = roundMoney(stay.total_room_amount + (stay.half_day_amount || 0));
   const oldHalfDayAmount = roundMoney(stay.half_day_amount || 0);
-  const res = updateStayCore(db, {
+  const res = await updateStayCore(db, {
     propertyId: params.propertyId,
     stayId: params.stayId,
     newNightlyRateOverride: params.newRate,
@@ -2228,7 +2235,7 @@ export function applyApprovedRateChange(
   const newTotal = roundMoney(res.pricing.totalRoomAmount + res.newHalfDayAmount);
 
   const msg = `تم تعديل سعر الليلة من ${stay.nightly_rate} إلى ${res.pricing.nightlyRate} ${stay.currency} (اعتماد ${params.approvalRequestNumber || 'RATE_OVERRIDE'})`;
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -2241,7 +2248,7 @@ export function applyApprovedRateChange(
     before: { room: stay.room_number, in: stay.check_in_date, out: stay.check_out_date, nightlyRate: stay.nightly_rate, halfDayAmount: oldHalfDayAmount },
     after: { nightlyRate: res.pricing.nightlyRate, halfDayAmount: res.newHalfDayAmount, totalRoomAmount: newTotal }
   });
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
      VALUES (?, ?, ?, 'MODIFIED', ?, ?, ?, ?)`
   ).run(
@@ -2269,8 +2276,8 @@ export function applyApprovedRateChange(
   };
 }
 
-export function updateStayDatesOrRoom(
-  db: DatabaseSync,
+export async function updateStayDatesOrRoom(
+  db: Db,
   params: {
     propertyId: number;
     stayId: number;
@@ -2289,10 +2296,10 @@ export function updateStayDatesOrRoom(
     forceReprice?: boolean;
   }
 ) {
-  const result = updateStayCore(db, params);
+  const result = await updateStayCore(db, params);
   const { oldStay: stay, newRoom, targetRoomId, targetIn, targetOut, pricing } = result;
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
      VALUES (?, ?, ?, 'MODIFIED', ?, ?, ?, ?)`
   ).run(
@@ -2305,7 +2312,7 @@ export function updateStayDatesOrRoom(
     params.user.id
   );
 
-  const bookingRow = db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(stay.booking_id) as
+  const bookingRow = await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(stay.booking_id) as
     | { booking_number: string }
     | undefined;
   const bookingNumber = bookingRow?.booking_number || '';
@@ -2322,7 +2329,7 @@ export function updateStayDatesOrRoom(
   if (pricing.nightlyRate !== stay.nightly_rate) {
     changeParts.push(`تم تعديل سعر الليلة من ${stay.nightly_rate} إلى ${pricing.nightlyRate}`);
   }
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -2388,10 +2395,10 @@ type CheckInStayRow = {
  * audit row. Called by checkInStay for the target stay and, for a
  * WHOLE-suite booking, for every CONFIRMED sibling stay as well.
  */
-function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayRow, user: AuthUser): void {
-  db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(stay.room_id);
-  db.prepare(
+async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, user: AuthUser): Promise<void> {
+  await db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = ?, updated_at = ? WHERE id = ?").run(nowSql(), nowSql(), stay.id);
+  await db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(stay.room_id);
+  await db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'OCCUPIED', ?, ?)`
   ).run(propertyId, stay.room_id, stay.room_status, `Check-in ${stay.stay_number}`, user.id);
@@ -2404,10 +2411,10 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
   const isChannelStay = Boolean(stay.channel_id) && !stay.extension_of_stay_id;
   const isChannelCollected = isChannelStay && stay.collection_mode === 'CHANNEL_COLLECTED';
   const isChannelProperty = isChannelStay && stay.collection_mode === 'PROPERTY_COLLECTED';
-  const channelRow = isChannelStay ? getChannelById(db, propertyId, stay.channel_id!) : undefined;
+  const channelRow = isChannelStay ? await getChannelById(db, propertyId, stay.channel_id!) : undefined;
   const alreadyPosted = isChannelCollected
-    ? db.prepare("SELECT id FROM journal_entries WHERE source_module = 'FRONT_DESK' AND source_id = ? LIMIT 1").get(String(stay.id))
-    : db.prepare("SELECT id FROM folio_charges WHERE stay_id = ? AND charge_type = 'ROOM' AND status = 'POSTED' LIMIT 1").get(stay.id);
+    ? await db.prepare("SELECT id FROM journal_entries WHERE source_module = 'FRONT_DESK' AND source_id = ? LIMIT 1").get(String(stay.id))
+    : await db.prepare("SELECT id FROM folio_charges WHERE stay_id = ? AND charge_type = 'ROOM' AND status = 'POSTED' LIMIT 1").get(stay.id);
 
   // Half-day amount is posted with the room charge so the guest balance
   // does not drop when the stay leaves CONFIRMED: it is an EXTRA folio
@@ -2425,7 +2432,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
       const gross = stay.channel_gross > 0 ? stay.channel_gross : roundMoney(stay.subtotal_room + hdAmount);
       const rate = stay.channel_commission_rate > 0 ? stay.channel_commission_rate : channelRow.commission_rate;
       channelMoney = computeChannelMoney(gross, rate);
-      db.prepare(
+      await db.prepare(
         `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
       ).run(channelMoney.gross, channelMoney.commission, rate, channelMoney.net, stay.id);
     }
@@ -2434,7 +2441,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
       : 'GUEST_AR';
     const lines: JournalLineInput[] = [
       {
-        accountId: getAccountIdByRole(db, propertyId, receivableRole),
+        accountId: await getAccountIdByRole(db, propertyId, receivableRole),
         debit: roundMoney(stay.total_room_amount + hdAmount),
         credit: 0,
         description: isChannelCollected
@@ -2444,16 +2451,16 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
         partyId: isChannelCollected ? (channelRow?.id ?? null) : stay.primary_guest_id
       },
       {
-        accountId: getAccountIdByRole(db, propertyId, 'REV_ROOM'),
+        accountId: await getAccountIdByRole(db, propertyId, 'REV_ROOM'),
         debit: 0,
         credit: roundMoney(stay.subtotal_room + hdAmount),
         description: `إيراد غرفة ${stay.room_number}`,
-        costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
+        costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
       }
     ];
     if (stay.tax_amount > 0) {
       lines.push({
-        accountId: getAccountIdByRole(db, propertyId, 'VAT_PAYABLE'),
+        accountId: await getAccountIdByRole(db, propertyId, 'VAT_PAYABLE'),
         debit: 0,
         credit: stay.tax_amount,
         description: 'ضريبة القيمة المضافة'
@@ -2461,7 +2468,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     }
     if (stay.service_charge_amount > 0) {
       lines.push({
-        accountId: getAccountIdByRole(db, propertyId, 'SERVICE_PAYABLE'),
+        accountId: await getAccountIdByRole(db, propertyId, 'SERVICE_PAYABLE'),
         debit: 0,
         credit: stay.service_charge_amount,
         description: 'رسوم الخدمة'
@@ -2472,14 +2479,14 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     const stayCityTax = (stay as { city_tax_amount?: number }).city_tax_amount || 0;
     if (stayCityTax > 0) {
       lines.push({
-        accountId: getAccountIdByRole(db, propertyId, 'CITY_TAX_PAYABLE'),
+        accountId: await getAccountIdByRole(db, propertyId, 'CITY_TAX_PAYABLE'),
         debit: 0,
         credit: stayCityTax,
         description: 'ضريبة المدينة'
       });
     }
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
@@ -2495,7 +2502,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     // PROPERTY_COLLECTED: Dr 5205 / Cr 2110 commission payable (a liability —
     // the guest is never charged the commission).
     if (channelMoney && channelMoney.commission > 0 && channelRow) {
-      postJournalEntry(db, {
+      await postJournalEntry(db, {
         propertyId,
         entryDate: formatDateISO(),
         sourceModule: 'FRONT_DESK',
@@ -2505,14 +2512,14 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
         createdBy: user.id,
         lines: [
           {
-            accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_COMMISSION'),
+            accountId: await getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_COMMISSION'),
             debit: channelMoney.commission,
             credit: 0,
             description: `عمولة ${channelRow.name_ar} ${channelMoney.commission} على ${channelMoney.gross}`,
-            costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
+            costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
           },
           {
-            accountId: getAccountIdByRole(
+            accountId: await getAccountIdByRole(
               db,
               propertyId,
               isChannelCollected
@@ -2532,7 +2539,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     // Guest-payable extras (buffet/laundry/tours) still post to the folio
     // through their own flows.
     if (!isChannelCollected) {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -2560,7 +2567,7 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
           : stay.half_day_before
             ? 'نصف يوم قبل الوصول'
             : 'نصف يوم بعد المغادرة';
-      db.prepare(
+      await db.prepare(
         `INSERT INTO folio_charges (
           property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
           description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -2583,12 +2590,12 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
     }
   }
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CHECKED_IN', ?, ?)`
   ).run(propertyId, stay.booking_id, stay.id, `Checked in Room ${stay.room_number}`, user.id);
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -2603,8 +2610,8 @@ function checkInOneStay(db: DatabaseSync, propertyId: number, stay: CheckInStayR
   });
 }
 
-export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number, user: AuthUser, opts?: { forceClean?: boolean }) {
-  const stay = db
+export async function checkInStay(db: Db, propertyId: number, stayId: number, user: AuthUser, opts?: { forceClean?: boolean }) {
+  const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
        FROM stays s
@@ -2627,8 +2634,8 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
   // not rooms.status, so no manual status flip can smuggle a guest in.
   // A manager (housekeeping.operate + reservations.edit) may force it
   // from the error dialog; the override is audit-logged with a reason.
-  const requireClean = getSetting(db, propertyId, 'hk_require_clean_for_checkin', '1') === '1';
-  const assertClean = (roomNumber: string, hkStatus: string | undefined) => {
+  const requireClean = await getSetting(db, propertyId, 'hk_require_clean_for_checkin', '1') === '1';
+  const assertClean = async (roomNumber: string, hkStatus: string | undefined) => {
     if (!requireClean) return;
     if (hkStatus !== 'DIRTY' && hkStatus !== 'CLEANING') return;
     if (opts?.forceClean) {
@@ -2636,7 +2643,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
       if (!perms.includes('housekeeping.operate') || !perms.includes('reservations.edit')) {
         throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'Only a manager (housekeeping.operate + reservations.edit) can force check-in into a dirty room', 403);
       }
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId,
         userId: user.id,
         username: user.username,
@@ -2655,7 +2662,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
       409
     );
   };
-  assertClean(stay.room_number, stay.room_hk_status);
+  await assertClean(stay.room_number, stay.room_hk_status);
 
   // Deposit: check-in is NOT gated on the deposit any more (owner decision
   // 2026-12-03: "لا دخول عادي مش شرط انه دافع" — plain check-in, no
@@ -2674,7 +2681,7 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
   // anything is mutated, so a blocked room rejects the whole check-in.
   const suiteSiblings: CheckInStayRow[] =
     stay.suite_mode === 'WHOLE' && stay.suite_id
-      ? (db
+      ? (await db
           .prepare(
             `SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
              FROM stays s
@@ -2688,16 +2695,16 @@ export function checkInStay(db: DatabaseSync, propertyId: number, stayId: number
     if (sib.room_status === 'MAINTENANCE' || sib.room_status === 'OUT_OF_SERVICE' || sib.room_status === 'OCCUPIED') {
       throw new ReservationError('ROOM_NOT_READY', `Room ${sib.room_number} is currently ${sib.room_status}`, 409);
     }
-    assertClean(sib.room_number, sib.room_hk_status);
+    await assertClean(sib.room_number, sib.room_hk_status);
   }
 
   const staysToCheckIn = [stay, ...suiteSiblings];
   for (const s of staysToCheckIn) {
-    checkInOneStay(db, propertyId, s, user);
+    await checkInOneStay(db, propertyId, s, user);
   }
 
   // Sync booking status once, after all stays moved.
-  syncBookingStatus(db, stay.booking_id);
+  await syncBookingStatus(db, stay.booking_id);
 
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_IN', stayIds: staysToCheckIn.map((s) => s.id) });
   return { stayId: stay.id, status: 'CHECKED_IN', roomNumber: stay.room_number, checkedInStayIds: staysToCheckIn.map((s) => s.id) };
@@ -2726,10 +2733,10 @@ type CheckOutStayRow = {
  * housekeeping notification. Called by checkOutStay for the target
  * stay and, for a WHOLE-suite booking, for every CHECKED_IN sibling.
  */
-function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutStayRow, user: AuthUser): void {
-  db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
-  db.prepare(
+async function checkOutOneStay(db: Db, propertyId: number, stay: CheckOutStayRow, user: AuthUser): Promise<void> {
+  await db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = ?, updated_at = ? WHERE id = ?").run(nowSql(), nowSql(), stay.id);
+  await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+  await db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'DIRTY', ?, ?)`
   ).run(propertyId, stay.room_id, stay.room_status, `Check-out ${stay.stay_number}`, user.id);
@@ -2739,22 +2746,22 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
   // priority, deadline = arrival time − SLA); otherwise CHECKOUT_CLEAN.
   // One open task per room: if the day board already made one, skip.
   const today = formatDateISO();
-  const openTask = db
+  const openTask = await db
     .prepare(
       `SELECT id FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
        AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') LIMIT 1`
     )
     .get(propertyId, stay.room_id);
   if (!openTask) {
-    const arrival = db
+    const arrival = await db
       .prepare(
         `SELECT s.id FROM stays s WHERE s.property_id = ? AND s.room_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1`
       )
       .get(propertyId, stay.room_id, today);
     const isTurnover = Boolean(arrival);
-    const checkInTime = (db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined)?.check_in_time || '14:00';
-    const slaMin = Number(getSetting(db, propertyId, 'hk_sla_minutes_turnover', '120')) || 120;
-    const deadlineTime = getSetting(db, propertyId, 'hk_default_deadline_time', '14:00') || '14:00';
+    const checkInTime = (await db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined)?.check_in_time || '14:00';
+    const slaMin = Number(await getSetting(db, propertyId, 'hk_sla_minutes_turnover', '120')) || 120;
+    const deadlineTime = await getSetting(db, propertyId, 'hk_default_deadline_time', '14:00') || '14:00';
     let dueAt = `${today} ${deadlineTime}`;
     if (isTurnover) {
       const [h, m] = checkInTime.split(':').map(Number);
@@ -2766,18 +2773,18 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
       { id: 'item-2', label_ar: 'تعقيم الحمام', label_en: 'Sanitise bathroom', done: false, done_at: null, done_by: null, required: true },
       { id: 'item-3', label_ar: 'فحص المفقودات', label_en: 'Check for lost items', done: false, done_at: null, done_by: null, required: true }
     ]);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes, work_date, priority, due_at)
        VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
     ).run(propertyId, stay.room_id, stay.id, isTurnover ? 'TURNOVER' : 'CHECKOUT_CLEAN', checklist, `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`, today, isTurnover ? 'HIGH' : 'MEDIUM', dueAt);
   }
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CHECKED_OUT', ?, ?)`
   ).run(propertyId, stay.booking_id, stay.id, `Checked out Room ${stay.room_number}`, user.id);
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -2789,7 +2796,7 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
     after: { roomNumber: stay.room_number, status: 'CHECKED_OUT' }
   });
 
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'ROOM_READY_CLEANING',
     audience: { roleCode: 'HOUSEKEEPING_STAFF' },
@@ -2805,14 +2812,14 @@ function checkOutOneStay(db: DatabaseSync, propertyId: number, stay: CheckOutSta
   });
 }
 
-export function checkOutStay(
-  db: DatabaseSync,
+export async function checkOutStay(
+  db: Db,
   propertyId: number,
   stayId: number,
   user: AuthUser,
   opts?: { forceWithBalance?: boolean; overrideReason?: string }
 ) {
-  const stay = db
+  const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
        FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -2836,7 +2843,7 @@ export function checkOutStay(
   // reason, and the override is audit-logged (same pattern as the
   // dirty-room check-in override). The manager alert below still fires
   // on an override, so the balance stays visible after the guest leaves.
-  const checkoutFinPre = getBookingFinancialSummary(db, stay.booking_id);
+  const checkoutFinPre = await getBookingFinancialSummary(db, stay.booking_id);
   if (checkoutFinPre.guestDue > 0.01) {
     if (!opts?.forceWithBalance) {
       throw new ReservationError(
@@ -2857,7 +2864,7 @@ export function checkOutStay(
     if (!overrideReason) {
       throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'A reason is required to check out with a balance due', 400);
     }
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId,
       userId: user.id,
       username: user.username,
@@ -2878,7 +2885,7 @@ export function checkOutStay(
   // sync below still lands the booking on the right status.
   const suiteSiblings: CheckOutStayRow[] =
     stay.suite_mode === 'WHOLE' && stay.suite_id
-      ? (db
+      ? (await db
           .prepare(
             `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
              FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -2890,11 +2897,11 @@ export function checkOutStay(
 
   const staysToCheckOut = [stay, ...suiteSiblings];
   for (const s of staysToCheckOut) {
-    checkOutOneStay(db, propertyId, s, user);
+    await checkOutOneStay(db, propertyId, s, user);
   }
 
   // Sync booking status once, after all stays moved.
-  syncBookingStatus(db, stay.booking_id);
+  await syncBookingStatus(db, stay.booking_id);
 
   // Checked out with a REAL balance due (error): the receipt-serial fraud
   // check from the shifts design — the booking still shows due, so the
@@ -2902,11 +2909,11 @@ export function checkOutStay(
   // from getBookingFinancialSummary, the same source as the folio. This
   // fires ONLY on the guest due (guestDue): a booking whose official due
   // is covered by pending payments gets the pending warning below instead.
-  const checkoutFin = getBookingFinancialSummary(db, stay.booking_id);
+  const checkoutFin = await getBookingFinancialSummary(db, stay.booking_id);
   let pendingWarning: { amount: number; currency: string; count: number } | undefined;
   if (checkoutFin.guestDue > 0.01) {
     const currency = checkoutFin.currency;
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'CHECKED_OUT_WITH_BALANCE',
       severity: 'error',
@@ -2929,7 +2936,7 @@ export function checkOutStay(
     const currency = checkoutFin.currency;
     const pendingCount = Number(
       (
-        db
+        await db
           .prepare(
             `SELECT COUNT(*) AS cnt FROM payments WHERE booking_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
           )
@@ -2937,7 +2944,7 @@ export function checkOutStay(
       ).cnt || 0
     );
     pendingWarning = { amount: roundMoney(checkoutFin.pendingCoveredDue), currency, count: pendingCount };
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'CHECKED_OUT_WITH_PENDING',
       severity: 'warning',
@@ -2966,13 +2973,13 @@ export function checkOutStay(
  * by the cancel route's waiver check, so the policy fee the manager
  * approves is exactly the fee the stay would have paid.
  */
-function policyCancellationFee(
-  db: DatabaseSync,
+async function policyCancellationFee(
+  db: Db,
   propertyId: number,
   stay: { check_in_date: string },
   suiteNightlyTotal: number
-): number {
-  const policy = getBookingPolicy(db, propertyId);
+): Promise<number> {
+  const policy = await getBookingPolicy(db, propertyId);
   const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
   return daysUntilCheckIn > policy.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * policy.cancelFeeNights);
 }
@@ -2995,8 +3002,8 @@ export type PolicyCancellationFee = {
  * waiver request for an un-cancellable stay fails the same way a direct
  * cancel would.
  */
-export function getPolicyCancellationFee(db: DatabaseSync, propertyId: number, stayId: number): PolicyCancellationFee {
-  const stay = db
+export async function getPolicyCancellationFee(db: Db, propertyId: number, stayId: number): Promise<PolicyCancellationFee> {
+  const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, b.booking_number, b.currency, b.suite_id, b.suite_mode,
               b.channel_id, b.collection_mode AS booking_collection_mode
@@ -3033,7 +3040,7 @@ export function getPolicyCancellationFee(db: DatabaseSync, propertyId: number, s
 
   const suiteSiblings =
     stay.suite_mode === 'WHOLE' && stay.suite_id
-      ? (db
+      ? (await db
           .prepare(
             `SELECT s.nightly_rate FROM stays s
              WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
@@ -3045,7 +3052,7 @@ export function getPolicyCancellationFee(db: DatabaseSync, propertyId: number, s
   );
 
   return {
-    policyFee: policyCancellationFee(db, propertyId, stay, suiteNightlyTotal),
+    policyFee: await policyCancellationFee(db, propertyId, stay, suiteNightlyTotal),
     currency: stay.currency,
     bookingId: stay.booking_id,
     bookingNumber: stay.booking_number,
@@ -3056,8 +3063,8 @@ export function getPolicyCancellationFee(db: DatabaseSync, propertyId: number, s
   };
 }
 
-export function cancelStay(
-  db: DatabaseSync,
+export async function cancelStay(
+  db: Db,
   propertyId: number,
   stayId: number,
   user: AuthUser,
@@ -3066,7 +3073,7 @@ export function cancelStay(
   commissionTreatment?: 'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL',
   commissionAmount?: number
 ) {
-  const stay = db
+  const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode,
               b.channel_id, b.collection_mode AS booking_collection_mode
@@ -3130,7 +3137,7 @@ export function cancelStay(
   // WHOLE suite rate — the split nightly rates summed — charged once.
   const suiteSiblings =
     stay.suite_mode === 'WHOLE' && stay.suite_id
-      ? (db
+      ? (await db
           .prepare(
             `SELECT s.id, s.stay_number, s.room_id, s.nightly_rate, r.room_number
              FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -3161,14 +3168,14 @@ export function cancelStay(
     cancellationFee = roundMoney(Number(cancellationFeeOverride));
     if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
   } else {
-    cancellationFee = policyCancellationFee(db, propertyId, stay, suiteNightlyTotal);
+    cancellationFee = await policyCancellationFee(db, propertyId, stay, suiteNightlyTotal);
   }
 
-  db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+  await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowSql(), stay.id);
+  await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
   // A cancelled arrival frees its room and cancels its open cleaning
   // task (no points — a cancelled task awards nothing).
-  db.prepare(
+  await db.prepare(
     `UPDATE housekeeping_tasks SET status = 'CANCELLED'
      WHERE property_id = ? AND stay_id = ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
   ).run(propertyId, stay.id);
@@ -3176,9 +3183,9 @@ export function cancelStay(
     const cancelCommission = commissionTreatment === 'CHARGED_PARTIAL'
       ? roundMoney(Number(commissionAmount))
       : commissionTreatment === 'CHARGED'
-        ? roundMoney((cancellationFee * (stay.channel_commission_rate > 0 ? stay.channel_commission_rate : (getChannelById(db, propertyId, stay.channel_id!)?.commission_rate ?? 0))) / 100)
+        ? roundMoney((cancellationFee * (stay.channel_commission_rate > 0 ? stay.channel_commission_rate : ((await getChannelById(db, propertyId, stay.channel_id!))?.commission_rate ?? 0))) / 100)
         : 0;
-    db.prepare("UPDATE stays SET channel_cancel_treatment = ?, channel_cancel_amount = ? WHERE id = ?").run(
+    await db.prepare("UPDATE stays SET channel_cancel_treatment = ?, channel_cancel_amount = ? WHERE id = ?").run(
       commissionTreatment, cancelCommission, stay.id
     );
   }
@@ -3186,7 +3193,7 @@ export function cancelStay(
   // Post the cancellation fee as a folio charge + balanced journal entry,
   // so it shows in the guest balance instead of disappearing.
   if (cancellationFee > 0) {
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
@@ -3196,7 +3203,7 @@ export function cancelStay(
       createdBy: user.id,
       lines: [
         {
-          accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'),
+          accountId: await getAccountIdByRole(db, propertyId, 'GUEST_AR'),
           debit: cancellationFee,
           credit: 0,
           description: `رسوم إلغاء ${stay.stay_number}`,
@@ -3204,16 +3211,16 @@ export function cancelStay(
           partyId: stay.primary_guest_id
         },
         {
-          accountId: getAccountIdByRole(db, propertyId, 'REV_OTHER'),
+          accountId: await getAccountIdByRole(db, propertyId, 'REV_OTHER'),
           debit: 0,
           credit: cancellationFee,
           description: 'رسوم إلغاء حجز',
-          costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
+          costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
         }
       ]
     });
 
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -3233,7 +3240,7 @@ export function cancelStay(
     );
   }
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
   ).run(
@@ -3244,7 +3251,7 @@ export function cancelStay(
     user.id
   );
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -3263,9 +3270,9 @@ export function cancelStay(
   // Whole-suite booking: the sibling rooms are cancelled together, with
   // no additional fee (the fee above already covers the whole suite).
   for (const sib of suiteSiblings) {
-    db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(sib.id);
-    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
-    db.prepare(
+    await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowSql(), sib.id);
+    await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
+    await db.prepare(
       `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
        VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
     ).run(
@@ -3275,7 +3282,7 @@ export function cancelStay(
       `تم إلغاء غرفة ${sib.room_number} مع إلغاء السويت الكامل — بدون رسوم إضافية`,
       user.id
     );
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId,
       userId: user.id,
       username: user.username,
@@ -3291,7 +3298,7 @@ export function cancelStay(
 
   // Sync AFTER the siblings are cancelled: syncing before the loop saw
   // [CANCELLED, CONFIRMED, CONFIRMED] and left the booking CONFIRMED.
-  syncBookingStatus(db, stay.booking_id);
+  await syncBookingStatus(db, stay.booking_id);
 
   broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'CANCELLED', cancellationFee });
   return { stayId: stay.id, status: 'CANCELLED', cancellationFee };
@@ -3312,15 +3319,15 @@ export function cancelStay(
  * siblings NO_SHOW together, fee charged once on the whole-suite rate.
  * An explicit fee in the call always wins, like the cancellation path.
  */
-export function markStayNoShow(
-  db: DatabaseSync,
+export async function markStayNoShow(
+  db: Db,
   propertyId: number,
   stayId: number,
   user: AuthUser,
   reason?: string,
   feeOverride?: number | null
 ) {
-  const stay = db
+  const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode
        FROM stays s
@@ -3357,7 +3364,7 @@ export function markStayNoShow(
 
   const suiteSiblings =
     stay.suite_mode === 'WHOLE' && stay.suite_id
-      ? (db
+      ? (await db
           .prepare(
             `SELECT s.id, s.stay_number, s.room_id, s.nightly_rate, r.room_number
              FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -3380,15 +3387,15 @@ export function markStayNoShow(
     noShowFee = roundMoney(Number(feeOverride));
     if (noShowFee < 0) throw new ReservationError('INVALID_FEE', 'No-show fee cannot be negative');
   } else {
-    const policy = getBookingPolicy(db, propertyId);
+    const policy = await getBookingPolicy(db, propertyId);
     noShowFee = roundMoney(suiteNightlyTotal * policy.noShowFeeNights);
   }
 
-  db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = datetime('now') WHERE id = ?").run(stay.id);
-  db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
+  await db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = ? WHERE id = ?").run(nowSql(), stay.id);
+  await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
 
   if (noShowFee > 0) {
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
@@ -3398,7 +3405,7 @@ export function markStayNoShow(
       createdBy: user.id,
       lines: [
         {
-          accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'),
+          accountId: await getAccountIdByRole(db, propertyId, 'GUEST_AR'),
           debit: noShowFee,
           credit: 0,
           description: `رسوم عدم حضور ${stay.stay_number}`,
@@ -3406,16 +3413,16 @@ export function markStayNoShow(
           partyId: stay.primary_guest_id
         },
         {
-          accountId: getAccountIdByRole(db, propertyId, 'REV_OTHER'),
+          accountId: await getAccountIdByRole(db, propertyId, 'REV_OTHER'),
           debit: 0,
           credit: noShowFee,
           description: 'رسوم عدم حضور حجز',
-          costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
+          costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
         }
       ]
     });
 
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -3435,7 +3442,7 @@ export function markStayNoShow(
     );
   }
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'NO_SHOW', ?, ?)`
   ).run(
@@ -3446,7 +3453,7 @@ export function markStayNoShow(
     user.id
   );
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -3463,9 +3470,9 @@ export function markStayNoShow(
   });
 
   for (const sib of suiteSiblings) {
-    db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = datetime('now') WHERE id = ?").run(sib.id);
-    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
-    writeArabicAuditLog(db, {
+    await db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = ? WHERE id = ?").run(nowSql(), sib.id);
+    await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
+    await writeArabicAuditLog(db, {
       propertyId,
       userId: user.id,
       username: user.username,
@@ -3481,7 +3488,7 @@ export function markStayNoShow(
 
   // Sync AFTER the siblings are marked: syncing before the loop saw
   // [NO_SHOW, CONFIRMED, CONFIRMED] and left the booking CONFIRMED.
-  syncBookingStatus(db, stay.booking_id);
+  await syncBookingStatus(db, stay.booking_id);
 
   broadcastEvent(propertyId, 'RESERVATION_CHANGED', { stayId: stay.id, status: 'NO_SHOW', noShowFee });
   return { stayId: stay.id, status: 'NO_SHOW', noShowFee };
@@ -3491,8 +3498,8 @@ export function markStayNoShow(
 // mixed, nothing else) is itself NO_SHOW. It used to fall through to
 // the CONFIRMED default — that is why all-no-show bookings such as
 // BK-2026-0009 stayed CONFIRMED.
-export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
-  const stays = db.prepare('SELECT status FROM stays WHERE booking_id = ?').all(bookingId) as { status: string }[];
+export async function syncBookingStatus(db: Db, bookingId: number): Promise<void> {
+  const stays = await db.prepare('SELECT status FROM stays WHERE booking_id = ?').all(bookingId) as { status: string }[];
   if (stays.length === 0) return;
 
   const statuses = stays.map((s) => s.status);
@@ -3504,7 +3511,7 @@ export function syncBookingStatus(db: DatabaseSync, bookingId: number): void {
   else if (statuses.some((s) => s === 'CHECKED_OUT') && statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_OUT';
   else if (statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_IN';
 
-  db.prepare("UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?").run(nextStatus, bookingId);
+  await db.prepare("UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?").run(nextStatus, nowSql(), bookingId);
 }
 
 // ===== GROUP OPERATIONS (Track 1 P1) =====
@@ -3561,23 +3568,23 @@ export function deriveGroupStatus(bookingStatuses: string[]): string {
 }
 
 /** Write the derived status back to the master row (only when changed). */
-export function syncGroupStatus(db: DatabaseSync, groupId: number): string {
-  const rows = db
+export async function syncGroupStatus(db: Db, groupId: number): Promise<string> {
+  const rows = await db
     .prepare('SELECT status FROM bookings WHERE booking_group_id = ?')
     .all(groupId) as Array<{ status: string }>;
   const derived = deriveGroupStatus(rows.map((r) => r.status));
-  db.prepare("UPDATE booking_groups SET status = ? WHERE id = ? AND status != ?").run(derived, groupId, derived);
+  await db.prepare("UPDATE booking_groups SET status = ? WHERE id = ? AND status != ?").run(derived, groupId, derived);
   return derived;
 }
 
-export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, groupId: number): GroupFinancialSummary {
-  const group = db
+export async function getGroupFinancialSummary(db: Db, propertyId: number, groupId: number): Promise<GroupFinancialSummary> {
+  const group = await db
     .prepare('SELECT id, group_code, group_name, status FROM booking_groups WHERE id = ? AND property_id = ?')
     .get(groupId, propertyId) as { id: number; group_code: string; group_name: string; status: string } | undefined;
   if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
 
-  const bookingRows = db
+  const bookingRows = await db
     .prepare(
       `SELECT bk.id, bk.booking_number, bk.currency, bk.status, g.full_name_ar, g.full_name,
               MIN(s.check_in_date) AS min_in, MAX(s.check_out_date) AS max_out
@@ -3589,9 +3596,9 @@ export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, g
     )
     .all(propertyId, groupId) as Array<Record<string, unknown>>;
 
-  const bookings: GroupBookingLine[] = bookingRows.map((b) => {
-    const fin = getBookingFinancialSummary(db, Number(b.id));
-    const stays = db
+  const bookings: GroupBookingLine[] = await Promise.all(bookingRows.map(async (b) => {
+    const fin = await getBookingFinancialSummary(db, Number(b.id));
+    const stays = await db
       .prepare(
         `SELECT s.id AS stay_id, r.room_number, s.status, s.check_in_date, s.check_out_date
          FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -3614,27 +3621,27 @@ export function getGroupFinancialSummary(db: DatabaseSync, propertyId: number, g
       pendingApprovalAmount: fin.pendingApprovalAmount,
       overpayment: fin.overpayment
     };
-  });
+  }));
 
   // Convert each booking's own-currency figures to base at the STORED
   // rate. A booking in a currency with no stored rate is EXCLUDED from
   // the totals (never 1:1) and its currency is flagged — the headline
   // due is then incomplete, and the UI says so next to the number.
-  const toBase = (pick: (l: GroupBookingLine) => number) =>
-    sumInBaseCurrency(db, propertyId, bookings.map((l) => ({ amount: pick(l), currency: l.currency })));
-  const totalConv = toBase((l) => l.totalAmount);
-  const paidConv = toBase((l) => l.netCollected);
-  const dueConv = toBase((l) => l.balanceDue);
-  const guestDueConv = toBase((l) => l.guestDue);
-  const pendingConv = toBase((l) => l.pendingApprovalAmount);
-  const overConv = toBase((l) => l.overpayment);
+  const toBase = async (pick: (l: GroupBookingLine) => number) =>
+    await sumInBaseCurrency(db, propertyId, bookings.map((l) => ({ amount: pick(l), currency: l.currency })));
+  const totalConv = await toBase((l) => l.totalAmount);
+  const paidConv = await toBase((l) => l.netCollected);
+  const dueConv = await toBase((l) => l.balanceDue);
+  const guestDueConv = await toBase((l) => l.guestDue);
+  const pendingConv = await toBase((l) => l.pendingApprovalAmount);
+  const overConv = await toBase((l) => l.overpayment);
   const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies, ...dueConv.unconvertedCurrencies, ...pendingConv.unconvertedCurrencies, ...overConv.unconvertedCurrencies])].sort();
 
   const counts = {
     bookings: bookings.length,
     stays: bookings.reduce((s, l) => s + l.rooms.length, 0),
     guests: Number(
-      (db
+      (await db
         .prepare(
           `SELECT COALESCE(SUM(s.adults + s.children), 0) AS g FROM stays s JOIN bookings b ON b.id = s.booking_id
            WHERE b.booking_group_id = ? AND s.status != 'CANCELLED'`
@@ -3686,10 +3693,10 @@ export interface BulkStayResult {
  * whole-suite cascade are skipped, not re-attempted. (Check-in is not
  * gated on the deposit — owner decision 2026-12-03.)
  */
-export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedIn: number; failed: number } {
-  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+export async function bulkGroupCheckIn(db: Db, propertyId: number, groupId: number, user: AuthUser): Promise<{ results: BulkStayResult[]; checkedIn: number; failed: number }> {
+  const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
   if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
        FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
@@ -3700,20 +3707,20 @@ export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: 
   const results: BulkStayResult[] = [];
   for (const st of stays) {
     // A whole-suite cascade may already have checked this stay in.
-    const current = db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
+    const current = await db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
     if (current?.status !== 'CONFIRMED') {
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: current?.status === 'CHECKED_IN', error: current?.status === 'CHECKED_IN' ? undefined : `Stay is now ${current?.status}` });
       continue;
     }
     try {
-      withTransaction(db, () => checkInStay(db, propertyId, st.stay_id, user));
+      await withTransaction(async () => { const db = getDb(); return await checkInStay(db, propertyId, st.stay_id, user); });
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
     } catch (e: unknown) {
       const err = e as { code?: string; message?: string };
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Check-in failed', errorCode: err.code });
     }
   }
-  syncGroupStatus(db, groupId);
+  await syncGroupStatus(db, groupId);
   return { results, checkedIn: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
 }
 
@@ -3725,10 +3732,10 @@ export function bulkGroupCheckIn(db: DatabaseSync, propertyId: number, groupId: 
  * retries. No manager override in bulk: an override is a per-guest
  * decision with a reason, made on the single-stay flow.
  */
-export function bulkGroupCheckOut(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser): { results: BulkStayResult[]; checkedOut: number; failed: number } {
-  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+export async function bulkGroupCheckOut(db: Db, propertyId: number, groupId: number, user: AuthUser): Promise<{ results: BulkStayResult[]; checkedOut: number; failed: number }> {
+  const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
   if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
        FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
@@ -3738,20 +3745,20 @@ export function bulkGroupCheckOut(db: DatabaseSync, propertyId: number, groupId:
     .all(propertyId, groupId) as Array<{ stay_id: number; booking_id: number; booking_number: string; room_number: string }>;
   const results: BulkStayResult[] = [];
   for (const st of stays) {
-    const current = db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
+    const current = await db.prepare('SELECT status FROM stays WHERE id = ?').get(st.stay_id) as { status: string } | undefined;
     if (current?.status !== 'CHECKED_IN') {
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: current?.status === 'CHECKED_OUT', error: current?.status === 'CHECKED_OUT' ? undefined : `Stay is now ${current?.status}` });
       continue;
     }
     try {
-      withTransaction(db, () => checkOutStay(db, propertyId, st.stay_id, user));
+      await withTransaction(async () => { const db = getDb(); return await checkOutStay(db, propertyId, st.stay_id, user); });
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
     } catch (e: unknown) {
       const err = e as { code?: string; message?: string };
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Check-out failed', errorCode: err.code });
     }
   }
-  syncGroupStatus(db, groupId);
+  await syncGroupStatus(db, groupId);
   return { results, checkedOut: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
 }
 
@@ -3763,10 +3770,10 @@ export function bulkGroupCheckOut(db: DatabaseSync, propertyId: number, groupId:
  * "cancelled" by a group action; they are reported as skipped. The
  * group status lands on CANCELLED once every booking is cancelled.
  */
-export function cancelGroup(db: DatabaseSync, propertyId: number, groupId: number, user: AuthUser, reason?: string): { results: BulkStayResult[]; cancelled: number; skipped: number } {
-  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
+export async function cancelGroup(db: Db, propertyId: number, groupId: number, user: AuthUser, reason?: string): Promise<{ results: BulkStayResult[]; cancelled: number; skipped: number }> {
+  const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
   if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number, s.status
        FROM stays s JOIN bookings bk ON bk.id = s.booking_id JOIN rooms r ON r.id = s.room_id
@@ -3781,15 +3788,15 @@ export function cancelGroup(db: DatabaseSync, propertyId: number, groupId: numbe
       continue;
     }
     try {
-      withTransaction(db, () => cancelStay(db, propertyId, st.stay_id, user, reason || 'Group cancelled'));
+      await withTransaction(async () => { const db = getDb(); return await cancelStay(db, propertyId, st.stay_id, user, reason || 'Group cancelled'); });
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: true });
     } catch (e: unknown) {
       const err = e as { code?: string; message?: string };
       results.push({ stayId: st.stay_id, bookingId: st.booking_id, bookingNumber: st.booking_number, roomNumber: st.room_number, ok: false, error: err.message || 'Cancel failed', errorCode: err.code });
     }
   }
-  syncGroupStatus(db, groupId);
-  writeArabicAuditLog(db, {
+  await syncGroupStatus(db, groupId);
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -4046,12 +4053,12 @@ export function buildDailySchedule(args: {
 }
 
 /** The daily table for a stored booking (list / detail / room page). */
-export function getBookingDailySchedule(db: DatabaseSync, propertyId: number, bookingId: number): BookingDailySchedule | null {
-  const booking = db
+export async function getBookingDailySchedule(db: Db, propertyId: number, bookingId: number): Promise<BookingDailySchedule | null> {
+  const booking = await db
     .prepare('SELECT id, currency, payment_schedule FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, propertyId) as { id: number; currency: string; payment_schedule: string } | undefined;
   if (!booking) return null;
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id, s.check_in_date, s.check_out_date, s.total_room_amount, s.half_day_amount,
               s.half_day_before, s.half_day_after, s.collection_mode, s.extension_of_stay_id,
@@ -4077,11 +4084,11 @@ export function getBookingDailySchedule(db: DatabaseSync, propertyId: number, bo
     channel_id: number | null;
     room_number: string;
   }>;
-  const fin = getBookingFinancialSummary(db, bookingId);
+  const fin = await getBookingFinancialSummary(db, bookingId);
   const channelReceivedByStay = new Map<number, number>();
   if (stays.length > 0) {
     const placeholders = stays.map(() => '?').join(',');
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT stay_id, COALESCE(SUM(received), 0) AS received
          FROM channel_settlement_lines WHERE stay_id IN (${placeholders}) GROUP BY stay_id`
@@ -4097,8 +4104,8 @@ export function getBookingDailySchedule(db: DatabaseSync, propertyId: number, bo
       checkOutDate: s.check_out_date,
       totalRoomAmount: Number(s.total_room_amount || 0),
       halfDayAmount: Number(s.half_day_amount || 0),
-      halfDayBefore: s.half_day_before === 1,
-      halfDayAfter: s.half_day_after === 1,
+      halfDayBefore: Boolean(s.half_day_before),
+      halfDayAfter: Boolean(s.half_day_after),
       collectionMode: s.collection_mode,
       extensionOfStayId: s.extension_of_stay_id,
       channelId: s.channel_id,
@@ -4114,8 +4121,8 @@ export function getBookingDailySchedule(db: DatabaseSync, propertyId: number, bo
   });
 }
 
-export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) {
-  const bookingRow = db
+export async function getBookingFinancialSummary(db: Db, bookingId: number) {
+  const bookingRow = await db
     .prepare(
       'SELECT property_id, currency, discount_type, discount_value, deposit_expected, primary_guest_id FROM bookings WHERE id = ?'
     )
@@ -4131,7 +4138,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
     | undefined;
   const depositExpected = roundMoney(bookingRow?.deposit_expected || 0);
   const currency = bookingRow?.currency || 'EGP';
-  const baseCurrency = bookingRow ? getBaseCurrency(db, bookingRow.property_id) : 'EGP';
+  const baseCurrency = bookingRow ? await getBaseCurrency(db, bookingRow.property_id) : 'EGP';
 
   // Posted folio charges, broken down by type. Half-day charges are EXTRA
   // rows whose description starts with 'نصف يوم' — they belong to the
@@ -4139,7 +4146,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // stay edits, descriptions 'تعديل إقامة …' / 'تعديل نصف يوم…') belong
   // to the same totals — counting only the original ROOM charge left
   // roomTotal stuck at the pre-edit value after a stay was edited.
-  const chargesRow = db
+  const chargesRow = await db
     .prepare(
       `SELECT
          COALESCE(SUM(total_amount), 0) AS total_charges,
@@ -4169,7 +4176,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // CHANNEL_COLLECTED stays are excluded: the guest owes 0 for the room
   // rate on those (the channel is the payer, design §7.4 rule 1) — their
   // money lives on the channel receivable, never in the guest due.
-  const stayPlannedRow = db
+  const stayPlannedRow = await db
     .prepare(
       `SELECT COALESCE(SUM(total_room_amount), 0) AS planned_rooms,
               COALESCE(SUM(half_day_amount), 0) AS planned_half_day
@@ -4191,11 +4198,11 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // overstated rather than understated, and `legacyFxUnknown` flags it
   // so the UI can warn instead of showing a wrong paid figure. Rate 1
   // is used ONLY when the booking currency IS the base currency.
-  const baseCurrencyForLegacy = bookingRow ? getBaseCurrency(db, bookingRow.property_id) : 'EGP';
-  const legacyRate = storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrencyForLegacy, currency);
+  const baseCurrencyForLegacy = bookingRow ? await getBaseCurrency(db, bookingRow.property_id) : 'EGP';
+  const legacyRate = await storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrencyForLegacy, currency);
   const legacyFxUnknown =
     legacyRate === null &&
-    (db
+    (await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM payments
          WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ?`
@@ -4206,7 +4213,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // may be overstated, never understated, and never converted 1:1.
   const legacyFxCurrencies = legacyFxUnknown
     ? (
-        db
+        await db
           .prepare(
             `SELECT DISTINCT UPPER(currency) AS c FROM payments
              WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ?`
@@ -4215,7 +4222,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
       ).map((r) => r.c)
     : [];
   const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE round(amount * ?, 2) END)`;
-  const paidRow = db
+  const paidRow = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_paid,
@@ -4265,7 +4272,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // what the wizard review, card and invoice show, so every view agrees:
   // roomsSubtotal + taxAmount + serviceChargeAmount (+ half-day, services)
   // = grossTotal before discount.
-  const stayBreakdownRow = db
+  const stayBreakdownRow = await db
     .prepare(
       `SELECT COALESCE(SUM(subtotal_room), 0) AS rooms_subtotal,
               COALESCE(SUM(tax_amount), 0) AS tax_total,
@@ -4315,7 +4322,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // the official due; pending spends reduce only the guest view
   // (pending-as-paid, same as pending payments). DIRECT spends never
   // touch a folio — they are not in this query at all (service_kind).
-  const creditSpendRow = db
+  const creditSpendRow = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'SPEND' AND service_kind = 'FOLIO' THEN amount ELSE 0 END), 0) AS approved_spend_base,
@@ -4326,7 +4333,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   const creditRate =
     currency.toUpperCase() === baseCurrency.toUpperCase()
       ? 1
-      : storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrency, currency);
+      : await storedRateOrNull(db, bookingRow?.property_id || 0, baseCurrency, currency);
   const creditSpendApproved = roundMoney(Number(creditSpendRow.approved_spend_base || 0) * (creditRate ?? 0));
   const creditSpendPending = roundMoney(Number(creditSpendRow.pending_spend_base || 0) * (creditRate ?? 0));
   const creditSpendApprovedBase = roundMoney(Number(creditSpendRow.approved_spend_base || 0));
@@ -4338,7 +4345,7 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
   // rate is missing (never guess a conversion). Computed inline here
   // (no import) because guestCreditService imports this module.
   const guestCreditRow = bookingRow?.primary_guest_id
-    ? (db
+    ? (await db
         .prepare(
           `SELECT
              COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'TOP_UP' THEN amount ELSE 0 END), 0) AS top_up_base,
@@ -4446,13 +4453,13 @@ export function getBookingFinancialSummary(db: DatabaseSync, bookingId: number) 
  * converted to base (no stored rate) it returns 0 — the payment stays
  * a plain receivable credit, exactly as before (never a 1:1 guess).
  */
-export function computeNewOverpaymentBase(db: DatabaseSync, bookingId: number, extraBaseAmount: number): number {
-  const fin = getBookingFinancialSummary(db, bookingId);
+export async function computeNewOverpaymentBase(db: Db, bookingId: number, extraBaseAmount: number): Promise<number> {
+  const fin = await getBookingFinancialSummary(db, bookingId);
   const pid = (
-    db.prepare('SELECT property_id FROM bookings WHERE id = ?').get(bookingId) as { property_id: number } | undefined
+    await db.prepare('SELECT property_id FROM bookings WHERE id = ?').get(bookingId) as { property_id: number } | undefined
   )?.property_id;
   if (!pid) return 0;
-  const totalConv = sumInBaseCurrency(db, pid, [{ amount: fin.totalAmount, currency: fin.currency }]);
+  const totalConv = await sumInBaseCurrency(db, pid, [{ amount: fin.totalAmount, currency: fin.currency }]);
   if (totalConv.unconvertedCurrencies.length > 0) return 0;
   const over = roundMoney(Math.max(fin.netCollectedBase + roundMoney(extraBaseAmount) - roundMoney(totalConv.total), 0));
   return roundMoney(Math.min(over, roundMoney(extraBaseAmount)));
@@ -4476,8 +4483,8 @@ export function computeNewOverpaymentBase(db: DatabaseSync, bookingId: number, e
  * booking card can say "طلبات بوفيه: X — متبقي Y" and link to the
  * buffet card, while the buffet card itself stays buffet-only.
  */
-export function getBookingBuffetSummary(db: DatabaseSync, bookingId: number) {
-  const orders = db
+export async function getBookingBuffetSummary(db: Db, bookingId: number) {
+  const orders = await db
     .prepare(
       `SELECT po.id, po.total_amount,
          COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id
@@ -4496,8 +4503,8 @@ export function getBookingBuffetSummary(db: DatabaseSync, bookingId: number) {
   };
 }
 
-export function getBookingServicesSummary(db: DatabaseSync, bookingId: number) {
-  const rows = db
+export async function getBookingServicesSummary(db: Db, bookingId: number) {
+  const rows = await db
     .prepare(
       `SELECT charge_type, description, quantity, unit_price, total_amount, charge_date, status
        FROM folio_charges
@@ -4576,8 +4583,8 @@ export type BookingStayPatch = Partial<StayInput> & { id?: number };
  * stay_history row. A reason is required when dates, room or price change.
  * Callers must run this inside a transaction (the route does).
  */
-export function updateBooking(
-  db: DatabaseSync,
+export async function updateBooking(
+  db: Db,
   params: {
     propertyId: number;
     bookingId: number;
@@ -4609,7 +4616,7 @@ export function updateBooking(
   }
 ) {
   const pid = params.propertyId;
-  const booking = db
+  const booking = await db
     .prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?')
     .get(params.bookingId, pid) as
     | {
@@ -4646,7 +4653,7 @@ export function updateBooking(
   // so changing currency after payments exist is approximate by design.
   const currencyChanged = currency !== booking.currency;
 
-  const existingStays = db
+  const existingStays = await db
     .prepare(
       `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
        WHERE s.booking_id = ? ORDER BY s.id ASC`
@@ -4670,8 +4677,8 @@ export function updateBooking(
           (entry.checkOutDate && entry.checkOutDate !== old.check_out_date) ||
           (entry.nightlyRateOverride !== undefined && entry.nightlyRateOverride !== old.nightly_rate) ||
           (entry.ratePlanId !== undefined && entry.ratePlanId !== old.rate_plan_id) ||
-          (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
-          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1)) ||
+          (hdBefore !== undefined && hdBefore !== Boolean(old.half_day_before)) ||
+          (hdAfter !== undefined && hdAfter !== Boolean(old.half_day_after)) ||
           // An explicit half-day amount is a price change.
           entry.halfDayAmount !== undefined ||
           entry.halfDayBeforeAmount !== undefined ||
@@ -4699,7 +4706,7 @@ export function updateBooking(
 
   // --- Validation. ---
   if (params.currency) {
-    const active = getActiveCurrencies(db, pid);
+    const active = await getActiveCurrencies(db, pid);
     if (!active.includes(currency)) {
       throw new ReservationError('INVALID_CURRENCY', `العملة ${currency} غير مدعومة`, 400);
     }
@@ -4726,7 +4733,7 @@ export function updateBooking(
     throw new ReservationError('INVALID_DEPOSIT', 'قيمة العربون لا يمكن أن تكون سالبة', 400);
   }
 
-  const auditAr = (
+  const auditAr = async (
     action: string,
     entityType: string,
     entityId: number,
@@ -4735,7 +4742,7 @@ export function updateBooking(
     before?: unknown,
     after?: unknown
   ) => {
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: params.user.id,
       username: params.user.username,
@@ -4749,8 +4756,8 @@ export function updateBooking(
       after
     });
   };
-  const stayHistoryAr = (stayId: number, details: string, oldData?: unknown, newData?: unknown) => {
-    db.prepare(
+  const stayHistoryAr = async (stayId: number, details: string, oldData?: unknown, newData?: unknown) => {
+    await db.prepare(
       `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, old_data_json, new_data_json, performed_by)
        VALUES (?, ?, ?, 'MODIFIED', ?, ?, ?, ?)`
     ).run(
@@ -4786,10 +4793,10 @@ export function updateBooking(
       guestCols.push(['vip_level', g.vipLevel]);
     }
     if (guestCols.length > 0) {
-      db.prepare(
-        `UPDATE guests SET ${guestCols.map(([c]) => `${c} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`
-      ).run(...guestCols.map(([, v]) => v), booking.primary_guest_id);
-      auditAr(
+      await db.prepare(
+        `UPDATE guests SET ${guestCols.map(([c]) => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`
+      ).run(...guestCols.map(([, v]) => v), nowSql(), booking.primary_guest_id);
+      await auditAr(
         'GUEST_UPDATED',
         'BOOKING',
         params.bookingId,
@@ -4801,14 +4808,14 @@ export function updateBooking(
 
   // --- Booking-level fields, with an Arabic audit line per change. ---
   const bookingSets: string[] = [];
-  const bookingVals: Array<string | number | null> = [];
-  const setField = (col: string, val: string | number | null) => {
+  const bookingVals: Array<string | number | boolean | null> = [];
+  const setField = (col: string, val: string | number | boolean | null) => {
     bookingSets.push(`${col} = ?`);
     bookingVals.push(val);
   };
   if (params.currency && params.currency.toUpperCase() !== booking.currency) {
     setField('currency', currency);
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4831,7 +4838,7 @@ export function updateBooking(
     const dt = params.discountType ?? booking.discount_type;
     const dv = params.discountValue ?? booking.discount_value;
     const desc = dt === 'PERCENT' ? `خصم ${dv}%` : dt === 'FIXED' ? `خصم ${dv} ${currency}` : 'بدون خصم';
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4843,7 +4850,7 @@ export function updateBooking(
   }
   if (params.depositExpected !== undefined && roundMoney(params.depositExpected) !== roundMoney(booking.deposit_expected)) {
     setField('deposit_expected', roundMoney(params.depositExpected));
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4853,9 +4860,9 @@ export function updateBooking(
       { depositExpected: roundMoney(params.depositExpected) }
     );
   }
-  if (params.taxExempt !== undefined && (params.taxExempt ? 1 : 0) !== booking.tax_exempt) {
-    setField('tax_exempt', params.taxExempt ? 1 : 0);
-    auditAr(
+  if (params.taxExempt !== undefined && (params.taxExempt ? true : false) !== Boolean(booking.tax_exempt)) {
+    setField('tax_exempt', params.taxExempt ? true : false);
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4865,7 +4872,7 @@ export function updateBooking(
   }
   if (params.notes !== undefined && params.notes !== booking.notes) {
     setField('notes', params.notes);
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4878,11 +4885,11 @@ export function updateBooking(
   if (params.bookingSourceId !== undefined && params.bookingSourceId !== booking.booking_source_id) {
     setField('booking_source_id', params.bookingSourceId);
     const src = params.bookingSourceId
-      ? (db.prepare('SELECT name_ar FROM booking_sources WHERE id = ?').get(params.bookingSourceId) as
+      ? (await db.prepare('SELECT name_ar FROM booking_sources WHERE id = ?').get(params.bookingSourceId) as
           | { name_ar: string }
           | undefined)
       : undefined;
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4895,11 +4902,11 @@ export function updateBooking(
   if (params.corporateAccountId !== undefined && params.corporateAccountId !== booking.corporate_account_id) {
     setField('corporate_account_id', params.corporateAccountId);
     const corp = params.corporateAccountId
-      ? (db.prepare('SELECT name FROM corporate_accounts WHERE id = ?').get(params.corporateAccountId) as
+      ? (await db.prepare('SELECT name FROM corporate_accounts WHERE id = ?').get(params.corporateAccountId) as
           | { name: string }
           | undefined)
       : undefined;
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4912,11 +4919,11 @@ export function updateBooking(
   if (params.bookingGroupId !== undefined && params.bookingGroupId !== booking.booking_group_id) {
     setField('booking_group_id', params.bookingGroupId);
     const grp = params.bookingGroupId
-      ? (db.prepare('SELECT group_name FROM booking_groups WHERE id = ?').get(params.bookingGroupId) as
+      ? (await db.prepare('SELECT group_name FROM booking_groups WHERE id = ?').get(params.bookingGroupId) as
           | { group_name: string }
           | undefined)
       : undefined;
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4929,11 +4936,11 @@ export function updateBooking(
   if (params.ratePlanId !== undefined && params.ratePlanId !== booking.rate_plan_id) {
     setField('rate_plan_id', params.ratePlanId);
     const rp = params.ratePlanId
-      ? (db.prepare('SELECT name_ar FROM rate_plans WHERE id = ?').get(params.ratePlanId) as
+      ? (await db.prepare('SELECT name_ar FROM rate_plans WHERE id = ?').get(params.ratePlanId) as
           | { name_ar: string }
           | undefined)
       : undefined;
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4945,7 +4952,7 @@ export function updateBooking(
   }
   if (params.halfDayMode && params.halfDayMode !== booking.half_day_mode) {
     setField('half_day_mode', params.halfDayMode);
-    auditAr(
+    await auditAr(
       'BOOKING_UPDATED',
       'BOOKING',
       params.bookingId,
@@ -4960,7 +4967,7 @@ export function updateBooking(
     const schedule = normalizePaymentSchedule(params.paymentSchedule);
     if (schedule !== booking.payment_schedule) {
       setField('payment_schedule', schedule);
-      auditAr(
+      await auditAr(
         'BOOKING_UPDATED',
         'BOOKING',
         params.bookingId,
@@ -4975,7 +4982,7 @@ export function updateBooking(
     const interval = clampReminderInterval(params.reminderIntervalDays);
     if (interval !== Number(booking.reminder_interval_days ?? 1)) {
       setField('reminder_interval_days', interval);
-      auditAr(
+      await auditAr(
         'BOOKING_UPDATED',
         'BOOKING',
         params.bookingId,
@@ -4987,12 +4994,12 @@ export function updateBooking(
     }
   }
   if (params.payLater !== undefined) {
-    const payLater = params.payLater ? 1 : 0;
+    const payLater = params.payLater ? true : false;
     const note = params.payLater && params.payLaterNote ? params.payLaterNote.trim() : '';
-    if (payLater !== Number(booking.pay_later ?? 0) || note !== String(booking.pay_later_note ?? '')) {
+    if (payLater !== Boolean(booking.pay_later ?? false) || note !== String(booking.pay_later_note ?? '')) {
       setField('pay_later', payLater);
       setField('pay_later_note', note);
-      auditAr(
+      await auditAr(
         'BOOKING_UPDATED',
         'BOOKING',
         params.bookingId,
@@ -5004,8 +5011,9 @@ export function updateBooking(
     }
   }
   if (bookingSets.length > 0) {
-    db.prepare(`UPDATE bookings SET ${bookingSets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(
+    await db.prepare(`UPDATE bookings SET ${bookingSets.join(', ')}, updated_at = ? WHERE id = ?`).run(
       ...bookingVals,
+      nowSql(),
       params.bookingId
     );
   }
@@ -5035,7 +5043,7 @@ export function updateBooking(
         // are never repriced here.
         const taxChanged =
           params.taxExempt !== undefined &&
-          (params.taxExempt ? 1 : 0) !== booking.tax_exempt &&
+          (params.taxExempt ? true : false) !== Boolean(booking.tax_exempt) &&
           (old.status === 'CONFIRMED' || old.status === 'CHECKED_IN');
         const hasChange =
           (entry.roomId !== undefined && entry.roomId !== old.room_id) ||
@@ -5045,8 +5053,8 @@ export function updateBooking(
           (entry.ratePlanId !== undefined && entry.ratePlanId !== old.rate_plan_id) ||
           (entry.adults !== undefined && entry.adults !== old.adults) ||
           (entry.children !== undefined && entry.children !== old.children) ||
-          (hdBefore !== undefined && hdBefore !== (old.half_day_before === 1)) ||
-          (hdAfter !== undefined && hdAfter !== (old.half_day_after === 1)) ||
+          (hdBefore !== undefined && hdBefore !== Boolean(old.half_day_before)) ||
+          (hdAfter !== undefined && hdAfter !== Boolean(old.half_day_after)) ||
           // An explicit half-day amount is a price change (the gate
           // strips below-default amounts for non-admins; a raise or an
           // equal amount flows through here).
@@ -5059,7 +5067,7 @@ export function updateBooking(
           currencyChanged;
         if (!hasChange) continue;
 
-        const res = updateStayCore(db, {
+        const res = await updateStayCore(db, {
           propertyId: pid,
           stayId: entry.id,
           newRoomId: entry.roomId,
@@ -5093,7 +5101,7 @@ export function updateBooking(
         if (res.pricing.nightlyRate !== old.nightly_rate) {
           messages.push(`تم تعديل سعر الليلة من ${old.nightly_rate} إلى ${res.pricing.nightlyRate} ${currency}`);
         }
-        if (res.targetHdBefore !== (old.half_day_before === 1) || res.targetHdAfter !== (old.half_day_after === 1)) {
+        if (res.targetHdBefore !== Boolean(old.half_day_before) || res.targetHdAfter !== Boolean(old.half_day_after)) {
           const mode: HalfDayMode =
             res.targetHdBefore && res.targetHdAfter ? 'BOTH' : res.targetHdBefore ? 'BEFORE' : res.targetHdAfter ? 'AFTER' : 'NONE';
           messages.push(`تم تغيير نصف اليوم إلى: ${halfDayModeLabel(mode)}`);
@@ -5102,13 +5110,13 @@ export function updateBooking(
           messages.push(`تم تعديل عدد النزلاء إلى ${res.targetAdults} بالغ و ${res.targetChildren} طفل`);
         }
         for (const msg of messages) {
-          auditAr('STAY_MODIFIED', 'STAY', entry.id, old.stay_number, msg, {
+          await auditAr('STAY_MODIFIED', 'STAY', entry.id, old.stay_number, msg, {
             room: old.room_number,
             in: old.check_in_date,
             out: old.check_out_date,
             nightlyRate: old.nightly_rate
           });
-          stayHistoryAr(entry.id, msg, {
+          await stayHistoryAr(entry.id, msg, {
             roomId: old.room_id,
             checkInDate: old.check_in_date,
             checkOutDate: old.check_out_date,
@@ -5124,14 +5132,14 @@ export function updateBooking(
           booking.suite_id &&
           (res.targetIn !== old.check_in_date || res.targetOut !== old.check_out_date)
         ) {
-          const siblings = db
+          const siblings = await db
             .prepare(
               `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
                WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
             )
             .all(params.bookingId, booking.suite_id, entry.id) as Array<StayRow & { room_number: string }>;
           for (const sib of siblings) {
-            const sibRes = updateStayCore(db, {
+            const sibRes = await updateStayCore(db, {
               propertyId: pid,
               stayId: sib.id,
               newCheckInDate: res.targetIn,
@@ -5144,12 +5152,12 @@ export function updateBooking(
               forceReprice: currencyChanged
             });
             const sibMsg = `تم تعديل تواريخ إقامة السويت الكامل (غرفة ${sib.room_number}) من ${sib.check_in_date} → ${sib.check_out_date} إلى ${sibRes.targetIn} → ${sibRes.targetOut}`;
-            auditAr('STAY_MODIFIED', 'STAY', sib.id, sib.stay_number, sibMsg, {
+            await auditAr('STAY_MODIFIED', 'STAY', sib.id, sib.stay_number, sibMsg, {
               room: sib.room_number,
               in: sib.check_in_date,
               out: sib.check_out_date
             });
-            stayHistoryAr(sib.id, sibMsg, { checkInDate: sib.check_in_date, checkOutDate: sib.check_out_date });
+            await stayHistoryAr(sib.id, sibMsg, { checkInDate: sib.check_in_date, checkOutDate: sib.check_out_date });
           }
         }
       } else {
@@ -5167,11 +5175,11 @@ export function updateBooking(
         const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? false;
         const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? false;
         validateDateRange(entry.checkInDate, entry.checkOutDate);
-        checkRoomOverlap(db, pid, entry.roomId, entry.checkInDate, entry.checkOutDate, undefined, hdBefore, hdAfter);
-        const room = db
+        await checkRoomOverlap(db, pid, entry.roomId, entry.checkInDate, entry.checkOutDate, undefined, hdBefore, hdAfter);
+        const room = await db
           .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
           .get(entry.roomId) as { id: number; room_type_id: number; room_number: string; status: string };
-        const pricing = calculateStayPricing(
+        const pricing = await calculateStayPricing(
           db,
           pid,
           entry.roomId,
@@ -5179,7 +5187,7 @@ export function updateBooking(
           entry.checkInDate,
           entry.checkOutDate,
           entry.nightlyRateOverride,
-          Boolean(params.taxExempt ?? booking.tax_exempt === 1),
+          Boolean(params.taxExempt ?? booking.tax_exempt),
           params.fxRate ?? 1
         );
         // Explicit half-day amounts (reference edit model) win over the
@@ -5187,7 +5195,7 @@ export function updateBooking(
         // rate, exactly like createBooking.
         const stayHalfDayAmount = resolveExplicitHalfDayAmount({
           nightlyRate: pricing.nightlyRate,
-          percent: getHalfDayPercent(db, pid),
+          percent: await getHalfDayPercent(db, pid),
           before: hdBefore,
           after: hdAfter,
           halfDayAmount: entry.halfDayAmount,
@@ -5203,24 +5211,24 @@ export function updateBooking(
         const newStayMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = entry.collectionMode
           || (newStayChannelId ? ((booking as { collection_mode?: string }).collection_mode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' || 'CHANNEL_COLLECTED') : 'PROPERTY_COLLECTED');
         const newStayIsChannel = Boolean(newStayChannelId) && newStayMode === 'CHANNEL_COLLECTED' && !entry.extensionOfStayId;
-        const newStayChannel = newStayChannelId ? getChannelById(db, pid, newStayChannelId) : undefined;
+        const newStayChannel = newStayChannelId ? await getChannelById(db, pid, newStayChannelId) : undefined;
         const newStayMoney = newStayIsChannel && newStayChannel
           ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, newStayChannel.commission_rate)
           : { gross: 0, commission: 0, net: 0 };
         // Frozen standard rate (migration 042): same rule as createBooking
         // (channel rate for a channel stay, direct standard otherwise —
         // never the explicit override).
-        const newStayBaseRate = computeStandardNightlyRate(db, pid, {
+        const newStayBaseRate = await computeStandardNightlyRate(db, pid, {
           roomId: entry.roomId,
           ratePlanId: entry.ratePlanId ?? params.ratePlanId ?? booking.rate_plan_id,
           checkInDate: entry.checkInDate,
           checkOutDate: entry.checkOutDate,
-          taxExempt: Boolean(params.taxExempt ?? booking.tax_exempt === 1),
+          taxExempt: Boolean(params.taxExempt ?? booking.tax_exempt),
           fxRate: params.fxRate ?? 1,
           channelId: newStayIsChannel && newStayChannel ? newStayChannel.id : null,
           roomTypeId: room.room_type_id
         });
-        const stayRes = db
+        const stayRes = await db
           .prepare(
             `INSERT INTO stays (
               property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
@@ -5249,8 +5257,8 @@ export function updateBooking(
             pricing.serviceCharge,
             pricing.cityTaxAmount ?? 0,
             pricing.totalRoomAmount,
-            hdBefore ? 1 : 0,
-            hdAfter ? 1 : 0,
+            hdBefore ? true : false,
+            hdAfter ? true : false,
             stayHalfDayAmount,
             entry.notes || '',
             newStayMode,
@@ -5262,18 +5270,18 @@ export function updateBooking(
           );
         const newStayId = Number(stayRes.lastInsertRowid);
         const assignedGuests = entry.guestIds && entry.guestIds.length > 0 ? entry.guestIds : [booking.primary_guest_id];
-        assignedGuests.forEach((gid, gIdx) => {
-          db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?)').run(
+        for (const [gIdx, gid] of assignedGuests.entries()) {
+          await db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(
             newStayId,
             gid,
-            gIdx === 0 ? 1 : 0
+            gIdx === 0
           );
-        });
+        }
         if (room.status === 'AVAILABLE' && entry.checkInDate <= formatDateISO()) {
-          db.prepare("UPDATE rooms SET status = 'RESERVED' WHERE id = ?").run(room.id);
+          await db.prepare("UPDATE rooms SET status = 'RESERVED' WHERE id = ?").run(room.id);
         }
         const msg = `تم إضافة مرافق جديد إلى الحجز (غرفة ${room.room_number})`;
-        db.prepare(
+        await db.prepare(
           `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, new_data_json, performed_by)
            VALUES (?, ?, ?, 'CREATED', ?, ?, ?)`
         ).run(
@@ -5284,10 +5292,10 @@ export function updateBooking(
           JSON.stringify({ roomId: entry.roomId, checkInDate: entry.checkInDate, checkOutDate: entry.checkOutDate, total: pricing.totalRoomAmount }),
           params.user.id
         );
-        auditAr('STAY_CREATED', 'STAY', newStayId, stayNumber, msg);
+        await auditAr('STAY_CREATED', 'STAY', newStayId, stayNumber, msg);
         addedStayIds.add(newStayId);
         existingStays.push({
-          ...(db.prepare('SELECT * FROM stays WHERE id = ?').get(newStayId) as StayRow),
+          ...(await db.prepare('SELECT * FROM stays WHERE id = ?').get(newStayId) as StayRow),
           room_number: room.room_number
         });
       }
@@ -5312,7 +5320,7 @@ export function updateBooking(
         // for this stay — a second row here would log the same action twice.
         // A channel-collected stay removed by edit needs the commission
         // treatment too (passed by the caller; cancelStay refuses without it).
-        cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز', undefined, params.commissionTreatment, params.commissionAmount);
+        await cancelStay(db, pid, old.id, params.user, params.reason || 'تم حذف الإقامة من الحجز', undefined, params.commissionTreatment, params.commissionAmount);
       }
     }
   }
@@ -5323,35 +5331,35 @@ export function updateBooking(
   // across the child stays — never priced per room. (updateStayCore prices
   // per stay; for a suite that would drift by cents from the suite total.)
   if (booking.suite_mode === 'WHOLE' && booking.suite_id) {
-    const liveStays = db
+    const liveStays = await db
       .prepare(
         `SELECT id, room_id, check_in_date, check_out_date FROM stays
          WHERE booking_id = ? AND suite_id = ? AND status = 'CONFIRMED' ORDER BY id ASC`
       )
       .all(params.bookingId, booking.suite_id) as Array<{ id: number; room_id: number; check_in_date: string; check_out_date: string }>;
     if (liveStays.length > 0) {
-      const suitePricing = calculateWholeSuitePricing(
+      const suitePricing = await calculateWholeSuitePricing(
         db,
         pid,
         booking.suite_id,
         liveStays[0].check_in_date,
         liveStays[0].check_out_date,
-        Boolean(params.taxExempt ?? booking.tax_exempt === 1),
+        Boolean(params.taxExempt ?? booking.tax_exempt),
         params.fxRate ?? 1
       );
       for (const ls of liveStays) {
         const per = suitePricing.perRoom.find((p) => p.roomId === ls.room_id);
         if (!per) continue;
-        db.prepare(
+        await db.prepare(
           `UPDATE stays SET nightly_rate = ?, subtotal_room = ?, tax_amount = ?,
-           service_charge_amount = ?, total_room_amount = ?, updated_at = datetime('now') WHERE id = ?`
-        ).run(per.nightlyRate, per.subtotalRoom, per.taxAmount, per.serviceChargeAmount, per.totalRoomAmount, ls.id);
+           service_charge_amount = ?, total_room_amount = ?, updated_at = ? WHERE id = ?`
+        ).run(per.nightlyRate, per.subtotalRoom, per.taxAmount, per.serviceChargeAmount, per.totalRoomAmount, nowSql(), ls.id);
       }
     }
   }
 
   // Deposit must fit the recomputed total after all stay changes.
-  const financials = getBookingFinancialSummary(db, params.bookingId);
+  const financials = await getBookingFinancialSummary(db, params.bookingId);
   const depositExpected = params.depositExpected !== undefined ? roundMoney(params.depositExpected) : roundMoney(booking.deposit_expected);
   if (depositExpected > financials.totalAmount + 0.01) {
     throw new ReservationError(
@@ -5361,12 +5369,12 @@ export function updateBooking(
     );
   }
 
-  syncBookingStatus(db, params.bookingId);
+  await syncBookingStatus(db, params.bookingId);
   broadcastEvent(pid, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number });
   return {
     bookingId: params.bookingId,
-    financials: getBookingFinancialSummary(db, params.bookingId),
-    services: getBookingServicesSummary(db, params.bookingId)
+    financials: await getBookingFinancialSummary(db, params.bookingId),
+    services: await getBookingServicesSummary(db, params.bookingId)
   };
 }
 
@@ -5377,8 +5385,8 @@ export function updateBooking(
  * saving. Availability is checked the same way (effective ranges), so a
  * conflicting room/date shows up in the preview as an error.
  */
-export function previewBookingEdit(
-  db: DatabaseSync,
+export async function previewBookingEdit(
+  db: Db,
   params: {
     propertyId: number;
     bookingId: number;
@@ -5395,7 +5403,7 @@ export function previewBookingEdit(
   }
 ) {
   const pid = params.propertyId;
-  const booking = db
+  const booking = await db
     .prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?')
     .get(params.bookingId, pid) as
     | {
@@ -5412,7 +5420,7 @@ export function previewBookingEdit(
     | undefined;
   if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
 
-  const oldFinancials = getBookingFinancialSummary(db, params.bookingId);
+  const oldFinancials = await getBookingFinancialSummary(db, params.bookingId);
   const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
   // A currency change re-prices stays from base rates at the new rate;
   // the stored nightly rates are in the old currency (see forceReprice
@@ -5420,10 +5428,10 @@ export function previewBookingEdit(
   const currencyChanged = currency !== booking.currency;
   const discountType = params.discountType ?? (booking.discount_type as 'NONE' | 'PERCENT' | 'FIXED');
   const discountValue = params.discountValue ?? booking.discount_value;
-  const taxExempt = params.taxExempt ?? booking.tax_exempt === 1;
+  const taxExempt = params.taxExempt ?? Boolean(booking.tax_exempt);
   const modeFlags = params.halfDayMode ? halfDayFlagsFromMode(params.halfDayMode) : null;
 
-  const existingStays = db
+  const existingStays = await db
     .prepare('SELECT * FROM stays WHERE booking_id = ? ORDER BY id ASC')
     .all(params.bookingId) as StayRow[];
   const staysById = new Map(existingStays.map((s) => [s.id, s]));
@@ -5441,8 +5449,8 @@ export function previewBookingEdit(
       adults: s.adults,
       children: s.children,
       nightlyRateOverride: s.nightly_rate,
-      halfDayBefore: s.half_day_before === 1,
-      halfDayAfter: s.half_day_after === 1
+      halfDayBefore: Boolean(s.half_day_before),
+      halfDayAfter: Boolean(s.half_day_after)
     }));
 
   // Whole-suite booking: a date change moves the ENTIRE suite, so the
@@ -5498,7 +5506,7 @@ export function previewBookingEdit(
   // All suite stays share dates after the propagation above.
   const previewSuitePricing =
     previewSuiteId && (booking as { suite_mode?: string }).suite_mode === 'WHOLE' && targetEntries.length > 0
-      ? calculateWholeSuitePricing(
+      ? await calculateWholeSuitePricing(
           db,
           pid,
           previewSuiteId,
@@ -5518,11 +5526,11 @@ export function previewBookingEdit(
     if (!roomId || !checkIn || !checkOut) {
       throw new ReservationError('STAYS_REQUIRED', 'الغرفة وتاريخ الوصول والمغادرة مطلوبة لكل إقامة', 400);
     }
-    const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? (old ? old.half_day_before === 1 : false);
-    const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? (old ? old.half_day_after === 1 : false);
+    const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? (old ? Boolean(old.half_day_before) : false);
+    const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? (old ? Boolean(old.half_day_after) : false);
     validateDateRange(checkIn, checkOut);
-    checkRoomOverlap(db, pid, roomId, checkIn, checkOut, entry.id, hdBefore, hdAfter);
-    const room = db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(roomId) as
+    await checkRoomOverlap(db, pid, roomId, checkIn, checkOut, entry.id, hdBefore, hdAfter);
+    const room = await db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(roomId) as
       | { room_number: string }
       | undefined;
     if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
@@ -5543,7 +5551,7 @@ export function previewBookingEdit(
         // keeps the stored nightly rate; a changed room reprices from the
         // room type / rate plan. On a currency change the stored rate is
         // in the old currency, so it is NOT reused (see forceReprice).
-        calculateStayPricing(
+        await calculateStayPricing(
           db,
           pid,
           roomId,
@@ -5564,10 +5572,10 @@ export function previewBookingEdit(
     // like the save; whole-suite children keep the derived amount (the
     // suite reconciliation below overwrites it, same as the save).
     const hdAmount = suitePerRoom
-      ? halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount)
+      ? halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, pid), hdCount)
       : resolveExplicitHalfDayAmount({
           nightlyRate: pricing.nightlyRate,
-          percent: getHalfDayPercent(db, pid),
+          percent: await getHalfDayPercent(db, pid),
           before: hdBefore,
           after: hdAfter,
           halfDayAmount: entry.halfDayAmount,
@@ -5587,7 +5595,7 @@ export function previewBookingEdit(
     const baseNightlyRate =
       old && (old as unknown as { base_nightly_rate?: number | null }).base_nightly_rate != null
         ? Number((old as unknown as { base_nightly_rate: number }).base_nightly_rate)
-        : computeStandardNightlyRate(db, pid, {
+        : await computeStandardNightlyRate(db, pid, {
             roomId,
             ratePlanId: entry.ratePlanId !== undefined ? entry.ratePlanId : (params.ratePlanId ?? booking.rate_plan_id ?? old?.rate_plan_id ?? null),
             checkInDate: checkIn,
@@ -5605,7 +5613,7 @@ export function previewBookingEdit(
     // even when the nightly rate itself does not move. A derived
     // half-day at a cut rate is NOT a separate cut — it is the rate
     // cut's own effect (hdAmount == default at the target nightly).
-    const defaultHdAmount = halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, pid), hdCount);
+    const defaultHdAmount = halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, pid), hdCount);
     const halfDayCut = old !== undefined && roundMoney(hdAmount) < roundMoney(defaultHdAmount) - 0.01;
     const requiresApproval =
       old !== undefined &&
@@ -5655,7 +5663,7 @@ export function previewBookingEdit(
     });
     const fixed = suiteHalfDayAmounts(
       previewSuitePricing.suiteRate,
-      getHalfDayPercent(db, pid),
+      await getHalfDayPercent(db, pid),
       previewHdBefores,
       previewHdAfters,
       splitRates
@@ -5694,7 +5702,7 @@ export function previewBookingEdit(
     const existingIds = stayPreviews.filter((sp) => sp.stayId !== undefined).map((sp) => sp.stayId as number);
     if (existingIds.length > 0) {
       const placeholders = existingIds.map(() => '?').join(',');
-      const rows = db
+      const rows = await db
         .prepare(
           `SELECT stay_id, COALESCE(SUM(received), 0) AS received
            FROM channel_settlement_lines WHERE stay_id IN (${placeholders}) GROUP BY stay_id`
@@ -5706,7 +5714,7 @@ export function previewBookingEdit(
   const previewBookingChannelId = (booking as { channel_id?: number | null }).channel_id ?? null;
   const previewBookingCollectionMode = (booking as { collection_mode?: string }).collection_mode ?? 'PROPERTY_COLLECTED';
   const dailySchedule = buildDailySchedule({
-    stays: stayPreviews.map((sp, i) => {
+    stays: await Promise.all(stayPreviews.map(async (sp, i) => {
       const entry = targetEntries[i];
       const old = entry.id ? staysById.get(entry.id) : undefined;
       const oldMode = old ? (old as unknown as { collection_mode?: string }).collection_mode : undefined;
@@ -5717,7 +5725,7 @@ export function previewBookingEdit(
         oldCommission !== undefined && oldCommission !== null
           ? Number(oldCommission)
           : channelId
-            ? Number(getChannelById(db, pid, channelId)?.commission_rate || 0)
+            ? Number((await getChannelById(db, pid, channelId))?.commission_rate || 0)
             : 0;
       return {
         stayId: entry.id ?? -(i + 1),
@@ -5733,7 +5741,7 @@ export function previewBookingEdit(
         channelId,
         channelCommissionRate
       };
-    }),
+    })),
     paymentSchedule: normalizePaymentSchedule((booking as { payment_schedule?: string }).payment_schedule),
     discountAmount,
     discountBase,

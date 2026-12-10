@@ -408,7 +408,7 @@ async function cropMrzBandInner(input: Buffer): Promise<Buffer> {
   const h = meta.height || 0;
   if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read image dimensions');
   const bandTop = Math.floor(h * 0.65);
-  return sharp(input)
+  return await sharp(input)
     .rotate()
     .extract({ left: 0, top: bandTop, width: w, height: h - bandTop })
     .resize({ width: 2200, withoutEnlargement: true, kernel: 'lanczos3' })
@@ -445,7 +445,7 @@ export async function cropIdStripBand(input: Buffer): Promise<Buffer> {
     // background into extra components that merge into the digit row
     // (17 comps instead of 14 on card2). The DOB-box reader stretches
     // contrast internally, where it is needed.
-    return sharp(input)
+    return await sharp(input)
       .rotate()
       .extract({ left: 0, top: bandTop, width: w, height: h - bandTop })
       .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })

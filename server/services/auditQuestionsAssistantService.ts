@@ -48,7 +48,7 @@
  * unchanged — this service never matches «تدقيق ليلي».
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import {
   propertyTimezone,
@@ -57,6 +57,7 @@ import {
 } from './collectionService.ts';
 import { pendingOperationLabel } from './pendingAgingService.ts';
 import { addDaysISO } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -426,8 +427,8 @@ function numOrNull(v: unknown): number | null {
 }
 
 /** Payroll run id -> period month, for the salary-safe payroll label. */
-function payrollPeriods(db: DatabaseSync, propertyId: number): Map<number, string> {
-  const rows = db
+async function payrollPeriods(db: Db, propertyId: number): Promise<Map<number, string>> {
+  const rows = await db
     .prepare('SELECT id, period_month FROM payroll_runs WHERE property_id = ?')
     .all(propertyId) as Array<{ id: number; period_month: string }>;
   return new Map(rows.map((r) => [r.id, r.period_month]));
@@ -458,12 +459,12 @@ function toAuditRow(
   };
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`سجل التدقيق • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`سجل التدقيق • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   section: AuditSection,
   dateLabel: string,
@@ -512,24 +513,24 @@ function rowLine(r: AuditRow): string {
 /** Rows of one property date, newest first — fetched in a 3-day UTC
  * window and filtered in JS on the property date, so the 00:00–02:00
  * EET boundary never misplaces a row. */
-function rowsOnDate(
-  db: DatabaseSync,
+async function rowsOnDate(
+  db: Db,
   propertyId: number,
   targetDate: string,
   whereExtra: string,
   params: Array<string | number>
-): AuditRow[] {
-  const tz = propertyTimezone(db, propertyId);
-  const periods = payrollPeriods(db, propertyId);
-  const rows = db
+): Promise<AuditRow[]> {
+  const tz = await propertyTimezone(db, propertyId);
+  const periods = await payrollPeriods(db, propertyId);
+  const rows = await db
     .prepare(
       `SELECT id, user_id, username, action, entity_type, entity_id, entity_label,
               message_ar, reason, created_at, before_json, after_json
        FROM audit_logs
-       WHERE property_id = ? AND created_at >= datetime(?, '-3 days') ${whereExtra}
+       WHERE property_id = ? AND created_at >= ? ${whereExtra}
        ORDER BY id DESC LIMIT 500`
     )
-    .all(propertyId, targetDate, ...params) as unknown as AuditLogRow[];
+    .all(propertyId, addDaysISO(targetDate, -3), ...params) as unknown as AuditLogRow[];
   return rows
     .filter((r) => utcTimestampToTimezoneDate(r.created_at, tz) === targetDate)
     .map((r) => toAuditRow(r, tz, periods));
@@ -539,19 +540,19 @@ function rowsOnDate(
 /* 1. «مين عمل إيه النهاردة؟» — latest actions of the day             */
 /* ------------------------------------------------------------------ */
 
-export function getAuditTodayAnswer(
-  db: DatabaseSync,
+export async function getAuditTodayAnswer(
+  db: Db,
   user: AuthUser,
   dateOffset = 0
-): AuditAnswer {
+): Promise<AuditAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const targetDate = addDaysISO(today, dateOffset);
   const label = dateLabelFor(dateOffset);
-  const sources = sourcesFor(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich(db, pid, 'today', label, targetDate);
 
-  const rows = rowsOnDate(db, pid, targetDate, '', []);
+  const rows = await rowsOnDate(db, pid, targetDate, '', []);
   if (rows.length === 0) {
     return {
       answer: `${label === 'امبارح' ? 'امبارح' : 'النهاردة'} (${targetDate}) مفيش أي إجراء مسجَّل في سجل التدقيق.`,
@@ -584,24 +585,24 @@ export function getAuditTodayAnswer(
 /* 2. «إيه اللي اتغير في الحجز BK-2026-0001؟» — one booking's history */
 /* ------------------------------------------------------------------ */
 
-export function getAuditBookingHistoryAnswer(
-  db: DatabaseSync,
+export async function getAuditBookingHistoryAnswer(
+  db: Db,
   user: AuthUser,
   bookingNumber?: string,
   roomNumber?: string
-): AuditAnswer {
+): Promise<AuditAnswer> {
   const pid = user.propertyId;
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'booking_history', '', todayInPropertyTimezone(db, pid));
+  const sources = await sourcesFor(db, pid);
+  const common = baseRich(db, pid, 'booking_history', '', await todayInPropertyTimezone(db, pid));
 
   // Resolve the booking: by number, or the latest booking of a room.
   let booking: { id: number; booking_number: string } | undefined;
   if (bookingNumber) {
-    booking = db
+    booking = await db
       .prepare('SELECT id, booking_number FROM bookings WHERE property_id = ? AND booking_number = ?')
       .get(pid, bookingNumber) as { id: number; booking_number: string } | undefined;
   } else if (roomNumber) {
-    booking = db
+    booking = await db
       .prepare(
         `SELECT b.id, b.booking_number FROM bookings b
          JOIN stays s ON s.booking_id = b.id
@@ -629,9 +630,9 @@ export function getAuditBookingHistoryAnswer(
     };
   }
 
-  const tz = propertyTimezone(db, pid);
-  const periods = payrollPeriods(db, pid);
-  const rows = db
+  const tz = await propertyTimezone(db, pid);
+  const periods = await payrollPeriods(db, pid);
+  const rows = await db
     .prepare(
       `SELECT id, user_id, username, action, entity_type, entity_id, entity_label,
               message_ar, reason, created_at, before_json, after_json
@@ -644,7 +645,7 @@ export function getAuditBookingHistoryAnswer(
     .all(pid, booking.booking_number, booking.id, booking.id) as unknown as AuditLogRow[];
 
   // Header: guest + room + dates of the booking, from the live booking.
-  const head = db
+  const head = await db
     .prepare(
       `SELECT g.full_name AS guestName, rm.room_number AS roomNumber, s.check_in_date AS checkIn, s.check_out_date AS checkOut
        FROM bookings b
@@ -695,14 +696,14 @@ export function getAuditBookingHistoryAnswer(
 /* 3. «مين غيّر سعر غرفة 101؟» — who changed a room price, before/after */
 /* ------------------------------------------------------------------ */
 
-export function getAuditPriceChangeAnswer(
-  db: DatabaseSync,
+export async function getAuditPriceChangeAnswer(
+  db: Db,
   user: AuthUser,
   roomNumber?: string
-): AuditAnswer {
+): Promise<AuditAnswer> {
   const pid = user.propertyId;
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'price_change', '', todayInPropertyTimezone(db, pid));
+  const sources = await sourcesFor(db, pid);
+  const common = baseRich(db, pid, 'price_change', '', await todayInPropertyTimezone(db, pid));
 
   if (!roomNumber) {
     return {
@@ -712,18 +713,18 @@ export function getAuditPriceChangeAnswer(
       rich: { ...common, notFound: 'no-room' }
     };
   }
-  const tz = propertyTimezone(db, pid);
-  const rows = db
+  const tz = await propertyTimezone(db, pid);
+  const rows = await db
     .prepare(
       `SELECT id, user_id, username, action, entity_type, entity_id, entity_label,
               message_ar, reason, created_at, before_json, after_json
        FROM audit_logs
        WHERE property_id = ?
          AND action IN ('RATE_CHANGE_REQUESTED', 'RATE_CHANGE_BY_SYSTEM_ADMIN', 'RATE_CHANGE_APPROVED', 'RATE_CHANGE_REJECTED')
-         AND message_ar LIKE '%للغرفة ' || ? || ' %'
+         AND message_ar LIKE ?
        ORDER BY id DESC LIMIT 10`
     )
-    .all(pid, roomNumber) as unknown as AuditLogRow[];
+    .all(pid, `%للغرفة ${roomNumber} %`) as unknown as AuditLogRow[];
 
   const priceRows: AuditPriceRow[] = rows.map((r) => {
     const before = parseJson(r.before_json);
@@ -804,19 +805,19 @@ export function getAuditPriceChangeAnswer(
 /* 4. «مين دخل على النظام امبارح؟» — logins by day, grouped by user  */
 /* ------------------------------------------------------------------ */
 
-export function getAuditLoginsAnswer(
-  db: DatabaseSync,
+export async function getAuditLoginsAnswer(
+  db: Db,
   user: AuthUser,
   dateOffset = 0
-): AuditAnswer {
+): Promise<AuditAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const targetDate = addDaysISO(today, dateOffset);
   const label = dateLabelFor(dateOffset);
-  const sources = sourcesFor(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich(db, pid, 'logins', label, targetDate);
 
-  const rows = rowsOnDate(db, pid, targetDate, `AND action = 'LOGIN' AND entity_type = 'USER'`, []);
+  const rows = await rowsOnDate(db, pid, targetDate, `AND action = 'LOGIN' AND entity_type = 'USER'`, []);
   if (rows.length === 0) {
     return {
       answer: `${label === 'امبارح' ? 'امبارح' : 'النهاردة'} (${targetDate}) محدش دخل على النظام.`,
@@ -855,22 +856,22 @@ export function getAuditLoginsAnswer(
 /* 5. «فيه حد رفض موافقة النهاردة؟» — approval decisions of the day  */
 /* ------------------------------------------------------------------ */
 
-export function getAuditApprovalDecisionsAnswer(
-  db: DatabaseSync,
+export async function getAuditApprovalDecisionsAnswer(
+  db: Db,
   user: AuthUser,
   dateOffset = 0,
   decisionFilter: 'approved' | 'rejected' | 'all' = 'all'
-): AuditAnswer {
+): Promise<AuditAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const targetDate = addDaysISO(today, dateOffset);
   const label = dateLabelFor(dateOffset);
-  const sources = sourcesFor(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich(db, pid, 'approval_decisions', label, targetDate);
   common.decisionFilter = decisionFilter;
 
-  const tz = propertyTimezone(db, pid);
-  const rows = db
+  const tz = await propertyTimezone(db, pid);
+  const rows = await db
     .prepare(
       `SELECT al.id, al.user_id, al.username, al.action, al.entity_type, al.entity_id, al.entity_label,
               al.message_ar, al.reason, al.created_at, al.before_json, al.after_json,
@@ -879,10 +880,10 @@ export function getAuditApprovalDecisionsAnswer(
        LEFT JOIN approval_requests ar ON ar.id = al.entity_id
        WHERE al.property_id = ?
          AND al.action IN ('APPROVAL_APPROVED', 'APPROVAL_REJECTED', 'SELF_APPROVAL_BY_SYSTEM_ADMIN', 'SELF_REJECTION_BY_SYSTEM_ADMIN')
-         AND al.created_at >= datetime(?, '-3 days')
+         AND al.created_at >= ?
        ORDER BY al.id DESC LIMIT 100`
     )
-    .all(pid, targetDate) as unknown as Array<AuditLogRow & { request_number: string | null; operation_type: string | null }>;
+    .all(pid, addDaysISO(targetDate, -3)) as unknown as Array<AuditLogRow & { request_number: string | null; operation_type: string | null }>;
 
   const decisions: AuditDecisionRow[] = rows
     .filter((r) => utcTimestampToTimezoneDate(r.created_at, tz) === targetDate)

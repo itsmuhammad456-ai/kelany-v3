@@ -1,10 +1,11 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import {
   type AuthedRequest,
@@ -13,6 +14,12 @@ import {
   runIdempotent,
   writeArabicAuditLog
 } from '../middleware/auth.ts';
+
+// CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
+// (CONV-PEOPLE); until then the sync implementation cannot await it. This
+// alias types the call in its final async form so call sites need no change
+// at integration — only this alias is deleted then.
+
 import { AccountingError } from '../services/accountingService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import {
@@ -78,8 +85,8 @@ type ExpenseShape = {
   approval_request_id: number | null;
 };
 
-function shapeExpense(db: DatabaseSync, propertyId: number, expenseId: number): ExpenseShape {
-  const row = db
+async function shapeExpense(db: Db, propertyId: number, expenseId: number): Promise<ExpenseShape> {
+  const row = await db
     .prepare(
       `SELECT e.*, ec.name_ar AS category_name_ar,
               cc.name_ar AS container_name, cb.name_ar AS box_name,
@@ -142,8 +149,8 @@ function isValidMonth(s: string): boolean {
 }
 
 /** Shared record-time validation + insert (no money moves here). */
-function insertExpenseRecord(
-  db: DatabaseSync,
+async function insertExpenseRecord(
+  db: Db,
   propertyId: number,
   user: NonNullable<AuthedRequest['user']>,
   input: {
@@ -164,12 +171,12 @@ function insertExpenseRecord(
      * reason below still does. */
     skipReceiptThreshold?: boolean;
   }
-): { expenseId: number; duplicateWarning: boolean } {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<{ expenseId: number; duplicateWarning: boolean }> {
+  const base = await getBaseCurrency(db, propertyId);
   if (!SECTIONS.includes(input.section as (typeof SECTIONS)[number])) {
     throw new AccountingError('INVALID_SECTION', 'قسم المصروف غير صحيح — يجب أن يكون بوفيه أو تشغيل أو ثابت', 400);
   }
-  const category = getCategoryOrThrow(db, propertyId, input.categoryId);
+  const category = await getCategoryOrThrow(db, propertyId, input.categoryId);
   if (category.section !== input.section) {
     throw new AccountingError('CATEGORY_SECTION_MISMATCH', `الفئة ${category.name_ar} لا تنتمي إلى قسم ${input.section}`, 400);
   }
@@ -184,7 +191,7 @@ function insertExpenseRecord(
   if (!payee) {
     throw new AccountingError('PAYEE_REQUIRED', 'اسم المستفيد (الجهة المدفوع لها) مطلوب', 400);
   }
-  const container = getContainerOrThrow(db, propertyId, input.containerId);
+  const container = await getContainerOrThrow(db, propertyId, input.containerId);
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError(
       'CURRENCY_MISMATCH',
@@ -195,7 +202,7 @@ function insertExpenseRecord(
 
   // Per-expense cap for non-manager recorders (setting
   // expense_receptionist_cap; null = OFF / "بدون حد", the default).
-  const receptionistCap = getReceptionistCap(db, propertyId);
+  const receptionistCap = await getReceptionistCap(db, propertyId);
   if (receptionistCap !== null && !canPostDirectly(user) && amount > receptionistCap) {
     throw new AccountingError(
       'EXPENSE_CAP_EXCEEDED',
@@ -210,7 +217,7 @@ function insertExpenseRecord(
   // is ALWAYS required when no receipt is attached, limit or no limit.
   const receiptPath = input.receiptPath ? String(input.receiptPath).trim() : null;
   const noReceiptReason = input.noReceiptReason ? String(input.noReceiptReason).trim() : null;
-  const threshold = getReceiptThreshold(db, propertyId);
+  const threshold = await getReceiptThreshold(db, propertyId);
   if (threshold !== null && amount >= threshold && !receiptPath && !input.skipReceiptThreshold) {
     throw new AccountingError(
       'RECEIPT_REQUIRED',
@@ -226,9 +233,9 @@ function insertExpenseRecord(
     );
   }
 
-  const duplicateWarning = findDuplicate(db, propertyId, input.categoryId, amount, input.date);
-  const voucher = nextVoucherNumber(db, propertyId);
-  const ins = db
+  const duplicateWarning = await findDuplicate(db, propertyId, input.categoryId, amount, input.date);
+  const voucher = await nextVoucherNumber(db, propertyId);
+  const ins = await db
     .prepare(
       `INSERT INTO expenses (
         property_id, voucher_number, section, category_id, amount, currency, container_id,
@@ -258,17 +265,17 @@ function insertExpenseRecord(
 }
 
 /** Create the Approvals Center row for a pending expense. */
-function createExpenseApproval(
-  db: DatabaseSync,
+async function createExpenseApproval(
+  db: Db,
   propertyId: number,
   user: NonNullable<AuthedRequest['user']>,
   expense: ExpenseRow,
   categoryNameAr: string
-): number {
-  const container = getContainerOrThrow(db, propertyId, expense.container_id);
-  const boxId = resolvePortionBoxId(db, propertyId, container, null);
-  const category = getCategoryOrThrow(db, propertyId, expense.category_id);
-  const approval = createApprovalRequest(db, {
+): Promise<number> {
+  const container = await getContainerOrThrow(db, propertyId, expense.container_id);
+  const boxId = await resolvePortionBoxId(db, propertyId, container, null);
+  const category = await getCategoryOrThrow(db, propertyId, expense.category_id);
+  const approval = await createApprovalRequest(db, {
     propertyId,
     operationType: 'EXPENSE_PAYMENT',
     entityType: 'EXPENSE',
@@ -286,12 +293,12 @@ function createExpenseApproval(
     },
     requestedBy: user.id
   });
-  db.prepare('UPDATE expenses SET approval_request_id = ? WHERE id = ?').run(approval.id, expense.id);
+  await db.prepare('UPDATE expenses SET approval_request_id = ? WHERE id = ?').run(approval.id, expense.id);
   return approval.id;
 }
 
 // ===== LIST / DETAIL =====
-expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const section = req.query.section ? String(req.query.section) : '';
@@ -332,21 +339,21 @@ expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), 
     params.push(to);
   }
   if (q) {
-    where.push('(e.voucher_number LIKE ? OR e.payee LIKE ? OR e.notes LIKE ?)');
+    where.push('(lower(e.voucher_number) LIKE lower(?) OR lower(e.payee) LIKE lower(?) OR lower(e.notes) LIKE lower(?))');
     params.push(`%${q}%`, `%${q}%`, `%${q}%`);
   }
   const whereSql = where.join(' AND ');
-  const totalRow = db.prepare(`SELECT COUNT(*) AS n FROM expenses e WHERE ${whereSql}`).get(...params) as { n: number };
-  const rows = db
+  const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM expenses e WHERE ${whereSql}`).get(...params) as { n: number };
+  const rows = await db
     .prepare(
       `SELECT e.id FROM expenses e WHERE ${whereSql} ORDER BY e.created_at DESC, e.id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, pageSize, offset) as Array<{ id: number }>;
-  const expenses = rows.map((r) => shapeExpense(db, pid, r.id));
+  const expenses = await Promise.all(rows.map(async (r) => await shapeExpense(db, pid, r.id)));
   res.json({ expenses, total: Number(totalRow.n || 0), page, pageSize });
 });
 
-expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const month = req.query.month ? String(req.query.month) : formatDateISO().slice(0, 7);
@@ -355,22 +362,25 @@ expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.
     return;
   }
   // APPROVED only: pending expenses never count as spent.
-  const bySection = db
+  const monthStart = `${month}-01`;
+  const [mYear, mNum] = month.split('-').map(Number);
+  const nextMonthStart = mNum === 12 ? `${mYear + 1}-01-01` : `${mYear}-${String(mNum + 1).padStart(2, '0')}-01`;
+  const bySection = await db
     .prepare(
       `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-       FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND substr(expense_date, 1, 7) = ?
+       FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?
        GROUP BY section ORDER BY section ASC`
     )
-    .all(pid, month) as Array<{ section: string; total: number; count: number }>;
-  const byCategory = db
+    .all(pid, monthStart, nextMonthStart) as Array<{ section: string; total: number; count: number }>;
+  const byCategory = await db
     .prepare(
       `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar,
               COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
        FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
-       WHERE e.property_id = ? AND e.status = 'APPROVED' AND substr(e.expense_date, 1, 7) = ?
+       WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?
        GROUP BY e.category_id, ec.name_ar ORDER BY total DESC`
     )
-    .all(pid, month) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+    .all(pid, monthStart, nextMonthStart) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
   const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
   res.json({
     bySection: bySection.map((r) => ({ section: r.section, total: roundMoney(r.total), count: r.count })),
@@ -379,14 +389,14 @@ expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.
   });
 });
 
-expenseRouter.get('/expenses/categories', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+expenseRouter.get('/expenses/categories', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const section = req.query.section ? String(req.query.section) : '';
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT id, section, name_ar, gl_account_id FROM expense_categories
-       WHERE property_id = ? AND is_active = 1 AND (? = '' OR section = ?)
+       WHERE property_id = ? AND is_active = true AND (? = '' OR section = ?)
        ORDER BY section ASC, id ASC`
     )
     .all(pid, section, section) as Array<{ id: number; section: string; name_ar: string; gl_account_id: number }>;
@@ -394,12 +404,12 @@ expenseRouter.get('/expenses/categories', requireAuth, requirePermission('expens
 });
 
 // ===== RECORD =====
-expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'), (req: AuthedRequest, res) => {
+expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'), async (req: AuthedRequest, res) => {
   const b = req.body || {};
-  runIdempotent(req, res, (db) => {
+  await runIdempotent(req, res, async (db) => {
     const user = req.user!;
     const pid = user.propertyId;
-    const { expenseId, duplicateWarning } = insertExpenseRecord(db, pid, user, {
+    const { expenseId, duplicateWarning } = await insertExpenseRecord(db, pid, user, {
       section: String(b.section || ''),
       categoryId: Number(b.categoryId),
       amount: Number(b.amount),
@@ -410,15 +420,15 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
       receiptPath: b.receiptPath ? String(b.receiptPath) : null,
       noReceiptReason: b.noReceiptReason ? String(b.noReceiptReason) : null
     });
-    const expense = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
-    const category = getCategoryOrThrow(db, pid, expense.category_id);
+    const expense = await db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
+    const category = await getCategoryOrThrow(db, pid, expense.category_id);
 
     if (canPostDirectly(user)) {
       // Manager/admin: posts directly under their own name — no
       // approval row, no pending state. executeExpensePosting does
       // the JE + portion move + APPROVED status in this transaction.
-      const exec = executeExpensePosting(db, pid, expense, user);
-      writeArabicAuditLog(db, {
+      const exec = await executeExpensePosting(db, pid, expense, user);
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: user.id,
         username: user.username,
@@ -429,11 +439,11 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
         messageAr: `سجّل المدير مصروفًا مباشرًا ${expense.voucher_number} — ${category.name_ar} — ${expense.payee} بقيمة ${expense.amount} ${expense.currency} — قيد ${exec.journalNumber}`,
         after: { voucherNumber: expense.voucher_number, amount: expense.amount, journalEntryId: exec.journalEntryId }
       });
-      return { statusCode: 201, body: { expense: shapeExpense(db, pid, expenseId), duplicateWarning } };
+      return { statusCode: 201, body: { expense: await shapeExpense(db, pid, expenseId), duplicateWarning } };
     }
 
-    const approvalId = createExpenseApproval(db, pid, user, expense, category.name_ar);
-    writeArabicAuditLog(db, {
+    const approvalId = await createExpenseApproval(db, pid, user, expense, category.name_ar);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: user.id,
       username: user.username,
@@ -445,7 +455,7 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
       after: { voucherNumber: expense.voucher_number, amount: expense.amount, status: 'PENDING_APPROVAL', approvalRequestId: approvalId }
     });
     broadcastEvent(pid, 'EXPENSE_RECORDED', { expenseId, voucherNumber: expense.voucher_number });
-    return { statusCode: 201, body: { expense: shapeExpense(db, pid, expenseId), duplicateWarning } };
+    return { statusCode: 201, body: { expense: await shapeExpense(db, pid, expenseId), duplicateWarning } };
   });
 });
 
@@ -487,9 +497,9 @@ expenseRouter.post(
 );
 
 // ===== TEMPLATES (fixed / recurring expenses) =====
-expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT t.*, ec.name_ar AS category_name_ar, ec.section AS section,
               cc.name_ar AS container_name
@@ -502,9 +512,9 @@ expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expense
   res.json({ templates: rows });
 });
 
-function validateTemplateInput(db: DatabaseSync, pid: number, b: Record<string, unknown>) {
+async function validateTemplateInput(db: Db, pid: number, b: Record<string, unknown>) {
   const categoryId = Number(b.categoryId);
-  const category = getCategoryOrThrow(db, pid, categoryId);
+  const category = await getCategoryOrThrow(db, pid, categoryId);
   const amount = roundMoney(Number(b.amount));
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ القالب يجب أن يكون رقمًا أكبر من صفر', 400);
@@ -514,8 +524,8 @@ function validateTemplateInput(db: DatabaseSync, pid: number, b: Record<string, 
     throw new AccountingError('INVALID_DAY', 'يوم الشهر يجب أن يكون بين 1 و 31', 400);
   }
   const containerId = Number(b.containerId);
-  const container = getContainerOrThrow(db, pid, containerId);
-  const base = getBaseCurrency(db, pid);
+  const container = await getContainerOrThrow(db, pid, containerId);
+  const base = await getBaseCurrency(db, pid);
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError('CURRENCY_MISMATCH', `قوالب المصروفات بالعملة الأساسية فقط (${base})`, 409);
   }
@@ -524,27 +534,27 @@ function validateTemplateInput(db: DatabaseSync, pid: number, b: Record<string, 
   return { category, categoryId, amount, day, containerId, nameAr };
 }
 
-expenseRouter.post('/expenses/templates', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+expenseRouter.post('/expenses/templates', requireAuth, requirePermission('expenses.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = withTransaction(db, () => {
-    const v = validateTemplateInput(db, req.user!.propertyId, req.body || {});
-    const ins = db
+  const out = await withTransaction(async () => {
+    const v = await validateTemplateInput(db, req.user!.propertyId, req.body || {});
+    const ins = await db
       .prepare(
         `INSERT INTO expense_templates (property_id, name_ar, category_id, amount, day_of_month, container_id, active)
          VALUES (?, ?, ?, ?, ?, ?, 1)`
       )
       .run(req.user!.propertyId, v.nameAr, v.categoryId, v.amount, v.day, v.containerId);
-    return db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(Number(ins.lastInsertRowid));
+    return await db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(Number(ins.lastInsertRowid));
   });
   res.status(201).json({ template: out });
 });
 
-expenseRouter.put('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+expenseRouter.put('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = req.body || {};
-  const out = withTransaction(db, () => {
+  const out = await withTransaction(async () => {
     const pid = req.user!.propertyId;
-    const tpl = db.prepare('SELECT * FROM expense_templates WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+    const tpl = await db.prepare('SELECT * FROM expense_templates WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
       | { id: number; category_id: number; amount: number; day_of_month: number; container_id: number; name_ar: string; active: number }
       | undefined;
     if (!tpl) throw new AccountingError('NOT_FOUND', 'القالب غير موجود', 404);
@@ -555,25 +565,25 @@ expenseRouter.put('/expenses/templates/:id', requireAuth, requirePermission('exp
       containerId: b.containerId !== undefined ? b.containerId : tpl.container_id,
       name_ar: b.name_ar !== undefined ? b.name_ar : b.nameAr !== undefined ? b.nameAr : tpl.name_ar
     };
-    const v = validateTemplateInput(db, pid, merged);
-    const active = b.active !== undefined ? (b.active ? 1 : 0) : tpl.active;
-    db.prepare(
+    const v = await validateTemplateInput(db, pid, merged);
+    const active = b.active !== undefined ? (b.active ? true : false) : tpl.active;
+    await db.prepare(
       `UPDATE expense_templates
-       SET name_ar = ?, category_id = ?, amount = ?, day_of_month = ?, container_id = ?, active = ?, updated_at = datetime('now')
+       SET name_ar = ?, category_id = ?, amount = ?, day_of_month = ?, container_id = ?, active = ?, updated_at = ?
        WHERE id = ? AND property_id = ?`
-    ).run(v.nameAr, v.categoryId, v.amount, v.day, v.containerId, active, tpl.id, pid);
-    return db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(tpl.id);
+    ).run(v.nameAr, v.categoryId, v.amount, v.day, v.containerId, active, new Date().toISOString(), tpl.id, pid);
+    return await db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(tpl.id);
   });
   res.json({ template: out });
 });
 
-expenseRouter.delete('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+expenseRouter.delete('/expenses/templates/:id', requireAuth, requirePermission('expenses.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = withTransaction(db, () => {
+  const out = await withTransaction(async () => {
     const pid = req.user!.propertyId;
-    const upd = db
-      .prepare("UPDATE expense_templates SET active = 0, updated_at = datetime('now') WHERE id = ? AND property_id = ? AND active = 1")
-      .run(Number(req.params.id), pid);
+    const upd = await db
+      .prepare("UPDATE expense_templates SET active = false, updated_at = ? WHERE id = ? AND property_id = ? AND active = true")
+      .run(new Date().toISOString(), Number(req.params.id), pid);
     if (upd.changes !== 1) throw new AccountingError('NOT_FOUND', 'القالب غير موجود أو معطّل بالفعل', 404);
     return { ok: true };
   });
@@ -581,27 +591,27 @@ expenseRouter.delete('/expenses/templates/:id', requireAuth, requirePermission('
 });
 
 // ===== GENERATE MONTH (templates -> PENDING drafts, never auto-post) =====
-expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('expenses.manage'), (req: AuthedRequest, res) => {
+expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('expenses.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const month = String(req.body?.month || '');
   if (!isValidMonth(month)) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month غير صحيح — الصيغة YYYY-MM' });
     return;
   }
-  const out = withTransaction(db, () => {
+  const out = await withTransaction(async () => {
     const pid = req.user!.propertyId;
     const user = req.user!;
     const [y, m] = month.split('-').map(Number);
     const daysInMonth = new Date(y, m, 0).getDate();
-    const templates = db
-      .prepare('SELECT * FROM expense_templates WHERE property_id = ? AND active = 1 ORDER BY id ASC')
+    const templates = await db
+      .prepare('SELECT * FROM expense_templates WHERE property_id = ? AND active = true ORDER BY id ASC')
       .all(pid) as Array<{
       id: number; name_ar: string; category_id: number; amount: number; day_of_month: number; container_id: number;
     }>;
     let created = 0;
     let skipped = 0;
     for (const tpl of templates) {
-      const existing = db
+      const existing = await db
         .prepare(
           'SELECT id FROM expenses WHERE property_id = ? AND generated_from_template_id = ? AND generated_month = ? LIMIT 1'
         )
@@ -612,9 +622,9 @@ expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('e
       }
       const day = Math.min(tpl.day_of_month, daysInMonth);
       const date = `${month}-${String(day).padStart(2, '0')}`;
-      const category = getCategoryOrThrow(db, pid, tpl.category_id);
+      const category = await getCategoryOrThrow(db, pid, tpl.category_id);
       try {
-        const { expenseId } = insertExpenseRecord(db, pid, user, {
+        const { expenseId } = await insertExpenseRecord(db, pid, user, {
           section: category.section,
           categoryId: tpl.category_id,
           amount: tpl.amount,
@@ -631,8 +641,8 @@ expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('e
           generatedMonth: month,
           skipReceiptThreshold: true
         });
-        const expense = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
-        createExpenseApproval(db, pid, user, expense, category.name_ar);
+        const expense = await db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as ExpenseRow;
+        await createExpenseApproval(db, pid, user, expense, category.name_ar);
         created += 1;
       } catch (err) {
         // Unique-index race (two generates at once): the other run
@@ -650,7 +660,7 @@ expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('e
 });
 
 // ===== DETAIL (after the specific /expenses/* routes) =====
-expenseRouter.get('/expenses/:id', requireAuth, requirePermission('expenses.view'), (req: AuthedRequest, res) => {
+expenseRouter.get('/expenses/:id', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json({ expense: shapeExpense(db, req.user!.propertyId, Number(req.params.id)) });
+  res.json({ expense: await shapeExpense(db, req.user!.propertyId, Number(req.params.id)) });
 });

@@ -1,11 +1,17 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, assertContainerCurrency, getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
-import { withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import { randomBytes } from 'node:crypto';
+
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
+function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
 
 export class ChannelError extends Error {
   statusCode: number;
@@ -47,20 +53,20 @@ export interface ChannelRow {
   is_active: number;
 }
 
-export function getChannelById(db: DatabaseSync, propertyId: number, channelId: number): ChannelRow | undefined {
-  return db.prepare('SELECT * FROM channels WHERE id = ? AND property_id = ?').get(channelId, propertyId) as ChannelRow | undefined;
+export async function getChannelById(db: Db, propertyId: number, channelId: number): Promise<ChannelRow | undefined> {
+  return await db.prepare('SELECT * FROM channels WHERE id = ? AND property_id = ?').get(channelId, propertyId) as ChannelRow | undefined;
 }
 
-export function getChannelByCode(db: DatabaseSync, propertyId: number, code: string): ChannelRow | undefined {
-  return db.prepare('SELECT * FROM channels WHERE property_id = ? AND code = ?').get(propertyId, code) as ChannelRow | undefined;
+export async function getChannelByCode(db: Db, propertyId: number, code: string): Promise<ChannelRow | undefined> {
+  return await db.prepare('SELECT * FROM channels WHERE property_id = ? AND code = ?').get(propertyId, code) as ChannelRow | undefined;
 }
 
 /** Channel nightly rate for (channel, room type, date) — null = fall back to the room's own rate. */
-export function getChannelNightlyRate(db: DatabaseSync, propertyId: number, channelId: number, roomTypeId: number, date: string): number | null {
-  const row = db
+export async function getChannelNightlyRate(db: Db, propertyId: number, channelId: number, roomTypeId: number, date: string): Promise<number | null> {
+  const row = await db
     .prepare(
       `SELECT nightly_rate FROM channel_room_rates
-        WHERE property_id = ? AND channel_id = ? AND room_type_id = ? AND is_active = 1
+        WHERE property_id = ? AND channel_id = ? AND room_type_id = ? AND is_active = true
           AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to >= ?)
         ORDER BY valid_from DESC LIMIT 1`
     )
@@ -228,26 +234,26 @@ export interface ConflictHit {
 }
 
 /** Rooms a block on `roomId` occupies: the room itself + suite siblings (a block on one child blocks the whole suite). */
-export function roomsCoveredByBlock(db: DatabaseSync, propertyId: number, roomId: number): number[] {
+export async function roomsCoveredByBlock(db: Db, propertyId: number, roomId: number): Promise<number[]> {
   const rooms = [roomId];
-  const suite = db
+  const suite = await db
     .prepare('SELECT suite_id FROM suite_rooms WHERE property_id = ? AND room_id = ? LIMIT 1')
     .get(propertyId, roomId) as { suite_id: number } | undefined;
   if (suite) {
-    const sibs = db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ?').all(propertyId, suite.suite_id) as Array<{ room_id: number }>;
+    const sibs = await db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ?').all(propertyId, suite.suite_id) as Array<{ room_id: number }>;
     for (const s of sibs) if (!rooms.includes(s.room_id)) rooms.push(s.room_id);
   }
   return rooms;
 }
 
-export function detectConflictsForBlock(db: DatabaseSync, propertyId: number, blockId: number): ConflictHit[] {
-  const block = db.prepare('SELECT * FROM channel_blocks WHERE id = ? AND property_id = ?').get(blockId, propertyId) as
+export async function detectConflictsForBlock(db: Db, propertyId: number, blockId: number): Promise<ConflictHit[]> {
+  const block = await db.prepare('SELECT * FROM channel_blocks WHERE id = ? AND property_id = ?').get(blockId, propertyId) as
     | { id: number; room_id: number; start_date: string; end_date: string; status: string }
     | undefined;
   if (!block || block.status === 'RELEASED') return [];
-  const roomIds = roomsCoveredByBlock(db, propertyId, block.room_id);
+  const roomIds = await roomsCoveredByBlock(db, propertyId, block.room_id);
   const placeholders = roomIds.map(() => '?').join(',');
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id, s.room_id, s.check_in_date, s.check_out_date
        FROM stays s WHERE s.property_id = ? AND s.room_id IN (${placeholders})
@@ -259,22 +265,22 @@ export function detectConflictsForBlock(db: DatabaseSync, propertyId: number, bl
   for (const st of stays) {
     const overlapStart = st.check_in_date > block.start_date ? st.check_in_date : block.start_date;
     const overlapEnd = st.check_out_date < block.end_date ? st.check_out_date : block.end_date;
-    const existing = db
+    const existing = await db
       .prepare("SELECT id FROM channel_conflicts WHERE property_id = ? AND channel_block_id = ? AND stay_id = ? AND status = 'OPEN'")
       .get(propertyId, block.id, st.id) as { id: number } | undefined;
     if (existing) {
       hits.push({ blockId: block.id, stayId: st.id, roomId: st.room_id, overlapStart, overlapEnd });
       continue;
     }
-    db.prepare(
+    await db.prepare(
       `INSERT INTO channel_conflicts (property_id, channel_block_id, stay_id, room_id, overlap_start, overlap_end)
        VALUES (?, ?, ?, ?, ?, ?)`
     ).run(propertyId, block.id, st.id, st.room_id, overlapStart, overlapEnd);
     hits.push({ blockId: block.id, stayId: st.id, roomId: st.room_id, overlapStart, overlapEnd });
-    db.prepare("UPDATE channel_blocks SET status = 'CONFLICT' WHERE id = ?").run(block.id);
-    const roomNo = (db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(st.room_id) as { room_number: string } | undefined)?.room_number || String(st.room_id);
-    const ch = db.prepare('SELECT c.name_ar FROM channel_listings cl JOIN channels c ON c.id = cl.channel_id WHERE cl.id = (SELECT channel_listing_id FROM channel_blocks WHERE id = ?)').get(block.id) as { name_ar: string } | undefined;
-    emitNotification(db, {
+    await db.prepare("UPDATE channel_blocks SET status = 'CONFLICT' WHERE id = ?").run(block.id);
+    const roomNo = (await db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(st.room_id) as { room_number: string } | undefined)?.room_number || String(st.room_id);
+    const ch = await db.prepare('SELECT c.name_ar FROM channel_listings cl JOIN channels c ON c.id = cl.channel_id WHERE cl.id = (SELECT channel_listing_id FROM channel_blocks WHERE id = ?)').get(block.id) as { name_ar: string } | undefined;
+    await emitNotification(db, {
       propertyId,
       type: 'RESERVATION',
       severity: 'error',
@@ -335,17 +341,17 @@ export async function fetchFeedText(url: string): Promise<{ ok: boolean; httpSta
   }
 }
 
-function failRun(db: DatabaseSync, propertyId: number, listingId: number | null, trigger: string, error: string, httpStatus?: number): ImportResult {
+async function failRun(db: Db, propertyId: number, listingId: number | null, trigger: string, error: string, httpStatus?: number): Promise<ImportResult> {
   const runId = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO channel_sync_runs (property_id, channel_listing_id, trigger, finished_at, status, http_status, error_text)
-       VALUES (?, ?, ?, datetime('now'), 'FAILED', ?, ?)`
-    ).run(propertyId, listingId, trigger, httpStatus ?? null, error).lastInsertRowid
+       VALUES (?, ?, ?, ?, 'FAILED', ?, ?)`
+    ).run(propertyId, listingId, trigger, nowSql(), httpStatus ?? null, error)).lastInsertRowid
   );
   if (listingId) {
-    db.prepare("UPDATE channel_listings SET last_import_status = 'FAILED', last_error = ? WHERE id = ? AND property_id = ?").run(error.slice(0, 500), listingId, propertyId);
+    await db.prepare("UPDATE channel_listings SET last_import_status = 'FAILED', last_error = ? WHERE id = ? AND property_id = ?").run(error.slice(0, 500), listingId, propertyId);
     // 3 consecutive failures → manager notification (blocks are NOT released — stale blocks stay in force).
-    const fails = db
+    const fails = await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM channel_sync_runs
          WHERE channel_listing_id = ? AND status = 'FAILED'
@@ -353,7 +359,7 @@ function failRun(db: DatabaseSync, propertyId: number, listingId: number | null,
       )
       .get(listingId, listingId) as { cnt: number };
     if (fails.cnt >= 3) {
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'SYSTEM',
         severity: 'error',
@@ -373,27 +379,27 @@ function failRun(db: DatabaseSync, propertyId: number, listingId: number | null,
 }
 
 export async function importListingFeed(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   listingId: number,
   opts: { trigger?: 'SCHEDULE' | 'MANUAL' | 'APP_OPEN'; rawText?: string; userId?: number }
 ): Promise<ImportResult> {
   const trigger = opts.trigger || 'MANUAL';
-  const listing = db.prepare('SELECT * FROM channel_listings WHERE id = ? AND property_id = ?').get(listingId, propertyId) as
+  const listing = await db.prepare('SELECT * FROM channel_listings WHERE id = ? AND property_id = ?').get(listingId, propertyId) as
     | { id: number; channel_id: number; room_id: number | null; suite_id: number | null; feed_import_url: string; is_active: number }
     | undefined;
-  if (!listing) return failRun(db, propertyId, listingId, trigger, 'Listing not found');
-  if (!listing.is_active) return failRun(db, propertyId, listingId, trigger, 'Listing is inactive');
-  const channel = getChannelById(db, propertyId, listing.channel_id);
-  if (!channel) return failRun(db, propertyId, listingId, trigger, 'Channel not found');
+  if (!listing) return await failRun(db, propertyId, listingId, trigger, 'Listing not found');
+  if (!listing.is_active) return await failRun(db, propertyId, listingId, trigger, 'Listing is inactive');
+  const channel = await getChannelById(db, propertyId, listing.channel_id);
+  if (!channel) return await failRun(db, propertyId, listingId, trigger, 'Channel not found');
 
   let text = opts.rawText;
   let httpStatus = 200;
   if (text === undefined) {
     const url = String(listing.feed_import_url || '').replace(/^webcal:\/\//i, 'https://');
-    if (!url) return failRun(db, propertyId, listingId, trigger, 'No feed URL configured for this listing');
+    if (!url) return await failRun(db, propertyId, listingId, trigger, 'No feed URL configured for this listing');
     const fetched = await fetchFeedText(url);
-    if (!fetched.ok) return failRun(db, propertyId, listingId, trigger, fetched.error || 'Fetch failed', fetched.httpStatus || undefined);
+    if (!fetched.ok) return await failRun(db, propertyId, listingId, trigger, fetched.error || 'Fetch failed', fetched.httpStatus || undefined);
     text = fetched.text;
     httpStatus = fetched.httpStatus;
   }
@@ -401,28 +407,29 @@ export async function importListingFeed(
   const parsed = parseIcal(text, channel.code);
   if (!parsed.valid) {
     // Unparseable body = failed fetch: change NOTHING.
-    return failRun(db, propertyId, listingId, trigger, parsed.notes[0] || 'Unparseable feed', httpStatus);
+    return await failRun(db, propertyId, listingId, trigger, parsed.notes[0] || 'Unparseable feed', httpStatus);
   }
   const hasVeventMarkers = /BEGIN:VEVENT/i.test(text);
   if (parsed.events.length === 0 && parsed.skipped > 0 && hasVeventMarkers) {
     // A feed that HAS events but none usable: do not release blocks on it.
-    return failRun(db, propertyId, listingId, trigger, `Feed has events but none could be parsed (${parsed.skipped} skipped)`, httpStatus);
+    return await failRun(db, propertyId, listingId, trigger, `Feed has events but none could be parsed (${parsed.skipped} skipped)`, httpStatus);
   }
 
   // Target rooms: a suite listing blocks every child room; a room listing blocks that room.
   let targetRoomIds: number[] = [];
   if (listing.suite_id) {
-    targetRoomIds = (db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ? ORDER BY sort_order ASC').all(propertyId, listing.suite_id) as Array<{ room_id: number }>).map((r) => r.room_id);
+    targetRoomIds = (await db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ? ORDER BY sort_order ASC').all(propertyId, listing.suite_id) as Array<{ room_id: number }>).map((r) => r.room_id);
   } else if (listing.room_id) {
     targetRoomIds = [listing.room_id];
   }
-  if (targetRoomIds.length === 0) return failRun(db, propertyId, listingId, trigger, 'Listing is not mapped to any room');
+  if (targetRoomIds.length === 0) return await failRun(db, propertyId, listingId, trigger, 'Listing is not mapped to any room');
 
-  const result = withTransaction(db, (): ImportResult => {
+  const result = await withTransaction(async (): Promise<ImportResult> => {
+    const db = getDb();
     const runId = Number(
-      db.prepare(
+      (await db.prepare(
         `INSERT INTO channel_sync_runs (property_id, channel_listing_id, trigger, status) VALUES (?, ?, ?, 'RUNNING')`
-      ).run(propertyId, listingId, trigger).lastInsertRowid
+      ).run(propertyId, listingId, trigger)).lastInsertRowid
     );
     const seenUids = new Set<string>();
     let eventsNew = 0;
@@ -440,7 +447,7 @@ export async function importListingFeed(
         continue;
       }
       for (const roomId of targetRoomIds) {
-        const existing = db
+        const existing = await db
           .prepare(
             'SELECT * FROM channel_blocks WHERE property_id = ? AND channel_listing_id = ? AND external_uid = ? AND room_id = ?'
           )
@@ -449,28 +456,28 @@ export async function importListingFeed(
           | undefined;
         if (!existing) {
           const blockId = Number(
-            db.prepare(
+            (await db.prepare(
               `INSERT INTO channel_blocks (property_id, channel_listing_id, external_uid, room_id, start_date, end_date, kind, indistinguishable, summary, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')`
-            ).run(propertyId, listingId, ev.uid, roomId, ev.start, ev.end, kind, indistinguishable, ev.summary.slice(0, 200)).lastInsertRowid
+            ).run(propertyId, listingId, ev.uid, roomId, ev.start, ev.end, kind, indistinguishable, ev.summary.slice(0, 200))).lastInsertRowid
           );
           eventsNew += 1;
-          conflictsNew += detectConflictsForBlock(db, propertyId, blockId).length;
+          conflictsNew += (await detectConflictsForBlock(db, propertyId, blockId)).length;
         } else if (existing.start_date !== ev.start || existing.end_date !== ev.end || existing.kind !== kind) {
-          db.prepare(
-            `UPDATE channel_blocks SET start_date = ?, end_date = ?, kind = ?, summary = ?, last_seen_at = datetime('now'),
+          await db.prepare(
+            `UPDATE channel_blocks SET start_date = ?, end_date = ?, kind = ?, summary = ?, last_seen_at = ?,
                status = CASE WHEN status = 'RELEASED' THEN 'ACTIVE' ELSE status END WHERE id = ?`
-          ).run(ev.start, ev.end, kind, ev.summary.slice(0, 200), existing.id);
+          ).run(ev.start, ev.end, kind, ev.summary.slice(0, 200), nowSql(), existing.id);
           eventsUpdated += 1;
-          if (existing.status !== 'RELEASED') conflictsNew += detectConflictsForBlock(db, propertyId, existing.id).length;
+          if (existing.status !== 'RELEASED') conflictsNew += (await detectConflictsForBlock(db, propertyId, existing.id)).length;
         } else {
-          db.prepare("UPDATE channel_blocks SET last_seen_at = datetime('now') WHERE id = ?").run(existing.id);
+          await db.prepare("UPDATE channel_blocks SET last_seen_at = ? WHERE id = ?").run(nowSql(), existing.id);
         }
       }
     }
     // Snapshot diff: ACTIVE/CONFLICT blocks absent from this SUCCESSFUL fetch are released.
     // A failed fetch never reaches this code — that is the whole point.
-    const stored = db
+    const stored = await db
       .prepare(
         "SELECT id, external_uid FROM channel_blocks WHERE property_id = ? AND channel_listing_id = ? AND status IN ('ACTIVE','CONFLICT')"
       )
@@ -478,18 +485,18 @@ export async function importListingFeed(
     let eventsReleased = 0;
     for (const row of stored) {
       if (!seenUids.has(row.external_uid)) {
-        db.prepare(
-          "UPDATE channel_blocks SET status = 'RELEASED', released_at = datetime('now'), release_reason = 'REMOVED_FROM_FEED' WHERE id = ?"
-        ).run(row.id);
+        await db.prepare(
+          "UPDATE channel_blocks SET status = 'RELEASED', released_at = ?, release_reason = 'REMOVED_FROM_FEED' WHERE id = ?"
+        ).run(nowSql(), row.id);
         eventsReleased += 1;
       }
     }
     const status: 'SUCCESS' | 'PARTIAL' = parsed.skipped > 0 || parsed.notes.length > 0 ? 'PARTIAL' : 'SUCCESS';
-    db.prepare(
-      `UPDATE channel_sync_runs SET finished_at = datetime('now'), status = ?, http_status = ?, events_seen = ?, events_new = ?,
+    await db.prepare(
+      `UPDATE channel_sync_runs SET finished_at = ?, status = ?, http_status = ?, events_seen = ?, events_new = ?,
          events_updated = ?, events_released = ?, conflicts_new = ?, error_text = ? WHERE id = ?`
-    ).run(status, httpStatus, parsed.events.length, eventsNew, eventsUpdated, eventsReleased, conflictsNew, parsed.notes.join(' | ').slice(0, 500), runId);
-    db.prepare("UPDATE channel_listings SET last_import_at = datetime('now'), last_import_status = 'OK', last_error = '' WHERE id = ?").run(listingId);
+    ).run(nowSql(), status, httpStatus, parsed.events.length, eventsNew, eventsUpdated, eventsReleased, conflictsNew, parsed.notes.join(' | ').slice(0, 500), runId);
+    await db.prepare("UPDATE channel_listings SET last_import_at = ?, last_import_status = 'OK', last_error = '' WHERE id = ?").run(nowSql(), listingId);
     return {
       runId,
       status,
@@ -524,21 +531,21 @@ function dtstampFrom(updatedAt: string | null): string {
   return `${now.getUTCFullYear()}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}T${p(now.getUTCHours())}${p(now.getUTCMinutes())}${p(now.getUTCSeconds())}Z`;
 }
 
-export function buildExportIcal(db: DatabaseSync, propertyId: number, listingId: number): string | null {
-  const listing = db.prepare('SELECT * FROM channel_listings WHERE id = ? AND property_id = ?').get(listingId, propertyId) as
+export async function buildExportIcal(db: Db, propertyId: number, listingId: number): Promise<string | null> {
+  const listing = await db.prepare('SELECT * FROM channel_listings WHERE id = ? AND property_id = ?').get(listingId, propertyId) as
     | { id: number; room_id: number | null; suite_id: number | null }
     | undefined;
   if (!listing) return null;
   let roomIds: number[] = [];
   if (listing.suite_id) {
-    roomIds = (db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ?').all(propertyId, listing.suite_id) as Array<{ room_id: number }>).map((r) => r.room_id);
+    roomIds = (await db.prepare('SELECT room_id FROM suite_rooms WHERE property_id = ? AND suite_id = ?').all(propertyId, listing.suite_id) as Array<{ room_id: number }>).map((r) => r.room_id);
   } else if (listing.room_id) {
     roomIds = [listing.room_id];
   }
   if (roomIds.length === 0) return null;
   const placeholders = roomIds.map(() => '?').join(',');
   // Echo rule: ONLY Kelany-origin stays. Imported channel_blocks are never re-exported.
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id, s.stay_number, s.check_in_date, s.check_out_date, s.updated_at, b.booking_number
        FROM stays s JOIN bookings b ON b.id = s.booking_id
@@ -574,8 +581,8 @@ export function buildExportIcal(db: DatabaseSync, propertyId: number, listingId:
 // ─── Availability hook data (used by reservationService via SQL) ────────────
 
 /** Active channel blocks overlapping [checkIn, checkOut) on a room (suite-expanded by the caller). */
-export function findBlockingBlock(db: DatabaseSync, propertyId: number, roomId: number, checkIn: string, checkOut: string): { id: number; channelName: string; channelCode: string; startDate: string; endDate: string } | null {
-  const row = db
+export async function findBlockingBlock(db: Db, propertyId: number, roomId: number, checkIn: string, checkOut: string): Promise<{ id: number; channelName: string; channelCode: string; startDate: string; endDate: string } | null> {
+  const row = await db
     .prepare(
       `SELECT cb.id, cb.start_date, cb.end_date, c.code AS channel_code, c.name_ar AS channel_name
        FROM channel_blocks cb
@@ -608,8 +615,8 @@ export interface StayChannelMoney {
   currency: string;
 }
 
-export function stayChannelMoney(db: DatabaseSync, propertyId: number, stayId: number): StayChannelMoney | null {
-  const row = db
+export async function stayChannelMoney(db: Db, propertyId: number, stayId: number): Promise<StayChannelMoney | null> {
+  const row = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, b.booking_number, r.room_number, s.check_in_date, s.check_out_date,
               s.channel_gross, s.channel_commission, s.channel_commission_rate, s.channel_net_receivable,
@@ -626,7 +633,7 @@ export function stayChannelMoney(db: DatabaseSync, propertyId: number, stayId: n
       }
     | undefined;
   if (!row || !row.channel_id) return null;
-  const channel = getChannelById(db, propertyId, row.channel_id);
+  const channel = await getChannelById(db, propertyId, row.channel_id);
   if (!channel) return null;
   const gross = row.channel_gross > 0 ? row.channel_gross : roundMoney(row.subtotal_room + (row.half_day_amount || 0));
   const rate = row.channel_commission_rate > 0 ? row.channel_commission_rate : channel.commission_rate;
@@ -646,14 +653,14 @@ export function stayChannelMoney(db: DatabaseSync, propertyId: number, stayId: n
   };
 }
 
-function refreshSettlement(db: DatabaseSync, propertyId: number, settlementId: number): void {
-  const lines = db.prepare('SELECT * FROM channel_settlement_lines WHERE settlement_id = ? AND property_id = ?').all(settlementId, propertyId) as Array<{
+async function refreshSettlement(db: Db, propertyId: number, settlementId: number): Promise<void> {
+  const lines = await db.prepare('SELECT * FROM channel_settlement_lines WHERE settlement_id = ? AND property_id = ?').all(settlementId, propertyId) as Array<{
     net_expected: number; received: number;
   }>;
-  const gross = roundMoney((db.prepare('SELECT COALESCE(SUM(gross),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
-  const commission = roundMoney((db.prepare('SELECT COALESCE(SUM(commission),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
-  const net = roundMoney((db.prepare('SELECT COALESCE(SUM(net_expected),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
-  const received = roundMoney((db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
+  const gross = roundMoney((await db.prepare('SELECT COALESCE(SUM(gross),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
+  const commission = roundMoney((await db.prepare('SELECT COALESCE(SUM(commission),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
+  const net = roundMoney((await db.prepare('SELECT COALESCE(SUM(net_expected),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
+  const received = roundMoney((await db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE settlement_id = ?').get(settlementId) as { t: number }).t);
   const variance = roundMoney(net - received);
   let status = 'DRAFT';
   if (received <= 0) status = 'ISSUED';
@@ -661,22 +668,22 @@ function refreshSettlement(db: DatabaseSync, propertyId: number, settlementId: n
   else if (Math.abs(variance) <= 0.005) status = 'SETTLED';
   else status = 'VARIANCE_OPEN'; // over-received
   void lines;
-  db.prepare(
+  await db.prepare(
     `UPDATE channel_settlements SET gross_total = ?, commission_total = ?, net_expected = ?, received_total = ?, variance = ?, status = ? WHERE id = ?`
   ).run(gross, commission, net, received, variance, status, settlementId);
 }
 
-function upsertLine(db: DatabaseSync, propertyId: number, settlementId: number, money: StayChannelMoney): void {
-  const existing = db.prepare('SELECT id, received FROM channel_settlement_lines WHERE settlement_id = ? AND stay_id = ?').get(settlementId, money.stayId) as { id: number; received: number } | undefined;
+async function upsertLine(db: Db, propertyId: number, settlementId: number, money: StayChannelMoney): Promise<void> {
+  const existing = await db.prepare('SELECT id, received FROM channel_settlement_lines WHERE settlement_id = ? AND stay_id = ?').get(settlementId, money.stayId) as { id: number; received: number } | undefined;
   if (existing) {
     const received = roundMoney(existing.received);
     const variance = roundMoney(money.net - received);
     const status = received <= 0 ? 'EXPECTED' : received < money.net ? 'PARTIAL' : Math.abs(variance) <= 0.005 ? 'RECEIVED' : 'VARIANCE';
-    db.prepare(
+    await db.prepare(
       `UPDATE channel_settlement_lines SET gross = ?, commission_rate = ?, commission = ?, net_expected = ?, variance = ?, status = ? WHERE id = ?`
     ).run(money.gross, money.commissionRate, money.commission, money.net, variance, status, existing.id);
   } else {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO channel_settlement_lines (property_id, settlement_id, stay_id, booking_id, gross, commission_rate, commission, net_expected, received, variance, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'EXPECTED')`
     ).run(propertyId, settlementId, money.stayId, money.bookingId, money.gross, money.commissionRate, money.commission, money.net, money.net);
@@ -684,67 +691,73 @@ function upsertLine(db: DatabaseSync, propertyId: number, settlementId: number, 
 }
 
 /** Monthly Booking.com statement for a check-out month (YYYY-MM). Rebuilds lines from checked-out channel stays. */
-export function generateMonthlySettlement(db: DatabaseSync, propertyId: number, channelId: number, periodMonth: string): number {
-  return withTransaction(db, () => {
-    const channel = getChannelById(db, propertyId, channelId);
+export async function generateMonthlySettlement(db: Db, propertyId: number, channelId: number, periodMonth: string): Promise<number> {
+  return await withTransaction(async () => {
+    const db = getDb();
+    const channel = await getChannelById(db, propertyId, channelId);
     if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
-    let settlement = db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND period_month = ? AND stay_id IS NULL').get(propertyId, channelId, periodMonth) as { id: number } | undefined;
+    let settlement = await db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND period_month = ? AND stay_id IS NULL').get(propertyId, channelId, periodMonth) as { id: number } | undefined;
     if (!settlement) {
       settlement = {
         id: Number(
-          db.prepare(
-            `INSERT INTO channel_settlements (property_id, channel_id, period_month, status, issued_at) VALUES (?, ?, ?, 'DRAFT', datetime('now'))`
-          ).run(propertyId, channelId, periodMonth).lastInsertRowid
+          (await db.prepare(
+            `INSERT INTO channel_settlements (property_id, channel_id, period_month, status, issued_at) VALUES (?, ?, ?, 'DRAFT', ?)`
+          ).run(propertyId, channelId, periodMonth, nowSql())).lastInsertRowid
         )
       };
     }
-    const stays = db
+    // check_out_date is a 'YYYY-MM-DD' date: month = half-open range on it.
+    const [settleYear, settleMonth] = periodMonth.split('-').map(Number);
+    const nextMonthStart =
+      settleMonth === 12 ? `${settleYear + 1}-01-01` : `${settleYear}-${String(settleMonth + 1).padStart(2, '0')}-01`;
+    const stays = await db
       .prepare(
         `SELECT s.id FROM stays s JOIN bookings b ON b.id = s.booking_id
          WHERE s.property_id = ? AND b.channel_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED'
            AND s.extension_of_stay_id IS NULL AND s.status = 'CHECKED_OUT'
-           AND substr(s.check_out_date, 1, 7) = ?
+           AND s.check_out_date >= ? AND s.check_out_date < ?
          ORDER BY s.check_out_date ASC, s.id ASC`
       )
-      .all(propertyId, channelId, periodMonth) as Array<{ id: number }>;
+      .all(propertyId, channelId, periodMonth + '-01', nextMonthStart) as Array<{ id: number }>;
     for (const st of stays) {
-      const money = stayChannelMoney(db, propertyId, st.id);
-      if (money) upsertLine(db, propertyId, settlement.id, money);
+      const money = await stayChannelMoney(db, propertyId, st.id);
+      if (money) await upsertLine(db, propertyId, settlement.id, money);
     }
-    refreshSettlement(db, propertyId, settlement.id);
+    await refreshSettlement(db, propertyId, settlement.id);
     return settlement.id;
   });
 }
 
 /** Per-reservation (Airbnb) settlement: one degenerate one-line statement per stay. */
-export function generatePerReservationSettlement(db: DatabaseSync, propertyId: number, stayId: number): number {
-  return withTransaction(db, () => {
-    const money = stayChannelMoney(db, propertyId, stayId);
+export async function generatePerReservationSettlement(db: Db, propertyId: number, stayId: number): Promise<number> {
+  return await withTransaction(async () => {
+    const db = getDb();
+    const money = await stayChannelMoney(db, propertyId, stayId);
     if (!money) throw new ChannelError('NOT_CHANNEL_STAY', 'Stay is not a channel-collected stay', 400);
-    const stay = db.prepare('SELECT check_out_date, status FROM stays WHERE id = ?').get(stayId) as { check_out_date: string; status: string };
+    const stay = await db.prepare('SELECT check_out_date, status FROM stays WHERE id = ?').get(stayId) as { check_out_date: string; status: string };
     if (stay.status !== 'CHECKED_OUT' && stay.status !== 'CHECKED_IN') {
       throw new ChannelError('STAY_NOT_CONSUMED', 'Settlement is generated after check-in', 409);
     }
     const periodMonth = String(stay.check_out_date).slice(0, 7);
-    const channelId = (db.prepare('SELECT channel_id FROM bookings WHERE id = ?').get(money.bookingId) as { channel_id: number }).channel_id;
-    let settlement = db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND stay_id = ?').get(propertyId, channelId, stayId) as { id: number } | undefined;
+    const channelId = (await db.prepare('SELECT channel_id FROM bookings WHERE id = ?').get(money.bookingId) as { channel_id: number }).channel_id;
+    let settlement = await db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND stay_id = ?').get(propertyId, channelId, stayId) as { id: number } | undefined;
     if (!settlement) {
       settlement = {
         id: Number(
-          db.prepare(
-            `INSERT INTO channel_settlements (property_id, channel_id, period_month, stay_id, status, issued_at) VALUES (?, ?, ?, ?, 'DRAFT', datetime('now'))`
-          ).run(propertyId, channelId, periodMonth, stayId).lastInsertRowid
+          (await db.prepare(
+            `INSERT INTO channel_settlements (property_id, channel_id, period_month, stay_id, status, issued_at) VALUES (?, ?, ?, ?, 'DRAFT', ?)`
+          ).run(propertyId, channelId, periodMonth, stayId, nowSql())).lastInsertRowid
         )
       };
     }
-    upsertLine(db, propertyId, settlement.id, money);
-    refreshSettlement(db, propertyId, settlement.id);
+    await upsertLine(db, propertyId, settlement.id, money);
+    await refreshSettlement(db, propertyId, settlement.id);
     return settlement.id;
   });
 }
 
-export function recordPayout(
-  db: DatabaseSync,
+export async function recordPayout(
+  db: Db,
   propertyId: number,
   params: {
     channelId: number;
@@ -758,26 +771,26 @@ export function recordPayout(
     userId: number;
     note?: string;
   }
-): { payoutId: number; allocated: number; settlementStatus: string; variance: number } {
+): Promise<{ payoutId: number; allocated: number; settlementStatus: string; variance: number }> {
   const amount = roundMoney(params.amount);
   if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'Payout amount must be greater than 0', 400);
   if (!params.reference || !String(params.reference).trim()) throw new ChannelError('REFERENCE_REQUIRED', 'Payout reference is mandatory', 400);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(params.receivedDate)) throw new ChannelError('INVALID_DATE', 'receivedDate must be YYYY-MM-DD', 400);
-  const channel = getChannelById(db, propertyId, params.channelId);
+  const channel = await getChannelById(db, propertyId, params.channelId);
   if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
-  const settlement = db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ? AND channel_id = ?').get(params.settlementId, propertyId, params.channelId) as
+  const settlement = await db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ? AND channel_id = ?').get(params.settlementId, propertyId, params.channelId) as
     | { id: number; net_expected: number; received_total: number; status: string }
     | undefined;
   if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'Settlement not found', 404);
-  const container = getContainerOrThrow(db, propertyId, params.containerId);
-  assertContainerCurrency(db, propertyId, container, params.currency);
+  const container = await getContainerOrThrow(db, propertyId, params.containerId);
+  await assertContainerCurrency(db, propertyId, container, params.currency);
   // Booking currency of the settlement lines (all lines share the booking currency in practice).
-  const bookingCurrencyRow = db
+  const bookingCurrencyRow = await db
     .prepare(
       `SELECT b.currency FROM channel_settlement_lines l JOIN bookings b ON b.id = l.booking_id WHERE l.settlement_id = ? LIMIT 1`
     )
     .get(params.settlementId) as { currency: string } | undefined;
-  const bookingCurrency = bookingCurrencyRow?.currency || getBaseCurrency(db, propertyId);
+  const bookingCurrency = bookingCurrencyRow?.currency || await getBaseCurrency(db, propertyId);
   let amountBookingCurrency: number;
   if (String(params.currency).toUpperCase() === bookingCurrency.toUpperCase()) {
     amountBookingCurrency = amount;
@@ -786,20 +799,21 @@ export function recordPayout(
     amountBookingCurrency = roundMoney(amount * Number(params.fxRate));
   }
 
-  return withTransaction(db, () => {
+  return await withTransaction(async () => {
+    const db = getDb();
     const payoutId = Number(
-      db.prepare(
+      (await db.prepare(
         `INSERT INTO channel_payouts (property_id, channel_id, settlement_id, amount, currency, amount_booking_currency, fx_rate, reference, received_date, container_id, recorded_by, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         propertyId, params.channelId, params.settlementId, amount, String(params.currency).toUpperCase(),
         amountBookingCurrency, params.fxRate ?? null, String(params.reference).trim(), params.receivedDate,
         params.containerId, params.userId, params.note || ''
-      ).lastInsertRowid
+      )).lastInsertRowid
     );
     // FIFO allocation by check-out date across open lines.
     let remaining = amountBookingCurrency;
-    const lines = db
+    const lines = await db
       .prepare(
         `SELECT l.id, l.net_expected, l.received, s.check_out_date FROM channel_settlement_lines l
          JOIN stays s ON s.id = l.stay_id WHERE l.settlement_id = ? ORDER BY s.check_out_date ASC, l.id ASC`
@@ -810,19 +824,19 @@ export function recordPayout(
       const open = roundMoney(line.net_expected - line.received);
       if (open <= 0) continue;
       const alloc = roundMoney(Math.min(open, remaining));
-      db.prepare('INSERT INTO channel_payout_allocations (payout_id, settlement_line_id, amount) VALUES (?, ?, ?)').run(payoutId, line.id, alloc);
+      await db.prepare('INSERT INTO channel_payout_allocations (payout_id, settlement_line_id, amount) VALUES (?, ?, ?)').run(payoutId, line.id, alloc);
       const received = roundMoney(line.received + alloc);
       const variance = roundMoney(line.net_expected - received);
       const status = received <= 0 ? 'EXPECTED' : received < line.net_expected ? 'PARTIAL' : Math.abs(variance) <= 0.005 ? 'RECEIVED' : 'VARIANCE';
-      db.prepare('UPDATE channel_settlement_lines SET received = ?, variance = ?, status = ? WHERE id = ?').run(received, variance, status, line.id);
+      await db.prepare('UPDATE channel_settlement_lines SET received = ?, variance = ?, status = ? WHERE id = ?').run(received, variance, status, line.id);
       remaining = roundMoney(remaining - alloc);
     }
     const over = remaining; // overpayment: recorded on the payout, never as revenue; stays visible as negative variance.
     void over;
-    refreshSettlement(db, propertyId, params.settlementId);
-    const after = db.prepare('SELECT status, variance FROM channel_settlements WHERE id = ?').get(params.settlementId) as { status: string; variance: number };
+    await refreshSettlement(db, propertyId, params.settlementId);
+    const after = await db.prepare('SELECT status, variance FROM channel_settlements WHERE id = ?').get(params.settlementId) as { status: string; variance: number };
     // GL: Dr receiving container / Cr channel receivable. A payout is a receipt, NEVER revenue.
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: params.receivedDate,
       sourceModule: 'CHANNELS',
@@ -832,10 +846,10 @@ export function recordPayout(
       createdBy: params.userId,
       lines: [
         { accountId: container.account_id, debit: amountBookingCurrency, credit: 0, description: `استلام دفعة ${channel.name_ar}` },
-        { accountId: getAccountIdByRole(db, propertyId, channelArRole(channel.code)), debit: 0, credit: amountBookingCurrency, description: `تسوية مستحق ${channel.name_ar}` }
+        { accountId: await getAccountIdByRole(db, propertyId, channelArRole(channel.code)), debit: 0, credit: amountBookingCurrency, description: `تسوية مستحق ${channel.name_ar}` }
       ]
     });
-    applyContainerDelta(db, propertyId, container, amount, {
+    await applyContainerDelta(db, propertyId, container, amount, {
       txType: 'DEPOSIT',
       boxTxType: 'RECEIPT',
       description: `دفعة ${channel.name_ar} — ${String(params.reference).trim()}`,
@@ -846,7 +860,7 @@ export function recordPayout(
       referenceId: String(payoutId),
       userId: params.userId
     });
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'SYSTEM',
       severity: 'success',
@@ -865,22 +879,23 @@ export function recordPayout(
 }
 
 /** Manager-only variance write-off: Dr 5290 / Cr channel receivable, lines reduced FIFO. Never silent. */
-export function writeOffVariance(
-  db: DatabaseSync,
+export async function writeOffVariance(
+  db: Db,
   propertyId: number,
   params: { settlementId: number; amount: number; reason: string; userId: number; username: string }
-): { variance: number; status: string } {
+): Promise<{ variance: number; status: string }> {
   const amount = roundMoney(params.amount);
   if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'Write-off amount must be greater than 0', 400);
   if (!params.reason || params.reason.trim().length < 3) throw new ChannelError('REASON_REQUIRED', 'A reason is required to write off a variance', 400);
-  return withTransaction(db, () => {
-    const settlement = db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ?').get(params.settlementId, propertyId) as
+  return await withTransaction(async () => {
+    const db = getDb();
+    const settlement = await db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ?').get(params.settlementId, propertyId) as
       | { id: number; channel_id: number; variance: number; net_expected: number }
       | undefined;
     if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'Settlement not found', 404);
     if (amount > roundMoney(settlement.variance) + 0.005) throw new ChannelError('WRITE_OFF_TOO_LARGE', 'Write-off cannot exceed the open variance', 409);
-    const channel = getChannelById(db, propertyId, settlement.channel_id)!;
-    postJournalEntry(db, {
+    const channel = (await getChannelById(db, propertyId, settlement.channel_id))!;
+    await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'CHANNELS',
@@ -889,12 +904,12 @@ export function writeOffVariance(
       description: `شطب فرق تسوية ${channel.name_ar}: ${params.reason}`,
       createdBy: params.userId,
       lines: [
-        { accountId: getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_VARIANCE'), debit: amount, credit: 0, description: `شطب فرق تسوية: ${params.reason}`, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
-        { accountId: getAccountIdByRole(db, propertyId, channelArRole(channel.code)), debit: 0, credit: amount, description: `شطب مستحق ${channel.name_ar}` }
+        { accountId: await getAccountIdByRole(db, propertyId, 'EXP_CHANNEL_VARIANCE'), debit: amount, credit: 0, description: `شطب فرق تسوية: ${params.reason}`, costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
+        { accountId: await getAccountIdByRole(db, propertyId, channelArRole(channel.code)), debit: 0, credit: amount, description: `شطب مستحق ${channel.name_ar}` }
       ]
     });
     let remaining = amount;
-    const lines = db
+    const lines = await db
       .prepare(
         `SELECT l.id, l.net_expected, l.received FROM channel_settlement_lines l JOIN stays s ON s.id = l.stay_id
          WHERE l.settlement_id = ? ORDER BY s.check_out_date ASC, l.id ASC`
@@ -908,19 +923,19 @@ export function writeOffVariance(
       const net = roundMoney(line.net_expected - cut);
       const variance = roundMoney(net - line.received);
       const status = line.received <= 0 ? 'EXPECTED' : line.received < net ? 'PARTIAL' : Math.abs(variance) <= 0.005 ? 'RECEIVED' : 'VARIANCE';
-      db.prepare('UPDATE channel_settlement_lines SET net_expected = ?, variance = ?, status = ? WHERE id = ?').run(net, variance, status, line.id);
+      await db.prepare('UPDATE channel_settlement_lines SET net_expected = ?, variance = ?, status = ? WHERE id = ?').run(net, variance, status, line.id);
       remaining = roundMoney(remaining - cut);
     }
-    refreshSettlement(db, propertyId, params.settlementId);
-    const after = db.prepare('SELECT status, variance FROM channel_settlements WHERE id = ?').get(params.settlementId) as { status: string; variance: number };
+    await refreshSettlement(db, propertyId, params.settlementId);
+    const after = await db.prepare('SELECT status, variance FROM channel_settlements WHERE id = ?').get(params.settlementId) as { status: string; variance: number };
     return { variance: after.variance, status: after.status };
   });
 }
 
 // ─── The hard rule: no collect before receipt (channel-collected only) ─────
 
-export function getChannelOutstanding(db: DatabaseSync, propertyId: number, bookingId: number): { outstanding: number; channelName: string; currency: string } {
-  const rows = db
+export async function getChannelOutstanding(db: Db, propertyId: number, bookingId: number): Promise<{ outstanding: number; channelName: string; currency: string }> {
+  const rows = await db
     .prepare(
       `SELECT s.id AS stay_id, s.channel_net_receivable, b.currency, c.name_ar AS channel_name
        FROM stays s JOIN bookings b ON b.id = s.booking_id LEFT JOIN channels c ON c.id = b.channel_id
@@ -934,15 +949,15 @@ export function getChannelOutstanding(db: DatabaseSync, propertyId: number, book
   for (const r of rows) {
     currency = r.currency || currency;
     channelName = r.channel_name || channelName;
-    const received = (db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE stay_id = ?').get(r.stay_id) as { t: number }).t;
+    const received = (await db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE stay_id = ?').get(r.stay_id) as { t: number }).t;
     outstanding = roundMoney(outstanding + Math.max(0, roundMoney(r.channel_net_receivable - received)));
   }
   return { outstanding, channelName, currency };
 }
 
 /** Throws 409 CHANNEL_PAYOUT_NOT_RECEIVED while any channel-collected money is unreceived. */
-export function assertChannelCollected(db: DatabaseSync, propertyId: number, bookingId: number): { settled: boolean; outstanding: number } {
-  const { outstanding, channelName, currency } = getChannelOutstanding(db, propertyId, bookingId);
+export async function assertChannelCollected(db: Db, propertyId: number, bookingId: number): Promise<{ settled: boolean; outstanding: number }> {
+  const { outstanding, channelName, currency } = await getChannelOutstanding(db, propertyId, bookingId);
   if (outstanding > 0.005) {
     throw new ChannelError(
       'CHANNEL_PAYOUT_NOT_RECEIVED',
@@ -955,23 +970,23 @@ export function assertChannelCollected(db: DatabaseSync, propertyId: number, boo
 
 // ─── Manual block release / conflict resolution ────────────────────────────
 
-export function releaseBlockManually(db: DatabaseSync, propertyId: number, blockId: number, userId: number, reason: string): void {
+export async function releaseBlockManually(db: Db, propertyId: number, blockId: number, userId: number, reason: string): Promise<void> {
   if (!reason || reason.trim().length < 3) throw new ChannelError('REASON_REQUIRED', 'A reason is required to release a block manually', 400);
-  const row = db.prepare("UPDATE channel_blocks SET status = 'RELEASED', released_at = datetime('now'), release_reason = 'MANUAL', released_by = ? WHERE id = ? AND property_id = ? AND status IN ('ACTIVE','CONFLICT')").run(userId, blockId, propertyId);
+  const row = await db.prepare("UPDATE channel_blocks SET status = 'RELEASED', released_at = ?, release_reason = 'MANUAL', released_by = ? WHERE id = ? AND property_id = ? AND status IN ('ACTIVE','CONFLICT')").run(nowSql(), userId, blockId, propertyId);
   if (row.changes === 0) throw new ChannelError('BLOCK_NOT_FOUND', 'Block not found or already released', 404);
 }
 
-export function resolveConflict(
-  db: DatabaseSync,
+export async function resolveConflict(
+  db: Db,
   propertyId: number,
   conflictId: number,
   userId: number,
   resolution: 'KEEP_KELANY' | 'CANCEL_KELANY' | 'MOVED',
   note: string
-): void {
+): Promise<void> {
   const status = resolution === 'KEEP_KELANY' ? 'RESOLVED_KEEP_KELANY' : resolution === 'CANCEL_KELANY' ? 'RESOLVED_CANCEL_KELANY' : 'RESOLVED_MOVED';
-  const row = db.prepare(
-    "UPDATE channel_conflicts SET status = ?, resolved_by = ?, resolved_at = datetime('now'), resolution_note = ? WHERE id = ? AND property_id = ? AND status = 'OPEN'"
-  ).run(status, userId, note || '', conflictId, propertyId);
+  const row = await db.prepare(
+    "UPDATE channel_conflicts SET status = ?, resolved_by = ?, resolved_at = ?, resolution_note = ? WHERE id = ? AND property_id = ? AND status = 'OPEN'"
+  ).run(status, userId, nowSql(), note || '', conflictId, propertyId);
   if (row.changes === 0) throw new ChannelError('CONFLICT_NOT_FOUND', 'Conflict not found or already resolved', 404);
 }

@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
@@ -10,6 +10,7 @@ import {
   toWesternDigits
 } from './availabilityAssistantService.ts';
 import { addDaysISO, roundMoney } from '../utils/crypto.ts';
+
 
 /**
  * Morning daily briefing for the Kelany assistant (read-only).
@@ -29,7 +30,7 @@ import { addDaysISO, roundMoney } from '../utils/crypto.ts';
  *   (getAvailableRooms: half-day aware + channel blocks). Occupied =
  *   total − free − maintenance (a maintenance room is not "occupied",
  *   it is out of service — same categories as the board's roomStats).
- * - Expected collections: computeCollections (the daily collection
+ * - Expected collections: await computeCollections (the daily collection
  *   reminders) with the requested date as todayOverride — the monitor
  *   (expected/collected/remaining/overdue) and every due-today/overdue
  *   row, not just the remindable ones the window shows.
@@ -82,8 +83,8 @@ export function resolveBriefingDate(raw: string, todayISO: string): ResolvedBrie
 }
 
 /** «اليوم» in the property timezone (Africa/Cairo by default). */
-export function briefingToday(db: DatabaseSync, propertyId: number): string {
-  return todayInPropertyTimezone(db, propertyId);
+export async function briefingToday(db: Db, propertyId: number): Promise<string> {
+  return await todayInPropertyTimezone(db, propertyId);
 }
 
 export interface BriefingStayItem {
@@ -178,11 +179,11 @@ export interface DailyBriefing {
   approvals: { count: number; ownOnly: boolean; items: BriefingApprovalItem[] };
 }
 
-export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string): DailyBriefing {
+export async function getDailyBriefing(db: Db, user: AuthUser, date: string): Promise<DailyBriefing> {
   const pid = user.propertyId;
-  const baseCurrency = getBaseCurrency(db, pid);
+  const baseCurrency = await getBaseCurrency(db, pid);
   const dateLabel = formatDateAr(date);
-  const todayCairo = todayInPropertyTimezone(db, pid);
+  const todayCairo = await todayInPropertyTimezone(db, pid);
   const dateKind: BriefingDateKind =
     date === todayCairo ? 'today' : date === addDaysISO(todayCairo, 1) ? 'tomorrow' : date === addDaysISO(todayCairo, -1) ? 'yesterday' : 'date';
   const canBoard =
@@ -209,10 +210,10 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
       WHERE s.property_id = ?
     `;
     const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingCoveredDue: number }>();
-    const finFor = (bookingId: number) => {
+    const finFor = async (bookingId: number) => {
       const hit = finCache.get(bookingId);
       if (hit) return hit;
-      const fin = getBookingFinancialSummary(db, bookingId);
+      const fin = await getBookingFinancialSummary(db, bookingId);
       const v = {
         balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
         guestDue: Math.max(0, roundMoney(fin.guestDue)),
@@ -221,8 +222,8 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
       finCache.set(bookingId, v);
       return v;
     };
-    const toItem = (row: Record<string, unknown>): BriefingStayItem => {
-      const fin = finFor(Number(row.booking_id));
+    const toItem = async (row: Record<string, unknown>): Promise<BriefingStayItem> => {
+      const fin = await finFor(Number(row.booking_id));
       return {
         bookingNumber: String(row.booking_number),
         roomNumber: String(row.room_number),
@@ -235,34 +236,34 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
         vipLevel: String(row.vip_level || '')
       };
     };
-    const arrivalRows = db
+    const arrivalRows = await db
       .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
       .all(pid, date) as Array<Record<string, unknown>>;
     const arrivalsDone = Number(
-      (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, date) as { cnt: number }).cnt
+      (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, date) as { cnt: number }).cnt
     );
     arrivals = {
       count: arrivalRows.length,
       done: arrivalsDone,
-      items: arrivalRows.slice(0, MAX_ITEMS).map(toItem)
+      items: await Promise.all(arrivalRows.slice(0, MAX_ITEMS).map(toItem))
     };
-    const departureRows = db
+    const departureRows = await db
       .prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`)
       .all(pid, date) as Array<Record<string, unknown>>;
     const departuresDone = Number(
-      (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, date) as { cnt: number }).cnt
+      (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, date) as { cnt: number }).cnt
     );
     departures = {
       count: departureRows.length,
       done: departuresDone,
-      items: departureRows.slice(0, MAX_ITEMS).map(toItem)
+      items: await Promise.all(departureRows.slice(0, MAX_ITEMS).map(toItem))
     };
 
     // ---- Occupancy for the night [date, date+1): availability logic. ----
-    const day = getDayAvailability(db, pid, date, addDaysISO(date, 1));
+    const day = await getDayAvailability(db, pid, date, addDaysISO(date, 1));
     const maintenance = Number(
-      (db.prepare(
-        `SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1 AND status IN ('MAINTENANCE','OUT_OF_SERVICE')`
+      (await db.prepare(
+        `SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active AND status IN ('MAINTENANCE','OUT_OF_SERVICE')`
       ).get(pid) as { cnt: number }).cnt
     );
     const occupiedRooms = Math.max(0, day.totalRooms - day.freeCount - maintenance);
@@ -276,7 +277,7 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
     };
 
     // ---- Expected collections: the daily reminders, for this date. ----
-    const coll = computeCollections(db, pid, date);
+    const coll = await computeCollections(db, pid, date);
     const dueRows = coll.allRows.filter((r) => r.dueToday > 0.005 || r.overdue > 0.005);
     collections = {
       expectedToday: coll.monitor.expectedToday,
@@ -309,7 +310,7 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
   // ---- Pending approvals: the centre's own query, oldest first. ----
   let approvals: DailyBriefing['approvals'];
   if (canSeeAllApprovals) {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT ar.*, u1.full_name AS requester_name, bk.booking_number
          FROM approval_requests ar JOIN users u1 ON u1.id = ar.requested_by
@@ -319,7 +320,7 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
       )
       .all(pid) as Array<Record<string, unknown>>;
     const total = Number(
-      (db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`).get(pid) as { cnt: number }).cnt
+      (await db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`).get(pid) as { cnt: number }).cnt
     );
     approvals = {
       count: total,
@@ -340,7 +341,7 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
     // assistantService (requested_by = me), but ordered oldest first
     // like the centre view above: the oldest pending item is the one
     // that has waited longest for a decision.
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT ar.*, bk.booking_number
          FROM approval_requests ar
@@ -350,7 +351,7 @@ export function getDailyBriefing(db: DatabaseSync, user: AuthUser, date: string)
       )
       .all(pid, user.id) as Array<Record<string, unknown>>;
     const total = Number(
-      (db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND requested_by = ? AND status = 'PENDING_APPROVAL'`).get(pid, user.id) as { cnt: number }).cnt
+      (await db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND requested_by = ? AND status = 'PENDING_APPROVAL'`).get(pid, user.id) as { cnt: number }).cnt
     );
     approvals = {
       count: total,

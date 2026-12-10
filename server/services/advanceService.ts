@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, postJournalEntry } from './accountingService.ts';
 import {
@@ -15,7 +15,8 @@ import {
   getHrSettings,
   hrError,
   logHrArabic,
-  nextHrVoucher
+  nextHrVoucher,
+  nowSql
 } from './hrService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
@@ -42,15 +43,15 @@ export interface AdvanceRow {
   created_at: string;
 }
 
-export function getAdvanceOrThrow(db: DatabaseSync, propertyId: number, advanceId: number): AdvanceRow {
-  const row = db.prepare('SELECT * FROM employee_advances WHERE id = ? AND property_id = ?').get(advanceId, propertyId) as AdvanceRow | undefined;
+export async function getAdvanceOrThrow(db: Db, propertyId: number, advanceId: number): Promise<AdvanceRow> {
+  const row = await db.prepare('SELECT * FROM employee_advances WHERE id = ? AND property_id = ?').get(advanceId, propertyId) as AdvanceRow | undefined;
   if (!row) throw hrError('NOT_FOUND', 'السلفة غير موجودة', 404);
   return row;
 }
 
 /** The employee's open advance (DISBURSED/RECOVERING), if any. */
-export function openAdvanceFor(db: DatabaseSync, propertyId: number, employeeId: number): AdvanceRow | undefined {
-  return db
+export async function openAdvanceFor(db: Db, propertyId: number, employeeId: number): Promise<AdvanceRow | undefined> {
+  return await db
     .prepare(
       `SELECT * FROM employee_advances
        WHERE property_id = ? AND employee_id = ? AND status IN ('DISBURSED','RECOVERING')
@@ -60,12 +61,12 @@ export function openAdvanceFor(db: DatabaseSync, propertyId: number, employeeId:
 }
 
 /** Next installment due this run: last installment absorbs rounding (== remaining). */
-export function nextInstallmentFor(
-  db: DatabaseSync,
+export async function nextInstallmentFor(
+  db: Db,
   propertyId: number,
   employeeId: number
-): { advance: AdvanceRow; installment: number } | null {
-  const adv = openAdvanceFor(db, propertyId, employeeId);
+): Promise<{ advance: AdvanceRow; installment: number } | null> {
+  const adv = await openAdvanceFor(db, propertyId, employeeId);
   if (!adv) return null;
   const remaining = roundMoney(adv.remaining);
   if (remaining <= 0) return null;
@@ -79,10 +80,10 @@ export function nextInstallmentFor(
  * rows of NON-reversed runs only — so a reversed run restores the
  * advance exactly. Only touches DISBURSED/RECOVERING/SETTLED rows.
  */
-export function recomputeAdvanceState(db: DatabaseSync, propertyId: number, advanceId: number): void {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+export async function recomputeAdvanceState(db: Db, propertyId: number, advanceId: number): Promise<void> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (!['DISBURSED', 'RECOVERING', 'SETTLED'].includes(adv.status)) return;
-  const agg = db
+  const agg = await db
     .prepare(
       `SELECT COUNT(*) AS cnt, COALESCE(SUM(r.amount), 0) AS total
        FROM employee_advance_recoveries r
@@ -94,38 +95,38 @@ export function recomputeAdvanceState(db: DatabaseSync, propertyId: number, adva
   const remaining = roundMoney(Math.max(0, adv.amount - recovered));
   const paid = Number(agg.cnt || 0);
   const status = remaining <= 0 ? 'SETTLED' : paid > 0 ? 'RECOVERING' : 'DISBURSED';
-  db.prepare(
+  await db.prepare(
     `UPDATE employee_advances SET remaining = ?, installments_paid = ?, status = ? WHERE id = ? AND property_id = ?`
   ).run(remaining, paid, status, advanceId, propertyId);
 }
 
-export function recordRecovery(
-  db: DatabaseSync,
+export async function recordRecovery(
+  db: Db,
   propertyId: number,
   advanceId: number,
   runId: number,
   amount: number
-): void {
+): Promise<void> {
   const amt = roundMoney(amount);
   if (amt <= 0) return;
-  db.prepare(
+  await db.prepare(
     `INSERT INTO employee_advance_recoveries (property_id, advance_id, payroll_run_id, amount) VALUES (?, ?, ?, ?)`
   ).run(propertyId, advanceId, runId, amt);
-  recomputeAdvanceState(db, propertyId, advanceId);
+  await recomputeAdvanceState(db, propertyId, advanceId);
 }
 
 /** Request — creates the PENDING_APPROVAL row + voucher. The route then creates the approval request. */
-export function requestAdvance(
-  db: DatabaseSync,
+export async function requestAdvance(
+  db: Db,
   propertyId: number,
   input: { employeeId: number; amount: number; installments?: number; reason?: string },
   requester: AuthUser
-): AdvanceRow {
-  const emp = getEmployeeOrThrow(db, propertyId, input.employeeId);
+): Promise<AdvanceRow> {
+  const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw hrError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
-  const settings = getHrSettings(db, propertyId);
+  const settings = await getHrSettings(db, propertyId);
   const amount = roundMoney(Number(input.amount));
   if (!Number.isFinite(amount) || amount <= 0) throw hrError('VALIDATION_ERROR', 'مبلغ السلفة يجب أن يكون أكبر من صفر');
   const cap = roundMoney(settings.advanceMaxMonths * Number(emp.base_salary));
@@ -145,7 +146,7 @@ export function requestAdvance(
     );
   }
   if (!settings.advanceAllowMultiple) {
-    const open = openAdvanceFor(db, propertyId, emp.id);
+    const open = await openAdvanceFor(db, propertyId, emp.id);
     if (open) {
       throw hrError(
         'ADVANCE_ALREADY_OPEN',
@@ -154,17 +155,17 @@ export function requestAdvance(
       );
     }
   }
-  const voucher = nextHrVoucher(db, propertyId, 'employee_advances', 'voucher_number', 'ADV');
+  const voucher = await nextHrVoucher(db, propertyId, 'employee_advances', 'voucher_number', 'ADV');
   const installmentAmount = roundMoney(amount / installments);
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO employee_advances (property_id, voucher_number, employee_id, amount, installments, installment_amount, remaining, reason, status, requested_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?)`
     )
     .run(propertyId, voucher, emp.id, amount, installments, installmentAmount, amount, String(input.reason || ''), requester.id);
   const id = Number(res.lastInsertRowid);
-  const adv = getAdvanceOrThrow(db, propertyId, id);
-  emitNotification(db, {
+  const adv = await getAdvanceOrThrow(db, propertyId, id);
+  await emitNotification(db, {
     propertyId,
     type: 'ADVANCE_REQUESTED',
     audience: { roleCode: 'HOTEL_MANAGER' },
@@ -178,7 +179,7 @@ export function requestAdvance(
     data: { advanceId: id, voucherNumber: voucher, amount, installments },
     dedupKey: `ADVANCE:${voucher}`
   });
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: requester, action: 'ADVANCE_REQUESTED', entityType: 'EMPLOYEE_ADVANCE', entityId: id,
     entityLabel: voucher, messageAr: `تم طلب سلفة ${voucher} للموظف ${emp.full_name} بقيمة ${amount} على ${installments} قسط — ${String(input.reason || '')}`,
     after: { voucherNumber: voucher, amount, installments }
@@ -187,28 +188,28 @@ export function requestAdvance(
 }
 
 /** Approval executor (called from approvalService): PENDING_APPROVAL -> APPROVED. No money moves. */
-export function executeAdvanceApproval(
-  db: DatabaseSync,
+export async function executeAdvanceApproval(
+  db: Db,
   propertyId: number,
   advanceId: number,
   approver: AuthUser
-): { advanceId: number; voucherNumber: string } {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+): Promise<{ advanceId: number; voucherNumber: string }> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (adv.status === 'APPROVED') return { advanceId: adv.id, voucherNumber: adv.voucher_number };
   if (adv.status !== 'PENDING_APPROVAL') {
     throw new AccountingError('INVALID_ADVANCE_STATE', `السلفة ${adv.voucher_number} ليست في حالة انتظار الاعتماد (${adv.status})`, 409);
   }
-  const upd = db
+  const upd = await db
     .prepare(`UPDATE employee_advances SET status = 'APPROVED' WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`)
     .run(advanceId, propertyId);
   if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة السلفة أثناء الاعتماد', 409);
-  const emp = getEmployeeOrThrow(db, propertyId, adv.employee_id);
-  logHrArabic(db, {
+  const emp = await getEmployeeOrThrow(db, propertyId, adv.employee_id);
+  await logHrArabic(db, {
     propertyId, user: approver, action: 'ADVANCE_APPROVED', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number, messageAr: `تم اعتماد سلفة ${adv.voucher_number} للموظف ${emp.full_name} بقيمة ${adv.amount} — بانتظار الصرف`,
     after: { status: 'APPROVED', amount: adv.amount }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId, type: 'ADVANCE_DECIDED', severity: 'success', audience: { userId: adv.requested_by },
     titleAr: `تم اعتماد السلفة (${adv.voucher_number})`, titleEn: `Advance Approved (${adv.voucher_number})`,
     bodyAr: `تم اعتماد سلفة ${adv.amount} للموظف ${emp.full_name} — بانتظار الصرف.`,
@@ -221,13 +222,13 @@ export function executeAdvanceApproval(
 }
 
 /** Rejection side effect (called from approvalService): PENDING_APPROVAL -> REJECTED. Nothing moves. */
-export function rejectAdvance(db: DatabaseSync, propertyId: number, advanceId: number, reason: string, user: AuthUser): void {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+export async function rejectAdvance(db: Db, propertyId: number, advanceId: number, reason: string, user: AuthUser): Promise<void> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (adv.status !== 'PENDING_APPROVAL') return;
-  db.prepare(
+  await db.prepare(
     `UPDATE employee_advances SET status = 'REJECTED', rejection_reason = ? WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
   ).run(reason, advanceId, propertyId);
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user, action: 'ADVANCE_REJECTED', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number, messageAr: `تم رفض سلفة ${adv.voucher_number} بقيمة ${adv.amount} — السبب: ${reason}`,
     reason, after: { status: 'REJECTED' }
@@ -240,27 +241,27 @@ export function rejectAdvance(db: DatabaseSync, propertyId: number, advanceId: n
  * primary box. Refuses 409 naming the available amount when short.
  * Caller owns the transaction.
  */
-export function disburseAdvance(
-  db: DatabaseSync,
+export async function disburseAdvance(
+  db: Db,
   propertyId: number,
   advanceId: number,
   containerId: number,
   actor: AuthUser
-): { journalEntryId: number; journalNumber: string } {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+): Promise<{ journalEntryId: number; journalNumber: string }> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (adv.status !== 'APPROVED') {
     throw hrError('INVALID_ADVANCE_STATE', `السلفة ${adv.voucher_number} ليست في حالة معتمدة بانتظار الصرف (${adv.status})`, 409);
   }
-  const base = getBaseCurrency(db, propertyId);
-  const container = getContainerOrThrow(db, propertyId, Number(containerId));
-  assertBaseCurrencyContainer(db, propertyId, container);
+  const base = await getBaseCurrency(db, propertyId);
+  const container = await getContainerOrThrow(db, propertyId, Number(containerId));
+  await assertBaseCurrencyContainer(db, propertyId, container);
   const amount = roundMoney(adv.amount);
-  const portionBoxId = resolvePortionBoxId(db, propertyId, container, null);
+  const portionBoxId = await resolvePortionBoxId(db, propertyId, container, null);
   if (!portionBoxId) throw hrError('CASH_BOX_NOT_FOUND', `الحاوية ${container.name_ar} غير مرتبطة بأي خزنة`, 404);
-  const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(portionBoxId, propertyId) as
+  const box = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(portionBoxId, propertyId) as
     | { name_ar: string }
     | undefined;
-  const portion = getPortionBalance(db, propertyId, container.id, portionBoxId);
+  const portion = await getPortionBalance(db, propertyId, container.id, portionBoxId);
   if (portion < amount) {
     throw hrError(
       'INSUFFICIENT_CASH',
@@ -268,8 +269,8 @@ export function disburseAdvance(
       409
     );
   }
-  const emp = getEmployeeOrThrow(db, propertyId, adv.employee_id);
-  const je = postJournalEntry(db, {
+  const emp = await getEmployeeOrThrow(db, propertyId, adv.employee_id);
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'HR_ADVANCE',
@@ -279,11 +280,11 @@ export function disburseAdvance(
     createdBy: adv.requested_by,
     approvedBy: actor.id,
     lines: [
-      { accountId: getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: amount, credit: 0, description: `سلفة ${adv.voucher_number} — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: emp.id },
+      { accountId: await getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: amount, credit: 0, description: `سلفة ${adv.voucher_number} — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: emp.id },
       { accountId: container.account_id, debit: 0, credit: amount, description: adv.voucher_number, partyType: 'EMPLOYEE', partyId: emp.id }
     ]
   });
-  applyContainerDelta(db, propertyId, container, -amount, {
+  await applyContainerDelta(db, propertyId, container, -amount, {
     txType: 'WITHDRAWAL',
     boxTxType: 'PAYMENT',
     description: `صرف سلفة ${adv.voucher_number} — ${emp.full_name}`,
@@ -293,15 +294,15 @@ export function disburseAdvance(
     referenceId: String(adv.id),
     userId: actor.id
   });
-  const upd = db
+  const upd = await db
     .prepare(
       `UPDATE employee_advances
-       SET status = 'DISBURSED', disbursed_at = datetime('now'), disbursed_by = ?, disbursed_container_id = ?, disbursed_journal_entry_id = ?
+       SET status = 'DISBURSED', disbursed_at = ?, disbursed_by = ?, disbursed_container_id = ?, disbursed_journal_entry_id = ?
        WHERE id = ? AND property_id = ? AND status = 'APPROVED'`
     )
-    .run(actor.id, container.id, je.id, adv.id, propertyId);
+    .run(nowSql(), actor.id, container.id, je.id, adv.id, propertyId);
   if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة السلفة أثناء الصرف', 409);
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'ADVANCE_DISBURSED', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number,
     messageAr: `تم صرف سلفة ${adv.voucher_number} للموظف ${emp.full_name} بقيمة ${amount} ${base} من حاوية ${container.name_ar} (خزنة ${box?.name_ar || ''}) — قيد ${je.entryNumber}`,
@@ -312,23 +313,23 @@ export function disburseAdvance(
 }
 
 /** Early cash settlement — employee pays the remainder in cash: Dr container / Cr 1207, status SETTLED. */
-export function settleAdvanceEarly(
-  db: DatabaseSync,
+export async function settleAdvanceEarly(
+  db: Db,
   propertyId: number,
   advanceId: number,
   containerId: number,
   actor: AuthUser
-): { journalEntryId: number; journalNumber: string } {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+): Promise<{ journalEntryId: number; journalNumber: string }> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (!['DISBURSED', 'RECOVERING'].includes(adv.status)) {
     throw hrError('INVALID_ADVANCE_STATE', `السلفة ${adv.voucher_number} لا يمكن تسويتها مبكرًا في حالتها الحالية (${adv.status})`, 409);
   }
   const remaining = roundMoney(adv.remaining);
   if (remaining <= 0) throw hrError('INVALID_ADVANCE_STATE', `السلفة ${adv.voucher_number} مسددة بالكامل بالفعل`, 409);
-  const container = getContainerOrThrow(db, propertyId, Number(containerId));
-  assertBaseCurrencyContainer(db, propertyId, container);
-  const emp = getEmployeeOrThrow(db, propertyId, adv.employee_id);
-  const je = postJournalEntry(db, {
+  const container = await getContainerOrThrow(db, propertyId, Number(containerId));
+  await assertBaseCurrencyContainer(db, propertyId, container);
+  const emp = await getEmployeeOrThrow(db, propertyId, adv.employee_id);
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'HR_ADVANCE_SETTLE',
@@ -339,23 +340,23 @@ export function settleAdvanceEarly(
     approvedBy: actor.id,
     lines: [
       { accountId: container.account_id, debit: remaining, credit: 0, description: `تسوية سلفة ${adv.voucher_number}`, partyType: 'EMPLOYEE', partyId: emp.id },
-      { accountId: getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: 0, credit: remaining, description: adv.voucher_number, partyType: 'EMPLOYEE', partyId: emp.id }
+      { accountId: await getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: 0, credit: remaining, description: adv.voucher_number, partyType: 'EMPLOYEE', partyId: emp.id }
     ]
   });
-  applyContainerDelta(db, propertyId, container, remaining, {
+  await applyContainerDelta(db, propertyId, container, remaining, {
     txType: 'DEPOSIT',
     boxTxType: 'RECEIPT',
     description: `تسوية مبكرة لسلفة ${adv.voucher_number} — ${emp.full_name}`,
     journalEntryId: je.id,
-    boxId: resolvePortionBoxId(db, propertyId, container, null),
+    boxId: await resolvePortionBoxId(db, propertyId, container, null),
     referenceType: 'ADVANCE',
     referenceId: String(adv.id),
     userId: actor.id
   });
-  db.prepare(
+  await db.prepare(
     `UPDATE employee_advances SET status = 'SETTLED', remaining = 0, installments_paid = installments WHERE id = ? AND property_id = ?`
   ).run(adv.id, propertyId);
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'ADVANCE_SETTLED_EARLY', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number,
     messageAr: `تمت تسوية سلفة ${adv.voucher_number} مبكرًا نقدًا بقيمة ${remaining} من ${emp.full_name} — قيد ${je.entryNumber}`,
@@ -365,25 +366,25 @@ export function settleAdvanceEarly(
 }
 
 /** Cancel — APPROVED (undisbursed) only, manager only (route permission). */
-export function cancelAdvance(
-  db: DatabaseSync,
+export async function cancelAdvance(
+  db: Db,
   propertyId: number,
   advanceId: number,
   reason: string,
   actor: AuthUser
-): AdvanceRow {
-  const adv = getAdvanceOrThrow(db, propertyId, advanceId);
+): Promise<AdvanceRow> {
+  const adv = await getAdvanceOrThrow(db, propertyId, advanceId);
   if (adv.status !== 'APPROVED') {
     throw hrError('INVALID_ADVANCE_STATE', `لا يمكن إلغاء سلفة ${adv.voucher_number} في حالتها الحالية (${adv.status}) — الإلغاء فقط قبل الصرف`, 409);
   }
   if (!reason || !String(reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب الإلغاء مطلوب', 400);
-  db.prepare(`UPDATE employee_advances SET status = 'CANCELLED', rejection_reason = ? WHERE id = ? AND property_id = ?`).run(
+  await db.prepare(`UPDATE employee_advances SET status = 'CANCELLED', rejection_reason = ? WHERE id = ? AND property_id = ?`).run(
     String(reason).trim(), advanceId, propertyId
   );
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'ADVANCE_CANCELLED', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number, messageAr: `تم إلغاء سلفة ${adv.voucher_number} قبل صرفها — السبب: ${reason}`,
     reason, after: { status: 'CANCELLED' }
   });
-  return getAdvanceOrThrow(db, propertyId, advanceId);
+  return await getAdvanceOrThrow(db, propertyId, advanceId);
 }

@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, getBoxIdByDepartment, getContainerOrThrow } from './cashContainerService.ts';
@@ -94,9 +94,9 @@ export const SERVICE_TYPE_AR: Record<string, string> = {
 
 const MANAGER_ROLES = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'ACCOUNTING_MANAGER']);
 
-export function getGuestCreditBalance(db: DatabaseSync, propertyId: number, guestId: number): GuestCreditBalance {
-  const currency = getBaseCurrency(db, propertyId);
-  const row = db
+export async function getGuestCreditBalance(db: Db, propertyId: number, guestId: number): Promise<GuestCreditBalance> {
+  const currency = await getBaseCurrency(db, propertyId);
+  const row = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN type = 'TOP_UP' AND status = 'APPROVED' THEN amount ELSE 0 END), 0) AS top_up,
@@ -135,13 +135,13 @@ export function getGuestCreditBalance(db: DatabaseSync, propertyId: number, gues
  * a stay — checked-out stays count, so a refund after check-out stays
  * possible). A guest with no booking at all is invisible to them.
  */
-export function assertGuestCreditVisible(db: DatabaseSync, propertyId: number, user: AuthUser, guestId: number): void {
-  const guest = db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
+export async function assertGuestCreditVisible(db: Db, propertyId: number, user: AuthUser, guestId: number): Promise<void> {
+  const guest = await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
     | { id: number }
     | undefined;
   if (!guest) throw new GuestCreditError('GUEST_NOT_FOUND', 'الضيف غير موجود', 404);
   if (MANAGER_ROLES.has(user.roleCode)) return;
-  const rel = db
+  const rel = await db
     .prepare(
       `SELECT 1 AS ok FROM bookings
         WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED', 'NO_SHOW')
@@ -159,16 +159,16 @@ export function assertGuestCreditVisible(db: DatabaseSync, propertyId: number, u
   }
 }
 
-function getGuestOrThrow(db: DatabaseSync, propertyId: number, guestId: number): { id: number } {
-  const guest = db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
+async function getGuestOrThrow(db: Db, propertyId: number, guestId: number): Promise<{ id: number }> {
+  const guest = await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
     | { id: number }
     | undefined;
   if (!guest) throw new GuestCreditError('GUEST_NOT_FOUND', 'الضيف غير موجود', 404);
   return guest;
 }
 
-export function getGuestCreditTxOrThrow(db: DatabaseSync, propertyId: number, txId: number): GuestCreditTx {
-  const row = db.prepare('SELECT * FROM guest_credit_transactions WHERE id = ? AND property_id = ?').get(txId, propertyId) as
+export async function getGuestCreditTxOrThrow(db: Db, propertyId: number, txId: number): Promise<GuestCreditTx> {
+  const row = await db.prepare('SELECT * FROM guest_credit_transactions WHERE id = ? AND property_id = ?').get(txId, propertyId) as
     | GuestCreditTx
     | undefined;
   if (!row) throw new GuestCreditError('CREDIT_TX_NOT_FOUND', 'عملية الرصيد غير موجودة', 404);
@@ -176,14 +176,14 @@ export function getGuestCreditTxOrThrow(db: DatabaseSync, propertyId: number, tx
 }
 
 /** Remaining (base currency) on one service order, after cash payments and credit spends. */
-function serviceRemaining(
-  db: DatabaseSync,
+async function serviceRemaining(
+  db: Db,
   propertyId: number,
   serviceType: GuestCreditServiceType,
   serviceOrderId: number
-): { total: number; remaining: number; bookingId: number | null; guestId: number | null; reference: string } {
+): Promise<{ total: number; remaining: number; bookingId: number | null; guestId: number | null; reference: string }> {
   if (serviceType === 'FB') {
-    const o = db
+    const o = await db
       .prepare(`SELECT id, total_amount, payment_status, order_type, booking_id, guest_id, order_number FROM pos_orders WHERE id = ? AND property_id = ?`)
       .get(serviceOrderId, propertyId) as
       | { id: number; total_amount: number; payment_status: string; order_type: string; booking_id: number | null; guest_id: number | null; order_number: string }
@@ -197,19 +197,19 @@ function serviceRemaining(
         409
       );
     }
-    const paid = db
+    const paid = await db
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
          WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
       )
       .get(serviceOrderId, propertyId) as { t: number };
-    const pending = db
+    const pending = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
          WHERE pos_order_id = ? AND property_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
       )
       .get(serviceOrderId, propertyId) as { t: number };
-    const spent = db
+    const spent = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
          WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')`
@@ -219,14 +219,14 @@ function serviceRemaining(
     return { total: roundMoney(Number(o.total_amount || 0)), remaining, bookingId: o.booking_id, guestId: o.guest_id, reference: o.order_number };
   }
   if (serviceType === 'LAUNDRY') {
-    const o = db
+    const o = await db
       .prepare(`SELECT id, total_amount, status, booking_id, guest_id, order_number FROM laundry_orders WHERE id = ? AND property_id = ?`)
       .get(serviceOrderId, propertyId) as
       | { id: number; total_amount: number; status: string; booking_id: number | null; guest_id: number | null; order_number: string }
       | undefined;
     if (!o) throw new GuestCreditError('SERVICE_NOT_FOUND', 'طلب اللاندري غير موجود', 404);
     if (o.status === 'CANCELLED') throw new GuestCreditError('SERVICE_VOIDED', 'طلب اللاندري ملغى', 409);
-    const spent = db
+    const spent = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
          WHERE service_type = 'LAUNDRY' AND service_order_id = ? AND property_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')`
@@ -235,14 +235,14 @@ function serviceRemaining(
     return { total: roundMoney(Number(o.total_amount || 0)), remaining: roundMoney(Number(o.total_amount || 0) - Number(spent.t || 0)), bookingId: o.booking_id, guestId: o.guest_id, reference: o.order_number };
   }
   if (serviceType === 'TOURS') {
-    const o = db
+    const o = await db
       .prepare(`SELECT id, total_amount, status, booking_id, guest_id, tour_booking_number FROM tour_bookings WHERE id = ? AND property_id = ?`)
       .get(serviceOrderId, propertyId) as
       | { id: number; total_amount: number; status: string; booking_id: number | null; guest_id: number | null; tour_booking_number: string }
       | undefined;
     if (!o) throw new GuestCreditError('SERVICE_NOT_FOUND', 'حجز الرحلة غير موجود', 404);
     if (o.status === 'CANCELLED') throw new GuestCreditError('SERVICE_VOIDED', 'حجز الرحلة ملغى', 409);
-    const spent = db
+    const spent = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
          WHERE service_type = 'TOURS' AND service_order_id = ? AND property_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')`
@@ -259,8 +259,8 @@ function serviceRemaining(
  * creates the approval request (GUEST_CREDIT_SPEND) and stores its id
  * on the row — approvalService executes it via executeSpendApproval.
  */
-export function createSpendTx(
-  db: DatabaseSync,
+export async function createSpendTx(
+  db: Db,
   params: {
     propertyId: number;
     user: AuthUser;
@@ -273,17 +273,17 @@ export function createSpendTx(
     serviceReference?: string;
     notes?: string;
   }
-): GuestCreditTx {
+): Promise<GuestCreditTx> {
   const { propertyId, user } = params;
   const amount = roundMoney(Number(params.amount || 0));
   if (!(amount > 0)) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الصرف يجب أن يكون أكبر من صفر', 400);
-  getGuestOrThrow(db, propertyId, params.guestId);
-  const currency = getBaseCurrency(db, propertyId);
+  await getGuestOrThrow(db, propertyId, params.guestId);
+  const currency = await getBaseCurrency(db, propertyId);
 
   let bookingId = params.bookingId ?? null;
   let serviceReference = params.serviceReference || null;
   if (params.serviceOrderId) {
-    const svc = serviceRemaining(db, propertyId, params.serviceType, params.serviceOrderId);
+    const svc = await serviceRemaining(db, propertyId, params.serviceType, params.serviceOrderId);
     if (svc.guestId && svc.guestId !== params.guestId) {
       throw new GuestCreditError('SERVICE_GUEST_MISMATCH', 'هذا الطلب يخص ضيفًا آخر — لا يمكن صرفه من هذا الرصيد', 403);
     }
@@ -298,7 +298,7 @@ export function createSpendTx(
     serviceReference = serviceReference ?? svc.reference;
   }
   if (bookingId) {
-    const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, propertyId) as
+    const bk = await db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, propertyId) as
       | { primary_guest_id: number }
       | undefined;
     if (!bk) throw new GuestCreditError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
@@ -307,7 +307,7 @@ export function createSpendTx(
     }
   }
 
-  const bal = getGuestCreditBalance(db, propertyId, params.guestId);
+  const bal = await getGuestCreditBalance(db, propertyId, params.guestId);
   if (amount > bal.available + 0.005) {
     throw new GuestCreditError(
       'INSUFFICIENT_GUEST_CREDIT',
@@ -321,7 +321,7 @@ export function createSpendTx(
   // that never existed. Anything without a booking is DIRECT (the
   // spend itself recognises the revenue: Dr 2304 / Cr revenue).
   const serviceKind = params.serviceKind === 'FOLIO' && !bookingId ? 'DIRECT' : params.serviceKind;
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO guest_credit_transactions
          (property_id, guest_id, booking_id, type, status, amount, currency, service_type, service_kind,
@@ -341,8 +341,8 @@ export function createSpendTx(
       params.notes || '',
       user.id
     );
-  const tx = getGuestCreditTxOrThrow(db, propertyId, Number(ins.lastInsertRowid));
-  writeArabicAuditLog(db, {
+  const tx = await getGuestCreditTxOrThrow(db, propertyId, Number(ins.lastInsertRowid));
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -362,20 +362,20 @@ export function createSpendTx(
  * the approval request (GUEST_CREDIT_REFUND); only a manager decision
  * executes it — see executeRefundApproval.
  */
-export function createRefundTx(
-  db: DatabaseSync,
+export async function createRefundTx(
+  db: Db,
   params: { propertyId: number; user: AuthUser; guestId: number; amount: number; containerId: number; notes?: string }
-): GuestCreditTx {
+): Promise<GuestCreditTx> {
   const { propertyId, user } = params;
   const amount = roundMoney(Number(params.amount || 0));
   if (!(amount > 0)) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الاسترداد يجب أن يكون أكبر من صفر', 400);
-  getGuestOrThrow(db, propertyId, params.guestId);
-  const currency = getBaseCurrency(db, propertyId);
-  const container = getContainerOrThrow(db, propertyId, params.containerId);
+  await getGuestOrThrow(db, propertyId, params.guestId);
+  const currency = await getBaseCurrency(db, propertyId);
+  const container = await getContainerOrThrow(db, propertyId, params.containerId);
   if (String(container.currency || currency).toUpperCase() !== currency.toUpperCase()) {
     throw new GuestCreditError('CURRENCY_MISMATCH', `حاوية الاسترداد بعملة ${container.currency} — الاسترداد بعملة الفندق الأساسية (${currency})`, 409);
   }
-  const bal = getGuestCreditBalance(db, propertyId, params.guestId);
+  const bal = await getGuestCreditBalance(db, propertyId, params.guestId);
   if (amount > bal.available + 0.005) {
     throw new GuestCreditError(
       'INSUFFICIENT_GUEST_CREDIT',
@@ -383,15 +383,15 @@ export function createRefundTx(
       409
     );
   }
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO guest_credit_transactions
          (property_id, guest_id, type, status, amount, currency, container_id, notes, created_by)
        VALUES (?, ?, 'REFUND', 'PENDING_APPROVAL', ?, ?, ?, ?, ?)`
     )
     .run(propertyId, params.guestId, amount, currency, params.containerId, params.notes || '', user.id);
-  const tx = getGuestCreditTxOrThrow(db, propertyId, Number(ins.lastInsertRowid));
-  writeArabicAuditLog(db, {
+  const tx = await getGuestCreditTxOrThrow(db, propertyId, Number(ins.lastInsertRowid));
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -411,16 +411,16 @@ export function createRefundTx(
  * excluding this very transaction (a second pending spend may have
  * been approved first).
  */
-export function executeSpendApproval(
-  db: DatabaseSync,
+export async function executeSpendApproval(
+  db: Db,
   propertyId: number,
   tx: GuestCreditTx,
   approver: AuthUser
-): { transactionId: number; journalEntryId: number } {
+): Promise<{ transactionId: number; journalEntryId: number }> {
   if (tx.status !== 'PENDING_APPROVAL') {
     throw new GuestCreditError('INVALID_CREDIT_STATE', 'عملية الصرف ليست في حالة انتظار الاعتماد', 409);
   }
-  const bal = getGuestCreditBalance(db, propertyId, tx.guest_id);
+  const bal = await getGuestCreditBalance(db, propertyId, tx.guest_id);
   // This transaction is still pending, so `available` already excludes
   // it — availability here means balance minus OTHER reservations
   // (available + this transaction's own reservation). By construction
@@ -434,13 +434,13 @@ export function executeSpendApproval(
       409
     );
   }
-  const creditAccId = getAccountIdByRole(db, propertyId, 'GUEST_CREDIT');
+  const creditAccId = await getAccountIdByRole(db, propertyId, 'GUEST_CREDIT');
   const svcLabel = `${SERVICE_TYPE_AR[tx.service_type || 'OTHER']}${tx.service_reference ? ` ${tx.service_reference}` : ''}`;
   let je: { id: number };
   if (tx.service_kind === 'FOLIO') {
     // The service already recognised its revenue when charged
     // (Dr GUEST_AR / Cr revenue) — the spend settles the receivable.
-    je = postJournalEntry(db, {
+    je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'GUEST_CREDIT',
@@ -451,7 +451,7 @@ export function executeSpendApproval(
       approvedBy: approver.id,
       lines: [
         { accountId: creditAccId, debit: tx.amount, credit: 0, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id },
-        { accountId: getAccountIdByRole(db, propertyId, 'GUEST_AR'), debit: 0, credit: tx.amount, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id }
+        { accountId: await getAccountIdByRole(db, propertyId, 'GUEST_AR'), debit: 0, credit: tx.amount, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id }
       ]
     });
   } else {
@@ -459,7 +459,7 @@ export function executeSpendApproval(
     // revenue recognition moment: Dr 2304 / Cr service revenue.
     const revRole =
       tx.service_type === 'FB' ? 'REV_FB' : tx.service_type === 'LAUNDRY' ? 'REV_LAUNDRY' : tx.service_type === 'TOURS' ? 'REV_TOURS' : 'REV_OTHER';
-    je = postJournalEntry(db, {
+    je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'GUEST_CREDIT',
@@ -470,14 +470,14 @@ export function executeSpendApproval(
       approvedBy: approver.id,
       lines: [
         { accountId: creditAccId, debit: tx.amount, credit: 0, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id },
-        { accountId: getAccountIdByRole(db, propertyId, revRole), debit: 0, credit: tx.amount, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id }
+        { accountId: await getAccountIdByRole(db, propertyId, revRole), debit: 0, credit: tx.amount, description: svcLabel, partyType: 'GUEST', partyId: tx.guest_id }
       ]
     });
   }
-  db.prepare(
-    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = datetime('now') WHERE id = ?`
-  ).run(je.id, approver.id, tx.id);
-  writeArabicAuditLog(db, {
+  await db.prepare(
+    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = ? WHERE id = ?`
+  ).run(je.id, approver.id, new Date().toISOString(), tx.id);
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,
@@ -492,7 +492,7 @@ export function executeSpendApproval(
   // payment approval); the archive check reads the folio due, which
   // already subtracts this approved spend.
   if (tx.service_type === 'FB' && tx.booking_id) {
-    autoArchiveFbCard(db, propertyId, tx.booking_id, approver);
+    await autoArchiveFbCard(db, propertyId, tx.booking_id, approver);
   }
   return { transactionId: tx.id, journalEntryId: je.id };
 }
@@ -503,19 +503,19 @@ export function executeSpendApproval(
  * applyContainerDelta refuses a negative portion (409), so a refund
  * can never overdraw the container.
  */
-export function executeRefundApproval(
-  db: DatabaseSync,
+export async function executeRefundApproval(
+  db: Db,
   propertyId: number,
   tx: GuestCreditTx,
   approver: AuthUser
-): { transactionId: number; journalEntryId: number } {
+): Promise<{ transactionId: number; journalEntryId: number }> {
   if (tx.status !== 'PENDING_APPROVAL') {
     throw new GuestCreditError('INVALID_CREDIT_STATE', 'طلب الاسترداد ليس في حالة انتظار الاعتماد', 409);
   }
   if (!tx.container_id) {
     throw new GuestCreditError('REFUND_CONTAINER_MISSING', 'طلب الاسترداد بلا حاوية نقدية', 409);
   }
-  const bal = getGuestCreditBalance(db, propertyId, tx.guest_id);
+  const bal = await getGuestCreditBalance(db, propertyId, tx.guest_id);
   // Same self-exclusion as the spend executor: `available` already
   // subtracts this transaction's own reservation.
   const availableExclSelf = roundMoney(bal.available + tx.amount);
@@ -526,9 +526,9 @@ export function executeRefundApproval(
       409
     );
   }
-  const container = getContainerOrThrow(db, propertyId, tx.container_id);
-  const creditAccId = getAccountIdByRole(db, propertyId, 'GUEST_CREDIT');
-  const je = postJournalEntry(db, {
+  const container = await getContainerOrThrow(db, propertyId, tx.container_id);
+  const creditAccId = await getAccountIdByRole(db, propertyId, 'GUEST_CREDIT');
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'GUEST_CREDIT',
@@ -545,13 +545,13 @@ export function executeRefundApproval(
   // Cash leaves the FRONT_DESK portion of the container when the
   // container is linked to it (guest money lives at reception);
   // otherwise the container's primary portion.
-  const fdBoxId = getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
+  const fdBoxId = await getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
   const linkedToFd =
     fdBoxId !== null &&
-    (db.prepare('SELECT 1 AS ok FROM cash_box_containers WHERE container_id = ? AND cash_box_id = ?').get(container.id, fdBoxId) as
+    (await db.prepare('SELECT 1 AS ok FROM cash_box_containers WHERE container_id = ? AND cash_box_id = ?').get(container.id, fdBoxId) as
       | { ok: number }
       | undefined);
-  applyContainerDelta(db, propertyId, container, -tx.amount, {
+  await applyContainerDelta(db, propertyId, container, -tx.amount, {
     txType: 'WITHDRAWAL',
     boxTxType: 'PAYMENT',
     description: `استرداد رصيد ضيف ${tx.id}`,
@@ -561,10 +561,10 @@ export function executeRefundApproval(
     referenceType: 'GUEST_CREDIT_REFUND',
     referenceId: String(tx.id)
   });
-  db.prepare(
-    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = datetime('now') WHERE id = ?`
-  ).run(je.id, approver.id, tx.id);
-  writeArabicAuditLog(db, {
+  await db.prepare(
+    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = ? WHERE id = ?`
+  ).run(je.id, approver.id, new Date().toISOString(), tx.id);
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,
@@ -579,12 +579,12 @@ export function executeRefundApproval(
 }
 
 /** Rejection side effect: the transaction is REJECTED — its reservation releases automatically (computed balance). */
-export function markGuestCreditRejected(db: DatabaseSync, txId: number, reason: string, userId: number): void {
-  db.prepare(
+export async function markGuestCreditRejected(db: Db, txId: number, reason: string, userId: number): Promise<void> {
+  await db.prepare(
     `UPDATE guest_credit_transactions
-     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = datetime('now')
+     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = ?
      WHERE id = ? AND status = 'PENDING_APPROVAL'`
-  ).run(reason, userId, txId);
+  ).run(reason, userId, new Date().toISOString(), txId);
 }
 
 /**
@@ -596,8 +596,8 @@ export function markGuestCreditRejected(db: DatabaseSync, txId: number, reason: 
  * only known at approval, so they are inserted APPROVED by
  * recordTopUpFromPayment instead.
  */
-export function createPendingTopUpTx(
-  db: DatabaseSync,
+export async function createPendingTopUpTx(
+  db: Db,
   params: {
     propertyId: number;
     guestId: number;
@@ -607,15 +607,15 @@ export function createPendingTopUpTx(
     approvalRequestId: number;
     createdBy: number;
   }
-): GuestCreditTx {
-  const ins = db
+): Promise<GuestCreditTx> {
+  const ins = await db
     .prepare(
       `INSERT INTO guest_credit_transactions
          (property_id, guest_id, type, status, amount, currency, payment_id, approval_request_id, notes, created_by)
        VALUES (?, ?, 'TOP_UP', 'PENDING_APPROVAL', ?, ?, ?, ?, 'شحن رصيد مباشر — بانتظار الاعتماد', ?)`
     )
     .run(params.propertyId, params.guestId, roundMoney(params.amount), params.currency, params.paymentId, params.approvalRequestId, params.createdBy);
-  return getGuestCreditTxOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
+  return await getGuestCreditTxOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
 }
 
 /**
@@ -623,24 +623,24 @@ export function createPendingTopUpTx(
  * executor / gateway settlement). Returns the row, or null when no
  * pending row exists for the payment (caller falls back to inserting).
  */
-export function approvePendingTopUpForPayment(
-  db: DatabaseSync,
+export async function approvePendingTopUpForPayment(
+  db: Db,
   propertyId: number,
   paymentId: number,
   journalEntryId: number,
   approverId: number
-): GuestCreditTx | null {
-  const tx = db
+): Promise<GuestCreditTx | null> {
+  const tx = await db
     .prepare(
       `SELECT * FROM guest_credit_transactions
        WHERE property_id = ? AND payment_id = ? AND type = 'TOP_UP' AND status = 'PENDING_APPROVAL' ORDER BY id LIMIT 1`
     )
     .get(propertyId, paymentId) as GuestCreditTx | undefined;
   if (!tx) return null;
-  db.prepare(
-    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = datetime('now') WHERE id = ?`
-  ).run(journalEntryId, approverId, tx.id);
-  return getGuestCreditTxOrThrow(db, propertyId, tx.id);
+  await db.prepare(
+    `UPDATE guest_credit_transactions SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = ? WHERE id = ?`
+  ).run(journalEntryId, approverId, new Date().toISOString(), tx.id);
+  return await getGuestCreditTxOrThrow(db, propertyId, tx.id);
 }
 
 /**
@@ -650,8 +650,8 @@ export function approvePendingTopUpForPayment(
  * top-up payment. The cash leg was already posted by the payment
  * itself — this row is the liability side of the same money.
  */
-export function recordTopUpFromPayment(
-  db: DatabaseSync,
+export async function recordTopUpFromPayment(
+  db: Db,
   params: {
     propertyId: number;
     guestId: number;
@@ -664,14 +664,14 @@ export function recordTopUpFromPayment(
     approvedBy: number;
     approverUsername: string;
   }
-): GuestCreditTx | null {
+): Promise<GuestCreditTx | null> {
   const amount = roundMoney(Number(params.amount || 0));
   if (!(amount > 0)) return null;
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO guest_credit_transactions
          (property_id, guest_id, booking_id, type, status, amount, currency, payment_id, journal_entry_id, notes, created_by, approved_by, approved_at)
-       VALUES (?, ?, ?, 'TOP_UP', 'APPROVED', ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+       VALUES (?, ?, ?, 'TOP_UP', 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -683,10 +683,11 @@ export function recordTopUpFromPayment(
       params.journalEntryId,
       'زيادة مدفوعة تحوّلت لرصيد الضيف',
       params.recordedBy,
-      params.approvedBy
+      params.approvedBy,
+      new Date().toISOString()
     );
-  const tx = getGuestCreditTxOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
-  writeArabicAuditLog(db, {
+  const tx = await getGuestCreditTxOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.approvedBy,
     username: params.approverUsername,

@@ -71,7 +71,7 @@
  * الضيوف») also returns null — the 0c11 notes search owns it.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import {
@@ -79,6 +79,7 @@ import {
   weekdayOfISO
 } from './availabilityAssistantService.ts';
 import { addDaysISO } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -369,8 +370,8 @@ function ageLabelFor(ageDays: number): string {
   return `منذ ${ageDays} أيام`;
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`الشكاوى المفتوحة • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`الشكاوى المفتوحة • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: ComplaintSection): ComplaintRich {
@@ -430,8 +431,8 @@ const COMPLAINT_SELECT = `
   FROM guest_notes n
   JOIN guests g ON g.id = n.guest_id`;
 
-function openComplaintRows(db: DatabaseSync, propertyId: number): ComplaintNoteRow[] {
-  return db.prepare(
+async function openComplaintRows(db: Db, propertyId: number): Promise<ComplaintNoteRow[]> {
+  return await db.prepare(
     `${COMPLAINT_SELECT}
      WHERE n.property_id = ? AND n.note_type = 'COMPLAINT'
        AND n.status IN ('OPEN', 'IN_PROGRESS')
@@ -439,16 +440,16 @@ function openComplaintRows(db: DatabaseSync, propertyId: number): ComplaintNoteR
   ).all(propertyId) as unknown as ComplaintNoteRow[];
 }
 
-function allComplaintRows(db: DatabaseSync, propertyId: number): ComplaintNoteRow[] {
-  return db.prepare(
+async function allComplaintRows(db: Db, propertyId: number): Promise<ComplaintNoteRow[]> {
+  return await db.prepare(
     `${COMPLAINT_SELECT}
      WHERE n.property_id = ? AND n.note_type = 'COMPLAINT'
      ORDER BY n.created_at DESC, n.id DESC`
   ).all(propertyId) as unknown as ComplaintNoteRow[];
 }
 
-function complaintsForGuest(db: DatabaseSync, propertyId: number, guestId: number): ComplaintNoteRow[] {
-  return db.prepare(
+async function complaintsForGuest(db: Db, propertyId: number, guestId: number): Promise<ComplaintNoteRow[]> {
+  return await db.prepare(
     `${COMPLAINT_SELECT}
      WHERE n.property_id = ? AND n.guest_id = ? AND n.note_type = 'COMPLAINT'
      ORDER BY CASE WHEN n.status IN ('OPEN', 'IN_PROGRESS') THEN 0 ELSE 1 END,
@@ -456,10 +457,10 @@ function complaintsForGuest(db: DatabaseSync, propertyId: number, guestId: numbe
   ).all(propertyId, guestId) as unknown as ComplaintNoteRow[];
 }
 
-function countAllComplaints(db: DatabaseSync, propertyId: number): number {
+async function countAllComplaints(db: Db, propertyId: number): Promise<number> {
   return Number(
     (
-      db.prepare(
+      await db.prepare(
         `SELECT COUNT(*) AS n FROM guest_notes
          WHERE property_id = ? AND note_type = 'COMPLAINT'`
       ).get(propertyId) as { n: number }
@@ -480,8 +481,8 @@ interface StayInfo {
  * tracks, so «الضيف في غرفة 101» names the stay the user means.
  * Primary guest only (a complaint belongs to the guest file, and
  * the room question names the booking's primary guest). */
-function stayForGuest(db: DatabaseSync, propertyId: number, guestId: number, today: string): StayInfo | null {
-  const rows = db.prepare(
+async function stayForGuest(db: Db, propertyId: number, guestId: number, today: string): Promise<StayInfo | null> {
+  const rows = await db.prepare(
     `SELECT r.room_number, rt.name_ar AS room_type_name_ar,
             s.check_in_date, s.check_out_date, s.status AS stay_status
      FROM stays s
@@ -499,8 +500,8 @@ function stayForGuest(db: DatabaseSync, propertyId: number, guestId: number, tod
   return rows[0] || null;
 }
 
-function stayForRoom(db: DatabaseSync, propertyId: number, roomNumber: string, today: string): { guest_id: number; guest_name_ar: string; guest_name: string } & StayInfo | null {
-  const rows = db.prepare(
+async function stayForRoom(db: Db, propertyId: number, roomNumber: string, today: string): Promise<{ guest_id: number; guest_name_ar: string; guest_name: string } & StayInfo | null> {
+  const rows = await db.prepare(
     `SELECT bk.primary_guest_id AS guest_id, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name,
             r.room_number, rt.name_ar AS room_type_name_ar,
             s.check_in_date, s.check_out_date, s.status AS stay_status
@@ -520,8 +521,8 @@ function stayForRoom(db: DatabaseSync, propertyId: number, roomNumber: string, t
   return rows[0] || null;
 }
 
-function stayForBooking(db: DatabaseSync, propertyId: number, bookingNumber: string, today: string): { guest_id: number; guest_name_ar: string; guest_name: string } & StayInfo | null {
-  const rows = db.prepare(
+async function stayForBooking(db: Db, propertyId: number, bookingNumber: string, today: string): Promise<{ guest_id: number; guest_name_ar: string; guest_name: string } & StayInfo | null> {
+  const rows = await db.prepare(
     `SELECT bk.primary_guest_id AS guest_id, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name,
             r.room_number, rt.name_ar AS room_type_name_ar,
             s.check_in_date, s.check_out_date, s.status AS stay_status
@@ -541,8 +542,8 @@ function stayForBooking(db: DatabaseSync, propertyId: number, bookingNumber: str
   return rows[0] || null;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): Array<{ id: number; full_name: string; full_name_ar: string }> {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<Array<{ id: number; full_name: string; full_name_ar: string }>> {
+  return await db.prepare(
     `SELECT id, full_name, full_name_ar FROM guests
      WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as Array<{ id: number; full_name: string; full_name_ar: string }>;
@@ -581,19 +582,19 @@ function resolveGuest(
 /** One rich row per complaint note, enriched with the guest's
  * current / next stay (room may be '' — a guest with no stay
  * still appears). */
-function buildRows(
-  db: DatabaseSync,
+async function buildRows(
+  db: Db,
   propertyId: number,
   notes: ComplaintNoteRow[],
   today: string
-): ComplaintRow[] {
+): Promise<ComplaintRow[]> {
   const stayCache = new Map<number, StayInfo | null>();
-  const stayFor = (guestId: number): StayInfo | null => {
-    if (!stayCache.has(guestId)) stayCache.set(guestId, stayForGuest(db, propertyId, guestId, today));
+  const stayFor = async (guestId: number): Promise<StayInfo | null> => {
+    if (!stayCache.has(guestId)) stayCache.set(guestId, await stayForGuest(db, propertyId, guestId, today));
     return stayCache.get(guestId) || null;
   };
-  return notes.map((n) => {
-    const stay = stayFor(Number(n.guest_id));
+  return await Promise.all(notes.map(async (n) => {
+    const stay = await stayFor(Number(n.guest_id));
     const createdDate = cairoDateOf(String(n.created_at || ''));
     const ageDays = Math.max(0, daysBetween(createdDate, today));
     const details = scrubText(String(n.details || '')).trim();
@@ -615,7 +616,7 @@ function buildRows(
       ageDays,
       ageLabel: ageLabelFor(ageDays)
     };
-  });
+  }));
 }
 
 function rowLine(r: ComplaintRow): string {
@@ -628,24 +629,24 @@ function rowLine(r: ComplaintRow): string {
 /* 1. «فيه شكاوى مفتوحة؟» — the open list, oldest first           */
 /* ------------------------------------------------------------------ */
 
-export function getComplaintsOpenAnswer(db: DatabaseSync, user: AuthUser): ComplaintAnswer {
+export async function getComplaintsOpenAnswer(db: Db, user: AuthUser): Promise<ComplaintAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('open');
   const notes = [READONLY_NOTE, SCOPE_NOTE];
   common.notes = notes;
   common.date = today;
   common.dateLabel = dayMonthLabel(today);
 
-  const rows = buildRows(db, pid, openComplaintRows(db, pid), today);
+  const rows = await buildRows(db, pid, await openComplaintRows(db, pid), today);
   common.complaints = rows;
   common.total = rows.length;
   common.openTotal = rows.length;
   common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
 
   if (rows.length === 0) {
-    const anyEver = countAllComplaints(db, pid);
+    const anyEver = await countAllComplaints(db, pid);
     const line = anyEver === 0
       ? 'مفيش أي شكاوى مسجلة في النظام.'
       : 'مفيش شكاوى مفتوحة حاليًا — كل الشكاوى المسجلة تم حلها.';
@@ -668,28 +669,28 @@ export function getComplaintsOpenAnswer(db: DatabaseSync, user: AuthUser): Compl
 /* 2. «مين اشتكى النهاردة؟» / «…امبارح؟» — one day's complaints  */
 /* ------------------------------------------------------------------ */
 
-function getComplaintsDayAnswer(
-  db: DatabaseSync,
+async function getComplaintsDayAnswer(
+  db: Db,
   user: AuthUser,
   dateISO: string,
   label: 'today' | 'yesterday'
-): ComplaintAnswer {
+): Promise<ComplaintAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich(label);
   const notes = [READONLY_NOTE, SCOPE_NOTE];
   common.notes = notes;
   common.date = today;
   common.dateLabel = dayMonthLabel(dateISO);
 
-  const dayNotes = allComplaintRows(db, pid).filter(
+  const dayNotes = (await allComplaintRows(db, pid)).filter(
     (n) => cairoDateOf(String(n.created_at || '')) === dateISO
   );
-  const rows = buildRows(db, pid, dayNotes, today);
+  const rows = await buildRows(db, pid, dayNotes, today);
   common.complaints = rows;
   common.total = rows.length;
-  common.openTotal = openComplaintRows(db, pid).length;
+  common.openTotal = (await openComplaintRows(db, pid)).length;
   common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
 
   const dayWord = label === 'today' ? 'النهاردة' : 'امبارح';
@@ -709,39 +710,39 @@ function getComplaintsDayAnswer(
   return { answer: lines.join('\n'), sources, refused: false, rich: common };
 }
 
-export function getComplaintsTodayAnswer(db: DatabaseSync, user: AuthUser): ComplaintAnswer {
-  const today = todayInPropertyTimezone(db, user.propertyId);
-  return getComplaintsDayAnswer(db, user, today, 'today');
+export async function getComplaintsTodayAnswer(db: Db, user: AuthUser): Promise<ComplaintAnswer> {
+  const today = await todayInPropertyTimezone(db, user.propertyId);
+  return await getComplaintsDayAnswer(db, user, today, 'today');
 }
 
-export function getComplaintsYesterdayAnswer(db: DatabaseSync, user: AuthUser): ComplaintAnswer {
-  const today = todayInPropertyTimezone(db, user.propertyId);
-  return getComplaintsDayAnswer(db, user, addDaysISO(today, -1), 'yesterday');
+export async function getComplaintsYesterdayAnswer(db: Db, user: AuthUser): Promise<ComplaintAnswer> {
+  const today = await todayInPropertyTimezone(db, user.propertyId);
+  return await getComplaintsDayAnswer(db, user, addDaysISO(today, -1), 'yesterday');
 }
 
 /* ------------------------------------------------------------------ */
 /* 3. «شكوى الغرفة 101 دي إيه؟» — one guest's complaints          */
 /* ------------------------------------------------------------------ */
 
-export function getComplaintGuestAnswer(
-  db: DatabaseSync,
+export async function getComplaintGuestAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): ComplaintAnswer {
+): Promise<ComplaintAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('guest');
   const notes = [READONLY_NOTE, SCOPE_NOTE];
   common.notes = notes;
   common.date = today;
   common.dateLabel = dayMonthLabel(today);
-  common.openTotal = openComplaintRows(db, pid).length;
+  common.openTotal = (await openComplaintRows(db, pid)).length;
 
   // --- No target: ask which guest, with the open list as
   //     candidates (the prep / birthdays no-name pattern). ---
   if (!opts.query && !opts.roomNumber && !opts.bookingNumber) {
-    const rows = buildRows(db, pid, openComplaintRows(db, pid), today);
+    const rows = await buildRows(db, pid, await openComplaintRows(db, pid), today);
     common.complaints = rows;
     common.total = rows.length;
     common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
@@ -755,7 +756,7 @@ export function getComplaintGuestAnswer(
     return { answer: lines.join('\n'), sources, refused: false, rich: { ...common, notFound: 'no-name' } };
   }
 
-  const allGuests = listAllGuests(db, pid);
+  const allGuests = await listAllGuests(db, pid);
   let guestId: number | null = null;
   let guestName = '';
   let stay: StayInfo | null = null;
@@ -763,7 +764,7 @@ export function getComplaintGuestAnswer(
   // --- Room lookup: the guest in that room. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -772,7 +773,7 @@ export function getComplaintGuestAnswer(
         rich: { ...common, notFound: room }
       };
     }
-    const roomStay = stayForRoom(db, pid, room, today);
+    const roomStay = await stayForRoom(db, pid, room, today);
     if (!roomStay) {
       return {
         answer: `الغرفة ${room} مفيش فيها وصول قادم ولا نزيل حالي — فمفيش ضيف أسأل عن شكواه لها.`,
@@ -795,7 +796,7 @@ export function getComplaintGuestAnswer(
   // --- Booking lookup: the booking's primary guest. ---
   if (guestId === null && opts.bookingNumber) {
     const bk = String(opts.bookingNumber).toUpperCase();
-    const bkStay = stayForBooking(db, pid, bk, today);
+    const bkStay = await stayForBooking(db, pid, bk, today);
     if (!bkStay) {
       return {
         answer: `مفيش حجز برقم ${bk} بإقامة حالية أو قادمة — اتأكد من الرقم.`,
@@ -836,7 +837,7 @@ export function getComplaintGuestAnswer(
     }
     guestId = Number(guest!.id);
     guestName = String(guest!.full_name_ar || guest!.full_name || '');
-    stay = stayForGuest(db, pid, guestId, today);
+    stay = await stayForGuest(db, pid, guestId, today);
   }
 
   if (guestId === null) {
@@ -848,8 +849,8 @@ export function getComplaintGuestAnswer(
     };
   }
 
-  const notes2 = complaintsForGuest(db, pid, guestId);
-  const rows = buildRows(db, pid, notes2, today);
+  const notes2 = await complaintsForGuest(db, pid, guestId);
+  const rows = await buildRows(db, pid, notes2, today);
   const openRows = rows.filter((r) => r.status !== 'RESOLVED');
   const resolvedRows = rows.filter((r) => r.status === 'RESOLVED');
   common.complaints = rows;

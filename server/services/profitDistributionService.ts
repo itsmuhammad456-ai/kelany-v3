@@ -1,5 +1,5 @@
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import {
   AccountingError,
@@ -147,51 +147,51 @@ export interface PartnerBalance {
 
 // ---------- partners ----------
 
-export function getPartnerOrThrow(db: DatabaseSync, propertyId: number, partnerId: number): PartnerRow {
-  const row = db.prepare('SELECT * FROM partners WHERE id = ? AND property_id = ?').get(partnerId, propertyId) as
+export async function getPartnerOrThrow(db: Db, propertyId: number, partnerId: number): Promise<PartnerRow> {
+  const row = await db.prepare('SELECT * FROM partners WHERE id = ? AND property_id = ?').get(partnerId, propertyId) as
     | PartnerRow
     | undefined;
   if (!row) throw pdError('PARTNER_NOT_FOUND', 'الشريك غير موجود', 404);
   return row;
 }
 
-export function listPartners(db: DatabaseSync, propertyId: number): PartnerRow[] {
-  return db.prepare('SELECT * FROM partners WHERE property_id = ? ORDER BY id ASC').all(propertyId) as unknown as PartnerRow[];
+export async function listPartners(db: Db, propertyId: number): Promise<PartnerRow[]> {
+  return await db.prepare('SELECT * FROM partners WHERE property_id = ? ORDER BY id ASC').all(propertyId) as unknown as PartnerRow[];
 }
 
-export function getActivePartners(db: DatabaseSync, propertyId: number): PartnerRow[] {
-  return db.prepare('SELECT * FROM partners WHERE property_id = ? AND is_active = 1 ORDER BY id ASC').all(propertyId) as unknown as PartnerRow[];
+export async function getActivePartners(db: Db, propertyId: number): Promise<PartnerRow[]> {
+  return await db.prepare('SELECT * FROM partners WHERE property_id = ? AND is_active = true ORDER BY id ASC').all(propertyId) as unknown as PartnerRow[];
 }
 
-export function getActiveSharesSum(db: DatabaseSync, propertyId: number): number {
-  const row = db.prepare('SELECT COALESCE(SUM(share_percent), 0) AS s FROM partners WHERE property_id = ? AND is_active = 1').get(propertyId) as { s: number };
+export async function getActiveSharesSum(db: Db, propertyId: number): Promise<number> {
+  const row = await db.prepare('SELECT COALESCE(SUM(share_percent), 0) AS s FROM partners WHERE property_id = ? AND is_active = true').get(propertyId) as { s: number };
   return roundMoney(Number(row.s || 0));
 }
 
-export function createPartner(
-  db: DatabaseSync,
+export async function createPartner(
+  db: Db,
   params: { propertyId: number; user: AuthUser; nameAr: string; nameEn?: string; sharePercent: number; linkedUserId?: number | null }
-): PartnerRow {
+): Promise<PartnerRow> {
   const nameAr = String(params.nameAr || '').trim();
   if (!nameAr) throw pdError('VALIDATION_ERROR', 'اسم الشريك مطلوب', 400);
   const share = roundMoney(Number(params.sharePercent || 0));
   if (!(share > 0) || share > 100) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون أكبر من صفر وألا تتجاوز 100٪', 400);
   if (params.linkedUserId) {
-    const u = db.prepare('SELECT id FROM users WHERE id = ? AND property_id = ?').get(params.linkedUserId, params.propertyId) as { id: number } | undefined;
+    const u = await db.prepare('SELECT id FROM users WHERE id = ? AND property_id = ?').get(params.linkedUserId, params.propertyId) as { id: number } | undefined;
     if (!u) throw pdError('USER_NOT_FOUND', 'حساب الدخول المرتبط غير موجود', 404);
   }
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO partners (property_id, name_ar, name_en, share_percent, linked_user_id, created_by)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
     .run(params.propertyId, nameAr, String(params.nameEn || '').trim(), share, params.linkedUserId ?? null, params.user.id);
-  const partner = getPartnerOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
-  db.prepare(
+  const partner = await getPartnerOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
+  await db.prepare(
     `INSERT INTO partner_share_history (property_id, partner_id, old_share_percent, new_share_percent, changed_by, reason)
      VALUES (?, ?, NULL, ?, ?, 'إنشاء الشريك')`
   ).run(params.propertyId, partner.id, share, params.user.id);
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -205,8 +205,8 @@ export function createPartner(
   return partner;
 }
 
-export function updatePartner(
-  db: DatabaseSync,
+export async function updatePartner(
+  db: Db,
   params: {
     propertyId: number;
     user: AuthUser;
@@ -217,10 +217,10 @@ export function updatePartner(
     isActive?: number;
     reason?: string;
   }
-): PartnerRow {
-  const partner = getPartnerOrThrow(db, params.propertyId, params.partnerId);
+): Promise<PartnerRow> {
+  const partner = await getPartnerOrThrow(db, params.propertyId, params.partnerId);
   const sets: string[] = [];
-  const values: SQLInputValue[] = [];
+  const values: unknown[] = [];
   if (params.nameAr !== undefined) {
     const n = String(params.nameAr).trim();
     if (!n) throw pdError('VALIDATION_ERROR', 'اسم الشريك مطلوب', 400);
@@ -233,7 +233,7 @@ export function updatePartner(
   }
   if (params.isActive !== undefined) {
     sets.push('is_active = ?');
-    values.push(params.isActive ? 1 : 0);
+    values.push(params.isActive ? true : false);
   }
   if (params.sharePercent !== undefined) {
     const share = roundMoney(Number(params.sharePercent || 0));
@@ -242,11 +242,11 @@ export function updatePartner(
       // A share change is history + audit, never a silent edit: a
       // distribution already computed from the old share keeps its
       // snapshot, and the change itself is traceable.
-      db.prepare(
+      await db.prepare(
         `INSERT INTO partner_share_history (property_id, partner_id, old_share_percent, new_share_percent, changed_by, reason)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(params.propertyId, partner.id, partner.share_percent, share, params.user.id, String(params.reason || 'تغيير النسبة'));
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -264,10 +264,11 @@ export function updatePartner(
     values.push(share);
   }
   if (sets.length > 0) {
-    sets.push("updated_at = datetime('now')");
-    db.prepare(`UPDATE partners SET ${sets.join(', ')} WHERE id = ? AND property_id = ?`).run(...values, partner.id, params.propertyId);
+    sets.push('updated_at = ?');
+    values.push(new Date().toISOString());
+    await db.prepare(`UPDATE partners SET ${sets.join(', ')} WHERE id = ? AND property_id = ?`).run(...values, partner.id, params.propertyId);
   }
-  return getPartnerOrThrow(db, params.propertyId, params.partnerId);
+  return await getPartnerOrThrow(db, params.propertyId, params.partnerId);
 }
 
 // ---------- fiscal periods ----------
@@ -280,8 +281,8 @@ export interface FiscalPeriodRow {
   status: string;
 }
 
-export function getFiscalPeriodOrThrow(db: DatabaseSync, propertyId: number, periodId: number): FiscalPeriodRow {
-  const row = db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
+export async function getFiscalPeriodOrThrow(db: Db, propertyId: number, periodId: number): Promise<FiscalPeriodRow> {
+  const row = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
     | FiscalPeriodRow
     | undefined;
   if (!row) throw pdError('PERIOD_NOT_FOUND', 'الفترة المحاسبية غير موجودة', 404);
@@ -293,8 +294,8 @@ export function getFiscalPeriodOrThrow(db: DatabaseSync, propertyId: number, per
  * closing journal(s)' 3102 lines for this period. See the module
  * header for why getFinancialStatements cannot be used after close.
  */
-export function getClosedPeriodNetIncome(db: DatabaseSync, propertyId: number, periodId: number): number {
-  const row = db
+export async function getClosedPeriodNetIncome(db: Db, propertyId: number, periodId: number): Promise<number> {
+  const row = await db
     .prepare(
       `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS ni
        FROM journal_lines jl
@@ -308,8 +309,8 @@ export function getClosedPeriodNetIncome(db: DatabaseSync, propertyId: number, p
 }
 
 /** Sum of APPROVED distributions already taken from a period. */
-export function getPeriodDistributed(db: DatabaseSync, propertyId: number, periodId: number): number {
-  const row = db
+export async function getPeriodDistributed(db: Db, propertyId: number, periodId: number): Promise<number> {
+  const row = await db
     .prepare(
       `SELECT COALESCE(SUM(total_distributed), 0) AS s FROM profit_distributions
        WHERE property_id = ? AND fiscal_period_id = ? AND status = 'APPROVED'`
@@ -318,8 +319,8 @@ export function getPeriodDistributed(db: DatabaseSync, propertyId: number, perio
   return roundMoney(Number(row.s || 0));
 }
 
-function getActiveDistributionOnPeriod(db: DatabaseSync, propertyId: number, periodId: number): DistributionRow | undefined {
-  return db
+async function getActiveDistributionOnPeriod(db: Db, propertyId: number, periodId: number): Promise<DistributionRow | undefined> {
+  return await db
     .prepare(
       `SELECT * FROM profit_distributions
        WHERE property_id = ? AND fiscal_period_id = ? AND status IN ('DRAFT', 'PENDING_APPROVAL')
@@ -328,13 +329,13 @@ function getActiveDistributionOnPeriod(db: DatabaseSync, propertyId: number, per
     .get(propertyId, periodId) as DistributionRow | undefined;
 }
 
-export function listPeriodsWithDistribution(db: DatabaseSync, propertyId: number) {
-  const periods = db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(propertyId) as unknown as FiscalPeriodRow[];
-  return periods.map((p) => {
+export async function listPeriodsWithDistribution(db: Db, propertyId: number) {
+  const periods = await db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(propertyId) as unknown as FiscalPeriodRow[];
+  return await Promise.all(periods.map(async (p) => {
     const closed = p.status === 'CLOSED';
-    const netIncome = closed ? getClosedPeriodNetIncome(db, propertyId, p.id) : 0;
-    const distributed = getPeriodDistributed(db, propertyId, p.id);
-    const active = getActiveDistributionOnPeriod(db, propertyId, p.id);
+    const netIncome = closed ? await getClosedPeriodNetIncome(db, propertyId, p.id) : 0;
+    const distributed = await getPeriodDistributed(db, propertyId, p.id);
+    const active = await getActiveDistributionOnPeriod(db, propertyId, p.id);
     return {
       id: p.id,
       period_name: p.period_name,
@@ -348,7 +349,7 @@ export function listPeriodsWithDistribution(db: DatabaseSync, propertyId: number
       activeDistributionNumber: active?.distribution_number ?? null,
       activeDistributionStatus: active?.status ?? null
     };
-  });
+  }));
 }
 
 // ---------- rounding (§5.4) ----------
@@ -398,21 +399,21 @@ export interface DistributionPreview {
   total: number;
 }
 
-export function previewDistribution(db: DatabaseSync, propertyId: number, periodId: number): DistributionPreview {
-  const period = getFiscalPeriodOrThrow(db, propertyId, periodId);
+export async function previewDistribution(db: Db, propertyId: number, periodId: number): Promise<DistributionPreview> {
+  const period = await getFiscalPeriodOrThrow(db, propertyId, periodId);
   if (period.status !== 'CLOSED') {
     throw pdError('PERIOD_NOT_CLOSED', `الفترة ${period.period_name} ليست مقفلة — أَقفلها أولًا قبل إنشاء توزيع منها`, 409);
   }
-  const netIncome = getClosedPeriodNetIncome(db, propertyId, periodId);
+  const netIncome = await getClosedPeriodNetIncome(db, propertyId, periodId);
   if (!(netIncome > 0)) {
     throw pdError('NO_DISTRIBUTABLE_PROFIT', `لا ربح قابل للتوزيع في فترة ${period.period_name} (صافي الدخل: ${netIncome})`, 409);
   }
-  const partners = getActivePartners(db, propertyId);
+  const partners = await getActivePartners(db, propertyId);
   const sharesSum = roundMoney(partners.reduce((s, p) => s + p.share_percent, 0));
   if (Math.abs(sharesSum - 100) > 0.005) {
     throw pdError('PARTNER_SHARES_NOT_100', `مجموع نسب الشركاء النشطين ${sharesSum}٪ — يجب أن يساوي 100٪ قبل إنشاء التوزيع`, 409);
   }
-  const distributed = getPeriodDistributed(db, propertyId, periodId);
+  const distributed = await getPeriodDistributed(db, propertyId, periodId);
   const remaining = roundMoney(netIncome - distributed);
   if (!(remaining > 0)) {
     throw pdError(
@@ -421,7 +422,7 @@ export function previewDistribution(db: DatabaseSync, propertyId: number, period
       409
     );
   }
-  const active = getActiveDistributionOnPeriod(db, propertyId, periodId);
+  const active = await getActiveDistributionOnPeriod(db, propertyId, periodId);
   if (active) {
     throw pdError(
       'PERIOD_ALREADY_DISTRIBUTED',
@@ -437,10 +438,10 @@ export function previewDistribution(db: DatabaseSync, propertyId: number, period
   return { period, netIncome, distributed, remaining, partners, sharesSum, lines, total: remaining };
 }
 
-export function createDistribution(db: DatabaseSync, params: { propertyId: number; user: AuthUser; periodId: number }): DistributionRow {
-  const preview = previewDistribution(db, params.propertyId, params.periodId);
-  const number = nextSequenceNumber(db, 'profit_distributions', 'distribution_number', 'PD', params.propertyId);
-  const ins = db
+export async function createDistribution(db: Db, params: { propertyId: number; user: AuthUser; periodId: number }): Promise<DistributionRow> {
+  const preview = await previewDistribution(db, params.propertyId, params.periodId);
+  const number = await nextSequenceNumber(db, 'profit_distributions', 'distribution_number', 'PD', params.propertyId);
+  const ins = await db
     .prepare(
       `INSERT INTO profit_distributions
          (property_id, distribution_number, fiscal_period_id, period_start, period_end,
@@ -462,9 +463,9 @@ export function createDistribution(db: DatabaseSync, params: { propertyId: numbe
     `INSERT INTO profit_distribution_lines (distribution_id, partner_id, share_percent, amount) VALUES (?, ?, ?, ?)`
   );
   for (const l of preview.lines) {
-    insLine.run(distId, l.partnerId, l.sharePercent, l.amount);
+    await insLine.run(distId, l.partnerId, l.sharePercent, l.amount);
   }
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -475,11 +476,11 @@ export function createDistribution(db: DatabaseSync, params: { propertyId: numbe
     messageAr: `تم إنشاء توزيع أرباح ${number} من فترة ${preview.period.period_name} — الربح ${preview.netIncome}، الموزَّع ${preview.total} على ${preview.lines.length} شركاء — مسودة بانتظار الإرسال للاعتماد`,
     after: { distributionNumber: number, periodId: preview.period.id, totalProfit: preview.netIncome, totalDistributed: preview.total, lines: preview.lines }
   });
-  return getDistributionOrThrow(db, params.propertyId, distId);
+  return await getDistributionOrThrow(db, params.propertyId, distId);
 }
 
-export function getDistributionOrThrow(db: DatabaseSync, propertyId: number, distributionId: number): DistributionRow {
-  const row = db
+export async function getDistributionOrThrow(db: Db, propertyId: number, distributionId: number): Promise<DistributionRow> {
+  const row = await db
     .prepare(
       `SELECT pd.*, fp.period_name, u1.full_name AS created_by_name, u2.full_name AS approved_by_name,
               je.entry_number AS journal_entry_number
@@ -495,8 +496,8 @@ export function getDistributionOrThrow(db: DatabaseSync, propertyId: number, dis
   return row;
 }
 
-export function getDistributionLines(db: DatabaseSync, distributionId: number): DistributionLineRow[] {
-  const rows = db
+export async function getDistributionLines(db: Db, distributionId: number): Promise<DistributionLineRow[]> {
+  const rows = await db
     .prepare(
       `SELECT l.*, p.name_ar AS partner_name_ar, p.name_en AS partner_name_en,
               COALESCE((SELECT SUM(a.amount) FROM partner_withdrawal_allocations a WHERE a.distribution_line_id = l.id), 0) AS withdrawn
@@ -508,8 +509,8 @@ export function getDistributionLines(db: DatabaseSync, distributionId: number): 
   return rows.map((r) => ({ ...r, withdrawn: roundMoney(r.withdrawn || 0), remaining: roundMoney(r.amount - (r.withdrawn || 0)) }));
 }
 
-export function listDistributions(db: DatabaseSync, propertyId: number): DistributionRow[] {
-  return db
+export async function listDistributions(db: Db, propertyId: number): Promise<DistributionRow[]> {
+  return await db
     .prepare(
       `SELECT pd.*, fp.period_name, u1.full_name AS created_by_name, u2.full_name AS approved_by_name,
               je.entry_number AS journal_entry_number
@@ -523,20 +524,20 @@ export function listDistributions(db: DatabaseSync, propertyId: number): Distrib
     .all(propertyId) as unknown as DistributionRow[];
 }
 
-export function getDistributionDetail(db: DatabaseSync, propertyId: number, distributionId: number) {
-  const distribution = getDistributionOrThrow(db, propertyId, distributionId);
-  const lines = getDistributionLines(db, distributionId);
+export async function getDistributionDetail(db: Db, propertyId: number, distributionId: number) {
+  const distribution = await getDistributionOrThrow(db, propertyId, distributionId);
+  const lines = await getDistributionLines(db, distributionId);
   return { distribution, lines };
 }
 
 /** DRAFT → PENDING_APPROVAL. The route creates the approval request next (guest-credit pattern). */
-export function submitDistribution(db: DatabaseSync, params: { propertyId: number; user: AuthUser; distributionId: number }): DistributionRow {
-  const dist = getDistributionOrThrow(db, params.propertyId, params.distributionId);
+export async function submitDistribution(db: Db, params: { propertyId: number; user: AuthUser; distributionId: number }): Promise<DistributionRow> {
+  const dist = await getDistributionOrThrow(db, params.propertyId, params.distributionId);
   if (dist.status !== 'DRAFT') {
     throw pdError('INVALID_DISTRIBUTION_STATE', `التوزيع ${dist.distribution_number} ليس مسودة (${dist.status}) — لا يمكن إرساله للاعتماد`, 409);
   }
-  db.prepare(`UPDATE profit_distributions SET status = 'PENDING_APPROVAL' WHERE id = ? AND status = 'DRAFT'`).run(dist.id);
-  writeArabicAuditLog(db, {
+  await db.prepare(`UPDATE profit_distributions SET status = 'PENDING_APPROVAL' WHERE id = ? AND status = 'DRAFT'`).run(dist.id);
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -547,24 +548,24 @@ export function submitDistribution(db: DatabaseSync, params: { propertyId: numbe
     messageAr: `تم إرسال توزيع الأرباح ${dist.distribution_number} (${dist.total_distributed}) للاعتماد — بانتظار مدير الفندق`,
     after: { distributionNumber: dist.distribution_number, totalDistributed: dist.total_distributed }
   });
-  return getDistributionOrThrow(db, params.propertyId, dist.id);
+  return await getDistributionOrThrow(db, params.propertyId, dist.id);
 }
 
-export function linkDistributionApproval(db: DatabaseSync, propertyId: number, distributionId: number, approvalRequestId: number): void {
-  db.prepare(
+export async function linkDistributionApproval(db: Db, propertyId: number, distributionId: number, approvalRequestId: number): Promise<void> {
+  await db.prepare(
     `UPDATE profit_distributions SET approval_request_id = ? WHERE id = ? AND property_id = ?`
   ).run(approvalRequestId, distributionId, propertyId);
 }
 
 /** DRAFT only — the one deletable state: no money moved, nothing approved. */
-export function deleteDistribution(db: DatabaseSync, params: { propertyId: number; user: AuthUser; distributionId: number }): void {
-  const dist = getDistributionOrThrow(db, params.propertyId, params.distributionId);
+export async function deleteDistribution(db: Db, params: { propertyId: number; user: AuthUser; distributionId: number }): Promise<void> {
+  const dist = await getDistributionOrThrow(db, params.propertyId, params.distributionId);
   if (dist.status !== 'DRAFT') {
     throw pdError('INVALID_DISTRIBUTION_STATE', `التوزيع ${dist.distribution_number} في حالة ${dist.status} — الحذف مسموح للمسودة فقط`, 409);
   }
-  db.prepare('DELETE FROM profit_distribution_lines WHERE distribution_id = ?').run(dist.id);
-  db.prepare('DELETE FROM profit_distributions WHERE id = ? AND property_id = ?').run(dist.id, params.propertyId);
-  writeArabicAuditLog(db, {
+  await db.prepare('DELETE FROM profit_distribution_lines WHERE distribution_id = ?').run(dist.id);
+  await db.prepare('DELETE FROM profit_distributions WHERE id = ? AND property_id = ?').run(dist.id, params.propertyId);
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -585,22 +586,22 @@ export function deleteDistribution(db: DatabaseSync, params: { propertyId: numbe
  * period cap and the retained-earnings balance still hold, and the
  * lines still sum to the total — then posts Dr 3102 / Cr 2305.
  */
-export function executeProfitDistributionApproval(
-  db: DatabaseSync,
+export async function executeProfitDistributionApproval(
+  db: Db,
   params: { propertyId: number; distributionId: number; approver: AuthUser; requestedBy: number }
-): { distributionId: number; distributionNumber: string; journalEntryId: number; journalNumber: string; totalDistributed: number } {
+): Promise<{ distributionId: number; distributionNumber: string; journalEntryId: number; journalNumber: string; totalDistributed: number }> {
   const { propertyId, approver } = params;
-  const dist = getDistributionOrThrow(db, propertyId, params.distributionId);
+  const dist = await getDistributionOrThrow(db, propertyId, params.distributionId);
   if (dist.status !== 'PENDING_APPROVAL') {
     throw pdError('INVALID_DISTRIBUTION_STATE', `التوزيع ${dist.distribution_number} ليس في حالة انتظار الاعتماد (${dist.status})`, 409);
   }
-  const period = getFiscalPeriodOrThrow(db, propertyId, dist.fiscal_period_id);
+  const period = await getFiscalPeriodOrThrow(db, propertyId, dist.fiscal_period_id);
   if (period.status !== 'CLOSED') {
     throw pdError('PERIOD_NOT_CLOSED', `الفترة ${period.period_name} لم تعد مقفلة — أُعيد فتحها بعد إنشاء التوزيع، أعد إنشاء التوزيع`, 409);
   }
   // Recompute the base from the ledger: if the period was reopened,
   // re-posted and re-closed, the closing journal(s) changed.
-  const netIncomeNow = getClosedPeriodNetIncome(db, propertyId, period.id);
+  const netIncomeNow = await getClosedPeriodNetIncome(db, propertyId, period.id);
   if (toMinorUnits(netIncomeNow) !== toMinorUnits(dist.total_profit)) {
     throw pdError(
       'DISTRIBUTION_BASE_CHANGED',
@@ -608,7 +609,7 @@ export function executeProfitDistributionApproval(
       409
     );
   }
-  const distributedSoFar = getPeriodDistributed(db, propertyId, period.id);
+  const distributedSoFar = await getPeriodDistributed(db, propertyId, period.id);
   if (toMinorUnits(roundMoney(distributedSoFar + dist.total_distributed)) > toMinorUnits(netIncomeNow)) {
     throw pdError(
       'PERIOD_ALREADY_DISTRIBUTED',
@@ -616,14 +617,14 @@ export function executeProfitDistributionApproval(
       409
     );
   }
-  const lines = getDistributionLines(db, dist.id);
+  const lines = await getDistributionLines(db, dist.id);
   const linesSum = roundMoney(lines.reduce((s, l) => s + l.amount, 0));
   if (toMinorUnits(linesSum) !== toMinorUnits(dist.total_distributed)) {
     throw pdError('UNBALANCED_DISTRIBUTION', `التوزيع ${dist.distribution_number} غير متوازن — مجموع السطور ${linesSum} ≠ الإجمالي ${dist.total_distributed}`, 409);
   }
   // Retained earnings must actually hold the profit being allocated.
-  const reId = getAccountIdByRole(db, propertyId, 'RETAINED_EARNINGS');
-  const reRow = db
+  const reId = await getAccountIdByRole(db, propertyId, 'RETAINED_EARNINGS');
+  const reRow = await db
     .prepare(
       `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
        FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -637,9 +638,9 @@ export function executeProfitDistributionApproval(
       409
     );
   }
-  const payableId = getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
+  const payableId = await getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
   const today = formatDateISO();
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: today,
     sourceModule: 'PROFIT_DISTRIBUTION',
@@ -660,15 +661,15 @@ export function executeProfitDistributionApproval(
       }))
     ]
   });
-  const upd = db
+  const upd = await db
     .prepare(
       `UPDATE profit_distributions
-       SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = datetime('now')
+       SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
     )
-    .run(je.id, approver.id, dist.id);
+    .run(je.id, approver.id, new Date().toISOString(), dist.id);
   if (upd.changes !== 1) throw pdError('CONCURRENT_APPROVAL', 'تغيّرت حالة التوزيع أثناء الاعتماد', 409);
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,
@@ -679,7 +680,7 @@ export function executeProfitDistributionApproval(
     messageAr: `تم اعتماد توزيع الأرباح ${dist.distribution_number} من فترة ${period.period_name} — ${dist.total_distributed} (مدين 3102 / دائن 2305) — قيد ${je.entryNumber}`,
     after: { distributionNumber: dist.distribution_number, totalDistributed: dist.total_distributed, journalEntryId: je.id, journalNumber: je.entryNumber }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'PROFIT_DISTRIBUTION_DECIDED',
     severity: 'success',
@@ -698,12 +699,12 @@ export function executeProfitDistributionApproval(
 }
 
 /** Rejection side effect (from handleRejectionSideEffects): no journal exists — the row just stays REJECTED. */
-export function rejectDistribution(db: DatabaseSync, propertyId: number, distributionId: number, reason: string, userId: number): void {
-  db.prepare(
+export async function rejectDistribution(db: Db, propertyId: number, distributionId: number, reason: string, userId: number): Promise<void> {
+  await db.prepare(
     `UPDATE profit_distributions
-     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = datetime('now')
+     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = ?
      WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
-  ).run(reason, userId, distributionId, propertyId);
+  ).run(reason, userId, new Date().toISOString(), distributionId, propertyId);
 }
 
 /**
@@ -713,18 +714,18 @@ export function rejectDistribution(db: DatabaseSync, propertyId: number, distrib
  * the partner with a negative payable balance. Correction then is a
  * new distribution for the difference.
  */
-export function reverseProfitDistribution(
-  db: DatabaseSync,
+export async function reverseProfitDistribution(
+  db: Db,
   params: { propertyId: number; distributionId: number; user: AuthUser; reason: string }
-): { reversalJournalEntryId: number; reversalJournalNumber: string } {
-  const dist = getDistributionOrThrow(db, params.propertyId, params.distributionId);
+): Promise<{ reversalJournalEntryId: number; reversalJournalNumber: string }> {
+  const dist = await getDistributionOrThrow(db, params.propertyId, params.distributionId);
   if (dist.status !== 'APPROVED') {
     throw pdError('INVALID_DISTRIBUTION_STATE', `التوزيع ${dist.distribution_number} ليس معتمدًا (${dist.status}) — لا يمكن عكسه`, 409);
   }
   if (!dist.journal_entry_id) {
     throw pdError('NO_JOURNAL', `التوزيع المعتمد ${dist.distribution_number} بلا قيد محاسبي — لا يمكن عكسه`, 400);
   }
-  const lines = getDistributionLines(db, dist.id);
+  const lines = await getDistributionLines(db, dist.id);
   const withdrawn = roundMoney(lines.reduce((s, l) => s + (l.withdrawn || 0), 0));
   if (withdrawn > 0) {
     throw pdError(
@@ -733,13 +734,13 @@ export function reverseProfitDistribution(
       409
     );
   }
-  const rev = reverseJournalEntry(db, params.propertyId, dist.journal_entry_id, params.user.id, params.user.username, params.reason);
-  db.prepare(
+  const rev = await reverseJournalEntry(db, params.propertyId, dist.journal_entry_id, params.user.id, params.user.username, params.reason);
+  await db.prepare(
     `UPDATE profit_distributions
      SET status = 'REVERSED', reversal_journal_entry_id = ?, reversal_reason = ?
      WHERE id = ? AND status = 'APPROVED'`
   ).run(rev.id, params.reason, dist.id);
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -762,10 +763,10 @@ export function reverseProfitDistribution(
  * withdrawn = Σ debit 2305. Pending withdrawals RESERVE their amount
  * immediately (computed, never stored — rejection releases them).
  */
-export function getPartnerBalance(db: DatabaseSync, propertyId: number, partnerId: number): PartnerBalance {
-  const currency = getBaseCurrency(db, propertyId);
-  getPartnerOrThrow(db, propertyId, partnerId);
-  const row = db
+export async function getPartnerBalance(db: Db, propertyId: number, partnerId: number): Promise<PartnerBalance> {
+  const currency = await getBaseCurrency(db, propertyId);
+  await getPartnerOrThrow(db, propertyId, partnerId);
+  const row = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN jl.credit > 0 THEN jl.credit ELSE 0 END), 0) AS distributed,
@@ -778,7 +779,7 @@ export function getPartnerBalance(db: DatabaseSync, propertyId: number, partnerI
          AND je.status IN ('POSTED', 'REVERSED')`
     )
     .get(propertyId, partnerId) as { distributed: number; withdrawn: number };
-  const pending = db
+  const pending = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS s FROM partner_withdrawals
        WHERE property_id = ? AND partner_id = ? AND status = 'PENDING_APPROVAL'`
@@ -797,20 +798,20 @@ export function getPartnerBalance(db: DatabaseSync, propertyId: number, partnerI
 }
 
 /** Partner withdrawals are a MAIN-treasury operation: the portion box is always CB-MAIN. */
-export function getMainBoxId(db: DatabaseSync, propertyId: number): number {
-  const id = getBoxIdByCode(db, propertyId, 'CB-MAIN');
+export async function getMainBoxId(db: Db, propertyId: number): Promise<number> {
+  const id = await getBoxIdByCode(db, propertyId, 'CB-MAIN');
   if (!id) throw pdError('CASH_BOX_NOT_FOUND', 'خزينة CB-MAIN غير موجودة', 404);
   return id;
 }
 
-export function getContainerPortionInMainBox(db: DatabaseSync, propertyId: number, containerId: number): number {
-  return getPortionBalance(db, propertyId, containerId, getMainBoxId(db, propertyId));
+export async function getContainerPortionInMainBox(db: Db, propertyId: number, containerId: number): Promise<number> {
+  return await getPortionBalance(db, propertyId, containerId, await getMainBoxId(db, propertyId));
 }
 
 // ---------- withdrawals ----------
 
-export function getWithdrawalOrThrow(db: DatabaseSync, propertyId: number, withdrawalId: number): WithdrawalRow {
-  const row = db
+export async function getWithdrawalOrThrow(db: Db, propertyId: number, withdrawalId: number): Promise<WithdrawalRow> {
+  const row = await db
     .prepare(
       `SELECT w.*, p.name_ar AS partner_name_ar, p.name_en AS partner_name_en,
               c.name_ar AS container_name_ar, je.entry_number AS journal_entry_number
@@ -825,10 +826,10 @@ export function getWithdrawalOrThrow(db: DatabaseSync, propertyId: number, withd
   return row;
 }
 
-export function listWithdrawals(db: DatabaseSync, propertyId: number, partnerId?: number): WithdrawalRow[] {
+export async function listWithdrawals(db: Db, propertyId: number, partnerId?: number): Promise<WithdrawalRow[]> {
   const where = partnerId ? 'w.property_id = ? AND w.partner_id = ?' : 'w.property_id = ?';
   const params = partnerId ? [propertyId, partnerId] : [propertyId];
-  return db
+  return await db
     .prepare(
       `SELECT w.*, p.name_ar AS partner_name_ar, p.name_en AS partner_name_en,
               c.name_ar AS container_name_ar, je.entry_number AS journal_entry_number
@@ -841,19 +842,19 @@ export function listWithdrawals(db: DatabaseSync, propertyId: number, partnerId?
     .all(...params) as unknown as WithdrawalRow[];
 }
 
-export function createPartnerWithdrawal(
-  db: DatabaseSync,
+export async function createPartnerWithdrawal(
+  db: Db,
   params: { propertyId: number; user: AuthUser; partnerId: number; amount: number; containerId: number; notes?: string }
-): WithdrawalRow {
-  const partner = getPartnerOrThrow(db, params.propertyId, params.partnerId);
+): Promise<WithdrawalRow> {
+  const partner = await getPartnerOrThrow(db, params.propertyId, params.partnerId);
   const amount = roundMoney(Number(params.amount || 0));
   if (!(amount > 0)) throw pdError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر', 400);
-  const container = getContainerOrThrow(db, params.propertyId, params.containerId);
+  const container = await getContainerOrThrow(db, params.propertyId, params.containerId);
   // Base currency only (advance / guest-credit pattern): a withdrawal
   // in another currency would need a stored FX rate + a gain/loss
   // line — out of scope by design.
-  assertBaseCurrencyContainer(db, params.propertyId, container);
-  const bal = getPartnerBalance(db, params.propertyId, partner.id);
+  await assertBaseCurrencyContainer(db, params.propertyId, container);
+  const bal = await getPartnerBalance(db, params.propertyId, partner.id);
   if (amount > bal.available + 0.005) {
     throw pdError(
       'INSUFFICIENT_PARTNER_BALANCE',
@@ -861,11 +862,11 @@ export function createPartnerWithdrawal(
       409
     );
   }
-  const mainBoxId = getMainBoxId(db, params.propertyId);
-  const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(mainBoxId, params.propertyId) as
+  const mainBoxId = await getMainBoxId(db, params.propertyId);
+  const box = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(mainBoxId, params.propertyId) as
     | { name_ar: string }
     | undefined;
-  const portion = getPortionBalance(db, params.propertyId, container.id, mainBoxId);
+  const portion = await getPortionBalance(db, params.propertyId, container.id, mainBoxId);
   if (portion < amount) {
     throw pdError(
       'INSUFFICIENT_CASH',
@@ -873,17 +874,17 @@ export function createPartnerWithdrawal(
       409
     );
   }
-  const currency = getBaseCurrency(db, params.propertyId);
-  const number = nextSequenceNumber(db, 'partner_withdrawals', 'withdrawal_number', 'PW', params.propertyId);
-  const ins = db
+  const currency = await getBaseCurrency(db, params.propertyId);
+  const number = await nextSequenceNumber(db, 'partner_withdrawals', 'withdrawal_number', 'PW', params.propertyId);
+  const ins = await db
     .prepare(
       `INSERT INTO partner_withdrawals
          (property_id, withdrawal_number, partner_id, amount, currency, container_id, status, notes, created_by)
        VALUES (?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?)`
     )
     .run(params.propertyId, number, partner.id, amount, currency, container.id, String(params.notes || ''), params.user.id);
-  const withdrawal = getWithdrawalOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
-  writeArabicAuditLog(db, {
+  const withdrawal = await getWithdrawalOrThrow(db, params.propertyId, Number(ins.lastInsertRowid));
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -897,8 +898,8 @@ export function createPartnerWithdrawal(
   return withdrawal;
 }
 
-export function linkWithdrawalApproval(db: DatabaseSync, propertyId: number, withdrawalId: number, approvalRequestId: number): void {
-  db.prepare(`UPDATE partner_withdrawals SET approval_request_id = ? WHERE id = ? AND property_id = ?`).run(
+export async function linkWithdrawalApproval(db: Db, propertyId: number, withdrawalId: number, approvalRequestId: number): Promise<void> {
+  await db.prepare(`UPDATE partner_withdrawals SET approval_request_id = ? WHERE id = ? AND property_id = ?`).run(
     approvalRequestId,
     withdrawalId,
     propertyId
@@ -913,17 +914,17 @@ export function linkWithdrawalApproval(db: DatabaseSync, propertyId: number, wit
  * then posts Dr 2305 / Cr container + the portion move + FIFO
  * allocations onto the partner's distribution lines.
  */
-export function executePartnerWithdrawalApproval(
-  db: DatabaseSync,
+export async function executePartnerWithdrawalApproval(
+  db: Db,
   params: { propertyId: number; withdrawalId: number; approver: AuthUser; requestedBy: number }
-): { withdrawalId: number; withdrawalNumber: string; journalEntryId: number; journalNumber: string; amount: number } {
+): Promise<{ withdrawalId: number; withdrawalNumber: string; journalEntryId: number; journalNumber: string; amount: number }> {
   const { propertyId, approver } = params;
-  const w = getWithdrawalOrThrow(db, propertyId, params.withdrawalId);
+  const w = await getWithdrawalOrThrow(db, propertyId, params.withdrawalId);
   if (w.status !== 'PENDING_APPROVAL') {
     throw pdError('INVALID_WITHDRAWAL_STATE', `السحب ${w.withdrawal_number} ليس في حالة انتظار الاعتماد (${w.status})`, 409);
   }
-  const partner = getPartnerOrThrow(db, propertyId, w.partner_id);
-  const bal = getPartnerBalance(db, propertyId, partner.id);
+  const partner = await getPartnerOrThrow(db, propertyId, w.partner_id);
+  const bal = await getPartnerBalance(db, propertyId, partner.id);
   // This withdrawal is still pending, so `available` already excludes
   // it — availability here means balance minus OTHER reservations.
   const availableExclSelf = roundMoney(bal.available + w.amount);
@@ -934,12 +935,12 @@ export function executePartnerWithdrawalApproval(
       409
     );
   }
-  const container = getContainerOrThrow(db, propertyId, w.container_id);
-  const mainBoxId = getMainBoxId(db, propertyId);
-  const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(mainBoxId, propertyId) as
+  const container = await getContainerOrThrow(db, propertyId, w.container_id);
+  const mainBoxId = await getMainBoxId(db, propertyId);
+  const box = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(mainBoxId, propertyId) as
     | { name_ar: string }
     | undefined;
-  const portion = getPortionBalance(db, propertyId, container.id, mainBoxId);
+  const portion = await getPortionBalance(db, propertyId, container.id, mainBoxId);
   if (portion < w.amount) {
     throw pdError(
       'INSUFFICIENT_CASH',
@@ -947,8 +948,8 @@ export function executePartnerWithdrawalApproval(
       409
     );
   }
-  const payableId = getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
-  const je = postJournalEntry(db, {
+  const payableId = await getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'PARTNER_WITHDRAWAL',
@@ -962,7 +963,7 @@ export function executePartnerWithdrawalApproval(
       { accountId: container.account_id, debit: 0, credit: w.amount, description: `سحب نقدي من حاوية ${container.name_ar}`, partyType: 'PARTNER', partyId: partner.id }
     ]
   });
-  applyContainerDelta(db, propertyId, container, -w.amount, {
+  await applyContainerDelta(db, propertyId, container, -w.amount, {
     txType: 'WITHDRAWAL',
     boxTxType: 'PAYMENT',
     description: `سحب أرباح ${w.withdrawal_number} — ${partner.name_ar}`,
@@ -975,7 +976,7 @@ export function executePartnerWithdrawalApproval(
   // FIFO allocation onto the partner's APPROVED distribution lines
   // (oldest first), so the per-distribution withdrawn/remaining
   // report stays exact even with many partial withdrawals.
-  const openLines = db
+  const openLines = await db
     .prepare(
       `SELECT l.id, l.amount,
               COALESCE((SELECT SUM(a.amount) FROM partner_withdrawal_allocations a WHERE a.distribution_line_id = l.id), 0) AS allocated
@@ -994,7 +995,7 @@ export function executePartnerWithdrawalApproval(
     const remaining = roundMoney(line.amount - (line.allocated || 0));
     if (remaining <= 0) continue;
     const take = Math.min(remaining, left);
-    insAlloc.run(w.id, line.id, take);
+    await insAlloc.run(w.id, line.id, take);
     left = roundMoney(left - take);
   }
   if (left > 0.005) {
@@ -1003,15 +1004,15 @@ export function executePartnerWithdrawalApproval(
     // silent shortfall would corrupt the report — refuse loudly.
     throw new AccountingError('ALLOCATION_SHORTFALL', `تعذّر تخصيص ${left} من سحب ${w.withdrawal_number} على توزيعات الشريك`, 500);
   }
-  const upd = db
+  const upd = await db
     .prepare(
       `UPDATE partner_withdrawals
-       SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = datetime('now')
+       SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, approved_at = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
     )
-    .run(je.id, approver.id, w.id);
+    .run(je.id, approver.id, new Date().toISOString(), w.id);
   if (upd.changes !== 1) throw pdError('CONCURRENT_APPROVAL', 'تغيّرت حالة السحب أثناء الاعتماد', 409);
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,
@@ -1022,7 +1023,7 @@ export function executePartnerWithdrawalApproval(
     messageAr: `تم اعتماد سحب أرباح ${w.withdrawal_number} للشريك ${partner.name_ar} بقيمة ${w.amount} ${w.currency} نقدًا من حاوية ${container.name_ar} — قيد ${je.entryNumber}`,
     after: { withdrawalNumber: w.withdrawal_number, partnerId: partner.id, amount: w.amount, journalEntryId: je.id, journalNumber: je.entryNumber }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'PARTNER_WITHDRAWAL_DECIDED',
     severity: 'success',
@@ -1041,12 +1042,12 @@ export function executePartnerWithdrawalApproval(
 }
 
 /** Rejection side effect: the reservation releases automatically (computed balance). */
-export function rejectWithdrawal(db: DatabaseSync, propertyId: number, withdrawalId: number, reason: string, userId: number): void {
-  db.prepare(
+export async function rejectWithdrawal(db: Db, propertyId: number, withdrawalId: number, reason: string, userId: number): Promise<void> {
+  await db.prepare(
     `UPDATE partner_withdrawals
-     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = datetime('now')
+     SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = ?
      WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
-  ).run(reason, userId, withdrawalId, propertyId);
+  ).run(reason, userId, new Date().toISOString(), withdrawalId, propertyId);
 }
 
 /**
@@ -1054,21 +1055,21 @@ export function rejectWithdrawal(db: DatabaseSync, propertyId: number, withdrawa
  * Center reversal path): mirror journal, cash back into the CB-MAIN
  * portion, allocations removed, withdrawal REVERSED.
  */
-export function reversePartnerWithdrawal(
-  db: DatabaseSync,
+export async function reversePartnerWithdrawal(
+  db: Db,
   params: { propertyId: number; withdrawalId: number; user: AuthUser; reason: string }
-): { reversalJournalEntryId: number; reversalJournalNumber: string } {
-  const w = getWithdrawalOrThrow(db, params.propertyId, params.withdrawalId);
+): Promise<{ reversalJournalEntryId: number; reversalJournalNumber: string }> {
+  const w = await getWithdrawalOrThrow(db, params.propertyId, params.withdrawalId);
   if (w.status !== 'APPROVED') {
     throw pdError('INVALID_WITHDRAWAL_STATE', `السحب ${w.withdrawal_number} ليس معتمدًا (${w.status}) — لا يمكن عكسه`, 409);
   }
   if (!w.journal_entry_id) {
     throw pdError('NO_JOURNAL', `السحب المعتمد ${w.withdrawal_number} بلا قيد محاسبي — لا يمكن عكسه`, 400);
   }
-  const rev = reverseJournalEntry(db, params.propertyId, w.journal_entry_id, params.user.id, params.user.username, params.reason);
-  const container = getContainerOrThrow(db, params.propertyId, w.container_id);
-  const mainBoxId = getMainBoxId(db, params.propertyId);
-  applyContainerDelta(db, params.propertyId, container, roundMoney(w.amount), {
+  const rev = await reverseJournalEntry(db, params.propertyId, w.journal_entry_id, params.user.id, params.user.username, params.reason);
+  const container = await getContainerOrThrow(db, params.propertyId, w.container_id);
+  const mainBoxId = await getMainBoxId(db, params.propertyId);
+  await applyContainerDelta(db, params.propertyId, container, roundMoney(w.amount), {
     txType: 'DEPOSIT',
     boxTxType: 'RECEIPT',
     description: `عكس سحب أرباح ${w.withdrawal_number}`,
@@ -1078,14 +1079,14 @@ export function reversePartnerWithdrawal(
     referenceId: String(w.id),
     userId: params.user.id
   });
-  db.prepare('DELETE FROM partner_withdrawal_allocations WHERE withdrawal_id = ?').run(w.id);
-  db.prepare(
+  await db.prepare('DELETE FROM partner_withdrawal_allocations WHERE withdrawal_id = ?').run(w.id);
+  await db.prepare(
     `UPDATE partner_withdrawals
      SET status = 'REVERSED', reversal_journal_entry_id = ?, reversal_reason = ?
      WHERE id = ? AND status = 'APPROVED'`
   ).run(rev.id, params.reason, w.id);
-  const partner = getPartnerOrThrow(db, params.propertyId, w.partner_id);
-  writeArabicAuditLog(db, {
+  const partner = await getPartnerOrThrow(db, params.propertyId, w.partner_id);
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -1102,16 +1103,16 @@ export function reversePartnerWithdrawal(
 
 // ---------- report (§8) ----------
 
-export function getDistributionReport(db: DatabaseSync, propertyId: number, distributionId: number) {
-  const { distribution, lines } = getDistributionDetail(db, propertyId, distributionId);
-  const tb = getTrialBalance(db, propertyId);
+export async function getDistributionReport(db: Db, propertyId: number, distributionId: number) {
+  const { distribution, lines } = await getDistributionDetail(db, propertyId, distributionId);
+  const tb = await getTrialBalance(db, propertyId);
   const payable2305 = tb.accounts.find((a) => a.code === '2305');
   const retained3102 = tb.accounts.find((a) => a.code === '3102');
   // Per-partner ledger totals (the ONLY source for the report's
   // distributed / withdrawn / remaining columns).
-  const partners = listPartners(db, propertyId);
-  const partnerRows = partners.map((p) => {
-    const bal = getPartnerBalance(db, propertyId, p.id);
+  const partners = await listPartners(db, propertyId);
+  const partnerRows = await Promise.all(partners.map(async (p) => {
+    const bal = await getPartnerBalance(db, propertyId, p.id);
     const lineForThis = lines.find((l) => l.partner_id === p.id);
     return {
       partnerId: p.id,
@@ -1125,7 +1126,7 @@ export function getDistributionReport(db: DatabaseSync, propertyId: number, dist
       withdrawnTotal: bal.withdrawn,
       remainingTotal: roundMoney(bal.distributed - bal.withdrawn)
     };
-  });
+  }));
   const remainingSum = roundMoney(partnerRows.reduce((s, r) => s + r.remainingTotal, 0));
   const payableBalance = roundMoney(Math.abs(payable2305?.net_balance || 0));
   const checks = {
@@ -1141,10 +1142,10 @@ export function getDistributionReport(db: DatabaseSync, propertyId: number, dist
   // reversal entry is POSTED but carries a DEBIT on 2305, so it adds
   // no credit — the two sides stay equal after a reversal.
   const approvedSum = roundMoney(
-    (db.prepare(`SELECT COALESCE(SUM(total_distributed), 0) AS s FROM profit_distributions WHERE property_id = ? AND status = 'APPROVED'`).get(propertyId) as { s: number }).s || 0
+    (await db.prepare(`SELECT COALESCE(SUM(total_distributed), 0) AS s FROM profit_distributions WHERE property_id = ? AND status = 'APPROVED'`).get(propertyId) as { s: number }).s || 0
   );
   const distCredits = roundMoney(
-    (db
+    (await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit), 0) AS s
          FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -1158,10 +1159,10 @@ export function getDistributionReport(db: DatabaseSync, propertyId: number, dist
   return { distribution, lines, partners: partnerRows, checks, approvedDistributionsTotal: approvedSum, distributionJournalCredits2305: distCredits };
 }
 
-export function getPartnerStatement(db: DatabaseSync, propertyId: number, partnerId: number) {
-  const partner = getPartnerOrThrow(db, propertyId, partnerId);
-  const balance = getPartnerBalance(db, propertyId, partnerId);
-  const distributions = db
+export async function getPartnerStatement(db: Db, propertyId: number, partnerId: number) {
+  const partner = await getPartnerOrThrow(db, propertyId, partnerId);
+  const balance = await getPartnerBalance(db, propertyId, partnerId);
+  const distributions = await db
     .prepare(
       `SELECT d.distribution_number, d.period_start, d.period_end, d.status, d.total_profit,
               l.share_percent, l.amount,
@@ -1180,7 +1181,7 @@ export function getPartnerStatement(db: DatabaseSync, propertyId: number, partne
     amount: number;
     withdrawn: number;
   }>;
-  const withdrawals = listWithdrawals(db, propertyId, partnerId);
+  const withdrawals = await listWithdrawals(db, propertyId, partnerId);
   return {
     partner,
     balance,
@@ -1193,19 +1194,19 @@ export function getPartnerStatement(db: DatabaseSync, propertyId: number, partne
   };
 }
 
-export function getOverview(db: DatabaseSync, propertyId: number) {
-  const tb = getTrialBalance(db, propertyId);
+export async function getOverview(db: Db, propertyId: number) {
+  const tb = await getTrialBalance(db, propertyId);
   const payable2305 = tb.accounts.find((a) => a.code === '2305');
   const retained3102 = tb.accounts.find((a) => a.code === '3102');
-  const partners = listPartners(db, propertyId).map((p) => {
-    const bal = getPartnerBalance(db, propertyId, p.id);
+  const partners = await Promise.all((await listPartners(db, propertyId)).map(async (p) => {
+    const bal = await getPartnerBalance(db, propertyId, p.id);
     return { ...p, balance: bal };
-  });
+  }));
   return {
     partners,
-    sharesSum: roundMoney(partners.filter((p) => p.is_active === 1).reduce((s, p) => s + p.share_percent, 0)),
+    sharesSum: roundMoney(partners.filter((p) => Boolean(p.is_active)).reduce((s, p) => s + p.share_percent, 0)),
     payable2305: roundMoney(Math.abs(payable2305?.net_balance || 0)),
     retained3102Credit: roundMoney(Math.abs(retained3102?.net_balance || 0)),
-    currency: getBaseCurrency(db, propertyId)
+    currency: await getBaseCurrency(db, propertyId)
   };
 }

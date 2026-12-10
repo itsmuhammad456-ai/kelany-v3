@@ -42,7 +42,7 @@
  * plainly instead of inventing a 0-absence ranking.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { computeMonthAttendance, getApprovedLeaveDays } from './attendanceService.ts';
 import { leaderboard } from './housekeepingService.ts';
@@ -171,36 +171,36 @@ interface EmployeeLite {
   job_title: string;
 }
 
-function listActiveEmployees(db: DatabaseSync, propertyId: number): EmployeeLite[] {
-  return db
+async function listActiveEmployees(db: Db, propertyId: number): Promise<EmployeeLite[]> {
+  return await db
     .prepare(
       `SELECT id, full_name, department, job_title FROM employees
-       WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE'
+       WHERE property_id = ? AND is_active = ? AND employment_status = 'ACTIVE'
        ORDER BY full_name`
     )
-    .all(propertyId) as unknown as EmployeeLite[];
+    .all(propertyId, true) as unknown as EmployeeLite[];
 }
 
-export function findEmployeesByName(
-  db: DatabaseSync,
+export async function findEmployeesByName(
+  db: Db,
   propertyId: number,
   query: string
-): EmployeeLite[] {
+): Promise<EmployeeLite[]> {
   const tokens = tokenize(normAr(query));
   if (tokens.length === 0) return [];
-  return listActiveEmployees(db, propertyId).filter((e) => {
+  return (await listActiveEmployees(db, propertyId)).filter((e) => {
     const name = normAr(String(e.full_name));
     return tokens.every((t) => name.includes(t));
   });
 }
 
-function hasAnyAttendanceEvents(
-  db: DatabaseSync,
+async function hasAnyAttendanceEvents(
+  db: Db,
   propertyId: number,
   start: string,
   through: string
-): boolean {
-  const row = db
+): Promise<boolean> {
+  const row = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM attendance_events
        WHERE property_id = ? AND event_date >= ? AND event_date <= ?`
@@ -232,23 +232,23 @@ export interface HrMonthSummary {
  * presentDays which folds paid leave in. The sum
  * present + late + absent + leave always equals the days so far.
  */
-export function getHrMonthSummary(
-  db: DatabaseSync,
+export async function getHrMonthSummary(
+  db: Db,
   propertyId: number,
   employeeId: number,
   periodMonth: string,
   throughDate: string
-): HrMonthSummary {
-  const emp = db
+): Promise<HrMonthSummary> {
+  const emp = await db
     .prepare(`SELECT id, full_name, department, job_title FROM employees WHERE id = ? AND property_id = ?`)
     .get(employeeId, propertyId) as EmployeeLite | undefined;
-  const att = computeMonthAttendance(db, propertyId, employeeId, periodMonth);
+  const att = await computeMonthAttendance(db, propertyId, employeeId, periodMonth);
   const days = att.days.filter((d) => d.date <= throughDate);
   const present = days.filter((d) => d.status === 'PRESENT');
   const late = days.filter((d) => d.status === 'LATE');
   const absent = days.filter((d) => d.status === 'ABSENT');
   const leave = days.filter((d) => d.status === 'LEAVE');
-  const { paid, unpaid } = getApprovedLeaveDays(
+  const { paid, unpaid } = await getApprovedLeaveDays(
     db, propertyId, employeeId, monthStartDate(periodMonth), throughDate
   );
   const paidLeaveDays = [...paid].filter((d) => d <= throughDate).length;
@@ -272,24 +272,24 @@ export function getHrMonthSummary(
 
 type PointsBoardRow = { employee_id: number; points: number; rooms_completed: number; avg_score: number | null };
 
-function getHrPointsBoard(
-  db: DatabaseSync,
+async function getHrPointsBoard(
+  db: Db,
   propertyId: number,
   throughDate: string
-): Map<number, PointsBoardRow> {
-  const board = leaderboard(db, propertyId, 'month', throughDate);
+): Promise<Map<number, PointsBoardRow>> {
+  const board = await leaderboard(db, propertyId, 'month', throughDate);
   return new Map(board.map((r) => [r.employee_id, { employee_id: r.employee_id, points: r.points, rooms_completed: r.rooms_completed, avg_score: r.avg_score }]));
 }
 
-function toHrRow(
-  db: DatabaseSync,
+async function toHrRow(
+  db: Db,
   propertyId: number,
   emp: EmployeeLite,
   periodMonth: string,
   throughDate: string,
   pointsRow: PointsBoardRow | undefined
-): HrEmployeeRow {
-  const s = getHrMonthSummary(db, propertyId, emp.id, periodMonth, throughDate);
+): Promise<HrEmployeeRow> {
+  const s = await getHrMonthSummary(db, propertyId, emp.id, periodMonth, throughDate);
   return {
     employeeId: s.employeeId,
     fullName: s.fullName,
@@ -345,13 +345,13 @@ function emptyRich(
   };
 }
 
-function periodCtx(db: DatabaseSync, propertyId: number, period: HrPeriod): {
+async function periodCtx(db: Db, propertyId: number, period: HrPeriod): Promise<{
   periodMonth: string;
   throughDate: string;
   daysSoFar: number;
   today: string;
-} {
-  const today = todayInPropertyTimezone(db, propertyId);
+}> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const thisMonth = today.slice(0, 7);
   const periodMonth = period === 'last_month' ? prevMonth(thisMonth) : thisMonth;
   const throughDate = periodMonth === thisMonth ? today : monthEndDate(periodMonth);
@@ -361,19 +361,19 @@ function periodCtx(db: DatabaseSync, propertyId: number, period: HrPeriod): {
 
 // ---------------------------------------------------------------- answers
 
-export function getHrAbsenceMonthAnswer(
-  db: DatabaseSync,
+export async function getHrAbsenceMonthAnswer(
+  db: Db,
   user: AuthUser,
   opts: { period: HrPeriod; sortBy: HrSortBy; departmentFilter?: string }
-): { answer: string; sources: string[]; rich: HrRich } {
+): Promise<{ answer: string; sources: string[]; rich: HrRich }> {
   const pid = user.propertyId;
-  const { periodMonth, throughDate, daysSoFar, today } = periodCtx(db, pid, opts.period);
+  const { periodMonth, throughDate, daysSoFar, today } = await periodCtx(db, pid, opts.period);
   const ownOnly = !canSeeAllHr(user);
-  const noRecords = !hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
+  const noRecords = !await hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
   const noRecordsLine = noRecords
     ? '\nملحوظة: مفيش أي تسجيل حضور مسجّل في الفترة دي — الأرقام دي كلها صفر لحد ما يتسجل حضور.'
     : '';
-  const pointsBoard = getHrPointsBoard(db, pid, throughDate);
+  const pointsBoard = await getHrPointsBoard(db, pid, throughDate);
   const periodPhrase =
     opts.period === 'last_month'
       ? `في شهر ${monthLabel(periodMonth)}`
@@ -382,7 +382,7 @@ export function getHrAbsenceMonthAnswer(
   const rich = emptyRich('absence_month', periodMonth, daysSoFar, ownOnly, opts.sortBy, opts.departmentFilter ?? null, noRecords);
 
   if (ownOnly) {
-    const emp = getEmployeeForUser(db, pid, user.id);
+    const emp = await getEmployeeForUser(db, pid, user.id);
     if (!emp) {
       rich.notFound = 'no-employee';
       return {
@@ -391,7 +391,7 @@ export function getHrAbsenceMonthAnswer(
         rich,
       };
     }
-    const row = toHrRow(db, pid, { id: emp.id, full_name: emp.full_name, department: emp.department, job_title: emp.job_title }, periodMonth, throughDate, pointsBoard.get(emp.id));
+    const row = await toHrRow(db, pid, { id: emp.id, full_name: emp.full_name, department: emp.department, job_title: emp.job_title }, periodMonth, throughDate, pointsBoard.get(emp.id));
     rich.employee = row;
     rich.rows = [row];
     if (noRecords) rich.notes.push('مفيش أي تسجيل حضور مسجّل في الفترة دي — الأرقام دي كلها صفر لحد ما يتسجل حضور.');
@@ -405,11 +405,9 @@ export function getHrAbsenceMonthAnswer(
     };
   }
 
-  let emps = listActiveEmployees(db, pid);
+  let emps = await listActiveEmployees(db, pid);
   if (opts.departmentFilter) emps = emps.filter((e) => normAr(String(e.department || '')) === normAr(opts.departmentFilter!));
-  const rows = emps
-    .map((e) => toHrRow(db, pid, e, periodMonth, throughDate, pointsBoard.get(e.id)))
-    .sort((a, b) => {
+  const rows = (await Promise.all(emps.map(async (e) => await toHrRow(db, pid, e, periodMonth, throughDate, pointsBoard.get(e.id))))).sort((a, b) => {
       if (opts.sortBy === 'late') {
         if (b.lateDays !== a.lateDays) return b.lateDays - a.lateDays;
         if (b.lateMinutesTotal !== a.lateMinutesTotal) return b.lateMinutesTotal - a.lateMinutesTotal;
@@ -437,19 +435,19 @@ export function getHrAbsenceMonthAnswer(
   };
 }
 
-export function getHrPerformanceAnswer(
-  db: DatabaseSync,
+export async function getHrPerformanceAnswer(
+  db: Db,
   user: AuthUser,
   opts: { period: HrPeriod; employeeQuery?: string; departmentFilter?: string }
-): { answer: string; sources: string[]; rich: HrRich } {
+): Promise<{ answer: string; sources: string[]; rich: HrRich }> {
   const pid = user.propertyId;
-  const { periodMonth, throughDate, daysSoFar, today } = periodCtx(db, pid, opts.period);
+  const { periodMonth, throughDate, daysSoFar, today } = await periodCtx(db, pid, opts.period);
   const ownOnly = !canSeeAllHr(user);
-  const noRecords = !hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
+  const noRecords = !await hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
   const noRecordsLine = noRecords
     ? '\nملحوظة: مفيش أي تسجيل حضور مسجّل في الفترة دي — الأرقام دي كلها صفر لحد ما يتسجل حضور.'
     : '';
-  const pointsBoard = getHrPointsBoard(db, pid, throughDate);
+  const pointsBoard = await getHrPointsBoard(db, pid, throughDate);
   const periodPhrase =
     opts.period === 'last_month'
       ? `في شهر ${monthLabel(periodMonth)}`
@@ -457,16 +455,16 @@ export function getHrPerformanceAnswer(
   const sources = ['attendance_events', 'leave_requests', 'housekeeping_points_ledger'];
   const rich = emptyRich('performance', periodMonth, daysSoFar, ownOnly, 'absent', opts.departmentFilter ?? null, noRecords);
 
-  const ownEmp = getEmployeeForUser(db, pid, user.id);
+  const ownEmp = await getEmployeeForUser(db, pid, user.id);
   let target: EmployeeLite | null = null;
   if (opts.employeeQuery) {
-    const matches = findEmployeesByName(db, pid, opts.employeeQuery);
+    const matches = await findEmployeesByName(db, pid, opts.employeeQuery);
     if (matches.length === 0) {
       rich.notFound = opts.employeeQuery;
       if (ownOnly) {
         rich.notes.push('أداء وغياب موظف تاني للمدير ومسؤول الموارد البشرية بس — تقدر تسأل عن أداءك أنت.');
       }
-      const allNames = ownOnly ? [] : listActiveEmployees(db, pid).map((e) => `${e.full_name} (${e.department || '—'})`);
+      const allNames = ownOnly ? [] : (await listActiveEmployees(db, pid)).map((e) => `${e.full_name} (${e.department || '—'})`);
       return {
         answer:
           `مفيش موظف نشط بالاسم «${opts.employeeQuery}».` +
@@ -497,7 +495,7 @@ export function getHrPerformanceAnswer(
           rich,
         };
       }
-      const row = toHrRow(db, pid, { id: ownEmp.id, full_name: ownEmp.full_name, department: ownEmp.department, job_title: ownEmp.job_title }, periodMonth, throughDate, pointsBoard.get(ownEmp.id));
+      const row = await toHrRow(db, pid, { id: ownEmp.id, full_name: ownEmp.full_name, department: ownEmp.department, job_title: ownEmp.job_title }, periodMonth, throughDate, pointsBoard.get(ownEmp.id));
       rich.employee = row;
       rich.rows = [row];
       rich.notes.push(`أداء وغياب ${target.full_name} للمدير ومسؤول الموارد البشرية بس — دي أرقامك أنت.`);
@@ -520,7 +518,7 @@ export function getHrPerformanceAnswer(
     target = { id: ownEmp.id, full_name: ownEmp.full_name, department: ownEmp.department, job_title: ownEmp.job_title };
   } else {
     // Full scope, no name: ask which employee (optionally dept-filtered).
-    let emps = listActiveEmployees(db, pid);
+    let emps = await listActiveEmployees(db, pid);
     if (opts.departmentFilter) emps = emps.filter((e) => normAr(String(e.department || '')) === normAr(opts.departmentFilter!));
     rich.candidates = emps.map((e) => ({ id: e.id, name: e.full_name, department: e.department || '' }));
     const deptPhrase = opts.departmentFilter ? ` في قسم ${opts.departmentFilter}` : '';
@@ -531,7 +529,7 @@ export function getHrPerformanceAnswer(
     };
   }
 
-  const row = toHrRow(db, pid, target, periodMonth, throughDate, pointsBoard.get(target.id));
+  const row = await toHrRow(db, pid, target, periodMonth, throughDate, pointsBoard.get(target.id));
   rich.employee = row;
   rich.rows = [row];
   if (noRecords) rich.notes.push('مفيش أي تسجيل حضور مسجّل في الفترة دي — الأرقام دي كلها صفر لحد ما يتسجل حضور.');
@@ -553,17 +551,17 @@ export function getHrPerformanceAnswer(
   };
 }
 
-export function getHrPointsMonthAnswer(
-  db: DatabaseSync,
+export async function getHrPointsMonthAnswer(
+  db: Db,
   user: AuthUser,
   opts: { period: HrPeriod }
-): { answer: string; sources: string[]; rich: HrRich } {
+): Promise<{ answer: string; sources: string[]; rich: HrRich }> {
   const pid = user.propertyId;
-  const { periodMonth, throughDate, daysSoFar, today } = periodCtx(db, pid, opts.period);
+  const { periodMonth, throughDate, daysSoFar, today } = await periodCtx(db, pid, opts.period);
   const ownOnly = !canSeeAllHr(user);
-  const noRecords = !hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
+  const noRecords = !await hasAnyAttendanceEvents(db, pid, monthStartDate(periodMonth), throughDate);
   const noRecordsLine = noRecords ? '\nملحوظة: مفيش أي تسجيل حضور مسجّل في الفترة دي.' : '';
-  const pointsBoard = getHrPointsBoard(db, pid, throughDate);
+  const pointsBoard = await getHrPointsBoard(db, pid, throughDate);
   const periodPhrase =
     opts.period === 'last_month'
       ? `في شهر ${monthLabel(periodMonth)}`
@@ -572,7 +570,7 @@ export function getHrPointsMonthAnswer(
   const rich = emptyRich('points_month', periodMonth, daysSoFar, ownOnly, 'absent', null, noRecords);
 
   if (ownOnly) {
-    const emp = getEmployeeForUser(db, pid, user.id);
+    const emp = await getEmployeeForUser(db, pid, user.id);
     if (!emp) {
       rich.notFound = 'no-employee';
       return {
@@ -581,7 +579,7 @@ export function getHrPointsMonthAnswer(
         rich,
       };
     }
-    const row = toHrRow(db, pid, { id: emp.id, full_name: emp.full_name, department: emp.department, job_title: emp.job_title }, periodMonth, throughDate, pointsBoard.get(emp.id));
+    const row = await toHrRow(db, pid, { id: emp.id, full_name: emp.full_name, department: emp.department, job_title: emp.job_title }, periodMonth, throughDate, pointsBoard.get(emp.id));
     rich.employee = row;
     rich.rows = [row];
     if (noRecords) rich.notes.push('مفيش أي تسجيل حضور مسجّل في الفترة دي.');
@@ -595,10 +593,8 @@ export function getHrPointsMonthAnswer(
     };
   }
 
-  const emps = listActiveEmployees(db, pid);
-  const rows = emps
-    .map((e) => toHrRow(db, pid, e, periodMonth, throughDate, pointsBoard.get(e.id)))
-    .sort((a, b) => b.points - a.points || b.roomsCompleted - a.roomsCompleted);
+  const emps = await listActiveEmployees(db, pid);
+  const rows = (await Promise.all(emps.map(async (e) => await toHrRow(db, pid, e, periodMonth, throughDate, pointsBoard.get(e.id))))).sort((a, b) => b.points - a.points || b.roomsCompleted - a.roomsCompleted);
   rich.rows = rows;
   if (noRecords) rich.notes.push('مفيش أي تسجيل حضور مسجّل في الفترة دي.');
   const withPoints = rows.filter((r) => r.points > 0);

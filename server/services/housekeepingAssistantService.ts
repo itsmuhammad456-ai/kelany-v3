@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { leaderboard, listHousekeepers, suggestCoverage } from './housekeepingService.ts';
 import {
@@ -169,8 +169,8 @@ function taskRowToView(t: Record<string, unknown>): HkAssignmentTask {
 }
 
 /** Today's tasks — the exact SELECT of `getHousekeepingData` (assistantService.ts). */
-function todayTasks(db: DatabaseSync, pid: number, date: string): HkAssignmentTask[] {
-  const rows = db
+async function todayTasks(db: Db, pid: number, date: string): Promise<HkAssignmentTask[]> {
+  const rows = await db
     .prepare(
       `SELECT ht.*, r.room_number, r.hk_status, u1.full_name AS assigned_name
        FROM housekeeping_tasks ht
@@ -186,9 +186,9 @@ function todayTasks(db: DatabaseSync, pid: number, date: string): HkAssignmentTa
 
 /** Today's task counts, scoped exactly like getAssignmentData
  *  (all tasks for managers, own tasks only for cleaners). */
-function taskSummary(db: DatabaseSync, pid: number, user?: AuthUser): { total: number; open: number; done: number } {
+async function taskSummary(db: Db, pid: number, user?: AuthUser): Promise<{ total: number; open: number; done: number }> {
   const date = formatDateISO();
-  const all = todayTasks(db, pid, date);
+  const all = await todayTasks(db, pid, date);
   const visible = !user || canSeeAllTasks(user) ? all : all.filter((t) => t.assignedTo === user.id);
   return {
     total: visible.length,
@@ -198,15 +198,15 @@ function taskSummary(db: DatabaseSync, pid: number, user?: AuthUser): { total: n
 }
 
 /** Room counts — the exact roomStats SQL of GET /api/housekeeping/board. */
-function roomCounts(db: DatabaseSync, pid: number): { dirtyCount: number; readyCount: number } {
-  const stats = db
+async function roomCounts(db: Db, pid: number): Promise<{ dirtyCount: number; readyCount: number }> {
+  const stats = await db
     .prepare(
       `SELECT
          SUM(CASE WHEN hk_status = 'READY' THEN 1 ELSE 0 END) AS ready,
          SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active = ?`
     )
-    .get(pid) as Record<string, number>;
+    .get(pid, true) as Record<string, number>;
   return { dirtyCount: Number(stats.dirty || 0), readyCount: Number(stats.ready || 0) };
 }
 
@@ -231,14 +231,14 @@ function taskPhrase(t: HkAssignmentTask): string {
 
 /* ------------------------- assignment (who cleans what) ------------------------- */
 
-export function getAssignmentData(
-  db: DatabaseSync,
+export async function getAssignmentData(
+  db: Db,
   pid: number,
   user: AuthUser
-): { date: string; dateLabel: string; total: number; open: number; done: number; workers: HkWorkerGroup[]; unassigned: HkAssignmentTask[]; ownOnly: boolean } {
+): Promise<{ date: string; dateLabel: string; total: number; open: number; done: number; workers: HkWorkerGroup[]; unassigned: HkAssignmentTask[]; ownOnly: boolean }> {
   const date = formatDateISO();
   const seeAll = canSeeAllTasks(user);
-  const all = todayTasks(db, pid, date);
+  const all = await todayTasks(db, pid, date);
   const visible = seeAll ? all : all.filter((t) => t.assignedTo === user.id);
   const open = visible.filter((t) => HK_OPEN_STATUSES.includes(t.status)).length;
   const done = visible.filter((t) => t.status === 'READY').length;
@@ -269,13 +269,13 @@ export function getAssignmentData(
   };
 }
 
-export function getAssignmentAnswer(
-  db: DatabaseSync,
+export async function getAssignmentAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: HousekeepingRich; sources: string[] } {
-  const d = getAssignmentData(db, pid, user);
-  const counts = roomCounts(db, pid);
+): Promise<{ answer: string; rich: HousekeepingRich; sources: string[] }> {
+  const d = await getAssignmentData(db, pid, user);
+  const counts = await roomCounts(db, pid);
   const rich: HousekeepingRich = {
     kind: 'housekeeping',
     date: d.date,
@@ -310,16 +310,16 @@ export function getAssignmentAnswer(
 
 /* ------------------------- single-room status ------------------------- */
 
-export function getRoomStatusAnswer(
-  db: DatabaseSync,
+export async function getRoomStatusAnswer(
+  db: Db,
   pid: number,
   roomNumber: string,
   user?: AuthUser
-): { answer: string; rich: HousekeepingRich; sources: string[] } {
+): Promise<{ answer: string; rich: HousekeepingRich; sources: string[] }> {
   const date = formatDateISO();
-  const counts = roomCounts(db, pid);
-  const ts = taskSummary(db, pid, user);
-  const room = db
+  const counts = await roomCounts(db, pid);
+  const ts = await taskSummary(db, pid, user);
+  const room = await db
     .prepare(`SELECT id, room_number, hk_status FROM rooms WHERE property_id = ? AND room_number = ?`)
     .get(pid, roomNumber) as { id: number; room_number: string; hk_status: string } | undefined;
   const richBase: Omit<HousekeepingRich, 'roomStatus'> = {
@@ -337,7 +337,7 @@ export function getRoomStatusAnswer(
       sources: hkSources(date)
     };
   }
-  const tasks = todayTasks(db, pid, date).filter((t) => t.roomNumber === roomNumber);
+  const tasks = (await todayTasks(db, pid, date)).filter((t) => t.roomNumber === roomNumber);
   const open = tasks.find((t) => HK_OPEN_STATUSES.includes(t.status));
   const done = tasks.find((t) => t.status === 'READY');
   const task = open || done || null;
@@ -364,8 +364,8 @@ export function getRoomStatusAnswer(
 /* ------------------------- absence + coverage ------------------------- */
 
 /** Attendance state for one housekeeper — the `getLateToday` rule (assistantService.ts). */
-function attendanceState(db: DatabaseSync, pid: number, employeeId: number, date: string): 'PRESENT' | 'ABSENT' | 'LEAVE' {
-  const log = db
+async function attendanceState(db: Db, pid: number, employeeId: number, date: string): Promise<'PRESENT' | 'ABSENT' | 'LEAVE'> {
+  const log = await db
     .prepare('SELECT status FROM attendance_logs WHERE property_id = ? AND employee_id = ? AND work_date = ?')
     .get(pid, employeeId, date) as { status: string } | undefined;
   if (log) {
@@ -374,7 +374,7 @@ function attendanceState(db: DatabaseSync, pid: number, employeeId: number, date
     if (s === 'LEAVE') return 'LEAVE';
     return 'PRESENT';
   }
-  const leave = db
+  const leave = await db
     .prepare(
       `SELECT 1 FROM leave_requests WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
        AND start_date <= ? AND end_date >= ? LIMIT 1`
@@ -384,15 +384,15 @@ function attendanceState(db: DatabaseSync, pid: number, employeeId: number, date
   return 'ABSENT';
 }
 
-function buildAbsentRow(db: DatabaseSync, pid: number, keeper: { employee_id: number | null; user_id: number | null; full_name: string }, date: string): HkAbsentRow {
-  const tasks = todayTasks(db, pid, date);
+async function buildAbsentRow(db: Db, pid: number, keeper: { employee_id: number | null; user_id: number | null; full_name: string }, date: string): Promise<HkAbsentRow> {
+  const tasks = await todayTasks(db, pid, date);
   const open =
     keeper.user_id !== null ? tasks.filter((t) => t.assignedTo === keeper.user_id && HK_OPEN_STATUSES.includes(t.status)) : [];
   // Already covered: today's coverage tasks whose history shows this
   // user was the previous assignee (REASSIGNED_COVERAGE: <them> -> <cover>).
   const covered: HkCoveredRoom[] = [];
   if (keeper.user_id !== null) {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT ht.id, r.room_number, u.full_name AS covered_by
          FROM housekeeping_tasks ht
@@ -401,9 +401,9 @@ function buildAbsentRow(db: DatabaseSync, pid: number, keeper: { employee_id: nu
          WHERE ht.property_id = ? AND ht.work_date = ? AND ht.coverage_of IS NOT NULL
            AND ht.assigned_to IS NOT NULL AND ht.assigned_to != ?
            AND ht.id IN (SELECT task_id FROM housekeeping_task_history
-                         WHERE property_id = ? AND note LIKE 'REASSIGNED_COVERAGE: ' || ? || ' -> %')`
+                         WHERE property_id = ? AND note LIKE ?)`
       )
-      .all(pid, date, keeper.user_id, pid, String(keeper.user_id)) as Array<Record<string, unknown>>;
+      .all(pid, date, keeper.user_id, pid, 'REASSIGNED_COVERAGE: ' + String(keeper.user_id) + ' -> %') as Array<Record<string, unknown>>;
     for (const r of rows) {
       covered.push({ roomNumber: String(r.room_number), coveredBy: r.covered_by ? String(r.covered_by) : 'بلا اسم' });
     }
@@ -412,7 +412,7 @@ function buildAbsentRow(db: DatabaseSync, pid: number, keeper: { employee_id: nu
   const suggested: HkSuggestedRoom[] = [];
   const uncovered: string[] = [];
   if (keeper.user_id !== null && open.length > 0) {
-    const { suggestions, uncovered: unc } = suggestCoverage(db, pid, keeper.user_id, date);
+    const { suggestions, uncovered: unc } = await suggestCoverage(db, pid, keeper.user_id, date);
     const coveredRooms = new Set(covered.map((c) => c.roomNumber));
     for (const s of suggestions) {
       // Defensive: the suggestion engine's lenient attendance rule can
@@ -440,12 +440,12 @@ function buildAbsentRow(db: DatabaseSync, pid: number, keeper: { employee_id: nu
   };
 }
 
-export function getAbsenceData(
-  db: DatabaseSync,
+export async function getAbsenceData(
+  db: Db,
   pid: number
-): { date: string; dateLabel: string; absent: HkAbsentRow[]; onLeaveNames: string[]; presentCount: number; totalHousekeepers: number } {
+): Promise<{ date: string; dateLabel: string; absent: HkAbsentRow[]; onLeaveNames: string[]; presentCount: number; totalHousekeepers: number }> {
   const date = formatDateISO();
-  const keepers = listHousekeepers(db, pid);
+  const keepers = await listHousekeepers(db, pid);
   const absent: HkAbsentRow[] = [];
   const onLeaveNames: string[] = [];
   let presentCount = 0;
@@ -456,7 +456,7 @@ export function getAbsenceData(
       presentCount += 1;
       continue;
     }
-    const state = attendanceState(db, pid, k.employee_id, date);
+    const state = await attendanceState(db, pid, k.employee_id, date);
     if (state === 'PRESENT') {
       presentCount += 1;
       continue;
@@ -465,20 +465,20 @@ export function getAbsenceData(
       onLeaveNames.push(k.full_name);
       continue;
     }
-    absent.push(buildAbsentRow(db, pid, k, date));
+    absent.push(await buildAbsentRow(db, pid, k, date));
   }
   return { date, dateLabel: formatDateAr(date), absent, onLeaveNames, presentCount, totalHousekeepers: keepers.length };
 }
 
-export function getAbsenceAnswer(
-  db: DatabaseSync,
+export async function getAbsenceAnswer(
+  db: Db,
   pid: number,
   roomNumber?: string,
   user?: AuthUser
-): { answer: string; rich: HousekeepingRich; sources: string[] } {
-  const d = getAbsenceData(db, pid);
-  const counts = roomCounts(db, pid);
-  const ts = taskSummary(db, pid, user);
+): Promise<{ answer: string; rich: HousekeepingRich; sources: string[] }> {
+  const d = await getAbsenceData(db, pid);
+  const counts = await roomCounts(db, pid);
+  const ts = await taskSummary(db, pid, user);
   const rich: HousekeepingRich = {
     kind: 'housekeeping',
     date: d.date,
@@ -505,9 +505,9 @@ export function getAbsenceAnswer(
   };
   // Room-specific: «مين بيغطي غرفة 103؟»
   if (roomNumber) {
-    const tasks = todayTasks(db, pid, d.date).filter((t) => t.roomNumber === roomNumber);
+    const tasks = (await todayTasks(db, pid, d.date)).filter((t) => t.roomNumber === roomNumber);
     const open = tasks.find((t) => HK_OPEN_STATUSES.includes(t.status));
-    const room = db
+    const room = await db
       .prepare(`SELECT id, room_number FROM rooms WHERE property_id = ? AND room_number = ?`)
       .get(pid, roomNumber) as { id: number; room_number: string } | undefined;
     if (!room) {
@@ -579,23 +579,23 @@ export function getAbsenceAnswer(
 
 /* ------------------------- late rooms (dirty for days) ------------------------- */
 
-export function getLateRoomsData(
-  db: DatabaseSync,
+export async function getLateRoomsData(
+  db: Db,
   pid: number
-): { date: string; dateLabel: string; rooms: HkLateRoom[] } {
+): Promise<{ date: string; dateLabel: string; rooms: HkLateRoom[] }> {
   // Same derivation as the alerts dirty_room rule (alertsAssistantService):
   // MIN(created_at) of the room's open tasks, property-timezone date,
   // age >= 3 days, high at >= 7 days.
-  const today = todayInPropertyTimezone(db, pid);
-  const tz = propertyTimezone(db, pid);
-  const rooms = db
+  const today = await todayInPropertyTimezone(db, pid);
+  const tz = await propertyTimezone(db, pid);
+  const rooms = await db
     .prepare(
-      `SELECT room_number, id FROM rooms WHERE property_id = ? AND is_active = 1 AND hk_status = 'DIRTY' ORDER BY room_number`
+      `SELECT room_number, id FROM rooms WHERE property_id = ? AND is_active = ? AND hk_status = 'DIRTY' ORDER BY room_number`
     )
-    .all(pid) as Array<{ room_number: string; id: number }>;
+    .all(pid, true) as Array<{ room_number: string; id: number }>;
   const out: HkLateRoom[] = [];
   for (const room of rooms) {
-    const task = db
+    const task = await db
       .prepare(
         `SELECT MIN(created_at) AS first_created FROM housekeeping_tasks
          WHERE property_id = ? AND room_id = ?
@@ -607,7 +607,7 @@ export function getLateRoomsData(
     if (!since) continue;
     const ageDays = daysBetween(since, today);
     if (ageDays < 3) continue;
-    const oldest = db
+    const oldest = await db
       .prepare(
         `SELECT ht.assigned_to, ht.status, u.full_name AS assigned_name
          FROM housekeeping_tasks ht LEFT JOIN users u ON u.id = ht.assigned_to
@@ -628,14 +628,14 @@ export function getLateRoomsData(
   return { date: today, dateLabel: formatDateAr(today), rooms: out };
 }
 
-export function getLateRoomsAnswer(
-  db: DatabaseSync,
+export async function getLateRoomsAnswer(
+  db: Db,
   pid: number,
   user?: AuthUser
-): { answer: string; rich: HousekeepingRich; sources: string[] } {
-  const d = getLateRoomsData(db, pid);
-  const counts = roomCounts(db, pid);
-  const ts = taskSummary(db, pid, user);
+): Promise<{ answer: string; rich: HousekeepingRich; sources: string[] }> {
+  const d = await getLateRoomsData(db, pid);
+  const counts = await roomCounts(db, pid);
+  const ts = await taskSummary(db, pid, user);
   const rich: HousekeepingRich = {
     kind: 'housekeeping',
     date: d.date,
@@ -668,14 +668,14 @@ export function getLateRoomsAnswer(
 
 /* ------------------------- points ranking ------------------------- */
 
-export function getLeaderboardData(
-  db: DatabaseSync,
+export async function getLeaderboardData(
+  db: Db,
   pid: number,
   user: AuthUser
-): { rows: HkLeaderRow[]; ownOnly: boolean; myRank: number | null; myRow: HkLeaderRow | null } {
+): Promise<{ rows: HkLeaderRow[]; ownOnly: boolean; myRank: number | null; myRow: HkLeaderRow | null }> {
   const date = formatDateISO();
   const seeFull = canSeeFullLeaderboard(user);
-  const board = leaderboard(db, pid, 'day', date);
+  const board = await leaderboard(db, pid, 'day', date);
   const rows: HkLeaderRow[] = board.map((r, i) => ({
     rank: i + 1,
     userId: r.user_id,

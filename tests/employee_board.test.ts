@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { setupWebSocket } from '../server/ws.ts';
 import { setSetting } from '../server/services/fxService.ts';
 import { buildQrToken } from '../server/services/qrService.ts';
@@ -33,7 +33,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -96,20 +96,20 @@ async function setupCtx(baseUrl: string): Promise<Ctx> {
   const rec = await loginAs(api, 'reception');
   const hk = await loginAs(api, 'housekeeping');
   const db = getDb();
-  const pid = (db.prepare('SELECT id FROM properties LIMIT 1').get() as { id: number }).id;
-  const mgrId = (db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number }).id;
-  const emp = (code: string) =>
-    (db.prepare('SELECT id FROM employees WHERE property_id = ? AND employee_code = ?').get(pid, code) as { id: number }).id;
-  return { api, mgr, rec, hk, db, pid, empReception: emp('EMP-001'), empHousekeeping: emp('EMP-002'), empBuffet: emp('EMP-004'), mgrId };
+  const pid = (await db.prepare('SELECT id FROM properties LIMIT 1').get() as { id: number }).id;
+  const mgrId = (await db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number }).id;
+  const emp = async (code: string) =>
+    (await db.prepare('SELECT id FROM employees WHERE property_id = ? AND employee_code = ?').get(pid, code) as { id: number }).id;
+  return { api, mgr, rec, hk, db, pid, empReception: await emp('EMP-001'), empHousekeeping: await emp('EMP-002'), empBuffet: await emp('EMP-004'), mgrId };
 }
 
-function setGeofence(ctx: Ctx): void {
-  setSetting(ctx.db, ctx.pid, 'hotel_latitude', String(HOTEL_LAT));
-  setSetting(ctx.db, ctx.pid, 'hotel_longitude', String(HOTEL_LNG));
-  setSetting(ctx.db, ctx.pid, 'hotel_geofence_radius_m', '150');
+async function setGeofence(ctx: Ctx): Promise<void> {
+  await setSetting(ctx.db, ctx.pid, 'hotel_latitude', String(HOTEL_LAT));
+  await setSetting(ctx.db, ctx.pid, 'hotel_longitude', String(HOTEL_LNG));
+  await setSetting(ctx.db, ctx.pid, 'hotel_geofence_radius_m', '150');
   // Disable the 5-minute duplicate window so sequential taps in the
   // test are real events, not "already recorded" echoes.
-  setSetting(ctx.db, ctx.pid, 'hr_scan_duplicate_window_minutes', '0');
+  await setSetting(ctx.db, ctx.pid, 'hr_scan_duplicate_window_minutes', '0');
 }
 
 // ---------- board + geofence flow ----------
@@ -118,7 +118,7 @@ test('board/me: shape, arrivals/departures/collections, own attendance + absence
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    setGeofence(ctx);
+    await setGeofence(ctx);
     const res = await ctx.api('/api/board/me', { token: ctx.rec });
     assert.equal(res.status, 200, JSON.stringify(res.json));
     const j = res.json as Record<string, unknown>;
@@ -160,7 +160,7 @@ test('geofence: inside accepted, open-session rules, outside denied + logged, ma
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    setGeofence(ctx);
+    await setGeofence(ctx);
 
     const inRes = await ctx.api('/api/board/me/check-in', { method: 'POST', token: ctx.rec, body: { ...INSIDE, deviceLabel: 'هاتف عمر' } });
     assert.equal(inRes.status, 200, JSON.stringify(inRes.json));
@@ -215,9 +215,9 @@ test('board taps skip the scan duplicate window: check-out seconds after check-i
     // 5 minutes on purpose. Before the fix, the OUT below was
     // swallowed as a duplicate and answered 200 with the old IN event
     // (isDuplicate: true) while nothing was recorded.
-    setSetting(ctx.db, ctx.pid, 'hotel_latitude', String(HOTEL_LAT));
-    setSetting(ctx.db, ctx.pid, 'hotel_longitude', String(HOTEL_LNG));
-    setSetting(ctx.db, ctx.pid, 'hotel_geofence_radius_m', '150');
+    await setSetting(ctx.db, ctx.pid, 'hotel_latitude', String(HOTEL_LAT));
+    await setSetting(ctx.db, ctx.pid, 'hotel_longitude', String(HOTEL_LNG));
+    await setSetting(ctx.db, ctx.pid, 'hotel_geofence_radius_m', '150');
 
     const inRes = await ctx.api('/api/board/me/check-in', { method: 'POST', token: ctx.rec, body: INSIDE });
     assert.equal(inRes.status, 200, JSON.stringify(inRes.json));
@@ -243,7 +243,7 @@ test('geofence: unset hotel location denies with NOT_CONFIGURED (never implicitl
   try {
     const ctx = await setupCtx(baseUrl);
     // Fresh seed: hotel_latitude / hotel_longitude are '' (migration 039 + seed).
-    const lat = ctx.db.prepare(`SELECT setting_value FROM hotel_settings WHERE property_id = ? AND setting_key = 'hotel_latitude'`).get(ctx.pid) as { setting_value: string };
+    const lat = await ctx.db.prepare(`SELECT setting_value FROM hotel_settings WHERE property_id = ? AND setting_key = 'hotel_latitude'`).get(ctx.pid) as { setting_value: string };
     assert.equal(lat.setting_value, '');
     const res = await ctx.api('/api/board/me/check-in', { method: 'POST', token: ctx.rec, body: INSIDE });
     assert.equal(res.status, 409, JSON.stringify(res.json));
@@ -280,8 +280,8 @@ test('checkin-link: 404 before issue, reception can read the link after issue', 
 
 // ---------- payslip isolation ----------
 
-function seedPayslips(ctx: Ctx): void {
-  const run = ctx.db
+async function seedPayslips(ctx: Ctx): Promise<void> {
+  const run = await ctx.db
     .prepare(
       `INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, settings_snapshot, prepared_by)
        VALUES (?, '2026-12', 'PAY-2026-0001', 'APPROVED', '{}', ?)`
@@ -299,16 +299,16 @@ function seedPayslips(ctx: Ctx): void {
   // late_deduction, absence_deduction, buffet_deduction,
   // advance_installment, gross_salary, present_days, payslip_number.
   // EMP-001: base 9500 + 500 allowances = 10000 gross; -500 advance -200 buffet -25 late = 9275 net.
-  ins.run(ctx.pid, ctx.empReception, 9500, 500, 25, 9275, ctx.mgrId, runId, 500, 25, 25, 0, 200, 500, 10000, 30, 'PAY-2026-0001/E01');
+  await ins.run(ctx.pid, ctx.empReception, 9500, 500, 25, 9275, ctx.mgrId, runId, 500, 25, 25, 0, 200, 500, 10000, 30, 'PAY-2026-0001/E01');
   // EMP-002: plain 7800, no deductions.
-  ins.run(ctx.pid, ctx.empHousekeeping, 7800, 0, 0, 7800, ctx.mgrId, runId, 0, 0, 0, 0, 0, 0, 7800, 30, 'PAY-2026-0001/E02');
+  await ins.run(ctx.pid, ctx.empHousekeeping, 7800, 0, 0, 7800, ctx.mgrId, runId, 0, 0, 0, 0, 0, 0, 7800, 30, 'PAY-2026-0001/E02');
 }
 
 test('payslip: visible to its owner, isolated from a colleague, hidden when the setting is off', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    seedPayslips(ctx);
+    await seedPayslips(ctx);
 
     const own = await ctx.api('/api/board/me/payslip', { token: ctx.rec });
     assert.equal(own.status, 200, JSON.stringify(own.json));
@@ -325,7 +325,7 @@ test('payslip: visible to its owner, isolated from a colleague, hidden when the 
     assert.equal((cslip.line as Record<string, unknown>).net_salary, 7800);
 
     // Setting off: hidden from everyone (including the owner).
-    setSetting(ctx.db, ctx.pid, 'hr_employee_sees_own_salary', '0');
+    await setSetting(ctx.db, ctx.pid, 'hr_employee_sees_own_salary', '0');
     const hiddenOwn = await ctx.api('/api/board/me/payslip', { token: ctx.rec });
     assert.equal(hiddenOwn.status, 403);
     assert.equal(hiddenOwn.json.error, 'SALARY_HIDDEN');
@@ -333,7 +333,7 @@ test('payslip: visible to its owner, isolated from a colleague, hidden when the 
     assert.equal(hiddenCol.status, 403);
 
     // Setting back on: visible again.
-    setSetting(ctx.db, ctx.pid, 'hr_employee_sees_own_salary', '1');
+    await setSetting(ctx.db, ctx.pid, 'hr_employee_sees_own_salary', '1');
     const visible = await ctx.api('/api/board/me/payslip', { token: ctx.rec });
     assert.equal(visible.status, 200);
   } finally {
@@ -359,7 +359,7 @@ test('token check-in: token-only works inside the geofence; expired/revoked toke
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    setGeofence(ctx);
+    await setGeofence(ctx);
     const issued = await ctx.api(`/api/hr/employees/${ctx.empReception}/qr-issue`, { method: 'POST', token: ctx.mgr, body: {} });
     assert.equal(issued.status, 200, JSON.stringify(issued.json));
     const token = String((issued.json as Record<string, unknown>).token);
@@ -373,7 +373,7 @@ test('token check-in: token-only works inside the geofence; expired/revoked toke
     assert.equal(outRes.status, 200, JSON.stringify(outRes.json));
 
     // Crafted token with a past expiry (same version, valid signature).
-    const version = (ctx.db.prepare('SELECT qr_token_version FROM employees WHERE id = ?').get(ctx.empReception) as { qr_token_version: number }).qr_token_version;
+    const version = (await ctx.db.prepare('SELECT qr_token_version FROM employees WHERE id = ?').get(ctx.empReception) as { qr_token_version: number }).qr_token_version;
     const expired = buildQrToken({ v: 1, eid: ctx.empReception, ver: version, exp: new Date(Date.now() - 3600_000).toISOString() });
     const expRes = await ctx.api('/api/board/me/check-in', { method: 'POST', body: { ...INSIDE, token: expired } });
     assert.equal(expRes.status, 401);
@@ -408,7 +408,7 @@ test('manual attendance records who/when/why in audit_logs (manual entry + corre
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    setSetting(ctx.db, ctx.pid, 'hr_scan_duplicate_window_minutes', '0');
+    await setSetting(ctx.db, ctx.pid, 'hr_scan_duplicate_window_minutes', '0');
     const today = new Date().toISOString().slice(0, 10);
     const now = new Date().toISOString();
 
@@ -418,14 +418,14 @@ test('manual attendance records who/when/why in audit_logs (manual entry + corre
       body: { employeeId: ctx.empBuffet, eventDate: today, eventType: 'IN', eventAt: now, reason: 'تصحيح اختبار التدقيق' }
     });
     assert.equal(corrected.status, 200, JSON.stringify(corrected.json));
-    const corrRow = ctx.db
+    const corrRow = await ctx.db
       .prepare(`SELECT * FROM attendance_events WHERE id = ?`)
       .get(Number((corrected.json as Record<string, unknown>).event ? ((corrected.json as Record<string, unknown>).event as Record<string, unknown>).id : 0)) as Record<string, unknown> | undefined;
     assert.ok(corrRow, 'corrected event row missing');
     assert.equal(corrRow.verified_by, ctx.mgrId);
     assert.equal(corrRow.verification_note, 'تصحيح اختبار التدقيق');
     assert.equal(corrRow.is_correction, 1);
-    const corrAudit = ctx.db
+    const corrAudit = await ctx.db
       .prepare(`SELECT * FROM audit_logs WHERE action = 'ATTENDANCE_CORRECTED' AND entity_id = ?`)
       .get(String(corrRow.id)) as Record<string, unknown> | undefined;
     assert.ok(corrAudit, 'no ATTENDANCE_CORRECTED audit row');
@@ -439,11 +439,11 @@ test('manual attendance records who/when/why in audit_logs (manual entry + corre
     });
     assert.equal(manual.status, 200, JSON.stringify(manual.json));
     const manEvent = (manual.json as Record<string, unknown>).event as Record<string, unknown>;
-    const manRow = ctx.db.prepare(`SELECT * FROM attendance_events WHERE id = ?`).get(Number(manEvent.id)) as Record<string, unknown>;
-    const recId = (ctx.db.prepare(`SELECT id FROM users WHERE username = 'reception'`).get() as { id: number }).id;
+    const manRow = await ctx.db.prepare(`SELECT * FROM attendance_events WHERE id = ?`).get(Number(manEvent.id)) as Record<string, unknown>;
+    const recId = (await ctx.db.prepare(`SELECT id FROM users WHERE username = 'reception'`).get() as { id: number }).id;
     assert.equal(manRow.recorded_by, recId);
     assert.match(String(manRow.notes), /بصمة معطلة/);
-    const manAudit = ctx.db
+    const manAudit = await ctx.db
       .prepare(`SELECT * FROM audit_logs WHERE action = 'ATTENDANCE_MANUAL_RECORDED' AND entity_id = ?`)
       .get(String(manEvent.id)) as Record<string, unknown> | undefined;
     assert.ok(manAudit, 'no ATTENDANCE_MANUAL_RECORDED audit row');

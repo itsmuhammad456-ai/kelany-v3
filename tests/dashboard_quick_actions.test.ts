@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { setupWebSocket } from '../server/ws.ts';
 import { formatDateISO, addDaysISO } from '../server/utils/crypto.ts';
 import { getAvailableRooms } from '../server/services/reservationService.ts';
@@ -50,7 +50,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -110,8 +110,8 @@ async function dashboard(api: ReturnType<typeof makeApi>, token: string): Promis
   return rows;
 }
 
-function propertyId(): number {
-  const row = getDb().prepare('SELECT id FROM properties ORDER BY id LIMIT 1').get() as { id: number };
+async function propertyId(): Promise<number> {
+  const row = await getDb().prepare('SELECT id FROM properties ORDER BY id LIMIT 1').get() as { id: number };
   return Number(row.id);
 }
 
@@ -120,7 +120,7 @@ test('dashboard: availableByType matches the bookings source per type', async ()
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
-    const pid = propertyId();
+    const pid = await propertyId();
     const today = formatDateISO();
     const tomorrow = addDaysISO(today, 1);
     const db = getDb();
@@ -147,16 +147,16 @@ test('dashboard: availableByType matches the bookings source per type', async ()
     // available must equal getAvailableRooms(today → tomorrow), and
     // total must equal the active-room count of the type.
     for (const r of rows) {
-      const expectedAvailable = getAvailableRooms(db, pid, today, tomorrow, r.id).length;
+      const expectedAvailable = (await getAvailableRooms(db, pid, today, tomorrow, r.id)).length;
       assert.equal(r.available, expectedAvailable, `available mismatch for type ${r.nameEn}`);
       const expectedTotal = (
-        db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = 1').get(pid, r.id) as { cnt: number }
+        await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = 1').get(pid, r.id) as { cnt: number }
       ).cnt;
       assert.equal(r.total, expectedTotal, `total mismatch for type ${r.nameEn}`);
     }
     // And the per-type available sums to the whole-hotel free-tonight
     // count — one source, no second counting.
-    const wholeHotel = getAvailableRooms(db, pid, today, tomorrow).length;
+    const wholeHotel = (await getAvailableRooms(db, pid, today, tomorrow)).length;
     assert.equal(rows.reduce((s, r) => s + r.available, 0), wholeHotel);
   } finally {
     await close();
@@ -168,7 +168,7 @@ test('dashboard: a new stay drops its type count even when room status is untouc
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
-    const pid = propertyId();
+    const pid = await propertyId();
     const db = getDb();
     const today = formatDateISO();
     const in3Days = addDaysISO(today, 3);
@@ -179,31 +179,31 @@ test('dashboard: a new stay drops its type count even when room status is untouc
 
     // Room 102 is STD and free tonight; its status stays AVAILABLE
     // throughout — only a booking touches the card.
-    const room102 = db.prepare("SELECT id FROM rooms WHERE property_id = ? AND room_number = '102'").get(pid) as { id: number };
-    const guest = db.prepare('SELECT id FROM guests WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
-    const source = db.prepare('SELECT id FROM booking_sources WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
-    const plan = db.prepare('SELECT id FROM rate_plans WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
-    const rtStd = db.prepare("SELECT id FROM room_types WHERE property_id = ? AND code = 'STD'").get(pid) as { id: number };
+    const room102 = await db.prepare("SELECT id FROM rooms WHERE property_id = ? AND room_number = '102'").get(pid) as { id: number };
+    const guest = await db.prepare('SELECT id FROM guests WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
+    const source = await db.prepare('SELECT id FROM booking_sources WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
+    const plan = await db.prepare('SELECT id FROM rate_plans WHERE property_id = ? ORDER BY id LIMIT 1').get(pid) as { id: number };
+    const rtStd = await db.prepare("SELECT id FROM room_types WHERE property_id = ? AND code = 'STD'").get(pid) as { id: number };
     const bookingId = Number(
-      db.prepare(
+      (await db.prepare(
         "INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, rate_plan_id, status, currency, created_by) VALUES (?, 'BK-TEST-0001', ?, ?, ?, 'CONFIRMED', 'EGP', 1)"
-      ).run(pid, guest.id, source.id, plan.id).lastInsertRowid
+      ).run(pid, guest.id, source.id, plan.id)).lastInsertRowid
     );
     const stayId = Number(
-      db.prepare(
+      (await db.prepare(
         `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
          VALUES (?, ?, 'ST-TEST-0001-1', ?, ?, ?, 'BB', ?, ?, 1, 1800, 5400, 0, 0, 5400, 'CONFIRMED')`
-      ).run(pid, bookingId, room102.id, rtStd.id, plan.id, today, in3Days).lastInsertRowid
+      ).run(pid, bookingId, room102.id, rtStd.id, plan.id, today, in3Days)).lastInsertRowid
     );
 
     const during = await dashboard(api, mgr);
     assert.equal(during.find((r) => r.nameEn === 'Standard Room')?.available, 2, 'STD must drop 3 → 2 while the stay blocks 102');
     assert.equal(during.find((r) => r.nameEn === 'Deluxe Nile View')?.available, 6, 'DLX must be untouched');
-    const status102 = db.prepare('SELECT status FROM rooms WHERE id = ?').get(room102.id) as { status: string };
+    const status102 = await db.prepare('SELECT status FROM rooms WHERE id = ?').get(room102.id) as { status: string };
     assert.equal(status102.status, 'AVAILABLE', 'room 102 status must be untouched — the card follows bookings, not status');
 
     // Cancelling the stay restores the count.
-    db.prepare("UPDATE stays SET status = 'CANCELLED' WHERE id = ?").run(stayId);
+    await db.prepare("UPDATE stays SET status = 'CANCELLED' WHERE id = ?").run(stayId);
     const after = await dashboard(api, mgr);
     assert.equal(after.find((r) => r.nameEn === 'Standard Room')?.available, 3, 'STD must return to 3 after cancellation');
   } finally {

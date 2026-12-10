@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { sha256 } from '../utils/crypto.ts';
 import { emitNotification, type NotificationType } from '../services/notificationService.ts';
 
@@ -23,15 +23,16 @@ export interface AuthedRequest extends Request {
   sessionToken?: string;
 }
 
-export function getAuthUserByToken(db: DatabaseSync, token: string): AuthUser | null {
-  const row = db
+export async function getAuthUserByToken(db: Db, token: string): Promise<AuthUser | null> {
+  const row = await db
     .prepare(
       `SELECT u.id, u.property_id, u.username, u.full_name, u.role_id, u.department, u.preferred_lang,
-              r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
+              r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en,
+              s.expires_at
        FROM user_sessions s
        JOIN users u ON u.id = s.user_id
        JOIN roles r ON r.id = u.role_id
-       WHERE s.token = ? AND s.revoked_at IS NULL AND s.expires_at > datetime('now') AND u.is_active = 1`
+       WHERE s.token = ? AND s.revoked_at IS NULL AND u.is_active = true`
     )
     .get(token) as
     | {
@@ -45,12 +46,17 @@ export function getAuthUserByToken(db: DatabaseSync, token: string): AuthUser | 
         role_code: string;
         role_name_ar: string;
         role_name_en: string;
+        expires_at: string;
       }
     | undefined;
 
   if (!row) return null;
+  // Session expiry was `s.expires_at > datetime('now')` in SQL; compared
+  // here in JS on the same 'YYYY-MM-DD HH:MM:SS' UTC strings
+  // (expires_at is stored in that format — see POST /auth/login).
+  if (row.expires_at <= new Date().toISOString().slice(0, 19).replace('T', ' ')) return null;
 
-  const permRows = db
+  const permRows = await db
     .prepare(
       `SELECT p.code FROM role_permissions rp
        JOIN permissions p ON p.id = rp.permission_id
@@ -73,7 +79,7 @@ export function getAuthUserByToken(db: DatabaseSync, token: string): AuthUser | 
   };
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   // Security: tokens are accepted only via the Authorization header.
   // Query-string tokens leak into logs, browser history and referrers.
   const authHeader = req.headers.authorization;
@@ -88,7 +94,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   }
 
   const db = getDb();
-  const user = getAuthUserByToken(db, token);
+  const user = await getAuthUserByToken(db, token);
   if (!user) {
     res.status(401).json({ error: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
     return;
@@ -117,8 +123,8 @@ export function requirePermission(...requiredPerms: string[]) {
   };
 }
 
-export function writeAuditLog(
-  db: DatabaseSync,
+export async function writeAuditLog(
+  db: Db,
   params: {
     propertyId: number;
     userId?: number | null;
@@ -131,8 +137,8 @@ export function writeAuditLog(
     after?: unknown;
     ipAddress?: string;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO audit_logs (
       property_id, user_id, username, action, entity_type, entity_id, reason, before_json, after_json, ip_address
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -150,8 +156,8 @@ export function writeAuditLog(
   );
 }
 
-export function writeArabicAuditLog(
-  db: DatabaseSync,
+export async function writeArabicAuditLog(
+  db: Db,
   params: {
     propertyId: number;
     userId?: number | null;
@@ -166,8 +172,8 @@ export function writeArabicAuditLog(
     after?: unknown;
     ipAddress?: string;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO audit_logs (
       property_id, user_id, username, action, entity_type, entity_id, entity_label, message_ar,
       reason, before_json, after_json, ip_address
@@ -197,8 +203,8 @@ export function writeArabicAuditLog(
  * the service. Note: no dedup key here — legacy callers that still
  * use this alias get one row per call, exactly as before.
  */
-export function createNotification(
-  db: DatabaseSync,
+export async function createNotification(
+  db: Db,
   params: {
     propertyId: number;
     userId?: number | null;
@@ -213,13 +219,13 @@ export function createNotification(
     entityType?: string;
     entityId?: string | number;
   }
-): void {
+): Promise<void> {
   const audience = params.userId
     ? { userId: params.userId }
     : params.targetRoleCode
       ? { roleCode: params.targetRoleCode }
       : { broadcast: true as const };
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId: params.propertyId,
     type: params.category as NotificationType,
     severity: params.severity,
@@ -237,17 +243,20 @@ export function createNotification(
 /**
  * Ensures idempotent execution for critical writes when Idempotency-Key header is sent.
  */
-export function runIdempotent<T>(
+export async function runIdempotent<T>(
   req: AuthedRequest,
   res: Response,
-  fn: (db: DatabaseSync) => { statusCode?: number; body: T }
-): void {
+  fn: (db: Db) => { statusCode?: number; body: T } | Promise<{ statusCode?: number; body: T }>
+): Promise<void> {
   const user = req.user!;
   const db = getDb();
   const idemKey = (req.headers['idempotency-key'] as string | undefined)?.trim();
 
   if (!idemKey) {
-    const result = withTransaction(db, () => fn(db));
+    const result = await withTransaction(async () => {
+      const db = getDb();
+      return await fn(db);
+    });
     res.status(result.statusCode || 200).json(result.body);
     return;
   }
@@ -256,8 +265,9 @@ export function runIdempotent<T>(
   const method = req.method.toUpperCase();
   const routePath = req.baseUrl + req.path;
 
-  const outcome = withTransaction(db, () => {
-    const existing = db
+  const outcome = await withTransaction(async () => {
+    const db = getDb();
+    const existing = await db
       .prepare(
         `SELECT request_hash, status_code, response_json FROM idempotency_keys
          WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
@@ -282,9 +292,9 @@ export function runIdempotent<T>(
       };
     }
 
-    const fresh = fn(db);
+    const fresh = await fn(db);
     const status = fresh.statusCode || 200;
-    db.prepare(
+    await db.prepare(
       `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(user.propertyId, user.id, idemKey, method, routePath, reqHash, status, JSON.stringify(fresh.body));

@@ -73,7 +73,7 @@
  * اللي ناقص للتسجيل؟» is a police question, not the stock list.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 
@@ -407,12 +407,12 @@ function classifyDoc(documentType: string, extractedJson: string | null): 'passp
 /** Is an APPROVED passport scan on file for this guest, or is one
  * waiting for review? The passport NUMBER is never read — only
  * the scan's status. */
-function passportOnFile(
-  db: DatabaseSync,
+async function passportOnFile(
+  db: Db,
   propertyId: number,
   guestId: number
-): { approved: boolean; pending: boolean } {
-  const docs = db.prepare(
+): Promise<{ approved: boolean; pending: boolean }> {
+  const docs = await db.prepare(
     `SELECT document_type, extracted_json, status FROM ocr_documents
      WHERE guest_id = ? AND property_id = ?`
   ).all(guestId, propertyId) as Array<{ document_type: string; extracted_json: string | null; status: string }>;
@@ -460,12 +460,12 @@ function stayStatusLabel(stayStatus: string, checkInDate: string, today: string)
  * CHECKED_IN (in-house whatever the checkout date) or CONFIRMED
  * with check_out_date >= today. Same scope as the documents
  * track. */
-function activeGuests(
-  db: DatabaseSync,
+async function activeGuests(
+  db: Db,
   propertyId: number,
   today: string
-): Array<{ guest: GuestRow; roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }> {
-  const rows = db.prepare(
+): Promise<Array<{ guest: GuestRow; roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }>> {
+  const rows = await db.prepare(
     `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.document_type, g.nationality, g.date_of_birth,
             r.room_number, bk.booking_number, s.status AS stay_status, s.check_in_date
      FROM stay_guests sg
@@ -509,13 +509,13 @@ function activeGuests(
   }));
 }
 
-function policeRow(
-  db: DatabaseSync,
+async function policeRow(
+  db: Db,
   propertyId: number,
   guest: GuestRow,
   stayInfo: { roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }
-): PoliceGuestRow {
-  const { approved, pending } = passportOnFile(db, propertyId, guest.id);
+): Promise<PoliceGuestRow> {
+  const { approved, pending } = await passportOnFile(db, propertyId, guest.id);
   const missing: PoliceMissingItem[] = [];
   if (!approved) missing.push('passport');
   if (!String(guest.nationality || '').trim()) missing.push('nationality');
@@ -538,8 +538,8 @@ function policeRow(
   };
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`سجل الشرطة — جاهزية التسجيل • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`سجل الشرطة — جاهزية التسجيل • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: PoliceSection, date: string): PoliceRich {
@@ -588,8 +588,8 @@ function guestLine(r: PoliceGuestRow): string {
   return `• ${r.nameAr}${where}${nat} — ${readiness}${pending}`;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): GuestRow[] {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<GuestRow[]> {
+  return await db.prepare(
     `SELECT id, guest_code, full_name, full_name_ar, document_type, nationality, date_of_birth
      FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as GuestRow[];
@@ -657,17 +657,15 @@ function notesFor(rows: PoliceGuestRow[]): string[] {
 /*    guests + registration readiness                                */
 /* ------------------------------------------------------------------ */
 
-export function getPoliceListAnswer(db: DatabaseSync, user: AuthUser): PoliceAnswer {
+export async function getPoliceListAnswer(db: Db, user: AuthUser): Promise<PoliceAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('list', today);
-  const active = activeGuests(db, pid, today);
-  const rows = active
-    .map((a) => policeRow(db, pid, a.guest, {
+  const active = await activeGuests(db, pid, today);
+  const rows = (await Promise.all(active.map(async (a) => await policeRow(db, pid, a.guest, {
       roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus
-    }))
-    .filter((r) => r.isForeign);
+    })))).filter((r) => r.isForeign);
   // Not-ready first (they need action), then by room.
   rows.sort((a, b) => Number(a.ready) - Number(b.ready) || String(a.roomNumbers[0] || '').localeCompare(String(b.roomNumbers[0] || '')));
   common.guests = rows;
@@ -705,20 +703,18 @@ export function getPoliceListAnswer(db: DatabaseSync, user: AuthUser): PoliceAns
 /*    booking                                                          */
 /* ------------------------------------------------------------------ */
 
-export function getPoliceGuestAnswer(
-  db: DatabaseSync,
+export async function getPoliceGuestAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): PoliceAnswer {
+): Promise<PoliceAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('guest', today);
-  const active = activeGuests(db, pid, today);
-  const allGuests = listAllGuests(db, pid);
-  const foreignActive = active
-    .map((a) => policeRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus }))
-    .filter((r) => r.isForeign);
+  const active = await activeGuests(db, pid, today);
+  const allGuests = await listAllGuests(db, pid);
+  const foreignActive = (await Promise.all(active.map(async (a) => await policeRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus })))).filter((r) => r.isForeign);
   fillCounts(common, foreignActive);
   common.knownGuests = foreignActive.map((r) => ({ id: r.id, name: r.nameAr }));
   const notes = [READONLY_NOTE, NO_REGISTRY_NOTE, NO_PAGE_NOTE];
@@ -752,7 +748,7 @@ export function getPoliceGuestAnswer(
   // --- Room lookup: the guest staying in that room now. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -772,7 +768,7 @@ export function getPoliceGuestAnswer(
     }
     // Primary guest first (activeGuests preserves stay order).
     const primary = inRoom[0];
-    const row = policeRow(db, pid, primary.guest, {
+    const row = await policeRow(db, pid, primary.guest, {
       roomNumbers: primary.roomNumbers, bookingNumbers: primary.bookingNumbers, stayStatus: primary.stayStatus
     });
     return finishRow(row);
@@ -781,7 +777,7 @@ export function getPoliceGuestAnswer(
   // --- Booking lookup: the booking's primary guest. ---
   if (opts.bookingNumber) {
     const bk = opts.bookingNumber.toUpperCase();
-    const booking = db.prepare(
+    const booking = await db.prepare(
       'SELECT id, booking_number, primary_guest_id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?'
     ).get(pid, bk) as { id: number; booking_number: string; primary_guest_id: number } | undefined;
     if (!booking) {
@@ -801,7 +797,7 @@ export function getPoliceGuestAnswer(
         rich: { ...common, notFound: bk }
       };
     }
-    const row = policeRow(db, pid, guest, activeStayInfoFor(active, guest.id));
+    const row = await policeRow(db, pid, guest, activeStayInfoFor(active, guest.id));
     return finishRow(row);
   }
 
@@ -835,7 +831,7 @@ export function getPoliceGuestAnswer(
       rich: { ...common, notFound: opts.query }
     };
   }
-  const row = policeRow(db, pid, resolved.guest, activeStayInfoFor(active, resolved.guest.id));
+  const row = await policeRow(db, pid, resolved.guest, activeStayInfoFor(active, resolved.guest.id));
   return finishRow(row);
 }
 
@@ -843,17 +839,15 @@ export function getPoliceGuestAnswer(
 /* 3. «إيه اللي ناقص للتسجيل؟» — what is missing, hotel-wide       */
 /* ------------------------------------------------------------------ */
 
-export function getPoliceMissingAnswer(db: DatabaseSync, user: AuthUser): PoliceAnswer {
+export async function getPoliceMissingAnswer(db: Db, user: AuthUser): Promise<PoliceAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('missing', today);
-  const active = activeGuests(db, pid, today);
-  const rows = active
-    .map((a) => policeRow(db, pid, a.guest, {
+  const active = await activeGuests(db, pid, today);
+  const rows = (await Promise.all(active.map(async (a) => await policeRow(db, pid, a.guest, {
       roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus
-    }))
-    .filter((r) => r.isForeign);
+    })))).filter((r) => r.isForeign);
   const notReady = rows.filter((r) => !r.ready);
   // Most missing first, then by room.
   notReady.sort((a, b) => b.missing.length - a.missing.length || String(a.roomNumbers[0] || '').localeCompare(String(b.roomNumbers[0] || '')));

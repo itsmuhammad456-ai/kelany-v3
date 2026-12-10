@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getContainerOrThrow, getPortionBalance } from './cashContainerService.ts';
@@ -70,9 +70,9 @@ function nowSql(): string {
   return new Date().toISOString().slice(0, 19).replace('T', ' ');
 }
 
-function userName(db: DatabaseSync, userId: number | null | undefined): string {
+async function userName(db: Db, userId: number | null | undefined): Promise<string> {
   if (!userId) return '—';
-  const row = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
+  const row = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
   return row?.full_name || '—';
 }
 
@@ -114,27 +114,27 @@ function toRow(r: Record<string, unknown>): HandoverRow {
   };
 }
 
-function withAcceptedName(db: DatabaseSync, row: HandoverRow): HandoverRow {
-  return { ...row, accepted_by_name: row.accepted_by ? userName(db, row.accepted_by) : null };
+async function withAcceptedName(db: Db, row: HandoverRow): Promise<HandoverRow> {
+  return { ...row, accepted_by_name: row.accepted_by ? await userName(db, row.accepted_by) : null };
 }
 
-function getHandoverOrThrow(db: DatabaseSync, propertyId: number, handoverId: number): HandoverRow {
-  const row = db
+async function getHandoverOrThrow(db: Db, propertyId: number, handoverId: number): Promise<HandoverRow> {
+  const row = await db
     .prepare(`${HANDOVER_SELECT} WHERE ch.property_id = ? AND ch.id = ?`)
     .get(propertyId, handoverId) as Record<string, unknown> | undefined;
   if (!row) throw new AccountingError('HANDOVER_NOT_FOUND', 'تسليم العهدة غير موجود', 404);
-  return withAcceptedName(db, toRow(row));
+  return await withAcceptedName(db, toRow(row));
 }
 
 // ---------------------------------------------------------------- create
 
-export function createHandover(
-  db: DatabaseSync,
+export async function createHandover(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   input: { shiftId: number; toUserId: number; containerId: number; amount: number; currency?: string; note?: string }
-): HandoverRow {
-  const shift = db
+): Promise<HandoverRow> {
+  const shift = await db
     .prepare('SELECT id, shift_number, cash_box_id, status FROM fd_shifts WHERE id = ? AND property_id = ?')
     .get(Number(input.shiftId), propertyId) as
     | { id: number; shift_number: string; cash_box_id: number; status: string }
@@ -147,7 +147,7 @@ export function createHandover(
       409
     );
   }
-  const toUser = db
+  const toUser = await db
     .prepare('SELECT id, full_name, is_active FROM users WHERE id = ? AND property_id = ?')
     .get(Number(input.toUserId), propertyId) as { id: number; full_name: string; is_active: number } | undefined;
   if (!toUser || !toUser.is_active) {
@@ -156,7 +156,7 @@ export function createHandover(
   if (Number(input.toUserId) === user.id) {
     throw new AccountingError('HANDOVER_TO_SELF', 'لا يمكن تسليم العهدة لنفسك — اختر موظفاً آخر', 400);
   }
-  const container = getContainerOrThrow(db, propertyId, Number(input.containerId));
+  const container = await getContainerOrThrow(db, propertyId, Number(input.containerId));
   if (!container.is_active) {
     throw new AccountingError('CONTAINER_INACTIVE', 'الحاوية غير مفعّلة', 400);
   }
@@ -176,7 +176,7 @@ export function createHandover(
   // amount may not exceed what the container actually holds in the
   // shift's box right now. Custody is a record of who holds the
   // money — it cannot promise more than the drawer holds.
-  const portion = getPortionBalance(db, propertyId, container.id, shift.cash_box_id);
+  const portion = await getPortionBalance(db, propertyId, container.id, shift.cash_box_id);
   if (amount > portion) {
     throw new AccountingError(
       'HANDOVER_EXCEEDS_BALANCE',
@@ -185,16 +185,16 @@ export function createHandover(
     );
   }
   const note = String(input.note || '').trim();
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO custody_handovers
          (property_id, shift_id, from_user_id, to_user_id, container_id, amount, currency, note, status, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`
     )
     .run(propertyId, shift.id, user.id, toUser.id, container.id, amount, currency, note, user.id);
-  const handover = getHandoverOrThrow(db, propertyId, Number(res.lastInsertRowid));
+  const handover = await getHandoverOrThrow(db, propertyId, Number(res.lastInsertRowid));
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -209,7 +209,7 @@ export function createHandover(
       containerName: container.name_ar, amount, currency, note
     }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'SYSTEM',
     audience: { userId: toUser.id },
@@ -230,13 +230,13 @@ export function createHandover(
 
 // ---------------------------------------------------------------- accept
 
-export function acceptHandover(
-  db: DatabaseSync,
+export async function acceptHandover(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   handoverId: number
-): HandoverRow {
-  const handover = getHandoverOrThrow(db, propertyId, handoverId);
+): Promise<HandoverRow> {
+  const handover = await getHandoverOrThrow(db, propertyId, handoverId);
   if (handover.status !== 'PENDING') {
     throw new AccountingError('HANDOVER_NOT_PENDING', 'هذا التسليم ليس معلقاً — سبق قبوله', 409);
   }
@@ -250,12 +250,12 @@ export function acceptHandover(
     );
   }
   const acceptedAt = nowSql();
-  db.prepare(
+  await db.prepare(
     `UPDATE custody_handovers SET status = 'COMPLETED', accepted_by = ?, accepted_at = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'`
   ).run(user.id, acceptedAt, handoverId, propertyId);
-  const done = getHandoverOrThrow(db, propertyId, handoverId);
+  const done = await getHandoverOrThrow(db, propertyId, handoverId);
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -273,7 +273,7 @@ export function acceptHandover(
       acceptedBy: user.id, managerConfirmed: !isRecipient, acceptedAt
     }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'SYSTEM',
     audience: { userId: handover.from_user_id },
@@ -294,11 +294,11 @@ export function acceptHandover(
 
 // ------------------------------------------------------------------ list
 
-export function listHandovers(
-  db: DatabaseSync,
+export async function listHandovers(
+  db: Db,
   propertyId: number,
   query: { shiftId?: number; status?: string; toUserId?: number; page?: number; pageSize?: number }
-): { handovers: HandoverRow[]; total: number; page: number; pageSize: number } {
+): Promise<{ handovers: HandoverRow[]; total: number; page: number; pageSize: number }> {
   const page = Math.max(1, Number(query.page || 1));
   const pageSize = Math.min(50, Math.max(1, Number(query.pageSize || 10)));
   const where: string[] = ['ch.property_id = ?'];
@@ -315,16 +315,16 @@ export function listHandovers(
     where.push('ch.to_user_id = ?');
     params.push(Number(query.toUserId));
   }
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS c FROM custody_handovers ch WHERE ${where.join(' AND ')}`)
     .get(...params) as { c: number };
-  const rows = db
+  const rows = await db
     .prepare(
       `${HANDOVER_SELECT} WHERE ${where.join(' AND ')} ORDER BY ch.created_at DESC, ch.id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, pageSize, (page - 1) * pageSize) as Array<Record<string, unknown>>;
   return {
-    handovers: rows.map((r) => withAcceptedName(db, toRow(r))),
+    handovers: await Promise.all(rows.map(async (r) => await withAcceptedName(db, toRow(r)))),
     total: Number(totalRow?.c || 0),
     page,
     pageSize
@@ -347,17 +347,17 @@ export interface HandoversTodaySummary {
   handovers: HandoverRow[];
 }
 
-export function listHandoversToday(
-  db: DatabaseSync,
+export async function listHandoversToday(
+  db: Db,
   propertyId: number,
   today: string
-): HandoversTodaySummary {
-  const rows = db
+): Promise<HandoversTodaySummary> {
+  const rows = await db
     .prepare(
       `${HANDOVER_SELECT} WHERE ch.property_id = ? AND date(ch.created_at) = ? ORDER BY ch.created_at DESC, ch.id DESC`
     )
     .all(propertyId, today) as Array<Record<string, unknown>>;
-  const handovers = rows.map((r) => withAcceptedName(db, toRow(r)));
+  const handovers = await Promise.all(rows.map(async (r) => await withAcceptedName(db, toRow(r))));
   return {
     total: handovers.length,
     completed: handovers.filter((h) => h.status === 'COMPLETED').length,
@@ -368,12 +368,12 @@ export function listHandoversToday(
 
 // ------------------------------------------------------- employee picker
 
-export function listShiftEmployees(db: DatabaseSync, propertyId: number): ShiftEmployeeRow[] {
-  const rows = db
+export async function listShiftEmployees(db: Db, propertyId: number): Promise<ShiftEmployeeRow[]> {
+  const rows = await db
     .prepare(
       `SELECT u.id, u.username, u.full_name, r.code AS role_code, u.department
        FROM users u JOIN roles r ON r.id = u.role_id
-       WHERE u.property_id = ? AND u.is_active = 1
+       WHERE u.property_id = ? AND u.is_active = true
        ORDER BY u.full_name ASC`
     )
     .all(propertyId) as Array<{ id: number; username: string; full_name: string; role_code: string; department: string }>;

@@ -103,7 +103,7 @@ export async function cropBottomStripOriginal(photo: Buffer, maxWidth: number | 
   // NOTE: sharp's .greyscale() alone does NOT drop channels on RGBA
   // input (verified 2026-12-04: still 4 channels, still sRGB) — a
   // true single-channel grey PNG needs removeAlpha + 'b-w'.
-  return pipeline.removeAlpha().toColourspace('b-w').png().toBuffer();
+  return await pipeline.removeAlpha().toColourspace('b-w').png().toBuffer();
 }
 
 function longestDigitRun(text: string): string {
@@ -266,7 +266,7 @@ export async function cropPhotoNidBand(
   if (maxWidth !== null) {
     pipeline = pipeline.resize({ width: maxWidth, withoutEnlargement: true, kernel: 'lanczos3' });
   }
-  return pipeline.removeAlpha().toColourspace('b-w').png().toBuffer();
+  return await pipeline.removeAlpha().toColourspace('b-w').png().toBuffer();
 }
 
 /** Angle (degrees, folded to [-90, 90)) of the longest edge of a quad
@@ -397,7 +397,7 @@ export async function cropExtentBottomStrip(
   if (Math.abs(angleDeg) >= 0.5) {
     pipeline = pipeline.rotate(-angleDeg, { background: '#ffffff' });
   }
-  return pipeline
+  return await pipeline
     .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
     .removeAlpha()
     .toColourspace('b-w')

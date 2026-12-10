@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency, getSetting } from './fxService.ts';
@@ -8,6 +8,21 @@ import { broadcastEvent } from '../ws.ts';
 export type HrError = AccountingError;
 export function hrError(code: string, message: string, statusCode = 400): AccountingError {
   return new AccountingError(code, message, statusCode);
+}
+
+/**
+ * UTC 'YYYY-MM-DD HH:MM:SS' — the value SQLite datetime('now') used
+ * to produce. Bound as a JS value instead of datetime('now') so the
+ * stored format stays byte-identical on both backends.
+ */
+export function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** First day ('YYYY-MM-01') of the month after `periodMonth` ('YYYY-MM'). */
+export function nextMonthStart(periodMonth: string): string {
+  const [y, m] = periodMonth.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
 }
 
 /** Salaries are visible to HR/manager/accounting preparers — never to hr.view-only callers. */
@@ -59,48 +74,48 @@ export interface HrSettings {
   shiftEnds: Record<string, string>;
 }
 
-export function getHrSettings(db: DatabaseSync, propertyId: number): HrSettings {
-  const num = (key: string, def: number): number => {
-    const raw = Number(getSetting(db, propertyId, key, String(def)));
+export async function getHrSettings(db: Db, propertyId: number): Promise<HrSettings> {
+  const num = async (key: string, def: number): Promise<number> => {
+    const raw = Number(await getSetting(db, propertyId, key, String(def)));
     return Number.isFinite(raw) ? raw : def;
   };
-  const mode = getSetting(db, propertyId, 'hr_late_deduction_mode', 'per_minute');
-  const absenceRaw = getSetting(db, propertyId, 'hr_absence_deduction_per_day', '').trim();
+  const mode = await getSetting(db, propertyId, 'hr_late_deduction_mode', 'per_minute');
+  const absenceRaw = (await getSetting(db, propertyId, 'hr_absence_deduction_per_day', '')).trim();
   const absenceNum = absenceRaw === '' ? NaN : Number(absenceRaw);
   const shiftNames = ['MORNING', 'DAY', 'EVENING', 'NIGHT'];
   const shiftStarts: Record<string, string> = {};
   const shiftEnds: Record<string, string> = {};
   for (const s of shiftNames) {
-    shiftStarts[s] = getSetting(db, propertyId, `hr_shift_start_${s}`, s === 'MORNING' ? '08:00' : s === 'DAY' ? '09:00' : s === 'EVENING' ? '16:00' : '22:00');
-    shiftEnds[s] = getSetting(db, propertyId, `hr_shift_end_${s}`, s === 'MORNING' ? '16:00' : s === 'DAY' ? '17:00' : s === 'EVENING' ? '00:00' : '06:00');
+    shiftStarts[s] = await getSetting(db, propertyId, `hr_shift_start_${s}`, s === 'MORNING' ? '08:00' : s === 'DAY' ? '09:00' : s === 'EVENING' ? '16:00' : '22:00');
+    shiftEnds[s] = await getSetting(db, propertyId, `hr_shift_end_${s}`, s === 'MORNING' ? '16:00' : s === 'DAY' ? '17:00' : s === 'EVENING' ? '00:00' : '06:00');
   }
   return {
-    payDay: Math.min(28, Math.max(1, num('hr_pay_day', 28))),
-    workdaysPerMonth: num('hr_workdays_per_month', 30) || 30,
-    lateGraceMinutes: num('hr_late_grace_minutes', 15),
+    payDay: Math.min(28, Math.max(1, await num('hr_pay_day', 28))),
+    workdaysPerMonth: await num('hr_workdays_per_month', 30) || 30,
+    lateGraceMinutes: await num('hr_late_grace_minutes', 15),
     lateDeductionMode: mode === 'per_hour' || mode === 'flat' ? mode : 'per_minute',
-    latePerMinute: num('hr_late_deduction_per_minute', 0.5),
-    latePerHour: num('hr_late_deduction_per_hour', 25),
-    lateFlat: num('hr_late_flat_amount', 50),
-    lateMaxPerDay: num('hr_late_max_per_day', 200),
+    latePerMinute: await num('hr_late_deduction_per_minute', 0.5),
+    latePerHour: await num('hr_late_deduction_per_hour', 25),
+    lateFlat: await num('hr_late_flat_amount', 50),
+    lateMaxPerDay: await num('hr_late_max_per_day', 200),
     absencePerDay: Number.isFinite(absenceNum) && absenceNum > 0 ? absenceNum : null,
-    overtimeEnabled: getSetting(db, propertyId, 'hr_overtime_enabled', '0') === '1',
-    overtimeRatePerHour: num('hr_overtime_rate_per_hour', 30),
-    advanceMaxMonths: num('hr_advance_max_months', 1) || 1,
-    advanceMaxInstallments: Math.max(1, num('hr_advance_max_installments', 3)),
-    advanceAllowMultiple: getSetting(db, propertyId, 'hr_advance_allow_multiple', '0') === '1',
-    qrTokenDays: num('hr_qr_token_days', 90) || 90,
-    selfScanEnabled: getSetting(db, propertyId, 'hr_self_scan_enabled', '0') === '1',
-    duplicateWindowMinutes: num('hr_scan_duplicate_window_minutes', 5),
-    autoCheckoutTime: getSetting(db, propertyId, 'hr_auto_checkout_time', '23:59'),
-    buffetSettleDefault: getSetting(db, propertyId, 'hr_buffet_settle_default', 'payroll') === 'cash' ? 'cash' : 'payroll',
+    overtimeEnabled: await getSetting(db, propertyId, 'hr_overtime_enabled', '0') === '1',
+    overtimeRatePerHour: await num('hr_overtime_rate_per_hour', 30),
+    advanceMaxMonths: await num('hr_advance_max_months', 1) || 1,
+    advanceMaxInstallments: Math.max(1, await num('hr_advance_max_installments', 3)),
+    advanceAllowMultiple: await getSetting(db, propertyId, 'hr_advance_allow_multiple', '0') === '1',
+    qrTokenDays: await num('hr_qr_token_days', 90) || 90,
+    selfScanEnabled: await getSetting(db, propertyId, 'hr_self_scan_enabled', '0') === '1',
+    duplicateWindowMinutes: await num('hr_scan_duplicate_window_minutes', 5),
+    autoCheckoutTime: await getSetting(db, propertyId, 'hr_auto_checkout_time', '23:59'),
+    buffetSettleDefault: await getSetting(db, propertyId, 'hr_buffet_settle_default', 'payroll') === 'cash' ? 'cash' : 'payroll',
     shiftStarts,
     shiftEnds
   };
 }
 
-export function hrSettingsSnapshot(db: DatabaseSync, propertyId: number): string {
-  return JSON.stringify(getHrSettings(db, propertyId));
+export async function hrSettingsSnapshot(db: Db, propertyId: number): Promise<string> {
+  return JSON.stringify(await getHrSettings(db, propertyId));
 }
 
 // ---------- date / time helpers (business day = Africa/Cairo) ----------
@@ -160,13 +175,20 @@ export function isValidPeriodMonth(v: string): boolean {
 // ---------- vouchers ----------
 
 /** Sequential per property per year, MAX+1 (same pattern as expenses EXP-). */
-export function nextHrVoucher(db: DatabaseSync, propertyId: number, table: string, column: string, prefix: string): string {
+export async function nextHrVoucher(db: Db, propertyId: number, table: string, column: string, prefix: string): Promise<string> {
   const year = new Date().getFullYear();
   const like = `${prefix}-${year}-%`;
-  const row = db
-    .prepare(`SELECT COALESCE(MAX(CAST(substr(${column}, length(${column}) - 3) AS INTEGER)), 0) AS mx FROM ${table} WHERE property_id = ? AND ${column} LIKE ?`)
-    .get(propertyId, like) as { mx: number };
-  return `${prefix}-${year}-${String((row?.mx || 0) + 1).padStart(4, '0')}`;
+  // Was MAX(CAST(substr(col, length(col)-3) AS INTEGER)): the last 4
+  // chars hold the sequence, so read the values and take the max in JS.
+  const rows = await db
+    .prepare(`SELECT ${column} AS v FROM ${table} WHERE property_id = ? AND lower(${column}) LIKE lower(?)`)
+    .all(propertyId, like) as Array<{ v: string }>;
+  let mx = 0;
+  for (const r of rows) {
+    const n = parseInt(String(r.v ?? '').slice(-4), 10);
+    if (Number.isFinite(n)) mx = Math.max(mx, n);
+  }
+  return `${prefix}-${year}-${String(mx + 1).padStart(4, '0')}`;
 }
 
 // ---------- employees ----------
@@ -193,8 +215,8 @@ export interface EmployeeRow {
   default_container_id: number | null;
 }
 
-export function getEmployeeOrThrow(db: DatabaseSync, propertyId: number, employeeId: number): EmployeeRow {
-  const row = db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(employeeId, propertyId) as EmployeeRow | undefined;
+export async function getEmployeeOrThrow(db: Db, propertyId: number, employeeId: number): Promise<EmployeeRow> {
+  const row = await db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(employeeId, propertyId) as EmployeeRow | undefined;
   if (!row) throw hrError('NOT_FOUND', 'الموظف غير موجود', 404);
   return row;
 }
@@ -215,13 +237,13 @@ export function allowancesTotal(json: string | null | undefined): number {
   return roundMoney(parseAllowances(json).reduce((s, a) => s + a.amount, 0));
 }
 
-function assertUserLinkFree(db: DatabaseSync, propertyId: number, userId: number | null, excludeEmployeeId?: number): void {
+async function assertUserLinkFree(db: Db, propertyId: number, userId: number | null, excludeEmployeeId?: number): Promise<void> {
   if (userId === null || userId === undefined) return;
-  const user = db.prepare('SELECT id, full_name FROM users WHERE id = ? AND property_id = ?').get(userId, propertyId) as
+  const user = await db.prepare('SELECT id, full_name FROM users WHERE id = ? AND property_id = ?').get(userId, propertyId) as
     | { id: number; full_name: string }
     | undefined;
   if (!user) throw hrError('USER_NOT_FOUND', 'حساب الدخول غير موجود', 404);
-  const other = db
+  const other = await db
     .prepare('SELECT id, full_name, employee_code FROM employees WHERE property_id = ? AND user_id = ? AND id != ?')
     .get(propertyId, userId, excludeEmployeeId ?? -1) as { id: number; full_name: string; employee_code: string } | undefined;
   if (other) {
@@ -233,8 +255,8 @@ function assertUserLinkFree(db: DatabaseSync, propertyId: number, userId: number
   }
 }
 
-export function createEmployee(
-  db: DatabaseSync,
+export async function createEmployee(
+  db: Db,
   propertyId: number,
   input: {
     employeeCode: string;
@@ -252,22 +274,22 @@ export function createEmployee(
     defaultContainerId?: number | null;
   },
   actor: AuthUser
-): EmployeeRow {
+): Promise<EmployeeRow> {
   const code = String(input.employeeCode || '').trim();
   const name = String(input.fullName || '').trim();
   if (!code || !name) throw hrError('VALIDATION_ERROR', 'كود الموظف والاسم الكامل مطلوبان');
   if (!Number.isFinite(Number(input.baseSalary)) || Number(input.baseSalary) < 0) {
     throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا ≥ 0');
   }
-  const dup = db
+  const dup = await db
     .prepare('SELECT id FROM employees WHERE property_id = ? AND employee_code = ?')
     .get(propertyId, code) as { id: number } | undefined;
   if (dup) throw hrError('EMPLOYEE_CODE_DUPLICATE', `كود الموظف ${code} مستخدم بالفعل`, 409);
   const userId = input.userId === undefined || input.userId === null ? null : Number(input.userId);
-  assertUserLinkFree(db, propertyId, userId);
+  await assertUserLinkFree(db, propertyId, userId);
   const allowances = parseAllowances(JSON.stringify(input.allowances || []));
   const hireDate = input.hireDate || formatDateISO();
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name, national_id, allowances_json, salary_effective_from, default_container_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -280,20 +302,20 @@ export function createEmployee(
       input.defaultContainerId ? Number(input.defaultContainerId) : null
     );
   const id = Number(res.lastInsertRowid);
-  db.prepare(
+  await db.prepare(
     `INSERT INTO employee_salary_history (property_id, employee_id, base_salary, allowances_json, effective_from, changed_by, reason)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(propertyId, id, roundMoney(Number(input.baseSalary)), JSON.stringify(allowances), input.salaryEffectiveFrom || hireDate, actor.id, 'تعيين — الراتب الابتدائي');
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_CREATED',
     entityType: 'EMPLOYEE', entityId: id, after: { employeeCode: code, fullName: name, baseSalary: Number(input.baseSalary) }
   });
   broadcastEvent(propertyId, 'EMPLOYEE_CREATED', { employeeId: id });
-  return getEmployeeOrThrow(db, propertyId, id);
+  return await getEmployeeOrThrow(db, propertyId, id);
 }
 
-export function updateEmployee(
-  db: DatabaseSync,
+export async function updateEmployee(
+  db: Db,
   propertyId: number,
   employeeId: number,
   input: {
@@ -312,11 +334,11 @@ export function updateEmployee(
     salaryChangeReason?: string;
   },
   actor: AuthUser
-): EmployeeRow {
-  const before = getEmployeeOrThrow(db, propertyId, employeeId);
+): Promise<EmployeeRow> {
+  const before = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (input.userId !== undefined) {
     const userId = input.userId === null ? null : Number(input.userId);
-    assertUserLinkFree(db, propertyId, userId, employeeId);
+    await assertUserLinkFree(db, propertyId, userId, employeeId);
   }
   const nextBase = input.baseSalary !== undefined ? roundMoney(Number(input.baseSalary)) : before.base_salary;
   if (!Number.isFinite(nextBase) || nextBase < 0) throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا ≥ 0');
@@ -324,7 +346,7 @@ export function updateEmployee(
     input.allowances !== undefined ? JSON.stringify(parseAllowances(JSON.stringify(input.allowances))) : before.allowances_json;
   const salaryChanged = nextBase !== before.base_salary || nextAllowancesJson !== before.allowances_json;
   const effectiveFrom = input.salaryEffectiveFrom || input.hireDate || formatDateISO();
-  db.prepare(
+  await db.prepare(
     `UPDATE employees SET
        full_name = ?, department = ?, job_title = ?, phone = ?, hire_date = ?,
        base_salary = ?, shift_name = ?, national_id = ?, allowances_json = ?,
@@ -348,13 +370,13 @@ export function updateEmployee(
   if (salaryChanged) {
     // A mid-month raise never rewrites past runs: the run uses the
     // salary row effective on the 1st of the month (§1.5).
-    db.prepare(
+    await db.prepare(
       `INSERT INTO employee_salary_history (property_id, employee_id, base_salary, allowances_json, effective_from, changed_by, reason)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(propertyId, employeeId, nextBase, nextAllowancesJson, effectiveFrom, actor.id, input.salaryChangeReason || 'تعديل الراتب/البدلات');
   }
-  const after = getEmployeeOrThrow(db, propertyId, employeeId);
-  writeAuditLog(db, {
+  const after = await getEmployeeOrThrow(db, propertyId, employeeId);
+  await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_UPDATED',
     entityType: 'EMPLOYEE', entityId: employeeId,
     before: { baseSalary: before.base_salary, allowances: before.allowances_json, userId: before.user_id },
@@ -369,26 +391,26 @@ export function updateEmployee(
  * Users page). Active QR tokens die at once (version bump + revoke).
  * Caller owns the transaction.
  */
-export function terminateEmployee(
-  db: DatabaseSync,
+export async function terminateEmployee(
+  db: Db,
   propertyId: number,
   employeeId: number,
   actor: AuthUser,
   reason?: string
-): EmployeeRow {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+): Promise<EmployeeRow> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status === 'TERMINATED') {
     throw hrError('INVALID_EMPLOYEE_STATE', `الموظف ${emp.full_name} منتهٍ بالفعل`, 409);
   }
-  db.prepare(
-    `UPDATE employees SET employment_status = 'TERMINATED', terminated_at = datetime('now'), is_active = 0 WHERE id = ? AND property_id = ?`
-  ).run(employeeId, propertyId);
-  db.prepare(
-    `UPDATE qr_tokens SET revoked_at = datetime('now'), revoked_by = ? WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL`
-  ).run(actor.id, propertyId, employeeId);
-  db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
-  const after = getEmployeeOrThrow(db, propertyId, employeeId);
-  writeAuditLog(db, {
+  await db.prepare(
+    `UPDATE employees SET employment_status = 'TERMINATED', terminated_at = ?, is_active = false WHERE id = ? AND property_id = ?`
+  ).run(nowSql(), employeeId, propertyId);
+  await db.prepare(
+    `UPDATE qr_tokens SET revoked_at = ?, revoked_by = ? WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL`
+  ).run(nowSql(), actor.id, propertyId, employeeId);
+  await db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
+  const after = await getEmployeeOrThrow(db, propertyId, employeeId);
+  await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_TERMINATED',
     entityType: 'EMPLOYEE', entityId: employeeId, reason: reason || '',
     before: { employmentStatus: emp.employment_status, isActive: emp.is_active },
@@ -398,21 +420,21 @@ export function terminateEmployee(
   return after;
 }
 
-export function reactivateEmployee(
-  db: DatabaseSync,
+export async function reactivateEmployee(
+  db: Db,
   propertyId: number,
   employeeId: number,
   actor: AuthUser
-): EmployeeRow {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+): Promise<EmployeeRow> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'TERMINATED') {
     throw hrError('INVALID_EMPLOYEE_STATE', `الموظف ${emp.full_name} ليس منتهيًا (${emp.employment_status})`, 409);
   }
-  db.prepare(
-    `UPDATE employees SET employment_status = 'ACTIVE', terminated_at = NULL, is_active = 1 WHERE id = ? AND property_id = ?`
+  await db.prepare(
+    `UPDATE employees SET employment_status = 'ACTIVE', terminated_at = NULL, is_active = true WHERE id = ? AND property_id = ?`
   ).run(employeeId, propertyId);
-  const after = getEmployeeOrThrow(db, propertyId, employeeId);
-  writeAuditLog(db, {
+  const after = await getEmployeeOrThrow(db, propertyId, employeeId);
+  await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_REACTIVATED',
     entityType: 'EMPLOYEE', entityId: employeeId,
     before: { employmentStatus: 'TERMINATED' },
@@ -422,13 +444,13 @@ export function reactivateEmployee(
 }
 
 /** Salary snapshot effective on a date (the row effective on the 1st of the run month wins). */
-export function salaryOnDate(
-  db: DatabaseSync,
+export async function salaryOnDate(
+  db: Db,
   propertyId: number,
   employeeId: number,
   onDate: string
-): { baseSalary: number; allowancesJson: string } {
-  const row = db
+): Promise<{ baseSalary: number; allowancesJson: string }> {
+  const row = await db
     .prepare(
       `SELECT base_salary, allowances_json FROM employee_salary_history
        WHERE property_id = ? AND employee_id = ? AND effective_from <= ?
@@ -436,7 +458,7 @@ export function salaryOnDate(
     )
     .get(propertyId, employeeId, onDate) as { base_salary: number; allowances_json: string } | undefined;
   if (row) return { baseSalary: roundMoney(Number(row.base_salary)), allowancesJson: row.allowances_json };
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   return { baseSalary: roundMoney(Number(emp.base_salary)), allowancesJson: emp.allowances_json || '[]' };
 }
 
@@ -448,14 +470,14 @@ export function salaryOnDate(
  * run freezes this value into the run line; the live balance stays
  * computed here.
  */
-export function staffBuffetBalance(db: DatabaseSync, propertyId: number, employeeId: number): { total: number; paid: number; remaining: number } {
-  const tot = db
+export async function staffBuffetBalance(db: Db, propertyId: number, employeeId: number): Promise<{ total: number; paid: number; remaining: number }> {
+  const tot = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
        WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND payment_status = 'CHARGED_TO_ROOM'`
     )
     .get(propertyId, employeeId) as { t: number };
-  const paid = db
+  const paid = await db
     .prepare(`SELECT COALESCE(SUM(amount), 0) AS p FROM staff_buffet_payments WHERE property_id = ? AND employee_id = ?`)
     .get(propertyId, employeeId) as { p: number };
   const total = roundMoney(Number(tot.t || 0));
@@ -463,12 +485,12 @@ export function staffBuffetBalance(db: DatabaseSync, propertyId: number, employe
   return { total, paid: paidAmt, remaining: roundMoney(total - paidAmt) };
 }
 
-export function pointsTotal(db: DatabaseSync, propertyId: number, employeeId: number, periodMonth?: string): number {
+export async function pointsTotal(db: Db, propertyId: number, employeeId: number, periodMonth?: string): Promise<number> {
   const row = periodMonth
-    ? (db.prepare(
-        `SELECT COALESCE(SUM(points), 0) AS t FROM housekeeping_points_ledger WHERE property_id = ? AND employee_id = ? AND substr(period_day, 1, 7) = ?`
-      ).get(propertyId, employeeId, periodMonth) as { t: number })
-    : (db.prepare(
+    ? (await db.prepare(
+        `SELECT COALESCE(SUM(points), 0) AS t FROM housekeeping_points_ledger WHERE property_id = ? AND employee_id = ? AND period_day >= ? AND period_day < ?`
+      ).get(propertyId, employeeId, monthStart(periodMonth), nextMonthStart(periodMonth)) as { t: number })
+    : (await db.prepare(
         `SELECT COALESCE(SUM(points), 0) AS t FROM housekeeping_points_ledger WHERE property_id = ? AND employee_id = ?`
       ).get(propertyId, employeeId) as { t: number });
   return Number(row?.t || 0);
@@ -555,25 +577,25 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
 
 // ---------- employee detail ----------
 
-export function getEmployeeDetail(db: DatabaseSync, propertyId: number, employeeId: number, viewer: AuthUser) {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+export async function getEmployeeDetail(db: Db, propertyId: number, employeeId: number, viewer: AuthUser) {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const canSee = canViewSalaries(viewer);
-  const advances = db
+  const advances = await db
     .prepare(`SELECT * FROM employee_advances WHERE property_id = ? AND employee_id = ? ORDER BY id DESC`)
     .all(propertyId, employeeId);
   const salaryHistory = canSee
-    ? db.prepare(`SELECT * FROM employee_salary_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from DESC, id DESC LIMIT 20`).all(propertyId, employeeId)
+    ? await db.prepare(`SELECT * FROM employee_salary_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from DESC, id DESC LIMIT 20`).all(propertyId, employeeId)
     : [];
   const user = emp.user_id
-    ? (db.prepare('SELECT id, username, full_name, is_active FROM users WHERE id = ?').get(emp.user_id) as
+    ? (await db.prepare('SELECT id, username, full_name, is_active FROM users WHERE id = ?').get(emp.user_id) as
         | { id: number; username: string; full_name: string; is_active: number }
         | undefined)
     : null;
   const out: Record<string, unknown> = {
     ...emp,
     user,
-    buffetBalance: staffBuffetBalance(db, propertyId, employeeId),
-    pointsTotal: pointsTotal(db, propertyId, employeeId),
+    buffetBalance: await staffBuffetBalance(db, propertyId, employeeId),
+    pointsTotal: await pointsTotal(db, propertyId, employeeId),
     openAdvances: advances.filter((a) => ['PENDING_APPROVAL', 'APPROVED', 'DISBURSED', 'RECOVERING'].includes((a as { status: string }).status)),
     advances,
     salaryHistory
@@ -586,16 +608,16 @@ export function getEmployeeDetail(db: DatabaseSync, propertyId: number, employee
   return out;
 }
 
-export function baseCurrencyOf(db: DatabaseSync, propertyId: number): string {
-  return getBaseCurrency(db, propertyId);
+export async function baseCurrencyOf(db: Db, propertyId: number): Promise<string> {
+  return await getBaseCurrency(db, propertyId);
 }
 
-export function assertBaseCurrencyContainer(
-  db: DatabaseSync,
+export async function assertBaseCurrencyContainer(
+  db: Db,
   propertyId: number,
   container: { currency: string; name_ar: string }
-): void {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<void> {
+  const base = await getBaseCurrency(db, propertyId);
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw hrError(
       'CURRENCY_MISMATCH',
@@ -605,8 +627,8 @@ export function assertBaseCurrencyContainer(
   }
 }
 
-export function logHrArabic(
-  db: DatabaseSync,
+export async function logHrArabic(
+  db: Db,
   params: {
     propertyId: number;
     user: AuthUser;
@@ -619,8 +641,8 @@ export function logHrArabic(
     before?: unknown;
     after?: unknown;
   }
-): void {
-  writeArabicAuditLog(db, {
+): Promise<void> {
+  await writeArabicAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,

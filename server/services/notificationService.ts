@@ -1,7 +1,8 @@
-import type { DatabaseSync } from 'node:sqlite';
 import type { AuthUser } from '../middleware/auth.ts';
+import type { Db } from '../db/database.ts';
 import { broadcastNotification } from '../ws.ts';
 import { processPushOutbox } from './pushService.ts';
+import { nowSql } from './hrService.ts';
 
 /**
  * Notification service (notifications v2) — the ONE emit API other
@@ -195,9 +196,9 @@ export interface NotificationRow {
  * Guarded: if the push tables are missing (pre-038 DB), the bell
  * notification still stands and push is silently skipped.
  */
-function enqueuePush(db: DatabaseSync, propertyId: number, notificationId: number): void {
+async function enqueuePush(db: Db, propertyId: number, notificationId: number): Promise<void> {
   try {
-    db.prepare('INSERT INTO push_outbox (property_id, notification_id) VALUES (?, ?)').run(
+    await db.prepare('INSERT INTO push_outbox (property_id, notification_id) VALUES (?, ?)').run(
       propertyId,
       notificationId
     );
@@ -211,15 +212,15 @@ function enqueuePush(db: DatabaseSync, propertyId: number, notificationId: numbe
  * Disabled when KELANY_DISABLE_PUSH_DRAIN=1 (tests drain manually
  * with a fake sender so the real web-push sender never races them).
  */
-function schedulePushDrain(db: DatabaseSync): void {
+function schedulePushDrain(db: Db): void {
   if (process.env.KELANY_DISABLE_PUSH_DRAIN === '1') return;
-  setImmediate(() => {
-    processPushOutbox(db).catch((err) => {
+  setImmediate(async () => {
+    await processPushOutbox(db).catch((err) => {
       console.error('[push] outbox drain failed:', err instanceof Error ? err.message : err);
     });
   });
 }
-export function emitNotification(db: DatabaseSync, params: EmitNotificationParams): number[] {
+export async function emitNotification(db: Db, params: EmitNotificationParams): Promise<number[]> {
   const severity: NotificationSeverity =
     params.severity && SEVERITIES.includes(params.severity)
       ? params.severity
@@ -236,7 +237,7 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
       : null;
 
     if (storedKey) {
-      const existing = db
+      const existing = await db
         .prepare(
           'SELECT id, is_read, read_at FROM notifications WHERE property_id = ? AND dedup_key = ?'
         )
@@ -244,12 +245,12 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
       if (existing && !existing.is_read) {
         // Still open: refresh the row in place (newest numbers, newest
         // timestamp) instead of stacking a duplicate.
-        db.prepare(
+        await db.prepare(
           `UPDATE notifications
            SET title_ar = ?, title_en = ?, body_ar = ?, body_en = ?,
                severity = ?, link_route = ?, entity_type = ?, entity_id = ?,
                data_json = ?, expires_at = ?, action_label_ar = ?, action_label_en = ?,
-               created_at = datetime('now')
+               created_at = ?
            WHERE id = ?`
         ).run(
           params.titleAr,
@@ -264,11 +265,12 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
           params.expiresAt ?? null,
           params.actionLabelAr || '',
           params.actionLabelEn || '',
+          nowSql(),
           existing.id
         );
-        const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(existing.id) as unknown as NotificationRow;
+        const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').get(existing.id) as unknown as NotificationRow;
         broadcastNotification(params.propertyId, target, row as unknown as Record<string, unknown>);
-        enqueuePush(db, params.propertyId, existing.id);
+        await enqueuePush(db, params.propertyId, existing.id);
         ids.push(existing.id);
         continue;
       }
@@ -276,11 +278,11 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
         // The user already dismissed it and the problem persists: free
         // the key on the old (kept for history) row so a fresh row can
         // take the same logical key.
-        db.prepare('UPDATE notifications SET dedup_key = NULL WHERE id = ?').run(existing.id);
+        await db.prepare('UPDATE notifications SET dedup_key = NULL WHERE id = ?').run(existing.id);
       }
     }
 
-    const res = db
+    const res = await db
       .prepare(
         `INSERT INTO notifications (
           property_id, user_id, target_role_code, category, severity, title_ar, title_en,
@@ -308,9 +310,9 @@ export function emitNotification(db: DatabaseSync, params: EmitNotificationParam
         params.actionLabelEn || ''
       );
     const id = Number(res.lastInsertRowid);
-    const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(id) as unknown as NotificationRow;
+    const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').get(id) as unknown as NotificationRow;
     broadcastNotification(params.propertyId, target, row as unknown as Record<string, unknown>);
-    enqueuePush(db, params.propertyId, id);
+    await enqueuePush(db, params.propertyId, id);
     ids.push(id);
   }
 

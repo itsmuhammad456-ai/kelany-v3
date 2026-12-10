@@ -1,8 +1,15 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { getDb } from '../db/connection.ts';
+import type { Response } from 'express';
+import { getDb } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
+
+// CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
+// (CONV-PEOPLE); until then the sync implementation cannot await it. This
+// alias types the call in its final async form so call sites need no change
+// at integration — only this alias is deleted then.
+
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import {
@@ -35,22 +42,22 @@ import { getBaseCurrency } from '../services/fxService.ts';
  */
 export const guestCreditRouter = Router();
 
-function guestOr404(db: DatabaseSync, propertyId: number, guestId: number) {
-  const g = db.prepare('SELECT id, guest_code, full_name_ar, full_name, phone FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
+async function guestOr404(db: Db, propertyId: number, guestId: number) {
+  const g = await db.prepare('SELECT id, guest_code, full_name_ar, full_name, phone FROM guests WHERE id = ? AND property_id = ?').get(guestId, propertyId) as
     | { id: number; guest_code: string; full_name_ar: string | null; full_name: string | null; phone: string | null }
     | undefined;
   if (!g) throw new GuestCreditError('GUEST_NOT_FOUND', 'الضيف غير موجود', 404);
   return g;
 }
 
-guestCreditRouter.get('/guests/:id/credit', requireAuth, requirePermission('payments.view'), (req: AuthedRequest, res) => {
+guestCreditRouter.get('/guests/:id/credit', requireAuth, requirePermission('payments.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
-  const guest = guestOr404(db, pid, guestId);
-  assertGuestCreditVisible(db, pid, req.user!, guestId);
-  const balance = getGuestCreditBalance(db, pid, guestId);
-  const transactions = db
+  const guest = await guestOr404(db, pid, guestId);
+  await assertGuestCreditVisible(db, pid, req.user!, guestId);
+  const balance = await getGuestCreditBalance(db, pid, guestId);
+  const transactions = await db
     .prepare(
       `SELECT t.*, u1.full_name AS recorded_by_name, u2.full_name AS approved_by_name
        FROM guest_credit_transactions t
@@ -73,17 +80,17 @@ guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermissi
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الشحن يجب أن يكون أكبر من صفر' });
     return;
   }
-  const guest = guestOr404(db, pid, guestId);
-  assertGuestCreditVisible(db, pid, req.user!, guestId);
-  const base = getBaseCurrency(db, pid);
+  const guest = await guestOr404(db, pid, guestId);
+  await assertGuestCreditVisible(db, pid, req.user!, guestId);
+  const base = await getBaseCurrency(db, pid);
   const fx = await resolvePaymentFx(db, pid, req.user!, {
     currency: base,
     originalAmount: amount,
     amount,
     bookingId: undefined
   });
-  runIdempotent(req, res, (txDb) => {
-    const out = createPaymentRecord(txDb, {
+  await runIdempotent(req, res, async (txDb) => {
+    const out = await createPaymentRecord(txDb, {
       propertyId: pid,
       user: req.user!,
       body: {
@@ -98,7 +105,7 @@ guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermissi
       },
       fx
     });
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -113,15 +120,15 @@ guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermissi
   });
 });
 
-guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermission('payments.record'), (req: AuthedRequest, res) => {
+guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
   const b = (req.body || {}) as Record<string, unknown>;
-  const guest = guestOr404(db, pid, guestId);
-  assertGuestCreditVisible(db, pid, req.user!, guestId);
-  runIdempotent(req, res, (txDb) => {
-    const tx = createSpendTx(txDb, {
+  const guest = await guestOr404(db, pid, guestId);
+  await assertGuestCreditVisible(db, pid, req.user!, guestId);
+  await runIdempotent(req, res, async (txDb) => {
+    const tx = await createSpendTx(txDb, {
       propertyId: pid,
       user: req.user!,
       guestId,
@@ -140,7 +147,7 @@ guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermissio
       serviceReference: b.serviceReference ? String(b.serviceReference) : undefined,
       notes: b.notes ? String(b.notes) : undefined
     });
-    const approval = createApprovalRequest(txDb, {
+    const approval = await createApprovalRequest(txDb, {
       propertyId: pid,
       operationType: 'GUEST_CREDIT_SPEND',
       entityType: 'GUEST_CREDIT',
@@ -153,8 +160,8 @@ guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermissio
       payload: { transactionId: tx.id, serviceType: tx.service_type, serviceOrderId: tx.service_order_id },
       requestedBy: req.user!.id
     });
-    txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
-    const bal = getGuestCreditBalance(txDb, pid, guestId);
+    await txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+    const bal = await getGuestCreditBalance(txDb, pid, guestId);
     return {
       statusCode: 201,
       body: {
@@ -171,15 +178,15 @@ guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermissio
   });
 });
 
-guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermission('payments.record'), (req: AuthedRequest, res) => {
+guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
   const b = (req.body || {}) as Record<string, unknown>;
-  const guest = guestOr404(db, pid, guestId);
-  assertGuestCreditVisible(db, pid, req.user!, guestId);
-  runIdempotent(req, res, (txDb) => {
-    const tx = createRefundTx(txDb, {
+  const guest = await guestOr404(db, pid, guestId);
+  await assertGuestCreditVisible(db, pid, req.user!, guestId);
+  await runIdempotent(req, res, async (txDb) => {
+    const tx = await createRefundTx(txDb, {
       propertyId: pid,
       user: req.user!,
       guestId,
@@ -187,7 +194,7 @@ guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermissi
       containerId: Number(b.containerId || 0),
       notes: b.notes ? String(b.notes) : undefined
     });
-    const approval = createApprovalRequest(txDb, {
+    const approval = await createApprovalRequest(txDb, {
       propertyId: pid,
       operationType: 'GUEST_CREDIT_REFUND',
       entityType: 'GUEST_CREDIT',
@@ -199,8 +206,8 @@ guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermissi
       payload: { transactionId: tx.id, containerId: tx.container_id },
       requestedBy: req.user!.id
     });
-    txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
-    const bal = getGuestCreditBalance(txDb, pid, guestId);
+    await txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+    const bal = await getGuestCreditBalance(txDb, pid, guestId);
     return {
       statusCode: 201,
       body: {

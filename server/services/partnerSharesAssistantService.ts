@@ -70,7 +70,7 @@
  * الأول» is a partner question, not a guest search.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import {
@@ -428,19 +428,19 @@ function fmt(n: number): string {
   return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`توزيع الأرباح • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`توزيع الأرباح • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
-function baseRich(
-  db: DatabaseSync,
+async function baseRich(
+  db: Db,
   propertyId: number,
   section: ShareSection
-): ShareRich {
+): Promise<ShareRich> {
   return {
     kind: 'share',
     section,
-    baseCurrency: getBaseCurrency(db, propertyId),
+    baseCurrency: await getBaseCurrency(db, propertyId),
     partner: null,
     partners: [],
     distributions: [],
@@ -468,13 +468,13 @@ function baseRich(
 
 /** All partners (few rows — resolved in JS so a partial name
  * («الأول») matches the stored full name). */
-function listAllPartners(db: DatabaseSync, propertyId: number) {
-  return listPartners(db, propertyId).map((p) => ({
+async function listAllPartners(db: Db, propertyId: number) {
+  return (await listPartners(db, propertyId)).map((p) => ({
     id: Number(p.id),
     nameAr: String(p.name_ar),
     nameEn: String(p.name_en || ''),
     sharePercent: Number(p.share_percent),
-    isActive: Number(p.is_active) === 1
+    isActive: Boolean(p.is_active)
   }));
 }
 
@@ -482,17 +482,17 @@ function listAllPartners(db: DatabaseSync, propertyId: number) {
  * contains the whole query → any query token (≥ 2 chars) in the
  * name. Exactly one match wins; several → candidates; none →
  * notFound. No match is ever invented. */
-function resolvePartner(
-  db: DatabaseSync,
+async function resolvePartner(
+  db: Db,
   propertyId: number,
   query?: string
-): {
+): Promise<{
   partner?: { id: number; nameAr: string; nameEn: string; sharePercent: number; isActive: boolean };
   candidates: Array<{ id: number; nameAr: string; nameEn: string; sharePercent: number; isActive: boolean }>;
   notFound: string | null;
   known: Array<{ id: number; nameAr: string; nameEn: string; sharePercent: number; isActive: boolean }>;
-} {
-  const known = listAllPartners(db, propertyId);
+}> {
+  const known = await listAllPartners(db, propertyId);
   if (!query) return { candidates: [], notFound: null, known };
   const qNorm = normAr(query);
   const exact = known.find((a) => normAr(a.nameAr) === qNorm || (a.nameEn && a.nameEn.toLowerCase() === String(query).toLowerCase()));
@@ -510,12 +510,12 @@ function resolvePartner(
   return { candidates: [], notFound: query, known };
 }
 
-function partnerRow(
-  db: DatabaseSync,
+async function partnerRow(
+  db: Db,
   propertyId: number,
   p: { id: number; nameAr: string; nameEn: string; sharePercent: number; isActive: boolean }
-): SharePartnerRow {
-  const bal = getPartnerBalance(db, propertyId, p.id);
+): Promise<SharePartnerRow> {
+  const bal = await getPartnerBalance(db, propertyId, p.id);
   const remaining = roundMoney(bal.distributed - bal.withdrawn);
   return {
     id: p.id,
@@ -534,8 +534,8 @@ function partnerRow(
 /** One distribution with its per-partner lines — the same detail
  * the page shows (lines carry withdrawn/remaining from the FIFO
  * allocations, so the per-distribution report stays exact). */
-function distributionRow(db: DatabaseSync, propertyId: number, distId: number): ShareDistributionRow {
-  const { distribution, lines } = getDistributionDetail(db, propertyId, distId);
+async function distributionRow(db: Db, propertyId: number, distId: number): Promise<ShareDistributionRow> {
+  const { distribution, lines } = await getDistributionDetail(db, propertyId, distId);
   return {
     id: Number(distribution.id),
     distributionNumber: String(distribution.distribution_number),
@@ -571,12 +571,12 @@ function monthRange(year: number, month0: number): { start: string; end: string 
   return { start, end };
 }
 
-function periodRange(
+async function periodRange(
   period: SharePeriod,
-  db: DatabaseSync,
+  db: Db,
   propertyId: number
-): { start: string; end: string; label: string } | null {
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<{ start: string; end: string; label: string } | null> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const [y, m] = today.split('-').map(Number);
   if (period === 'today') {
     return { start: today, end: today, label: `النهاردة (${today})` };
@@ -597,25 +597,25 @@ function periodLabelFor(period: SharePeriod): string {
   return period === 'today' ? 'النهاردة' : period === 'last_month' ? 'الشهر اللي فات' : period === 'month' ? 'الشهر ده' : 'كل الفترات';
 }
 
-function overviewIntoRich(
-  db: DatabaseSync,
+async function overviewIntoRich(
+  db: Db,
   propertyId: number,
   rich: ShareRich
-): void {
-  const ov = getOverview(db, propertyId);
+): Promise<void> {
+  const ov = await getOverview(db, propertyId);
   rich.payable2305 = roundMoney(Number(ov.payable2305 || 0));
   rich.retained3102Credit = roundMoney(Number(ov.retained3102Credit || 0));
   rich.sharesSum = roundMoney(Number(ov.sharesSum || 0));
   rich.sharesOk = Math.abs(rich.sharesSum - 100) < 0.005;
-  rich.partners = ov.partners.map((p) =>
-    partnerRow(db, propertyId, {
+  rich.partners = await Promise.all(ov.partners.map(async (p) =>
+    await partnerRow(db, propertyId, {
       id: Number(p.id),
       nameAr: String(p.name_ar),
       nameEn: String(p.name_en || ''),
       sharePercent: Number(p.share_percent),
-      isActive: Number(p.is_active) === 1
+      isActive: Boolean(p.is_active)
     })
-  );
+  ));
   rich.remainingSum = roundMoney(rich.partners.reduce((s, p) => s + p.remaining, 0));
   // The page's own check: 2305 balance == Σ remaining across partners.
   rich.checksOk = Math.abs(rich.payable2305 - rich.remainingSum) < 0.005;
@@ -633,17 +633,17 @@ function partnerListText(partners: Array<{ name: string }>): string {
 /* 1. «نصيب الشريك الأول كام؟» — one partner's share + balance      */
 /* ------------------------------------------------------------------ */
 
-export function getSharePartnerAnswer(
-  db: DatabaseSync,
+export async function getSharePartnerAnswer(
+  db: Db,
   user: AuthUser,
   query?: string
-): ShareAnswer {
+): Promise<ShareAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'partner');
-  overviewIntoRich(db, pid, common);
-  const resolved = resolvePartner(db, pid, query);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'partner');
+  await overviewIntoRich(db, pid, common);
+  const resolved = await resolvePartner(db, pid, query);
   common.knownPartners = resolved.known.map((a) => ({ id: a.id, name: a.nameAr }));
 
   if (resolved.known.length === 0) {
@@ -656,7 +656,7 @@ export function getSharePartnerAnswer(
   }
   if (!query) {
     if (resolved.known.length === 1) {
-      return getSharePartnerAnswer(db, user, resolved.known[0].nameAr);
+      return await getSharePartnerAnswer(db, user, resolved.known[0].nameAr);
     }
     return {
       answer: `أنهي شريك؟ الشركاء المسجلون:\n${partnerListText(resolved.known.map((a) => ({ name: a.nameAr })))}\nقولي اسمه — مثال: «نصيب الشريك الأول كام؟».`,
@@ -683,10 +683,10 @@ export function getSharePartnerAnswer(
   }
 
   const p = resolved.partner;
-  const row = partnerRow(db, pid, p);
+  const row = await partnerRow(db, pid, p);
   common.partner = row;
   common.partners = [row];
-  const stmt = getPartnerStatement(db, pid, p.id);
+  const stmt = await getPartnerStatement(db, pid, p.id);
   const distLines = stmt.distributions.map((d) => ({
     distributionNumber: String(d.distribution_number),
     period: `${String(d.period_start)} إلى ${String(d.period_end)}`,
@@ -747,20 +747,20 @@ export function getSharePartnerAnswer(
 /* 2. «توزيع الأرباح الشهر ده عامل إزاي؟» — distribution status      */
 /* ------------------------------------------------------------------ */
 
-export function getShareStatusAnswer(
-  db: DatabaseSync,
+export async function getShareStatusAnswer(
+  db: Db,
   user: AuthUser,
   period: SharePeriod = 'all',
   statusFilter: ShareStatusFilter = 'all',
   distributionNumber?: string
-): ShareAnswer {
+): Promise<ShareAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'status');
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'status');
   common.statusFilter = statusFilter;
-  overviewIntoRich(db, pid, common);
-  const range = periodRange(period, db, pid);
+  await overviewIntoRich(db, pid, common);
+  const range = await periodRange(period, db, pid);
   if (range) {
     common.periodLabel = range.label;
     common.periodStart = range.start;
@@ -769,7 +769,7 @@ export function getShareStatusAnswer(
     common.periodLabel = 'كل الفترات';
   }
 
-  const all = listDistributions(db, pid);
+  const all = await listDistributions(db, pid);
   const matchesStatus = (status: string): boolean => {
     if (statusFilter === 'all') return true;
     if (statusFilter === 'pending') return status === 'DRAFT' || status === 'PENDING_APPROVAL';
@@ -800,7 +800,7 @@ export function getShareStatusAnswer(
     rows = all.filter((d) => matchesStatus(String(d.status)));
   }
   // Latest first, at most 5 in the card (the answer names the total).
-  const shown = rows.slice(0, 5).map((d) => distributionRow(db, pid, Number(d.id)));
+  const shown = await Promise.all(rows.slice(0, 5).map(async (d) => await distributionRow(db, pid, Number(d.id))));
   common.distributions = shown;
   const notes: string[] = [READONLY_NOTE];
   if (!common.sharesOk && common.partners.length > 0) {
@@ -867,18 +867,18 @@ export function getShareStatusAnswer(
 /* 3. «الشريك الأول سحب كام الشهر ده؟» — withdrawals in a period     */
 /* ------------------------------------------------------------------ */
 
-export function getShareWithdrawalsAnswer(
-  db: DatabaseSync,
+export async function getShareWithdrawalsAnswer(
+  db: Db,
   user: AuthUser,
   query?: string,
   period: SharePeriod = 'all'
-): ShareAnswer {
+): Promise<ShareAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'withdrawals');
-  overviewIntoRich(db, pid, common);
-  const range = periodRange(period, db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'withdrawals');
+  await overviewIntoRich(db, pid, common);
+  const range = await periodRange(period, db, pid);
   if (range) {
     common.periodLabel = range.label;
     common.periodStart = range.start;
@@ -886,7 +886,7 @@ export function getShareWithdrawalsAnswer(
   } else {
     common.periodLabel = 'كل الفترات';
   }
-  const resolved = resolvePartner(db, pid, query);
+  const resolved = await resolvePartner(db, pid, query);
   common.knownPartners = resolved.known.map((a) => ({ id: a.id, name: a.nameAr }));
 
   if (resolved.known.length === 0) {
@@ -899,7 +899,7 @@ export function getShareWithdrawalsAnswer(
   }
   if (!query) {
     if (resolved.known.length === 1) {
-      return getShareWithdrawalsAnswer(db, user, resolved.known[0].nameAr, period);
+      return await getShareWithdrawalsAnswer(db, user, resolved.known[0].nameAr, period);
     }
     return {
       answer: `أنهي شريك؟ الشركاء المسجلون:\n${partnerListText(resolved.known.map((a) => ({ name: a.nameAr })))}\nقولي اسمه — مثال: «الشريك الأول سحب كام الشهر ده؟».`,
@@ -926,17 +926,17 @@ export function getShareWithdrawalsAnswer(
   }
 
   const p = resolved.partner;
-  const row = partnerRow(db, pid, p);
+  const row = await partnerRow(db, pid, p);
   common.partner = row;
   common.partners = [row];
-  const tz = propertyTimezone(db, pid);
+  const tz = await propertyTimezone(db, pid);
   const inRange = (ts: string | null): boolean => {
     if (!range) return true;
     if (!ts) return false;
     const d = utcTimestampToTimezoneDate(ts, tz);
     return d >= range.start && d <= range.end;
   };
-  const allW = listWithdrawals(db, pid, p.id);
+  const allW = await listWithdrawals(db, pid, p.id);
   const rows: ShareWithdrawalRow[] = [];
   let approved = 0;
   let pending = 0;

@@ -86,9 +86,10 @@
  * not the approvals-pending list.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -428,12 +429,12 @@ interface GuestRow {
   spouse_full_name: string | null;
 }
 
-function guestSlots(
-  db: DatabaseSync,
+async function guestSlots(
+  db: Db,
   propertyId: number,
   guestId: number
-): { approved: Set<DocSlot>; pending: Set<DocSlot>; docStatus: GuestDocStatus } {
-  const docs = db.prepare(
+): Promise<{ approved: Set<DocSlot>; pending: Set<DocSlot>; docStatus: GuestDocStatus }> {
+  const docs = await db.prepare(
     `SELECT document_type, extracted_json, status FROM ocr_documents
      WHERE guest_id = ? AND property_id = ?`
   ).all(guestId, propertyId) as Array<{ document_type: string; extracted_json: string | null; status: string }>;
@@ -459,20 +460,20 @@ function guestSlots(
 }
 
 /** Missing + pending document slots for one guest — the same slot
- * model as guestRow (APPROVED only counts; PENDING shown
- * separately; REJECTED still missing). Exported for the pre-arrival
+ * model as (await guestRow (APPROVED only counts; PENDING shown
+ * separately; REJECTED still missing)). Exported for the pre-arrival
  * track (wave-3 item 7), which reuses it for the arrival checklist
  * instead of duplicating the classification. */
-export function getGuestDocSlots(
-  db: DatabaseSync,
+export async function getGuestDocSlots(
+  db: Db,
   propertyId: number,
   guestId: number
-): { missing: DocSlot[]; pending: DocSlot[]; docStatus: GuestDocStatus } {
-  const guest = db.prepare(
+): Promise<{ missing: DocSlot[]; pending: DocSlot[]; docStatus: GuestDocStatus }> {
+  const guest = await db.prepare(
     'SELECT document_type, spouse_full_name FROM guests WHERE id = ?'
   ).get(guestId) as { document_type: string | null; spouse_full_name: string | null } | undefined;
   if (!guest) return { missing: [], pending: [], docStatus: 'NO_DOC' };
-  const { approved, pending, docStatus } = guestSlots(db, propertyId, guestId);
+  const { approved, pending, docStatus } = await guestSlots(db, propertyId, guestId);
   const required = requiredSlots(guest);
   return {
     missing: required.filter((s) => !approved.has(s)),
@@ -481,13 +482,13 @@ export function getGuestDocSlots(
   };
 }
 
-function guestRow(
-  db: DatabaseSync,
+async function guestRow(
+  db: Db,
   propertyId: number,
   guest: GuestRow,
   stayInfo: { roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }
-): DocGuestRow {
-  const { approved, pending, docStatus } = guestSlots(db, propertyId, guest.id);
+): Promise<DocGuestRow> {
+  const { approved, pending, docStatus } = await guestSlots(db, propertyId, guest.id);
   const required = requiredSlots(guest);
   const missing = required.filter((s) => !approved.has(s));
   return {
@@ -519,12 +520,12 @@ function stayStatusLabel(stayStatus: string, checkInDate: string, today: string)
 /** Current guests: one row per guest with an active stay —
  * CHECKED_IN (in-house whatever the checkout date) or CONFIRMED
  * with check_out_date >= today. */
-function activeGuests(
-  db: DatabaseSync,
+async function activeGuests(
+  db: Db,
   propertyId: number,
   today: string
-): Array<{ guest: GuestRow; roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }> {
-  const rows = db.prepare(
+): Promise<Array<{ guest: GuestRow; roomNumbers: string[]; bookingNumbers: string[]; stayStatus: string }>> {
+  const rows = await db.prepare(
     `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.document_type, g.spouse_full_name,
             r.room_number, bk.booking_number, s.status AS stay_status, s.check_in_date
      FROM stay_guests sg
@@ -568,8 +569,8 @@ function activeGuests(
   }));
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`مستندات الضيوف • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`مستندات الضيوف • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: DocSection): DocRich {
@@ -615,8 +616,8 @@ function guestLine(r: DocGuestRow): string {
   return `• ${r.nameAr}${where} — ${missing}${pending}`;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): GuestRow[] {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<GuestRow[]> {
+  return await db.prepare(
     `SELECT id, guest_code, full_name, full_name_ar, document_type, spouse_full_name
      FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as GuestRow[];
@@ -665,15 +666,15 @@ function activeStayInfoFor(
 /* 1. «مين من الضيوف ناقصه مستندات؟» — current guests missing docs  */
 /* ------------------------------------------------------------------ */
 
-export function getDocsMissingAnswer(db: DatabaseSync, user: AuthUser): DocAnswer {
+export async function getDocsMissingAnswer(db: Db, user: AuthUser): Promise<DocAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('missing');
-  const active = activeGuests(db, pid, today);
-  const rows = active.map((a) => guestRow(db, pid, a.guest, {
+  const active = await activeGuests(db, pid, today);
+  const rows = await Promise.all(active.map(async (a) => await guestRow(db, pid, a.guest, {
     roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus
-  }));
+  })));
   const missing = rows.filter((r) => r.missing.length > 0);
   // Most missing first, then by room.
   missing.sort((a, b) => b.missing.length - a.missing.length || String(a.roomNumbers[0] || '').localeCompare(String(b.roomNumbers[0] || '')));
@@ -715,17 +716,17 @@ export function getDocsMissingAnswer(db: DatabaseSync, user: AuthUser): DocAnswe
 /* 2. «الضيف في غرفة 101 ناقصه إيه؟» — one guest / room / booking    */
 /* ------------------------------------------------------------------ */
 
-export function getDocsGuestAnswer(
-  db: DatabaseSync,
+export async function getDocsGuestAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): DocAnswer {
+): Promise<DocAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('guest');
-  const active = activeGuests(db, pid, today);
-  const allGuests = listAllGuests(db, pid);
+  const active = await activeGuests(db, pid, today);
+  const allGuests = await listAllGuests(db, pid);
   common.knownGuests = active.map((a) => ({ id: a.guest.id, name: a.guest.full_name_ar }));
   const notes = [READONLY_NOTE, DEFINITION_NOTE];
   common.notes = notes;
@@ -733,7 +734,7 @@ export function getDocsGuestAnswer(
   // --- Room lookup: the guest staying in that room now. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -753,13 +754,13 @@ export function getDocsGuestAnswer(
     }
     // Primary guest first (activeGuests preserves stay order).
     const primary = inRoom[0];
-    const row = guestRow(db, pid, primary.guest, {
+    const row = await guestRow(db, pid, primary.guest, {
       roomNumbers: primary.roomNumbers, bookingNumbers: primary.bookingNumbers, stayStatus: primary.stayStatus
     });
     common.guest = row;
-    common.guests = inRoom.map((a) =>
-      guestRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus })
-    );
+    common.guests = await Promise.all(inRoom.map(async (a) =>
+      await guestRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus })
+    ));
     if (row.spouseOnFile) notes.push(MARRIAGE_NOTE);
     const lines = [
       row.missing.length > 0
@@ -776,7 +777,7 @@ export function getDocsGuestAnswer(
   // --- Booking lookup: the booking's primary guest. ---
   if (opts.bookingNumber) {
     const bk = opts.bookingNumber.toUpperCase();
-    const booking = db.prepare(
+    const booking = await db.prepare(
       'SELECT id, booking_number, primary_guest_id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?'
     ).get(pid, bk) as { id: number; booking_number: string; primary_guest_id: number } | undefined;
     if (!booking) {
@@ -796,7 +797,7 @@ export function getDocsGuestAnswer(
         rich: { ...common, notFound: bk }
       };
     }
-    const row = guestRow(db, pid, guest, activeStayInfoFor(active, guest.id));
+    const row = await guestRow(db, pid, guest, activeStayInfoFor(active, guest.id));
     common.guest = row;
     if (row.spouseOnFile) notes.push(MARRIAGE_NOTE);
     const where = row.roomNumbers.length > 0 ? ` — غرفة ${row.roomNumbers.join('، ')} (${row.stayStatus})` : ' — بلا إقامة حالية';
@@ -812,8 +813,8 @@ export function getDocsGuestAnswer(
 
   // --- Name lookup (or no target at all). ---
   if (!opts.query) {
-    const missing = active
-      .map((a) => guestRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus }))
+    const missing = (await Promise.all(active
+      .map(async (a) => await guestRow(db, pid, a.guest, { roomNumbers: a.roomNumbers, bookingNumbers: a.bookingNumbers, stayStatus: a.stayStatus }))))
       .filter((r) => r.missing.length > 0);
     common.guests = missing;
     common.totalActiveGuests = active.length;
@@ -844,7 +845,7 @@ export function getDocsGuestAnswer(
       rich: { ...common, notFound: opts.query }
     };
   }
-  const row = guestRow(db, pid, resolved.guest, activeStayInfoFor(active, resolved.guest.id));
+  const row = await guestRow(db, pid, resolved.guest, activeStayInfoFor(active, resolved.guest.id));
   common.guest = row;
   if (row.spouseOnFile) notes.push(MARRIAGE_NOTE);
   const where = row.roomNumbers.length > 0 ? ` — غرفة ${row.roomNumbers.join('، ')} (${row.stayStatus})` : ' — بلا إقامة حالية';
@@ -862,11 +863,11 @@ export function getDocsGuestAnswer(
 /* 3. «فيه مستندات معلّقة للمراجعة؟» — pending OCR drafts            */
 /* ------------------------------------------------------------------ */
 
-export function getDocsPendingAnswer(db: DatabaseSync, user: AuthUser): DocAnswer {
+export async function getDocsPendingAnswer(db: Db, user: AuthUser): Promise<DocAnswer> {
   const pid = user.propertyId;
-  const sources = sourcesFor(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('pending');
-  const rows = db.prepare(
+  const rows = await db.prepare(
     `SELECT o.id, o.document_type, o.extracted_json, o.overall_confidence, o.status, o.created_at,
             o.guest_id, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name,
             u.full_name AS scanned_by_name
@@ -880,7 +881,7 @@ export function getDocsPendingAnswer(db: DatabaseSync, user: AuthUser): DocAnswe
     status: string; created_at: string; guest_id: number | null;
     guest_name_ar: string | null; guest_name: string | null; scanned_by_name: string;
   }>;
-  const totalRow = db.prepare(
+  const totalRow = await db.prepare(
     `SELECT COUNT(*) AS c FROM ocr_documents WHERE property_id = ? AND status = 'PENDING_REVIEW'`
   ).get(pid) as { c: number };
   const pending: DocPendingRow[] = rows.slice(0, 20).map((d) => ({

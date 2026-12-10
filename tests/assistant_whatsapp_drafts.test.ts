@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { canSeeWhatsApp, getWhatsAppDraftAnswer } from '../server/services/whatsappDraftsAssistantService.ts';
 import type { AuthUser } from '../server/middleware/auth.ts';
@@ -69,7 +69,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -119,23 +119,23 @@ async function ask(api: ReturnType<typeof makeApi>, token: string, question: str
   return res.json!;
 }
 
-function userId(username: string): number {
+async function userId(username: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
+  const row = await db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
   assert.ok(row, `seed user ${username} must exist`);
   return Number(row.id);
 }
 
-function guestIdByCode(code: string): number {
+async function guestIdByCode(code: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM guests WHERE property_id = 1 AND guest_code = ?').get(code) as { id: number };
+  const row = await db.prepare('SELECT id FROM guests WHERE property_id = 1 AND guest_code = ?').get(code) as { id: number };
   assert.ok(row, `seed guest ${code} must exist`);
   return Number(row.id);
 }
 
-function bookingIdByNumber(number: string): number {
+async function bookingIdByNumber(number: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM bookings WHERE property_id = 1 AND booking_number = ?').get(number) as { id: number };
+  const row = await db.prepare('SELECT id FROM bookings WHERE property_id = 1 AND booking_number = ?').get(number) as { id: number };
   assert.ok(row, `seed booking ${number} must exist`);
   return Number(row.id);
 }
@@ -143,7 +143,7 @@ function bookingIdByNumber(number: string): number {
 let seedN = 0;
 
 /** Insert a synthetic test guest directly. */
-function seedGuest(opts: {
+async function seedGuest(opts: {
   nameAr: string;
   nameEn: string;
   phone?: string;
@@ -154,12 +154,12 @@ function seedGuest(opts: {
   blacklisted?: boolean;
   blacklistReason?: string;
   createdBy?: string;
-}): { id: number; code: string } {
+}): Promise<{ id: number; code: string }> {
   seedN += 1;
   const db = getDb();
   const code = `GST-WA-${seedN}`;
   const id = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO guests (property_id, guest_code, full_name, full_name_ar, document_type, id_number,
                            nationality, date_of_birth, phone, vip_level, is_blacklisted, blacklist_reason, created_by)
        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -175,14 +175,14 @@ function seedGuest(opts: {
       opts.vipLevel ?? 'STANDARD',
       opts.blacklisted ? 1 : 0,
       opts.blacklistReason ?? '',
-      userId(opts.createdBy ?? 'reception')
-    ).lastInsertRowid
+      await userId(opts.createdBy ?? 'reception')
+    )).lastInsertRowid
   );
   return { id, code };
 }
 
 /** Insert a booking + stay + stay_guests row directly (with the posted ROOM folio charge for non-CONFIRMED stays). */
-function seedStayForGuest(opts: {
+async function seedStayForGuest(opts: {
   guestId: number;
   roomNumber: string;
   checkIn: string;
@@ -191,10 +191,10 @@ function seedStayForGuest(opts: {
   total?: number;
   status?: 'CONFIRMED' | 'CHECKED_IN' | 'CHECKED_OUT';
   createdBy?: string;
-}): { bookingId: number; stayId: number; bookingNumber: string } {
+}): Promise<{ bookingId: number; stayId: number; bookingNumber: string }> {
   seedN += 1;
   const db = getDb();
-  const room = db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
+  const room = await db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
     id: number;
     room_type_id: number;
   };
@@ -203,7 +203,7 @@ function seedStayForGuest(opts: {
   const stayStatus = opts.status ?? 'CONFIRMED';
   const total = opts.total ?? opts.nightlyRate;
   const bk = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO bookings (property_id, booking_number, primary_guest_id, status, currency, payment_schedule,
                              deposit_expected, collection_mode, created_by, created_at)
        VALUES (1, ?, ?, ?, 'EGP', 'FULL', 0, 'PROPERTY_COLLECTED', ?, ?)`
@@ -211,12 +211,12 @@ function seedStayForGuest(opts: {
       bookingNumber,
       opts.guestId,
       stayStatus,
-      opts.createdBy ? userId(opts.createdBy) : userId('reception'),
+      opts.createdBy ? await userId(opts.createdBy) : await userId('reception'),
       new Date().toISOString().slice(0, 19).replace('T', ' ')
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
   const stayId = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, meal_plan,
                           check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount,
                           service_charge_amount, total_room_amount, status, collection_mode)
@@ -232,11 +232,11 @@ function seedStayForGuest(opts: {
       total,
       total,
       stayStatus
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
-  db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stayId, opts.guestId);
+  await db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stayId, opts.guestId);
   if (stayStatus !== 'CONFIRMED') {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
                                   description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
        VALUES (1, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, 1)`
@@ -246,15 +246,15 @@ function seedStayForGuest(opts: {
 }
 
 /** Insert a payment directly (APPROVED or PENDING_APPROVAL). */
-function seedPayment(opts: {
+async function seedPayment(opts: {
   bookingId: number;
   amount: number;
   status: 'PENDING_APPROVAL' | 'APPROVED';
-}): void {
+}): Promise<void> {
   seedN += 1;
   const db = getDb();
-  const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(opts.bookingId) as { primary_guest_id: number };
-  db.prepare(
+  const bk = await db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(opts.bookingId) as { primary_guest_id: number };
+  await db.prepare(
     `INSERT INTO payments (property_id, payment_number, direction, booking_id, guest_id, cash_box_id, payment_method,
                            amount, currency, status, gateway_status, original_amount, amount_booking_currency,
                            recorded_by, created_at)
@@ -268,37 +268,37 @@ function seedPayment(opts: {
     opts.status,
     opts.amount,
     opts.amount,
-    userId('reception'),
+    await userId('reception'),
     new Date().toISOString().slice(0, 19).replace('T', ' ')
   );
 }
 
 /** Insert an APPROVED OCR document for a guest. */
-function seedApprovedDoc(guestId: number): void {
+async function seedApprovedDoc(guestId: number): Promise<void> {
   const db = getDb();
-  db.prepare(
+  await db.prepare(
     `INSERT INTO ocr_documents (property_id, guest_id, document_type, image_path, extracted_json,
                                 confidence_json, corrected_json, status, scanned_by)
      VALUES (1, ?, 'NATIONAL_ID', '/tmp/wa-test.jpg', '{}', '{}', '{}', 'APPROVED', ?)`
-  ).run(guestId, userId('reception'));
+  ).run(guestId, await userId('reception'));
 }
 
-function seedWaScenario(today: string): {
+async function seedWaScenario(today: string): Promise<{
   blacklisted: { id: number; code: string };
   ambA: { id: number; code: string };
   ambB: { id: number; code: string };
   mgrGuest: { id: number; code: string };
   noPhone: { id: number; code: string };
   birthdayToday: { id: number; code: string };
-} {
-  const blacklisted = seedGuest({
+}> {
+  const blacklisted = await seedGuest({
     nameAr: 'سليم المحظور',
     nameEn: 'Selim El-Mahzour',
     phone: '+201112223344',
     blacklisted: true,
     blacklistReason: 'تلف في الغرفة وعدم دفع',
   });
-  seedStayForGuest({
+  await seedStayForGuest({
     guestId: blacklisted.id,
     roomNumber: '103',
     checkIn: today,
@@ -307,11 +307,11 @@ function seedWaScenario(today: string): {
     status: 'CHECKED_IN',
   });
 
-  const ambA = seedGuest({ nameAr: 'كريم المشترك الأول', nameEn: 'Karim El-Moshtarak El-Awwal', phone: '+201000000001' });
-  const ambB = seedGuest({ nameAr: 'كريم المشترك الثاني', nameEn: 'Karim El-Moshtarak El-Thani', phone: '+201000000002' });
+  const ambA = await seedGuest({ nameAr: 'كريم المشترك الأول', nameEn: 'Karim El-Moshtarak El-Awwal', phone: '+201000000001' });
+  const ambB = await seedGuest({ nameAr: 'كريم المشترك الثاني', nameEn: 'Karim El-Moshtarak El-Thani', phone: '+201000000002' });
 
-  const mgrGuest = seedGuest({ nameAr: 'وليد المدير', nameEn: 'Walid El-Mudir', phone: '+201000000003', createdBy: 'manager' });
-  seedStayForGuest({
+  const mgrGuest = await seedGuest({ nameAr: 'وليد المدير', nameEn: 'Walid El-Mudir', phone: '+201000000003', createdBy: 'manager' });
+  await seedStayForGuest({
     guestId: mgrGuest.id,
     roomNumber: '104',
     checkIn: addDaysISO(today, -3),
@@ -321,8 +321,8 @@ function seedWaScenario(today: string): {
     createdBy: 'manager',
   });
 
-  const noPhone = seedGuest({ nameAr: 'ضيف بلا تليفون', nameEn: 'Guest No Phone', phone: '', dob: null });
-  seedStayForGuest({
+  const noPhone = await seedGuest({ nameAr: 'ضيف بلا تليفون', nameEn: 'Guest No Phone', phone: '', dob: null });
+  await seedStayForGuest({
     guestId: noPhone.id,
     roomNumber: '301',
     checkIn: today,
@@ -331,7 +331,7 @@ function seedWaScenario(today: string): {
     status: 'CHECKED_IN',
   });
 
-  const birthdayToday = seedGuest({ nameAr: 'نهى عيد ميلاد', nameEn: 'Noha Eid Milad', phone: '+201000000004', dob: today });
+  const birthdayToday = await seedGuest({ nameAr: 'نهى عيد ميلاد', nameEn: 'Noha Eid Milad', phone: '+201000000004', dob: today });
 
   return { blacklisted, ambA, ambB, mgrGuest, noPhone, birthdayToday };
 }
@@ -342,8 +342,8 @@ test('WhatsApp drafts: gate is guests.view; manager and reception pass, housekee
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
     const rec = await loginAs(api, 'reception');
 
@@ -367,7 +367,7 @@ test('WhatsApp drafts: gate is guests.view; manager and reception pass, housekee
     };
     assert.equal(canSeeWhatsApp(nobody), false);
     assert.equal(
-      getWhatsAppDraftAnswer(db, nobody, { template: 'welcome', language: 'ar', roomNumber: '101' }).rich,
+      (await getWhatsAppDraftAnswer(db, nobody, { template: 'welcome', language: 'ar', roomNumber: '101' })).rich,
       null
     );
 
@@ -401,8 +401,8 @@ test('WhatsApp welcome: by room 101 — draft, wa.me link, hotel name, dates', a
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لضيف غرفة 101');
@@ -436,8 +436,8 @@ test('WhatsApp welcome: by name with the dative لـ — «ابعت رسالة �
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لخالد منصور السيد');
@@ -453,8 +453,8 @@ test('WhatsApp welcome: «اعمل رسالة ترحيب» drafts — rule 0c0 r
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     // detectIntent level: «اعمل» is a money-action token, but the
@@ -477,15 +477,15 @@ test('WhatsApp payment: named debtor — draft says 3,400 (guestDue), pending 2,
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     // Cross-check against the direct source: folio 5,400 − pending
     // 2,000 = guestDue 3,400 (the same source as the bookings page).
     const db = getDb();
-    const folio = (db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS t FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'").get(bookingIdByNumber('BK-2026-0001')) as { t: number }).t;
-    const pending = (db.prepare("SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE booking_id = ? AND status = 'PENDING_APPROVAL'").get(bookingIdByNumber('BK-2026-0001')) as { t: number }).t;
+    const folio = (await db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS t FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'").get(await bookingIdByNumber('BK-2026-0001')) as { t: number }).t;
+    const pending = (await db.prepare("SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE booking_id = ? AND status = 'PENDING_APPROVAL'").get(await bookingIdByNumber('BK-2026-0001')) as { t: number }).t;
     assert.equal(folio, 5400);
     assert.equal(pending, 2000);
 
@@ -512,8 +512,8 @@ test('WhatsApp payment: «فكّر الضيف اللي عليه فلوس» with 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'فكّر الضيف اللي عليه فلوس');
@@ -533,8 +533,8 @@ test('WhatsApp payment: by room — «ابعت تذكير بالدفع لغرف�
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت تذكير بالدفع لغرفة 101');
@@ -550,12 +550,12 @@ test('WhatsApp payment: guest with nothing due is an honest non-answer, not a dr
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     // Pay طارق's 5,200 in full first (approved).
-    seedPayment({ bookingId: bookingIdByNumber('BK-2026-0003'), amount: 5200, status: 'APPROVED' });
+    await seedPayment({ bookingId: await bookingIdByNumber('BK-2026-0003'), amount: 5200, status: 'APPROVED' });
 
     const res = await ask(api, mgr, 'ابعت تذكير بالدفع لطارق عبد الرحمن');
     assert.equal(res.intent, 'wa_payment');
@@ -573,8 +573,8 @@ test('WhatsApp pre-arrival: room 202 (Elena, arriving today) — missing-docs li
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة قبل الوصول لضيف غرفة 202');
@@ -598,11 +598,11 @@ test('WhatsApp pre-arrival: with an approved document the docs line disappears',
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
-    seedApprovedDoc(guestIdByCode('GST-1002'));
+    await seedApprovedDoc(await guestIdByCode('GST-1002'));
 
     const res = await ask(api, mgr, 'ابعت رسالة قبل الوصول لضيف غرفة 202');
     assert.equal(res.rich?.missingDocs, false);
@@ -619,8 +619,8 @@ test('WhatsApp thank-you: room 201 (طارق, checkout today) — review invitat
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت شكر بعد المغادرة لضيف غرفة 201');
@@ -640,8 +640,8 @@ test('WhatsApp thank-you: checked-out room 104 resolves the departed guest', asy
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت شكر بعد المغادرة لضيف غرفة 104');
@@ -659,8 +659,8 @@ test('WhatsApp birthday: DOB is today — «عيد ميلاده النهاردة
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت تهنئة عيد ميلاد لنهى عيد ميلاد');
@@ -679,8 +679,8 @@ test('WhatsApp birthday: DOB known but not today — honest note, draft still re
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت تهنئة عيد ميلاد لإيلينا روستوفا');
@@ -698,8 +698,8 @@ test('WhatsApp birthday: DOB not recorded — warning before sending', async () 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت تهنئة عيد ميلاد لضيف بلا تليفون');
@@ -718,8 +718,8 @@ test('WhatsApp foreign: English welcome for Elena by name', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'جهّز رسالة بالإنجليزي لإيلينا روستوفا');
@@ -743,8 +743,8 @@ test('WhatsApp foreign: English payment reminder keeps the live amount', async (
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة بالإنجليزي لتذكير خالد منصور السيد بالدفع');
@@ -764,8 +764,8 @@ test('WhatsApp blacklist: warning first, draft still generated but flagged', asy
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    const sc = seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    const sc = await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لسليم المحظور');
@@ -787,8 +787,8 @@ test('WhatsApp no-phone guest: waLink is null and the answer says so', async () 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لضيف بلا تليفون');
@@ -805,8 +805,8 @@ test('WhatsApp not-found: empty room 999', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لضيف غرفة 999');
@@ -823,8 +823,8 @@ test('WhatsApp not-found: no guest named — asks «لمين؟» with today’s 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب');
@@ -843,8 +843,8 @@ test('WhatsApp ambiguous: «كريم المشترك» lists both candidates, no 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    await seedWaScenario(today);
     const mgr = await loginAs(api, 'manager');
 
     const res = await ask(api, mgr, 'ابعت رسالة ترحيب لكريم المشترك');
@@ -864,8 +864,8 @@ test('WhatsApp reception: sees only her own bookings — no leak of the manager 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const today = todayInPropertyTimezone(getDb(), 1);
-    const sc = seedWaScenario(today);
+    const today = await todayInPropertyTimezone(getDb(), 1);
+    const sc = await seedWaScenario(today);
     const rec = await loginAs(api, 'reception');
 
     // Her own guest: full draft, flagged own-only.

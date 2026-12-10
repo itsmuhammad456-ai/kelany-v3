@@ -1,10 +1,10 @@
 import { Router, type Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import {
@@ -108,14 +108,13 @@ shiftRouter.get(
 
 // ------------------------------------------------------------------ shifts
 
-shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = (req.body || {}) as { shiftName?: string; openingCashCounted?: number };
-  const out = withTransaction(db, () =>
-    openShift(db, req.user!.propertyId, req.user!, {
+  const out = await withTransaction(async () => { const db = getDb(); return await openShift(db, req.user!.propertyId, req.user!, {
       shiftName: String(b.shiftName || ''),
       openingCashCounted: Number(b.openingCashCounted || 0)
-    })
+    }); }
   );
   res.status(201).json({ shift: out });
 });
@@ -130,7 +129,7 @@ shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), 
 // silent close. Today's OPEN shift is never touched here (409
 // SHIFT_NOT_OLD). Registered BEFORE /shifts/:id/close so Express
 // does not read 'close-old' as an :id.
-shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = new Date().toISOString().slice(0, 10);
@@ -157,7 +156,7 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'عدّ الدرج عند الإغلاق يجب أن يكون رقمًا ≥ صفر' });
       return;
     }
-    const shift = db
+    const shift = await db
       .prepare('SELECT id, shift_number, shift_date, status FROM fd_shifts WHERE id = ? AND property_id = ?')
       .get(shiftId, pid) as { id: number; shift_number: string; shift_date: string; status: string } | undefined;
     if (!shift) {
@@ -178,9 +177,8 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
       ledgerNotes: typeof row.ledgerNotes === 'string' ? row.ledgerNotes : undefined
     });
   }
-  const closed = withTransaction(db, () =>
-    parsed.map((p) => {
-      const out = closeShift(db, pid, req.user!, p.shiftId, { countedCash: p.countedCash, ledgerNotes: p.ledgerNotes });
+  const closed = await withTransaction(async () => { const db = getDb(); return await Promise.all(parsed.map(async (p) => {
+      const out = await closeShift(db, pid, req.user!, p.shiftId, { countedCash: p.countedCash, ledgerNotes: p.ledgerNotes });
       return {
         shiftId: out.shift.id,
         shiftNumber: out.shift.shift_number,
@@ -189,28 +187,27 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
         countedCash: out.shift.counted_cash,
         variance: out.shift.variance
       };
-    })
+    })); }
   );
   res.json({ ok: true, closed });
 });
 
-shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = (req.body || {}) as { countedCash?: number; ledgerNotes?: string };
-  const out = withTransaction(db, () =>
-    closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+  const out = await withTransaction(async () => { const db = getDb(); return await closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
       countedCash: Number(b.countedCash),
       ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
-    })
+    }); }
   );
   res.json(out);
 });
 
-shiftRouter.get('/shifts', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string>;
   res.json(
-    listShifts(db, req.user!.propertyId, {
+    await listShifts(db, req.user!.propertyId, {
       status: q.status,
       date: q.date,
       shiftName: q.shiftName,
@@ -220,15 +217,15 @@ shiftRouter.get('/shifts', requireAuth, requirePermission('shifts.view'), (req: 
   );
 });
 
-shiftRouter.get('/shifts/current', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts/current', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json({ shift: getCurrentShift(db, req.user!.propertyId) });
+  res.json({ shift: await getCurrentShift(db, req.user!.propertyId) });
 });
 
-shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const date = String((req.query as Record<string, string>).date || new Date().toISOString().slice(0, 10));
-  res.json(dailyReconciliation(db, req.user!.propertyId, date));
+  res.json(await dailyReconciliation(db, req.user!.propertyId, date));
 });
 
 // ------------------------------------------------------- custody handover
@@ -238,11 +235,11 @@ shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts
 // GETs are registered BEFORE GET /shifts/:id so 'handovers' and
 // 'employees' are never read as a shift id.
 
-shiftRouter.get('/shifts/handovers', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts/handovers', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string>;
   res.json(
-    listHandovers(db, req.user!.propertyId, {
+    await listHandovers(db, req.user!.propertyId, {
       shiftId: q.shiftId ? Number(q.shiftId) : undefined,
       status: q.status,
       toUserId: q.toUserId ? Number(q.toUserId) : undefined,
@@ -252,20 +249,20 @@ shiftRouter.get('/shifts/handovers', requireAuth, requirePermission('shifts.view
   );
 });
 
-shiftRouter.get('/shifts/employees', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts/employees', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json({ employees: listShiftEmployees(db, req.user!.propertyId) });
+  res.json({ employees: await listShiftEmployees(db, req.user!.propertyId) });
 });
 
-shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), (req: AuthedRequest, res) => {
+shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(getEnvelope(db, req.user!.propertyId, Number(req.params.id)));
+  res.json(await getEnvelope(db, req.user!.propertyId, Number(req.params.id)));
 });
 
-shiftRouter.post('/shifts/:id/receive', requireAuth, requirePermission('shifts.receive'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db: DatabaseSync) => {
+shiftRouter.post('/shifts/:id/receive', requireAuth, requirePermission('shifts.receive'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const b = (req.body || {}) as { varianceReason?: string; ledgerNotes?: string };
-    const out = receiveShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+    const out = await receiveShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
       varianceReason: b.varianceReason ? String(b.varianceReason) : undefined,
       ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
     });
@@ -275,7 +272,7 @@ shiftRouter.post('/shifts/:id/receive', requireAuth, requirePermission('shifts.r
 
 // ------------------------------------------------------- custody handover
 
-shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts.open'), (req: AuthedRequest, res) => {
+shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = (req.body || {}) as {
     toUserId?: number;
@@ -288,15 +285,14 @@ shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'toUserId و containerId و amount مطلوبة لتسليم العهدة' });
     return;
   }
-  const out = withTransaction(db, () =>
-    createHandover(db, req.user!.propertyId, req.user!, {
+  const out = await withTransaction(async () => { const db = getDb(); return await createHandover(db, req.user!.propertyId, req.user!, {
       shiftId: Number(req.params.id),
       toUserId: Number(b.toUserId),
       containerId: Number(b.containerId),
       amount: Number(b.amount),
       currency: b.currency ? String(b.currency) : undefined,
       note: b.note ? String(b.note) : undefined
-    })
+    }); }
   );
   res.status(201).json({ handover: out });
 });
@@ -305,10 +301,9 @@ shiftRouter.post(
   '/shifts/handovers/:handoverId/accept',
   requireAuth,
   requirePermission('shifts.view'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const db = getDb();
-    const out = withTransaction(db, () =>
-      acceptHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId))
+    const out = await withTransaction(async () => { const db = getDb(); return await acceptHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId)); }
     );
     res.json({ handover: out });
   }
@@ -318,11 +313,10 @@ shiftRouter.post(
   '/shifts/:id/operations/:opId/ledger',
   requireAuth,
   requirePermission('shifts.open', 'shifts.receive'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const db = getDb();
     const b = (req.body || {}) as { matched?: boolean };
-    const out = withTransaction(db, () =>
-      setLedgerMatched(db, req.user!.propertyId, req.user!, Number(req.params.opId), Boolean(b.matched))
+    const out = await withTransaction(async () => { const db = getDb(); return await setLedgerMatched(db, req.user!.propertyId, req.user!, Number(req.params.opId), Boolean(b.matched)); }
     );
     res.json({ operation: out });
   }
@@ -332,7 +326,7 @@ shiftRouter.post(
   '/shifts/operations/:opId/correct-method',
   requireAuth,
   requirePermission('shifts.receive'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const db = getDb();
     const b = (req.body || {}) as {
       containerId?: number;
@@ -344,13 +338,12 @@ shiftRouter.post(
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'containerId مطلوب للتصحيح' });
       return;
     }
-    const out = withTransaction(db, () =>
-      correctPaymentMethod(db, req.user!.propertyId, req.user!, Number(req.params.opId), {
+    const out = await withTransaction(async () => { const db = getDb(); return await correctPaymentMethod(db, req.user!.propertyId, req.user!, Number(req.params.opId), {
         containerId: Number(b.containerId),
         gatewayReference: b.gatewayReference !== undefined ? String(b.gatewayReference) : undefined,
         proofPhotoPath: b.proofPhotoPath !== undefined ? String(b.proofPhotoPath) : undefined,
         reason: String(b.reason || '')
-      })
+      }); }
     );
     res.json(out);
   }

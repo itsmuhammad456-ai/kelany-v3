@@ -1,6 +1,7 @@
-import type { DatabaseSync } from 'node:sqlite';
 import * as webpush from 'web-push';
+import type { Db } from '../db/database.ts';
 import type { NotificationType } from './notificationService.ts';
+import { nowSql } from './hrService.ts';
 import {
   NOTIFICATION_TYPES,
   ROUTING_CHANNELS,
@@ -116,23 +117,23 @@ function toVapidKeys(row: { public_key: string; private_key: string; subject: st
  * mailto fallback. Never expose the private key outside this module's
  * server-side callers.
  */
-export function getOrCreateVapidKeys(db: DatabaseSync, propertyId: number): VapidKeys {
-  const existing = db
+export async function getOrCreateVapidKeys(db: Db, propertyId: number): Promise<VapidKeys> {
+  const existing = await db
     .prepare('SELECT public_key, private_key, subject FROM push_config WHERE property_id = ?')
     .get(propertyId) as { public_key: string; private_key: string; subject: string } | undefined;
   if (existing) return toVapidKeys(existing);
 
   const keys = webpush.generateVAPIDKeys();
   const subject = process.env.KELANY_VAPID_SUBJECT || VAPID_SUBJECT_DEFAULT;
-  db.prepare(
+  await db.prepare(
     `INSERT INTO push_config (property_id, public_key, private_key, subject) VALUES (?, ?, ?, ?)`
   ).run(propertyId, keys.publicKey, keys.privateKey, subject);
   return { publicKey: keys.publicKey, privateKey: keys.privateKey, subject };
 }
 
 /** Configure the module-level web-push VAPID details for a property. */
-export function ensureVapidConfigured(db: DatabaseSync, propertyId: number): VapidKeys {
-  const keys = getOrCreateVapidKeys(db, propertyId);
+export async function ensureVapidConfigured(db: Db, propertyId: number): Promise<VapidKeys> {
+  const keys = await getOrCreateVapidKeys(db, propertyId);
   webpush.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
   return keys;
 }
@@ -146,8 +147,8 @@ export interface StoredRoutingRule {
 }
 
 /** Stored rules for a property (may be a subset — see effective rules). */
-export function getRoutingRules(db: DatabaseSync, propertyId: number): StoredRoutingRule[] {
-  const rows = db
+export async function getRoutingRules(db: Db, propertyId: number): Promise<StoredRoutingRule[]> {
+  const rows = await db
     .prepare(
       `SELECT type, target_role_code, channel FROM notification_routing_rules
        WHERE property_id = ? ORDER BY target_role_code, type`
@@ -161,13 +162,13 @@ export function getRoutingRules(db: DatabaseSync, propertyId: number): StoredRou
 }
 
 /** Effective channel for one (type, role): stored row wins, else default. */
-export function getEffectiveChannel(
-  db: DatabaseSync,
+export async function getEffectiveChannel(
+  db: Db,
   propertyId: number,
   type: string,
   roleCode: string
-): RoutingChannel {
-  const row = db
+): Promise<RoutingChannel> {
+  const row = await db
     .prepare(
       `SELECT channel FROM notification_routing_rules
        WHERE property_id = ? AND type = ? AND target_role_code = ?`
@@ -178,14 +179,14 @@ export function getEffectiveChannel(
 }
 
 /** Effective rules for every (type × role) pair the UI lists. */
-export function getEffectiveRoutingRules(
-  db: DatabaseSync,
+export async function getEffectiveRoutingRules(
+  db: Db,
   propertyId: number
-): Array<RoutingRule & { labelAr: string }> {
+): Promise<Array<RoutingRule & { labelAr: string }>> {
   const stored = new Map(
-    getRoutingRules(db, propertyId).map((r) => [`${r.target_role_code}:${r.type}`, r.channel])
+    (await getRoutingRules(db, propertyId)).map((r) => [`${r.target_role_code}:${r.type}`, r.channel])
   );
-  const roles = db.prepare('SELECT code FROM roles ORDER BY id ASC').all() as Array<{ code: string }>;
+  const roles = await db.prepare('SELECT code FROM roles ORDER BY id ASC').all() as Array<{ code: string }>;
   const out: Array<RoutingRule & { labelAr: string }> = [];
   for (const { code } of roles) {
     for (const type of NOTIFICATION_TYPES) {
@@ -213,11 +214,11 @@ export class RoutingValidationError extends Error {
  * transaction. Throws RoutingValidationError on any bad type / role /
  * channel — nothing is written then.
  */
-export function setRoutingRules(
-  db: DatabaseSync,
+export async function setRoutingRules(
+  db: Db,
   propertyId: number,
   rules: Array<{ type: string; roleCode: string; channel: string }>
-): StoredRoutingRule[] {
+): Promise<StoredRoutingRule[]> {
   for (const rule of rules) {
     if (!isKnownNotificationType(rule.type)) {
       throw new RoutingValidationError(`Unknown notification type: ${rule.type}`);
@@ -225,21 +226,21 @@ export function setRoutingRules(
     if (!ROUTING_CHANNELS.includes(rule.channel as RoutingChannel)) {
       throw new RoutingValidationError(`Invalid channel: ${rule.channel}`);
     }
-    const role = db.prepare('SELECT id FROM roles WHERE code = ?').get(rule.roleCode) as
+    const role = await db.prepare('SELECT id FROM roles WHERE code = ?').get(rule.roleCode) as
       | { id: number }
       | undefined;
     if (!role) {
       throw new RoutingValidationError(`Unknown role: ${rule.roleCode}`);
     }
   }
-  db.prepare('DELETE FROM notification_routing_rules WHERE property_id = ?').run(propertyId);
+  await db.prepare('DELETE FROM notification_routing_rules WHERE property_id = ?').run(propertyId);
   const ins = db.prepare(
     `INSERT INTO notification_routing_rules (property_id, type, target_role_code, channel) VALUES (?, ?, ?, ?)`
   );
   for (const rule of rules) {
-    ins.run(propertyId, rule.type, rule.roleCode, rule.channel);
+    await ins.run(propertyId, rule.type, rule.roleCode, rule.channel);
   }
-  return getRoutingRules(db, propertyId);
+  return await getRoutingRules(db, propertyId);
 }
 
 // ---- sending ----
@@ -251,8 +252,8 @@ export function toWebPushSubscription(sub: PushSubscriptionRow): {
   return { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } };
 }
 
-const defaultSender: PushSender = (subscription, payload) =>
-  webpush.sendNotification(subscription, payload);
+const defaultSender: PushSender = async (subscription, payload) =>
+  await webpush.sendNotification(subscription, payload);
 
 /**
  * Send one push. Returns { gone: true } when the push service says
@@ -296,15 +297,15 @@ interface NotificationForPush {
   link_route: string;
 }
 
-function logDelivery(
-  db: DatabaseSync,
+async function logDelivery(
+  db: Db,
   propertyId: number,
   notificationId: number,
   subscriptionId: number | null,
   status: string,
   error = ''
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO push_delivery_log (property_id, notification_id, subscription_id, status, error)
      VALUES (?, ?, ?, ?, ?)`
   ).run(propertyId, notificationId, subscriptionId, status, error);
@@ -324,7 +325,7 @@ function logDelivery(
  */
 let drainRunning = false;
 
-export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): Promise<void> {
+export async function processPushOutbox(db: Db, sender?: PushSender): Promise<void> {
   // Single-process guard: Node is single-threaded, so two drains can
   // only interleave at an await — never run two at once.
   if (drainRunning) return;
@@ -332,9 +333,9 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
   try {
     // Retry: failed rows with attempts left go back to pending so this
     // drain retries them (after 3 attempts a row is 'dead', never retried).
-    requeueFailedOutbox(db);
+    await requeueFailedOutbox(db);
 
-    const pending = db
+    const pending = await db
       .prepare(
         `SELECT id, property_id, notification_id, status, attempts FROM push_outbox
          WHERE status = 'pending' ORDER BY created_at ASC, id ASC LIMIT 50`
@@ -344,7 +345,7 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
     for (const row of pending) {
       // Atomic claim: only the drain that wins this UPDATE owns the
       // row (attempts must still be the value we just read).
-      const claimed = db
+      const claimed = await db
         .prepare(
           `UPDATE push_outbox SET attempts = attempts + 1
            WHERE id = ? AND status = 'pending' AND attempts = ?`
@@ -353,19 +354,19 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
       if (claimed.changes === 0) continue;
       const attempts = row.attempts + 1;
 
-    const fail = () => {
+    const fail = async () => {
       if (attempts >= 3) {
-        db.prepare(`UPDATE push_outbox SET status = 'dead' WHERE id = ?`).run(row.id);
+        await db.prepare(`UPDATE push_outbox SET status = 'dead' WHERE id = ?`).run(row.id);
       } else {
-        db.prepare(`UPDATE push_outbox SET status = 'failed' WHERE id = ?`).run(row.id);
+        await db.prepare(`UPDATE push_outbox SET status = 'failed' WHERE id = ?`).run(row.id);
       }
     };
-    const done = () => {
-      db.prepare(`UPDATE push_outbox SET status = 'sent' WHERE id = ?`).run(row.id);
+    const done = async () => {
+      await db.prepare(`UPDATE push_outbox SET status = 'sent' WHERE id = ?`).run(row.id);
     };
 
     try {
-      const notif = db
+      const notif = await db
         .prepare(
           `SELECT id, property_id, user_id, target_role_code, category, title_ar, body_ar, link_route
            FROM notifications WHERE id = ?`
@@ -373,52 +374,57 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
         .get(row.notification_id) as NotificationForPush | undefined;
       if (!notif) {
         // Notification vanished (wiped test data) — nothing to send.
-        done();
+        await done();
         continue;
       }
 
       // Resolve audience → (userId, roleCode) pairs.
       const targets: Array<{ userId: number; roleCode: string }> = [];
       if (notif.user_id != null) {
-        const u = db
+        const u = await db
           .prepare('SELECT role_id FROM users WHERE id = ? AND property_id = ?')
           .get(notif.user_id, notif.property_id) as { role_id: number } | undefined;
         if (u) {
-          const role = db.prepare('SELECT code FROM roles WHERE id = ?').get(u.role_id) as
+          const role = await db.prepare('SELECT code FROM roles WHERE id = ?').get(u.role_id) as
             | { code: string }
             | undefined;
           if (role) targets.push({ userId: notif.user_id, roleCode: role.code });
         }
       } else if (notif.target_role_code) {
-        const users = db
+        const users = await db
           .prepare(
             `SELECT u.id, r.code AS role_code FROM users u JOIN roles r ON r.id = u.role_id
-             WHERE u.property_id = ? AND r.code = ? AND u.is_active = 1`
+             WHERE u.property_id = ? AND r.code = ? AND u.is_active = true`
           )
           .all(notif.property_id, notif.target_role_code) as Array<{ id: number; role_code: string }>;
         for (const u of users) targets.push({ userId: u.id, roleCode: u.role_code });
       } else {
         // Broadcast = bell only, never push.
-        done();
+        await done();
         continue;
       }
       if (targets.length === 0) {
-        done();
+        await done();
         continue;
       }
 
       // Routing: keep only targets whose (type, role) channel is push/both.
-      const pushTargets = targets.filter((t) => {
-        const channel = getEffectiveChannel(db, notif.property_id, notif.category, t.roleCode);
-        return channel === 'push' || channel === 'both';
-      });
+      // NOTE: .filter() cannot take an async predicate (a Promise is always
+      // truthy) — evaluate the channels in parallel, then filter by index.
+      const pushFlags = await Promise.all(
+        targets.map(async (t) => {
+          const channel = await getEffectiveChannel(db, notif.property_id, notif.category, t.roleCode);
+          return channel === 'push' || channel === 'both';
+        })
+      );
+      const pushTargets = targets.filter((_t, i) => pushFlags[i]);
       if (pushTargets.length === 0) {
-        done();
+        await done();
         continue;
       }
 
       const userIds = [...new Set(pushTargets.map((t) => t.userId))];
-      const subs = db
+      const subs = await db
         .prepare(
           `SELECT * FROM push_subscriptions WHERE property_id = ? AND user_id IN (${userIds
             .map(() => '?')
@@ -426,13 +432,13 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
         )
         .all(notif.property_id, ...userIds) as unknown as PushSubscriptionRow[];
       if (subs.length === 0) {
-        done();
+        await done();
         continue;
       }
 
       // VAPID details are module-level in web-push: configure once
       // per property before sending (no-op for a fake sender).
-      if (!sender) ensureVapidConfigured(db, notif.property_id);
+      if (!sender) await ensureVapidConfigured(db, notif.property_id);
 
       const payload = JSON.stringify({
         title: notif.title_ar,
@@ -450,7 +456,7 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
         if (seenEndpoints.has(sub.endpoint)) continue;
         seenEndpoints.add(sub.endpoint);
         if (!sub.enabled) {
-          logDelivery(db, notif.property_id, notif.id, sub.id, 'skipped_disabled');
+          await logDelivery(db, notif.property_id, notif.id, sub.id, 'skipped_disabled');
           continue;
         }
         try {
@@ -460,17 +466,17 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
             // Null out earlier delivery-log rows for this subscription
             // first: push_delivery_log.subscription_id is a FK, and
             // the delete would fail while a log row still points at it.
-            db.prepare('UPDATE push_delivery_log SET subscription_id = NULL WHERE subscription_id = ?').run(sub.id);
-            db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
-            logDelivery(db, notif.property_id, notif.id, null, 'gone', 'Subscription gone (410/404)');
+            await db.prepare('UPDATE push_delivery_log SET subscription_id = NULL WHERE subscription_id = ?').run(sub.id);
+            await db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+            await logDelivery(db, notif.property_id, notif.id, null, 'gone', 'Subscription gone (410/404)');
           } else {
             sentCount++;
-            db.prepare(`UPDATE push_subscriptions SET last_used_at = datetime('now') WHERE id = ?`).run(sub.id);
-            logDelivery(db, notif.property_id, notif.id, sub.id, 'sent');
+            await db.prepare(`UPDATE push_subscriptions SET last_used_at = ? WHERE id = ?`).run(nowSql(), sub.id);
+            await logDelivery(db, notif.property_id, notif.id, sub.id, 'sent');
           }
         } catch (err) {
           failedCount++;
-          logDelivery(
+          await logDelivery(
             db,
             notif.property_id,
             notif.id,
@@ -481,16 +487,16 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
         }
       }
 
-      if (sentCount + goneCount > 0 || failedCount === 0) done();
-      else fail();
+      if (sentCount + goneCount > 0 || failedCount === 0) await done();
+      else await fail();
     } catch (err) {
       // Unexpected drain error for this row — count it as a failure.
       try {
-        logDelivery(db, row.property_id, row.notification_id, null, 'failed', err instanceof Error ? err.message : String(err));
+        await logDelivery(db, row.property_id, row.notification_id, null, 'failed', err instanceof Error ? err.message : String(err));
       } catch {
         // logging must never break the drain loop
       }
-      fail();
+      await fail();
     }
     } // end for
   } finally {
@@ -502,8 +508,8 @@ export async function processPushOutbox(db: DatabaseSync, sender?: PushSender): 
  * Re-queue failed rows that still have attempts left, so a later
  * drain retries them. Called at the start of every drain pass.
  */
-export function requeueFailedOutbox(db: DatabaseSync): number {
-  const res = db
+export async function requeueFailedOutbox(db: Db): Promise<number> {
+  const res = await db
     .prepare(`UPDATE push_outbox SET status = 'pending' WHERE status = 'failed' AND attempts < 3`)
     .run();
   return Number(res.changes);

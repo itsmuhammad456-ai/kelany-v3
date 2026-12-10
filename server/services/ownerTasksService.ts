@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { getCashDrift } from './accountingService.ts';
 import { getBaseCurrency, getStoredRate } from './fxService.ts';
 import { isManagerRole } from './approvalDetailService.ts';
@@ -75,9 +75,9 @@ function bucketForKind(kind: string): LiquidityGroupKey {
   return 'other';
 }
 
-export function getLiquidityDistribution(db: DatabaseSync, propertyId: number): LiquidityDistribution {
-  const base = getBaseCurrency(db, propertyId);
-  const drift = getCashDrift(db, propertyId);
+export async function getLiquidityDistribution(db: Db, propertyId: number): Promise<LiquidityDistribution> {
+  const base = await getBaseCurrency(db, propertyId);
+  const drift = await getCashDrift(db, propertyId);
   const groups = new Map<LiquidityGroupKey, LiquidityGroup>(
     GROUP_ORDER.map((key) => [key, { key, labelAr: GROUP_LABELS[key].ar, labelEn: GROUP_LABELS[key].en, totalBase: 0, containers: [] }])
   );
@@ -101,14 +101,14 @@ export function getLiquidityDistribution(db: DatabaseSync, propertyId: number): 
   // converts at the stored rate; with no rate it is excluded, exactly
   // like the drift grand total, so the box section reconciles with it
   // whenever every container is linked to a box (the post-023 model).
-  const portionRows = db
+  const portionRows = await db
     .prepare(
       `SELECT cb.id AS box_id, cb.code AS box_code, cb.name_ar AS box_name_ar, cb.name_en AS box_name_en,
               cc.currency AS currency, COALESCE(SUM(cbc.balance), 0) AS total_native
        FROM cash_boxes cb
        JOIN cash_box_containers cbc ON cbc.cash_box_id = cb.id
        JOIN cash_containers cc ON cc.id = cbc.container_id
-       WHERE cb.property_id = ? AND cb.is_active = 1 AND cc.is_active = 1
+       WHERE cb.property_id = ? AND cb.is_active = true AND cc.is_active = true
        GROUP BY cb.id, cc.currency ORDER BY cb.id ASC`
     )
     .all(propertyId) as Array<{ box_id: number; box_code: string; box_name_ar: string; box_name_en: string; currency: string; total_native: number }>;
@@ -116,7 +116,7 @@ export function getLiquidityDistribution(db: DatabaseSync, propertyId: number): 
   for (const r of portionRows) {
     let totalBase = roundMoney(r.total_native);
     if (String(r.currency).toUpperCase() !== base.toUpperCase()) {
-      const stored = getStoredRate(db, propertyId, r.currency, base);
+      const stored = await getStoredRate(db, propertyId, r.currency, base);
       if (!stored) continue; // no rate: excluded, never 1:1
       totalBase = roundMoney(r.total_native * stored.rate);
     }
@@ -125,8 +125,8 @@ export function getLiquidityDistribution(db: DatabaseSync, propertyId: number): 
     else boxTotals.set(r.box_id, { id: r.box_id, code: r.box_code, nameAr: r.box_name_ar, nameEn: r.box_name_en, totalBase });
   }
   // Boxes with no linked containers still show (total 0).
-  const allBoxes = db
-    .prepare('SELECT id, code, name_ar, name_en FROM cash_boxes WHERE property_id = ? AND is_active = 1 ORDER BY id ASC')
+  const allBoxes = await db
+    .prepare('SELECT id, code, name_ar, name_en FROM cash_boxes WHERE property_id = ? AND is_active = true ORDER BY id ASC')
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string; name_en: string }>;
   const boxes = allBoxes.map((b) => boxTotals.get(b.id) ?? { id: b.id, code: b.code, nameAr: b.name_ar, nameEn: b.name_en, totalBase: 0 });
 
@@ -199,26 +199,26 @@ function ageDaysOf(ts: string | null | undefined): number {
 
 const TASK_LIMIT = 20;
 
-export function getOwnerTasks(
-  db: DatabaseSync,
+export async function getOwnerTasks(
+  db: Db,
   propertyId: number,
   user: { id: number; roleCode: string }
-): OwnerTasks {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<OwnerTasks> {
+  const base = await getBaseCurrency(db, propertyId);
   const isManager = isManagerRole(user);
   const items: OwnerTask[] = [];
 
   // (1) Pending approvals — same visibility rule as GET /api/approvals:
   // managers see every pending request, anyone else only their own.
   const approvalCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM approval_requests
          WHERE property_id = ? AND status = 'PENDING_APPROVAL' ${isManager ? '' : 'AND requested_by = ?'}`
       )
       .get(propertyId, ...(isManager ? [] : [user.id])) as { cnt: number }
   ).cnt;
-  const approvalRows = db
+  const approvalRows = await db
     .prepare(
       `SELECT ar.id, ar.request_number, ar.operation_type, ar.amount, ar.currency, ar.requested_at,
               u.full_name AS requester_name
@@ -258,14 +258,14 @@ export function getOwnerTasks(
   // variance journal is posted at receive time, so "received" means
   // the difference is settled/acknowledged.
   const shiftCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM fd_shifts
          WHERE property_id = ? AND status = 'CLOSED' AND variance IS NOT NULL AND ABS(variance) > 0.005`
       )
       .get(propertyId) as { cnt: number }
   ).cnt;
-  const shiftRows = db
+  const shiftRows = await db
     .prepare(
       `SELECT id, shift_number, shift_name, shift_date, variance, closed_at FROM fd_shifts
        WHERE property_id = ? AND status = 'CLOSED' AND variance IS NOT NULL AND ABS(variance) > 0.005
@@ -303,14 +303,14 @@ export function getOwnerTasks(
   // not paid yet). Over-received settlements (variance < 0) are not
   // "due" — they are handled by the write-off flow, not this list.
   const settlementCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM channel_settlements
          WHERE property_id = ? AND status <> 'SETTLED' AND variance > 0.005`
       )
       .get(propertyId) as { cnt: number }
   ).cnt;
-  const settlementRows = db
+  const settlementRows = await db
     .prepare(
       `SELECT s.id, c.name_ar AS channel_name, c.name_en AS channel_name_en, s.period_month,
               s.net_expected, s.received_total, s.variance, s.issued_at, s.created_at
@@ -355,10 +355,10 @@ export function getOwnerTasks(
   };
 }
 
-export function getOwnerOverview(
-  db: DatabaseSync,
+export async function getOwnerOverview(
+  db: Db,
   propertyId: number,
   user: { id: number; roleCode: string }
-): { liquidity: LiquidityDistribution; tasks: OwnerTasks } {
-  return { liquidity: getLiquidityDistribution(db, propertyId), tasks: getOwnerTasks(db, propertyId, user) };
+): Promise<{ liquidity: LiquidityDistribution; tasks: OwnerTasks }> {
+  return { liquidity: await getLiquidityDistribution(db, propertyId), tasks: await getOwnerTasks(db, propertyId, user) };
 }

@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { formatDateISO } from '../utils/crypto.ts';
 import { AccountingError } from './accountingService.ts';
 import { getEmployeeOrThrow, type HrSettings } from './hrService.ts';
+
 
 function qrError(code: string, message: string, statusCode = 400): AccountingError {
   return new AccountingError(code, message, statusCode);
@@ -76,27 +77,30 @@ function parseQrToken(token: string): QrPayload {
  * the same transaction, so the old printed card dies at once.
  * Caller owns the transaction.
  */
-export function issueQrToken(
-  db: DatabaseSync,
+export async function issueQrToken(
+  db: Db,
   propertyId: number,
   employeeId: number,
   issuedBy: number,
   settings: HrSettings
-): { token: string; tokenId: number; version: number; expiresAt: string } {
+): Promise<{ token: string; tokenId: number; version: number; expiresAt: string }> {
   getSecret();
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw qrError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
   const newVersion = Number(emp.qr_token_version || 1) + 1;
-  db.prepare('UPDATE employees SET qr_token_version = ? WHERE id = ? AND property_id = ?').run(newVersion, employeeId, propertyId);
-  db.prepare(
-    `UPDATE qr_tokens SET revoked_at = datetime('now'), revoked_by = ?
-     WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL AND expires_at > datetime('now')`
-  ).run(issuedBy, propertyId, employeeId);
+  await db.prepare('UPDATE employees SET qr_token_version = ? WHERE id = ? AND property_id = ?').run(newVersion, employeeId, propertyId);
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE qr_tokens SET revoked_at = ?, revoked_by = ?
+     WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL AND expires_at > ?`
+    )
+    .run(now, issuedBy, propertyId, employeeId, now);
   const expires = new Date(Date.now() + settings.qrTokenDays * 86400000);
   const expiresAt = expires.toISOString();
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO qr_tokens (property_id, employee_id, token_version, issued_by, expires_at)
        VALUES (?, ?, ?, ?, ?)`
@@ -108,17 +112,18 @@ export function issueQrToken(
 }
 
 /** Revoke the employee's active token(s) without issuing a new one. Caller owns the transaction. */
-export function revokeQrToken(db: DatabaseSync, propertyId: number, employeeId: number, revokedBy: number): { revoked: number } {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
-  const upd = db
+export async function revokeQrToken(db: Db, propertyId: number, employeeId: number, revokedBy: number): Promise<{ revoked: number }> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const now = new Date().toISOString();
+  const upd = await db
     .prepare(
-      `UPDATE qr_tokens SET revoked_at = datetime('now'), revoked_by = ?
+      `UPDATE qr_tokens SET revoked_at = ?, revoked_by = ?
        WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL`
     )
-    .run(revokedBy, propertyId, employeeId);
+    .run(now, revokedBy, propertyId, employeeId);
   // Bump the version too, so any already-printed token fails the
   // version check even if its row were somehow still readable.
-  db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
+  await db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
   void emp;
   return { revoked: Number(upd.changes) };
 }
@@ -128,16 +133,16 @@ export function revokeQrToken(db: DatabaseSync, propertyId: number, employeeId: 
  * 401 INVALID_QR — no detail leaks to the scanner UI. A terminated /
  * suspended employee is the one distinct case (409, nothing written).
  */
-export function verifyQrToken(
-  db: DatabaseSync,
+export async function verifyQrToken(
+  db: Db,
   propertyId: number,
   token: string
-): { employeeId: number; tokenId: number; version: number } {
+): Promise<{ employeeId: number; tokenId: number; version: number }> {
   const payload = parseQrToken(token);
   if (Date.parse(payload.exp) <= Date.now()) {
     throw qrError('INVALID_QR', 'رمز غير صالح — أعد إصداره من بطاقة الموظف', 401);
   }
-  const emp = db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(payload.eid, propertyId) as
+  const emp = (await db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(payload.eid, propertyId)) as
     | { id: number; qr_token_version: number; employment_status: string; is_active: number }
     | undefined;
   if (!emp) throw qrError('INVALID_QR', 'رمز غير صالح — أعد إصداره من بطاقة الموظف', 401);
@@ -147,35 +152,38 @@ export function verifyQrToken(
   if (Number(emp.qr_token_version) !== Number(payload.ver)) {
     throw qrError('INVALID_QR', 'رمز غير صالح — أعد إصداره من بطاقة الموظف', 401);
   }
-  const row = db
+  const now = new Date().toISOString();
+  const row = (await db
     .prepare(
       `SELECT id FROM qr_tokens
-       WHERE property_id = ? AND employee_id = ? AND token_version = ? AND revoked_at IS NULL AND expires_at > datetime('now')
+       WHERE property_id = ? AND employee_id = ? AND token_version = ? AND revoked_at IS NULL AND expires_at > ?
        ORDER BY id DESC LIMIT 1`
     )
-    .get(propertyId, payload.eid, payload.ver) as { id: number } | undefined;
+    .get(propertyId, payload.eid, payload.ver, now)) as { id: number } | undefined;
   if (!row) throw qrError('INVALID_QR', 'رمز غير صالح — أعد إصداره من بطاقة الموظف', 401);
   return { employeeId: payload.eid, tokenId: row.id, version: payload.ver };
 }
 
-export function markTokenUsed(db: DatabaseSync, tokenId: number): void {
-  db.prepare(`UPDATE qr_tokens SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`).run(tokenId);
+export async function markTokenUsed(db: Db, tokenId: number): Promise<void> {
+  const now = new Date().toISOString();
+  await db.prepare(`UPDATE qr_tokens SET last_used_at = ?, use_count = use_count + 1 WHERE id = ?`).run(now, tokenId);
 }
 
 /** Active token row for the printable card (no token string is stored — it is rebuilt from the row). */
-export function getActiveQrToken(
-  db: DatabaseSync,
+export async function getActiveQrToken(
+  db: Db,
   propertyId: number,
   employeeId: number
-): { id: number; tokenVersion: number; issuedAt: string; expiresAt: string; token: string } | null {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
-  const row = db
+): Promise<{ id: number; tokenVersion: number; issuedAt: string; expiresAt: string; token: string } | null> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const now = new Date().toISOString();
+  const row = (await db
     .prepare(
       `SELECT * FROM qr_tokens
-       WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL AND expires_at > datetime('now')
+       WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL AND expires_at > ?
        ORDER BY id DESC LIMIT 1`
     )
-    .get(propertyId, employeeId) as
+    .get(propertyId, employeeId, now)) as
     | { id: number; token_version: number; issued_at: string; expires_at: string }
     | undefined;
   if (!row) return null;
@@ -189,9 +197,9 @@ export function getActiveQrToken(
   };
 }
 
-export function qrCardPayload(db: DatabaseSync, propertyId: number, employeeId: number) {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
-  const active = getActiveQrToken(db, propertyId, employeeId);
+export async function qrCardPayload(db: Db, propertyId: number, employeeId: number) {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const active = await getActiveQrToken(db, propertyId, employeeId);
   return {
     employee: {
       id: emp.id,

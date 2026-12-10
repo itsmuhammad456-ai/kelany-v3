@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { emitNotification, type NotificationType } from './notificationService.ts';
 import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postDraftJournalEntry, postJournalEntry } from './accountingService.ts';
@@ -39,11 +39,11 @@ export class ApprovalError extends Error {
   }
 }
 
-export function getApprovalRule(db: DatabaseSync, propertyId: number, operationType: string, amount: number) {
-  const rule = db
+export async function getApprovalRule(db: Db, propertyId: number, operationType: string, amount: number) {
+  const rule = await db
     .prepare(
       `SELECT * FROM approval_rules
-       WHERE property_id = ? AND operation_type = ? AND is_active = 1
+       WHERE property_id = ? AND operation_type = ? AND is_active = true
          AND min_amount <= ? AND (max_amount IS NULL OR max_amount >= ?)
        ORDER BY min_amount DESC LIMIT 1`
     )
@@ -68,8 +68,8 @@ export function getApprovalRule(db: DatabaseSync, propertyId: number, operationT
   );
 }
 
-export function createApprovalRequest(
-  db: DatabaseSync,
+export async function createApprovalRequest(
+  db: Db,
   params: {
     propertyId: number;
     operationType: string;
@@ -88,10 +88,10 @@ export function createApprovalRequest(
     requestedBy: number;
   }
 ) {
-  const rule = getApprovalRule(db, params.propertyId, params.operationType, params.amount);
-  const reqNum = nextSequenceNumber(db, 'approval_requests', 'request_number', 'APR', params.propertyId);
+  const rule = await getApprovalRule(db, params.propertyId, params.operationType, params.amount);
+  const reqNum = await nextSequenceNumber(db, 'approval_requests', 'request_number', 'APR', params.propertyId);
 
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO approval_requests (
         property_id, request_number, operation_type, entity_type, entity_id,
@@ -144,7 +144,7 @@ export function createApprovalRequest(
                 : params.operationType === 'PARTNER_WITHDRAWAL'
                   ? 'PARTNER_WITHDRAWAL_AWAITING_APPROVAL'
                   : 'APPROVAL_PENDING';
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId: params.propertyId,
     type: pendingType,
     audience: { roleCode: rule.approver_role_code },
@@ -163,8 +163,8 @@ export function createApprovalRequest(
   return { id: approvalId, requestNumber: reqNum, requiredLevels: rule.required_levels };
 }
 
-export function decideApprovalRequest(
-  db: DatabaseSync,
+export async function decideApprovalRequest(
+  db: Db,
   params: {
     propertyId: number;
     approvalId: number;
@@ -173,7 +173,7 @@ export function decideApprovalRequest(
     user: AuthUser;
   }
 ) {
-  const reqRow = db
+  const reqRow = await db
     .prepare('SELECT * FROM approval_requests WHERE id = ? AND property_id = ?')
     .get(params.approvalId, params.propertyId) as
     | {
@@ -218,11 +218,11 @@ export function decideApprovalRequest(
   }
 
   // Enforce Separation of Duties (SoD)
-  const prop = db
+  const prop = await db
     .prepare('SELECT enable_separation_of_duties, require_gateway_settlement_for_card FROM properties WHERE id = ?')
     .get(params.propertyId) as { enable_separation_of_duties: number; require_gateway_settlement_for_card: number };
 
-  const rule = getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
+  const rule = await getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
 
   // SYSTEM_ADMIN SoD override (owner decision 2026-12-03): the System Admin
   // holds every permission and may decide any pending request, including
@@ -268,18 +268,18 @@ export function decideApprovalRequest(
     const decisionReason = selfDecisionBySystemAdmin
       ? `${rejectReason} [SELF_REJECTION_BY_SYSTEM_ADMIN]`
       : rejectReason;
-    db.prepare(
+    await db.prepare(
       `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
        VALUES (?, ?, 'REJECTED', ?, ?)`
     ).run(reqRow.id, reqRow.current_level, decisionReason, params.user.id);
 
-    db.prepare(
+    await db.prepare(
       `UPDATE approval_requests
-       SET status = 'REJECTED', final_decision_by = ?, final_decision_at = datetime('now'), rejection_reason = ?
+       SET status = 'REJECTED', final_decision_by = ?, final_decision_at = ?, rejection_reason = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
-    ).run(params.user.id, rejectReason, reqRow.id);
+    ).run(params.user.id, new Date().toISOString(), rejectReason, reqRow.id);
 
-    handleRejectionSideEffects(db, reqRow, params.user, rejectReason);
+    await handleRejectionSideEffects(db, reqRow, params.user, rejectReason);
 
     // Arabic audit on the payment itself, so the rejection shows in the
     // booking's audit view (the APPROVAL_REQUEST row above does not).
@@ -289,12 +289,12 @@ export function decideApprovalRequest(
       const payload = JSON.parse(reqRow.payload_json || '{}') as Record<string, unknown>;
       const bkId = Number(payload.bookingId || reqRow.booking_id || NaN);
       const bk = Number.isFinite(bkId)
-        ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+        ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
             | { booking_number: string }
             | undefined)
         : undefined;
       if (Number.isFinite(bkId) && bk) {
-        writeArabicAuditLog(db, {
+        await writeArabicAuditLog(db, {
           propertyId: params.propertyId,
           userId: params.user.id,
           username: params.user.username,
@@ -309,15 +309,15 @@ export function decideApprovalRequest(
         });
       }
     } else if (reqRow.entity_type === 'PAYMENT') {
-      const pay = db
+      const pay = await db
         .prepare('SELECT payment_number FROM payments WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { payment_number: string } | undefined;
       const bk = reqRow.booking_id
-        ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
+        ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
             | { booking_number: string }
             | undefined)
         : undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -330,10 +330,10 @@ export function decideApprovalRequest(
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
     } else if (reqRow.entity_type === 'EXPENSE') {
-      const exp = db
+      const exp = await db
         .prepare('SELECT voucher_number FROM expenses WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { voucher_number: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -348,10 +348,10 @@ export function decideApprovalRequest(
     } else if (reqRow.entity_type === 'MANUAL_JOURNAL') {
       // G4: a rejected draft stays DRAFT — it never posted, so there
       // is nothing to reverse; the rejection itself is the audit trail.
-      const je = db
+      const je = await db
         .prepare('SELECT entry_number FROM journal_entries WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { entry_number: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -364,10 +364,10 @@ export function decideApprovalRequest(
         after: { status: 'DRAFT', amount: reqRow.amount }
       });
     } else if (reqRow.entity_type === 'EMPLOYEE_ADVANCE') {
-      const adv = db
+      const adv = await db
         .prepare('SELECT voucher_number FROM employee_advances WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { voucher_number: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -380,10 +380,10 @@ export function decideApprovalRequest(
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
     } else if (reqRow.entity_type === 'PAYROLL_RUN') {
-      const run = db
+      const run = await db
         .prepare('SELECT voucher_number, period_month FROM payroll_runs WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { voucher_number: string; period_month: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -396,7 +396,7 @@ export function decideApprovalRequest(
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
     } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -411,7 +411,7 @@ export function decideApprovalRequest(
     } else if (reqRow.entity_type === 'GUEST_CREDIT') {
       // Guest credit (migration 041): the reservation releases — the
       // spend/refund never posted, so the credit is free again.
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -424,10 +424,10 @@ export function decideApprovalRequest(
         after: { status: 'REJECTED', amount: reqRow.amount, operationType: reqRow.operation_type }
       });
     } else if (reqRow.entity_type === 'PROFIT_DISTRIBUTION') {
-      const dist = db
+      const dist = await db
         .prepare('SELECT distribution_number FROM profit_distributions WHERE id = ?')
         .get(Number(reqRow.entity_id)) as { distribution_number: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -440,13 +440,13 @@ export function decideApprovalRequest(
         after: { status: 'REJECTED', amount: reqRow.amount }
       });
     } else if (reqRow.entity_type === 'PARTNER_WITHDRAWAL') {
-      const w = db
+      const w = await db
         .prepare(
           `SELECT w.withdrawal_number, p.name_ar AS partner_name FROM partner_withdrawals w
            JOIN partners p ON p.id = w.partner_id WHERE w.id = ?`
         )
         .get(Number(reqRow.entity_id)) as { withdrawal_number: string; partner_name: string } | undefined;
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -460,7 +460,7 @@ export function decideApprovalRequest(
       });
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -472,7 +472,7 @@ export function decideApprovalRequest(
     });
 
     if (selfDecisionBySystemAdmin) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -484,7 +484,7 @@ export function decideApprovalRequest(
       });
     }
 
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId: params.propertyId,
       type: 'APPROVAL_DECIDED',
       severity: 'error',
@@ -510,13 +510,13 @@ export function decideApprovalRequest(
   const approveReason = selfDecisionBySystemAdmin
     ? `${params.reason || 'Approved'} [SELF_APPROVAL_BY_SYSTEM_ADMIN]`
     : params.reason || 'Approved';
-  db.prepare(
+  await db.prepare(
     `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
      VALUES (?, ?, 'APPROVED', ?, ?)`
   ).run(reqRow.id, reqRow.current_level, approveReason, params.user.id);
 
   if (selfDecisionBySystemAdmin) {
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -530,10 +530,10 @@ export function decideApprovalRequest(
 
   if (reqRow.current_level < reqRow.required_levels) {
     const nextLevel = reqRow.current_level + 1;
-    db.prepare('UPDATE approval_requests SET current_level = ? WHERE id = ?').run(nextLevel, reqRow.id);
+    await db.prepare('UPDATE approval_requests SET current_level = ? WHERE id = ?').run(nextLevel, reqRow.id);
 
     const nextRole = rule.second_approver_role_code || 'ACCOUNTING_MANAGER';
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId: params.propertyId,
       type: 'APPROVAL_PENDING',
       audience: { roleCode: nextRole },
@@ -554,19 +554,19 @@ export function decideApprovalRequest(
 
   // Final approval: atomically mark approved & execute ONCE
   const payload = JSON.parse(reqRow.payload_json || '{}');
-  const executionResult = executeApprovedOperation(db, reqRow, payload, params.user, prop.require_gateway_settlement_for_card === 1);
+  const executionResult = await executeApprovedOperation(db, reqRow, payload, params.user, Boolean(prop.require_gateway_settlement_for_card));
 
-  const upd = db.prepare(
+  const upd = await db.prepare(
     `UPDATE approval_requests
-     SET status = 'APPROVED', final_decision_by = ?, final_decision_at = datetime('now'), executed_at = datetime('now')
+     SET status = 'APPROVED', final_decision_by = ?, final_decision_at = ?, executed_at = ?
      WHERE id = ? AND status = 'PENDING_APPROVAL' AND executed_at IS NULL`
-  ).run(params.user.id, reqRow.id);
+  ).run(params.user.id, new Date().toISOString(), new Date().toISOString(), reqRow.id);
 
   if (upd.changes !== 1) {
     throw new ApprovalError('CONCURRENT_APPROVAL', 'Approval state changed concurrently', 409);
   }
 
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId: params.propertyId,
     userId: params.user.id,
     username: params.user.username,
@@ -580,16 +580,16 @@ export function decideApprovalRequest(
   // Arabic audit on the affected record itself, so the decision shows in
   // the booking's audit view (the APPROVAL_REQUEST row above does not).
   if (reqRow.entity_type === 'PAYMENT') {
-    const pay = db
+    const pay = await db
       .prepare('SELECT payment_number FROM payments WHERE id = ?')
       .get(Number(reqRow.entity_id)) as { payment_number: string } | undefined;
     const bk = reqRow.booking_id
-      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
+      ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(reqRow.booking_id) as
           | { booking_number: string }
           | undefined)
       : undefined;
     const exec = executionResult as { receiptNumber?: string };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -614,12 +614,12 @@ export function decideApprovalRequest(
     };
     const bkId = exec.bookingId || reqRow.booking_id;
     const bk = bkId
-      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+      ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
           | { booking_number: string }
           | undefined)
       : undefined;
     if (bkId && bk) {
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -637,12 +637,12 @@ export function decideApprovalRequest(
     const exec = executionResult as { bookingId?: number; discountAmount?: number };
     const bkId = exec.bookingId || reqRow.booking_id;
     const bk = bkId
-      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+      ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
           | { booking_number: string }
           | undefined)
       : undefined;
     if (bkId && bk) {
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -658,7 +658,7 @@ export function decideApprovalRequest(
   } else if (reqRow.operation_type === 'FB_ORDER_DISCOUNT') {
     const exec = executionResult as { orderId?: number; orderNumber?: string; totalAmount?: number; discountAmount?: number };
     if (exec.orderId) {
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -678,12 +678,12 @@ export function decideApprovalRequest(
     const exec = executionResult as { bookingId?: number; policyFee?: number; requestedFee?: number; waivedAmount?: number };
     const bkId = exec.bookingId || reqRow.booking_id;
     const bk = bkId
-      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
+      ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(bkId) as
           | { booking_number: string }
           | undefined)
       : undefined;
     if (bkId && bk) {
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: params.propertyId,
         userId: params.user.id,
         username: params.user.username,
@@ -698,7 +698,7 @@ export function decideApprovalRequest(
     }
   } else if (reqRow.operation_type === 'MANUAL_JOURNAL') {
     const exec = executionResult as { journalEntryId?: number; entryNumber?: string };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -712,7 +712,7 @@ export function decideApprovalRequest(
     });
   } else if (reqRow.operation_type === 'SALARY_ADVANCE') {
     const exec = executionResult as { advanceId?: number; voucherNumber?: string };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -726,7 +726,7 @@ export function decideApprovalRequest(
     });
   } else if (reqRow.operation_type === 'PAYROLL_RUN') {
     const exec = executionResult as { journalEntryId?: number | null; journalNumber?: string | null };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -739,7 +739,7 @@ export function decideApprovalRequest(
       after: { status: 'APPROVED', amount: reqRow.amount, journalEntryId: exec.journalEntryId }
     });
   } else if (reqRow.operation_type === 'LEAVE_REQUEST') {
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -753,7 +753,7 @@ export function decideApprovalRequest(
     });
   } else if (reqRow.operation_type === 'GUEST_CREDIT_SPEND' || reqRow.operation_type === 'GUEST_CREDIT_REFUND') {
     const exec = executionResult as { journalEntryId?: number; amount?: number };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -770,7 +770,7 @@ export function decideApprovalRequest(
     });
   } else if (reqRow.operation_type === 'PROFIT_DISTRIBUTION') {
     const exec = executionResult as { distributionNumber?: string; journalNumber?: string; totalDistributed?: number };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -784,7 +784,7 @@ export function decideApprovalRequest(
     });
   } else if (reqRow.operation_type === 'PARTNER_WITHDRAWAL') {
     const exec = executionResult as { withdrawalNumber?: string; journalNumber?: string; amount?: number };
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: params.propertyId,
       userId: params.user.id,
       username: params.user.username,
@@ -802,7 +802,7 @@ export function decideApprovalRequest(
   // both amounts, rate and journal number. A second write here would
   // duplicate it in the audit log (caught at integration).
 
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId: params.propertyId,
     type: 'APPROVAL_DECIDED',
     severity: 'success',
@@ -822,24 +822,24 @@ export function decideApprovalRequest(
   return { status: 'APPROVED', executed: true, executionResult };
 }
 
-function handleRejectionSideEffects(
-  db: DatabaseSync,
+async function handleRejectionSideEffects(
+  db: Db,
   reqRow: { property_id: number; entity_type: string; entity_id: string },
   user: AuthUser,
   reason: string
 ) {
   if (reqRow.entity_type === 'PAYMENT') {
-    db.prepare(
+    await db.prepare(
       `UPDATE payments
-       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = datetime('now')
+       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
-    ).run(reason, user.id, Number(reqRow.entity_id));
+    ).run(reason, user.id, new Date().toISOString(), Number(reqRow.entity_id));
   } else if (reqRow.entity_type === 'INVOICE') {
-    db.prepare(
+    await db.prepare(
       `UPDATE invoices SET status = 'ISSUED' WHERE id = ? AND status = 'VOID_PENDING'`
     ).run(Number(reqRow.entity_id));
   } else if (reqRow.entity_type === 'CURRENCY_EXCHANGE') {
-    db.prepare(
+    await db.prepare(
       `UPDATE currency_exchanges
        SET status = 'REJECTED', rejection_reason = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
@@ -847,33 +847,33 @@ function handleRejectionSideEffects(
   } else if (reqRow.entity_type === 'EXPENSE') {
     // Rejection moves NO money and posts NO journal — the expense
     // simply stays recorded as REJECTED with the reason.
-    db.prepare(
+    await db.prepare(
       `UPDATE expenses
-       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, updated_at = datetime('now')
+       SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, updated_at = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
-    ).run(reason, user.id, Number(reqRow.entity_id));
+    ).run(reason, user.id, new Date().toISOString(), Number(reqRow.entity_id));
   } else if (reqRow.entity_type === 'EMPLOYEE_ADVANCE') {
     // HR: a rejected advance stays REJECTED with the reason — no money
     // ever moved (disbursement is a separate step after approval).
-    rejectAdvance(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+    await rejectAdvance(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   } else if (reqRow.entity_type === 'PAYROLL_RUN') {
     // HR: rejection is NOT terminal — the run goes back to REJECTED
     // so it can be corrected, reopened to DRAFT and re-submitted.
-    rejectRun(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+    await rejectRun(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   } else if (reqRow.entity_type === 'GUEST_CREDIT') {
     // Guest credit (migration 041): rejection releases the reservation
     // — the spend/refund never posted, so there is nothing to reverse.
-    markGuestCreditRejected(db, Number(reqRow.entity_id), reason, user.id);
+    await markGuestCreditRejected(db, Number(reqRow.entity_id), reason, user.id);
   } else if (reqRow.entity_type === 'PROFIT_DISTRIBUTION') {
     // Profit distribution (migration 043): no journal exists — the
     // row just stays REJECTED with the reason; it can be re-created.
-    rejectDistribution(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
+    await rejectDistribution(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
   } else if (reqRow.entity_type === 'PARTNER_WITHDRAWAL') {
     // Partner withdrawal (migration 043): rejection releases the
     // reservation (computed balance) — no money ever moved.
-    rejectWithdrawal(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
+    await rejectWithdrawal(db, reqRow.property_id, Number(reqRow.entity_id), reason, user.id);
   } else if (reqRow.entity_type === 'LEAVE_REQUEST') {
-    rejectLeave(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
+    await rejectLeave(db, reqRow.property_id, Number(reqRow.entity_id), reason, user);
   }
 }
 
@@ -884,24 +884,24 @@ function handleRejectionSideEffects(
  * Card payments awaiting gateway settlement convert at settlement,
  * when the money has actually arrived — never before.
  */
-function guestCreditTopUpBase(
-  db: DatabaseSync,
+async function guestCreditTopUpBase(
+  db: Db,
   payment: { direction: string; guest_id: number | null; booking_id: number | null; amount: number },
   payload: Record<string, unknown>,
   isCardNeedingGateway: boolean
-): number {
+): Promise<number> {
   if (payment.direction !== 'INBOUND' || !payment.guest_id) return 0;
   // A direct top-up is credit in full even while the card sits in
   // clearing — the journal credits 2304 at approval, but the top-up
   // row itself stays PENDING (unspendable) until gateway settlement.
   if (payload.creditTopUp === true && !payment.booking_id) return roundMoney(payment.amount);
   if (isCardNeedingGateway) return 0;
-  if (payment.booking_id) return computeNewOverpaymentBase(db, payment.booking_id, payment.amount);
+  if (payment.booking_id) return await computeNewOverpaymentBase(db, payment.booking_id, payment.amount);
   return 0;
 }
 
-function executeApprovedOperation(
-  db: DatabaseSync,
+async function executeApprovedOperation(
+  db: Db,
   reqRow: {
     id: number;
     property_id: number;
@@ -932,7 +932,7 @@ function executeApprovedOperation(
   // was already enforced in decideApprovalRequest above.
   if (reqRow.operation_type === 'MANUAL_JOURNAL') {
     const journalId = Number(reqRow.entity_id);
-    const posted = postDraftJournalEntry(db, propertyId, journalId, approver.id, approver.username);
+    const posted = await postDraftJournalEntry(db, propertyId, journalId, approver.id, approver.username);
     return { journalEntryId: posted.id, entryNumber: posted.entryNumber, totalDebit: posted.totalDebit };
   }
 
@@ -943,14 +943,14 @@ function executeApprovedOperation(
   // expenseService so the direct-post path and this approval path
   // execute exactly the same code.
   if (reqRow.operation_type === 'EXPENSE_PAYMENT' && reqRow.entity_type === 'EXPENSE') {
-    const expense = getExpenseOrThrow(db, propertyId, Number(reqRow.entity_id));
-    const exec = executeExpensePosting(db, propertyId, expense, approver);
+    const expense = await getExpenseOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = await executeExpensePosting(db, propertyId, expense, approver);
     return { expenseId: expense.id, voucherNumber: expense.voucher_number, journalEntryId: exec.journalEntryId };
   }
 
   if (reqRow.operation_type === 'PAYMENT_RECEIPT' || reqRow.operation_type === 'REFUND' || reqRow.operation_type === 'EXPENSE_PAYMENT') {
     const paymentId = Number(reqRow.entity_id);
-    const payment = db
+    const payment = await db
       .prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?')
       .get(paymentId, propertyId) as
       | {
@@ -985,7 +985,7 @@ function executeApprovedOperation(
     // flight) must still refuse here instead of posting money against
     // a voided order.
     if ((payment as unknown as { pos_order_id?: number | null }).pos_order_id) {
-      const linkedOrder = db
+      const linkedOrder = await db
         .prepare(`SELECT payment_status, order_number FROM pos_orders WHERE id = ? AND property_id = ?`)
         .get((payment as unknown as { pos_order_id: number }).pos_order_id, propertyId) as
         | { payment_status: string; order_number: string }
@@ -999,7 +999,7 @@ function executeApprovedOperation(
       }
     }
 
-    const cashBox = db
+    const cashBox = await db
       .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
       .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string; currency: string };
     if (!cashBox) {
@@ -1010,22 +1010,22 @@ function executeApprovedOperation(
     // from it). Settlement moves the container's balance and posts the
     // journal on the container's own GL account.
     const container = payment.container_id
-      ? getContainerOrThrow(db, propertyId, payment.container_id)
+      ? await getContainerOrThrow(db, propertyId, payment.container_id)
       : null;
     const cashAccountId = container ? container.account_id : cashBox.account_id;
 
     const isCardNeedingGateway = payment.payment_method === 'CARD' && requireGatewayForCard && payment.direction === 'INBOUND';
-    const receiptNumber = nextSequenceNumber(db, 'payments', 'receipt_number', 'RCP', propertyId);
+    const receiptNumber = await nextSequenceNumber(db, 'payments', 'receipt_number', 'RCP', propertyId);
 
     // Determine target cash/clearing account & ledger accounts
     let debitAccId: number;
     let creditAccId: number;
-    const guestArId = getAccountIdByRole(db, propertyId, 'GUEST_AR');
+    const guestArId = await getAccountIdByRole(db, propertyId, 'GUEST_AR');
 
     if (payment.direction === 'INBOUND') {
       if (isCardNeedingGateway) {
         // Card payment approved by manager, held in Card Clearing until gateway settles!
-        debitAccId = getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
+        debitAccId = await getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
       } else {
         debitAccId = cashAccountId;
       }
@@ -1035,7 +1035,7 @@ function executeApprovedOperation(
       creditAccId = cashAccountId;
     } else {
       // OUTBOUND expense
-      debitAccId = Number(payload.expenseAccountId || getAccountIdByRole(db, propertyId, 'EXP_MAINTENANCE'));
+      debitAccId = Number(payload.expenseAccountId || await getAccountIdByRole(db, propertyId, 'EXP_MAINTENANCE'));
       creditAccId = cashAccountId;
     }
 
@@ -1045,7 +1045,7 @@ function executeApprovedOperation(
     // booking, creditTopUp flag) is credit in full. A card payment
     // still awaiting gateway settlement converts only at settlement,
     // when the money has actually arrived.
-    const creditTopUpBase = guestCreditTopUpBase(db, payment, payload, isCardNeedingGateway);
+    const creditTopUpBase = await guestCreditTopUpBase(db, payment, payload, isCardNeedingGateway);
     const creditSideLines: Array<{
       accountId: number;
       debit: number;
@@ -1069,7 +1069,7 @@ function executeApprovedOperation(
                 ]
               : []),
             {
-              accountId: getAccountIdByRole(db, propertyId, 'GUEST_CREDIT'),
+              accountId: await getAccountIdByRole(db, propertyId, 'GUEST_CREDIT'),
               debit: 0,
               credit: creditTopUpBase,
               description: `رصيد ائتماني للضيف — ${receiptNumber}`,
@@ -1088,7 +1088,7 @@ function executeApprovedOperation(
             }
           ];
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: today,
       sourceModule: 'PAYMENTS',
@@ -1124,14 +1124,14 @@ function executeApprovedOperation(
         // foreign-currency container). applyContainerDelta also moves
         // the primary box for mirror containers, so legacy box totals
         // stay in sync.
-        const containerAmount = containerAmountForPayment(db, propertyId, container, payment);
+        const containerAmount = await containerAmountForPayment(db, propertyId, container, payment);
         const signed = payment.direction === 'INBOUND' ? containerAmount : -containerAmount;
         // Migration 023: settle into the portion of the box the payment
         // was RECORDED against (payments.cash_box_id — FD for bookings,
         // FB for buffet). Without boxId the delta lands in the
         // container's PRIMARY portion (CB-FB for the shared cash pot),
         // so an FD booking payment settled into the buffet drawer.
-        applyContainerDelta(db, propertyId, container, signed, {
+        await applyContainerDelta(db, propertyId, container, signed, {
           txType: payment.direction === 'INBOUND' ? 'DEPOSIT' : 'WITHDRAWAL',
           boxTxType: payment.direction === 'INBOUND' ? 'RECEIPT' : 'PAYMENT',
           description: `${receiptNumber} - ${payment.payment_number}`,
@@ -1142,7 +1142,7 @@ function executeApprovedOperation(
           referenceId: String(payment.id)
         });
       } else {
-        const baseCurrency = getBaseCurrency(db, propertyId);
+        const baseCurrency = await getBaseCurrency(db, propertyId);
         const boxCurrency = String(cashBox.currency || baseCurrency).toUpperCase();
         let boxAmount: number;
         if (boxCurrency === baseCurrency.toUpperCase()) {
@@ -1161,8 +1161,8 @@ function executeApprovedOperation(
         if (newBalance < 0) {
           throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${cashBox.name_ar}`, 409);
         }
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, cashBox.id);
-        db.prepare(
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, cashBox.id);
+        await db.prepare(
           `INSERT INTO cash_box_transactions (
             property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
             payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
@@ -1185,12 +1185,12 @@ function executeApprovedOperation(
     }
 
     const gatewayStatus = isCardNeedingGateway ? 'PENDING_GATEWAY' : 'NOT_APPLICABLE';
-    db.prepare(
+    await db.prepare(
       `UPDATE payments
        SET status = 'APPROVED', gateway_status = ?, receipt_number = ?, journal_entry_id = ?,
-           approved_by = ?, approved_at = datetime('now')
+           approved_by = ?, approved_at = ?
        WHERE id = ?`
-    ).run(gatewayStatus, receiptNumber, je.id, approver.id, payment.id);
+    ).run(gatewayStatus, receiptNumber, je.id, approver.id, new Date().toISOString(), payment.id);
 
     // Guest credit (migration 041): the overpayment / top-up part of
     // this payment becomes the guest's credit balance (2304) — the
@@ -1203,14 +1203,14 @@ function executeApprovedOperation(
     if (creditTopUpBase > 0 && payment.guest_id) {
       if (payload.creditTopUp === true && !payment.booking_id) {
         if (!isCardNeedingGateway) {
-          const flipped = approvePendingTopUpForPayment(db, propertyId, payment.id, je.id, approver.id);
+          const flipped = await approvePendingTopUpForPayment(db, propertyId, payment.id, je.id, approver.id);
           if (!flipped) {
-            recordTopUpFromPayment(db, {
+            await recordTopUpFromPayment(db, {
               propertyId,
               guestId: payment.guest_id,
               bookingId: payment.booking_id,
               amount: creditTopUpBase,
-              currency: getBaseCurrency(db, propertyId),
+              currency: await getBaseCurrency(db, propertyId),
               paymentId: payment.id,
               journalEntryId: je.id,
               recordedBy: payment.recorded_by ?? reqRow.requested_by,
@@ -1220,12 +1220,12 @@ function executeApprovedOperation(
           }
         }
       } else {
-        recordTopUpFromPayment(db, {
+        await recordTopUpFromPayment(db, {
           propertyId,
           guestId: payment.guest_id,
           bookingId: payment.booking_id,
           amount: creditTopUpBase,
-          currency: getBaseCurrency(db, propertyId),
+          currency: await getBaseCurrency(db, propertyId),
           paymentId: payment.id,
           journalEntryId: je.id,
           recordedBy: payment.recorded_by ?? reqRow.requested_by,
@@ -1242,7 +1242,7 @@ function executeApprovedOperation(
     // would show ~290,000 paid from one EGP-denominated payment).
     // Refunds reduce the paid amount (never below 0).
     if (payment.invoice_id && !isCardNeedingGateway && (payment.direction === 'INBOUND' || payment.direction === 'REFUND')) {
-      const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
+      const inv = await db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
         | { id: number; total_amount: number; paid_amount: number }
         | undefined;
       if (inv) {
@@ -1250,7 +1250,7 @@ function executeApprovedOperation(
         const delta = payment.direction === 'INBOUND' ? paidInBooking : -paidInBooking;
         const newPaid = roundMoney(Math.max(0, inv.paid_amount + delta));
         const newStatus = newPaid >= inv.total_amount ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
-        db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
+        await db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
       }
     }
 
@@ -1261,7 +1261,7 @@ function executeApprovedOperation(
     // payment is APPROVED. Card payments awaiting gateway settlement
     // do not count yet; they archive on gateway settlement instead.
     if (payment.booking_id && payment.direction === 'INBOUND' && !isCardNeedingGateway) {
-      autoArchiveFbCard(db, propertyId, payment.booking_id, approver);
+      await autoArchiveFbCard(db, propertyId, payment.booking_id, approver);
     }
 
     broadcastEvent(propertyId, 'PAYMENT_APPROVED', { paymentId: payment.id, bookingId: payment.booking_id });
@@ -1272,14 +1272,14 @@ function executeApprovedOperation(
   // decision (SoD + manager role) was already enforced above by
   // decideApprovalRequest; these executors post the journals.
   if (reqRow.operation_type === 'GUEST_CREDIT_SPEND') {
-    const tx = getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
-    const exec = executeSpendApproval(db, propertyId, tx, approver);
+    const tx = await getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = await executeSpendApproval(db, propertyId, tx, approver);
     return { transactionId: exec.transactionId, journalEntryId: exec.journalEntryId, guestId: tx.guest_id, amount: tx.amount };
   }
 
   if (reqRow.operation_type === 'GUEST_CREDIT_REFUND') {
-    const tx = getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
-    const exec = executeRefundApproval(db, propertyId, tx, approver);
+    const tx = await getGuestCreditTxOrThrow(db, propertyId, Number(reqRow.entity_id));
+    const exec = await executeRefundApproval(db, propertyId, tx, approver);
     return { transactionId: exec.transactionId, journalEntryId: exec.journalEntryId, guestId: tx.guest_id, amount: tx.amount };
   }
 
@@ -1288,7 +1288,7 @@ function executeApprovedOperation(
   // caps fresh, then posts Dr 3102 / Cr 2305 in the same transaction
   // as the request's APPROVED flip (payroll pattern).
   if (reqRow.operation_type === 'PROFIT_DISTRIBUTION') {
-    const exec = executeProfitDistributionApproval(db, {
+    const exec = await executeProfitDistributionApproval(db, {
       propertyId,
       distributionId: Number(reqRow.entity_id),
       approver,
@@ -1298,7 +1298,7 @@ function executeApprovedOperation(
   }
 
   if (reqRow.operation_type === 'PARTNER_WITHDRAWAL') {
-    const exec = executePartnerWithdrawalApproval(db, {
+    const exec = await executePartnerWithdrawalApproval(db, {
       propertyId,
       withdrawalId: Number(reqRow.entity_id),
       approver,
@@ -1312,9 +1312,9 @@ function executeApprovedOperation(
     const stayId = payload.stayId ? Number(payload.stayId) : null;
     const discountAmount = roundMoney(reqRow.amount);
 
-    const discAccId = getAccountIdByRole(db, propertyId, 'EXP_DISCOUNT');
-    const guestArId = getAccountIdByRole(db, propertyId, 'GUEST_AR');
-    const je = postJournalEntry(db, {
+    const discAccId = await getAccountIdByRole(db, propertyId, 'EXP_DISCOUNT');
+    const guestArId = await getAccountIdByRole(db, propertyId, 'GUEST_AR');
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: today,
       sourceModule: 'APPROVALS',
@@ -1324,12 +1324,12 @@ function executeApprovedOperation(
       createdBy: reqRow.requested_by,
       approvedBy: approver.id,
       lines: [
-        { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
+        { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason, costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
         { accountId: guestArId, debit: 0, credit: discountAmount, description: `Booking #${bookingId}`, partyType: 'GUEST', partyId: reqRow.guest_id }
       ]
     });
 
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -1361,7 +1361,7 @@ function executeApprovedOperation(
     // never touched. A throw here leaves the request PENDING (the
     // APPROVED status update below never runs).
     const stayId = Number(payload.stayId || reqRow.entity_id);
-    const exec = applyApprovedRateChange(db, {
+    const exec = await applyApprovedRateChange(db, {
       propertyId,
       stayId,
       newRate: Number(payload.requestedNightlyRate),
@@ -1396,7 +1396,7 @@ function executeApprovedOperation(
     // after the manager approved it. The receptionist's cancel request
     // never cancelled the stay — it created this request instead.
     const stayId = Number(payload.stayId || reqRow.entity_id);
-    const result = cancelStay(
+    const result = await cancelStay(
       db,
       propertyId,
       stayId,
@@ -1418,20 +1418,20 @@ function executeApprovedOperation(
 
   if (reqRow.operation_type === 'INVOICE_VOID') {
     const invoiceId = Number(reqRow.entity_id);
-    db.prepare("UPDATE invoices SET status = 'VOIDED' WHERE id = ? AND property_id = ?").run(invoiceId, propertyId);
+    await db.prepare("UPDATE invoices SET status = 'VOIDED' WHERE id = ? AND property_id = ?").run(invoiceId, propertyId);
     return { invoiceId, voided: true };
   }
 
   if (reqRow.operation_type === 'CASH_ADJUSTMENT') {
     const cashBoxId = Number(reqRow.cash_box_id);
     const direction = String(payload.direction || 'DECREASE');
-    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ?').get(cashBoxId) as { id: number; current_balance: number; account_id: number };
+    const cb = await db.prepare('SELECT * FROM cash_boxes WHERE id = ?').get(cashBoxId) as { id: number; current_balance: number; account_id: number };
     const signed = direction === 'INCREASE' ? reqRow.amount : -reqRow.amount;
     const newBal = roundMoney(cb.current_balance + signed);
     if (newBal < 0) throw new AccountingError('INSUFFICIENT_CASH', 'Cash box cannot go negative');
 
-    const varAcc = getAccountIdByRole(db, propertyId, 'EXP_WASTE');
-    const je = postJournalEntry(db, {
+    const varAcc = await getAccountIdByRole(db, propertyId, 'EXP_WASTE');
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: today,
       sourceModule: 'CASH',
@@ -1452,8 +1452,8 @@ function executeApprovedOperation(
             ]
     });
 
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBoxId);
-    db.prepare(
+    await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBoxId);
+    await db.prepare(
       `INSERT INTO cash_box_transactions (
         property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
         payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
@@ -1465,21 +1465,21 @@ function executeApprovedOperation(
 
   if (reqRow.operation_type === 'CURRENCY_EXCHANGE') {
     const exchangeId = Number(payload.exchangeId || reqRow.entity_id);
-    const exchange = getExchangeOrThrow(db, propertyId, exchangeId);
+    const exchange = await getExchangeOrThrow(db, propertyId, exchangeId);
     if (exchange.status !== 'PENDING_APPROVAL') {
       throw new ApprovalError('INVALID_EXCHANGE_STATE', 'عملية الصرافة ليست في حالة انتظار الاعتماد', 409);
     }
 
-    const exec = executeExchangeTransfer(db, propertyId, exchange, approver);
+    const exec = await executeExchangeTransfer(db, propertyId, exchange, approver);
 
-    db.prepare(
+    await db.prepare(
       `UPDATE currency_exchanges
        SET status = 'APPROVED', voucher_number = ?, journal_entry_id = ?,
-           approved_by = ?, approved_at = datetime('now'), executed_at = datetime('now')
+           approved_by = ?, approved_at = ?, executed_at = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`
-    ).run(exchange.exchange_number, exec.journalEntryId, approver.id, exchange.id);
+    ).run(exchange.exchange_number, exec.journalEntryId, approver.id, new Date().toISOString(), new Date().toISOString(), exchange.id);
 
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId,
       userId: approver.id,
       username: approver.username,
@@ -1513,7 +1513,7 @@ function executeApprovedOperation(
   // posting a stale order.
   if (reqRow.operation_type === 'FB_ORDER_DISCOUNT') {
     const draft = (payload.draft || {}) as Record<string, unknown>;
-    const result = createFbOrder(db, propertyId, approver, draft);
+    const result = await createFbOrder(db, propertyId, approver, draft);
     return {
       orderId: result.body.orderId,
       orderNumber: result.body.orderNumber,
@@ -1527,17 +1527,17 @@ function executeApprovedOperation(
   // executor is the ONLY place the state change / journal happens,
   // and decideApprovalRequest already enforced SoD + role).
   if (reqRow.operation_type === 'SALARY_ADVANCE') {
-    const exec = executeAdvanceApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    const exec = await executeAdvanceApproval(db, propertyId, Number(reqRow.entity_id), approver);
     return { advanceId: exec.advanceId, voucherNumber: exec.voucherNumber };
   }
 
   if (reqRow.operation_type === 'PAYROLL_RUN') {
-    const exec = executePayrollRunApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    const exec = await executePayrollRunApproval(db, propertyId, Number(reqRow.entity_id), approver);
     return { runId: Number(reqRow.entity_id), journalEntryId: exec.journalEntryId, journalNumber: exec.journalNumber };
   }
 
   if (reqRow.operation_type === 'LEAVE_REQUEST') {
-    const exec = executeLeaveApproval(db, propertyId, Number(reqRow.entity_id), approver);
+    const exec = await executeLeaveApproval(db, propertyId, Number(reqRow.entity_id), approver);
     return { leaveId: exec.leaveId };
   }
 

@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
@@ -145,8 +145,8 @@ interface StayBrief {
 }
 
 /** The guest's active stay (CHECKED_IN first, then CONFIRMED), if any. */
-function currentStayOf(db: DatabaseSync, pid: number, guestId: number): StayBrief | null {
-  const row = db
+async function currentStayOf(db: Db, pid: number, guestId: number): Promise<StayBrief | null> {
+  const row = await db
     .prepare(
       `SELECT r.room_number, b.booking_number, s.check_in_date, s.check_out_date
        FROM stays s
@@ -182,8 +182,8 @@ interface GuestDetailRow {
   blacklist_reason: string | null;
 }
 
-function loadGuestDetail(db: DatabaseSync, pid: number, guestId: number): GuestDetailRow | null {
-  const row = db
+async function loadGuestDetail(db: Db, pid: number, guestId: number): Promise<GuestDetailRow | null> {
+  const row = await db
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone, vip_level, vip_reason,
               is_blacklisted, blacklist_reason
@@ -206,15 +206,15 @@ function moreNote(total: number): string {
  * A search lists every match (up to 5) — unlike guest CRM, which asks
  * for disambiguation; listing matches IS the point of a search.
  */
-export function searchGuestsAnswer(
-  db: DatabaseSync,
+export async function searchGuestsAnswer(
+  db: Db,
   user: AuthUser,
   query: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
-  const candidates = findGuestCandidates(db, pid, query, seeAll, user.id);
+  const candidates = await findGuestCandidates(db, pid, query, seeAll, user.id);
   if (candidates.length === 0) {
     return { status: 'not-found', message: `لم أجد ضيفًا باسم «${query}».` };
   }
@@ -222,12 +222,12 @@ export function searchGuestsAnswer(
   const lines: string[] = [];
   let anyBlacklisted = false;
   for (const c of candidates) {
-    const detail = loadGuestDetail(db, pid, c.id);
+    const detail = await loadGuestDetail(db, pid, c.id);
     const nameAr = detail?.full_name_ar || c.nameAr || c.name;
     const name = detail?.full_name || c.name;
-    const isBlacklisted = Number(detail?.is_blacklisted || 0) === 1;
+    const isBlacklisted = Boolean(detail?.is_blacklisted);
     if (isBlacklisted) anyBlacklisted = true;
-    const stay = currentStayOf(db, pid, c.id);
+    const stay = await currentStayOf(db, pid, c.id);
     const vip = String(detail?.vip_level || 'STANDARD').toUpperCase();
     const subtitleParts: string[] = [`${c.code || ''}${c.phone ? ` — ${c.phone}` : ''}`];
     if (stay) subtitleParts.push(`مقيم: غرفة ${stay.roomNumber} (${stay.checkIn} → ${stay.checkOut})`);
@@ -262,7 +262,7 @@ export function searchGuestsAnswer(
     const scope = seeAll ? '' : 'AND b.created_by = ?';
     const params: Array<number> = [pid, guestId];
     if (!seeAll) params.push(user.id);
-    const bks = db
+    const bks = await db
       .prepare(
         `SELECT b.booking_number, b.status, r.room_number, s.check_in_date, s.check_out_date
          FROM bookings b
@@ -307,8 +307,8 @@ interface BookingRow {
   created_by: number;
 }
 
-function loadBooking(db: DatabaseSync, pid: number, bookingNumber: string): BookingRow | null {
-  const row = db
+async function loadBooking(db: Db, pid: number, bookingNumber: string): Promise<BookingRow | null> {
+  const row = await db
     .prepare(
       `SELECT id, booking_number, status, currency, primary_guest_id, created_by
        FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?`
@@ -318,15 +318,15 @@ function loadBooking(db: DatabaseSync, pid: number, bookingNumber: string): Book
 }
 
 /** «حجز BK-2026-0001 فين؟» — the booking card's own figures. */
-export function searchBookingAnswer(
-  db: DatabaseSync,
+export async function searchBookingAnswer(
+  db: Db,
   user: AuthUser,
   bookingNumber: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
-  const b = loadBooking(db, pid, bookingNumber);
+  const b = await loadBooking(db, pid, bookingNumber);
   if (!b) {
     return { status: 'not-found', message: `لم أجد حجزًا برقم ${bookingNumber}.` };
   }
@@ -334,11 +334,11 @@ export function searchBookingAnswer(
   if (!seeAll && Number(b.created_by) !== user.id) {
     return { status: 'not-found', message: `لم أجد حجزًا برقم ${bookingNumber}.` };
   }
-  const fin = getBookingFinancialSummary(db, Number(b.id));
-  const guest = loadGuestDetail(db, pid, Number(b.primary_guest_id));
+  const fin = await getBookingFinancialSummary(db, Number(b.id));
+  const guest = await loadGuestDetail(db, pid, Number(b.primary_guest_id));
   const guestName = guest ? guest.full_name_ar || guest.full_name : '—';
-  const isBlacklisted = guest ? Number(guest.is_blacklisted || 0) === 1 : false;
-  const stays = db
+  const isBlacklisted = guest ? Boolean(guest.is_blacklisted) : false;
+  const stays = await db
     .prepare(
       `SELECT r.room_number, s.check_in_date, s.check_out_date, s.status
        FROM stays s JOIN rooms r ON r.id = s.room_id
@@ -354,7 +354,7 @@ export function searchBookingAnswer(
     stays.length > 0
       ? stays.map((s) => `غرفة ${s.room_number} (${s.check_in_date} → ${s.check_out_date})`).join('، ')
       : 'بلا غرف مسجلة';
-  const cur = String(fin.currency || b.currency || getBaseCurrency(db, pid));
+  const cur = String(fin.currency || b.currency || await getBaseCurrency(db, pid));
   const rich = emptyRich('booking', bookingNumber, ownOnly);
   rich.items.push({
     kind: 'booking',
@@ -386,15 +386,15 @@ export function searchBookingAnswer(
 }
 
 /** «فين فاتورة رقم INV-…؟» — the invoice row itself. */
-export function searchInvoiceAnswer(
-  db: DatabaseSync,
+export async function searchInvoiceAnswer(
+  db: Db,
   user: AuthUser,
   invoiceNumber: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
-  const inv = db
+  const inv = await db
     .prepare(
       `SELECT id, invoice_number, invoice_type, booking_id, guest_id, total_amount, status, issue_date
        FROM invoices WHERE property_id = ? AND UPPER(invoice_number) = ?`
@@ -414,13 +414,13 @@ export function searchInvoiceAnswer(
   if (!inv) {
     return { status: 'not-found', message: `لم أجد فاتورة برقم ${invoiceNumber}.` };
   }
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const rich = emptyRich('booking', invoiceNumber, ownOnly);
   let guestName = '';
   let bookingNumber = '';
   let isBlacklisted = false;
   if (inv.booking_id) {
-    const b = db
+    const b = await db
       .prepare('SELECT booking_number, primary_guest_id, created_by FROM bookings WHERE id = ? AND property_id = ?')
       .get(Number(inv.booking_id), pid) as
       | { booking_number: string; primary_guest_id: number; created_by: number }
@@ -431,10 +431,10 @@ export function searchInvoiceAnswer(
       // to this user (same own-only rule as a booking search).
       const bookingVisible = seeAll || Number(b.created_by) === user.id;
       if (bookingVisible && user.permissions.includes('guests.view')) {
-        const guest = loadGuestDetail(db, pid, Number(b.primary_guest_id));
+        const guest = await loadGuestDetail(db, pid, Number(b.primary_guest_id));
         if (guest) {
           guestName = guest.full_name_ar || guest.full_name;
-          isBlacklisted = Number(guest.is_blacklisted || 0) === 1;
+          isBlacklisted = Boolean(guest.is_blacklisted);
         }
       }
     }
@@ -464,15 +464,15 @@ export function searchInvoiceAnswer(
 }
 
 /** «إيه حجوزات الغرفة 101؟» — every stay ever booked in that room. */
-export function searchRoomBookingsAnswer(
-  db: DatabaseSync,
+export async function searchRoomBookingsAnswer(
+  db: Db,
   user: AuthUser,
   roomNumber: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
-  const room = db
+  const room = await db
     .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND room_number = ?')
     .get(pid, roomNumber) as { id: number; room_number: string; status: string } | undefined;
   if (!room) {
@@ -481,7 +481,7 @@ export function searchRoomBookingsAnswer(
   const scope = seeAll ? '' : 'AND b.created_by = ?';
   const params: Array<number | string> = [pid, Number(room.id)];
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT b.booking_number, b.status, g.full_name_ar, g.full_name,
               s.check_in_date, s.check_out_date, s.status AS stay_status
@@ -541,11 +541,11 @@ export function searchRoomBookingsAnswer(
  * Notes belong to guests, so own-only scoping follows the guest's
  * bookings (same EXISTS pattern as the guest matcher).
  */
-export function searchNotesAnswer(
-  db: DatabaseSync,
+export async function searchNotesAnswer(
+  db: Db,
   user: AuthUser,
   keyword: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
@@ -561,14 +561,14 @@ export function searchNotesAnswer(
        )`;
   const params: Array<string | number> = [pid, like, like];
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT gn.id, gn.note_type, gn.title, gn.details, gn.status, gn.created_at,
               g.full_name_ar, g.full_name, g.guest_code, g.is_blacklisted
        FROM guest_notes gn
        JOIN guests g ON g.id = gn.guest_id
        WHERE gn.property_id = ? AND g.merged_into_guest_id IS NULL
-         AND (${normExpr('gn.title')} LIKE ? OR ${normExpr('gn.details')} LIKE ?)
+         AND (lower(${normExpr('gn.title')}) LIKE lower(?) OR lower(${normExpr('gn.details')}) LIKE lower(?))
          ${scope}
        ORDER BY gn.created_at DESC LIMIT 5`
     )
@@ -592,7 +592,7 @@ export function searchNotesAnswer(
   let anyBlacklisted = false;
   for (const r of rows) {
     const guestName = r.full_name_ar || r.full_name;
-    const isBlacklisted = Number(r.is_blacklisted || 0) === 1;
+    const isBlacklisted = Boolean(r.is_blacklisted);
     if (isBlacklisted) anyBlacklisted = true;
     const excerpt = String(r.details || '').trim();
     rich.items.push({
@@ -625,18 +625,18 @@ export function searchNotesAnswer(
  * touches a salary column: a search answer can never leak one, for any
  * role that holds `hr.view` (manager, accountant, reception included).
  */
-export function searchEmployeesAnswer(
-  db: DatabaseSync,
+export async function searchEmployeesAnswer(
+  db: Db,
   user: AuthUser,
   name: string
-): SearchResult {
+): Promise<SearchResult> {
   const pid = user.propertyId;
   const like = `%${name}%`;
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT employee_code, full_name, department, job_title, shift_name
        FROM employees
-       WHERE property_id = ? AND ${normExpr('full_name')} LIKE ?
+       WHERE property_id = ? AND lower(${normExpr('full_name')}) LIKE lower(?)
        ORDER BY full_name ASC LIMIT 5`
     )
     .all(pid, like) as Array<{

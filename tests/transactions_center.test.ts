@@ -8,7 +8,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { postJournalEntry } from '../server/services/accountingService.ts';
 
 let server: http.Server;
@@ -46,20 +46,20 @@ async function loginAs(username: string): Promise<string> {
   return String(res.json.token);
 }
 
-function accountId(code: string): number {
-  return (getDb().prepare(`SELECT id FROM chart_of_accounts WHERE code = ?`).get(code) as { id: number }).id;
+async function accountId(code: string): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM chart_of_accounts WHERE code = ?`).get(code) as { id: number }).id;
 }
 
-function userId(username: string): number {
-  return (getDb().prepare(`SELECT id FROM users WHERE username = ?`).get(username) as { id: number }).id;
+async function userId(username: string): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM users WHERE username = ?`).get(username) as { id: number }).id;
 }
 
-function propertyId(): number {
-  return (getDb().prepare(`SELECT id FROM properties LIMIT 1`).get() as { id: number }).id;
+async function propertyId(): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM properties LIMIT 1`).get() as { id: number }).id;
 }
 
-function cashBoxId(code: string): number {
-  return (getDb().prepare(`SELECT id FROM cash_boxes WHERE code = ?`).get(code) as { id: number }).id;
+async function cashBoxId(code: string): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM cash_boxes WHERE code = ?`).get(code) as { id: number }).id;
 }
 
 // Synthetic journals (balanced, posted via the real service):
@@ -70,16 +70,16 @@ function cashBoxId(code: string): number {
 // 5 MANUAL DRAFT, 1 day old, ref TX-REF-DRAFT-2
 // 6 LAUNDRY POSTED system, cash 1102, ref TX-REF-LAUNDRY-1
 // 7 FRONT_DESK POSTED then flipped to REVERSED by direct update, ref TX-REF-REV-1
-function seedTxJournals(): void {
+async function seedTxJournals(): Promise<void> {
   const db = getDb();
-  const pid = propertyId();
-  const accMgr = userId('acc_manager');
-  const admin = userId('admin');
-  const mk = (opts: {
+  const pid = await propertyId();
+  const accMgr = await userId('acc_manager');
+  const admin = await userId('admin');
+  const mk = async (opts: {
     source: string; ref: string; desc: string; manual?: boolean; draft?: boolean;
     by: number; debitCode: string; creditCode: string; amount: number;
   }) => {
-    const out = postJournalEntry(db, {
+    const out = await postJournalEntry(db, {
       propertyId: pid,
       sourceModule: opts.source,
       referenceNumber: opts.ref,
@@ -88,22 +88,22 @@ function seedTxJournals(): void {
       status: opts.draft ? 'DRAFT' : 'POSTED',
       createdBy: opts.by,
       lines: [
-        { accountId: accountId(opts.debitCode), debit: opts.amount, credit: 0, description: opts.desc },
-        { accountId: accountId(opts.creditCode), debit: 0, credit: opts.amount, description: opts.desc }
+        { accountId: await accountId(opts.debitCode), debit: opts.amount, credit: 0, description: opts.desc },
+        { accountId: await accountId(opts.creditCode), debit: 0, credit: opts.amount, description: opts.desc }
       ]
     });
     return out.id;
   };
-  mk({ source: 'FRONT_DESK', ref: 'TX-REF-ROOM-1', desc: 'اختبار مركز معاملات — غرف', by: accMgr, debitCode: '1102', creditCode: '4101', amount: 5000 });
-  mk({ source: 'FB_POS', ref: 'TX-REF-FB-1', desc: 'اختبار مركز معاملات — بوفيه', by: admin, debitCode: '1103', creditCode: '4201', amount: 1200 });
-  mk({ source: 'EXPENSES', ref: 'TX-REF-EXP-1', desc: 'اختبار مركز معاملات — مصروف', by: accMgr, debitCode: '5201', creditCode: '1102', amount: 800 });
-  const d1 = mk({ source: 'MANUAL', ref: 'TX-REF-DRAFT-1', desc: 'اختبار مركز معاملات — معلق قديم', manual: true, draft: true, by: accMgr, debitCode: '1102', creditCode: '4101', amount: 300 });
-  const d2 = mk({ source: 'MANUAL', ref: 'TX-REF-DRAFT-2', desc: 'اختبار مركز معاملات — معلق جديد', manual: true, draft: true, by: admin, debitCode: '1102', creditCode: '4101', amount: 150 });
-  mk({ source: 'LAUNDRY', ref: 'TX-REF-LAUNDRY-1', desc: 'اختبار مركز معاملات — لاندري', by: admin, debitCode: '1102', creditCode: '4301', amount: 700 });
-  const rev = mk({ source: 'FRONT_DESK', ref: 'TX-REF-REV-1', desc: 'اختبار مركز معاملات — معكوس', by: accMgr, debitCode: '1102', creditCode: '4101', amount: 400 });
-  db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-6 days') WHERE id = ?`).run(d1);
-  db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-1 day') WHERE id = ?`).run(d2);
-  db.prepare(`UPDATE journal_entries SET status = 'REVERSED' WHERE id = ?`).run(rev);
+  await mk({ source: 'FRONT_DESK', ref: 'TX-REF-ROOM-1', desc: 'اختبار مركز معاملات — غرف', by: accMgr, debitCode: '1102', creditCode: '4101', amount: 5000 });
+  await mk({ source: 'FB_POS', ref: 'TX-REF-FB-1', desc: 'اختبار مركز معاملات — بوفيه', by: admin, debitCode: '1103', creditCode: '4201', amount: 1200 });
+  await mk({ source: 'EXPENSES', ref: 'TX-REF-EXP-1', desc: 'اختبار مركز معاملات — مصروف', by: accMgr, debitCode: '5201', creditCode: '1102', amount: 800 });
+  const d1 = await mk({ source: 'MANUAL', ref: 'TX-REF-DRAFT-1', desc: 'اختبار مركز معاملات — معلق قديم', manual: true, draft: true, by: accMgr, debitCode: '1102', creditCode: '4101', amount: 300 });
+  const d2 = await mk({ source: 'MANUAL', ref: 'TX-REF-DRAFT-2', desc: 'اختبار مركز معاملات — معلق جديد', manual: true, draft: true, by: admin, debitCode: '1102', creditCode: '4101', amount: 150 });
+  await mk({ source: 'LAUNDRY', ref: 'TX-REF-LAUNDRY-1', desc: 'اختبار مركز معاملات — لاندري', by: admin, debitCode: '1102', creditCode: '4301', amount: 700 });
+  const rev = await mk({ source: 'FRONT_DESK', ref: 'TX-REF-REV-1', desc: 'اختبار مركز معاملات — معكوس', by: accMgr, debitCode: '1102', creditCode: '4101', amount: 400 });
+  await db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-6 days') WHERE id = ?`).run(d1);
+  await db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-1 day') WHERE id = ?`).run(d2);
+  await db.prepare(`UPDATE journal_entries SET status = 'REVERSED' WHERE id = ?`).run(rev);
 }
 
 test.before(async () => {
@@ -112,14 +112,14 @@ test.before(async () => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address() as { port: number };
   baseUrl = `http://127.0.0.1:${addr.port}`;
-  seedTxJournals();
+  await seedTxJournals();
 });
 
 test.after(async () => {
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  closeDatabase();
+  await closeDatabase();
   for (const suffix of ['', '-wal', '-shm']) {
     if (fs.existsSync(testDbPath + suffix)) {
       try {
@@ -214,7 +214,7 @@ test('TX5-5. Activity, cash-box, type and date filters really filter', async () 
   assert.ok(rooms.json.total >= 2);
   assert.ok(rooms.json.transactions.every((t: { activity: string }) => t.activity === 'ROOMS'));
 
-  const fd = cashBoxId('CB-FD');
+  const fd = await cashBoxId('CB-FD');
   const byBox = await api(`/api/accounting/transactions?cashBoxId=${fd}&limit=100`, { token: accMgr });
   assert.ok(byBox.json.total >= 5, 'entries touching 1102');
   assert.ok(byBox.json.transactions.every((t: { reference_number: string }) => t.reference_number !== 'TX-REF-FB-1'), '1103-only entry excluded');

@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
-import type { DatabaseSync } from 'node:sqlite';
-import { createDatabaseBackup, getDb, withTransaction } from '../db/connection.ts';
+import { createDatabaseBackup } from '../db/connection.ts';
+import { getDb, isPostgres, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { formatDateISO, addDaysISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
 import { notificationVisibilityWhere } from '../services/notificationService.ts';
 import { runNotificationDigests } from '../services/notificationDigests.ts';
+import { nextMonthStart, nowSql } from '../services/hrService.ts';
 import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
 import { getAvailableRooms, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
@@ -25,15 +27,15 @@ type RoleChangeKind =
   | 'PERMISSION_GRANTED' | 'PERMISSION_REVOKED'
   | 'USER_ROLE_CHANGED' | 'USER_CREATED' | 'USER_DEACTIVATED' | 'USER_REACTIVATED';
 
-function lastAuditId(db: DatabaseSync, propertyId: number): number | null {
-  const row = db
+async function lastAuditId(db: Db, propertyId: number): Promise<number | null> {
+  const row = await db
     .prepare('SELECT id FROM audit_logs WHERE property_id = ? ORDER BY id DESC LIMIT 1')
     .get(propertyId) as { id: number } | undefined;
   return row ? Number(row.id) : null;
 }
 
-function writeRoleChangeLog(
-  db: DatabaseSync,
+async function writeRoleChangeLog(
+  db: Db,
   params: {
     propertyId: number;
     actorId: number;
@@ -43,18 +45,18 @@ function writeRoleChangeLog(
     changeKind: RoleChangeKind;
     detailAr: string;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO role_change_logs (property_id, actor_id, target_type, target_id, target_label, change_kind, detail_ar, audit_log_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     params.propertyId, params.actorId, params.targetType, params.targetId,
-    params.targetLabel, params.changeKind, params.detailAr, lastAuditId(db, params.propertyId)
+    params.targetLabel, params.changeKind, params.detailAr, await lastAuditId(db, params.propertyId)
   );
 }
 
-function roleHasPermission(db: DatabaseSync, roleId: number, code: string): boolean {
-  const row = db
+async function roleHasPermission(db: Db, roleId: number, code: string): Promise<boolean> {
+  const row = await db
     .prepare(
       `SELECT 1 AS ok FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id
        WHERE rp.role_id = ? AND p.code = ? LIMIT 1`
@@ -63,49 +65,49 @@ function roleHasPermission(db: DatabaseSync, roleId: number, code: string): bool
   return Boolean(row);
 }
 
-function activeUsersWithPermission(
-  db: DatabaseSync,
+async function activeUsersWithPermission(
+  db: Db,
   propertyId: number,
   code: string,
   excludeUserId?: number
-): Array<{ id: number; username: string; full_name: string }> {
-  return db
+): Promise<Array<{ id: number; username: string; full_name: string }>> {
+  return await db
     .prepare(
       `SELECT u.id, u.username, u.full_name FROM users u
        JOIN role_permissions rp ON rp.role_id = u.role_id
        JOIN permissions p ON p.id = rp.permission_id
-       WHERE u.property_id = ? AND u.is_active = 1 AND p.code = ? AND u.id != ?
+       WHERE u.property_id = ? AND u.is_active = true AND p.code = ? AND u.id != ?
        GROUP BY u.id ORDER BY u.id ASC`
     )
     .all(propertyId, code, excludeUserId ?? -1) as Array<{ id: number; username: string; full_name: string }>;
 }
 
 /** Blockers that refuse a deactivation: open shift / pending approvals the user filed. */
-function deactivationBlockers(db: DatabaseSync, propertyId: number, targetUserId: number): string[] {
+async function deactivationBlockers(db: Db, propertyId: number, targetUserId: number): Promise<string[]> {
   const blockers: string[] = [];
-  const openShifts = db
+  const openShifts = await db
     .prepare(`SELECT shift_number FROM fd_shifts WHERE property_id = ? AND opened_by = ? AND status = 'OPEN'`)
     .all(propertyId, targetUserId) as Array<{ shift_number: string }>;
   for (const s of openShifts) blockers.push(`وردية مفتوحة (${s.shift_number})`);
-  const pending = db
+  const pending = await db
     .prepare(`SELECT COUNT(*) AS c FROM approval_requests WHERE property_id = ? AND requested_by = ? AND status = 'PENDING_APPROVAL'`)
     .get(propertyId, targetUserId) as { c: number };
   if (Number(pending.c || 0) > 0) blockers.push(`${pending.c} طلب اعتماد معلق بانتظار البت`);
   return blockers;
 }
 
-authRouter.post('/auth/login', (req, res) => {
+authRouter.post('/auth/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) {
     res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Username and password are required' });
     return;
   }
   const db = getDb();
-  const user = db
+  const user = await db
     .prepare(
       `SELECT u.*, r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
        FROM users u JOIN roles r ON r.id = u.role_id
-       WHERE u.username = ? AND u.is_active = 1`
+       WHERE u.username = ? AND u.is_active = true`
     )
     .get(String(username).trim()) as
     | {
@@ -131,14 +133,15 @@ authRouter.post('/auth/login', (req, res) => {
   const token = generateToken();
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString().replace('T', ' ').slice(0, 19);
 
-  withTransaction(db, () => {
-    db.prepare(
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare(
       `INSERT INTO user_sessions (token, user_id, property_id, ip_address, user_agent, expires_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     ).run(token, user.id, user.property_id, req.ip || '', req.headers['user-agent'] || '', expiresAt);
 
-    db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
-    writeAuditLog(db, {
+    await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(nowSql(), user.id);
+    await writeAuditLog(db, {
       propertyId: user.property_id,
       userId: user.id,
       username: user.username,
@@ -149,11 +152,11 @@ authRouter.post('/auth/login', (req, res) => {
     });
   });
 
-  const perms = db
+  const perms = await db
     .prepare('SELECT p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id WHERE rp.role_id = ?')
     .all(user.role_id) as { code: string }[];
 
-  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(user.property_id);
+  const property = await db.prepare('SELECT * FROM properties WHERE id = ?').get(user.property_id);
 
   res.json({
     token,
@@ -173,25 +176,25 @@ authRouter.post('/auth/login', (req, res) => {
   });
 });
 
-authRouter.post('/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
-  db.prepare("UPDATE user_sessions SET revoked_at = datetime('now') WHERE token = ?").run(req.sessionToken!);
+  await db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE token = ?').run(nowSql(), req.sessionToken!);
   res.json({ ok: true });
 });
 
-authRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
+authRouter.get('/auth/me', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
-  const property = db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
+  const property = await db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
   res.json({ user: req.user, property });
 });
 
-authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (req: AuthedRequest, res) => {
+authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
   const monthPrefix = today.slice(0, 7);
 
-  const roomStats = db
+  const roomStats = await db
     .prepare(
       `SELECT
          COUNT(*) AS total,
@@ -201,24 +204,24 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
          SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
          SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active = true`
     )
     .get(pid) as Record<string, number>;
 
   const arrivalsToday = (
-    db
+    await db
       .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CONFIRMED'")
       .get(pid, today) as { cnt: number }
   ).cnt;
 
   const departuresToday = (
-    db
+    await db
       .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_IN'")
       .get(pid, today) as { cnt: number }
   ).cnt;
 
   const revToday = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
          FROM journal_lines jl
@@ -230,37 +233,37 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   ).amt;
 
   const revMonth = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
          FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
          JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND substr(je.entry_date,1,7) = ? AND coa.account_type = 'REVENUE'`
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date >= ? AND je.entry_date < ? AND coa.account_type = 'REVENUE'`
       )
-      .get(pid, monthPrefix) as { amt: number }
+      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
   ).amt;
 
   const expMonth = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
          FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
          JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND substr(je.entry_date,1,7) = ? AND coa.account_type = 'EXPENSE'`
+         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date >= ? AND je.entry_date < ? AND coa.account_type = 'EXPENSE'`
       )
-      .get(pid, monthPrefix) as { amt: number }
+      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
   ).amt;
 
   const pendingPayments = (
-    db
+    await db
       .prepare("SELECT COALESCE(SUM(amount), 0) AS amt, COUNT(*) AS cnt FROM payments WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
       .get(pid) as { amt: number; cnt: number }
   );
 
   const pendingApprovalsCount = (
-    db
+    await db
       .prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
       .get(pid) as { cnt: number }
   ).cnt;
@@ -272,7 +275,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   // it ignored planned room amounts and refunds. Computed booking by
   // booking with the same summary the Reservations page uses, each due
   // converted to base at the latest stored rate.
-  const receivablesBase = getBaseCurrency(db, pid);
+  const receivablesBase = await getBaseCurrency(db, pid);
   // Receivables = what guests still owe, in the BASE currency, booking
   // by booking with the same summary the Reservations page uses. A
   // booking in a currency with NO stored rate is EXCLUDED from the
@@ -281,55 +284,55 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   // of showing a wrong total.
   const receivablesItems: Array<{ amount: number; currency: string }> = [];
   {
-    const dashBookings = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
+    const dashBookings = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
     for (const b of dashBookings) {
-      const due = Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue);
+      const due = Math.max(0, (await getBookingFinancialSummary(db, b.id)).balanceDue);
       receivablesItems.push({ amount: due, currency: String(b.currency || receivablesBase) });
     }
   }
-  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } = sumInBaseCurrency(db, pid, receivablesItems);
+  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } = await sumInBaseCurrency(db, pid, receivablesItems);
 
   const fbSalesMonth = (
-    db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND substr(created_at,1,7) = ?")
-      .get(pid, monthPrefix) as { amt: number }
+    await db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?")
+      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
   ).amt;
 
   const laundrySalesMonth = (
-    db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND substr(received_date,1,7) = ?")
-      .get(pid, monthPrefix) as { amt: number }
+    await db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date < ?")
+      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
   ).amt;
 
   const toursSalesMonth = (
-    db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND substr(tour_date,1,7) = ?")
-      .get(pid, monthPrefix) as { amt: number }
+    await db
+      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND tour_date >= ? AND tour_date < ?")
+      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
   ).amt;
 
   // Cash on hand, in the base currency: shared wallets counted once,
   // foreign boxes converted at the latest stored rate (the old plain
   // SUM added a USD box's dollars 1:1 to EGP boxes).
-  const cashTotal = computeCashTotals(enrichCashBoxes(db, pid), getBaseCurrency(db, pid)).grand_total;
+  const cashTotal = computeCashTotals(await enrichCashBoxes(db, pid), await getBaseCurrency(db, pid)).grand_total;
 
   const inventoryValue = (
-    db
+    await db
       .prepare('SELECT COALESCE(SUM(quantity * avg_cost), 0) AS amt FROM stock_balances WHERE property_id = ?')
       .get(pid) as { amt: number }
   ).amt;
 
   const lowStockCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM inventory_items ii
          LEFT JOIN (SELECT item_id, SUM(quantity) AS qty FROM stock_balances WHERE property_id = ? GROUP BY item_id) sb ON sb.item_id = ii.id
-         WHERE ii.property_id = ? AND ii.is_active = 1 AND COALESCE(sb.qty, 0) <= ii.reorder_level`
+         WHERE ii.property_id = ? AND ii.is_active = true AND COALESCE(sb.qty, 0) <= ii.reorder_level`
       )
       .get(pid, pid) as { cnt: number }
   ).cnt;
 
   const openMaintenance = (
-    db
+    await db
       .prepare("SELECT COUNT(*) AS cnt FROM maintenance_requests WHERE property_id = ? AND status IN ('OPEN','IN_PROGRESS')")
       .get(pid) as { cnt: number }
   ).cnt;
@@ -346,13 +349,13 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   // marked AVAILABLE after a stay was created), and two sources would
   // let the dashboard contradict the booking flow (the V1/V2 defect).
   const tomorrow = addDaysISO(today, 1);
-  const roomTypesForAvailability = db
+  const roomTypesForAvailability = await db
     .prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
     .all(pid) as Array<{ id: number; name_ar: string; name_en: string }>;
-  const availableByType = roomTypesForAvailability.map((rt) => {
+  const availableByType = await Promise.all(roomTypesForAvailability.map(async (rt) => {
     const total = (
-      db
-        .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = 1')
+      await db
+        .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = true')
         .get(pid, rt.id) as { cnt: number }
     ).cnt;
     return {
@@ -360,11 +363,11 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
       nameAr: rt.name_ar,
       nameEn: rt.name_en,
       total,
-      available: getAvailableRooms(db, pid, today, tomorrow, rt.id).length
+      available: (await getAvailableRooms(db, pid, today, tomorrow, rt.id)).length
     };
-  });
+  }));
 
-  const recentApprovals = db
+  const recentApprovals = await db
     .prepare(
       `SELECT ar.*, u.full_name AS requester_name
        FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
@@ -373,8 +376,8 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
     )
     .all(pid);
 
-  const cashBoxes = db
-    .prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+  const cashBoxes = await db
+    .prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = true')
     .all(pid);
 
   res.json({
@@ -404,7 +407,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), (
   });
 });
 
-authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
+authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
   const q = String(req.query.q || '').trim();
   if (q.length < 2) {
     res.json({ results: [] });
@@ -417,8 +420,8 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   const results: Array<{ type: string; id: number; title: string; subtitle: string; route: string }> = [];
 
   if (perms.has('guests.view')) {
-    const guests = db
-      .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (full_name LIKE ? OR full_name_ar LIKE ? OR phone LIKE ? OR id_number LIKE ?) LIMIT 5')
+    const guests = await db
+      .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) OR lower(full_name_ar) LIKE lower(?) OR lower(phone) LIKE lower(?) OR lower(id_number) LIKE lower(?)) LIMIT 5')
       .all(pid, like, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string; phone: string; id_number: string }>;
     for (const g of guests) {
       results.push({ type: 'GUEST', id: g.id, title: g.full_name_ar || g.full_name, subtitle: `${g.phone} ${g.id_number}`, route: '/guests' });
@@ -429,8 +432,8 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
     // Same match as the bookings list (number / guest name / phone /
     // room number) so a phone or room number finds the booking too —
     // the home search (program item 13, GAP §13) searches all five keys.
-    const bks = db
-      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (b.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.phone LIKE ? OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = b.id AND rq.room_number LIKE ?)) LIMIT 5')
+    const bks = await db
+      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (lower(b.booking_number) LIKE lower(?) OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = b.id AND lower(rq.room_number) LIKE lower(?))) LIMIT 5')
       .all(pid, like, like, like, like, like) as Array<{ id: number; booking_number: string; status: string; full_name_ar: string; full_name: string }>;
     for (const b of bks) {
       results.push({ type: 'BOOKING', id: b.id, title: b.booking_number, subtitle: `${b.full_name_ar || b.full_name} (${b.status})`, route: '/reservations' });
@@ -438,8 +441,8 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   }
 
   if (perms.has('rooms.view')) {
-    const rms = db
-      .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND room_number LIKE ? LIMIT 5')
+    const rms = await db
+      .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND lower(room_number) LIKE lower(?) LIMIT 5')
       .all(pid, like) as Array<{ id: number; room_number: string; status: string }>;
     for (const r of rms) {
       results.push({ type: 'ROOM', id: r.id, title: `غرفة ${r.room_number}`, subtitle: r.status, route: '/rooms' });
@@ -447,8 +450,8 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   }
 
   if (perms.has('invoices.view')) {
-    const invs = db
-      .prepare('SELECT id, invoice_number, total_amount, status FROM invoices WHERE property_id = ? AND invoice_number LIKE ? LIMIT 5')
+    const invs = await db
+      .prepare('SELECT id, invoice_number, total_amount, status FROM invoices WHERE property_id = ? AND lower(invoice_number) LIKE lower(?) LIMIT 5')
       .all(pid, like) as Array<{ id: number; invoice_number: string; total_amount: number; status: string }>;
     for (const i of invs) {
       results.push({ type: 'INVOICE', id: i.id, title: i.invoice_number, subtitle: `${i.total_amount} (${i.status})`, route: '/accounting' });
@@ -456,8 +459,8 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   }
 
   if (perms.has('inventory.view')) {
-    const items = db
-      .prepare('SELECT id, sku, name_ar, name_en FROM inventory_items WHERE property_id = ? AND (sku LIKE ? OR name_ar LIKE ? OR name_en LIKE ? OR barcode LIKE ?) LIMIT 5')
+    const items = await db
+      .prepare('SELECT id, sku, name_ar, name_en FROM inventory_items WHERE property_id = ? AND (lower(sku) LIKE lower(?) OR lower(name_ar) LIKE lower(?) OR lower(name_en) LIKE lower(?) OR lower(barcode) LIKE lower(?)) LIMIT 5')
       .all(pid, like, like, like, like) as Array<{ id: number; sku: string; name_ar: string; name_en: string }>;
     for (const it of items) {
       results.push({ type: 'ITEM', id: it.id, title: it.name_ar, subtitle: it.sku, route: '/inventory' });
@@ -467,7 +470,7 @@ authRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   res.json({ results });
 });
 
-authRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
+authRouter.get('/notifications', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
   // ?unreadOnly=1&category=A,B&before=<id>&offset=N&limit=20 — cursor
@@ -503,56 +506,56 @@ authRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
     filterParams.push(...severities);
   }
   const extra = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT * FROM notifications WHERE ${where}${extra}
        ORDER BY id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, ...filterParams, limit, offset);
   const total = (
-    db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where}${extra}`).get(...params, ...filterParams) as {
+    await db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where}${extra}`).get(...params, ...filterParams) as {
       cnt: number;
     }
   ).cnt;
   const hasMore = offset + rows.length < total;
   const unreadCount = (
-    db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where} AND read_at IS NULL`).get(...params) as {
+    await db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where} AND read_at IS NULL`).get(...params) as {
       cnt: number;
     }
   ).cnt;
   res.json({ notifications: rows, unreadCount, total, hasMore });
 });
 
-authRouter.post('/notifications/read', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/notifications/read', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
   const { id } = req.body || {};
   const { where, params } = notificationVisibilityWhere(user);
   if (id) {
-    const upd = db
-      .prepare(`UPDATE notifications SET is_read = 1, read_at = datetime('now') WHERE id = ? AND ${where}`)
-      .run(Number(id), ...params);
+    const upd = await db
+      .prepare(`UPDATE notifications SET is_read = true, read_at = ? WHERE id = ? AND ${where}`)
+      .run(nowSql(), Number(id), ...params);
     if (upd.changes === 0) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'Notification not found or not visible to you' });
       return;
     }
-    const row = db.prepare('SELECT read_at FROM notifications WHERE id = ?').get(Number(id)) as { read_at: string };
+    const row = await db.prepare('SELECT read_at FROM notifications WHERE id = ?').get(Number(id)) as { read_at: string };
     res.json({ ok: true, readAt: row.read_at });
   } else {
-    db.prepare(`UPDATE notifications SET is_read = 1, read_at = datetime('now') WHERE ${where} AND read_at IS NULL`).run(
-      ...params
+    await db.prepare(`UPDATE notifications SET is_read = true, read_at = ? WHERE ${where} AND read_at IS NULL`).run(
+      nowSql(), ...params
     );
     res.json({ ok: true });
   }
 });
 
 // Re-open a row (a manager re-flags something that needs attention).
-authRouter.post('/notifications/:id/unread', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/notifications/:id/unread', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
   const { where, params } = notificationVisibilityWhere(user);
-  const upd = db
-    .prepare(`UPDATE notifications SET is_read = 0, read_at = NULL WHERE id = ? AND ${where}`)
+  const upd = await db
+    .prepare(`UPDATE notifications SET is_read = false, read_at = NULL WHERE id = ? AND ${where}`)
     .run(Number(req.params.id), ...params);
   if (upd.changes === 0) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Notification not found or not visible to you' });
@@ -565,27 +568,28 @@ authRouter.post('/notifications/:id/unread', requireAuth, (req: AuthedRequest, r
 // server): arrivals/departures today, overdue checkout, deposit
 // unpaid, no-show, FX stale. Date-scoped dedup keys make repeat calls
 // no-ops — one row per day per type, refreshed while unread.
-authRouter.post('/notifications/digests', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/notifications/digests', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
-  const result = runNotificationDigests(db, req.user!.propertyId);
+  const result = await runNotificationDigests(db, req.user!.propertyId);
   res.json({ ok: true, ...result });
 });
 
-authRouter.get('/settings', requireAuth, (req: AuthedRequest, res) => {
+authRouter.get('/settings', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   // Full effective settings: property row + KV settings + policies +
   // approval rules + cash boxes. Old clients that only read
   // `{ property }` keep working — the shape is a superset.
-  res.json(getEffectiveSettings(db, req.user!.propertyId));
+  res.json(await getEffectiveSettings(db, req.user!.propertyId));
 });
 
-authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   try {
-    const result = withTransaction(db, () =>
-      updateEffectiveSettings(db, pid, req.body || {}, { id: req.user!.id, username: req.user!.username })
-    );
+    const result = await withTransaction(async () => {
+      const db = getDb();
+      return await updateEffectiveSettings(db, pid, req.body || {}, { id: req.user!.id, username: req.user!.username });
+    });
     broadcastEvent(pid, 'SETTINGS_CHANGED', {});
     res.json(result);
   } catch (err) {
@@ -594,20 +598,20 @@ authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), (r
   }
 });
 
-authRouter.get('/admin/users', requireAuth, requirePermission('admin.users', 'users.view', 'users.manage'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/users', requireAuth, requirePermission('admin.users', 'users.view', 'users.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const users = db
+  const users = await db
     .prepare(
       `SELECT u.id, u.username, u.full_name, u.email, u.phone, u.role_id, u.department, u.is_active, u.last_login_at,
               r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
        FROM users u JOIN roles r ON r.id = u.role_id WHERE u.property_id = ? ORDER BY u.id ASC`
     )
     .all(req.user!.propertyId);
-  const roles = db.prepare('SELECT * FROM roles ORDER BY id ASC').all();
+  const roles = await db.prepare('SELECT * FROM roles ORDER BY id ASC').all();
   res.json({ users, roles });
 });
 
-authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const { username, password, fullName, roleId, department, email, phone } = req.body || {};
   if (!username || !password || !fullName || !roleId) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'username, password, fullName, roleId are required' });
@@ -615,28 +619,29 @@ authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', '
   }
   const db = getDb();
   const pid = req.user!.propertyId;
-  const role = db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
+  const role = await db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
     | { id: number; code: string; name_ar: string }
     | undefined;
   if (!role) {
     res.status(404).json({ error: 'ROLE_NOT_FOUND', message: 'الدور غير موجود' });
     return;
   }
-  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(String(username).trim()) as { id: number } | undefined;
+  const existing = await db.prepare('SELECT id FROM users WHERE username = ?').get(String(username).trim()) as { id: number } | undefined;
   if (existing) {
     res.status(409).json({ error: 'USERNAME_DUPLICATE', message: `اسم المستخدم ${String(username).trim()} مستخدم بالفعل` });
     return;
   }
   const pwdHash = hashPassword(String(password));
-  const result = withTransaction(db, () => {
-    const r = db
+  const result = await withTransaction(async () => {
+    const db = getDb();
+    const r = await db
       .prepare(
         `INSERT INTO users (property_id, username, password_hash, full_name, role_id, department, email, phone)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(pid, String(username).trim(), pwdHash, String(fullName), Number(roleId), department || 'general', email || '', phone || '');
     const id = Number(r.lastInsertRowid);
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -645,7 +650,7 @@ authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', '
       entityId: id,
       after: { username, fullName, roleId }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId: id,
       targetLabel: String(username).trim(), changeKind: 'USER_CREATED',
       detailAr: `أنشأ المستخدم ${String(username).trim()} (${String(fullName)}) بدور ${role.name_ar}`
@@ -655,12 +660,12 @@ authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', '
   res.status(201).json({ id: result });
 });
 
-authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const targetId = Number(req.params.id);
   const { isActive, roleId, password, fullName } = req.body || {};
-  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+  const target = await db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
     | { id: number; username: string; full_name: string; role_id: number; is_active: number }
     | undefined;
   if (!target) {
@@ -672,58 +677,59 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manag
   // a user with open shifts / pending approvals.
   let newRole: { id: number; code: string; name_ar: string } | undefined;
   if (roleId !== undefined) {
-    newRole = db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
+    newRole = await db.prepare('SELECT id, code, name_ar FROM roles WHERE id = ?').get(Number(roleId)) as
       | { id: number; code: string; name_ar: string }
       | undefined;
     if (!newRole) {
       res.status(404).json({ error: 'ROLE_NOT_FOUND', message: 'الدور غير موجود' });
       return;
     }
-    if (targetId === req.user!.id && !roleHasPermission(db, newRole.id, 'admin.users')) {
+    if (targetId === req.user!.id && !await roleHasPermission(db, newRole.id, 'admin.users')) {
       res.status(403).json({ error: 'SELF_LOCKOUT', message: 'لا يمكنك تغيير دورك أنت إلى دور بلا صلاحية إدارة المستخدمين — ستحرم نفسك من الإدارة' });
       return;
     }
-    if (Number(roleId) !== target.role_id && roleHasPermission(db, target.role_id, 'roles.manage') && !roleHasPermission(db, newRole.id, 'roles.manage')) {
-      const others = activeUsersWithPermission(db, pid, 'roles.manage', targetId);
+    if (Number(roleId) !== target.role_id && await roleHasPermission(db, target.role_id, 'roles.manage') && !await roleHasPermission(db, newRole.id, 'roles.manage')) {
+      const others = await activeUsersWithPermission(db, pid, 'roles.manage', targetId);
       if (others.length === 0) {
         res.status(403).json({ error: 'LAST_ROLES_MANAGER', message: 'لا يمكن نقل هذا المستخدم من دوره — لا يوجد مستخدم نشط آخر يملك إدارة الأدوار' });
         return;
       }
     }
   }
-  if (isActive === false && target.is_active === 1) {
+  if (isActive === false && target.is_active) {
     if (targetId === req.user!.id) {
       res.status(403).json({ error: 'SELF_DEACTIVATE', message: 'لا يمكنك تعطيل حسابك أنت' });
       return;
     }
-    if (roleHasPermission(db, target.role_id, 'admin.users')) {
-      const others = activeUsersWithPermission(db, pid, 'admin.users', targetId);
+    if (await roleHasPermission(db, target.role_id, 'admin.users')) {
+      const others = await activeUsersWithPermission(db, pid, 'admin.users', targetId);
       if (others.length === 0) {
         res.status(409).json({ error: 'LAST_ADMIN', message: 'لا يمكن تعطيل آخر مدير نشط يملك إدارة المستخدمين' });
         return;
       }
     }
-    const blockers = deactivationBlockers(db, pid, targetId);
+    const blockers = await deactivationBlockers(db, pid, targetId);
     if (blockers.length > 0) {
       res.status(409).json({ error: 'DEACTIVATE_BLOCKED', message: `لا يمكن تعطيل المستخدم — ${blockers.join('؛ ')}`, blockers });
       return;
     }
   }
-  const before = { isActive: target.is_active === 1, roleId: target.role_id, fullName: target.full_name };
-  withTransaction(db, () => {
+  const before = { isActive: Boolean(target.is_active), roleId: target.role_id, fullName: target.full_name };
+  await withTransaction(async () => {
+    const db = getDb();
     if (isActive !== undefined) {
-      db.prepare('UPDATE users SET is_active = ? WHERE id = ? AND property_id = ?').run(isActive ? 1 : 0, targetId, pid);
+      await db.prepare('UPDATE users SET is_active = ? WHERE id = ? AND property_id = ?').run(isActive ? true : false, targetId, pid);
     }
     if (roleId !== undefined) {
-      db.prepare('UPDATE users SET role_id = ? WHERE id = ? AND property_id = ?').run(Number(roleId), targetId, pid);
+      await db.prepare('UPDATE users SET role_id = ? WHERE id = ? AND property_id = ?').run(Number(roleId), targetId, pid);
     }
     if (fullName !== undefined) {
-      db.prepare('UPDATE users SET full_name = ? WHERE id = ? AND property_id = ?').run(String(fullName), targetId, pid);
+      await db.prepare('UPDATE users SET full_name = ? WHERE id = ? AND property_id = ?').run(String(fullName), targetId, pid);
     }
     if (password) {
-      db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND property_id = ?').run(hashPassword(String(password)), targetId, pid);
+      await db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND property_id = ?').run(hashPassword(String(password)), targetId, pid);
     }
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -734,14 +740,14 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manag
       after: { isActive, roleId, fullName }
     });
     if (roleId !== undefined && Number(roleId) !== target.role_id) {
-      writeRoleChangeLog(db, {
+      await writeRoleChangeLog(db, {
         propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
         targetLabel: target.username, changeKind: 'USER_ROLE_CHANGED',
         detailAr: `غيّر دور المستخدم ${target.username} إلى ${newRole!.name_ar}`
       });
     }
-    if (isActive !== undefined && Boolean(isActive) !== (target.is_active === 1)) {
-      writeRoleChangeLog(db, {
+    if (isActive !== undefined && Boolean(isActive) !== Boolean(target.is_active)) {
+      await writeRoleChangeLog(db, {
         propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
         targetLabel: target.username, changeKind: isActive ? 'USER_REACTIVATED' : 'USER_DEACTIVATED',
         detailAr: isActive ? `أعاد تفعيل المستخدم ${target.username}` : `عطّل المستخدم ${target.username}`
@@ -752,18 +758,18 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manag
 });
 
 // Explicit deactivate / reactivate (same guards as PATCH).
-authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('users.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const targetId = Number(req.params.id);
-  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+  const target = await db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
     | { id: number; username: string; role_id: number; is_active: number }
     | undefined;
   if (!target) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'المستخدم غير موجود' });
     return;
   }
-  if (target.is_active === 0) {
+  if (!target.is_active) {
     res.json({ ok: true, alreadyInactive: true });
     return;
   }
@@ -771,26 +777,27 @@ authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('u
     res.status(403).json({ error: 'SELF_DEACTIVATE', message: 'لا يمكنك تعطيل حسابك أنت' });
     return;
   }
-  if (roleHasPermission(db, target.role_id, 'admin.users')) {
-    const others = activeUsersWithPermission(db, pid, 'admin.users', targetId);
+  if (await roleHasPermission(db, target.role_id, 'admin.users')) {
+    const others = await activeUsersWithPermission(db, pid, 'admin.users', targetId);
     if (others.length === 0) {
       res.status(409).json({ error: 'LAST_ADMIN', message: 'لا يمكن تعطيل آخر مدير نشط يملك إدارة المستخدمين' });
       return;
     }
   }
-  const blockers = deactivationBlockers(db, pid, targetId);
+  const blockers = await deactivationBlockers(db, pid, targetId);
   if (blockers.length > 0) {
     res.status(409).json({ error: 'DEACTIVATE_BLOCKED', message: `لا يمكن تعطيل المستخدم — ${blockers.join('؛ ')}`, blockers });
     return;
   }
-  withTransaction(db, () => {
-    db.prepare('UPDATE users SET is_active = 0 WHERE id = ? AND property_id = ?').run(targetId, pid);
-    writeAuditLog(db, {
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare('UPDATE users SET is_active = false WHERE id = ? AND property_id = ?').run(targetId, pid);
+    await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'USER_UPDATED', entityType: 'USER', entityId: targetId,
       before: { isActive: true }, after: { isActive: false }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
       targetLabel: target.username, changeKind: 'USER_DEACTIVATED',
       detailAr: `عطّل المستخدم ${target.username}`
@@ -799,25 +806,26 @@ authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('u
   res.json({ ok: true });
 });
 
-authRouter.post('/admin/users/:id/reactivate', requireAuth, requirePermission('users.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/users/:id/reactivate', requireAuth, requirePermission('users.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const targetId = Number(req.params.id);
-  const target = db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
+  const target = await db.prepare('SELECT * FROM users WHERE id = ? AND property_id = ?').get(targetId, pid) as
     | { id: number; username: string; is_active: number }
     | undefined;
   if (!target) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'المستخدم غير موجود' });
     return;
   }
-  withTransaction(db, () => {
-    db.prepare('UPDATE users SET is_active = 1 WHERE id = ? AND property_id = ?').run(targetId, pid);
-    writeAuditLog(db, {
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare('UPDATE users SET is_active = true WHERE id = ? AND property_id = ?').run(targetId, pid);
+    await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'USER_UPDATED', entityType: 'USER', entityId: targetId,
       before: { isActive: false }, after: { isActive: true }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'USER', targetId,
       targetLabel: target.username, changeKind: 'USER_REACTIVATED',
       detailAr: `أعاد تفعيل المستخدم ${target.username}`
@@ -831,17 +839,17 @@ authRouter.post('/admin/users/:id/reactivate', requireAuth, requirePermission('u
 // 012 backfill). From the Admin page the manager can tick permissions
 // on/off per role. Guard: nobody can remove 'admin.users' from their
 // OWN role — that would lock permission management itself away.
-authRouter.get('/admin/roles', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/roles', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const roles = db.prepare('SELECT * FROM roles ORDER BY id ASC').all() as Array<{ id: number; code: string; name_ar: string; name_en: string }>;
-  const permissions = db.prepare('SELECT * FROM permissions ORDER BY module, code').all();
-  const links = db.prepare('SELECT role_id, permission_id FROM role_permissions').all() as Array<{ role_id: number; permission_id: number }>;
+  const roles = await db.prepare('SELECT * FROM roles ORDER BY id ASC').all() as Array<{ id: number; code: string; name_ar: string; name_en: string }>;
+  const permissions = await db.prepare('SELECT * FROM permissions ORDER BY module, code').all();
+  const links = await db.prepare('SELECT role_id, permission_id FROM role_permissions').all() as Array<{ role_id: number; permission_id: number }>;
   const byRole: Record<number, number[]> = {};
   for (const l of links) {
     (byRole[l.role_id] ||= []).push(l.permission_id);
   }
-  const counts = db
-    .prepare('SELECT role_id, COUNT(*) AS c FROM users WHERE is_active = 1 GROUP BY role_id')
+  const counts = await db
+    .prepare('SELECT role_id, COUNT(*) AS c FROM users WHERE is_active = true GROUP BY role_id')
     .all() as Array<{ role_id: number; c: number }>;
   const memberCount: Record<number, number> = {};
   for (const c of counts) memberCount[c.role_id] = Number(c.c);
@@ -849,16 +857,16 @@ authRouter.get('/admin/roles', requireAuth, requirePermission('roles.view', 'rol
 });
 
 // Permission catalog grouped by module (for the roles matrix).
-authRouter.get('/admin/permissions', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/permissions', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const permissions = db.prepare('SELECT * FROM permissions ORDER BY module, code').all() as Array<{ module: string }>;
+  const permissions = await db.prepare('SELECT * FROM permissions ORDER BY module, code').all() as Array<{ module: string }>;
   const grouped: Record<string, Array<unknown>> = {};
   for (const p of permissions) (grouped[p.module] ||= []).push(p);
   res.json({ permissions, grouped });
 });
 
 // Readable change log for the Roles page "سجل التغييرات" tab.
-authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.view', 'roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const where = ['rcl.property_id = ?'];
@@ -875,7 +883,7 @@ authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.vie
     where.push('actor_id = ?');
     params.push(Number(req.query.actorId));
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT rcl.*, u.username AS actor_username, u.full_name AS actor_name
        FROM role_change_logs rcl LEFT JOIN users u ON u.id = rcl.actor_id
@@ -885,7 +893,7 @@ authRouter.get('/admin/roles/changes', requireAuth, requirePermission('roles.vie
   res.json({ changes: rows });
 });
 
-authRouter.post('/admin/roles', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/roles', requireAuth, requirePermission('roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const { code, nameAr, nameEn, description } = req.body || {};
   const cleanCode = String(code || '').trim().toUpperCase();
   if (!/^[A-Z][A-Z0-9_]*$/.test(cleanCode)) {
@@ -898,22 +906,23 @@ authRouter.post('/admin/roles', requireAuth, requirePermission('roles.manage', '
   }
   const db = getDb();
   const pid = req.user!.propertyId;
-  const dup = db.prepare('SELECT id FROM roles WHERE code = ?').get(cleanCode) as { id: number } | undefined;
+  const dup = await db.prepare('SELECT id FROM roles WHERE code = ?').get(cleanCode) as { id: number } | undefined;
   if (dup) {
     res.status(409).json({ error: 'ROLE_CODE_DUPLICATE', message: `الدور ${cleanCode} موجود بالفعل` });
     return;
   }
-  const id = withTransaction(db, () => {
-    const r = db
-      .prepare(`INSERT INTO roles (code, name_ar, name_en, description, is_system) VALUES (?, ?, ?, ?, 0)`)
+  const id = await withTransaction(async () => {
+    const db = getDb();
+    const r = await db
+      .prepare(`INSERT INTO roles (code, name_ar, name_en, description, is_system) VALUES (?, ?, ?, ?, false)`)
       .run(cleanCode, String(nameAr), String(nameEn), String(description || ''));
     const roleId = Number(r.lastInsertRowid);
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'ROLE_CREATED', entityType: 'ROLE', entityId: roleId,
       after: { code: cleanCode, nameAr, nameEn }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
       targetLabel: String(nameAr), changeKind: 'ROLE_CREATED',
       detailAr: `أنشأ الدور ${String(nameAr)} (${cleanCode})`
@@ -923,12 +932,12 @@ authRouter.post('/admin/roles', requireAuth, requirePermission('roles.manage', '
   res.status(201).json({ id });
 });
 
-authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const roleId = Number(req.params.id);
   const { code, nameAr, nameEn, description } = req.body || {};
-  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
+  const role = await db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
     | { id: number; code: string; name_ar: string; name_en: string; description: string; is_system: number }
     | undefined;
   if (!role) {
@@ -937,7 +946,7 @@ authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage'
   }
   let newCode = role.code;
   if (code !== undefined && String(code).trim().toUpperCase() !== role.code) {
-    if (role.is_system === 1) {
+    if (role.is_system) {
       res.status(403).json({ error: 'SYSTEM_ROLE_CODE_LOCKED', message: 'لا يمكن تغيير كود دور نظامي' });
       return;
     }
@@ -946,27 +955,28 @@ authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage'
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'code must be UPPER_SNAKE' });
       return;
     }
-    const dup = db.prepare('SELECT id FROM roles WHERE code = ? AND id != ?').get(newCode, roleId) as { id: number } | undefined;
+    const dup = await db.prepare('SELECT id FROM roles WHERE code = ? AND id != ?').get(newCode, roleId) as { id: number } | undefined;
     if (dup) {
       res.status(409).json({ error: 'ROLE_CODE_DUPLICATE', message: `الدور ${newCode} موجود بالفعل` });
       return;
     }
   }
   const before = { code: role.code, nameAr: role.name_ar, nameEn: role.name_en, description: role.description };
-  withTransaction(db, () => {
-    db.prepare('UPDATE roles SET code = ?, name_ar = ?, name_en = ?, description = ? WHERE id = ?').run(
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare('UPDATE roles SET code = ?, name_ar = ?, name_en = ?, description = ? WHERE id = ?').run(
       newCode,
       nameAr !== undefined ? String(nameAr) : role.name_ar,
       nameEn !== undefined ? String(nameEn) : role.name_en,
       description !== undefined ? String(description) : role.description,
       roleId
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'ROLE_UPDATED', entityType: 'ROLE', entityId: roleId,
       before, after: { code: newCode, nameAr, nameEn, description }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
       targetLabel: nameAr !== undefined ? String(nameAr) : role.name_ar, changeKind: 'ROLE_UPDATED',
       detailAr: `عدّل الدور ${role.name_ar} (${role.code})`
@@ -975,22 +985,22 @@ authRouter.put('/admin/roles/:id', requireAuth, requirePermission('roles.manage'
   res.json({ ok: true });
 });
 
-authRouter.delete('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.delete('/admin/roles/:id', requireAuth, requirePermission('roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const roleId = Number(req.params.id);
-  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
+  const role = await db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
     | { id: number; code: string; name_ar: string; is_system: number }
     | undefined;
   if (!role) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'الدور غير موجود' });
     return;
   }
-  if (role.is_system === 1) {
+  if (role.is_system) {
     res.status(403).json({ error: 'SYSTEM_ROLE_PROTECTED', message: 'لا يمكن حذف دور نظامي' });
     return;
   }
-  const members = db.prepare('SELECT username, full_name FROM users WHERE role_id = ? AND is_active = 1').all(roleId) as Array<{ username: string; full_name: string }>;
+  const members = await db.prepare('SELECT username, full_name FROM users WHERE role_id = ? AND is_active = true').all(roleId) as Array<{ username: string; full_name: string }>;
   if (members.length > 0) {
     res.status(409).json({
       error: 'ROLE_HAS_MEMBERS',
@@ -999,15 +1009,16 @@ authRouter.delete('/admin/roles/:id', requireAuth, requirePermission('roles.mana
     });
     return;
   }
-  withTransaction(db, () => {
-    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
-    db.prepare('DELETE FROM roles WHERE id = ?').run(roleId);
-    writeAuditLog(db, {
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
+    await db.prepare('DELETE FROM roles WHERE id = ?').run(roleId);
+    await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'ROLE_DELETED', entityType: 'ROLE', entityId: roleId,
       before: { code: role.code, nameAr: role.name_ar }
     });
-    writeRoleChangeLog(db, {
+    await writeRoleChangeLog(db, {
       propertyId: pid, actorId: req.user!.id, targetType: 'ROLE', targetId: roleId,
       targetLabel: role.name_ar, changeKind: 'ROLE_DEACTIVATED',
       detailAr: `حذف الدور ${role.name_ar} (${role.code})`
@@ -1016,7 +1027,7 @@ authRouter.delete('/admin/roles/:id', requireAuth, requirePermission('roles.mana
   res.json({ ok: true });
 });
 
-authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermission('roles.manage', 'admin.users'), (req: AuthedRequest, res) => {
+authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermission('roles.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const roleId = Number(req.params.roleId);
   const { permissionIds } = req.body || {};
@@ -1024,12 +1035,12 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'permissionIds array is required' });
     return;
   }
-  const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as { id: number; code: string; name_ar: string } | undefined;
+  const role = await db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as { id: number; code: string; name_ar: string } | undefined;
   if (!role) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Role not found' });
     return;
   }
-  const valid = db.prepare('SELECT id, code FROM permissions').all() as Array<{ id: number; code: string }>;
+  const valid = await db.prepare('SELECT id, code FROM permissions').all() as Array<{ id: number; code: string }>;
   const validIds = new Set(valid.map((p) => p.id));
   const wanted = [...new Set(permissionIds.map((x: unknown) => Number(x)).filter((n: number) => validIds.has(n)))];
   const adminUsersId = valid.find((p) => p.code === 'admin.users')?.id;
@@ -1042,9 +1053,9 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
   // Last-roles-manager guard: the system must never lose every holder
   // of roles.manage.
   const rolesManageId = valid.find((p) => p.code === 'roles.manage')?.id;
-  const beforeIds = (db.prepare('SELECT permission_id FROM role_permissions WHERE role_id = ?').all(roleId) as Array<{ permission_id: number }>).map((r) => r.permission_id);
+  const beforeIds = (await db.prepare('SELECT permission_id FROM role_permissions WHERE role_id = ?').all(roleId) as Array<{ permission_id: number }>).map((r) => r.permission_id);
   if (rolesManageId && beforeIds.includes(rolesManageId) && !wanted.includes(rolesManageId)) {
-    const otherHolders = db
+    const otherHolders = await db
       .prepare(`SELECT COUNT(*) AS c FROM role_permissions WHERE permission_id = ? AND role_id != ?`)
       .get(rolesManageId, roleId) as { c: number };
     if (Number(otherHolders.c || 0) === 0) {
@@ -1055,12 +1066,13 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
   const codeById = new Map(valid.map((p) => [p.id, p.code]));
   const granted = wanted.filter((id) => !beforeIds.includes(id));
   const revoked = beforeIds.filter((id) => !wanted.includes(id));
-  withTransaction(db, () => {
-    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
+  await withTransaction(async () => {
+    const db = getDb();
+    await db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
     for (const pid of wanted) {
-      db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)').run(roleId, pid);
+      await db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)').run(roleId, pid);
     }
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: req.user!.propertyId,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1071,14 +1083,14 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
       after: { roleCode: role.code, permissionIds: wanted, granted: granted.map((id) => codeById.get(id)), revoked: revoked.map((id) => codeById.get(id)) }
     });
     for (const id of granted) {
-      writeRoleChangeLog(db, {
+      await writeRoleChangeLog(db, {
         propertyId: req.user!.propertyId, actorId: req.user!.id, targetType: 'PERMISSION', targetId: id,
         targetLabel: role.name_ar, changeKind: 'PERMISSION_GRANTED',
         detailAr: `أضاف صلاحية ${codeById.get(id)} لدور ${role.name_ar}`
       });
     }
     for (const id of revoked) {
-      writeRoleChangeLog(db, {
+      await writeRoleChangeLog(db, {
         propertyId: req.user!.propertyId, actorId: req.user!.id, targetType: 'PERMISSION', targetId: id,
         targetLabel: role.name_ar, changeKind: 'PERMISSION_REVOKED',
         detailAr: `أزال صلاحية ${codeById.get(id)} من دور ${role.name_ar}`
@@ -1088,7 +1100,7 @@ authRouter.put('/admin/roles/:roleId/permissions', requireAuth, requirePermissio
   res.json({ ok: true, permissionCount: wanted.length });
 });
 
-authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   // Audit log filters (program item 19, GAP §19): entity type + action
@@ -1112,34 +1124,39 @@ authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'
     // Escape LIKE wildcards so a search for '100%' does not match '1000'.
     const escaped = q.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
     const like = `%${escaped}%`;
-    where.push(`(username LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR entity_type LIKE ? ESCAPE '\\' OR entity_id LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\')`);
+    where.push(`(lower(username) LIKE lower(?) ESCAPE '\\' OR lower(action) LIKE lower(?) ESCAPE '\\' OR lower(entity_type) LIKE lower(?) ESCAPE '\\' OR lower(entity_id) LIKE lower(?) ESCAPE '\\' OR lower(reason) LIKE lower(?) ESCAPE '\\')`);
     params.push(like, like, like, like, like);
   }
   const whereSql = where.join(' AND ');
 
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE ${whereSql}`)
     .get(...params) as { cnt: number };
   const total = Number(totalRow?.cnt || 0);
-  const logs = db
+  const logs = await db
     .prepare(`SELECT * FROM audit_logs WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`)
     .all(...params, pageSize, offset);
   const entityTypes = (
-    db.prepare('SELECT DISTINCT entity_type AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
+    await db.prepare('SELECT DISTINCT entity_type AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
   ).map((r) => r.v);
   const actions = (
-    db.prepare('SELECT DISTINCT action AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
+    await db.prepare('SELECT DISTINCT action AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
   ).map((r) => r.v);
   res.json({ logs, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)), entityTypes, actions });
 });
 
-authRouter.get('/admin/backups', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+authRouter.get('/admin/backups', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const backups = db.prepare('SELECT * FROM backups WHERE property_id = ? ORDER BY id DESC LIMIT 50').all(req.user!.propertyId);
+  const backups = await db.prepare('SELECT * FROM backups WHERE property_id = ? ORDER BY id DESC LIMIT 50').all(req.user!.propertyId);
   res.json({ backups });
 });
 
-authRouter.post('/admin/backups', requireAuth, requirePermission('admin.settings'), (req: AuthedRequest, res) => {
+authRouter.post('/admin/backups', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+  // SQLite VACUUM INTO backup — not available on Postgres yet.
+  if (isPostgres()) {
+    res.status(501).json({ error: 'NOT_SUPPORTED', message: 'Database backup is not available for Postgres yet (pg_dump implementation pending)' });
+    return;
+  }
   const db = getDb();
   const pid = req.user!.propertyId;
   const dir = path.resolve(process.env.KELANY_BACKUP_DIR || './data/backups');
@@ -1147,7 +1164,7 @@ authRouter.post('/admin/backups', requireAuth, requirePermission('admin.settings
   const fullPath = path.join(dir, fileName);
   createDatabaseBackup(fullPath);
   const stat = fs.statSync(fullPath);
-  const resIns = db
+  const resIns = await db
     .prepare('INSERT INTO backups (property_id, file_name, file_path, size_bytes, created_by, notes) VALUES (?, ?, ?, ?, ?, ?)')
     .run(pid, fileName, fullPath, stat.size, req.user!.id, req.body?.notes || 'Manual backup');
   res.status(201).json({ id: Number(resIns.lastInsertRowid), fileName, sizeBytes: stat.size });

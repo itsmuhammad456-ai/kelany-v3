@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import {
@@ -197,45 +197,45 @@ export function nowSql(): string {
   return new Date().toISOString().slice(0, 19).replace('T', ' ');
 }
 
-function fdBoxIdOrThrow(db: DatabaseSync, propertyId: number): number {
-  const id = getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
+async function fdBoxIdOrThrow(db: Db, propertyId: number): Promise<number> {
+  const id = await getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
   if (!id) throw new AccountingError('CASH_BOX_NOT_FOUND', 'خزينة الاستقبال غير موجودة', 404);
   return id;
 }
 
-function mainBoxIdOrThrow(db: DatabaseSync, propertyId: number): number {
-  const id = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+async function mainBoxIdOrThrow(db: Db, propertyId: number): Promise<number> {
+  const id = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
   if (!id) throw new AccountingError('CASH_BOX_NOT_FOUND', 'الخزينة الرئيسية غير موجودة', 404);
   return id;
 }
 
-function getShiftOrThrow(db: DatabaseSync, propertyId: number, shiftId: number): ShiftRow {
-  const row = db
+async function getShiftOrThrow(db: Db, propertyId: number, shiftId: number): Promise<ShiftRow> {
+  const row = await db
     .prepare('SELECT * FROM fd_shifts WHERE id = ? AND property_id = ?')
     .get(shiftId, propertyId) as ShiftRow | undefined;
   if (!row) throw new AccountingError('SHIFT_NOT_FOUND', 'الوردية غير موجودة', 404);
   return row;
 }
 
-function userName(db: DatabaseSync, userId: number | null | undefined): string {
+async function userName(db: Db, userId: number | null | undefined): Promise<string> {
   if (!userId) return '—';
-  const row = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
+  const row = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
   return row?.full_name || '—';
 }
 
-function withNames(db: DatabaseSync, shift: ShiftRow): ShiftRow {
+async function withNames(db: Db, shift: ShiftRow): Promise<ShiftRow> {
   return {
     ...shift,
-    opened_by_name: userName(db, shift.opened_by),
-    closed_by_name: shift.closed_by ? userName(db, shift.closed_by) : undefined,
-    received_by_name: shift.received_by ? userName(db, shift.received_by) : undefined
+    opened_by_name: await userName(db, shift.opened_by),
+    closed_by_name: shift.closed_by ? await userName(db, shift.closed_by) : undefined,
+    received_by_name: shift.received_by ? await userName(db, shift.received_by) : undefined
   };
 }
 
 /** FD portions of the base-currency CASH-kind containers (the drawer). */
-function fdBaseCashPortionTotal(db: DatabaseSync, propertyId: number, fdBoxId: number): number {
-  const base = getBaseCurrency(db, propertyId);
-  const row = db
+async function fdBaseCashPortionTotal(db: Db, propertyId: number, fdBoxId: number): Promise<number> {
+  const base = await getBaseCurrency(db, propertyId);
+  const row = await db
     .prepare(
       `SELECT COALESCE(SUM(cbc.balance), 0) AS t
        FROM cash_box_containers cbc
@@ -248,12 +248,12 @@ function fdBaseCashPortionTotal(db: DatabaseSync, propertyId: number, fdBoxId: n
 
 // ---------------------------------------------------------------- open
 
-export function openShift(
-  db: DatabaseSync,
+export async function openShift(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   input: { shiftName: string; openingCashCounted: number }
-): ShiftRow {
+): Promise<ShiftRow> {
   const shiftName = String(input.shiftName || '').toUpperCase();
   if (!SHIFT_NAMES.includes(shiftName as (typeof SHIFT_NAMES)[number])) {
     throw new AccountingError('INVALID_SHIFT_NAME', 'اسم الوردية يجب أن يكون MORNING أو EVENING أو NIGHT', 400);
@@ -262,23 +262,23 @@ export function openShift(
   if (!Number.isFinite(counted) || counted < 0) {
     throw new AccountingError('INVALID_AMOUNT', 'عدّ الدرج عند الفتح يجب أن يكون رقمًا ≥ صفر', 400);
   }
-  const open = db
+  const open = await db
     .prepare(`SELECT id FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' LIMIT 1`)
     .get(propertyId) as { id: number } | undefined;
   if (open) {
     throw new AccountingError('SHIFT_ALREADY_OPEN', 'توجد وردية مفتوحة بالفعل — أغلقها أولاً قبل فتح وردية جديدة', 409);
   }
-  const fdBoxId = fdBoxIdOrThrow(db, propertyId);
-  const openingSystem = fdBaseCashPortionTotal(db, propertyId, fdBoxId);
-  const shiftNumber = nextSequenceNumber(db, 'fd_shifts', 'shift_number', 'SH', propertyId);
-  const res = db
+  const fdBoxId = await fdBoxIdOrThrow(db, propertyId);
+  const openingSystem = await fdBaseCashPortionTotal(db, propertyId, fdBoxId);
+  const shiftNumber = await nextSequenceNumber(db, 'fd_shifts', 'shift_number', 'SH', propertyId);
+  const res = await db
     .prepare(
       `INSERT INTO fd_shifts (property_id, shift_number, shift_name, shift_date, cash_box_id, status, opened_by, opened_at, opening_cash_counted, opening_cash_system)
        VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)`
     )
     .run(propertyId, shiftNumber, shiftName, formatDateISO(), fdBoxId, user.id, nowSql(), counted, openingSystem);
-  const shift = getShiftOrThrow(db, propertyId, Number(res.lastInsertRowid));
-  writeArabicAuditLog(db, {
+  const shift = await getShiftOrThrow(db, propertyId, Number(res.lastInsertRowid));
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -286,10 +286,10 @@ export function openShift(
     entityType: 'FD_SHIFT',
     entityId: shift.id,
     entityLabel: shiftNumber,
-    messageAr: `تم فتح وردية ${shiftName} (${shiftNumber}) — عدّ الدرج عند الفتح ${counted} ${getBaseCurrency(db, propertyId)}، ورصيد النظام ${openingSystem}`,
+    messageAr: `تم فتح وردية ${shiftName} (${shiftNumber}) — عدّ الدرج عند الفتح ${counted} ${await getBaseCurrency(db, propertyId)}، ورصيد النظام ${openingSystem}`,
     after: { shiftNumber, shiftName, openingCashCounted: counted, openingCashSystem: openingSystem }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'SHIFT_OPENED',
     audience: { roleCodes: ['HOTEL_MANAGER', 'FRONT_DESK_MANAGER'] },
@@ -303,7 +303,7 @@ export function openShift(
     dedupKey: `SHIFT_OPENED:${shiftNumber}`
   });
   broadcastEvent(propertyId, 'SHIFT_OPENED', { shiftId: shift.id, shiftNumber });
-  return withNames(db, shift);
+  return await withNames(db, shift);
 }
 
 // ------------------------------------------------------- close helpers
@@ -356,14 +356,14 @@ function computeBreakdown(drafts: CloseOpDraft[], base: string): MethodBreakdown
 
 // ---------------------------------------------------------------- close
 
-export function closeShift(
-  db: DatabaseSync,
+export async function closeShift(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   shiftId: number,
   input: { countedCash: number; ledgerNotes?: string }
-): { shift: ShiftRow; envelope: ReturnType<typeof buildEnvelope> } {
-  const shift = getShiftOrThrow(db, propertyId, shiftId);
+): Promise<{ shift: ShiftRow; envelope: Awaited<ReturnType<typeof buildEnvelope>> }> {
+  const shift = await getShiftOrThrow(db, propertyId, shiftId);
   if (shift.status !== 'OPEN') {
     throw new AccountingError('SHIFT_NOT_OPEN', 'هذه الوردية ليست مفتوحة', 409);
   }
@@ -371,7 +371,7 @@ export function closeShift(
   if (!Number.isFinite(counted) || counted < 0) {
     throw new AccountingError('INVALID_AMOUNT', 'عدّ الدرج عند الإغلاق يجب أن يكون رقمًا ≥ صفر', 400);
   }
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   const fdBoxId = shift.cash_box_id;
   const closedAt = nowSql();
   const openedAt = shift.opened_at;
@@ -379,7 +379,7 @@ export function closeShift(
   // --- Snapshot: every payment recorded against the FD box in the
   // window (any status — the snapshot records it; only PENDING rows
   // are receivable) + every expense created in the window.
-  const payRows = db
+  const payRows = await db
     .prepare(
       `SELECT p.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.primary_box_id AS container_primary_box
        FROM payments p
@@ -388,7 +388,7 @@ export function closeShift(
        ORDER BY p.payment_number ASC`
     )
     .all(propertyId, fdBoxId, openedAt, closedAt) as Array<Record<string, unknown>>;
-  const expRows = db
+  const expRows = await db
     .prepare(
       `SELECT e.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.primary_box_id AS container_primary_box
        FROM expenses e
@@ -448,7 +448,7 @@ export function closeShift(
   // (an expense approved mid-shift posts against its container's
   // PRIMARY box portion, not the FD drawer, so its amount is
   // subtracted explicitly — the cash physically left the drawer).
-  const postedRows = db
+  const postedRows = await db
     .prepare(
       `SELECT COALESCE(SUM(cct.signed_amount), 0) AS t
        FROM cash_container_transactions cct
@@ -484,7 +484,7 @@ export function closeShift(
 
   // --- Freeze the snapshot rows.
   for (const d of drafts) {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO fd_shift_operations (property_id, shift_id, operation_type, entity_type, entity_id, approval_request_id, payment_number, payment_method, container_id, direction, amount, currency, recorded_by, recorded_at, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -493,15 +493,15 @@ export function closeShift(
     );
   }
 
-  db.prepare(
+  await db.prepare(
     `UPDATE fd_shifts
      SET status = 'CLOSED', closed_by = ?, closed_at = ?, counted_cash = ?, expected_cash = ?, variance = ?,
          method_breakdown_json = ?, ledger_notes = ?
      WHERE id = ? AND property_id = ? AND status = 'OPEN'`
   ).run(user.id, closedAt, counted, expected, variance, JSON.stringify(breakdown), String(input.ledgerNotes || ''), shift.id, propertyId);
 
-  const closed = withNames(db, getShiftOrThrow(db, propertyId, shift.id));
-  writeArabicAuditLog(db, {
+  const closed = await withNames(db, await getShiftOrThrow(db, propertyId, shift.id));
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -512,7 +512,7 @@ export function closeShift(
     messageAr: `أُغلقت وردية ${shift.shift_name} (${shift.shift_number}) — المتوقع ${expected} ${base}، والمعدود ${counted} ${base}، والفرق ${variance} ${base} — ${drafts.length} عملية في الظرف`,
     after: { shiftNumber: shift.shift_number, expectedCash: expected, countedCash: counted, variance, operations: drafts.length, methodBreakdown: breakdown }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'SHIFT_CLOSED',
     audience: { roleCodes: ['HOTEL_MANAGER', 'FRONT_DESK_MANAGER'] },
@@ -526,7 +526,7 @@ export function closeShift(
     dedupKey: `SHIFT_CLOSED:${shift.shift_number}`
   });
   if (variance !== 0) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'CASH_SHORTAGE',
       severity: variance < 0 ? 'error' : 'warning',
@@ -542,12 +542,12 @@ export function closeShift(
     });
   }
   broadcastEvent(propertyId, 'SHIFT_CLOSED', { shiftId: shift.id, shiftNumber: shift.shift_number, variance });
-  return { shift: closed, envelope: buildEnvelope(db, propertyId, closed) };
+  return { shift: closed, envelope: await buildEnvelope(db, propertyId, closed) };
 }
 
 // ------------------------------------------------------------ envelope
 
-export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: ShiftRow): {
+export async function buildEnvelope(db: Db, propertyId: number, shift: ShiftRow): Promise<{
   shift: ShiftRow;
   breakdown: MethodBreakdown;
   operations: ShiftOperationRow[];
@@ -555,13 +555,13 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
   paySequenceGap: { hasGap: boolean; missing: string[] };
   fdBoxCode: string;
   mainBoxCode: string;
-} {
-  const base = getBaseCurrency(db, propertyId);
-  const fdBox = db.prepare('SELECT code FROM cash_boxes WHERE id = ?').get(shift.cash_box_id) as { code: string } | undefined;
-  const mainBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
-  const mainBox = mainBoxId ? (db.prepare('SELECT code FROM cash_boxes WHERE id = ?').get(mainBoxId) as { code: string } | undefined) : undefined;
+}> {
+  const base = await getBaseCurrency(db, propertyId);
+  const fdBox = await db.prepare('SELECT code FROM cash_boxes WHERE id = ?').get(shift.cash_box_id) as { code: string } | undefined;
+  const mainBoxId = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
+  const mainBox = mainBoxId ? (await db.prepare('SELECT code FROM cash_boxes WHERE id = ?').get(mainBoxId) as { code: string } | undefined) : undefined;
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT so.*,
               u.full_name AS recorded_by_name,
@@ -601,9 +601,9 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
     if (ps === 'PENDING_APPROVAL') return 'PENDING';
     return frozen;
   };
-  const operations: ShiftOperationRow[] = rows.map((r) => {
+  const operations: ShiftOperationRow[] = await Promise.all(rows.map(async (r) => {
     const container = r.container_id
-      ? (db.prepare('SELECT primary_box_id FROM cash_containers WHERE id = ?').get(Number(r.container_id)) as { primary_box_id: number | null } | undefined)
+      ? (await db.prepare('SELECT primary_box_id FROM cash_containers WHERE id = ?').get(Number(r.container_id)) as { primary_box_id: number | null } | undefined)
       : undefined;
     const crossBox =
       r.operation_type === 'EXPENSE' && container?.primary_box_id !== null && container?.primary_box_id !== undefined && Number(container.primary_box_id) !== Number(shift.cash_box_id)
@@ -642,7 +642,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
       payee: (r.payee as string | null) ?? null,
       cross_box_note: crossBox
     };
-  });
+  }));
 
   // Live per-method breakdown (pending/approved split follows the
   // operations' CURRENT state, so a single approval after close
@@ -684,7 +684,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
   // the container currency).
   for (const d of drafts) {
     if (!d.containerId) continue;
-    const c = db.prepare('SELECT kind, currency FROM cash_containers WHERE id = ?').get(d.containerId) as
+    const c = await db.prepare('SELECT kind, currency FROM cash_containers WHERE id = ?').get(d.containerId) as
       | { kind: string; currency: string }
       | undefined;
     if (c) {
@@ -702,7 +702,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
   // sequence is global per property, so the window query ignores the
   // cash box (a buffet payment recorded in the window takes a number
   // too — it is not a gap in the FD sequence).
-  const payNumbers = db
+  const payNumbers = await db
     .prepare(
       `SELECT payment_number FROM payments
        WHERE property_id = ? AND created_at >= ? AND created_at <= ? AND payment_number LIKE 'PAY-%'
@@ -732,7 +732,7 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
   }
 
   return {
-    shift: withNames(db, shift),
+    shift: await withNames(db, shift),
     breakdown,
     operations,
     ledgerUnmatched,
@@ -742,16 +742,16 @@ export function buildEnvelope(db: DatabaseSync, propertyId: number, shift: Shift
   };
 }
 
-export function getEnvelope(db: DatabaseSync, propertyId: number, shiftId: number) {
-  const shift = getShiftOrThrow(db, propertyId, shiftId);
-  return buildEnvelope(db, propertyId, shift);
+export async function getEnvelope(db: Db, propertyId: number, shiftId: number) {
+  const shift = await getShiftOrThrow(db, propertyId, shiftId);
+  return await buildEnvelope(db, propertyId, shift);
 }
 
-export function listShifts(
-  db: DatabaseSync,
+export async function listShifts(
+  db: Db,
   propertyId: number,
   query: { status?: string; date?: string; shiftName?: string; page?: number; pageSize?: number }
-): { shifts: ShiftRow[]; total: number; page: number; pageSize: number } {
+): Promise<{ shifts: ShiftRow[]; total: number; page: number; pageSize: number }> {
   const page = Math.max(1, Number(query.page || 1));
   const pageSize = Math.min(50, Math.max(1, Number(query.pageSize || 10)));
   const where: string[] = ['property_id = ?'];
@@ -768,30 +768,30 @@ export function listShifts(
     where.push('shift_name = ?');
     params.push(String(query.shiftName).toUpperCase());
   }
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS c FROM fd_shifts WHERE ${where.join(' AND ')}`)
     .get(...params) as { c: number };
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT * FROM fd_shifts WHERE ${where.join(' AND ')} ORDER BY opened_at DESC, id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, pageSize, (page - 1) * pageSize) as unknown as ShiftRow[];
-  return { shifts: rows.map((s) => withNames(db, s)), total: Number(totalRow?.c || 0), page, pageSize };
+  return { shifts: await Promise.all(rows.map(async (s) => await withNames(db, s))), total: Number(totalRow?.c || 0), page, pageSize };
 }
 
-export function getCurrentShift(db: DatabaseSync, propertyId: number): ShiftRow | null {
-  const open = db
+export async function getCurrentShift(db: Db, propertyId: number): Promise<ShiftRow | null> {
+  const open = await db
     .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1`)
     .get(propertyId) as ShiftRow | undefined;
-  if (open) return withNames(db, open);
-  const closed = db
+  if (open) return await withNames(db, open);
+  const closed = await db
     .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? AND status = 'CLOSED' ORDER BY opened_at DESC LIMIT 1`)
     .get(propertyId) as ShiftRow | undefined;
-  if (closed) return withNames(db, closed);
-  const latest = db
+  if (closed) return await withNames(db, closed);
+  const latest = await db
     .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? ORDER BY opened_at DESC, id DESC LIMIT 1`)
     .get(propertyId) as ShiftRow | undefined;
-  return latest ? withNames(db, latest) : null;
+  return latest ? await withNames(db, latest) : null;
 }
 
 // --------------------------------------------------------------- receive
@@ -816,13 +816,13 @@ export interface ReceiveTransferResult {
   fxUnconverted: boolean;
 }
 
-export function receiveShift(
-  db: DatabaseSync,
+export async function receiveShift(
+  db: Db,
   propertyId: number,
   manager: AuthUser,
   shiftId: number,
   input: { varianceReason?: string; ledgerNotes?: string }
-): {
+): Promise<{
   shift: ShiftRow;
   received: boolean;
   results: ReceiveOpResult[];
@@ -830,15 +830,15 @@ export function receiveShift(
   varianceJournalEntryId: number | null;
   ledgerUnmatchedCount: number;
   summary: { approved: number; rejected: number; skipped: number; failed: number; stillPending: number };
-} {
-  const shift = getShiftOrThrow(db, propertyId, shiftId);
+}> {
+  const shift = await getShiftOrThrow(db, propertyId, shiftId);
   if (shift.status !== 'CLOSED') {
     if (['RECEIVED', 'PARTIALLY_RECEIVED', 'RECEIVED_WITH_SHORTAGE', 'RECEIVED_WITH_OVERAGE'].includes(shift.status)) {
       throw new AccountingError('SHIFT_ALREADY_RECEIVED', 'هذه الوردية مستلَمة بالفعل — لا يمكن استلامها مرتين', 409);
     }
     throw new AccountingError('SHIFT_NOT_CLOSED', 'الوردية ليست مغلقة بعد — أغلقها أولاً قبل الاستلام', 409);
   }
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   const variance = roundMoney(Number(shift.variance || 0));
   const varianceReason = String(input.varianceReason || '').trim();
   if (variance !== 0 && varianceReason.length < 10) {
@@ -849,9 +849,9 @@ export function receiveShift(
     );
   }
   const fdBoxId = shift.cash_box_id;
-  const mainBoxId = mainBoxIdOrThrow(db, propertyId);
+  const mainBoxId = await mainBoxIdOrThrow(db, propertyId);
 
-  const ops = db
+  const ops = await db
     .prepare('SELECT * FROM fd_shift_operations WHERE property_id = ? AND shift_id = ? ORDER BY id ASC')
     .all(propertyId, shift.id) as Array<Record<string, unknown>>;
 
@@ -890,18 +890,18 @@ export function receiveShift(
     const approvalId = op.approval_request_id ? Number(op.approval_request_id) : null;
     if (!approvalId) {
       failed += 1;
-      db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run('لا يوجد طلب اعتماد مرتبط بهذه العملية', opId);
+      await db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run('لا يوجد طلب اعتماد مرتبط بهذه العملية', opId);
       results.push({ operationId: opId, paymentNumber, status: 'FAILED', note: 'لا يوجد طلب اعتماد مرتبط بهذه العملية' });
       continue;
     }
     // The request may already have been decided individually between
     // close and receive — mirror it instead of re-deciding.
-    const reqRow = db.prepare('SELECT status, rejection_reason FROM approval_requests WHERE id = ? AND property_id = ?').get(approvalId, propertyId) as
+    const reqRow = await db.prepare('SELECT status, rejection_reason FROM approval_requests WHERE id = ? AND property_id = ?').get(approvalId, propertyId) as
       | { status: string; rejection_reason: string | null }
       | undefined;
     if (reqRow && reqRow.status === 'APPROVED') {
       approved += 1;
-      db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت منفرداً قبل الاستلام', opId);
+      await db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت منفرداً قبل الاستلام', opId);
       results.push({ operationId: opId, paymentNumber, status: 'APPROVED', note: 'اعتُمدت منفرداً قبل الاستلام' });
       if (op.operation_type === 'EXPENSE' && op.container_id) {
         approvedExpenseByContainer.set(Number(op.container_id), roundMoney((approvedExpenseByContainer.get(Number(op.container_id)) || 0) + Number(op.amount || 0)));
@@ -911,12 +911,12 @@ export function receiveShift(
     if (reqRow && reqRow.status === 'REJECTED') {
       rejected += 1;
       const note = `رُفضت منفرداً: ${reqRow.rejection_reason || ''}`.trim();
-      db.prepare(`UPDATE fd_shift_operations SET status = 'REJECTED', decision_note = ? WHERE id = ?`).run(note, opId);
+      await db.prepare(`UPDATE fd_shift_operations SET status = 'REJECTED', decision_note = ? WHERE id = ?`).run(note, opId);
       results.push({ operationId: opId, paymentNumber, status: 'REJECTED', note });
       continue;
     }
     try {
-      const decided = decideApprovalRequest(db, {
+      const decided = await decideApprovalRequest(db, {
         propertyId,
         approvalId,
         decision: 'APPROVED',
@@ -925,7 +925,7 @@ export function receiveShift(
       });
       if (decided.executed) {
         approved += 1;
-        db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت ضمن استلام الوردية', opId);
+        await db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت ضمن استلام الوردية', opId);
         results.push({ operationId: opId, paymentNumber, status: 'APPROVED', note: 'اعتُمدت ضمن استلام الوردية' });
         if (op.operation_type === 'EXPENSE' && op.container_id) {
           approvedExpenseByContainer.set(Number(op.container_id), roundMoney((approvedExpenseByContainer.get(Number(op.container_id)) || 0) + Number(op.amount || 0)));
@@ -934,7 +934,7 @@ export function receiveShift(
         // Multi-level approval (e.g. REFUND level 1 of 2): the
         // operation stays pending for the next level.
         stillPending += 1;
-        db.prepare(`UPDATE fd_shift_operations SET status = 'PENDING', decision_note = ? WHERE id = ?`).run('اعتُمد المستوى الأول — بانتظار المستوى الثاني', opId);
+        await db.prepare(`UPDATE fd_shift_operations SET status = 'PENDING', decision_note = ? WHERE id = ?`).run('اعتُمد المستوى الأول — بانتظار المستوى الثاني', opId);
         results.push({ operationId: opId, paymentNumber, status: 'PENDING', note: 'اعتُمد المستوى الأول — بانتظار المستوى الثاني' });
       }
     } catch (err) {
@@ -943,33 +943,33 @@ export function receiveShift(
       const msg = String(e.message || 'تعذّر الاعتماد');
       if (code === 'SOD_VIOLATION') {
         skipped += 1;
-        db.prepare(`UPDATE fd_shift_operations SET status = 'SKIPPED', decision_note = ? WHERE id = ?`).run('SELF_RECORDED — سجّلها المستلم نفسه؛ تبقى معلقة لمدير آخر', opId);
+        await db.prepare(`UPDATE fd_shift_operations SET status = 'SKIPPED', decision_note = ? WHERE id = ?`).run('SELF_RECORDED — سجّلها المستلم نفسه؛ تبقى معلقة لمدير آخر', opId);
         results.push({ operationId: opId, paymentNumber, status: 'SKIPPED', note: 'SELF_RECORDED — سجّلها المستلم نفسه؛ تبقى معلقة لمدير آخر' });
       } else if (code === 'ROLE_NOT_AUTHORIZED') {
         skipped += 1;
-        db.prepare(`UPDATE fd_shift_operations SET status = 'SKIPPED', decision_note = ? WHERE id = ?`).run('ROLE_NOT_AUTHORIZED — دور المستلم لا يخوّل اعتماد هذا النوع من العمليات', opId);
+        await db.prepare(`UPDATE fd_shift_operations SET status = 'SKIPPED', decision_note = ? WHERE id = ?`).run('ROLE_NOT_AUTHORIZED — دور المستلم لا يخوّل اعتماد هذا النوع من العمليات', opId);
         results.push({ operationId: opId, paymentNumber, status: 'SKIPPED', note: 'ROLE_NOT_AUTHORIZED — دور المستلم لا يخوّل اعتماد هذا النوع' });
       } else if (code === 'ALREADY_DECIDED') {
         // Race: re-read the request and mirror the real outcome.
-        const again = db.prepare('SELECT status, rejection_reason FROM approval_requests WHERE id = ?').get(approvalId) as
+        const again = await db.prepare('SELECT status, rejection_reason FROM approval_requests WHERE id = ?').get(approvalId) as
           | { status: string; rejection_reason: string | null }
           | undefined;
         if (again?.status === 'APPROVED') {
           approved += 1;
-          db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت منفرداً قبل الاستلام', opId);
+          await db.prepare(`UPDATE fd_shift_operations SET status = 'APPROVED', decision_note = ? WHERE id = ?`).run('اعتُمدت منفرداً قبل الاستلام', opId);
           results.push({ operationId: opId, paymentNumber, status: 'APPROVED', note: 'اعتُمدت منفرداً قبل الاستلام' });
         } else if (again?.status === 'REJECTED') {
           rejected += 1;
-          db.prepare(`UPDATE fd_shift_operations SET status = 'REJECTED', decision_note = ? WHERE id = ?`).run(`رُفضت منفرداً: ${again.rejection_reason || ''}`, opId);
+          await db.prepare(`UPDATE fd_shift_operations SET status = 'REJECTED', decision_note = ? WHERE id = ?`).run(`رُفضت منفرداً: ${again.rejection_reason || ''}`, opId);
           results.push({ operationId: opId, paymentNumber, status: 'REJECTED', note: `رُفضت منفرداً: ${again.rejection_reason || ''}` });
         } else {
           failed += 1;
-          db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run(msg, opId);
+          await db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run(msg, opId);
           results.push({ operationId: opId, paymentNumber, status: 'FAILED', note: msg });
         }
       } else {
         failed += 1;
-        db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run(msg, opId);
+        await db.prepare(`UPDATE fd_shift_operations SET status = 'FAILED', decision_note = ? WHERE id = ?`).run(msg, opId);
         results.push({ operationId: opId, paymentNumber, status: 'FAILED', note: msg });
       }
     }
@@ -982,7 +982,7 @@ export function receiveShift(
   // approve payment receipts lands here with per-op skips.)
   if (pendingOps > 0 && approved === 0) {
     return {
-      shift: withNames(db, getShiftOrThrow(db, propertyId, shift.id)),
+      shift: await withNames(db, await getShiftOrThrow(db, propertyId, shift.id)),
       received: false,
       results,
       transfers: [],
@@ -1000,12 +1000,12 @@ export function receiveShift(
   if (variance !== 0) {
     // The drawer is the base-currency CASH container holding the
     // largest FD portion (in practice the shared cash pot).
-    const cashContainers = db
+    const cashContainers = await db
       .prepare(
         `SELECT cc.*, COALESCE(cbc.balance, 0) AS fd_portion
          FROM cash_containers cc
          LEFT JOIN cash_box_containers cbc ON cbc.container_id = cc.id AND cbc.cash_box_id = ? AND cbc.property_id = ?
-         WHERE cc.property_id = ? AND cc.kind = 'CASH' AND UPPER(cc.currency) = ? AND cc.is_active = 1
+         WHERE cc.property_id = ? AND cc.kind = 'CASH' AND UPPER(cc.currency) = ? AND cc.is_active = true
          ORDER BY fd_portion DESC, cc.id ASC`
       )
       .all(fdBoxId, propertyId, propertyId, base.toUpperCase()) as Array<ContainerRow & { fd_portion: number }>;
@@ -1015,9 +1015,9 @@ export function receiveShift(
     }
     const absVar = Math.abs(variance);
     const shortage = variance < 0;
-    const shortageAcc = getAccountIdByRole(db, propertyId, 'CASH_COUNT_SHORTAGE');
-    const overageAcc = getAccountIdByRole(db, propertyId, 'CASH_COUNT_GAIN');
-    const je = postJournalEntry(db, {
+    const shortageAcc = await getAccountIdByRole(db, propertyId, 'CASH_COUNT_SHORTAGE');
+    const overageAcc = await getAccountIdByRole(db, propertyId, 'CASH_COUNT_GAIN');
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'SHIFT_RECEIVE',
@@ -1041,7 +1041,7 @@ export function receiveShift(
     varianceJeId = je.id;
     // The portion moves with the journal so the FD portion equals
     // the counted cash (delta = variance: shortage reduces it).
-    applyContainerDelta(db, propertyId, drawer, variance, {
+    await applyContainerDelta(db, propertyId, drawer, variance, {
       txType: 'ADJUSTMENT',
       boxTxType: 'ADJUSTMENT',
       description: shortage
@@ -1062,15 +1062,15 @@ export function receiveShift(
   // physically left the FD drawer): it moves FD→primary with no GL
   // effect, so the FD portion ends at the float and the primary
   // portion is made whole.
-  const float = getShiftDrawerFloat(db, propertyId);
+  const float = await getShiftDrawerFloat(db, propertyId);
   const transfers: ReceiveTransferResult[] = [];
   const transferJeIds: number[] = [];
-  const containers = db
+  const containers = await db
     .prepare(
       `SELECT cc.*, COALESCE(cbc.balance, 0) AS fd_portion
        FROM cash_containers cc
        JOIN cash_box_containers cbc ON cbc.container_id = cc.id AND cbc.cash_box_id = ? AND cbc.property_id = ?
-       WHERE cc.property_id = ? AND cc.is_active = 1 AND COALESCE(cbc.balance, 0) != 0
+       WHERE cc.property_id = ? AND cc.is_active = true AND COALESCE(cbc.balance, 0) != 0
        ORDER BY cc.id ASC`
     )
     .all(fdBoxId, propertyId, propertyId) as Array<ContainerRow & { fd_portion: number }>;
@@ -1083,7 +1083,7 @@ export function receiveShift(
     let crossBox = 0;
     const expTotal = approvedExpenseByContainer.get(c.id) || 0;
     if (expTotal > 0) {
-      const primaryBox = resolvePortionBoxId(db, propertyId, c, null);
+      const primaryBox = await resolvePortionBoxId(db, propertyId, c, null);
       if (primaryBox !== null && Number(primaryBox) !== Number(fdBoxId)) crossBox = roundMoney(expTotal);
     }
     const floatKept = isBaseCash ? Math.min(float, portionBefore) : 0;
@@ -1101,12 +1101,12 @@ export function receiveShift(
       let baseAmount: number | null = null;
       if (cur === base.toUpperCase()) baseAmount = transferAmt;
       else {
-        const stored = getStoredRate(db, propertyId, cur, base);
+        const stored = await getStoredRate(db, propertyId, cur, base);
         if (stored) baseAmount = roundMoney(transferAmt * stored.rate);
         else fxUnconverted = true;
       }
       if (baseAmount !== null) {
-        const je = postJournalEntry(db, {
+        const je = await postJournalEntry(db, {
           propertyId,
           entryDate: formatDateISO(),
           sourceModule: 'SHIFT_RECEIVE',
@@ -1123,7 +1123,7 @@ export function receiveShift(
         jeId = je.id;
         transferJeIds.push(je.id);
       }
-      applyContainerDelta(db, propertyId, c, -transferAmt, {
+      await applyContainerDelta(db, propertyId, c, -transferAmt, {
         txType: 'TRANSFER_OUT',
         boxTxType: 'TRANSFER_OUT',
         description: `استلام وردية ${shift.shift_number} — نقل إلى الخزينة الرئيسية`,
@@ -1132,7 +1132,7 @@ export function receiveShift(
         boxId: fdBoxId,
         userId: manager.id
       });
-      applyContainerDelta(db, propertyId, c, transferAmt, {
+      await applyContainerDelta(db, propertyId, c, transferAmt, {
         txType: 'TRANSFER_IN',
         boxTxType: 'TRANSFER_IN',
         description: `استلام وردية ${shift.shift_number} — وارد من خزينة الاستقبال`,
@@ -1143,10 +1143,10 @@ export function receiveShift(
       });
     }
     if (crossBox > 0) {
-      const primaryBox = resolvePortionBoxId(db, propertyId, c, null);
+      const primaryBox = await resolvePortionBoxId(db, propertyId, c, null);
       if (primaryBox !== null && Number(primaryBox) !== Number(fdBoxId)) {
-        const primaryNameRow = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ?').get(primaryBox) as { name_ar: string } | undefined;
-        applyContainerDelta(db, propertyId, c, -crossBox, {
+        const primaryNameRow = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ?').get(primaryBox) as { name_ar: string } | undefined;
+        await applyContainerDelta(db, propertyId, c, -crossBox, {
           txType: 'TRANSFER_OUT',
           boxTxType: 'TRANSFER_OUT',
           description: `تصحيح حصة مصروف وردية ${shift.shift_number} — المبلغ خرج فعلياً من درج الاستقبال وسُجل على حصة ${primaryNameRow?.name_ar || ''}`,
@@ -1155,7 +1155,7 @@ export function receiveShift(
           boxId: fdBoxId,
           userId: manager.id
         });
-        applyContainerDelta(db, propertyId, c, crossBox, {
+        await applyContainerDelta(db, propertyId, c, crossBox, {
           txType: 'TRANSFER_IN',
           boxTxType: 'TRANSFER_IN',
           description: `تصحيح حصة مصروف وردية ${shift.shift_number} — إعادة المبلغ إلى حصة ${primaryNameRow?.name_ar || ''}`,
@@ -1189,7 +1189,7 @@ export function receiveShift(
       : variance > 0
         ? 'RECEIVED_WITH_OVERAGE'
         : 'RECEIVED';
-  db.prepare(
+  await db.prepare(
     `UPDATE fd_shifts
      SET status = ?, received_by = ?, received_at = ?, variance_journal_entry_id = ?, transfer_journal_ids_json = ?,
          drawer_float = ?, ledger_unmatched_count = ?, ledger_notes = ?
@@ -1198,9 +1198,9 @@ export function receiveShift(
     finalStatus, manager.id, nowSql(), varianceJeId, JSON.stringify(transferJeIds),
     float, ledgerUnmatchedCount, String(input.ledgerNotes ?? shift.ledger_notes ?? ''), shift.id, propertyId
   );
-  const receivedShift = withNames(db, getShiftOrThrow(db, propertyId, shift.id));
+  const receivedShift = await withNames(db, await getShiftOrThrow(db, propertyId, shift.id));
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: manager.id,
     username: manager.username,
@@ -1221,7 +1221,7 @@ export function receiveShift(
   // (it updates the unread row the close already created).
   const recorderIds = [...new Set(ops.map((o) => Number(o.recorded_by)).filter((n) => Number.isFinite(n) && n > 0))];
   for (const rid of recorderIds) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'SHIFT_RECEIVED',
       audience: { userId: rid },
@@ -1236,7 +1236,7 @@ export function receiveShift(
     });
   }
   if (variance < 0) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'CASH_SHORTAGE',
       severity: 'error',
@@ -1266,48 +1266,48 @@ export function receiveShift(
 
 // ------------------------------------------------- method correction (D7)
 
-export function correctPaymentMethod(
-  db: DatabaseSync,
+export async function correctPaymentMethod(
+  db: Db,
   propertyId: number,
   manager: AuthUser,
   operationId: number,
   input: { containerId: number; gatewayReference?: string; proofPhotoPath?: string; reason: string }
-): { operation: ShiftOperationRow; payment: Record<string, unknown> } {
+): Promise<{ operation: ShiftOperationRow; payment: Record<string, unknown> }> {
   const reason = String(input.reason || '').trim();
   if (reason.length < 3) {
     throw new AccountingError('REASON_REQUIRED', 'سبب التصحيح مطلوب (3 أحرف على الأقل)', 400);
   }
-  const op = db
+  const op = await db
     .prepare('SELECT * FROM fd_shift_operations WHERE id = ? AND property_id = ?')
     .get(operationId, propertyId) as Record<string, unknown> | undefined;
   if (!op) throw new AccountingError('OPERATION_NOT_FOUND', 'العملية غير موجودة', 404);
   if (String(op.operation_type) !== 'PAYMENT') {
     throw new AccountingError('NOT_A_PAYMENT', 'تصحيح الطريقة متاح للدفعات فقط', 400);
   }
-  const payment = db
+  const payment = await db
     .prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?')
     .get(Number(op.entity_id), propertyId) as Record<string, unknown> | undefined;
   if (!payment) throw new AccountingError('PAYMENT_NOT_FOUND', 'الدفعة غير موجودة', 404);
   if (String(payment.status) !== 'PENDING_APPROVAL') {
     throw new AccountingError('PAYMENT_NOT_PENDING', 'لا يمكن تصحيح دفعة معتمدة أو مرفوضة — التصحيح للدفعات المعلقة فقط', 409);
   }
-  const container = getContainerOrThrow(db, propertyId, Number(input.containerId));
-  assertContainerCurrency(db, propertyId, container, String(payment.currency || getBaseCurrency(db, propertyId)));
+  const container = await getContainerOrThrow(db, propertyId, Number(input.containerId));
+  await assertContainerCurrency(db, propertyId, container, String(payment.currency || await getBaseCurrency(db, propertyId)));
   const oldMethod = String(payment.payment_method || '');
   const oldContainerId = payment.container_id ? Number(payment.container_id) : null;
-  const oldContainer = oldContainerId ? (db.prepare('SELECT name_ar FROM cash_containers WHERE id = ?').get(oldContainerId) as { name_ar: string } | undefined) : undefined;
+  const oldContainer = oldContainerId ? (await db.prepare('SELECT name_ar FROM cash_containers WHERE id = ?').get(oldContainerId) as { name_ar: string } | undefined) : undefined;
   const newMethod = methodForContainerKind(container.kind, oldMethod);
   const newReference = input.gatewayReference !== undefined ? String(input.gatewayReference) : String(payment.gateway_reference || '');
   const newPhoto = input.proofPhotoPath !== undefined ? String(input.proofPhotoPath) : String((payment as { proof_photo_path?: string }).proof_photo_path || '');
 
-  db.prepare(
+  await db.prepare(
     `UPDATE payments SET container_id = ?, payment_method = ?, gateway_reference = ?, proof_photo_path = ? WHERE id = ? AND property_id = ?`
   ).run(container.id, newMethod, newReference, newPhoto, Number(payment.id), propertyId);
 
   // Keep the approval request's display payload consistent (the
   // executor re-reads the live payment row, so this is display-only).
   if (payment.approval_request_id) {
-    const reqRow = db.prepare('SELECT payload_json FROM approval_requests WHERE id = ?').get(Number(payment.approval_request_id)) as
+    const reqRow = await db.prepare('SELECT payload_json FROM approval_requests WHERE id = ?').get(Number(payment.approval_request_id)) as
       | { payload_json: string }
       | undefined;
     if (reqRow) {
@@ -1318,17 +1318,17 @@ export function correctPaymentMethod(
         payload = {};
       }
       payload.containerId = container.id;
-      db.prepare('UPDATE approval_requests SET payload_json = ?, payment_method = ? WHERE id = ?').run(
+      await db.prepare('UPDATE approval_requests SET payload_json = ?, payment_method = ? WHERE id = ?').run(
         JSON.stringify(payload), newMethod, Number(payment.approval_request_id)
       );
     }
   }
   // Keep the envelope snapshot consistent too.
-  db.prepare('UPDATE fd_shift_operations SET container_id = ?, payment_method = ? WHERE id = ?').run(
+  await db.prepare('UPDATE fd_shift_operations SET container_id = ?, payment_method = ? WHERE id = ?').run(
     container.id, newMethod, operationId
   );
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: manager.id,
     username: manager.username,
@@ -1343,7 +1343,7 @@ export function correctPaymentMethod(
       newContainerName: container.name_ar, newMethod, gatewayReference: newReference
     }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId,
     type: 'SYSTEM',
     audience: { userId: Number(payment.recorded_by) },
@@ -1357,8 +1357,8 @@ export function correctPaymentMethod(
     dedupKey: `METHOD_CORRECTED:${payment.payment_number}`
   });
 
-  const updatedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(payment.id)) as Record<string, unknown>;
-  const envelope = buildEnvelope(db, propertyId, getShiftOrThrow(db, propertyId, Number(op.shift_id)));
+  const updatedPayment = await db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(payment.id)) as Record<string, unknown>;
+  const envelope = await buildEnvelope(db, propertyId, await getShiftOrThrow(db, propertyId, Number(op.shift_id)));
   const updatedOp = envelope.operations.find((o) => o.id === operationId);
   if (!updatedOp) throw new AccountingError('OPERATION_NOT_FOUND', 'العملية غير موجودة', 404);
   return { operation: updatedOp, payment: updatedPayment };
@@ -1366,25 +1366,25 @@ export function correctPaymentMethod(
 
 // ---------------------------------------------------------- ledger tick
 
-export function setLedgerMatched(
-  db: DatabaseSync,
+export async function setLedgerMatched(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   operationId: number,
   matched: boolean
-): ShiftOperationRow {
-  const op = db
+): Promise<ShiftOperationRow> {
+  const op = await db
     .prepare('SELECT * FROM fd_shift_operations WHERE id = ? AND property_id = ?')
     .get(operationId, propertyId) as Record<string, unknown> | undefined;
   if (!op) throw new AccountingError('OPERATION_NOT_FOUND', 'العملية غير موجودة', 404);
-  const shift = getShiftOrThrow(db, propertyId, Number(op.shift_id));
+  const shift = await getShiftOrThrow(db, propertyId, Number(op.shift_id));
   if (shift.status !== 'CLOSED') {
     throw new AccountingError('SHIFT_NOT_CLOSED', 'مطابقة الدفتر متاحة للورديات المغلقة بانتظار الاستلام فقط', 409);
   }
-  db.prepare(
+  await db.prepare(
     `UPDATE fd_shift_operations SET ledger_matched = ?, matched_by = ?, matched_at = ? WHERE id = ?`
   ).run(matched ? 1 : 0, user.id, matched ? nowSql() : null, operationId);
-  const envelope = buildEnvelope(db, propertyId, shift);
+  const envelope = await buildEnvelope(db, propertyId, shift);
   const updated = envelope.operations.find((o) => o.id === operationId);
   if (!updated) throw new AccountingError('OPERATION_NOT_FOUND', 'العملية غير موجودة', 404);
   return updated;
@@ -1392,11 +1392,11 @@ export function setLedgerMatched(
 
 // ------------------------------------------------- daily reconciliation
 
-export function dailyReconciliation(
-  db: DatabaseSync,
+export async function dailyReconciliation(
+  db: Db,
   propertyId: number,
   date: string
-): {
+): Promise<{
   date: string;
   baseCurrency: string;
   buckets: Array<{
@@ -1414,14 +1414,14 @@ export function dailyReconciliation(
     containerPortionMain: number;
   }>;
   mismatches: Array<{ code: string; messageAr: string; messageEn: string; paymentNumber?: string; containerCode?: string }>;
-} {
-  const base = getBaseCurrency(db, propertyId);
+}> {
+  const base = await getBaseCurrency(db, propertyId);
   const dayStart = `${date} 00:00:00`;
   const dayEnd = `${date} 23:59:59`;
-  const fdBoxId = getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
-  const mainBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+  const fdBoxId = await getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
+  const mainBoxId = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
 
-  const payRows = db
+  const payRows = await db
     .prepare(
       `SELECT p.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.code AS container_code
        FROM payments p
@@ -1430,7 +1430,7 @@ export function dailyReconciliation(
        ORDER BY p.created_at ASC`
     )
     .all(propertyId, dayStart, dayEnd) as Array<Record<string, unknown>>;
-  const expRows = db
+  const expRows = await db
     .prepare(
       `SELECT e.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.code AS container_code
        FROM expenses e
@@ -1502,8 +1502,8 @@ export function dailyReconciliation(
   // in clearing and moves no portion). A container whose approved
   // payments today do not match its portion movements today is
   // flagged — e.g. a payment recorded on the wrong container.
-  const containers = db
-    .prepare('SELECT id, code, name_ar, kind, currency FROM cash_containers WHERE property_id = ? AND is_active = 1')
+  const containers = await db
+    .prepare('SELECT id, code, name_ar, kind, currency FROM cash_containers WHERE property_id = ? AND is_active = true')
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string; kind: string; currency: string }>;
   for (const c of containers) {
     const approvedIn = payRows
@@ -1521,7 +1521,7 @@ export function dailyReconciliation(
     // own currency; approved payment amounts are base — compare only
     // when the container is base currency.
     if (String(c.currency || '').toUpperCase() !== base.toUpperCase()) continue;
-    const movedRow = db
+    const movedRow = await db
       .prepare(
         `SELECT COALESCE(SUM(signed_amount), 0) AS t FROM cash_container_transactions
          WHERE property_id = ? AND container_id = ? AND created_at >= ? AND created_at <= ?
@@ -1539,18 +1539,18 @@ export function dailyReconciliation(
     }
   }
 
-  const out = [...buckets.values()].map((bk) => {
+  const out = await Promise.all([...buckets.values()].map(async (bk) => {
     let fd = 0;
     let main = 0;
     for (const cid of bk.containerIds) {
-      if (fdBoxId) fd = roundMoney(fd + getPortionBalance(db, propertyId, cid, fdBoxId));
-      if (mainBoxId) main = roundMoney(main + getPortionBalance(db, propertyId, cid, mainBoxId));
+      if (fdBoxId) fd = roundMoney(fd + await getPortionBalance(db, propertyId, cid, fdBoxId));
+      if (mainBoxId) main = roundMoney(main + await getPortionBalance(db, propertyId, cid, mainBoxId));
     }
     return {
       key: bk.key, labelAr: bk.labelAr, labelEn: bk.labelEn, currency: bk.currency,
       in: bk.in, out: bk.out, net: bk.net, count: bk.count, posted: bk.posted, pending: bk.pending,
       containerPortionFd: fd, containerPortionMain: main
     };
-  });
+  }));
   return { date, baseCurrency: base, buckets: out.sort((a, b) => a.key.localeCompare(b.key)), mismatches };
 }

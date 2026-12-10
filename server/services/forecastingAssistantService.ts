@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import {
@@ -7,6 +7,7 @@ import {
   weekdayOfISO
 } from './availabilityAssistantService.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+
 
 /** Local money formatter — same shape as assistantService.fmtMoney (kept local to avoid a circular import). */
 function fmtMoney(n: number, currency: string): string {
@@ -142,16 +143,16 @@ const LEVEL_AR: Record<ForecastLevel, string> = {
   peak: 'طلب عالي'
 };
 
-function totalRoomsOf(db: DatabaseSync, pid: number): number {
-  const row = db
-    .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1')
+async function totalRoomsOf(db: Db, pid: number): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active')
     .get(pid) as { cnt: number };
   return Number(row?.cnt || 0);
 }
 
 /** First recorded stay date (CHECKED_IN / CHECKED_OUT only) — history starts here, never before. */
-function historyStartOf(db: DatabaseSync, pid: number): string | null {
-  const row = db
+async function historyStartOf(db: Db, pid: number): Promise<string | null> {
+  const row = await db
     .prepare(
       `SELECT MIN(check_in_date) AS d FROM stays
        WHERE property_id = ? AND status IN ('CHECKED_IN', 'CHECKED_OUT')`
@@ -161,8 +162,8 @@ function historyStartOf(db: DatabaseSync, pid: number): string | null {
 }
 
 /** Rooms with a real stay overlapping one night (CHECKED_IN / CHECKED_OUT only). */
-function occupiedRoomsOn(db: DatabaseSync, pid: number, date: string): number {
-  const row = db
+async function occupiedRoomsOn(db: Db, pid: number, date: string): Promise<number> {
+  const row = await db
     .prepare(
       `SELECT COUNT(DISTINCT room_id) AS cnt FROM stays
        WHERE property_id = ? AND status IN ('CHECKED_IN', 'CHECKED_OUT')
@@ -178,19 +179,19 @@ function occupiedRoomsOn(db: DatabaseSync, pid: number, date: string): number {
  * same weekday over the past 8 weeks (samples only from historyStart
  * onward and strictly before today). Forecast = max(booked, historical).
  */
-export function getForecastNights(
-  db: DatabaseSync,
+export async function getForecastNights(
+  db: Db,
   pid: number,
   startISO: string,
   count: number
-): ForecastNight[] {
-  const total = totalRoomsOf(db, pid);
-  const histStart = historyStartOf(db, pid);
+): Promise<ForecastNight[]> {
+  const total = await totalRoomsOf(db, pid);
+  const histStart = await historyStartOf(db, pid);
   const today = formatDateISO();
   const nights: ForecastNight[] = [];
   for (let i = 0; i < count; i++) {
     const d = addDaysISO(startISO, i);
-    const day = getDayAvailability(db, pid, d, addDaysISO(d, 1));
+    const day = await getDayAvailability(db, pid, d, addDaysISO(d, 1));
     const bookedRooms = Math.max(0, day.totalRooms - day.freeCount);
     const bookedPct = day.occupancyPct;
     let histAvgPct: number | null = null;
@@ -200,7 +201,7 @@ export function getForecastNights(
       for (let k = 1; k <= FORECAST_HISTORY_WEEKS; k++) {
         const sd = addDaysISO(d, -7 * k);
         if (sd < histStart || sd >= today) continue;
-        samples.push((occupiedRoomsOn(db, pid, sd) / total) * 100);
+        samples.push((await occupiedRoomsOn(db, pid, sd) / total) * 100);
       }
       if (samples.length > 0) {
         histSamples = samples.length;
@@ -251,17 +252,17 @@ const FORECAST_RULE_NOTE =
   'التوقع تقدير مش وعد — القاعدة: الأعلى بين المحجوز فعلًا (من صفحة الإتاحة — يشمل غرف الصيانة) ومتوسط الإشغال الفعلي من الإقامات لنفس اليوم في آخر 8 أسابيع.';
 
 /** «إيه الإشغال المتوقع الأسبوع الجاي؟» — next 7 nights, starting tomorrow. */
-export function getForecastOccupancyAnswer(
-  db: DatabaseSync,
+export async function getForecastOccupancyAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): ForecastAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<ForecastAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const start = addDaysISO(today, 1);
-  const nights = getForecastNights(db, pid, start, FORECAST_DAYS);
+  const nights = await getForecastNights(db, pid, start, FORECAST_DAYS);
   const end = nights[nights.length - 1]?.date || start;
-  const total = nights[0]?.totalRooms ?? totalRoomsOf(db, pid);
+  const total = nights[0]?.totalRooms ?? await totalRoomsOf(db, pid);
   const avg =
     nights.length > 0
       ? roundMoney(nights.reduce((a, n) => a + n.forecastPct, 0) / nights.length)
@@ -311,17 +312,17 @@ export function getForecastOccupancyAnswer(
 }
 
 /** «فيه ليالي فاضية الأسبوع الجاي؟» — nights under 40% forecast in the next 7 nights. */
-export function getForecastEmptyNightsAnswer(
-  db: DatabaseSync,
+export async function getForecastEmptyNightsAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): ForecastAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<ForecastAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const start = addDaysISO(today, 1);
-  const nights = getForecastNights(db, pid, start, FORECAST_DAYS);
+  const nights = await getForecastNights(db, pid, start, FORECAST_DAYS);
   const end = nights[nights.length - 1]?.date || start;
-  const total = nights[0]?.totalRooms ?? totalRoomsOf(db, pid);
+  const total = nights[0]?.totalRooms ?? await totalRoomsOf(db, pid);
   const avg =
     nights.length > 0
       ? roundMoney(nights.reduce((a, n) => a + n.forecastPct, 0) / nights.length)
@@ -364,17 +365,17 @@ export function getForecastEmptyNightsAnswer(
 }
 
 /** «إمتى الطلب هيكون عالي؟» — nights at 75%+ forecast in the next 14 nights. */
-export function getForecastPeakAnswer(
-  db: DatabaseSync,
+export async function getForecastPeakAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): ForecastAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<ForecastAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const start = addDaysISO(today, 1);
-  const nights = getForecastNights(db, pid, start, FORECAST_PEAK_DAYS);
+  const nights = await getForecastNights(db, pid, start, FORECAST_PEAK_DAYS);
   const end = nights[nights.length - 1]?.date || start;
-  const total = nights[0]?.totalRooms ?? totalRoomsOf(db, pid);
+  const total = nights[0]?.totalRooms ?? await totalRoomsOf(db, pid);
   const avg =
     nights.length > 0
       ? roundMoney(nights.reduce((a, n) => a + n.forecastPct, 0) / nights.length)
@@ -426,17 +427,17 @@ const OFFER_APPLY_NOTE =
  * stated as the revenue from ONE extra room sold at the discounted
  * rate (vs 0 if the room stays empty).
  */
-export function getForecastOfferAnswer(
-  db: DatabaseSync,
+export async function getForecastOfferAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): ForecastAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<ForecastAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const start = addDaysISO(today, 1);
-  const nights = getForecastNights(db, pid, start, FORECAST_DAYS);
+  const nights = await getForecastNights(db, pid, start, FORECAST_DAYS);
   const end = nights[nights.length - 1]?.date || start;
-  const total = nights[0]?.totalRooms ?? totalRoomsOf(db, pid);
+  const total = nights[0]?.totalRooms ?? await totalRoomsOf(db, pid);
   const avg =
     nights.length > 0
       ? roundMoney(nights.reduce((a, n) => a + n.forecastPct, 0) / nights.length)
@@ -468,8 +469,8 @@ export function getForecastOfferAnswer(
   }
 
   // The type with the most free rooms that night (tie → lowest base rate).
-  const day = getDayAvailability(db, pid, emptiest.date, addDaysISO(emptiest.date, 1));
-  const typeBases = db
+  const day = await getDayAvailability(db, pid, emptiest.date, addDaysISO(emptiest.date, 1));
+  const typeBases = await db
     .prepare(
       `SELECT code, name_ar, base_rate FROM room_types WHERE property_id = ?`
     )

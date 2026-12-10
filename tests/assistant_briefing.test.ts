@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { answerQuestion, detectIntent } from '../server/services/assistantService.ts';
 import type { AuthUser } from '../server/middleware/auth.ts';
 import { resolveBriefingDate } from '../server/services/briefingAssistantService.ts';
@@ -44,7 +44,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -105,7 +105,7 @@ async function endpointAvailability(api: ReturnType<typeof makeApi>, token: stri
 
 /** Insert a booking+stay directly (deterministic seeding). */
 let seedN = 0;
-function seedStay(opts: {
+async function seedStay(opts: {
   roomNumber: string;
   checkIn: string;
   checkOut: string;
@@ -113,36 +113,36 @@ function seedStay(opts: {
   paymentSchedule?: string;
   totalRoomAmount?: number;
   nightlyRate?: number;
-}): number {
+}): Promise<number> {
   seedN += 1;
   const db = getDb();
-  const room = db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
+  const room = await db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
     id: number;
     room_type_id: number;
   };
   assert.ok(room, `seed room ${opts.roomNumber} must exist`);
-  const guest = db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
+  const guest = await db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
   const total = opts.totalRoomAmount ?? 2000;
   const nightly = opts.nightlyRate ?? 1000;
   const bk = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO bookings (property_id, booking_number, primary_guest_id, status, currency, payment_schedule, collection_mode, created_by)
        VALUES (1, ?, ?, 'CONFIRMED', 'EGP', ?, 'PROPERTY_COLLECTED', 1)`
-    ).run(`BK-BR-${seedN}`, guest.id, opts.paymentSchedule ?? 'FULL').lastInsertRowid
+    ).run(`BK-BR-${seedN}`, guest.id, opts.paymentSchedule ?? 'FULL')).lastInsertRowid
   );
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, check_in_date, check_out_date,
                         adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount,
                         status, collection_mode, half_day_before, half_day_after)
      VALUES (1, ?, ?, ?, ?, ?, ?, 2, ?, ?, 0, 0, ?, ?, 'PROPERTY_COLLECTED', 0, 0)`
   ).run(bk, `ST-BR-${seedN}`, room.id, room.room_type_id, opts.checkIn, opts.checkOut, nightly, total, total, opts.status ?? 'CONFIRMED');
-  const stayId = Number((db.prepare(`SELECT id FROM stays WHERE booking_id = ?`).get(bk) as { id: number }).id);
+  const stayId = Number((await db.prepare(`SELECT id FROM stays WHERE booking_id = ?`).get(bk) as { id: number }).id);
   // Real booking creation posts the ROOM folio charge at check-in; a
   // CONFIRMED stay's total is the planned (unposted) amount instead.
   // Without the posted charge a CHECKED_IN stay's financial summary is
   // 0 — and the collection reminders (which read guestDue) see nothing.
   if ((opts.status ?? 'CONFIRMED') !== 'CONFIRMED') {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
                                   description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
        VALUES (1, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, 1)`
@@ -152,18 +152,18 @@ function seedStay(opts: {
 }
 
 /** Insert a PENDING_APPROVAL request directly. */
-function seedApproval(opts: {
+async function seedApproval(opts: {
   requestedBy: string;
   operationType: string;
   amount: number;
   requestedAt: string;
   bookingId?: number | null;
-}): void {
+}): Promise<void> {
   seedN += 1;
   const db = getDb();
-  const user = db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(opts.requestedBy) as { id: number };
+  const user = await db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(opts.requestedBy) as { id: number };
   assert.ok(user, `seed user ${opts.requestedBy} must exist`);
-  db.prepare(
+  await db.prepare(
     `INSERT INTO approval_requests (property_id, request_number, operation_type, entity_type, entity_id, booking_id,
                                     amount, currency, reason, payload_json, status, requested_by, requested_at)
      VALUES (1, ?, ?, 'EXPENSE', '1', ?, ?, 'EGP', 'اختبار تقرير صباحي', '{}', 'PENDING_APPROVAL', ?, ?)`
@@ -171,23 +171,23 @@ function seedApproval(opts: {
 }
 
 /** Direct-source helpers (the pages' own queries, in miniature). */
-function countStays(date: string, col: 'check_in_date' | 'check_out_date', status: string): number {
+async function countStays(date: string, col: 'check_in_date' | 'check_out_date', status: string): Promise<number> {
   const db = getDb();
   return Number(
-    (db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = 1 AND ${col} = ? AND status = ?`).get(date, status) as { cnt: number }).cnt
+    (await db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = 1 AND ${col} = ? AND status = ?`).get(date, status) as { cnt: number }).cnt
   );
 }
 
-function dirtyRooms(): string[] {
+async function dirtyRooms(): Promise<string[]> {
   const db = getDb();
-  return (db.prepare(`SELECT room_number FROM rooms WHERE property_id = 1 AND is_active = 1 AND hk_status = 'DIRTY' ORDER BY room_number`).all() as Array<{ room_number: string }>).map(
+  return (await db.prepare(`SELECT room_number FROM rooms WHERE property_id = 1 AND is_active = 1 AND hk_status = 'DIRTY' ORDER BY room_number`).all() as Array<{ room_number: string }>).map(
     (r) => String(r.room_number)
   );
 }
 
-function pendingApprovalRows() {
+async function pendingApprovalRows() {
   const db = getDb();
-  return db.prepare(
+  return await db.prepare(
     `SELECT ar.*, u1.full_name AS requester_name, bk.booking_number
      FROM approval_requests ar JOIN users u1 ON u1.id = ar.requested_by
      LEFT JOIN bookings bk ON bk.id = ar.booking_id
@@ -197,24 +197,24 @@ function pendingApprovalRows() {
 }
 
 /** The 2027-06-20 scenario: arrivals, departures, collections, approvals, dirty rooms. */
-function seedScenario(date: string): void {
+async function seedScenario(date: string): Promise<void> {
   const db = getDb();
   // Arrivals: 101 CONFIRMED (to arrive), 102 CHECKED_IN (arrived).
-  seedStay({ roomNumber: '101', checkIn: date, checkOut: '2027-06-22', status: 'CONFIRMED' });
-  seedStay({ roomNumber: '102', checkIn: date, checkOut: '2027-06-22', status: 'CHECKED_IN' });
+  await seedStay({ roomNumber: '101', checkIn: date, checkOut: '2027-06-22', status: 'CONFIRMED' });
+  await seedStay({ roomNumber: '102', checkIn: date, checkOut: '2027-06-22', status: 'CHECKED_IN' });
   // Departures: 201 CHECKED_IN (to leave), 202 CHECKED_OUT (left).
-  seedStay({ roomNumber: '201', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_IN' });
-  seedStay({ roomNumber: '202', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_OUT' });
+  await seedStay({ roomNumber: '201', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_IN' });
+  await seedStay({ roomNumber: '202', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_OUT' });
   // Collections: PER_DAY in 103 (06-19 -> 06-21, 2,000): 1,000 overdue
   // (due 06-19) + 1,000 due today. DEPOSIT_BALANCE in 104, checkout
   // today, balance 1,500 due today.
-  seedStay({ roomNumber: '103', checkIn: '2027-06-19', checkOut: '2027-06-21', status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 2000, nightlyRate: 1000 });
-  seedStay({ roomNumber: '104', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1500, nightlyRate: 750 });
+  await seedStay({ roomNumber: '103', checkIn: '2027-06-19', checkOut: '2027-06-21', status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 2000, nightlyRate: 1000 });
+  await seedStay({ roomNumber: '104', checkIn: '2027-06-18', checkOut: date, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1500, nightlyRate: 750 });
   // Approvals: one by the manager (2 days old), one by reception (1 day old).
-  seedApproval({ requestedBy: 'manager', operationType: 'EXPENSE', amount: 500, requestedAt: '2027-06-18 10:00:00' });
-  seedApproval({ requestedBy: 'reception', operationType: 'PAYMENT_RECEIPT', amount: 300, requestedAt: '2027-06-19 09:00:00' });
+  await seedApproval({ requestedBy: 'manager', operationType: 'EXPENSE', amount: 500, requestedAt: '2027-06-18 10:00:00' });
+  await seedApproval({ requestedBy: 'reception', operationType: 'PAYMENT_RECEIPT', amount: 300, requestedAt: '2027-06-19 09:00:00' });
   // Dirty rooms: the seed already has 103 + 302 dirty; add 104.
-  db.prepare(`UPDATE rooms SET hk_status = 'DIRTY' WHERE property_id = 1 AND room_number = '104'`).run();
+  await db.prepare(`UPDATE rooms SET hk_status = 'DIRTY' WHERE property_id = 1 AND room_number = '104'`).run();
 }
 
 /* ------------------------- date resolution (unit) ------------------------- */
@@ -269,7 +269,7 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const date = '2027-06-20';
-    seedScenario(date);
+    await seedScenario(date);
     const db = getDb();
 
     const res = await ask(api, rec, 'إيه أخبار 20 يونيو 2027؟');
@@ -283,14 +283,14 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     assert.equal(rich.baseCurrency, 'EGP');
 
     // Arrivals / departures: the board's own stays counts.
-    assert.equal(rich.arrivals.count, countStays(date, 'check_in_date', 'CONFIRMED'));
+    assert.equal(rich.arrivals.count, await countStays(date, 'check_in_date', 'CONFIRMED'));
     assert.equal(rich.arrivals.count, 1, 'one CONFIRMED arrival on 06-20 (room 101)');
-    assert.equal(rich.arrivals.done, countStays(date, 'check_in_date', 'CHECKED_IN'));
+    assert.equal(rich.arrivals.done, await countStays(date, 'check_in_date', 'CHECKED_IN'));
     assert.equal(rich.arrivals.done, 1, 'one arrival already done (room 102)');
     assert.equal(rich.arrivals.items[0].roomNumber, '101');
-    assert.equal(rich.departures.count, countStays(date, 'check_out_date', 'CHECKED_IN'));
+    assert.equal(rich.departures.count, await countStays(date, 'check_out_date', 'CHECKED_IN'));
     assert.equal(rich.departures.count, 2, 'two CHECKED_IN departures on 06-20: 201 and 104 (its DEPOSIT_BALANCE stay checks out today)');
-    assert.equal(rich.departures.done, countStays(date, 'check_out_date', 'CHECKED_OUT'));
+    assert.equal(rich.departures.done, await countStays(date, 'check_out_date', 'CHECKED_OUT'));
     assert.equal(rich.departures.done, 1, 'one departure already done (room 202)');
     assert.deepEqual(
       (rich.departures.items as Array<Record<string, any>>).map((i) => String(i.roomNumber)),
@@ -298,8 +298,8 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     );
     // Balances come from the booking card's own financial summary.
     for (const item of [...rich.arrivals.items, ...rich.departures.items]) {
-      const bk = db.prepare('SELECT id FROM bookings WHERE booking_number = ?').get(item.bookingNumber) as { id: number };
-      const fin = getBookingFinancialSummary(db, bk.id);
+      const bk = await db.prepare('SELECT id FROM bookings WHERE booking_number = ?').get(item.bookingNumber) as { id: number };
+      const fin = await getBookingFinancialSummary(db, bk.id);
       assert.equal(item.guestDue, Math.max(0, Math.round(fin.guestDue * 100) / 100));
       assert.equal(item.currency, 'EGP');
     }
@@ -307,7 +307,7 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     // Occupancy: the availability logic itself, cross-checked with the
     // wizard endpoint. Booked that night: 101, 102, 103 (104 and 201
     // check out on the 20th, so the night is free for them).
-    const day = getDayAvailability(db, 1, date, '2027-06-21');
+    const day = await getDayAvailability(db, 1, date, '2027-06-21');
     assert.equal(rich.occupancy.totalRooms, 15);
     assert.equal(rich.occupancy.freeRooms, day.freeCount);
     assert.equal(rich.occupancy.freeRooms, 11);
@@ -322,7 +322,7 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     }
 
     // Collections: the daily reminders, for this date.
-    const coll = computeCollections(db, 1, date);
+    const coll = await computeCollections(db, 1, date);
     assert.equal(rich.collections.expectedToday, coll.monitor.expectedToday);
     assert.equal(rich.collections.expectedToday, 2500, '1,000 PER_DAY due today + 1,500 DEPOSIT_BALANCE due on checkout');
     assert.equal(rich.collections.dueTodayCount, 2);
@@ -350,8 +350,8 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     // (APR-2026-0001, 2,000 EGP for BK-2026-0001) plus the one seeded
     // here (300) — approvals are current, not date-scoped.
     assert.equal(rich.approvals.ownOnly, true);
-    const recId = (db.prepare(`SELECT id FROM users WHERE property_id = 1 AND username = 'reception'`).get() as { id: number }).id;
-    const ownRows = pendingApprovalRows().filter((r) => Number(r.requested_by) === recId);
+    const recId = (await db.prepare(`SELECT id FROM users WHERE property_id = 1 AND username = 'reception'`).get() as { id: number }).id;
+    const ownRows = (await pendingApprovalRows()).filter((r) => Number(r.requested_by) === recId);
     assert.equal(rich.approvals.count, ownRows.length);
     assert.equal(rich.approvals.count, 2);
     const ownAmounts = (rich.approvals.items as Array<Record<string, any>>).map((i) => Number(i.amount)).sort((a, b) => a - b);
@@ -363,7 +363,7 @@ test('briefing 2027-06-20 as reception: every section matches its source', async
     assert.equal(rich.approvals.items[1].ageDays, 1, 'requested 2027-06-19, briefing date 2027-06-20');
 
     // Dirty rooms: the rooms' own hk_status (seed 103 + 302, plus 104 set here).
-    assert.deepEqual(rich.housekeeping.dirtyRooms, dirtyRooms());
+    assert.deepEqual(rich.housekeeping.dirtyRooms, await dirtyRooms());
     assert.deepEqual(rich.housekeeping.dirtyRooms, ['103', '104', '302']);
     assert.equal(rich.housekeeping.dirtyCount, 3);
     assert.equal(rich.housekeeping.cleaningCount, 1, '204 is CLEANING');
@@ -387,14 +387,14 @@ test('briefing 2027-06-20 as manager: all pending approvals with details', async
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
     const date = '2027-06-20';
-    seedScenario(date);
+    await seedScenario(date);
     const db = getDb();
 
     const res = await ask(api, mgr, 'إيه أخبار 20 يونيو 2027؟');
     assert.equal(res.intent, 'briefing');
     const rich = res.rich;
     assert.equal(rich.approvals.ownOnly, false);
-    const direct = pendingApprovalRows();
+    const direct = await pendingApprovalRows();
     assert.equal(rich.approvals.count, direct.length);
     assert.equal(rich.approvals.count, 3, 'seed APR-2026-0001 (2,000) + the two seeded here (500, 300)');
     // Oldest first, with ages relative to the briefing date.
@@ -422,7 +422,7 @@ test('briefing as accountant: housekeeping hidden, approvals visible', async () 
     const api = makeApi(baseUrl);
     const acc = await loginAs(api, 'accountant');
     const date = '2027-06-20';
-    seedScenario(date);
+    await seedScenario(date);
 
     const res = await ask(api, acc, 'إيه أخبار 20 يونيو 2027؟');
     assert.equal(res.intent, 'briefing');
@@ -430,7 +430,7 @@ test('briefing as accountant: housekeeping hidden, approvals visible', async () 
     const rich = res.rich;
     assert.equal(rich.housekeeping, null, 'accountant has no housekeeping.view');
     assert.equal(rich.approvals.ownOnly, false, 'accountant has approvals.view');
-    assert.equal(rich.approvals.count, pendingApprovalRows().length);
+    assert.equal(rich.approvals.count, (await pendingApprovalRows()).length);
     assert.equal(rich.approvals.count, 3, 'seed APR-2026-0001 + the two seeded here');
     // Board sections are visible (dashboard.view is in the board gate).
     assert.ok(rich.arrivals && rich.departures && rich.occupancy && rich.collections);
@@ -457,7 +457,7 @@ test('briefing refused for a user with no visible section', async () => {
       preferredLang: 'ar',
       permissions: []
     };
-    const res = answerQuestion(db, noPerm, 'إيه أخبار النهاردة؟');
+    const res = await answerQuestion(db, noPerm, 'إيه أخبار النهاردة؟');
     assert.equal(res.intent, 'briefing');
     assert.equal(res.refused, true);
   } finally {
@@ -473,7 +473,7 @@ test('briefing today by default: sections match the seed around today', async ()
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
+    const today = await todayInPropertyTimezone(db, 1);
 
     const res = await ask(api, rec, 'إيه أخبار النهاردة؟');
     assert.equal(res.intent, 'briefing');
@@ -481,12 +481,12 @@ test('briefing today by default: sections match the seed around today', async ()
     assert.equal(res.rich.dateKind, 'today');
     // Seed around today: 1 arrival (202 CONFIRMED), 1 departure (201
     // CHECKED_IN) — verified against the stays table, not hard-coded.
-    assert.equal(res.rich.arrivals.count, countStays(today, 'check_in_date', 'CONFIRMED'));
-    assert.equal(res.rich.departures.count, countStays(today, 'check_out_date', 'CHECKED_IN'));
-    const coll = computeCollections(db, 1, today);
+    assert.equal(res.rich.arrivals.count, await countStays(today, 'check_in_date', 'CONFIRMED'));
+    assert.equal(res.rich.departures.count, await countStays(today, 'check_out_date', 'CHECKED_IN'));
+    const coll = await computeCollections(db, 1, today);
     assert.equal(res.rich.collections.expectedToday, coll.monitor.expectedToday);
     assert.equal(res.rich.collections.remaining, coll.monitor.remaining);
-    assert.deepEqual(res.rich.housekeeping.dirtyRooms, dirtyRooms());
+    assert.deepEqual(res.rich.housekeeping.dirtyRooms, await dirtyRooms());
     assert.match(String(res.answer), /تقرير النهاردة/);
   } finally {
     await close();
@@ -499,19 +499,19 @@ test('briefing tomorrow: date resolves, sections match direct queries', async ()
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
+    const today = await todayInPropertyTimezone(db, 1);
     const tomorrow = addDaysISO(today, 1);
     // One arrival tomorrow (room 105 does not exist — use 203).
-    seedStay({ roomNumber: '203', checkIn: tomorrow, checkOut: addDaysISO(today, 3), status: 'CONFIRMED' });
+    await seedStay({ roomNumber: '203', checkIn: tomorrow, checkOut: addDaysISO(today, 3), status: 'CONFIRMED' });
 
     const res = await ask(api, rec, 'اخبار بكره');
     assert.equal(res.intent, 'briefing');
     assert.equal(res.rich.date, tomorrow);
     assert.equal(res.rich.dateKind, 'tomorrow');
-    assert.equal(res.rich.arrivals.count, countStays(tomorrow, 'check_in_date', 'CONFIRMED'));
+    assert.equal(res.rich.arrivals.count, await countStays(tomorrow, 'check_in_date', 'CONFIRMED'));
     assert.equal(res.rich.arrivals.count, 1);
-    assert.equal(res.rich.departures.count, countStays(tomorrow, 'check_out_date', 'CHECKED_IN'));
-    const coll = computeCollections(db, 1, tomorrow);
+    assert.equal(res.rich.departures.count, await countStays(tomorrow, 'check_out_date', 'CHECKED_IN'));
+    const coll = await computeCollections(db, 1, tomorrow);
     assert.equal(res.rich.collections.expectedToday, coll.monitor.expectedToday);
     assert.match(String(res.answer), /تقرير بكرة/);
   } finally {
@@ -525,7 +525,7 @@ test('briefing yesterday: date resolves, arrivals done match the seed', async ()
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
+    const today = await todayInPropertyTimezone(db, 1);
     const yesterday = addDaysISO(today, -1);
 
     const res = await ask(api, rec, 'اخبار امبارح');
@@ -533,9 +533,9 @@ test('briefing yesterday: date resolves, arrivals done match the seed', async ()
     assert.equal(res.rich.date, yesterday);
     assert.equal(res.rich.dateKind, 'yesterday');
     // Seed: bk1 checked in yesterday (room 101) — verified directly.
-    assert.equal(res.rich.arrivals.done, countStays(yesterday, 'check_in_date', 'CHECKED_IN'));
-    assert.equal(res.rich.arrivals.count, countStays(yesterday, 'check_in_date', 'CONFIRMED'));
-    assert.equal(res.rich.departures.count, countStays(yesterday, 'check_out_date', 'CHECKED_IN'));
+    assert.equal(res.rich.arrivals.done, await countStays(yesterday, 'check_in_date', 'CHECKED_IN'));
+    assert.equal(res.rich.arrivals.count, await countStays(yesterday, 'check_in_date', 'CONFIRMED'));
+    assert.equal(res.rich.departures.count, await countStays(yesterday, 'check_out_date', 'CHECKED_IN'));
     assert.match(String(res.answer), /تقرير امبارح/);
   } finally {
     await close();

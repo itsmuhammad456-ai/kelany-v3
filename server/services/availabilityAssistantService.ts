@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import {
   calculateStayPricing,
   calculateWholeSuitePricing,
@@ -10,13 +10,14 @@ import {
 import { getBaseCurrency } from './fxService.ts';
 import { addDaysISO, roundMoney } from '../utils/crypto.ts';
 
+
 /**
  * Availability tools for the Kelany assistant (read-only, Phase 1).
  *
  * Same sources as the booking wizard / calendar / GET
- * /api/reservations/availability — getAvailableRooms (half-day aware
- * effective ranges + channel blocks) and getSuiteAvailability (a suite
- * is bookable as a whole ONLY when every child room is free). No
+ * /api/reservations/availability — await getAvailableRooms (half-day aware
+ * effective ranges + channel blocks) and (await getSuiteAvailability (a suite
+ * is bookable as a whole ONLY when every child room is free)). No
  * parallel availability logic is ever implemented here: every number
  * the assistant quotes comes from those two functions or from the
  * pricing functions the wizard itself uses (calculateStayPricing /
@@ -304,17 +305,17 @@ function unitSortKey(u: Unit): string {
  * used only while scanning alternative dates — finalists are always
  * re-priced authoritatively).
  */
-function collectUnits(
-  db: DatabaseSync,
+async function collectUnits(
+  db: Db,
   propertyId: number,
   checkIn: string,
   checkOut: string,
   priceMode: PriceMode
-): { units: Unit[]; totalRooms: number; freeCount: number } {
+): Promise<{ units: Unit[]; totalRooms: number; freeCount: number }> {
   const nights = Math.max(1, Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000));
-  const free = getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
+  const free = await getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
   const totalRooms = Number(
-    (db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(propertyId) as { cnt: number }).cnt
+    (await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active').get(propertyId) as { cnt: number }).cnt
   );
   const units: Unit[] = [];
   for (const r of free) {
@@ -323,7 +324,7 @@ function collectUnits(
     let nightly: number;
     let total: number;
     if (priceMode === 'authoritative') {
-      const p = calculateStayPricing(db, propertyId, Number(r.id), null, checkIn, checkOut, undefined, true);
+      const p = await calculateStayPricing(db, propertyId, Number(r.id), null, checkIn, checkOut, undefined, true);
       nightly = p.nightlyRate;
       total = p.totalRoomAmount;
     } else {
@@ -344,29 +345,29 @@ function collectUnits(
       total
     });
   }
-  const suites = db
-    .prepare('SELECT id, name_ar, whole_rate, max_adults, max_children, floor_id FROM suites WHERE property_id = ? AND is_active = 1')
+  const suites = await db
+    .prepare('SELECT id, name_ar, whole_rate, max_adults, max_children, floor_id FROM suites WHERE property_id = ? AND is_active')
     .all(propertyId) as Array<{ id: number; name_ar: string; whole_rate: number; max_adults: number; max_children: number; floor_id: number | null }>;
   for (const s of suites) {
-    const avail = getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
+    const avail = await getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
     if (!avail.available) continue;
     const capacity = Number(s.max_adults ?? 0) + Number(s.max_children ?? 0);
     if (capacity <= 0) continue;
     let nightly: number;
     let total: number;
     if (priceMode === 'authoritative') {
-      const p = calculateWholeSuitePricing(db, propertyId, s.id, checkIn, checkOut, true);
+      const p = await calculateWholeSuitePricing(db, propertyId, s.id, checkIn, checkOut, true);
       nightly = p.suiteRate;
       total = p.totalRoomAmount;
     } else {
       nightly = Number(s.whole_rate ?? 0);
       total = roundMoney(nightly * nights);
     }
-    const suiteRow = getSuiteWithChildren(db, propertyId, s.id);
+    const suiteRow = await getSuiteWithChildren(db, propertyId, s.id);
     const children = suiteRow?.children ?? [];
     const floorName =
       children.length > 0
-        ? String((db.prepare('SELECT name_ar FROM floors WHERE id = ?').get(s.floor_id ?? children[0].floor_id) as { name_ar: string } | undefined)?.name_ar ?? '')
+        ? String((await db.prepare('SELECT name_ar FROM floors WHERE id = ?').get(s.floor_id ?? children[0].floor_id) as { name_ar: string } | undefined)?.name_ar ?? '')
         : '';
     units.push({
       kind: 'suite',
@@ -521,28 +522,28 @@ function byRoomNumber(a: FreeRoomItem, b: FreeRoomItem): number {
  * matches the endpoint's room set exactly, with the same nightly rates
  * the distribution charges.
  */
-export function getFreeRooms(
-  db: DatabaseSync,
+export async function getFreeRooms(
+  db: Db,
   propertyId: number,
   checkIn: string,
   checkOut: string
-): FreeRoomItem[] {
-  const { units } = collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
+): Promise<FreeRoomItem[]> {
+  const { units } = await collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
   return units
     .filter((u) => u.kind === 'room')
     .map(toFreeRoom)
     .sort(byRoomNumber);
 }
 
-export function getDayAvailability(
-  db: DatabaseSync,
+export async function getDayAvailability(
+  db: Db,
   propertyId: number,
   checkIn: string,
   checkOut: string
-): DayAvailability {
-  const free = getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
+): Promise<DayAvailability> {
+  const free = await getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
   const totalRooms = Number(
-    (db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(propertyId) as { cnt: number }).cnt
+    (await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active').get(propertyId) as { cnt: number }).cnt
   );
   const nights = Math.max(1, Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000));
   const byType = new Map<string, { count: number; nightlyFrom: number }>();
@@ -554,13 +555,13 @@ export function getDayAvailability(
     cur.nightlyFrom = Math.min(cur.nightlyFrom, nightly);
     byType.set(name, cur);
   }
-  const suites = db
-    .prepare('SELECT id, name_ar FROM suites WHERE property_id = ? AND is_active = 1')
+  const suites = await db
+    .prepare('SELECT id, name_ar FROM suites WHERE property_id = ? AND is_active')
     .all(propertyId) as Array<{ id: number; name_ar: string }>;
-  const suitesWhole = suites.map((s) => {
-    const avail = getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
+  const suitesWhole = await Promise.all(suites.map(async (s) => {
+    const avail = await getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
     return { suiteId: s.id, name: String(s.name_ar), available: avail.available, blockedRooms: avail.blockedRooms };
-  });
+  }));
   const occupancyPct = totalRooms > 0 ? roundMoney(((totalRooms - free.length) / totalRooms) * 100) : 0;
   return {
     checkIn,
@@ -571,23 +572,23 @@ export function getDayAvailability(
     occupancyPct,
     freeByType: [...byType.entries()].map(([typeName, v]) => ({ typeName, count: v.count, nightlyFrom: v.nightlyFrom })),
     suitesWhole,
-    currency: getBaseCurrency(db, propertyId)
+    currency: await getBaseCurrency(db, propertyId)
   };
 }
 
-export function fitGroup(
-  db: DatabaseSync,
+export async function fitGroup(
+  db: Db,
   propertyId: number,
   guests: number,
   checkIn: string,
   checkOut: string
-): Distribution & { day: DayAvailability; freeRooms: FreeRoomItem[] } {
+): Promise<Distribution & { day: DayAvailability; freeRooms: FreeRoomItem[] }> {
   if (guests <= 0) throw new AvailabilityError('عدد الأفراد غير صحيح.');
   if (checkOut <= checkIn) throw new AvailabilityError('تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول.');
-  const { units, totalRooms, freeCount } = collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
+  const { units, totalRooms, freeCount } = await collectUnits(db, propertyId, checkIn, checkOut, 'authoritative');
   const { placed, unplaced } = distribute(units, guests);
   const totalPrice = roundMoney(placed.reduce((s, p) => s + p.total, 0));
-  const day = getDayAvailability(db, propertyId, checkIn, checkOut);
+  const day = await getDayAvailability(db, propertyId, checkIn, checkOut);
   const freeRooms = units
     .filter((u) => u.kind === 'room')
     .map(toFreeRoom)
@@ -596,7 +597,7 @@ export function fitGroup(
     placed,
     unplaced,
     totalPrice,
-    currency: getBaseCurrency(db, propertyId),
+    currency: await getBaseCurrency(db, propertyId),
     fits: unplaced === 0,
     day: { ...day, totalRooms, freeCount },
     freeRooms
@@ -619,21 +620,21 @@ export interface AlternativeDate {
  * authoritative pricing functions — the scan itself only uses the rate
  * map to order candidates.
  */
-export function findAlternativeDates(
-  db: DatabaseSync,
+export async function findAlternativeDates(
+  db: Db,
   propertyId: number,
   guests: number,
   checkIn: string,
   checkOut: string,
   windowDays = 14,
   limit = 5
-): AlternativeDate[] {
+): Promise<AlternativeDate[]> {
   const scored: Array<{ offset: number; in: string; out: string; estimate: number; rooms: number }> = [];
   for (let offset = -windowDays; offset <= windowDays; offset++) {
     if (offset === 0) continue;
     const inDate = addDaysISO(checkIn, offset);
     const outDate = addDaysISO(checkOut, offset);
-    const { units } = collectUnits(db, propertyId, inDate, outDate, 'rateMap');
+    const { units } = await collectUnits(db, propertyId, inDate, outDate, 'rateMap');
     const { placed, unplaced } = distribute(units, guests);
     if (unplaced !== 0) continue;
     scored.push({
@@ -648,7 +649,7 @@ export function findAlternativeDates(
   const finalists = scored.slice(0, limit);
   const results: AlternativeDate[] = [];
   for (const f of finalists) {
-    const fit = fitGroup(db, propertyId, guests, f.in, f.out);
+    const fit = await fitGroup(db, propertyId, guests, f.in, f.out);
     if (!fit.fits) continue;
     results.push({
       checkIn: f.in,
@@ -669,22 +670,22 @@ export interface RoomCheck {
   reason: 'free' | 'booked' | 'maintenance' | 'channel';
 }
 
-export function checkRoomAvailability(
-  db: DatabaseSync,
+export async function checkRoomAvailability(
+  db: Db,
   propertyId: number,
   roomNumber: string,
   checkIn: string,
   checkOut: string
-): RoomCheck {
-  const room = db
-    .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND room_number = ? AND is_active = 1')
+): Promise<RoomCheck> {
+  const room = await db
+    .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND room_number = ? AND is_active')
     .get(propertyId, roomNumber) as { id: number; room_number: string; status: string } | undefined;
   if (!room) throw new AvailabilityError(`لم أجد غرفة برقم ${roomNumber}.`);
   if (room.status === 'MAINTENANCE' || room.status === 'OUT_OF_SERVICE') {
     return { roomNumber, free: false, reason: 'maintenance' };
   }
   try {
-    checkRoomOverlap(db, propertyId, room.id, checkIn, checkOut);
+    await checkRoomOverlap(db, propertyId, room.id, checkIn, checkOut);
     return { roomNumber, free: true, reason: 'free' };
   } catch (e) {
     const code = (e as { code?: string }).code;

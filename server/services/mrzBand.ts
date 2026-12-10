@@ -188,7 +188,7 @@ export function findMrzBandRect(boxes: Quad[], pageWidth: number, pageHeight: nu
 /** Same post-processing as `cropMrzBand`: extract, resize to width
  *  2200 (no upscale), greyscale, normalise, PNG. */
 async function cropAndEnhance(image: Buffer, rect: CropRect): Promise<Buffer> {
-  return sharp(image)
+  return await sharp(image)
     .rotate()
     .extract({ left: rect.left, top: rect.top, width: rect.width, height: rect.height })
     .resize({ width: 2200, withoutEnlargement: true, kernel: 'lanczos3' })

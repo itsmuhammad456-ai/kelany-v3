@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency, getSetting } from './fxService.ts';
@@ -22,16 +22,16 @@ function boardError(code: string, message: string, statusCode = 400): Accounting
  * maintenance → EMP-003, buffet → EMP-004. A login with no linked
  * employee file has no personal board.
  */
-export function getEmployeeForUser(db: DatabaseSync, propertyId: number, userId: number): EmployeeRow | null {
-  const row = db
+export async function getEmployeeForUser(db: Db, propertyId: number, userId: number): Promise<EmployeeRow | null> {
+  const row = await db
     .prepare('SELECT * FROM employees WHERE property_id = ? AND user_id = ?')
     .get(propertyId, userId) as EmployeeRow | undefined;
   return row || null;
 }
 
 /** Setting hr_employee_sees_own_salary (migration 039, default '1'). */
-export function employeeSeesOwnSalary(db: DatabaseSync, propertyId: number): boolean {
-  return getSetting(db, propertyId, 'hr_employee_sees_own_salary', '1') === '1';
+export async function employeeSeesOwnSalary(db: Db, propertyId: number): Promise<boolean> {
+  return await getSetting(db, propertyId, 'hr_employee_sees_own_salary', '1') === '1';
 }
 
 // ---------- GET /api/board/me ----------
@@ -57,8 +57,8 @@ export interface BoardStayRow {
  * getBookingFinancialSummary (approved payments only — pending never
  * reduces a due balance).
  */
-function todayStays(db: DatabaseSync, propertyId: number, today: string): { arrivals: BoardStayRow[]; departures: BoardStayRow[] } {
-  const baseCurrency = getBaseCurrency(db, propertyId);
+async function todayStays(db: Db, propertyId: number, today: string): Promise<{ arrivals: BoardStayRow[]; departures: BoardStayRow[] }> {
+  const baseCurrency = await getBaseCurrency(db, propertyId);
   const baseQuery = `
     SELECT s.id AS stay_id, s.booking_id, s.check_in_date, s.check_out_date, s.status,
            r.room_number, bk.booking_number, bk.currency AS booking_currency,
@@ -70,15 +70,15 @@ function todayStays(db: DatabaseSync, propertyId: number, today: string): { arri
     WHERE s.property_id = ?
   `;
   const balanceCache = new Map<number, number>();
-  const balanceDueFor = (bookingId: number): number => {
+  const balanceDueFor = async (bookingId: number): Promise<number> => {
     const hit = balanceCache.get(bookingId);
     if (hit !== undefined) return hit;
-    const due = Math.max(0, roundMoney(getBookingFinancialSummary(db, bookingId).balanceDue));
+    const due = Math.max(0, roundMoney((await getBookingFinancialSummary(db, bookingId)).balanceDue));
     balanceCache.set(bookingId, due);
     return due;
   };
-  const shape = (rows: Array<Record<string, unknown>>): BoardStayRow[] =>
-    rows.map((row) => ({
+  const shape = async (rows: Array<Record<string, unknown>>): Promise<BoardStayRow[]> =>
+    await Promise.all(rows.map(async (row) => ({
       stayId: Number(row.stay_id),
       bookingId: Number(row.booking_id),
       bookingNumber: String(row.booking_number),
@@ -88,35 +88,35 @@ function todayStays(db: DatabaseSync, propertyId: number, today: string): { arri
       checkInDate: String(row.check_in_date),
       checkOutDate: String(row.check_out_date),
       status: String(row.status),
-      balanceDue: balanceDueFor(Number(row.booking_id)),
+      balanceDue: await balanceDueFor(Number(row.booking_id)),
       balanceCurrency: String(row.booking_currency || baseCurrency)
-    }));
-  const arrivals = db
+    })));
+  const arrivals = await db
     .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
     .all(propertyId, today) as Array<Record<string, unknown>>;
-  const departures = db
+  const departures = await db
     .prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`)
     .all(propertyId, today) as Array<Record<string, unknown>>;
-  return { arrivals: shape(arrivals), departures: shape(departures) };
+  return { arrivals: await shape(arrivals), departures: await shape(departures) };
 }
 
-export function getMyBoard(db: DatabaseSync, propertyId: number, employee: EmployeeRow) {
+export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeRow) {
   const today = formatDateISO();
   const cairo = cairoToday();
-  const { arrivals, departures } = todayStays(db, propertyId, today);
+  const { arrivals, departures } = await todayStays(db, propertyId, today);
   // Collections for the shift: the same computeCollections() the
   // receptionist reminder window uses (due-today + overdue, never
   // trusted/pay-later — those are the manager follow-up list).
-  const collections = computeCollections(db, propertyId, today);
+  const collections = await computeCollections(db, propertyId, today);
 
   // ---- own attendance today + absence (source of truth:
   // computeMonthAttendance — attendance_events + APPROVED leaves.
   // A day with no IN event and no approved paid leave is ABSENT;
   // approved UNPAID leave also counts inside absentDays, §3.2) ----
   const periodMonth = cairo.slice(0, 7);
-  const month = computeMonthAttendance(db, propertyId, employee.id, periodMonth);
+  const month = await computeMonthAttendance(db, propertyId, employee.id, periodMonth);
   const todayDay = month.days.find((d) => d.date === cairo);
-  const lastEventToday = db
+  const lastEventToday = await db
     .prepare(
       `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? AND event_date = ? ORDER BY event_at DESC, id DESC LIMIT 1`
     )
@@ -197,8 +197,8 @@ export interface OwnPayslip {
  * fetched by the REQUESTER's own employee id; there is no parameter
  * that can address a colleague's payslip.
  */
-export function getLatestOwnPayslip(db: DatabaseSync, propertyId: number, employeeId: number): OwnPayslip | null {
-  const latest = db
+export async function getLatestOwnPayslip(db: Db, propertyId: number, employeeId: number): Promise<OwnPayslip | null> {
+  const latest = await db
     .prepare(
       `SELECT pe.run_id, pe.period_month FROM payroll_entries pe
        WHERE pe.property_id = ? AND pe.employee_id = ? AND pe.run_id IS NOT NULL
@@ -206,7 +206,7 @@ export function getLatestOwnPayslip(db: DatabaseSync, propertyId: number, employ
     )
     .get(propertyId, employeeId) as { run_id: number; period_month: string } | undefined;
   if (!latest) return null;
-  const slip = getPayslip(db, propertyId, latest.run_id, employeeId);
+  const slip = await getPayslip(db, propertyId, latest.run_id, employeeId);
   const line = slip.line as unknown as Record<string, number>;
   const advance = Number(line.advance_installment || 0);
   const buffet = Number(line.buffet_deduction || 0);
@@ -249,8 +249,8 @@ function parseCoord(v: unknown, name: string): number {
   return n;
 }
 
-function logGeofenceAttempt(
-  db: DatabaseSync,
+async function logGeofenceAttempt(
+  db: Db,
   propertyId: number,
   employeeId: number,
   latitude: number,
@@ -258,8 +258,8 @@ function logGeofenceAttempt(
   check: GeofenceCheck,
   deviceLabel: string,
   userAgent: string
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO geofence_attempts (property_id, employee_id, latitude, longitude, distance_m, result, reason, device_label, user_agent)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
@@ -288,12 +288,12 @@ function logGeofenceAttempt(
  * employee and the geofence is the gate. The /hr/attendance/scan
  * self-scan gate is untouched.
  */
-export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: BoardCheckInput): BoardCheckResult {
+export async function boardCheckInOut(db: Db, propertyId: number, input: BoardCheckInput): Promise<BoardCheckResult> {
   // ---- 1) identity ----
   let employeeId: number | null = input.authedEmployeeId;
   let tokenId: number | null = null;
   if (input.token) {
-    const verified = verifyQrToken(db, propertyId, String(input.token));
+    const verified = await verifyQrToken(db, propertyId, String(input.token));
     if (employeeId !== null && employeeId !== verified.employeeId) {
       throw boardError('TOKEN_USER_MISMATCH', 'رابط الحضور يخص موظفًا آخر غير حساب الدخول الحالي', 403);
     }
@@ -303,7 +303,7 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
   if (employeeId === null) {
     throw boardError('EMPLOYEE_NOT_LINKED', 'حساب الدخول غير مرتبط بملف موظف — اطلب من المدير ربط حسابك بملف موظف', 404);
   }
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw boardError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
@@ -316,8 +316,8 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
   }
 
   // ---- 3) geofence — evaluated and logged, allow or deny ----
-  const check = checkGeofence(db, propertyId, latitude, longitude);
-  logGeofenceAttempt(db, propertyId, employeeId, latitude, longitude, check, input.deviceLabel || '', input.userAgent || '');
+  const check = await checkGeofence(db, propertyId, latitude, longitude);
+  await logGeofenceAttempt(db, propertyId, employeeId, latitude, longitude, check, input.deviceLabel || '', input.userAgent || '');
   if (!check.allowed) {
     return {
       ok: false,
@@ -327,7 +327,7 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
   }
 
   // ---- 4) open-session validation for the explicit endpoint ----
-  const latest = db
+  const latest = await db
     .prepare(
       `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? ORDER BY event_at DESC, id DESC LIMIT 1`
     )
@@ -351,7 +351,7 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
   // Explicit board tap: skip the scan duplicate window (see
   // attendanceService RecordEventOpts) — the open-session validation
   // in step 4 already rejects a same-type repeat.
-  const out = recordAttendanceEvent(db, propertyId, employeeId, input.actor, {
+  const out = await recordAttendanceEvent(db, propertyId, employeeId, input.actor, {
     method: tokenId ? 'QR' : 'MANUAL',
     deviceId: 'BOARD',
     deviceLabel: input.deviceLabel || 'لوحة الموظف',
@@ -360,7 +360,7 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
     ignoreDuplicateWindow: true,
     notes: `تسجيل من لوحة الموظف — داخل نطاق الفندق (${check.distanceM} م)`
   });
-  if (tokenId && !out.isDuplicate) markTokenUsed(db, tokenId);
+  if (tokenId && !out.isDuplicate) await markTokenUsed(db, tokenId);
   return {
     ok: true,
     status: 200,
@@ -377,8 +377,8 @@ export function boardCheckInOut(db: DatabaseSync, propertyId: number, input: Boa
 
 // ---------- GET /api/hr/attendance/geofence-attempts (manager) ----------
 
-export function listGeofenceAttempts(
-  db: DatabaseSync,
+export async function listGeofenceAttempts(
+  db: Db,
   propertyId: number,
   opts: { limit: number; offset: number; result?: string; employeeId?: number }
 ) {
@@ -392,7 +392,7 @@ export function listGeofenceAttempts(
     where.push('ga.employee_id = ?');
     params.push(opts.employeeId);
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ga.*, e.full_name, e.employee_code
        FROM geofence_attempts ga JOIN employees e ON e.id = ga.employee_id
@@ -400,6 +400,6 @@ export function listGeofenceAttempts(
        ORDER BY ga.attempted_at DESC, ga.id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, opts.limit, opts.offset);
-  const total = (db.prepare(`SELECT COUNT(*) AS c FROM geofence_attempts ga WHERE ${where.join(' AND ')}`).get(...params) as { c: number }).c;
+  const total = (await db.prepare(`SELECT COUNT(*) AS c FROM geofence_attempts ga WHERE ${where.join(' AND ')}`).get(...params) as { c: number }).c;
   return { attempts: rows, total };
 }

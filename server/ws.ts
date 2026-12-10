@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
-import { getDb } from './db/connection.ts';
+import { getDb } from './db/database.ts';
 
 interface ClientMeta {
   ws: WebSocket;
@@ -23,7 +23,7 @@ export function setupWebSocket(server: Server): WebSocketServer {
     // AUTH_REQUIRED, and broadcastEvent() skips unauthenticated clients.
     ws.send(JSON.stringify({ type: 'AUTH_REQUIRED', timestamp: new Date().toISOString() }));
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
         if (msg.type === 'PING') {
@@ -31,17 +31,22 @@ export function setupWebSocket(server: Server): WebSocketServer {
           ws.send(JSON.stringify({ type: 'PONG', timestamp: new Date().toISOString() }));
         } else if (msg.type === 'AUTH' && msg.token) {
           const db = getDb();
-          const session = db
+          const row = (await db
             .prepare(
-              `SELECT s.user_id, s.property_id, r.code AS role_code
+              `SELECT s.user_id, s.property_id, s.expires_at, r.code AS role_code
                FROM user_sessions s
                JOIN users u ON u.id = s.user_id
                JOIN roles r ON r.id = u.role_id
-               WHERE s.token = ? AND s.revoked_at IS NULL AND s.expires_at > datetime('now')`
+               WHERE s.token = ? AND s.revoked_at IS NULL`
             )
-            .get(String(msg.token)) as
-            | { user_id: number; property_id: number; role_code: string }
+            .get(String(msg.token))) as
+            | { user_id: number; property_id: number; expires_at: string | Date; role_code: string }
             | undefined;
+          // Expiry is checked in JS — not datetime('now') in SQL — so
+          // the check works identically on SQLite and Postgres
+          // regardless of how the timestamp is stored.
+          const session =
+            row && new Date(row.expires_at).getTime() > Date.now() ? row : undefined;
           if (session) {
             meta.userId = session.user_id;
             meta.propertyId = session.property_id;

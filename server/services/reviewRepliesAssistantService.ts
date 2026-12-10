@@ -30,7 +30,7 @@
  * - Salaries never appear here; the service never touches money.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { findGuestCandidates, vipLabel, type GuestCandidate } from './guestCrmAssistantService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
@@ -224,8 +224,8 @@ type StayRow = {
 };
 
 /** Current or upcoming stay in a room (CHECKED_IN first, then CONFIRMED). */
-function findGuestByRoomCurrent(db: DatabaseSync, propertyId: number, roomNumber: string): { guest: GuestRow; stay: StayRow } | null {
-  const row = db
+async function findGuestByRoomCurrent(db: Db, propertyId: number, roomNumber: string): Promise<{ guest: GuestRow; stay: StayRow } | null> {
+  const row = await db
     .prepare(
       `SELECT g.*, s.id AS stay_id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status AS stay_status, b.created_by
@@ -266,8 +266,8 @@ function findGuestByRoomCurrent(db: DatabaseSync, propertyId: number, roomNumber
 }
 
 /** Most recent stay in a room (CHECKED_OUT first — for the farewell draft). */
-function findGuestByRoomRecent(db: DatabaseSync, propertyId: number, roomNumber: string): { guest: GuestRow; stay: StayRow } | null {
-  const row = db
+async function findGuestByRoomRecent(db: Db, propertyId: number, roomNumber: string): Promise<{ guest: GuestRow; stay: StayRow } | null> {
+  const row = await db
     .prepare(
       `SELECT g.*, s.id AS stay_id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status AS stay_status, b.created_by
@@ -308,8 +308,8 @@ function findGuestByRoomRecent(db: DatabaseSync, propertyId: number, roomNumber:
   };
 }
 
-function getGuestStays(db: DatabaseSync, propertyId: number, guestId: number): StayRow[] {
-  return db
+async function getGuestStays(db: Db, propertyId: number, guestId: number): Promise<StayRow[]> {
+  return await db
     .prepare(
       `SELECT s.id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status, b.created_by
@@ -333,14 +333,14 @@ type Suggestion = {
   checkOut: string;
 };
 
-function listSuggestionStays(
-  db: DatabaseSync,
+async function listSuggestionStays(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   seeAll: boolean,
   kind: 'arrivals_today' | 'recent_checkouts'
-): Suggestion[] {
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<Suggestion[]> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const scope = seeAll ? '' : 'AND b.created_by = ?';
   const params: Array<string | number> = [propertyId];
   let where = '';
@@ -354,7 +354,7 @@ function listSuggestionStays(
   const order =
     kind === 'recent_checkouts' ? 's.check_out_date DESC' : 's.check_in_date ASC';
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name,
               r.room_number, s.check_in_date, s.check_out_date
@@ -528,8 +528,8 @@ const LANG_AR: Record<ReviewReplyLanguage, string> = {
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
-export function getReviewReplyAnswer(
-  db: DatabaseSync,
+export async function getReviewReplyAnswer(
+  db: Db,
   user: AuthUser,
   opts: {
     kind: ReviewReplyKind;
@@ -539,7 +539,7 @@ export function getReviewReplyAnswer(
     reviewText?: string;
     reviewRating?: number | null;
   }
-): ReviewReplyAnswer {
+): Promise<ReviewReplyAnswer> {
   const isReview = opts.kind === 'review_negative' || opts.kind === 'review_positive' || opts.kind === 'review_ask';
   // Defense in depth (the dispatch gates too): review replies are
   // manager-only; guest-message replies need guests.view.
@@ -559,7 +559,7 @@ export function getReviewReplyAnswer(
     };
   }
   const propertyId = user.propertyId;
-  const today = todayInPropertyTimezone(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const seeAll = rrSeeAll(user);
   const ownOnly = !seeAll;
   const sources = ['guests', 'stays', 'bookings'];
@@ -568,7 +568,7 @@ export function getReviewReplyAnswer(
   const sentiment: 'positive' | 'negative' | null =
     opts.kind === 'review_negative' ? 'negative' : opts.kind === 'review_positive' ? 'positive' : null;
 
-  const hotel = db
+  const hotel = await db
     .prepare('SELECT name_ar, name_en FROM properties WHERE id = ?')
     .get(propertyId) as { name_ar: string; name_en: string } | undefined;
   const hotelAr = hotel?.name_ar || 'فندق كيلاني';
@@ -593,14 +593,14 @@ export function getReviewReplyAnswer(
     // draft on it.
     let guest: GuestRow | null = null;
     if (opts.guestQuery) {
-      const candidates = findGuestCandidates(db, propertyId, opts.guestQuery, true, user.id);
+      const candidates = await findGuestCandidates(db, propertyId, opts.guestQuery, true, user.id);
       const qn = normalizeAr(opts.guestQuery);
       const exact = candidates.find(
         (c) => normalizeAr(c.nameAr) === qn || normalizeAr(c.name) === qn
       );
       const picked = exact || (candidates.length === 1 ? candidates[0] : undefined);
       if (picked) {
-        guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(picked.id) as GuestRow;
+        guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(picked.id) as GuestRow;
       }
     }
     const language: ReviewReplyLanguage = opts.language || 'ar';
@@ -617,7 +617,7 @@ export function getReviewReplyAnswer(
     });
     const stars = reviewRating !== null ? ` (${'⭐'.repeat(reviewRating)} ${reviewRating}/5)` : '';
     const lines: string[] = [];
-    if (guest && guest.is_blacklisted === 1) {
+    if (guest && guest.is_blacklisted) {
       lines.push(
         `⚠️ تنبيه: الضيف ده في القائمة السوداء (${guest.blacklist_reason || 'بدون سبب مسجل'}) — راجع مع المدير قبل ما تنشر أي رد.`
       );
@@ -647,7 +647,7 @@ export function getReviewReplyAnswer(
         checkOut: '',
         checkInLabel: '',
         checkOutLabel: '',
-        isBlacklisted: guest ? guest.is_blacklisted === 1 : false,
+        isBlacklisted: guest ? Boolean(guest.is_blacklisted) : false,
         blacklistReason: guest ? guest.blacklist_reason || '' : '',
         vipLabel: guest ? vipLabel(guest.vip_level) : '',
         isForeign: guest
@@ -667,8 +667,8 @@ export function getReviewReplyAnswer(
   /* ---- guest-message replies + farewell: a guest is required ---- */
   const suggestionsKind: 'arrivals_today' | 'recent_checkouts' =
     opts.kind === 'farewell' ? 'recent_checkouts' : 'arrivals_today';
-  const suggestionBlock = (): string =>
-    formatSuggestions(listSuggestionStays(db, propertyId, user, seeAll, suggestionsKind), suggestionsKind);
+  const suggestionBlock = async (): Promise<string> =>
+    formatSuggestions(await listSuggestionStays(db, propertyId, user, seeAll, suggestionsKind), suggestionsKind);
 
   let guest: GuestRow | null = null;
   let stay: StayRow | null = null;
@@ -676,8 +676,8 @@ export function getReviewReplyAnswer(
   if (opts.roomNumber) {
     const found =
       opts.kind === 'farewell'
-        ? findGuestByRoomRecent(db, propertyId, opts.roomNumber)
-        : findGuestByRoomCurrent(db, propertyId, opts.roomNumber);
+        ? await findGuestByRoomRecent(db, propertyId, opts.roomNumber)
+        : await findGuestByRoomCurrent(db, propertyId, opts.roomNumber);
     if (found) {
       // Reception scope: a room whose booking she did not create is
       // simply «not found» — no name, no totals leak.
@@ -689,11 +689,11 @@ export function getReviewReplyAnswer(
     if (!guest) {
       const answer =
         `لم أجد ضيفًا في غرفة ${opts.roomNumber} حاليًا.` +
-        `${suggestionBlock()}\nقولي اسم الضيف أو رقم غرفة تانية.`;
+        `${await suggestionBlock()}\nقولي اسم الضيف أو رقم غرفة تانية.`;
       return { answer, rich: null, sources };
     }
   } else if (opts.guestQuery) {
-    let candidates = findGuestCandidates(db, propertyId, opts.guestQuery, seeAll, user.id);
+    let candidates = await findGuestCandidates(db, propertyId, opts.guestQuery, seeAll, user.id);
     let effectiveQuery = opts.guestQuery;
     if (candidates.length === 0) {
       // The Arabic dative «لـ» attaches to the name («لخالد»، «لإيلينا»):
@@ -708,7 +708,7 @@ export function getReviewReplyAnswer(
         })
         .join(' ');
       if (dePrefixed !== opts.guestQuery) {
-        candidates = findGuestCandidates(db, propertyId, dePrefixed, seeAll, user.id);
+        candidates = await findGuestCandidates(db, propertyId, dePrefixed, seeAll, user.id);
         effectiveQuery = dePrefixed;
       }
     }
@@ -717,9 +717,9 @@ export function getReviewReplyAnswer(
       (c) => normalizeAr(c.nameAr) === qn || normalizeAr(c.name) === qn
     );
     if (exact) {
-      guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(exact.id) as GuestRow;
+      guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(exact.id) as GuestRow;
     } else if (candidates.length === 1) {
-      guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(candidates[0].id) as GuestRow;
+      guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(candidates[0].id) as GuestRow;
     } else if (candidates.length > 1) {
       const list = candidates
         .map((c: GuestCandidate) => `• ${c.nameAr || c.name} (${c.code})`)
@@ -733,14 +733,14 @@ export function getReviewReplyAnswer(
     } else {
       return {
         answer:
-          `لم أجد ضيفًا باسم «${opts.guestQuery}».${suggestionBlock()}\nقولي الاسم كامل أو رقم الغرفة.`,
+          `لم أجد ضيفًا باسم «${opts.guestQuery}».${await suggestionBlock()}\nقولي الاسم كامل أو رقم الغرفة.`,
         rich: null,
         sources,
       };
     }
   } else {
     return {
-      answer: `لمين أجهز ${KIND_AR[opts.kind]}؟${suggestionBlock()}\nقولي اسم الضيف أو رقم الغرفة.`,
+      answer: `لمين أجهز ${KIND_AR[opts.kind]}؟${await suggestionBlock()}\nقولي اسم الضيف أو رقم الغرفة.`,
       rich: null,
       sources,
     };
@@ -751,7 +751,7 @@ export function getReviewReplyAnswer(
   }
 
   /* ---- stays ---- */
-  const stays = getGuestStays(db, propertyId, guest.id);
+  const stays = await getGuestStays(db, propertyId, guest.id);
   const currentStay = stays.find((s) => s.status === 'CHECKED_IN');
   const upcomingStay = stays.find((s) => s.status === 'CONFIRMED' && s.check_in_date >= today);
   const lastCheckout = stays.find((s) => s.status === 'CHECKED_OUT' && s.check_out_date <= today);
@@ -804,7 +804,7 @@ export function getReviewReplyAnswer(
     checkOut,
     checkInLabel,
     checkOutLabel,
-    isBlacklisted: guest.is_blacklisted === 1,
+    isBlacklisted: Boolean(guest.is_blacklisted),
     blacklistReason: guest.blacklist_reason || '',
     vipLabel: vipLabelText,
     isForeign,
