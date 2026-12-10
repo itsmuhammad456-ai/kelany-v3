@@ -357,6 +357,16 @@ import {
   type CashFlowForecastDetected,
   type CashFlowForecastRich
 } from './cashFlowForecastAssistantService.ts';
+import {
+  canSeeWeeklyDigest,
+  currentWeekStart,
+  detectWeeklyDigestIntent,
+  getWeekCompareAnswer,
+  getWeekDigestAnswer,
+  type WeeklyDigestDetected,
+  type WeeklyDigestRich,
+  type WeekMetric
+} from './weeklyDigestAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -528,6 +538,8 @@ export type AssistantIntent =
   | 'cashflow_shortage'
   | 'cashflow_channel'
   | 'cashflow_guest'
+  | 'week_digest'
+  | 'week_compare'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -543,7 +555,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -761,6 +773,10 @@ export interface DetectedIntent {
   cashFlowChannelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
   /** cashflow_guest only: the guest-name query. */
   cashFlowGuestQuery?: string;
+  /** week_digest only: 0 = current week, -1 = previous week. */
+  weekOffset?: 0 | -1;
+  /** week_digest / week_compare only: which metric ('all' = every metric). */
+  weekMetric?: WeekMetric;
   /** search_booking only: the invoice number (INV-…) the user asked about. */
   invoiceNumber?: string;
   /** search_guest / search_notes / search_employee only: the search query. */
@@ -1127,6 +1143,18 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // !cashFlowForecastWord.
   const cashFlowForecastDetected: CashFlowForecastDetected | null = detectCashFlowIntent(q, rawQuestion);
   const cashFlowForecastWord = cashFlowForecastDetected !== null;
+
+  // Weekly owner digest (wave-3 item 20) — computed early for the same
+  // reason as monthCompareWord: «مبيعات البوفيه الأسبوع ده؟» is a
+  // digest, not today's buffet sales (0c6), «إيرادات ومصروفات الأسبوع
+  // ده» is a digest, not this month's P&L (0c8), and «إشغال الأسبوع
+  // ده» is a digest, not an occupancy forecast (0c10). The 0c32
+  // block below owns them; 0c6, 0c8 and the 0c10 occupancy-forecast
+  // line are guarded with !weekDigestWord. «الأسبوع الجاي» (next week)
+  // is a FORECAST — the detector returns null for it, so it never
+  // sets this flag and stays with 0c10 / 0c31.
+  const weekDigestDetected: WeeklyDigestDetected | null = detectWeeklyDigestIntent(rawQuestion);
+  const weekDigestWord = weekDigestDetected !== null;
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -1638,7 +1666,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // it out. A complaints question («شكاوى البوفيه عليها كام؟»)
     // is a complaints question (0c21 owns it) — the complaintWord
     // guard keeps it out.
-    if (fbWord && salesWord && !monthCompareWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+    if (fbWord && salesWord && !monthCompareWord && !weekDigestWord && !corpWord && !shareWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
       return { intent: 'fb_sales_today' };
     }
   }
@@ -1714,8 +1742,12 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     // monthCompareWord guard: «قارن إيرادات الشهر ده بالشهر اللي
     // فات» and «أعلى إيراد في شهر؟» are month comparisons (0c30),
     // not this month's P&L — the (revenueWord && monthWord) trigger
-    // would otherwise steal them.
-    if (!namedMonth && !monthCompareWord && !cashFlowForecastWord) {
+    // would otherwise steal them. weekDigestWord guard: «إيرادات
+    // ومصروفات الأسبوع ده» and «أكبر مصروف الأسبوع ده» are a weekly
+    // digest (0c32), not this month's P&L — the (revenueWord &&
+    // expenseWord) trigger would otherwise answer with this month's
+    // numbers.
+    if (!namedMonth && !monthCompareWord && !cashFlowForecastWord && !weekDigestWord) {
       const moneyWord = has('فلوس', 'نقود', 'كاش', 'نقدي', 'نقد');
       const profitWord = has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي');
       const revenueWord = has('ايراد', 'ايرادات', 'الإيرادات', 'دخل');
@@ -1827,8 +1859,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     }
     // Occupancy forecast — «إيه الإشغال المتوقع الأسبوع الجاي؟».
     // Guarded out when the question is really about CASH («الفلوس
-    // المتوقعة من الإشغال الأسبوع الجاي؟» → 0c31 cash-flow forecast).
-    if (((forecastWord && occWord) || (occWord && rangeWord)) && !cashFlowForecastWord) {
+    // المتوقعة من الإشغال الأسبوع الجاي؟» → 0c31 cash-flow forecast)
+    // and when it is really about the CURRENT week («إشغال الأسبوع
+    // ده» → 0c32 weekly digest — the same (occWord && rangeWord)
+    // trigger would otherwise answer with a forecast).
+    if (((forecastWord && occWord) || (occWord && rangeWord)) && !cashFlowForecastWord && !weekDigestWord) {
       return { intent: 'forecast_occupancy' };
     }
   }
@@ -2347,8 +2382,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   //   by number)
   // - «أسعار الغسيل إيه؟» → laundry_prices (the live price list,
   //   optionally filtered to one service)
+  // Guarded with !weekDigestWord: «غسيل الأسبوع ده كام؟» is a weekly
+  // digest metric (0c32), not the live price list — the laundry
+  // detector fires on «غسيل» + «كام» and would otherwise steal it.
   {
-    if (laundryDetected) {
+    if (laundryDetected && !weekDigestWord) {
       return {
         intent: laundryDetected.intent,
         laundryQuery: laundryDetected.query,
@@ -2625,7 +2663,13 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // (see the up-top computation). Every figure is labelled a
   // forecast / estimate — never a promise. Payroll runs appear by
   // period + status only, never with amounts, and are EXCLUDED from
-  // the projected position (see the service header).
+  // the projected position (see the service header). The block
+  // itself is guarded with !weekDigestWord: item 19 treats «الأسبوع
+  // ده» as a forecast window, but a bare «إيرادات الأسبوع ده كام؟»
+  // (no forecast word, no future marker) is an ACTUAL — the weekly
+  // digest (0c32) owns it, and the forecast keeps every question
+  // that carries «متوقع»/«هتكفي»/«الجاي» (the detector excludes
+  // those, so the guard never steals a real forecast).
   // - «الفلوس هتكفي الأسبوع الجاي؟» → cashflow_forecast (7 days)
   // - «التحصيلات المتوقعة الأسبوع الجاي؟» → cashflow_collections
   // - «المصروفات المتوقعة الأسبوع الجاي؟» → cashflow_outflows
@@ -2636,7 +2680,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // (actual, today); «مين عليه فلوس؟» stays the collections rule;
   // «علينا كام للموردين؟» stays 0c8 payables.
   {
-    if (cashFlowForecastDetected) {
+    if (cashFlowForecastDetected && !weekDigestWord) {
       if (cashFlowForecastDetected.intent === 'cashflow_channel') {
         return {
           intent: 'cashflow_channel',
@@ -2657,6 +2701,42 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
         intent: cashFlowForecastDetected.intent,
         cashFlowDays: cashFlowForecastDetected.days,
         cashFlowStartOffset: cashFlowForecastDetected.startOffset
+      };
+    }
+  }
+
+  // 0c32. Weekly owner digest (wave-3 item 20) — READ-ONLY answers
+  // from the live data, same sources as Reports/GL (journals for
+  // revenue/expenses/profit, stays for occupancy, APPROVED payments
+  // for collections, pos_orders for buffet sales, laundry_orders for
+  // laundry, tour_bookings for tours, the anomaly-alerts service for
+  // anomalies). AFTER cash-flow forecast (0c31) and BEFORE
+  // availability (0d): the generic rules below (rule 11
+  // collected_today fires on ANY «تحصيل») must not steal a digest,
+  // and 0c6 / 0c8 / the 0c10 occupancy-forecast line are guarded with
+  // !weekDigestWord (see the up-top computation). Week = Saturday–
+  // Friday (Egyptian week, same rule as src/lib/weeklyCalendar.ts
+  // weekStartISO); the current week contains the property date.
+  // - «ملخص الأسبوع؟» / «الأسبوع ده عامل إزاي؟» → week_digest (all)
+  // - «ملخص الأسبوع اللي فات» → week_digest (previous week)
+  // - «إيرادات الأسبوع ده كام؟» → week_digest (revenue only)
+  // - «مقارنة بالأسبوع اللي فات» → week_compare (all metrics)
+  // NOT built here: the next week («الأسبوع الجاي» — a forecast,
+  // owned by 0c10 / 0c31; the detector returns null for it), and a
+  // single booking of the week («أكبر حجز في الأسبوع ده» — the
+  // booking word keeps it out; the biggest booking IS in the digest).
+  {
+    if (weekDigestDetected) {
+      if (weekDigestDetected.intent === 'week_digest') {
+        return {
+          intent: 'week_digest',
+          weekOffset: weekDigestDetected.weekOffset ?? 0,
+          weekMetric: weekDigestDetected.metric || 'all'
+        };
+      }
+      return {
+        intent: 'week_compare',
+        weekMetric: weekDigestDetected.metric || 'all'
       };
     }
   }
@@ -5449,6 +5529,45 @@ export function answerQuestion(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         const r = getCashFlowForecastAnswer(db, pid, cfDetected);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
+      case 'week_digest':
+      case 'week_compare': {
+        // Weekly owner digest (wave-3 item 20) — READ-ONLY. Same gate
+        // as the monthly-P&L endpoint (GET /accounting/monthly-pnl),
+        // the deeper-money answers, the month comparison and the
+        // cash-flow forecast: accounting.view. Seed holders:
+        // SYSTEM_ADMIN, HOTEL_MANAGER, ACCOUNTING_MANAGER,
+        // ACCOUNTANT. A receptionist or storekeeper (reports.view
+        // only) is refused with no figures — whether to open this to
+        // reports.view holders (they can open the Reports page but
+        // not the monthly P&L) is Muhammad's call, not this track's.
+        // No salaries ever appear (the service touches journals /
+        // stays / payments / pos_orders / laundry_orders /
+        // tour_bookings only — never employees / payroll; expense
+        // figures are totals only, never itemised per account except
+        // the biggest-expense ranking, which excludes GL 5301 exactly
+        // like the deeper-money answers), no national IDs, dates are
+        // day + month labels only. The assistant never posts,
+        // approves or moves money; never changes a price, a booking
+        // or a schedule.
+        if (!canSeeWeeklyDigest(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        if (intent === 'week_digest') {
+          // The week is resolved here, against the property date —
+          // the detector only said "current" (0) or "previous" (-1),
+          // so the digest and the compare can never disagree about
+          // which week is "current" in the UTC/Cairo rollover window.
+          const curStart = currentWeekStart(db, pid);
+          const weekStart = addDaysISO(curStart, (detected.weekOffset ?? 0) * 7);
+          const r = getWeekDigestAnswer(db, pid, user, {
+            weekStart,
+            metric: detected.weekMetric || 'all'
+          });
+          return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+        }
+        const r = getWeekCompareAnswer(db, pid, user, detected.weekMetric || 'all', currentWeekStart(db, pid));
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
