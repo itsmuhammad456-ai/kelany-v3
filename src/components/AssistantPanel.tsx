@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WeeklyDigestFigures, type WeeklyDigestMetric, type WeeklyDigestRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { apiUrl, getStoredToken } from '../lib/api';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type RoomPhotosRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WeeklyDigestFigures, type WeeklyDigestMetric, type WeeklyDigestRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +24,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | RoomPhotosRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +62,90 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟', 'التصحيحات اللي قلتها؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟', 'التصحيحات اللي قلتها؟', 'وريني صور غرفة 101'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟', 'وريني صور غرفة 101'];
+}
+
+/**
+ * An image behind the authenticated API (wave-3 item 22). An <img>
+ * tag alone cannot send the Authorization header, so the bytes are
+ * fetched with the Bearer token and turned into an object URL — the
+ * same pattern as StayDocumentsModal. A missing file shows a plain
+ * placeholder instead of a broken image.
+ */
+function AuthedImage({ url, alt, className }: { url: string; alt: string; className?: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [state, setState] = useState<'loading' | 'ok' | 'error'>('loading');
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setState('loading');
+    setSrc(null);
+    const token = getStoredToken();
+    fetch(apiUrl(url), { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+      .then((r) => {
+        if (!r.ok) throw new Error('image load failed');
+        return r.blob();
+      })
+      .then((b) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(b);
+        setSrc(objectUrl);
+        setState('ok');
+      })
+      .catch(() => {
+        if (!cancelled) setState('error');
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url]);
+  if (state === 'error') {
+    return (
+      <div className={`flex items-center justify-center bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 text-[11px] ${className ?? ''}`}>
+        تعذر تحميل الصورة
+      </div>
+    );
+  }
+  if (!src) {
+    return <div className={`animate-pulse bg-slate-200 dark:bg-slate-700 ${className ?? ''}`} />;
+  }
+  return <img src={src} alt={alt} loading="lazy" className={className} />;
+}
+
+/** Rich room-photos answer (wave-3 item 22): the room facts + its photo gallery. */
+function RoomPhotosRichView({ rich }: { rich: RoomPhotosRich }) {
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2.5 py-2 bg-slate-50 dark:bg-slate-800 text-[12px] leading-snug">
+          <span className="font-extrabold">غرفة {rich.roomNumber}</span>
+          <span className="text-slate-600 dark:text-slate-300">
+            {' '}— {rich.typeName} · {rich.floorName} · تسع {rich.capacity} {rich.capacity === 1 ? 'فرد' : 'أفراد'} · {rich.nightlyRate.toLocaleString('en-US')} {rich.currency} الليلة · {rich.status}
+          </span>
+        </div>
+        {rich.hasPhotos ? (
+          <div className="grid grid-cols-2 gap-1.5 p-1.5">
+            {rich.photos.map((p, i) => (
+              <AuthedImage
+                key={`${rich.roomId}-${i}`}
+                url={p.url}
+                alt={`صورة غرفة ${rich.roomNumber} (${i + 1})`}
+                className="w-full aspect-[4/3] object-cover rounded-lg"
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="px-2.5 py-2 text-[12px] text-slate-500 dark:text-slate-400">
+            لسه مفيش صور مسجلة للغرفة دي.
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -91,6 +172,9 @@ function AvailabilityRichView({
 }) {
   const unplaced = rich.kind === 'group' ? rich.unplaced ?? 0 : 0;
   const placedCount = rich.kind === 'group' && rich.guests ? rich.guests - unplaced : 0;
+  // Room photos (wave-3 item 22): a thumbnail column only when at
+  // least one listed room actually has a photo.
+  const anyPhotos = (rich.freeRooms ?? []).some((r) => r.photos && r.photos.length > 0);
   return (
     <div className="mt-2 space-y-2">
       {/* Verdict banner (v2) — when the group does not fit, the verdict
@@ -100,6 +184,35 @@ function AvailabilityRichView({
         <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-2.5 py-2 text-[12px] leading-snug text-red-800 dark:text-red-200">
           <span className="font-extrabold">لا يناسب كاملًا — </span>
           يناسب {placedCount} من {rich.guests} فقط، و{unplaced} {unplaced === 1 ? 'فرد' : 'أفراد'} بلا غرفة في هذا التاريخ.
+        </div>
+      )}
+      {/* The single room a one-room check named (wave-3 item 22) —
+          shown with its photos even when it is NOT free (freeRooms
+          only ever lists free rooms). */}
+      {rich.checkedRoom && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+          <div className="px-2.5 py-2 bg-slate-50 dark:bg-slate-800 text-[12px] leading-snug">
+            <span className="font-extrabold">غرفة {rich.checkedRoom.roomNumber}</span>
+            <span className="text-slate-600 dark:text-slate-300">
+              {' '}— {rich.checkedRoom.typeName} · {rich.checkedRoom.floorName} · تسع {rich.checkedRoom.capacity} {rich.checkedRoom.capacity === 1 ? 'فرد' : 'أفراد'} · {rich.checkedRoom.nightlyRate.toLocaleString('en-US')} {rich.currency} الليلة · {rich.checkedRoom.status}
+            </span>
+          </div>
+          {rich.checkedRoom.photos.length > 0 ? (
+            <div className="grid grid-cols-2 gap-1.5 p-1.5">
+              {rich.checkedRoom.photos.map((url, i) => (
+                <AuthedImage
+                  key={`${rich.checkedRoom!.roomId}-${i}`}
+                  url={url}
+                  alt={`صورة غرفة ${rich.checkedRoom!.roomNumber} (${i + 1})`}
+                  className="w-full aspect-[4/3] object-cover rounded-lg"
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="px-2.5 py-2 text-[12px] text-slate-500 dark:text-slate-400">
+              لسه مفيش صور مسجلة للغرفة دي.
+            </div>
+          )}
         </div>
       )}
       {/* Free-rooms list (v2) — the rooms first, matching the endpoint
@@ -112,6 +225,7 @@ function AvailabilityRichView({
           <table className="w-full text-[11px] leading-snug">
             <thead>
               <tr className="text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-700/60">
+                {anyPhotos && <th className="text-start font-bold px-1 py-1">صورة</th>}
                 <th className="text-start font-bold px-2 py-1">الغرفة</th>
                 <th className="text-start font-bold px-1 py-1">النوع</th>
                 <th className="text-start font-bold px-1 py-1">الدور</th>
@@ -122,6 +236,19 @@ function AvailabilityRichView({
             <tbody>
               {rich.freeRooms.map((r) => (
                 <tr key={r.roomId} className="border-t border-slate-100 dark:border-slate-700/60">
+                  {anyPhotos && (
+                    <td className="px-1 py-1">
+                      {r.photos && r.photos.length > 0 ? (
+                        <AuthedImage
+                          url={r.photos[0]}
+                          alt={`صورة غرفة ${r.roomNumber}`}
+                          className="w-10 h-9 object-cover rounded-md"
+                        />
+                      ) : (
+                        <span className="text-slate-300 dark:text-slate-600">—</span>
+                      )}
+                    </td>
+                  )}
                   <td className="px-2 py-1 font-bold">{r.roomNumber}</td>
                   <td className="px-1 py-1 text-slate-600 dark:text-slate-300">{r.typeName}</td>
                   <td className="px-1 py-1 text-slate-600 dark:text-slate-300">{r.floorName}</td>
@@ -5914,6 +6041,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && (m.rich.kind === 'availability' || m.rich.kind === 'group') && (
                     <AvailabilityRichView rich={m.rich} canCreateBooking={canCreateBooking} onOpenDraft={onOpenDraft} onClose={onClose} sending={sending} send={send} copyDraft={copyDraft} copiedDraft={copiedDraft} messageId={m.id} />
                   )}
+                  {m.rich && m.rich.kind === 'room_photos' && <RoomPhotosRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'briefing' && <BriefingRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'collections' && <CollectionsRichView rich={m.rich} />}
                   {m.rich && m.rich.kind === 'alerts' && <AlertsRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
