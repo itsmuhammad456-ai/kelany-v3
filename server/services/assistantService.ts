@@ -367,6 +367,17 @@ import {
   type WeeklyDigestRich,
   type WeekMetric
 } from './weeklyDigestAssistantService.ts';
+import {
+  applyLearnedMappings,
+  detectLearningIntent,
+  disputeNoteFor,
+  getCorrectionCapturedAnswer,
+  getCorrectionsListAnswer,
+  loadLearnedMappings,
+  type LearnDetected,
+  type LearnKind,
+  type LearnedMapping
+} from './assistantLearningService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -540,6 +551,8 @@ export type AssistantIntent =
   | 'cashflow_guest'
   | 'week_digest'
   | 'week_compare'
+  | 'learn_correction'
+  | 'learn_list'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -909,6 +922,20 @@ export interface DetectedIntent {
   dishNewPrice?: number;
   /** dish_whatif only: the proposed change in percent (+10 / -5). */
   dishPercentChange?: number;
+  /** learn_correction only: what kind of correction (ALIAS /
+      INTERPRETATION / MONEY_DISPUTE / OTHER). */
+  learnKind?: LearnKind;
+  /** learn_correction only: room number (room alias), dish/item name
+      (dish/item alias), or the metric word (money dispute). */
+  learnSubject?: string;
+  /** learn_correction only: which thing a room/dish/item alias teaches. */
+  learnAliasTarget?: 'room' | 'dish' | 'item';
+  /** learn_correction only: the user's label / ambiguous term. */
+  learnFrom?: string;
+  /** learn_correction only: the canonical reference / clarified phrase. */
+  learnTo?: string;
+  /** learn_correction only: the figure the user claims (dispute). */
+  learnClaimed?: number;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -1155,6 +1182,53 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // sets this flag and stays with 0c10 / 0c31.
   const weekDigestDetected: WeeklyDigestDetected | null = detectWeeklyDigestIntent(rawQuestion);
   const weekDigestWord = weekDigestDetected !== null;
+
+  // Learning from corrections (wave-3 item 21) — computed early for
+  // the same reason as the detectors above: a correction can mention
+  // ANY topic («لا، الإيراد مش 5000، الصح 7000» / «غرفة 101 اسمها
+  // الغرفة الذهبية») and must win over the money / room / price
+  // blocks that would otherwise steal it. The detector is narrow —
+  // it needs an explicit correction marker (or a teaching shape) plus
+  // substance — so a bare marker («لا» alone, «الصح إيه؟», «فيه حاجة
+  // غلط؟») returns null and never steals a normal question. The 0c1
+  // block below owns it, and it runs FIRST, before 0c0.
+  const learnDetected: LearnDetected | null = detectLearningIntent(rawQuestion);
+
+  // 0c1. Learning from corrections (wave-3 item 21) — FIRST, before
+  // 0c0: a correction is user feedback about the assistant's previous
+  // answer, not a new question about the topic it mentions. Capture
+  // stores the row (migration 050) and acknowledges; a room/dish/item
+  // alias only stores when the thing exists. Money figures are NEVER
+  // overwritten — a dispute is a flag for the manager, and later money
+  // answers keep the live figure with a dispute note (see the
+  // answerQuestion wrapper). Listing shows structured fields only —
+  // never raw text — and a manager (accounting.view) sees every row
+  // while anyone else sees only their own.
+  // - «غرفة 101 اسمها الغرفة الذهبية» → learn_correction (ALIAS)
+  // - «لما أقول الإيراد قصدي إيراد البوفيه» → learn_correction
+  //   (INTERPRETATION)
+  // - «لا، الإيراد مش 5000، الصح 7000» → learn_correction
+  //   (MONEY_DISPUTE)
+  // - «إيه التصحيحات اللي قلتها؟» → learn_list
+  // NOT built here: a manager approve/reject step for learned
+  // mappings (the list is the review surface); learning from a
+  // correction with no substance («لا» alone).
+  {
+    if (learnDetected) {
+      if (learnDetected.intent === 'learn_list') {
+        return { intent: 'learn_list' };
+      }
+      return {
+        intent: 'learn_correction',
+        learnKind: learnDetected.kind,
+        learnSubject: learnDetected.subject,
+        learnAliasTarget: learnDetected.aliasTarget,
+        learnFrom: learnDetected.fromText,
+        learnTo: learnDetected.toText,
+        learnClaimed: learnDetected.claimedValue
+      };
+    }
+  }
 
   // 0c0. WhatsApp drafts (wave-1 item 9) — BEFORE money_action (rule
   // 0): the draft verbs («ابعت رسالة» / «اعمل رسالة ترحيب») ARE the
@@ -4349,7 +4423,49 @@ export function answerQuestion(
   user: AuthUser,
   rawQuestion: string,
   ctx?: AssistantContext | null,
-  currentPage?: string
+  currentPage?: string,
+  lastAnswer?: string
+): AssistantAnswer {
+  // Learned mappings (wave-3 item 21): apply the labels the user
+  // taught («الغرفة الذهبية» → «غرفة 101») to the question BEFORE
+  // follow-up resolution and detection, so the normal router answers
+  // the canonical question — with a provenance note on the answer.
+  // A correction/teaching itself is NEVER substituted: it must be
+  // parsed exactly as the user wrote it, or re-teaching a label
+  // («غرفة 104 اسمها الغرفة الذهبية») would be mangled into
+  // («غرفة 104 اسمها غرفة 103») by its own old mapping.
+  // A money dispute is NEVER applied to a figure: it is only noted
+  // on later money answers about the same metric (disputeNoteFor).
+  const preDetected = detectIntent(rawQuestion);
+  const isLearn = preDetected.intent === 'learn_correction' || preDetected.intent === 'learn_list';
+  const mappings = loadLearnedMappings(db, user.propertyId);
+  const { text: aliased, applied } = isLearn
+    ? { text: rawQuestion, applied: [] as LearnedMapping[] }
+    : applyLearnedMappings(rawQuestion, mappings);
+  const result = answerQuestionInner(db, user, aliased, ctx, currentPage, lastAnswer);
+  if (
+    applied.length > 0 &&
+    !result.refused &&
+    result.intent !== 'learn_correction' &&
+    result.intent !== 'learn_list'
+  ) {
+    const notes = applied.map((m) => `«${m.fromText}» = ${m.toText}`).join('؛ ');
+    result.answer += `\n\n💡 استخدمت الاسم اللي علمتني إياه: ${notes} — حسب ما قلتلي قبل كده.`;
+  }
+  if (!result.refused) {
+    const disputeNote = disputeNoteFor(db, user.propertyId, aliased, result.intent);
+    if (disputeNote) result.answer += disputeNote;
+  }
+  return result;
+}
+
+function answerQuestionInner(
+  db: DatabaseSync,
+  user: AuthUser,
+  rawQuestion: string,
+  ctx?: AssistantContext | null,
+  currentPage?: string,
+  lastAnswer?: string
 ): AssistantAnswer {
   // Multi-turn context (v2): a follow-up is rewritten into a complete
   // question first («خاليهم 70» → «معاي 70 فرد يوم 2027-06-20»), so
@@ -5570,6 +5686,41 @@ export function answerQuestion(
         const r = getWeekCompareAnswer(db, pid, user, detected.weekMetric || 'all', currentWeekStart(db, pid));
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
+      case 'learn_correction': {
+        // Learning from corrections (wave-3 item 21) — a feedback
+        // record, never a ledger write. Capture is open to any
+        // authenticated user (their own corrections are recorded with
+        // their user_id); a room/dish/item alias only stores when the
+        // thing exists. Money figures are NEVER overwritten — a dispute
+        // is a flag for the manager, and money answers keep the live
+        // figure with a dispute note (see the answerQuestion wrapper).
+        // No salaries, no national IDs — the service never reads
+        // employees/payroll and never selects id_number; the list
+        // never echoes raw text.
+        const r = getCorrectionCapturedAnswer(
+          db,
+          pid,
+          user,
+          {
+            intent: 'learn_correction',
+            kind: detected.learnKind,
+            subject: detected.learnSubject,
+            aliasTarget: detected.learnAliasTarget,
+            fromText: detected.learnFrom,
+            toText: detected.learnTo,
+            claimedValue: detected.learnClaimed
+          },
+          question,
+          lastAnswer
+        );
+        return { intent, answer: r.answer, sources: r.sources, refused: false };
+      }
+      case 'learn_list': {
+        // The list is manager-facing in full (accounting.view); anyone
+        // else sees only their own rows — enforced in the service.
+        const r = getCorrectionsListAnswer(db, pid, user);
+        return { intent, answer: r.answer, sources: r.sources, refused: false };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -6245,7 +6396,7 @@ export function answerQuestion(
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» أو «الشهر ده مقابل الشهر اللي فات؟» أو «أحسن شهر في الإيرادات؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟»، والمشتريات والموردين (قراءة بس — ما بطلبش ولا بغير سعر): «أرخص مورد للسكر؟» أو «آخر سعر اشترينا بيه الرز؟» أو «اشترينا إيه الشهر ده؟» أو «إيه أوامر الشراء المفتوحة؟» أو «المورد الدلتا ورد لنا إيه؟». ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في كيلاني، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» أو «الشهر ده مقابل الشهر اللي فات؟» أو «أحسن شهر في الإيرادات؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟»، والمشتريات والموردين (قراءة بس — ما بطلبش ولا بغير سعر): «أرخص مورد للسكر؟» أو «آخر سعر اشترينا بيه الرز؟» أو «اشترينا إيه الشهر ده؟» أو «إيه أوامر الشراء المفتوحة؟» أو «المورد الدلتا ورد لنا إيه؟». ولو صححتلي حاجة بفتكرها وبطبقها بعد كده: «غرفة 101 اسمها الغرفة الذهبية» أو «لما أقول الإيراد قصدي إيراد البوفيه» — واسألني «إيه التصحيحات اللي قلتها؟» عشان تشوفها؛ وتصحيح رقم مالي بيتسجل كملاحظة متنازع عليها للمدير من غير ما يغيّر الرقم الحي. ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
           sources: [],
           refused: false,
           context: ctx ?? null
