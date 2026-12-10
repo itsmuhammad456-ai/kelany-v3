@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | RoomPhotosRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -200,7 +200,18 @@ export interface AvailabilityRich {
   freeByType: Array<{ typeName: string; count: number; nightlyFrom: number }>;
   suitesWhole: Array<{ name: string; available: boolean }>;
   /** Individual free rooms (number, type, floor, capacity, nightly rate) — the rooms list, first in every answer. */
-  freeRooms: Array<{ roomId: number; roomNumber: string; typeName: string; floorName: string; capacity: number; nightlyRate: number }>;
+  freeRooms: Array<{ roomId: number; roomNumber: string; typeName: string; floorName: string; capacity: number; nightlyRate: number; photos: string[] }>;
+  /** The single room a one-room check named — with its stored photos — so the panel can show it even when it is NOT free. */
+  checkedRoom?: {
+    roomId: number;
+    roomNumber: string;
+    typeName: string;
+    floorName: string;
+    capacity: number;
+    nightlyRate: number;
+    status: string;
+    photos: string[];
+  };
   guests?: number;
   distribution?: AvailabilityPlacedUnit[];
   unplaced?: number;
@@ -210,6 +221,23 @@ export interface AvailabilityRich {
   cheapestShift?: { checkIn: string; dateLabel: string; totalPrice: number; saves: number } | null;
   draftText?: string | null;
   hints: string[];
+}
+
+/** One room's photos (wave-3 item 22): the gallery + the room facts. */
+export interface RoomPhotosRich {
+  kind: 'room_photos';
+  roomId: number;
+  roomNumber: string;
+  typeName: string;
+  floorName: string;
+  capacity: number;
+  nightlyRate: number;
+  /** Arabic status label (متاحة / مشغولة / …). */
+  status: string;
+  currency: string;
+  /** /api/rooms/{roomId}/image/{index} URLs — the panel fetches each with the Bearer token. */
+  photos: Array<{ url: string }>;
+  hasPhotos: boolean;
 }
 
 export interface AnomalyFlag {
