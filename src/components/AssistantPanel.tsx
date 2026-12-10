@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WeeklyDigestFigures, type WeeklyDigestMetric, type WeeklyDigestRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -23,7 +23,7 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
 }
 
 export interface BookingDraftTarget {
@@ -61,10 +61,10 @@ function quickChips(user: UserSession): string[] {
   const isManager =
     MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
   if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟'];
+    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟'];
   }
   // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟'];
+  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟'];
 }
 
 /** Rich availability/group answer: distribution, what-if chip, alternative dates, draft. */
@@ -5341,6 +5341,275 @@ function CashFlowForecastRichView({
   );
 }
 
+function WeeklyDigestRichView({
+  rich,
+  onNavigate,
+  onClose
+}: {
+  rich: WeeklyDigestRich;
+  onNavigate?: (route: RouteKey) => void;
+  onClose: () => void;
+}) {
+  const fmt = (n: number) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${rich.baseCurrency}`;
+  const fmtPct = (n: number) =>
+    `${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  const fmtSigned = (n: number) => `${n > 0 ? '+' : ''}${fmt(n)}`;
+  const fmtSignedPct = (n: number) => `${n > 0 ? '+' : ''}${fmtPct(n)}`;
+  const fmtSignedPoints = (n: number) =>
+    `${n > 0 ? '+' : ''}${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const sevWord = (s: string) => (s === 'high' ? 'خطير' : s === 'medium' ? 'متوسط' : 'بسيط');
+  const sevChip = (s: string) =>
+    s === 'high'
+      ? 'bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-200 border-red-200 dark:border-red-800'
+      : s === 'medium'
+        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+  const sectionTitle =
+    rich.section === 'compare'
+      ? `مقارنة الأسبوع ده (${rich.week.label}) مع الأسبوع اللي فات (${rich.prevWeek?.label || ''})`
+      : `ملخص الأسبوع (${rich.week.label})`;
+  const figureValue = (f: WeeklyDigestFigures, key: Exclude<WeeklyDigestMetric, 'all'>): string => {
+    switch (key) {
+      case 'revenue':
+        return fmt(f.revenue);
+      case 'expenses':
+        return fmt(f.expense);
+      case 'profit':
+        return fmt(f.netIncome);
+      case 'occupancy':
+        return `${fmtPct(f.occupancyPct)} (${f.roomNights} ${f.roomNights === 1 ? 'ليلة' : 'ليالٍ'})`;
+      case 'collections':
+        return fmt(f.collections);
+      case 'buffet':
+        return fmt(f.buffetSales);
+      case 'laundry':
+        return fmt(f.laundrySales);
+      case 'tours':
+        return fmt(f.toursSales);
+    }
+  };
+  const allFigureRows: { key: Exclude<WeeklyDigestMetric, 'all'>; label: string }[] = [
+    { key: 'revenue', label: 'الإيرادات' },
+    { key: 'expenses', label: 'المصروفات' },
+    { key: 'profit', label: 'صافي الربح' },
+    { key: 'occupancy', label: 'الإشغال' },
+    { key: 'collections', label: 'التحصيلات' },
+    { key: 'buffet', label: 'مبيعات البوفيه' },
+    { key: 'laundry', label: 'الغسيل' },
+    { key: 'tours', label: 'الرحلات' }
+  ];
+  const figureRows = allFigureRows.filter((r) => rich.metric === 'all' || rich.metric === r.key);
+  const deltaRow = (d: (typeof rich.deltas)[number], i: number) => {
+    const bothHaveData = Boolean(rich.week.hasData && rich.prevWeek?.hasData);
+    if (d.points) {
+      const other = !rich.week.hasData ? rich.prevWeek : rich.week;
+      const missing = !rich.week.hasData ? rich.week : rich.prevWeek;
+      return (
+        <div key={`${d.key}-${i}`} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-bold">{d.labelAr}</span>
+            {bothHaveData ? (
+              <span>
+                {rich.week.label} <span className="font-extrabold">{fmtPct(rich.week.occupancyPct)}</span> ({rich.week.roomNights} ليلة) — {rich.prevWeek?.label}{' '}
+                <span className="font-extrabold">{fmtPct(rich.prevWeek?.occupancyPct || 0)}</span> ({rich.prevWeek?.roomNights || 0} ليلة) — الفرق{' '}
+                <span className="font-extrabold">{fmtSignedPoints(d.delta)} نقطة مئوية</span>
+              </span>
+            ) : (
+              <span>
+                {other && <span>{other.label} <span className="font-extrabold">{fmtPct(other.occupancyPct)}</span> ({other.roomNights} ليلة) — </span>}
+                {missing && <span className="text-slate-500 dark:text-slate-400">{missing.label}: مفيش بيانات</span>}
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div key={`${d.key}-${i}`} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] space-y-1">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="font-bold">{d.labelAr}</span>
+          {bothHaveData && rich.prevWeek ? (
+            <span>
+              {rich.week.label} <span className="font-extrabold">{fmt(d.cur)}</span> — {rich.prevWeek.label} <span className="font-extrabold">{fmt(d.prev)}</span> — الفرق{' '}
+              <span className="font-extrabold">{fmtSigned(d.delta)}</span>{' '}
+              {d.pct !== null ? <span>({fmtSignedPct(d.pct)})</span> : d.pctNote ? <span className="text-slate-500 dark:text-slate-400">({d.pctNote})</span> : null}
+            </span>
+          ) : (
+            <span>
+              {rich.week.hasData && <span>{rich.week.label} <span className="font-extrabold">{fmt(d.cur)}</span> — </span>}
+              {rich.prevWeek?.hasData && <span>{rich.prevWeek.label} <span className="font-extrabold">{fmt(d.prev)}</span> — </span>}
+              {!rich.week.hasData && <span className="text-slate-500 dark:text-slate-400">{rich.week.label}: مفيش بيانات</span>}
+              {rich.prevWeek && !rich.prevWeek.hasData && <span className="text-slate-500 dark:text-slate-400">{rich.prevWeek.label}: مفيش بيانات</span>}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+          <span>{sectionTitle}</span>
+        </div>
+
+        {rich.section === 'digest' && (
+          <div>
+            {!rich.week.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن أسبوع {rich.week.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه ولا غسيل ولا رحلات.
+              </div>
+            )}
+            {rich.week.hasData &&
+              figureRows.map((r) => (
+                <div key={r.key} className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold">{r.label}</span>
+                    <span className="font-extrabold">{figureValue(rich.week, r.key)}</span>
+                    {r.key === 'collections' && (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {rich.overdueTotal > 0
+                          ? `— المتأخر حتى الآن: ${fmt(rich.overdueTotal)} على ${rich.overdueCount} ${rich.overdueCount === 1 ? 'حجز' : 'حجوزات'}`
+                          : '— مفيش متأخرات حتى الآن'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+          </div>
+        )}
+
+        {rich.section === 'compare' && rich.prevWeek && (
+          <div>
+            {!rich.week.hasData && !rich.prevWeek.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن أسبوع {rich.week.label} ولا عن أسبوع {rich.prevWeek.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه ولا غسيل ولا رحلات في الأسبوعين.
+              </div>
+            )}
+            {!rich.week.hasData && rich.prevWeek.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن أسبوع {rich.week.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه ولا غسيل ولا رحلات.
+              </div>
+            )}
+            {rich.week.hasData && !rich.prevWeek.hasData && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px] text-slate-500 dark:text-slate-400">
+                مفيش بيانات عن أسبوع {rich.prevWeek.label} — لا قيود ولا إقامات ولا مدفوعات ولا مبيعات بوفيه ولا غسيل ولا رحلات.
+              </div>
+            )}
+            {rich.deltas.map((d, i) => deltaRow(d, i))}
+          </div>
+        )}
+
+        {rich.section === 'digest' && rich.week.hasData && (
+          <div>
+            <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+              أبرز ما في الأسبوع
+            </div>
+            {rich.biggestBooking && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+                <span className="font-bold">أكبر حجز: </span>
+                <span>
+                  {rich.biggestBooking.bookingNumber}
+                  {rich.biggestBooking.guestName ? ` — الضيف ${rich.biggestBooking.guestName}` : ''}
+                  {rich.biggestBooking.roomNumbers.length > 0 ? ` — غرفة ${rich.biggestBooking.roomNumbers.join('، ')}` : ''}
+                  {rich.biggestBooking.nights > 0 ? ` — ${rich.biggestBooking.nights} ${rich.biggestBooking.nights === 1 ? 'ليلة' : 'ليالٍ'}` : ''} — إجمالي الغرف{' '}
+                  <span className="font-extrabold">{fmt(rich.biggestBooking.total)}</span>
+                </span>
+              </div>
+            )}
+            {rich.biggestExpense && rich.biggestExpense.accountName && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+                <span className="font-bold">أكبر مصروف: </span>
+                <span>
+                  حساب «{rich.biggestExpense.accountName}» بإجمالي <span className="font-extrabold">{fmt(rich.biggestExpense.accountTotal)}</span>{' '}
+                  <span className="text-slate-500 dark:text-slate-400">(الترتيب من غير الرواتب — الرواتب لا تظهر في إجابات المساعد)</span>
+                </span>
+                {rich.biggestExpense.topLine && (
+                  <div className="mt-0.5 text-slate-600 dark:text-slate-300">
+                    وأكبر قيد مصروف واحد: {fmt(rich.biggestExpense.topLine.amount)} — «{rich.biggestExpense.topLine.description || rich.biggestExpense.topLine.accountName}» بتاريخ{' '}
+                    {rich.biggestExpense.topLine.entryLabel} (القيد {rich.biggestExpense.topLine.entryNumber} — حساب «{rich.biggestExpense.topLine.accountName}»).
+                  </div>
+                )}
+              </div>
+            )}
+            {rich.vipArrivals.length > 0 && (
+              <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+                <span className="font-bold">وصول VIP: </span>
+                <span>
+                  {rich.vipArrivals.map((v, i) => (
+                    <span key={`${v.bookingNumber}-${i}`}>
+                      {i > 0 ? '؛ ' : ''}
+                      {v.guestName} ({v.vipLevel}) — غرفة {v.roomNumber} — {v.checkInLabel}
+                    </span>
+                  ))}
+                </span>
+              </div>
+            )}
+            <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[12px]">
+              <span className="font-bold">
+                {rich.alertsTotal === 0 ? 'مفيش تنبيهات تستحق انتباهك — كل حاجة تمام.' : `تنبيهات تستحق انتباهك (${rich.alertsTotal}):`}
+              </span>
+              {rich.alerts.map((a) => (
+                <div key={`${a.rule}-${a.ref}`} className="mt-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-bold ${sevChip(a.severity)}`}>{sevWord(a.severity)}</span>
+                    <span className="font-bold">{a.title}</span>
+                  </div>
+                  <div className="mt-0.5 text-slate-600 dark:text-slate-300">{a.text}</div>
+                  {onNavigate && (
+                    <button
+                      onClick={() => {
+                        onNavigate(a.linkRoute as RouteKey);
+                        onClose();
+                      }}
+                      className="mt-1 px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+                    >
+                      فتح {a.linkLabel}
+                    </button>
+                  )}
+                </div>
+              ))}
+              {rich.alertsTotal > rich.alerts.length && (
+                <div className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">و{rich.alertsTotal - rich.alerts.length} تنبيهات أخرى</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {rich.notes.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 leading-snug text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {rich.notes.map((n, i) => (
+              <div key={i}>{n}</div>
+            ))}
+          </div>
+        )}
+        {rich.unconvertedCurrencies.length > 0 && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-amber-50 dark:bg-amber-900/20 text-[11px] text-amber-700 dark:text-amber-300">
+            حركة بعملة {rich.unconvertedCurrencies.join('، ')} بلا سعر تحويل محفوظ — ما دخلتش في الإجمالي، وما حوّلناش 1:1.
+          </div>
+        )}
+        <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          قراءة فقط من نفس مصادر صفحة التقارير والأستاذ العام — المساعد ما بينشرش ولا بيعتمد ولا بيحرّك مالًا.
+        </div>
+        {onNavigate && (
+          <div className="px-2 py-1.5 border-t border-slate-100 dark:border-slate-700/60 bg-white dark:bg-slate-800">
+            <button
+              onClick={() => {
+                onNavigate('reports');
+                onClose();
+              }}
+              className="px-2 py-0.5 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold hover:bg-[#143a5e]"
+            >
+              فتح صفحة التقارير
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, user, lang, onOpenDraft, onNavigate, currentRoute, initialQuestion }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -5677,6 +5946,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {m.rich && m.rich.kind === 'dish_costing' && <DishCostingRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'month_comparison' && <MonthComparisonRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'cashflow_forecast' && <CashFlowForecastRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
+                  {m.rich && m.rich.kind === 'weekly_digest' && <WeeklyDigestRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {m.rich && m.rich.kind === 'system_help' && <SystemHelpRichView rich={m.rich} onNavigate={onNavigate} onClose={onClose} />}
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
