@@ -29,7 +29,7 @@ export interface AskAssistantResponse {
   refused: boolean;
   at: string;
   /** Structured availability payload (distribution, alternatives, draft). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
   /** Open-chat context the server returned (send it back next turn). */
   context?: AssistantContext | null;
 }
@@ -2174,6 +2174,127 @@ export interface MonthComparisonRich {
   deltas: MonthComparisonDelta[];
   ranked: MonthComparisonFigures[];
   rangeLabel: string | null;
+  unconvertedCurrencies: string[];
+  notes: string[];
+}
+
+/** Weekly owner digest (wave-3 item 20) — read-only: one week (or two
+ * weeks compared) from the same sources as Reports/GL. Week =
+ * Saturday–Friday; labels are day + month only. No salaries, no
+ * national IDs anywhere in the payload. */
+export type WeeklyDigestMetric =
+  | 'revenue'
+  | 'expenses'
+  | 'profit'
+  | 'occupancy'
+  | 'collections'
+  | 'buffet'
+  | 'laundry'
+  | 'tours'
+  | 'all';
+
+export interface WeeklyDigestFigures {
+  /** First day of the week (Saturday, YYYY-MM-DD). */
+  weekStart: string;
+  /** Last day of the week (Friday, YYYY-MM-DD). */
+  weekEnd: string;
+  /** Day + month label only («5 – 11 ديسمبر»). */
+  label: string;
+  hasData: boolean;
+  revenue: number;
+  expense: number;
+  netIncome: number;
+  occupancyPct: number;
+  roomNights: number;
+  collections: number;
+  buffetSales: number;
+  laundrySales: number;
+  toursSales: number;
+  unconvertedCurrencies: string[];
+}
+
+export interface WeeklyDigestDelta {
+  key: Exclude<WeeklyDigestMetric, 'all'>;
+  labelAr: string;
+  /** Current-week figure (money, or occupancy %). */
+  cur: number;
+  /** Previous-week figure (money, or occupancy %). */
+  prev: number;
+  /** cur - prev (money, or percentage points for occupancy). */
+  delta: number;
+  /** Percentage change, null when it cannot be computed. */
+  pct: number | null;
+  /** Why pct is null, in the answer's words (null when pct exists). */
+  pctNote: string | null;
+  /** True for occupancy — delta is in percentage points. */
+  points: boolean;
+}
+
+export interface WeeklyDigestBiggestBooking {
+  bookingNumber: string;
+  guestName: string;
+  roomNumbers: string[];
+  nights: number;
+  /** Room total only (SUM of stays.total_room_amount). */
+  total: number;
+  currency: string;
+}
+
+export interface WeeklyDigestBiggestExpense {
+  accountName: string;
+  accountCode: string;
+  accountTotal: number;
+  topLine: {
+    entryNumber: string;
+    entryDate: string;
+    entryLabel: string;
+    description: string;
+    accountName: string;
+    amount: number;
+  } | null;
+}
+
+export interface WeeklyDigestVipArrival {
+  guestName: string;
+  vipLevel: string;
+  roomNumber: string;
+  checkInDate: string;
+  /** Day + month label only («9 ديسمبر»). */
+  checkInLabel: string;
+  bookingNumber: string;
+}
+
+export interface WeeklyDigestAlert {
+  rule: string;
+  severity: 'high' | 'medium' | 'low';
+  title: string;
+  text: string;
+  ref: string;
+  linkRoute: string;
+  linkLabel: string;
+}
+
+export interface WeeklyDigestRich {
+  kind: 'weekly_digest';
+  section: 'digest' | 'compare';
+  baseCurrency: string;
+  metric: WeeklyDigestMetric;
+  /** Digest: the week. Compare: the current week. */
+  week: WeeklyDigestFigures;
+  /** Compare only: the previous week. */
+  prevWeek: WeeklyDigestFigures | null;
+  /** Compare only: one delta per shown metric. */
+  deltas: WeeklyDigestDelta[];
+  biggestBooking: WeeklyDigestBiggestBooking | null;
+  biggestExpense: WeeklyDigestBiggestExpense | null;
+  /** Overdue collections as of today (collections monitor). */
+  overdueTotal: number;
+  overdueCount: number;
+  vipArrivals: WeeklyDigestVipArrival[];
+  /** Live anomalies from the alerts service (capped at 10). */
+  alerts: WeeklyDigestAlert[];
+  alertsTotal: number;
+  alertsHighCount: number;
   unconvertedCurrencies: string[];
   notes: string[];
 }
