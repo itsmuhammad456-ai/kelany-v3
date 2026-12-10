@@ -368,6 +368,14 @@ import {
   type WeekMetric
 } from './weeklyDigestAssistantService.ts';
 import {
+  canSeeRoomPhotos,
+  detectRoomPhotosIntent,
+  getRoomPhotoCard,
+  getRoomPhotosAnswer,
+  type RoomPhotosDetected,
+  type RoomPhotosRich
+} from './roomPhotosAssistantService.ts';
+import {
   applyLearnedMappings,
   detectLearningIntent,
   disputeNoteFor,
@@ -553,6 +561,7 @@ export type AssistantIntent =
   | 'week_compare'
   | 'learn_correction'
   | 'learn_list'
+  | 'room_photos'
   | 'availability'
   | 'group_availability'
   | 'briefing'
@@ -568,7 +577,7 @@ export interface AssistantAnswer {
   sources: string[];
   refused: boolean;
   /** Structured availability payload (AssistantPanel renders it rich). */
-  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | null;
+  rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | RoomPhotosRich | null;
   /** Open-chat context the client keeps and sends back next turn (v2). */
   context?: AssistantContext | null;
 }
@@ -936,6 +945,8 @@ export interface DetectedIntent {
   learnTo?: string;
   /** learn_correction only: the figure the user claims (dispute). */
   learnClaimed?: number;
+  /** room_photos only: the room number the question names. */
+  roomPhotosNumber?: string;
 }
 
 const BK_RE = /BK-\d{4}-\d{4}/i;
@@ -1183,6 +1194,19 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   const weekDigestDetected: WeeklyDigestDetected | null = detectWeeklyDigestIntent(rawQuestion);
   const weekDigestWord = weekDigestDetected !== null;
 
+  // Room photos (wave-3 item 22) — computed early for the same
+  // reason as dishWord: «وريني صور غرفة 102» is a room-photos
+  // question, not a search of that room's bookings (0c11) and not
+  // an availability check (0d). The 0c33 block below owns them; the
+  // 0c11 search_room branch is guarded with !roomPhotosWord. A
+  // photo question about the FREE rooms («وريني صور الغرف الفاضية
+  // يوم 20») returns null here on purpose — it stays a 0d
+  // availability question, whose free-rooms list carries the
+  // photos. Document / guest photos are excluded by the detector
+  // (0c18 owns them).
+  const roomPhotosDetected: RoomPhotosDetected | null = detectRoomPhotosIntent(rawQuestion);
+  const roomPhotosWord = roomPhotosDetected !== null;
+
   // Learning from corrections (wave-3 item 21) — computed early for
   // the same reason as the detectors above: a correction can mention
   // ANY topic («لا، الإيراد مش 5000، الصح 7000» / «غرفة 101 اسمها
@@ -1405,7 +1429,10 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   }
   {
     const rm = q.match(/غرف[ةه]?\s*(\d{1,4})/) || rawQuestion.match(/room\s*(\d{1,4})/i);
-    if (rm && has('بينضف', 'بينظف', 'نضف', 'نظف', 'مسوول', 'مسؤول', 'نظاف', 'تنظيف', 'عامل')) {
+    // A room-photos question («شكل غرفة 104 عامل إزاي؟») carries
+    // «عامل» (as in "how is it") — the roomPhotosWord guard keeps
+    // it out of here (0c33 owns it).
+    if (rm && !roomPhotosWord && has('بينضف', 'بينظف', 'نضف', 'نظف', 'مسوول', 'مسؤول', 'نظاف', 'تنظيف', 'عامل')) {
       return { intent: 'hk_room_cleaner', roomNumber: rm[1] };
     }
   }
@@ -1985,7 +2012,7 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
     const dateHint11 =
       /يوم|بكر[ةه]|بكره|النهارد[ةه]|غد[اأ]|شهر|\d{1,2}\s*[/-]\s*\d{1,2}/.test(q) ||
       has('الجمعة', 'الجمعه', 'السبت', 'الأحد', 'الاحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس');
-    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord) {
+    if (roomMatch11 && bookingsWord && !moneyWord && !availWord11 && !dateHint11 && !auditWord && !birthdayWord && !complaintWord && !policeWord && !laundryWord && !tourWord && !workWord && !roomPhotosWord) {
       return { intent: 'search_room', roomNumber: roomMatch11[1] };
     }
     // Guest notes by keyword — «دوّر على كلمة عسل في ملاحظات الضيوف».
@@ -2811,6 +2838,29 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
       return {
         intent: 'week_compare',
         weekMetric: weekDigestDetected.metric || 'all'
+      };
+    }
+  }
+
+  // 0c33. Room photos (wave-3 item 22) — READ-ONLY answers showing
+  // a room's stored photos (rooms.images_json, same room data as
+  // GET /api/rooms). AFTER the weekly digest (0c32) and BEFORE
+  // availability (0d): a photo question names a room, and the 0d
+  // single-room check would otherwise answer it as availability.
+  // - «وريني صور غرفة 102» / «شكل غرفة 102 عامل إزاي؟» → room_photos
+  // - «وريني صور الغرفة» (no number) → room_photos, handler asks
+  //   which room.
+  // NOT built here: photos of the FREE rooms («وريني صور الغرف
+  // الفاضية يوم 20» — the detector returns null, it stays 0d and
+  // the free-rooms list carries the photos); document / guest photos
+  // (excluded by the detector, 0c18 owns them); bare «سعر غرفة 101
+  // كام؟» (0c7) and «غرفة 101 فاضية يوم 20؟» (0d — its rich now
+  // carries the room's photos too).
+  {
+    if (roomPhotosDetected) {
+      return {
+        intent: 'room_photos',
+        roomPhotosNumber: roomPhotosDetected.roomNumber
       };
     }
   }
@@ -5721,6 +5771,20 @@ function answerQuestionInner(
         const r = getCorrectionsListAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false };
       }
+      case 'room_photos': {
+        // Room photos (wave-3 item 22) — READ-ONLY. Same gate as
+        // GET /api/rooms (the Rooms page) and the image route:
+        // rooms.view. No salaries ever appear (the service touches
+        // rooms / room_types / floors only — never employees /
+        // payroll), no national IDs, dates are day + month labels
+        // only. Photos are shown, never uploaded / changed / deleted
+        // from chat; a room with no photos answers so honestly.
+        if (!canSeeRoomPhotos(user)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const r = getRoomPhotosAnswer(db, pid, detected.roomPhotosNumber);
+        return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
+      }
       case 'availability':
       case 'group_availability': {
         // Same gate as GET /api/reservations/availability, the endpoint
@@ -5813,13 +5877,64 @@ function answerQuestionInner(
           try {
             const rc = checkRoomAvailability(db, pid, detected.roomNumber, checkIn, checkOut);
             const roomCtx: AssistantContext = { checkIn, checkOut, nights, roomNumber: detected.roomNumber, lastIntent: 'availability' };
+            // The room's stored photos (wave-3 item 22) — the single
+            // room the question named, so the panel can show it even
+            // when it is NOT free (freeRooms only ever lists free
+            // rooms). checkRoomAvailability throws when the room does
+            // not exist, so the card is present here.
+            const card = getRoomPhotoCard(db, pid, detected.roomNumber);
+            const checkedRoom = card
+              ? {
+                  roomId: card.roomId,
+                  roomNumber: card.roomNumber,
+                  typeName: card.typeName,
+                  floorName: card.floorName,
+                  capacity: card.capacity,
+                  nightlyRate: card.nightlyRate,
+                  status: card.statusAr,
+                  photos: card.photos
+                }
+              : undefined;
             if (rc.free) {
+              // Day figures are the real ones for the date (same
+              // source as the day answer); the rooms list is scoped
+              // to the room the question named, with its photos.
+              const dayForRoom = getDayAvailability(db, pid, checkIn, checkOut);
+              const roomItem: FreeRoomItem | null = card
+                ? {
+                    roomId: card.roomId,
+                    roomNumber: card.roomNumber,
+                    typeName: card.typeName,
+                    floorName: card.floorName,
+                    capacity: card.capacity,
+                    nightlyRate: card.nightlyRate,
+                    photos: card.photos
+                  }
+                : null;
               return {
                 intent,
                 answer: `غرفة ${rc.roomNumber} متاحة من ${dateLabel} إلى ${formatDateAr(checkOut)} (${nightsLabel}).${dateNote}`,
                 sources: src,
                 refused: false,
-                context: roomCtx
+                context: roomCtx,
+                rich: {
+                  kind: 'availability',
+                  checkIn,
+                  checkOut,
+                  nights,
+                  dateLabel,
+                  totalRooms: dayForRoom.totalRooms,
+                  freeCount: dayForRoom.freeCount,
+                  occupancyPct: dayForRoom.occupancyPct,
+                  freeByType: dayForRoom.freeByType,
+                  suitesWhole: dayForRoom.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
+                  freeRooms: roomItem ? [roomItem] : [],
+                  currency: getBaseCurrency(db, pid),
+                  alternatives: [],
+                  cheapestShift: null,
+                  draftText: null,
+                  hints
+                }
               };
             }
             const why =
@@ -5848,6 +5963,7 @@ function answerQuestionInner(
                 freeByType: [],
                 suitesWhole: [],
                 freeRooms: [],
+                checkedRoom,
                 currency: getBaseCurrency(db, pid),
                 alternatives: alts,
                 cheapestShift: null,
