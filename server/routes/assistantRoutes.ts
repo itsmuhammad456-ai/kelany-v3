@@ -67,7 +67,13 @@ assistantRouter.post('/assistant/ask', requireAuth, (req: AuthedRequest, res) =>
       ? req.body.currentPage
       : undefined;
   const incoming = validContext(req.body?.context);
-  const result = answerQuestion(getDb(), req.user!, question, incoming, currentPage);
+  // The assistant answer being corrected (wave-3 item 21): the panel
+  // sends the latest assistant message text so a correction («لا،
+  // الرقم غلط») can be stored with the answer it refers to. Capped
+  // and never trusted for anything but the record.
+  const lastAnswer =
+    typeof req.body?.lastAnswer === 'string' ? req.body.lastAnswer.trim().slice(0, 2000) : undefined;
+  const result = answerQuestion(getDb(), req.user!, question, incoming, currentPage, lastAnswer);
   askResponse(res, result, incoming);
 });
 
