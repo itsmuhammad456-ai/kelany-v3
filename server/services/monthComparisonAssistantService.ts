@@ -8,8 +8,8 @@
  *   monthly P&L — incomeStatement.totalRevenue / totalExpense /
  *   netIncome), POSTED/REVERSED journals only, entry_date in the
  *   month. The same totals getReportsData puts in `financial`.
- * - Occupancy: the same overlap SQL as reportsService.getReportsData
- *   (OVERLAP_NIGHTS, statuses CONFIRMED/CHECKED_IN/CHECKED_OUT,
+ * - Occupancy: the same overlap rule as reportsService.getReportsData
+ *   (overlap nights in JS, statuses CONFIRMED/CHECKED_IN/CHECKED_OUT,
  *   roomNights / (totalRooms x days)).
  * - Collections: APPROVED + INBOUND payments in the month, converted
  *   to the base currency with sumInBaseCurrency (latest stored rate
@@ -73,12 +73,12 @@
  *   comparison month.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getFinancialStatements } from './accountingService.ts';
 import { monthLabelAr, monthRange, prevMonth } from './deeperMoneyAssistantService.ts';
 import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 
 // ---------------------------------------------------------------- types
 
@@ -484,8 +484,26 @@ export function detectMonthComparisonIntent(rawQuestion: string): MonthCompareDe
 
 // ---------------------------------------------------------------- figures
 
-/** The overlap SQL from reportsService.getReportsData, verbatim. */
-const OVERLAP_NIGHTS = `CAST(julianday(MIN(s.check_out_date, date(?, '+1 day'))) - julianday(MAX(s.check_in_date, ?)) AS INTEGER)`;
+/** Whole days from `from` to `to` (YYYY-MM-DD), negative if to < from. */
+function daysBetweenISO(from: string, to: string): number {
+  return Math.round(
+    (new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000
+  );
+}
+
+/**
+ * Nights of a stay overlapping [start, end] (inclusive) — the
+ * reportsService overlap rule, computed in JS (the old date SQL was
+ * SQLite-only): days between max(check_in, start) and
+ * min(check_out, end + 1 day) — identical to the old SQLite
+ * overlap expression it replaces.
+ */
+function overlapNights(checkIn: string, checkOut: string, start: string, end: string): number {
+  const from = checkIn > start ? checkIn : start;
+  const endPlus1 = addDaysISO(end, 1);
+  const to = checkOut < endPlus1 ? checkOut : endPlus1;
+  return daysBetweenISO(from, to);
+}
 
 /**
  * One month's figures, from the same sources as Reports/GL.
@@ -493,51 +511,54 @@ const OVERLAP_NIGHTS = `CAST(julianday(MIN(s.check_out_date, date(?, '+1 day')))
  * the reportsService overlap rule. Collections: APPROVED INBOUND
  * payments converted with sumInBaseCurrency. Buffet: the fbRange SQL.
  */
-export function getMonthFigures(db: DatabaseSync, propertyId: number, month: string): MonthFigures {
+export async function getMonthFigures(db: Db, propertyId: number, month: string): Promise<MonthFigures> {
   const { start, end } = monthRange(month);
   const days = Number(end.slice(8, 10));
-  const statements = getFinancialStatements(db, propertyId, start, end);
+  const statements = await getFinancialStatements(db, propertyId, start, end);
   const revenue = roundMoney(statements.incomeStatement.totalRevenue);
   const expense = roundMoney(statements.incomeStatement.totalExpense);
   const netIncome = roundMoney(statements.incomeStatement.netIncome);
 
   const totalRooms = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(propertyId) as { cnt: number }
+    await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true').get(propertyId) as { cnt: number }
   ).cnt || 0;
-  const stayRows = db
+  const stayRows = await db
     .prepare(
-      `SELECT ${OVERLAP_NIGHTS} AS nights
+      `SELECT s.check_in_date, s.check_out_date
        FROM stays s
        WHERE s.property_id = ? AND s.status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
          AND s.check_in_date <= ? AND s.check_out_date >= ?`
     )
-    .all(end, start, propertyId, end, start) as { nights: number }[];
-  const roomNights = stayRows.reduce((s, x) => s + Math.max(0, Number(x.nights || 0)), 0);
+    .all(propertyId, end, start) as { check_in_date: string; check_out_date: string }[];
+  const roomNights = stayRows.reduce(
+    (sum, x) => sum + Math.max(0, overlapNights(String(x.check_in_date).slice(0, 10), String(x.check_out_date).slice(0, 10), start, end)),
+    0
+  );
   const occupancyPct =
     totalRooms > 0 && days > 0 ? roundMoney((roomNights / (totalRooms * days)) * 100) : 0;
 
-  const payRows = db
+  const payRows = await db
     .prepare(
       `SELECT currency, SUM(amount) AS total FROM payments
        WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND'
-         AND date(created_at) >= ? AND date(created_at) <= ?
+         AND created_at >= ? AND created_at < ?
        GROUP BY currency`
     )
-    .all(propertyId, start, end) as { currency: string; total: number }[];
-  const converted = sumInBaseCurrency(
+    .all(propertyId, start, addDaysISO(end, 1)) as { currency: string; total: number }[];
+  const converted = await sumInBaseCurrency(
     db,
     propertyId,
     payRows.map((r) => ({ currency: r.currency, amount: Number(r.total) }))
   );
   const collections = roundMoney(converted.total);
 
-  const buffet = db
+  const buffet = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS total FROM pos_orders
        WHERE property_id = ? AND payment_status != 'VOIDED'
-         AND date(created_at) >= ? AND date(created_at) <= ?`
+         AND created_at >= ? AND created_at < ?`
     )
-    .get(propertyId, start, end) as { total: number };
+    .get(propertyId, start, addDaysISO(end, 1)) as { total: number };
   const buffetSales = roundMoney(Number(buffet?.total ?? 0));
 
   const hasData =
@@ -654,14 +675,14 @@ function deltaLine(d: MonthDelta, a: MonthFigures, b: MonthFigures, base: string
   return `${d.labelAr}: ${a.label} ${fmtMoney(d.a, base)}، ${b.label} ${fmtMoney(d.b, base)} — الفرق ${fmtSigned(d.delta, base)} ${pctPart}.`;
 }
 
-export function getMonthCompareAnswer(
-  db: DatabaseSync,
+export async function getMonthCompareAnswer(
+  db: Db,
   propertyId: number,
   opts: { monthA: string; monthB: string; metric: MonthMetric }
-): MonthCompareAnswer {
-  const a = getMonthFigures(db, propertyId, opts.monthA);
-  const b = getMonthFigures(db, propertyId, opts.monthB);
-  const base = getBaseCurrency(db, propertyId);
+): Promise<MonthCompareAnswer> {
+  const a = await getMonthFigures(db, propertyId, opts.monthA);
+  const b = await getMonthFigures(db, propertyId, opts.monthB);
+  const base = await getBaseCurrency(db, propertyId);
   const deltas = buildDeltas(a, b, opts.metric);
   const notes: string[] = [];
   const unconverted = [...new Set([...a.unconvertedCurrencies, ...b.unconvertedCurrencies])].sort();
@@ -718,13 +739,16 @@ function rankValueText(f: MonthFigures, metric: MonthMetric, base: string): stri
     : fmtMoney(rankValue(f, metric), base);
 }
 
-export function getMonthBestWorstAnswer(
-  db: DatabaseSync,
+export async function getMonthBestWorstAnswer(
+  db: Db,
   propertyId: number,
   opts: { direction: 'best' | 'worst'; months: string[]; rangeLabel: string; metric: MonthMetric }
-): MonthCompareAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const figs = opts.months.map((m) => getMonthFigures(db, propertyId, m));
+): Promise<MonthCompareAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const figs: MonthFigures[] = [];
+  for (const m of opts.months) {
+    figs.push(await getMonthFigures(db, propertyId, m));
+  }
   const metric = opts.metric === 'all' ? 'revenue' : opts.metric;
   const higherIsBetter = metric !== 'expenses';
   // Best first by "goodness" (expenses invert: lowest expense is best).

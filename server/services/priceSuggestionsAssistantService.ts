@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import {
@@ -204,19 +204,19 @@ function medianOf(nums: number[]): number | null {
 }
 
 /** Convert an amount in `currency` to the base currency at the latest STORED rate. Null when no rate is known (never 1:1). */
-function toBase(
-  db: DatabaseSync,
+async function toBase(
+  db: Db,
   pid: number,
   base: string,
   amount: number,
   currency: string,
   unconverted: Set<string>
-): number | null {
+): Promise<number | null> {
   const cur = String(currency || base).toUpperCase();
   if (cur === base.toUpperCase()) return roundMoney(amount);
   // storedRateOrNull(from, to) = units of `to` per 1 `from`, so
   // amount-in-cur → base = amount / rate(base → cur).
-  const rate = storedRateOrNull(db, pid, base, cur);
+  const rate = await storedRateOrNull(db, pid, base, cur);
   if (rate === null || !(rate > 0)) {
     unconverted.add(cur);
     return null;
@@ -232,25 +232,25 @@ interface ChannelRate {
 }
 
 /** Channel nightly rate for a type/date, with its currency — same window logic as getChannelNightlyRate (which drops currency). */
-function channelRateFor(
-  db: DatabaseSync,
+async function channelRateFor(
+  db: Db,
   pid: number,
   channelCode: string,
   roomTypeId: number,
   date: string
-): ChannelRate | null {
-  const ch = db
-    .prepare('SELECT id, name_ar, commission_rate FROM channels WHERE property_id = ? AND code = ? AND is_active = 1')
-    .get(pid, channelCode) as { id: number; name_ar: string; commission_rate: number } | undefined;
+): Promise<ChannelRate | null> {
+  const ch = await db
+    .prepare('SELECT id, name_ar, commission_rate FROM channels WHERE property_id = ? AND code = ? AND is_active = ?')
+    .get(pid, channelCode, true) as { id: number; name_ar: string; commission_rate: number } | undefined;
   if (!ch) return null;
-  const row = db
+  const row = await db
     .prepare(
       `SELECT nightly_rate, currency FROM channel_room_rates
-        WHERE property_id = ? AND channel_id = ? AND room_type_id = ? AND is_active = 1
+        WHERE property_id = ? AND channel_id = ? AND room_type_id = ? AND is_active = ?
           AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to >= ?)
         ORDER BY valid_from DESC LIMIT 1`
     )
-    .get(pid, ch.id, roomTypeId, date, date) as { nightly_rate: number; currency: string } | undefined;
+    .get(pid, ch.id, roomTypeId, true, date, date) as { nightly_rate: number; currency: string } | undefined;
   if (!row) return null;
   return {
     rate: Number(row.nightly_rate || 0),
@@ -267,23 +267,23 @@ interface RoomTypeRow {
   base_rate: number;
 }
 
-function allRoomTypes(db: DatabaseSync, pid: number): RoomTypeRow[] {
-  return db
+async function allRoomTypes(db: Db, pid: number): Promise<RoomTypeRow[]> {
+  return await db
     .prepare('SELECT id, code, name_ar, base_rate FROM room_types WHERE property_id = ? ORDER BY base_rate ASC')
     .all(pid) as unknown as RoomTypeRow[];
 }
 
 /** Realized median nightly rate for a type: CHECKED_OUT stays first (check-out in the last 30 days), then current stays. */
-function realizedMedian(
-  db: DatabaseSync,
+async function realizedMedian(
+  db: Db,
   pid: number,
   roomTypeId: number,
   today: string,
   base: string,
   unconverted: Set<string>
-): { median: number | null; label: string | null; count: number } {
-  const collect = (statusSql: string, from: string, to: string): number[] => {
-    const rows = db
+): Promise<{ median: number | null; label: string | null; count: number }> {
+  const collect = async (statusSql: string, from: string, to: string): Promise<number[]> => {
+    const rows = await db
       .prepare(
         `SELECT s.nightly_rate, b.currency FROM stays s
          JOIN bookings b ON b.id = s.booking_id
@@ -294,12 +294,12 @@ function realizedMedian(
       .all(pid, roomTypeId, from, to) as Array<{ nightly_rate: number; currency: string }>;
     const out: number[] = [];
     for (const r of rows) {
-      const v = toBase(db, pid, base, Number(r.nightly_rate || 0), String(r.currency || base), unconverted);
+      const v = await toBase(db, pid, base, Number(r.nightly_rate || 0), String(r.currency || base), unconverted);
       if (v !== null) out.push(v);
     }
     return out;
   };
-  const done = collect(
+  const done = await collect(
     "s.status = 'CHECKED_OUT'",
     addDaysISO(today, -30),
     today
@@ -307,7 +307,7 @@ function realizedMedian(
   if (done.length > 0) {
     return { median: medianOf(done), label: 'مكتملة', count: done.length };
   }
-  const current = collect(
+  const current = await collect(
     "s.status IN ('CONFIRMED','CHECKED_IN')",
     today,
     addDaysISO(today, 365)
@@ -318,22 +318,22 @@ function realizedMedian(
   return { median: null, label: null, count: 0 };
 }
 
-function suggestForType(
-  db: DatabaseSync,
+async function suggestForType(
+  db: Db,
   pid: number,
   typeRow: RoomTypeRow,
   dateISO: string,
   base: string,
   unconverted: Set<string>
-): PriceSuggestionRow {
+): Promise<PriceSuggestionRow> {
   const baseRate = roundMoney(Number(typeRow.base_rate || 0));
-  const occupancyPct = getDayAvailability(db, pid, dateISO, addDaysISO(dateISO, 1)).occupancyPct;
-  const realized = realizedMedian(db, pid, typeRow.id, dateISO, base, unconverted);
-  const ch = channelRateFor(db, pid, 'BOOKING_COM', typeRow.id, dateISO)
-    ?? channelRateFor(db, pid, 'AIRBNB', typeRow.id, dateISO);
+  const occupancyPct = (await getDayAvailability(db, pid, dateISO, addDaysISO(dateISO, 1))).occupancyPct;
+  const realized = await realizedMedian(db, pid, typeRow.id, dateISO, base, unconverted);
+  const ch = await channelRateFor(db, pid, 'BOOKING_COM', typeRow.id, dateISO)
+    ?? await channelRateFor(db, pid, 'AIRBNB', typeRow.id, dateISO);
   let channelRate: number | null = null;
   if (ch) {
-    channelRate = toBase(db, pid, base, ch.rate, ch.currency, unconverted);
+    channelRate = await toBase(db, pid, base, ch.rate, ch.currency, unconverted);
   }
   const anchors = [baseRate, realized.median, channelRate].filter((n): n is number => n !== null);
   let suggested: number;
@@ -363,7 +363,7 @@ function suggestForType(
     realizedCount: realized.count,
     channelRate,
     channelNameAr: ch ? ch.channelNameAr : null,
-    channelCode: ch ? (channelRateFor(db, pid, 'BOOKING_COM', typeRow.id, dateISO) ? 'BOOKING_COM' : 'AIRBNB') : null,
+    channelCode: ch ? (await channelRateFor(db, pid, 'BOOKING_COM', typeRow.id, dateISO) ? 'BOOKING_COM' : 'AIRBNB') : null,
     occupancyPct,
     suggested: roundMoney(suggested),
     rule,
@@ -396,13 +396,13 @@ function emptyRich(
 }
 
 /** «إيه السعر المناسب لغرفة 101 الليلة؟» — one room/type, or a per-type table for tonight when no target is named. */
-export function getPriceSuggestAnswer(
-  db: DatabaseSync,
+export async function getPriceSuggestAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { roomNumber?: string; typeCode?: string | null; dateISO?: string }
-): PriceAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<PriceAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const dateISO = opts.dateISO || today;
   const unconverted = new Set<string>();
@@ -413,13 +413,13 @@ export function getPriceSuggestAnswer(
   let roomNumber: string | null = null;
   let roomTypeNameAr: string | null = null;
   if (opts.roomNumber) {
-    const room = db
+    const room = await db
       .prepare(
         `SELECT r.id, r.room_number, r.base_rate_override, rt.id AS type_id, rt.code AS type_code, rt.name_ar AS type_name, rt.base_rate AS type_base
          FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
-         WHERE r.property_id = ? AND r.room_number = ? AND r.is_active = 1`
+         WHERE r.property_id = ? AND r.room_number = ? AND r.is_active = ?`
       )
-      .get(pid, String(opts.roomNumber)) as
+      .get(pid, String(opts.roomNumber), true) as
       | { id: number; room_number: string; base_rate_override: number | null; type_id: number; type_code: string; type_name: string; type_base: number }
       | undefined;
     if (!room) {
@@ -444,7 +444,7 @@ export function getPriceSuggestAnswer(
       name_ar: room.type_name,
       base_rate: override ?? Number(room.type_base || 0)
     };
-    const suite = db
+    const suite = await db
       .prepare('SELECT s.name_ar FROM suite_rooms sr JOIN suites s ON s.id = sr.suite_id WHERE sr.room_id = ?')
       .get(room.id) as { name_ar: string } | undefined;
     if (suite) {
@@ -454,15 +454,15 @@ export function getPriceSuggestAnswer(
       notes.push(`سعر الغرفة الأساسي الحالي ${fmtMoney(override, base)} (تجاوز مخصص عن سعر النوع ${fmtMoney(Number(room.type_base || 0), base)}).`);
     }
   } else if (opts.typeCode) {
-    const t = allRoomTypes(db, pid).find((x) => x.code === opts.typeCode);
+    const t = (await allRoomTypes(db, pid)).find((x) => x.code === opts.typeCode);
     if (t) {
       targetType = t;
       roomTypeNameAr = t.name_ar;
     }
   }
 
-  const types = targetType ? [targetType] : allRoomTypes(db, pid);
-  const suggestions = types.map((t) => suggestForType(db, pid, t, dateISO, base, unconverted));
+  const types = targetType ? [targetType] : await allRoomTypes(db, pid);
+  const suggestions = await Promise.all(types.map(async (t) => await suggestForType(db, pid, t, dateISO, base, unconverted)));
   const rich = emptyRich('suggest', dateISO, base, roomNumber, roomTypeNameAr);
   rich.suggestions = suggestions;
   rich.notes = notes;
@@ -507,12 +507,12 @@ export function getPriceSuggestAnswer(
 }
 
 /** «نرفع الأسعار في عطلة نهاية الأسبوع؟» — the upcoming Friday + Saturday nights, per type. */
-export function getPriceWeekendAnswer(
-  db: DatabaseSync,
+export async function getPriceWeekendAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): PriceAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<PriceAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const unconverted = new Set<string>();
   const sources = [`اقتراحات الأسعار • عطلة نهاية الأسبوع • ${formatDateAr(today)}`];
@@ -529,11 +529,11 @@ export function getPriceWeekendAnswer(
       });
     }
   }
-  const types = allRoomTypes(db, pid);
+  const types = await allRoomTypes(db, pid);
   const suggestions: PriceSuggestionRow[] = [];
   for (const wd of weekendDates) {
     for (const t of types) {
-      const s = suggestForType(db, pid, t, wd.date, base, unconverted);
+      const s = await suggestForType(db, pid, t, wd.date, base, unconverted);
       suggestions.push(s);
     }
   }
@@ -545,7 +545,7 @@ export function getPriceWeekendAnswer(
   const lines: string[] = [];
   lines.push(`عطلة نهاية الأسبوع الجاية — ${weekendDates.map((w) => `${w.weekdayAr} ${w.label}`).join(' و ')}:`);
   for (const wd of weekendDates) {
-    const occ = getDayAvailability(db, pid, wd.date, addDaysISO(wd.date, 1)).occupancyPct;
+    const occ = (await getDayAvailability(db, pid, wd.date, addDaysISO(wd.date, 1))).occupancyPct;
     lines.push(`${wd.weekdayAr} ${wd.label} — الإشغال المتوقع ${occ}%:`);
     // Per-type rows for this night.
     const nightRows = suggestions.filter((s) => s.date === wd.date);
@@ -563,26 +563,26 @@ export function getPriceWeekendAnswer(
 }
 
 /** «أسعارنا أرخص من بوكينج؟» — direct base vs Booking.com vs Airbnb, gross + net after commission, per type. */
-export function getPriceChannelCompareAnswer(
-  db: DatabaseSync,
+export async function getPriceChannelCompareAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { typeCode?: string | null; dateISO?: string }
-): PriceAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<PriceAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const dateISO = opts.dateISO || today;
   const unconverted = new Set<string>();
   const sources = [`مقارنة أسعار القنوات • ${formatDateAr(dateISO)}`];
   const types = opts.typeCode
-    ? allRoomTypes(db, pid).filter((t) => t.code === opts.typeCode)
-    : allRoomTypes(db, pid);
+    ? (await allRoomTypes(db, pid)).filter((t) => t.code === opts.typeCode)
+    : await allRoomTypes(db, pid);
   const compare: PriceCompareRow[] = [];
   for (const t of types) {
-    const bk = channelRateFor(db, pid, 'BOOKING_COM', t.id, dateISO);
-    const ab = channelRateFor(db, pid, 'AIRBNB', t.id, dateISO);
-    const bkBase = bk ? toBase(db, pid, base, bk.rate, bk.currency, unconverted) : null;
-    const abBase = ab ? toBase(db, pid, base, ab.rate, ab.currency, unconverted) : null;
+    const bk = await channelRateFor(db, pid, 'BOOKING_COM', t.id, dateISO);
+    const ab = await channelRateFor(db, pid, 'AIRBNB', t.id, dateISO);
+    const bkBase = bk ? await toBase(db, pid, base, bk.rate, bk.currency, unconverted) : null;
+    const abBase = ab ? await toBase(db, pid, base, ab.rate, ab.currency, unconverted) : null;
     const directBase = roundMoney(Number(t.base_rate || 0));
     const bkNet = bkBase !== null && bk ? roundMoney(bkBase * (1 - bk.commissionRate / 100)) : null;
     const abNet = abBase !== null && ab ? roundMoney(abBase * (1 - ab.commissionRate / 100)) : null;
@@ -653,19 +653,19 @@ interface StayPriceRow {
 }
 
 /** «فيه غرف سعرها غلط؟» — odd stays + odd room overrides + pending RATE_OVERRIDE, same thresholds as alerts. */
-export function getPriceAnomaliesAnswer(
-  db: DatabaseSync,
+export async function getPriceAnomaliesAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): PriceAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<PriceAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const seeAll = priceSeeAll(user);
   const sources = [`الأسعار الشاذة • ${formatDateAr(today)}`];
   const anomalies: PriceAnomalyRow[] = [];
 
   // 1. Odd stays — the alerts odd-price query, verbatim in meaning.
-  const stayRows = db
+  const stayRows = await db
     .prepare(
       `SELECT s.id AS stay_id, s.nightly_rate, s.check_in_date, s.check_out_date, s.rate_plan_id,
               b.booking_number, b.currency, b.created_by,
@@ -693,7 +693,7 @@ export function getPriceAnomaliesAnswer(
     const cur = String(r.currency || base).toUpperCase();
     let effInBooking = effBase;
     if (cur !== base.toUpperCase()) {
-      const rate = storedRateOrNull(db, pid, base, cur);
+      const rate = await storedRateOrNull(db, pid, base, cur);
       if (rate === null) continue; // no stored rate — never convert 1:1
       effInBooking = roundMoney(effBase * rate);
     }
@@ -716,14 +716,14 @@ export function getPriceAnomaliesAnswer(
 
   // 2. Odd room overrides — suite component rooms excluded (their
   // override is a suite component price, not an odd price).
-  const overrideRows = db
+  const overrideRows = await db
     .prepare(
       `SELECT r.room_number, r.base_rate_override, rt.base_rate, rt.name_ar
        FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
-       WHERE r.property_id = ? AND r.base_rate_override IS NOT NULL AND r.is_active = 1
+       WHERE r.property_id = ? AND r.base_rate_override IS NOT NULL AND r.is_active = ?
          AND NOT EXISTS (SELECT 1 FROM suite_rooms sr WHERE sr.room_id = r.id)`
     )
-    .all(pid) as Array<{ room_number: string; base_rate_override: number; base_rate: number; name_ar: string }>;
+    .all(pid, true) as Array<{ room_number: string; base_rate_override: number; base_rate: number; name_ar: string }>;
   for (const r of overrideRows) {
     const baseRate = Number(r.base_rate || 0);
     const over = Number(r.base_rate_override || 0);
@@ -745,7 +745,7 @@ export function getPriceAnomaliesAnswer(
   }
 
   // 3. Pending RATE_OVERRIDE requests — same payload reading as alerts.
-  const pendingRows = db
+  const pendingRows = await db
     .prepare(
       `SELECT ar.request_number, ar.amount, ar.currency, ar.payload_json, ar.requested_by,
               b.booking_number, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name

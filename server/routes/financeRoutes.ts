@@ -1,8 +1,15 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { getDb, withTransaction } from '../db/connection.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Response } from 'express';
+import { getDb, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
+
+// CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
+// (CONV-PEOPLE); until then the sync implementation cannot await it. This
+// alias types the call in its final async form so call sites need no change
+// at integration — only this alias is deleted then.
+
 import {
   AccountingError,
   assertCashBoxBaseCurrency,
@@ -98,7 +105,7 @@ export type ResolvedFx = {
  * Throws AccountingError with an Arabic message on FX problems.
  */
 export async function resolvePaymentFx(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   user: { permissions: string[] },
   body: {
@@ -110,7 +117,7 @@ export async function resolvePaymentFx(
     bookingId?: number | string;
   }
 ): Promise<ResolvedFx> {
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   const currency = String(body.currency || base).toUpperCase();
   const originalAmount = roundMoney(Number(body.originalAmount ?? body.amount ?? 0));
   if (!(originalAmount > 0)) {
@@ -120,7 +127,7 @@ export async function resolvePaymentFx(
   // The booking's currency decides what the payment is worth against the
   // due: a payment is NEVER subtracted 1:1 from a due in another currency.
   const bookingRow = body.bookingId
-    ? (db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(body.bookingId), propertyId) as
+    ? (await db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(body.bookingId), propertyId) as
         | { currency: string }
         | undefined)
     : undefined;
@@ -136,7 +143,7 @@ export async function resolvePaymentFx(
       );
     }
     if (conv.stale && !body.staleRateConfirmed) {
-      const staleHours = getFxStaleHours(db, propertyId);
+      const staleHours = await getFxStaleHours(db, propertyId);
       throw new AccountingError(
         'FX_RATE_STALE',
         `سعر صرف ${base} إلى ${bookingCurrency} قديم (منذ ${conv.staleHours ?? '?'} ساعة، والحد المسموح ${staleHours} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
@@ -170,7 +177,7 @@ export async function resolvePaymentFx(
     if (!Number.isFinite(rate) || rate <= 0) {
       throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
     }
-    const lastKnown = getStoredRate(db, propertyId, currency, base);
+    const lastKnown = await getStoredRate(db, propertyId, currency, base);
     // Bound the override against the last known rate — and when there is
     // no stored rate at all, against a live rate. Previously, with no
     // stored rate, the range check was skipped entirely and ANY positive
@@ -221,7 +228,7 @@ export async function resolvePaymentFx(
     );
   }
   if (fx.stale && !body.staleRateConfirmed) {
-    const staleHours = getFxStaleHours(db, propertyId);
+    const staleHours = await getFxStaleHours(db, propertyId);
     throw new AccountingError(
       'FX_RATE_STALE',
       `سعر صرف ${currency} قديم (منذ ${fx.staleHours ?? '?'} ساعة، والحد المسموح ${staleHours} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
@@ -262,7 +269,7 @@ export type CreatePaymentInput = {
  * transaction / runIdempotent — this helper does no FX fetching and no
  * transaction of its own.
  */
-export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput) {
+export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   const { propertyId: pid, user, body: b, fx } = input;
   const amount = fx.accountingAmount;
   // NOTE: the customer change (tendered above the due, e.g. 200 on a
@@ -282,7 +289,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   // client cashBoxId still wins. Old callers that still send
   // cashBoxId keep working — the box's default (mirror) container is
   // resolved for them.
-  const target = resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (b.bookingId ? getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
+  const target = await resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (b.bookingId ? await getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
   if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
   const container = target.container;
   const cb = target.box;
@@ -294,9 +301,9 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   // currency (payment converted to base) or in the payment currency
   // itself — never a third currency, and never 1:1 across currencies.
   if (container) {
-    assertContainerCurrency(db, pid, container, fx.currency);
+    await assertContainerCurrency(db, pid, container, fx.currency);
   } else {
-    const baseCurrency = getBaseCurrency(db, pid);
+    const baseCurrency = await getBaseCurrency(db, pid);
     const boxCurrency = String(cb.currency || baseCurrency).toUpperCase();
     const payCurrency = String(fx.currency || baseCurrency).toUpperCase();
     if (boxCurrency !== baseCurrency.toUpperCase() && boxCurrency !== payCurrency) {
@@ -310,7 +317,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   // Payment method must be enabled in Settings (hotel policy) — a
   // disabled method can never be recorded, even by a direct API call.
   const method = String(b.paymentMethod || 'CASH');
-  const enabledMethods = getEnabledPaymentMethods(db, pid);
+  const enabledMethods = await getEnabledPaymentMethods(db, pid);
   if (!enabledMethods.includes(method)) {
     throw new AccountingError('PAYMENT_METHOD_DISABLED', `طريقة الدفع ${method} غير مفعلة في إعدادات الفندق`, 400);
   }
@@ -347,19 +354,19 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
 
   const bookingId = b.bookingId ? Number(b.bookingId) : null;
   const bookingRow = bookingId
-    ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+    ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
         | { booking_number: string }
         | undefined)
     : undefined;
   if (bookingId && !bookingRow) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
 
-  const paymentNumber = nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
+  const paymentNumber = await nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
   const opType =
     direction === 'REFUND' ? 'REFUND' : direction === 'OUTBOUND' ? 'EXPENSE_PAYMENT' : 'PAYMENT_RECEIPT';
 
   const notes = String(b.notes || '');
   const proofPhotoPath = String(b.proofPhotoPath || '').trim();
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO payments (
         property_id, payment_number, direction, booking_id, stay_id, guest_id, supplier_id, invoice_id,
@@ -405,7 +412,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   // credit (2304) when approved, never guest AR. The flag travels in
   // the approval payload; the executor reads it.
   const isCreditTopUp = b.creditTopUp === true && !bookingId;
-  const approval = createApprovalRequest(db, {
+  const approval = await createApprovalRequest(db, {
     propertyId: pid,
     operationType: opType,
     entityType: 'PAYMENT',
@@ -416,7 +423,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     cashBoxId,
     paymentMethod: String(b.paymentMethod || 'CASH'),
     amount,
-    currency: getBaseCurrency(db, pid),
+    currency: await getBaseCurrency(db, pid),
     reason: notes || `${opType} ${paymentNumber}`,
     payload: {
       paymentId,
@@ -428,25 +435,25 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
     requestedBy: user.id
   });
 
-  db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(approval.id, paymentId);
+  await db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(approval.id, paymentId);
 
   // Guest credit (migration 041): a direct top-up payment also opens
   // a PENDING top-up row at record time, so the guest sees "شحن
   // معلّق" and the amount is never spendable before approval.
   if (isCreditTopUp && b.guestId) {
-    createPendingTopUpTx(db, {
+    await createPendingTopUpTx(db, {
       propertyId: pid,
       guestId: Number(b.guestId),
       amount,
-      currency: getBaseCurrency(db, pid),
+      currency: await getBaseCurrency(db, pid),
       paymentId,
       approvalRequestId: approval.id,
       createdBy: user.id
     });
   }
 
-  const base = getBaseCurrency(db, pid);
-  writeArabicAuditLog(db, {
+  const base = await getBaseCurrency(db, pid);
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: user.id,
     username: user.username,
@@ -459,7 +466,7 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
   });
 
   broadcastEvent(pid, 'PAYMENT_PENDING', { paymentId, bookingId });
-  const financials = bookingId ? getBookingFinancialSummary(db, bookingId) : null;
+  const financials = bookingId ? await getBookingFinancialSummary(db, bookingId) : null;
   return {
     paymentId,
     paymentNumber,
@@ -488,11 +495,11 @@ export function createPaymentRecord(db: DatabaseSync, input: CreatePaymentInput)
 }
 
 // ===== PAYMENTS (PENDING APPROVAL BY DEFAULT) =====
-financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = req.query.status ? String(req.query.status) : '';
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT p.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
               bk.booking_number, cb.name_ar AS cash_box_name_ar, cb.name_en AS cash_box_name_en,
@@ -525,8 +532,8 @@ financeRouter.post('/payments', requireAuth, requirePermission('payments.record'
     staleRateConfirmed: Boolean(b.staleRateConfirmed),
     bookingId: b.bookingId
   });
-  runIdempotent(req, res, (txDb) => {
-    const out = createPaymentRecord(txDb, { propertyId: req.user!.propertyId, user: req.user!, body: b, fx });
+  await runIdempotent(req, res, async (txDb) => {
+    const out = await createPaymentRecord(txDb, { propertyId: req.user!.propertyId, user: req.user!, body: b, fx });
     return { statusCode: 201, body: out };
   });
 });
@@ -560,15 +567,15 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
       staleRateConfirmed,
       bookingId: b.bookingId
     });
-    const partTarget = resolveCashTarget(db, pid, { containerId: part.containerId, cashBoxId: part.cashBoxId });
+    const partTarget = await resolveCashTarget(db, pid, { containerId: part.containerId, cashBoxId: part.cashBoxId });
     if (!partTarget) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
     resolved.push({ part, fx });
   }
-  runIdempotent(req, res, (txDb) => {
-    const payments = resolved.map(({ part, fx }) => {
+  await runIdempotent(req, res, async (txDb) => {
+    const payments = await Promise.all(resolved.map(async ({ part, fx }) => {
       const notes = [String(part.notes || '')];
       if (part.paymentDate) notes.push(`تاريخ الدفع: ${String(part.paymentDate)}`);
-      return createPaymentRecord(txDb, {
+      return await createPaymentRecord(txDb, {
         propertyId: pid,
         user: req.user!,
         body: {
@@ -585,9 +592,9 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
         },
         fx
       });
-    });
+    }));
     const totalAccounting = roundMoney(payments.reduce((s, p) => s + p.accountingAmount, 0));
-    const financials = getBookingFinancialSummary(txDb, Number(b.bookingId));
+    const financials = await getBookingFinancialSummary(db, Number(b.bookingId));
     return {
       statusCode: 201,
       body: { payments, totalAccounting, dueAfter: financials.guestDue, overpayment: financials.overpayment }
@@ -599,7 +606,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
 financeRouter.get('/fx/rates', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const from = String(req.query.from || 'USD').toUpperCase();
   const to = String(req.query.to || base).toUpperCase();
   const fx = await getExchangeRate(db, pid, from, to);
@@ -613,15 +620,15 @@ financeRouter.get('/fx/rates', requireAuth, async (req: AuthedRequest, res) => {
     staleHours: fx.staleHours ?? null,
     unknown: Boolean(fx.unknown),
     baseCurrency: base,
-    activeCurrencies: getActiveCurrencies(db, pid)
+    activeCurrencies: await getActiveCurrencies(db, pid)
   });
 });
 
 financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const staleHours = getFxStaleHours(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const staleHours = await getFxStaleHours(db, pid);
   const rates = [];
   // ?stored=1 — stored rates only, NO live fetch: the Cash page FX
   // strip reads this on every load, and opening a page must never
@@ -629,10 +636,10 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
   // not ask to refresh). Default (no flag) keeps the old behaviour:
   // live fetch first, stored fallback.
   const storedOnly = String(req.query.stored || '') === '1';
-  for (const from of getActiveCurrencies(db, pid)) {
+  for (const from of await getActiveCurrencies(db, pid)) {
     if (from === base) continue;
     if (storedOnly) {
-      const s = getStoredRateDetail(db, pid, from, base);
+      const s = await getStoredRateDetail(db, pid, from, base);
       const age = s ? rateAgeHours(s.fetchedAt) : null;
       rates.push({
         from,
@@ -666,17 +673,17 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
 financeRouter.post('/fx/refresh', requireAuth, requirePermission('admin.settings', 'payments.record'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const results = [];
   let anyLive = false;
-  for (const from of getActiveCurrencies(db, pid)) {
+  for (const from of await getActiveCurrencies(db, pid)) {
     if (from === base) continue;
     const live = await fetchLiveRate(from, base, db, pid);
     if (live) {
       anyLive = true;
       results.push({ from, to: base, rate: live.rate, source: live.source, fetchedAt: live.fetchedAt, stale: false });
     } else {
-      const stored = getStoredRate(db, pid, from, base);
+      const stored = await getStoredRate(db, pid, from, base);
       results.push({
         from,
         to: base,
@@ -700,7 +707,7 @@ financeRouter.post('/fx/refresh', requireAuth, requirePermission('admin.settings
 financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_override'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const b = (req.body || {}) as { from?: unknown; to?: unknown; rate?: unknown };
   const from = String(b.from || '').trim().toUpperCase();
   const to = String(b.to || base).trim().toUpperCase();
@@ -710,7 +717,7 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
   if (!Number.isFinite(rate) || rate <= 0) {
     throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
   }
-  let boundRate = getStoredRate(db, pid, from, to)?.rate ?? null;
+  let boundRate = (await getStoredRate(db, pid, from, to))?.rate ?? null;
   if (boundRate === null) {
     const live = await getExchangeRate(db, pid, from, to);
     if (live.rate) boundRate = live.rate;
@@ -727,8 +734,8 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
       `سعر الصرف اليدوي (${rate}) خارج النطاق المقبول مقارنة بآخر سعر معروف (${boundRate}) — المسموح من ${(boundRate * 0.2).toFixed(4)} إلى ${(boundRate * 5).toFixed(4)}`
     );
   }
-  const stored = storeManualRate(db, pid, from, to, rate, req.user!.id);
-  writeArabicAuditLog(db, {
+  const stored = await storeManualRate(db, pid, from, to, rate, req.user!.id);
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -743,13 +750,13 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
 });
 
 // Explicit Card Gateway / Bank Settlement Confirmation (distinct from Manager Approval!)
-financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermission('payments.gateway_settle'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermission('payments.gateway_settle'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const paymentId = Number(req.params.id);
     const { targetBankCashBoxId, targetContainerId, gatewayReference } = req.body || {};
 
-    const p = db.prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?').get(paymentId, pid) as
+    const p = await db.prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?').get(paymentId, pid) as
       | {
           id: number;
           payment_number: string;
@@ -778,7 +785,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     // The settlement target is a CONTAINER (the payment's own container
     // by default); the box is derived from it. Legacy callers may still
     // send targetBankCashBoxId.
-    const target = resolveCashTarget(db, pid, {
+    const target = await resolveCashTarget(db, pid, {
       containerId: targetContainerId ?? p.container_id ?? undefined,
       cashBoxId: targetBankCashBoxId ?? p.cash_box_id
     });
@@ -788,11 +795,11 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     // The settlement amount is base currency (p.amount) — the target
     // container/box must be a base-currency one, or its balance would
     // be inflated 1:1 with a foreign-currency figure.
-    if (bankContainer) assertContainerCurrency(db, pid, bankContainer, getBaseCurrency(db, pid));
-    else assertCashBoxBaseCurrency(db, pid, bankBox);
+    if (bankContainer) await assertContainerCurrency(db, pid, bankContainer, await getBaseCurrency(db, pid));
+    else await assertCashBoxBaseCurrency(db, pid, bankBox);
 
-    const clearingAccId = getAccountIdByRole(db, pid, 'CARD_CLEARING');
-    const je = postJournalEntry(db, {
+    const clearingAccId = await getAccountIdByRole(db, pid, 'CARD_CLEARING');
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'GATEWAY_SETTLEMENT',
@@ -807,7 +814,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     });
 
     if (bankContainer) {
-      applyContainerDelta(db, pid, bankContainer, p.amount, {
+      await applyContainerDelta(db, pid, bankContainer, p.amount, {
         txType: 'DEPOSIT',
         boxTxType: 'RECEIPT',
         description: `تسوية بطاقة ${p.payment_number}`,
@@ -819,8 +826,8 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       });
     } else {
       const newBal = roundMoney(bankBox.current_balance + p.amount);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, bankBox.id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, bankBox.id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (
           property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
           payment_method, reference_type, reference_id, description, journal_entry_id, created_by, approved_by
@@ -839,18 +846,18 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       );
     }
 
-    db.prepare(
-      "UPDATE payments SET gateway_status = 'SETTLED', gateway_reference = COALESCE(NULLIF(?,''), gateway_reference), settled_at = datetime('now') WHERE id = ?"
-    ).run(gatewayReference || '', p.id);
+    await db.prepare(
+      "UPDATE payments SET gateway_status = 'SETTLED', gateway_reference = COALESCE(NULLIF(?,''), gateway_reference), settled_at = ? WHERE id = ?"
+    ).run(gatewayReference || '', new Date().toISOString(), p.id);
 
     // Arabic audit on the payment itself, so the settlement shows in the
     // booking's audit view.
     const settleBk = p.booking_id
-      ? (db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(p.booking_id) as
+      ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ?').get(p.booking_id) as
           | { booking_number: string }
           | undefined)
       : undefined;
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -868,9 +875,9 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     // guest's spendable balance. Reclass Dr GUEST_AR / Cr 2304.
     let guestCreditTopUp = 0;
     if (p.booking_id && p.guest_id) {
-      const over = computeNewOverpaymentBase(db, p.booking_id, p.amount);
+      const over = await computeNewOverpaymentBase(db, p.booking_id, p.amount);
       if (over > 0) {
-        const reclassJe = postJournalEntry(db, {
+        const reclassJe = await postJournalEntry(db, {
           propertyId: pid,
           entryDate: formatDateISO(),
           sourceModule: 'GATEWAY_SETTLEMENT',
@@ -880,16 +887,16 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
           createdBy: req.user!.id,
           approvedBy: req.user!.id,
           lines: [
-            { accountId: getAccountIdByRole(db, pid, 'GUEST_AR'), debit: over, credit: 0, description: p.payment_number, partyType: 'GUEST', partyId: p.guest_id },
-            { accountId: getAccountIdByRole(db, pid, 'GUEST_CREDIT'), debit: 0, credit: over, description: `رصيد ائتماني للضيف — ${p.payment_number}`, partyType: 'GUEST', partyId: p.guest_id }
+            { accountId: await getAccountIdByRole(db, pid, 'GUEST_AR'), debit: over, credit: 0, description: p.payment_number, partyType: 'GUEST', partyId: p.guest_id },
+            { accountId: await getAccountIdByRole(db, pid, 'GUEST_CREDIT'), debit: 0, credit: over, description: `رصيد ائتماني للضيف — ${p.payment_number}`, partyType: 'GUEST', partyId: p.guest_id }
           ]
         });
-        recordTopUpFromPayment(db, {
+        await recordTopUpFromPayment(db, {
           propertyId: pid,
           guestId: p.guest_id,
           bookingId: p.booking_id,
           amount: over,
-          currency: getBaseCurrency(db, pid),
+          currency: await getBaseCurrency(db, pid),
           paymentId: p.id,
           journalEntryId: reclassJe.id,
           recordedBy: p.recorded_by,
@@ -905,12 +912,12 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     // arrived — at approval the journal already credited 2304, but the
     // row stayed PENDING (unspendable) while the card sat in clearing.
     if (p.guest_id && !p.booking_id) {
-      const flipped = approvePendingTopUpForPayment(db, pid, p.id, Number(p.journal_entry_id || je.id), req.user!.id);
+      const flipped = await approvePendingTopUpForPayment(db, pid, p.id, Number(p.journal_entry_id || je.id), req.user!.id);
       if (flipped) guestCreditTopUp = flipped.amount;
     }
 
     if (p.invoice_id) {
-      const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(p.invoice_id) as
+      const inv = await db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(p.invoice_id) as
         | { id: number; total_amount: number; paid_amount: number }
         | undefined;
       if (inv) {
@@ -920,7 +927,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
         // would show ~290,000 paid from one card settlement).
         const paidInBooking = roundMoney(Number(p.amount_booking_currency ?? p.amount));
         const newPaid = roundMoney(inv.paid_amount + paidInBooking);
-        db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(
+        await db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(
           newPaid,
           newPaid >= inv.total_amount ? 'PAID' : 'PARTIALLY_PAID',
           inv.id
@@ -932,7 +939,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
     // gateway counts only now that it is settled — if it brings the
     // room card's remaining to 0, the card closes and archives itself.
     if (p.booking_id) {
-      autoArchiveFbCard(db, pid, p.booking_id, req.user!);
+      await autoArchiveFbCard(db, pid, p.booking_id, req.user!);
     }
 
     broadcastEvent(pid, 'PAYMENT_SETTLED', { paymentId: p.id, bookingId: p.booking_id });
@@ -946,7 +953,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
 // (no params = the old behaviour, except the §7.5 visibility rule:
 // a non-manager only ever sees their own requests, and any
 // employee_ids they send is silently ignored).
-financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const isManager = isManagerRole(req.user!);
@@ -999,13 +1006,26 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
     where.push(`${APPROVAL_SOURCE_SQL} = ?`);
     params.push(source);
   }
+  // Date filters as requested_at ranges (date() wrapping is not
+  // portable): date(requested_at) >= from  <=>  requested_at >= from;
+  // date(requested_at) <= to  <=>  requested_at < day after to. The
+  // upper bound clamps an out-of-range day/month first (the regex
+  // above admits e.g. 2026-02-31, which SQLite compared lexically) so
+  // the bound is always a real date and the row set is unchanged.
   if (from) {
-    where.push('date(ar.requested_at) >= ?');
+    where.push('ar.requested_at >= ?');
     params.push(from);
   }
   if (to) {
-    where.push('date(ar.requested_at) <= ?');
-    params.push(to);
+    const [y, m, d] = to.split('-').map(Number);
+    const toBound =
+      m < 1
+        ? `${y}-01-01`
+        : m > 12
+          ? `${y + 1}-01-01`
+          : addDaysISO(`${y}-${String(m).padStart(2, '0')}-${String(Math.min(d, new Date(Date.UTC(y, m, 0)).getUTCDate())).padStart(2, '0')}`, 1);
+    where.push('ar.requested_at < ?');
+    params.push(toBound);
   }
   if (!isManager) {
     // §7.5: forced to self; any employee_ids sent is ignored.
@@ -1016,7 +1036,7 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
     params.push(...employeeIds);
   }
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ar.*, u1.full_name AS requester_name, u1.username AS requester_username,
               u2.full_name AS decider_name, u3.full_name AS reversed_by_name,
@@ -1030,7 +1050,7 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
        LEFT JOIN guests g ON g.id = ar.guest_id
        LEFT JOIN bookings bk ON bk.id = ar.booking_id
        LEFT JOIN cash_boxes cb ON cb.id = ar.cash_box_id
-       LEFT JOIN payments p ON p.id = CAST(ar.entity_id AS INTEGER) AND ar.entity_type = 'PAYMENT'
+       LEFT JOIN payments p ON CAST(p.id AS TEXT) = ar.entity_id AND ar.entity_type = 'PAYMENT'
        LEFT JOIN cash_containers cc ON cc.id = p.container_id
        WHERE ${where.join(' AND ')}
        ORDER BY CASE WHEN ar.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, ar.requested_at DESC LIMIT 150`
@@ -1041,15 +1061,15 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
   // list rows too) — never one query per row.
   const corrections = new Map<number, { from_method: string; to_method: string; corrected_by_name: string; corrected_at: string; reason?: string }>();
   if (rows.length > 0) {
-    const corrRows = db
+    const corrRows = await db
       .prepare(
         `SELECT al.entity_id, al.after_json, al.created_at, al.username, al.reason AS audit_reason, u.full_name AS user_full_name FROM audit_logs al
          LEFT JOIN users u ON u.id = al.user_id
          WHERE al.property_id = ? AND al.action = 'PAYMENT_METHOD_CORRECTED' AND al.entity_type = 'APPROVAL_REQUEST'
-           AND CAST(al.entity_id AS INTEGER) IN (${rows.map(() => '?').join(',')})
+           AND al.entity_id IN (${rows.map(() => '?').join(',')})
          ORDER BY al.id DESC`
       )
-      .all(pid, ...rows.map((r) => r.id)) as Array<{ entity_id: string; after_json: string; created_at: string; username: string; audit_reason: string | null; user_full_name: string | null }>;
+      .all(pid, ...rows.map((r) => String(r.id))) as Array<{ entity_id: string; after_json: string; created_at: string; username: string; audit_reason: string | null; user_full_name: string | null }>;
     for (const c of corrRows) {
       const id = Number(c.entity_id);
       if (corrections.has(id)) continue; // ORDER BY id DESC → first row is the latest
@@ -1068,33 +1088,33 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
     }
   }
 
-  const enriched = rows.map((r) => ({
+  const enriched = await Promise.all(rows.map(async (r) => ({
     ...r,
     // §8: reversed_amount is the request amount once it is REVERSED;
     // method_display resolves WALLET + INSTAPAY-kind to INSTAPAY.
     reversed_amount: r.status === 'REVERSED' ? r.amount : undefined,
     method_display: displayKeyFor(r.payment_method, r.container_kind ?? null),
     last_correction: corrections.get(r.id),
-    decisions: db
+    decisions: await db
       .prepare(
         `SELECT ad.*, u.full_name AS decider_name FROM approval_decisions ad
          JOIN users u ON u.id = ad.decided_by WHERE ad.approval_request_id = ? ORDER BY ad.level ASC`
       )
       .all(r.id)
-  }));
+  })));
   res.json({ approvals: enriched });
 });
 
 // Employee picker source (§7.5): every active user. Permission is
 // approvals.view; the visibility rule itself is enforced on the list
 // and detail endpoints, not here.
-financeRouter.get('/approvals/requesters', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/approvals/requesters', requireAuth, requirePermission('approvals.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT u.id, u.full_name AS name, u.username, r.code AS role_code
        FROM users u JOIN roles r ON r.id = u.role_id
-       WHERE u.property_id = ? AND u.is_active = 1 ORDER BY u.full_name ASC`
+       WHERE u.property_id = ? AND u.is_active = true ORDER BY u.full_name ASC`
     )
     .all(req.user!.propertyId) as Array<{ id: number; name: string; username: string; role_code: string }>;
   res.json({ requesters: rows });
@@ -1102,35 +1122,35 @@ financeRouter.get('/approvals/requesters', requireAuth, requirePermission('appro
 
 // Full detail for one approval (§3). Never 500 on a resolvable
 // request: an unresolvable kind returns GENERIC + unresolved_note.
-financeRouter.get('/approvals/:id/detail', requireAuth, requirePermission('approvals.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/approvals/:id/detail', requireAuth, requirePermission('approvals.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = getApprovalDetail(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  const out = await getApprovalDetail(db, req.user!.propertyId, Number(req.params.id), req.user!);
   res.json(out);
 });
 
 // Correct the payment method (§7.1) — manager only.
-financeRouter.post('/approvals/:id/correct-method', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
-    const out = correctPaymentMethod(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).payment_method, (req.body || {}).reason);
+financeRouter.post('/approvals/:id/correct-method', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
+    const out = await correctPaymentMethod(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).payment_method, (req.body || {}).reason);
     return { body: out };
   });
 });
 
 // Reverse an executed approval (§7.2) — manager only, reason ≥ 10 chars.
-financeRouter.post('/approvals/:id/reverse', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
-    const out = reverseApproval(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason);
+financeRouter.post('/approvals/:id/reverse', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
+    const out = await reverseApproval(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason);
     return { body: out };
   });
 });
 
-financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('approvals.decide'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const { decision, reason } = req.body || {};
     if (!['APPROVED', 'REJECTED'].includes(decision)) {
       throw new AccountingError('INVALID_DECISION', 'decision must be APPROVED or REJECTED');
     }
-    const out = decideApprovalRequest(db, {
+    const out = await decideApprovalRequest(db, {
       propertyId: req.user!.propertyId,
       approvalId: Number(req.params.id),
       decision,
@@ -1141,11 +1161,11 @@ financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('appr
   });
 });
 
-financeRouter.post('/approvals/request', requireAuth, requirePermission('reservations.discount', 'cash.operate', 'invoices.manage'), (req: AuthedRequest, res) => {
+financeRouter.post('/approvals/request', requireAuth, requirePermission('reservations.discount', 'cash.operate', 'invoices.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const b = req.body || {};
-  const out = withTransaction(db, () =>
-    createApprovalRequest(db, {
+  const out = await withTransaction(async () =>
+    await createApprovalRequest(db, {
       propertyId: req.user!.propertyId,
       operationType: String(b.operationType),
       entityType: String(b.entityType || 'GENERAL'),
@@ -1163,9 +1183,9 @@ financeRouter.post('/approvals/request', requireAuth, requirePermission('reserva
 });
 
 // ===== INVOICES =====
-financeRouter.get('/invoices', requireAuth, requirePermission('invoices.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/invoices', requireAuth, requirePermission('invoices.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT inv.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en, bk.booking_number
        FROM invoices inv
@@ -1177,17 +1197,17 @@ financeRouter.get('/invoices', requireAuth, requirePermission('invoices.view'), 
   res.json({ invoices: rows });
 });
 
-financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoices.manage'), (req: AuthedRequest, res) => {
+financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.body?.bookingId);
-  const out = withTransaction(db, () => {
-    const bk = db.prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+  const out = await withTransaction(async () => {
+    const bk = await db.prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
       | { id: number; primary_guest_id: number; corporate_account_id: number | null; currency: string }
       | undefined;
     if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'Booking not found', 404);
 
-    const charges = db
+    const charges = await db
       .prepare("SELECT * FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'")
       .all(bookingId) as Array<{
       id: number;
@@ -1213,17 +1233,17 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     // → NULL → ignored by SUM) instead of being added 1:1, and
     // legacyFxUnknown flags it — the invoice may show less paid than
     // was really collected, never more.
-    const baseCurrencyForLegacy = getBaseCurrency(db, pid);
-    const legacyRate = storedRateOrNull(db, pid, baseCurrencyForLegacy, bk.currency);
+    const baseCurrencyForLegacy = await getBaseCurrency(db, pid);
+    const legacyRate = await storedRateOrNull(db, pid, baseCurrencyForLegacy, bk.currency);
     const legacyFxUnknown =
       legacyRate === null &&
-      (db
+      (await db
         .prepare(
           `SELECT COUNT(*) AS cnt FROM payments
            WHERE booking_id = ? AND amount_booking_currency IS NULL AND UPPER(currency) != ? AND status = 'APPROVED' AND direction = 'INBOUND'`
         )
         .get(bookingId, String(bk.currency).toUpperCase()) as { cnt: number }).cnt > 0;
-    const paidRow = db
+    const paidRow = await db
       .prepare(
         `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ?, 2) END)), 0) AS paid
          FROM payments p JOIN bookings bk ON bk.id = p.booking_id
@@ -1232,9 +1252,9 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
       .get(legacyRate, bookingId) as { paid: number };
     const paid = roundMoney(Math.min(total, paidRow.paid));
     const status = paid >= total ? 'PAID' : paid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
-    const invNum = nextSequenceNumber(db, 'invoices', 'invoice_number', 'INV', pid);
+    const invNum = await nextSequenceNumber(db, 'invoices', 'invoice_number', 'INV', pid);
 
-    const ins = db
+    const ins = await db
       .prepare(
         `INSERT INTO invoices (
           property_id, invoice_number, invoice_type, booking_id, guest_id, corporate_account_id,
@@ -1245,7 +1265,7 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
 
     const invId = Number(ins.lastInsertRowid);
     for (const c of charges) {
-      db.prepare(
+      await db.prepare(
         'INSERT INTO invoice_lines (invoice_id, folio_charge_id, description, quantity, unit_price, tax_amount, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)'
       ).run(invId, c.id, c.description, c.quantity, c.unit_price, c.tax_amount, c.total_amount);
     }
@@ -1254,7 +1274,7 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
   res.status(201).json(out);
 });
 
-financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission('invoices.manage'), (req: AuthedRequest, res) => {
+financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const invId = Number(req.params.id);
@@ -1263,13 +1283,13 @@ financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission(
     res.status(400).json({ error: 'REASON_REQUIRED', message: 'Void reason is required' });
     return;
   }
-  const out = withTransaction(db, () => {
-    const inv = db.prepare('SELECT * FROM invoices WHERE id = ? AND property_id = ?').get(invId, pid) as
+  const out = await withTransaction(async () => {
+    const inv = await db.prepare('SELECT * FROM invoices WHERE id = ? AND property_id = ?').get(invId, pid) as
       | { id: number; invoice_number: string; total_amount: number; booking_id: number | null; guest_id: number | null; status: string }
       | undefined;
     if (!inv || inv.status === 'VOIDED') throw new AccountingError('INVALID_INVOICE', 'Invoice cannot be voided', 409);
-    db.prepare("UPDATE invoices SET status = 'VOID_PENDING' WHERE id = ?").run(invId);
-    return createApprovalRequest(db, {
+    await db.prepare("UPDATE invoices SET status = 'VOID_PENDING' WHERE id = ?").run(invId);
+    return await createApprovalRequest(db, {
       propertyId: pid,
       operationType: 'INVOICE_VOID',
       entityType: 'INVOICE',
@@ -1294,12 +1314,12 @@ function assertCoaAdmin(req: AuthedRequest): void {
   }
 }
 
-function validateCoaParent(db: DatabaseSync, propertyId: number, parentId: number | null, selfId?: number): void {
+async function validateCoaParent(db: Db, propertyId: number, parentId: number | null, selfId?: number): Promise<void> {
   if (parentId === null || parentId === undefined) return;
   if (selfId !== undefined && parentId === selfId) {
     throw new AccountingError('INVALID_PARENT', 'لا يمكن أن يكون الحساب أبًا لنفسه');
   }
-  const parent = db
+  const parent = await db
     .prepare('SELECT id, parent_id, is_postable FROM chart_of_accounts WHERE id = ? AND property_id = ?')
     .get(parentId, propertyId) as { id: number; parent_id: number | null; is_postable: number } | undefined;
   if (!parent) throw new AccountingError('INVALID_PARENT', 'الحساب الأب غير موجود', 404);
@@ -1315,23 +1335,23 @@ function validateCoaParent(db: DatabaseSync, propertyId: number, parentId: numbe
     }
     if (seen.has(cursor)) break;
     seen.add(cursor);
-    const row = db.prepare('SELECT parent_id FROM chart_of_accounts WHERE id = ?').get(cursor) as
+    const row = await db.prepare('SELECT parent_id FROM chart_of_accounts WHERE id = ?').get(cursor) as
       | { parent_id: number | null }
       | undefined;
     cursor = row?.parent_id ?? null;
   }
 }
 
-financeRouter.get('/accounting/coa', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/coa', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const accounts = db.prepare('SELECT * FROM chart_of_accounts WHERE property_id = ? ORDER BY code ASC').all(pid);
-  const costCenters = db.prepare('SELECT * FROM cost_centers WHERE property_id = ? ORDER BY code ASC').all(pid);
-  const periods = db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(pid);
+  const accounts = await db.prepare('SELECT * FROM chart_of_accounts WHERE property_id = ? ORDER BY code ASC').all(pid);
+  const costCenters = await db.prepare('SELECT * FROM cost_centers WHERE property_id = ? ORDER BY code ASC').all(pid);
+  const periods = await db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(pid);
   res.json({ accounts, costCenters, periods });
 });
 
-financeRouter.post('/accounting/coa', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/coa', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   assertCoaAdmin(req);
@@ -1346,15 +1366,15 @@ financeRouter.post('/accounting/coa', requireAuth, requirePermission('accounting
     throw new AccountingError('VALIDATION_ERROR', 'نوع الحساب غير صحيح');
   }
   const parent = parentId ? Number(parentId) : null;
-  validateCoaParent(db, pid, parent);
-  const out = withTransaction(db, () => {
-    const r = db
+  await validateCoaParent(db, pid, parent);
+  const out = await withTransaction(async () => {
+    const r = await db
       .prepare(
         'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable) VALUES (?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(pid, cleanCode, cleanNameAr, cleanNameEn, accountType, parent, isPostable ? 1 : 0);
+      .run(pid, cleanCode, cleanNameAr, cleanNameEn, accountType, parent, isPostable ? true : false);
     const id = Number(r.lastInsertRowid);
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1368,19 +1388,19 @@ financeRouter.post('/accounting/coa', requireAuth, requirePermission('accounting
   res.status(201).json(out);
 });
 
-financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   assertCoaAdmin(req);
   const id = Number(req.params.id);
   const { nameAr, nameEn, accountType, isPostable, parentId, isActive } = req.body || {};
-  const out = withTransaction(db, () => {
-    const acc = db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
+  const out = await withTransaction(async () => {
+    const acc = await db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
       | { id: number; code: string; name_ar: string; name_en: string; account_type: string; system_role: string; is_postable: number }
       | undefined;
     if (!acc) throw new AccountingError('NOT_FOUND', 'الحساب غير موجود', 404);
 
-    const hasLines = (db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt > 0;
+    const hasLines = (await db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt > 0;
 
     // Type may only change while the account has never been posted to.
     if (accountType && accountType !== acc.account_type && hasLines) {
@@ -1396,9 +1416,9 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
     }
 
     const parent = parentId === null || parentId === undefined || parentId === '' ? null : Number(parentId);
-    validateCoaParent(db, pid, parent, id);
+    await validateCoaParent(db, pid, parent, id);
 
-    db.prepare(
+    await db.prepare(
       `UPDATE chart_of_accounts
        SET name_ar = ?, name_en = ?, account_type = ?, is_postable = ?, parent_id = ?, is_active = ?
        WHERE id = ? AND property_id = ?`
@@ -1406,14 +1426,14 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
       String(nameAr || '').trim() || acc.name_ar,
       String(nameEn || '').trim() || acc.name_en,
       accountType || acc.account_type,
-      isPostable === undefined ? acc.is_postable : isPostable ? 1 : 0,
+      isPostable === undefined ? acc.is_postable : isPostable ? true : false,
       parent,
-      isActive === undefined ? 1 : isActive ? 1 : 0,
+      isActive === undefined ? true : isActive ? true : false,
       id,
       pid
     );
     // name_ar / name_en fall back to the existing values when blank.
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1427,33 +1447,33 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
   res.json(out);
 });
 
-financeRouter.delete('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+financeRouter.delete('/accounting/coa/:id', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   assertCoaAdmin(req);
   const id = Number(req.params.id);
-  const out = withTransaction(db, () => {
-    const acc = db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
+  const out = await withTransaction(async () => {
+    const acc = await db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
       | { id: number; code: string; system_role: string }
       | undefined;
     if (!acc) throw new AccountingError('NOT_FOUND', 'الحساب غير موجود', 404);
     if (acc.system_role) {
       throw new AccountingError('SYSTEM_ACCOUNT', `الحساب ${acc.code} حساب نظام (${acc.system_role}) ولا يمكن حذفه`, 409);
     }
-    const lineCount = (db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt;
+    const lineCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt;
     if (lineCount > 0) {
       throw new AccountingError('ACCOUNT_HAS_ENTRIES', `لا يمكن حذف الحساب ${acc.code} — لديه ${lineCount} قيد محاسبي`, 409);
     }
-    const childCount = (db.prepare('SELECT COUNT(*) AS cnt FROM chart_of_accounts WHERE parent_id = ?').get(id) as { cnt: number }).cnt;
+    const childCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM chart_of_accounts WHERE parent_id = ?').get(id) as { cnt: number }).cnt;
     if (childCount > 0) {
       throw new AccountingError('ACCOUNT_HAS_CHILDREN', `لا يمكن حذف الحساب ${acc.code} — لديه ${childCount} حساب فرعي`, 409);
     }
-    const boxCount = (db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE account_id = ?').get(id) as { cnt: number }).cnt;
+    const boxCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE account_id = ?').get(id) as { cnt: number }).cnt;
     if (boxCount > 0) {
       throw new AccountingError('ACCOUNT_IN_USE', `لا يمكن حذف الحساب ${acc.code} — مرتبط بخزينة/حساب بنكي`, 409);
     }
-    db.prepare('DELETE FROM chart_of_accounts WHERE id = ? AND property_id = ?').run(id, pid);
-    writeAuditLog(db, {
+    await db.prepare('DELETE FROM chart_of_accounts WHERE id = ? AND property_id = ?').run(id, pid);
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1467,34 +1487,34 @@ financeRouter.delete('/accounting/coa/:id', requireAuth, requirePermission('acco
   res.json(out);
 });
 
-financeRouter.post('/accounting/periods/:id/close', requireAuth, requirePermission('accounting.close_period'), (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/periods/:id/close', requireAuth, requirePermission('accounting.close_period'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   // P1-6: a real close — TB-balanced check, no DRAFT journals in the
   // period, one closing journal (revenue/expense → retained earnings
   // 3102), then the period locks. The old bare flag flip is gone.
-  const out = closeFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
+  const out = await closeFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
   res.json({ ok: true, ...out });
 });
 
-financeRouter.post('/accounting/periods/:id/reopen', requireAuth, requirePermission('accounting.close_period'), (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/periods/:id/reopen', requireAuth, requirePermission('accounting.close_period'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   // Re-opening is audit-logged and admin/manager-only; the closing
   // journal stays — re-opening only allows new corrective entries.
-  const out = reopenFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
+  const out = await reopenFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
   res.json({ ok: true, ...out });
 });
 
-financeRouter.get('/accounting/close-preview/:id', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/close-preview/:id', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = getClosePreview(db, req.user!.propertyId, Number(req.params.id));
+  const out = await getClosePreview(db, req.user!.propertyId, Number(req.params.id));
   res.json(out);
 });
 
-financeRouter.get('/accounting/journals', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/journals', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const startDate = req.query.startDate ? String(req.query.startDate) : '';
@@ -1520,17 +1540,17 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
     params.push(accountId);
   }
   if (q) {
-    where.push('(je.description LIKE ? OR je.reference_number LIKE ? OR je.entry_number LIKE ? OR je.source_id LIKE ?)');
+    where.push('(lower(je.description) LIKE lower(?) OR lower(je.reference_number) LIKE lower(?) OR lower(je.entry_number) LIKE lower(?) OR lower(je.source_id) LIKE lower(?))');
     const like = `%${q}%`;
     params.push(like, like, like, like);
   }
 
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS cnt FROM journal_entries je WHERE ${where.join(' AND ')}`)
     .get(...params) as { cnt: number };
   const total = Number(totalRow?.cnt || 0);
 
-  const entries = db
+  const entries = await db
     .prepare(
       `SELECT je.*, u.full_name AS created_by_name, u2.full_name AS approved_by_name,
               ar.request_number AS approval_request_number, ar.status AS approval_status
@@ -1541,9 +1561,9 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
     )
     .all(...params, limit, offset) as Array<{ id: number }>;
 
-  const enriched = entries.map((e) => ({
+  const enriched = await Promise.all(entries.map(async (e) => ({
     ...e,
-    lines: db
+    lines: await db
       .prepare(
         `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.name_en AS account_name_en,
                 cc.code AS cost_center_code, cc.name_ar AS cost_center_name_ar
@@ -1552,7 +1572,7 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
          WHERE jl.journal_entry_id = ?`
       )
       .all(e.id)
-  }));
+  })));
   res.json({ journals: enriched, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit });
 });
 
@@ -1564,7 +1584,7 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
 // no migration. There is deliberately NO POST/PUT/DELETE for this
 // center: approval stays in the Approvals Center and expenses stay on
 // their own page with their own approval workflow.
-financeRouter.get('/accounting/transactions', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/transactions', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const startDate = req.query.startDate ? String(req.query.startDate) : '';
@@ -1587,8 +1607,8 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
     if (!isTransactionStatus(status)) return res.status(400).json({ error: 'INVALID_STATUS' });
     where.push('je.status = ?'); params.push(status);
   }
-  if (type === 'manual') { where.push('je.is_manual = 1'); }
-  else if (type === 'system') { where.push('je.is_manual = 0'); }
+  if (type === 'manual') { where.push('je.is_manual = true'); }
+  else if (type === 'system') { where.push('je.is_manual = false'); }
   else if (type) { return res.status(400).json({ error: 'INVALID_TYPE' }); }
   if (cashBoxId) {
     // Cash box = any box whose GL account appears on the entry's lines.
@@ -1611,44 +1631,57 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
     // Pending age only exists for DRAFT (pending) entries: whole days
     // since created_at. Selecting a bucket implies pending entries.
     if (!isPendingAgeBucket(pendingAge)) return res.status(400).json({ error: 'INVALID_PENDING_AGE' });
-    const ageSql = `CAST(julianday('now') - julianday(je.created_at) AS INTEGER)`;
+    // Whole days since created_at, as created_at ranges (julianday
+    // is SQLite-only): age < 2 <=> created_at > now-2d; 2-5 <=>
+    // now-6d < created_at <= now-2d; > 5 <=> created_at <= now-6d.
+    const nowMs = Date.now();
+    const daysAgoIso = (d: number) => new Date(nowMs - d * 86400000).toISOString();
     where.push(`je.status = 'DRAFT'`);
-    if (pendingAge === 'lt2') where.push(`${ageSql} < 2`);
-    else if (pendingAge === '2-5') where.push(`${ageSql} >= 2 AND ${ageSql} <= 5`);
-    else where.push(`${ageSql} > 5`);
+    if (pendingAge === 'lt2') { where.push('je.created_at > ?'); params.push(daysAgoIso(2)); }
+    else if (pendingAge === '2-5') { where.push('je.created_at > ? AND je.created_at <= ?'); params.push(daysAgoIso(6), daysAgoIso(2)); }
+    else { where.push('je.created_at <= ?'); params.push(daysAgoIso(6)); }
   }
   if (q) {
-    where.push('(je.description LIKE ? OR je.reference_number LIKE ? OR je.entry_number LIKE ? OR je.source_id LIKE ? OR u.full_name LIKE ?)');
+    where.push('(lower(je.description) LIKE lower(?) OR lower(je.reference_number) LIKE lower(?) OR lower(je.entry_number) LIKE lower(?) OR lower(je.source_id) LIKE lower(?) OR lower(u.full_name) LIKE lower(?))');
     const like = `%${q}%`;
     params.push(like, like, like, like, like);
   }
 
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS cnt FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by WHERE ${where.join(' AND ')}`)
     .get(...params) as { cnt: number };
   const total = Number(totalRow?.cnt || 0);
 
-  const entries = db
+  const entries = await db
     .prepare(
       `SELECT je.*, u.full_name AS created_by_name, u2.full_name AS approved_by_name,
-              ar.request_number AS approval_request_number, ar.status AS approval_status,
-              CAST(julianday('now') - julianday(je.created_at) AS INTEGER) AS pending_age_days
+              ar.request_number AS approval_request_number, ar.status AS approval_status
        FROM journal_entries je LEFT JOIN users u ON u.id = je.created_by
        LEFT JOIN users u2 ON u2.id = je.approved_by
        LEFT JOIN approval_requests ar ON ar.id = je.approval_request_id
        WHERE ${where.join(' AND ')} ORDER BY je.entry_date DESC, je.id DESC LIMIT ? OFFSET ?`
     )
-    .all(...params, limit, offset) as Array<{ id: number; status: string; source_module: string; pending_age_days: number | null }>;
+    .all(...params, limit, offset) as Array<{ id: number; status: string; source_module: string; created_at: string }>;
 
   // Cash box per account (a box's GL account on a line => that box).
-  const boxRows = db
-    .prepare('SELECT id, code, name_ar, account_id FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+  const boxRows = await db
+    .prepare('SELECT id, code, name_ar, account_id FROM cash_boxes WHERE property_id = ? AND is_active = true')
     .all(pid) as Array<{ id: number; code: string; name_ar: string; account_id: number }>;
   const boxByAccount = new Map<number, { id: number; code: string; name_ar: string }>();
   for (const b of boxRows) boxByAccount.set(b.account_id, { id: b.id, code: b.code, name_ar: b.name_ar });
 
-  const enriched = entries.map((e) => {
-    const lines = db
+  // created_at arrives as ISO (pg timestamptz) or legacy SQLite
+  // space-format 'YYYY-MM-DD HH:MM:SS' (UTC) — normalise to UTC ms,
+  // same rule as rateAgeHours in fxService.
+  const parseTimestampMs = (s: string): number => {
+    let t = String(s || '').trim();
+    if (!t.includes('T')) t = t.replace(' ', 'T');
+    if (!/[Zz]$/.test(t) && !/[+-]\d{2}:?\d{2}$/.test(t)) t += 'Z';
+    return new Date(t).getTime();
+  };
+
+  const enriched = await Promise.all(entries.map(async (e) => {
+    const lines = await db
       .prepare(
         `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.name_en AS account_name_en,
                 cc.code AS cost_center_code, cc.name_ar AS cost_center_name_ar
@@ -1668,9 +1701,11 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
       activity: activityOf(e.source_module),
       cash_boxes: [...seen.values()],
       // Pending age is only meaningful while the entry is pending.
-      pending_age_days: e.status === 'DRAFT' ? e.pending_age_days : null
+      // Whole days since created_at, computed in JS (julianday is
+      // SQLite-only); trunc matches SQLite CAST AS INTEGER.
+      pending_age_days: e.status === 'DRAFT' ? Math.trunc((Date.now() - parseTimestampMs(e.created_at)) / 86400000) : null
     };
-  });
+  }));
   res.json({
     transactions: enriched,
     total,
@@ -1681,8 +1716,8 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
   });
 });
 
-financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const { entryDate, description, referenceNumber, lines } = req.body || {};
     const cleanLines = (Array.isArray(lines) ? lines : []).map((l: Record<string, unknown>) => ({
       accountId: Number(l.accountId),
@@ -1694,7 +1729,7 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
     // G4: a manual journal is created DRAFT — it posts NOTHING until
     // a different user approves it in the Approvals Center. The
     // creator can never approve their own journal (SoD, server-side).
-    const out = postJournalEntry(db, {
+    const out = await postJournalEntry(db, {
       propertyId: req.user!.propertyId,
       entryDate,
       sourceModule: 'MANUAL',
@@ -1706,13 +1741,13 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
       lines: cleanLines
     });
     const totalAmount = out.totalDebit;
-    const approval = createApprovalRequest(db, {
+    const approval = await createApprovalRequest(db, {
       propertyId: req.user!.propertyId,
       operationType: 'MANUAL_JOURNAL',
       entityType: 'MANUAL_JOURNAL',
       entityId: out.id,
       amount: totalAmount,
-      currency: getBaseCurrency(db, req.user!.propertyId),
+      currency: await getBaseCurrency(db, req.user!.propertyId),
       reason: String(description || 'قيد يدوي'),
       payload: {
         journalEntryId: out.id,
@@ -1722,8 +1757,8 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
       },
       requestedBy: req.user!.id
     });
-    db.prepare('UPDATE journal_entries SET approval_request_id = ? WHERE id = ?').run(approval.id, out.id);
-    writeAuditLog(db, {
+    await db.prepare('UPDATE journal_entries SET approval_request_id = ? WHERE id = ?').run(approval.id, out.id);
+    await writeAuditLog(db, {
       propertyId: req.user!.propertyId,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1739,16 +1774,16 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
   });
 });
 
-financeRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = withTransaction(db, () =>
-    reverseJournalEntry(db, req.user!.propertyId, Number(req.params.id), req.user!.id, req.user!.username, String(req.body?.reason || ''))
+  const out = await withTransaction(async () =>
+    await reverseJournalEntry(db, req.user!.propertyId, Number(req.params.id), req.user!.id, req.user!.username, String(req.body?.reason || ''))
   );
   res.json(out);
 });
 
-financeRouter.get('/accounting/trial-balance', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
-  const tb = getTrialBalance(
+financeRouter.get('/accounting/trial-balance', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
+  const tb = await getTrialBalance(
     getDb(),
     req.user!.propertyId,
     req.query.startDate ? String(req.query.startDate) : undefined,
@@ -1757,8 +1792,8 @@ financeRouter.get('/accounting/trial-balance', requireAuth, requirePermission('a
   res.json(tb);
 });
 
-financeRouter.get('/accounting/statements', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
-  const statements = getFinancialStatements(
+financeRouter.get('/accounting/statements', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
+  const statements = await getFinancialStatements(
     getDb(),
     req.user!.propertyId,
     req.query.startDate ? String(req.query.startDate) : undefined,
@@ -1767,7 +1802,7 @@ financeRouter.get('/accounting/statements', requireAuth, requirePermission('acco
   res.json(statements);
 });
 
-financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const accountId = Number(req.query.accountId || 0);
@@ -1786,7 +1821,7 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
   // Opening balance: net of everything before the range (drafts excluded).
   let openingBalance = 0;
   if (startDate && accountId) {
-    const row = db
+    const row = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -1795,14 +1830,14 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
       .get(pid, accountId, startDate) as { net: number };
     openingBalance = roundMoney(row.net);
   }
-  const totalRow = db
+  const totalRow = await db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id WHERE ${where.join(' AND ')}`
     )
     .get(...params) as { cnt: number };
   const total = Number(totalRow?.cnt || 0);
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT jl.*, je.entry_number, je.entry_date, je.description AS entry_description, je.source_module, je.status,
               coa.code AS account_code, coa.name_ar AS account_name_ar
@@ -1821,7 +1856,7 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
   let running = openingBalance;
   if (offset > 0 && rows.length > 0) {
     const first = rows[0] as { entry_date: string; journal_entry_id: number; id: number };
-    const before = db
+    const before = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -1838,22 +1873,22 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
 });
 
 // P1-1: monthly P&L (month columns, last N months).
-financeRouter.get('/accounting/monthly-pnl', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/monthly-pnl', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const months = Math.min(Math.max(Number(req.query.months || 12), 1), 24);
-  res.json(getMonthlyPnL(db, req.user!.propertyId, months));
+  res.json(await getMonthlyPnL(db, req.user!.propertyId, months));
 });
 
 // P1-3: AR aging by party.
-financeRouter.get('/accounting/ar-aging', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/ar-aging', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(getArAging(db, req.user!.propertyId));
+  res.json(await getArAging(db, req.user!.propertyId));
 });
 
 // P1-2: department P&L from cost centers on journal lines.
-financeRouter.get('/accounting/department-pnl', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/department-pnl', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = getDepartmentPnL(
+  const out = await getDepartmentPnL(
     db,
     req.user!.propertyId,
     req.query.startDate ? String(req.query.startDate) : undefined,
@@ -1864,33 +1899,33 @@ financeRouter.get('/accounting/department-pnl', requireAuth, requirePermission('
 });
 
 // P1-4: GL-cash vs container drift report.
-financeRouter.get('/accounting/cash-drift', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/cash-drift', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(getCashDrift(db, req.user!.propertyId));
+  res.json(await getCashDrift(db, req.user!.propertyId));
 });
 
 // Item 10 (GAP §10) — owner view: liquidity distribution + financial
 // tasks. One read-only endpoint over data that already exists; the
 // numbers come from the same portion/drift source as the Cash page,
 // so they cannot disagree with it.
-financeRouter.get('/accounting/owner-tasks', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/owner-tasks', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(getOwnerOverview(db, req.user!.propertyId, req.user!));
+  res.json(await getOwnerOverview(db, req.user!.propertyId, req.user!));
 });
 
 // P1-13: GL integrity — orphan journal headers (zero lines).
-financeRouter.get('/accounting/integrity', requireAuth, requirePermission('accounting.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/accounting/integrity', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(checkJournalIntegrity(db, req.user!.propertyId));
+  res.json(await checkJournalIntegrity(db, req.user!.propertyId));
 });
 
 // P1-7 (a): settle channel commission payable (2110) — Dr 2110 / Cr
 // container. The payable is only ever credited at check-in; this is
 // the flow that pays it down, against the channel's monthly statement.
-financeRouter.post('/accounting/commission-payable/settle', requireAuth, requirePermission('accounting.post_manual'), (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/commission-payable/settle', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const b = (req.body || {}) as Record<string, unknown>;
   const amount = roundMoney(Number(b.amount || 0));
   const containerId = Number(b.containerId || 0);
@@ -1902,9 +1937,9 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
   }
   if (!containerId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحاوية التي ستُدفع منها العمولة', 400);
   if (!reference) throw new AccountingError('VALIDATION_ERROR', 'المرجع (رقم كشف القناة / التحويل) مطلوب', 400);
-  const out = withTransaction(db, () => {
-    const payableId = getAccountIdByRole(db, pid, 'CHANNEL_COMMISSION_PAYABLE');
-    const payableRow = db
+  const out = await withTransaction(async () => {
+    const payableId = await getAccountIdByRole(db, pid, 'CHANNEL_COMMISSION_PAYABLE');
+    const payableRow = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS balance FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -1919,13 +1954,13 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
         409
       );
     }
-    const container = getContainerOrThrow(db, pid, containerId);
-    assertContainerCurrency(db, pid, container, base);
+    const container = await getContainerOrThrow(db, pid, containerId);
+    await assertContainerCurrency(db, pid, container, base);
     const channel = channelId
-      ? (db.prepare('SELECT name_ar FROM channels WHERE id = ? AND property_id = ?').get(channelId, pid) as { name_ar: string } | undefined)
+      ? (await db.prepare('SELECT name_ar FROM channels WHERE id = ? AND property_id = ?').get(channelId, pid) as { name_ar: string } | undefined)
       : undefined;
     if (channelId && !channel) throw new AccountingError('NOT_FOUND', 'القناة غير موجودة', 404);
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CHANNELS',
@@ -1939,7 +1974,7 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
         { accountId: container.account_id, debit: 0, credit: amount, description: `دفع عمولة من ${container.name_ar}`, partyType: 'CHANNEL', partyId: channelId }
       ]
     });
-    applyContainerDelta(db, pid, container, -amount, {
+    await applyContainerDelta(db, pid, container, -amount, {
       txType: 'WITHDRAWAL',
       boxTxType: 'PAYMENT',
       description: `تسوية عمولات مستحقة ${reference} — ${amount} ${base}`,
@@ -1948,7 +1983,7 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
       referenceId: reference,
       userId: req.user!.id
     });
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2010,19 +2045,19 @@ function cashBoxKind(row: { box_type: string; provider: string }): string {
   return row.provider ? 'WALLET' : row.box_type;
 }
 
-function getBoxDepartments(db: DatabaseSync, propertyId: number, boxId: number, fallbackDept: string) {
-  const links = db
+async function getBoxDepartments(db: Db, propertyId: number, boxId: number, fallbackDept: string) {
+  const links = await db
     .prepare('SELECT department, is_default FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ? ORDER BY is_default DESC, department ASC')
     .all(propertyId, boxId) as Array<{ department: string; is_default: number }>;
   if (links.length > 0) return links.map((l) => ({ department: l.department, is_default: l.is_default }));
   return fallbackDept ? [{ department: fallbackDept, is_default: 1 }] : [];
 }
 
-function setBoxDepartments(db: DatabaseSync, propertyId: number, boxId: number, departments: string[], defaultDept: string) {
-  db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(propertyId, boxId);
+async function setBoxDepartments(db: Db, propertyId: number, boxId: number, departments: string[], defaultDept: string) {
+  await db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(propertyId, boxId);
   for (const dept of departments) {
-    db.prepare('INSERT INTO cash_box_departments (property_id, cash_box_id, department, is_default) VALUES (?, ?, ?, ?)').run(
-      propertyId, boxId, dept, dept === defaultDept ? 1 : 0
+    await db.prepare('INSERT INTO cash_box_departments (property_id, cash_box_id, department, is_default) VALUES (?, ?, ?, ?)').run(
+      propertyId, boxId, dept, dept === defaultDept ? true : false
     );
   }
 }
@@ -2068,7 +2103,7 @@ export function computeCashTotals(
     const counted = active.filter((b) => {
       if (!b.departments.some((d) => d.department === dept)) return false;
       if (!b.is_shared) return true;
-      const def = b.departments.find((d) => d.is_default === 1);
+      const def = b.departments.find((d) => Boolean(d.is_default));
       return (def?.department || b.department) === dept;
     });
     return {
@@ -2099,8 +2134,8 @@ export function computeCashTotals(
   };
 }
 
-export function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
-  const boxes = db
+export async function enrichCashBoxes(db: Db, propertyId: number) {
+  const boxes = await db
     .prepare(
       `SELECT cb.*, coa.code AS account_code, coa.name_ar AS account_name_ar,
               (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.cash_box_id = cb.id AND p.status = 'PENDING_APPROVAL') AS pending_amount
@@ -2109,8 +2144,8 @@ export function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
        WHERE cb.property_id = ? ORDER BY cb.id ASC`
     )
     .all(propertyId) as CashBoxRow[];
-  const base = getBaseCurrency(db, propertyId);
-  return boxes.map((b) => {
+  const base = await getBaseCurrency(db, propertyId);
+  return await Promise.all(boxes.map(async (b) => {
     // Totals are always expressed in the hotel base currency. A box in
     // another currency is converted at the latest stored rate; summing
     // raw balances 1:1 (e.g. 100 USD as 100 EGP) is the same mixing bug
@@ -2120,23 +2155,23 @@ export function enrichCashBoxes(db: DatabaseSync, propertyId: number) {
     let balanceBase = roundMoney(b.current_balance);
     let fxUnconverted = false;
     if (b.currency && b.currency.toUpperCase() !== base.toUpperCase()) {
-      const stored = getStoredRate(db, propertyId, b.currency, base);
+      const stored = await getStoredRate(db, propertyId, b.currency, base);
       if (stored) balanceBase = roundMoney(b.current_balance * stored.rate);
       else fxUnconverted = true;
     }
     return {
       ...b,
       kind: cashBoxKind(b),
-      departments: getBoxDepartments(db, propertyId, b.id, b.department),
+      departments: await getBoxDepartments(db, propertyId, b.id, b.department),
       current_balance_base: balanceBase,
       fx_unconverted: fxUnconverted ? 1 : 0
     };
-  });
+  }));
 }
 
 /** Next free 11xx GL code for an auto-created cash-box account. */
-function nextCashGlCode(db: DatabaseSync, propertyId: number): string {
-  const rows = db.prepare("SELECT code FROM chart_of_accounts WHERE property_id = ? AND code LIKE '11%'").all(propertyId) as Array<{ code: string }>;
+async function nextCashGlCode(db: Db, propertyId: number): Promise<string> {
+  const rows = await db.prepare("SELECT code FROM chart_of_accounts WHERE property_id = ? AND code LIKE '11%'").all(propertyId) as Array<{ code: string }>;
   const used = new Set(rows.map((r) => r.code));
   for (let n = 1101; n <= 1199; n++) {
     const code = String(n);
@@ -2145,9 +2180,9 @@ function nextCashGlCode(db: DatabaseSync, propertyId: number): string {
   throw new AccountingError('NO_GL_CODE', 'لا يوجد كود محاسبي متاح في النطاق 11xx لحساب الخزينة الجديد', 409);
 }
 
-function resolveCashBoxGlAccount(db: DatabaseSync, propertyId: number, body: Record<string, unknown>, boxNameAr: string, boxNameEn: string): number {
+async function resolveCashBoxGlAccount(db: Db, propertyId: number, body: Record<string, unknown>, boxNameAr: string, boxNameEn: string): Promise<number> {
   if (body.accountId) {
-    const acc = db.prepare('SELECT id, account_type, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(body.accountId), propertyId) as
+    const acc = await db.prepare('SELECT id, account_type, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(body.accountId), propertyId) as
       | { id: number; account_type: string; is_postable: number; is_active: number }
       | undefined;
     if (!acc) throw new AccountingError('ACCOUNT_NOT_FOUND', 'الحساب المحاسبي غير موجود', 404);
@@ -2156,9 +2191,9 @@ function resolveCashBoxGlAccount(db: DatabaseSync, propertyId: number, body: Rec
     }
     return acc.id;
   }
-  const code = nextCashGlCode(db, propertyId);
-  const header = db.prepare("SELECT id FROM chart_of_accounts WHERE property_id = ? AND code = '1000'").get(propertyId) as { id: number } | undefined;
-  const res = db.prepare(
+  const code = await nextCashGlCode(db, propertyId);
+  const header = await db.prepare("SELECT id FROM chart_of_accounts WHERE property_id = ? AND code = '1000'").get(propertyId) as { id: number } | undefined;
+  const res = await db.prepare(
     'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable, system_role) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
   ).run(propertyId, code, boxNameAr, boxNameEn, 'ASSET', header?.id ?? null, '');
   return Number(res.lastInsertRowid);
@@ -2175,11 +2210,11 @@ function validateCashBoxDepartments(input: unknown): string[] {
 }
 
 // ===== CASH & BANKS =====
-financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const boxes = enrichCashBoxes(db, pid);
-  const transactions = db
+  const boxes = await enrichCashBoxes(db, pid);
+  const transactions = await db
     .prepare(
       `SELECT cbt.*, cb.name_ar AS cash_box_name_ar, u.full_name AS user_name
        FROM cash_box_transactions cbt
@@ -2188,7 +2223,7 @@ financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (r
        WHERE cbt.property_id = ? ORDER BY cbt.id DESC LIMIT 100`
     )
     .all(pid);
-  const reconciliations = db
+  const reconciliations = await db
     .prepare(
       `SELECT cr.*, cb.name_ar AS cash_box_name_ar, u.full_name AS performed_by_name
        FROM cash_reconciliations cr
@@ -2197,11 +2232,11 @@ financeRouter.get('/cash/boxes', requireAuth, requirePermission('cash.view'), (r
        WHERE cr.property_id = ? ORDER BY cr.id DESC LIMIT 50`
     )
     .all(pid);
-  res.json({ boxes, transactions, reconciliations, totals: computeCashTotals(boxes, getBaseCurrency(db, pid)) });
+  res.json({ boxes, transactions, reconciliations, totals: computeCashTotals(boxes, await getBaseCurrency(db, pid)) });
 });
 
-financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const b = (req.body || {}) as Record<string, unknown>;
     const code = String(b.code || '').trim().toUpperCase();
@@ -2226,18 +2261,18 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
     if (provider && !(CASHBOX_PROVIDERS as readonly string[]).includes(provider) && !/^[A-Z0-9_]+$/.test(provider)) {
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
-    const currency = String(b.currency || getBaseCurrency(db, pid)).trim().toUpperCase();
+    const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
     const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
 
-    const dup = db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code);
+    const dup = await db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code);
     if (dup) throw new AccountingError('DUPLICATE_CODE', `كود الخزينة ${code} مستخدم من قبل في هذا الفندق`, 409);
 
     // Parent: must exist and must be a ROOT box (max 2 levels).
     const parentId = b.parentBoxId ?? b.parent_box_id ? Number(b.parentBoxId ?? b.parent_box_id) : null;
     let parent: { id: number; currency: string; name_ar: string; parent_box_id: number | null } | undefined;
     if (parentId) {
-      parent = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as typeof parent;
+      parent = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as typeof parent;
       if (!parent) throw new AccountingError('PARENT_NOT_FOUND', 'الخزينة الأب غير موجودة', 404);
       if (parent.parent_box_id !== null && parent.parent_box_id !== undefined) {
         throw new AccountingError('PARENT_NOT_ROOT', 'الخزينة الأب يجب أن تكون خزينة رئيسية (بدون أب) — الحد الأقصى مستويان فقط');
@@ -2258,18 +2293,18 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
     const isShared = departments.length > 1 || Boolean(b.isShared ?? b.is_shared);
     const deptList = departments.length > 0 ? departments : department ? [department] : [];
 
-    const accountId = resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
-    const ins = db.prepare(
+    const accountId = await resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
+    const ins = await db.prepare(
       `INSERT INTO cash_boxes (property_id, code, name_ar, name_en, box_type, currency, account_id, opening_balance, current_balance, parent_box_id, department, provider, account_ref, is_shared)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, code, nameAr, nameEn, boxType, currency, accountId, opening, opening, parentId, department, provider, String(b.accountRef || b.account_ref || ''), isShared ? 1 : 0);
+    ).run(pid, code, nameAr, nameEn, boxType, currency, accountId, opening, opening, parentId, department, provider, String(b.accountRef || b.account_ref || ''), isShared);
     const boxId = Number(ins.lastInsertRowid);
-    if (deptList.length > 0) setBoxDepartments(db, pid, boxId, deptList, department);
+    if (deptList.length > 0) await setBoxDepartments(db, pid, boxId, deptList, department);
 
     let journalEntryId: number | null = null;
     if (opening > 0) {
-      const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
-      const je = postJournalEntry(db, {
+      const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
+      const je = await postJournalEntry(db, {
         propertyId: pid,
         entryDate: formatDateISO(),
         sourceModule: 'CASH_BOX',
@@ -2282,13 +2317,13 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
         ]
       });
       journalEntryId = je.id;
-      db.prepare(
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
          VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
       ).run(pid, boxId, opening, opening, opening, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
     }
 
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2299,18 +2334,18 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
       messageAr: `تم إنشاء ${isWallet ? 'محفظة' : 'خزينة'} ${nameAr} (${code})${parent ? ` تابعة لـ ${parent.name_ar}` : ''}${department ? ` — قسم ${department}` : ''} برصيد افتتاحي ${opening} ${currency}`,
       after: { code, nameAr, boxType, provider, parentBoxId: parentId, department, departments: deptList, isShared, opening, accountId, journalEntryId }
     });
-    const created = enrichCashBoxes(db, pid).find((x) => x.id === boxId);
+    const created = (await enrichCashBoxes(db, pid)).find((x) => x.id === boxId);
     return { statusCode: 201, body: { box: created, journalEntryId } };
   });
 });
 
-financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const boxId = Number(req.params.id);
   const b = (req.body || {}) as Record<string, unknown>;
-  const out = withTransaction(db, () => {
-    const box = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, pid) as CashBoxRow | undefined;
+  const out = await withTransaction(async () => {
+    const box = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, pid) as CashBoxRow | undefined;
     if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
 
     const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : box.name_ar;
@@ -2333,7 +2368,7 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
     }
     if (parentId !== undefined && parentId !== null) {
       if (parentId === boxId) throw new AccountingError('INVALID_PARENT', 'لا يمكن أن تكون الخزينة أبًا لنفسها');
-      const parent = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as CashBoxRow | undefined;
+      const parent = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(parentId, pid) as CashBoxRow | undefined;
       if (!parent) throw new AccountingError('PARENT_NOT_FOUND', 'الخزينة الأب غير موجودة', 404);
       if (parent.parent_box_id !== null && parent.parent_box_id !== undefined) {
         throw new AccountingError('PARENT_NOT_ROOT', 'الخزينة الأب يجب أن تكون خزينة رئيسية (بدون أب) — الحد الأقصى مستويان فقط');
@@ -2343,13 +2378,13 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
       }
       // A descendant can never become an ancestor: walk down from this box.
       const descendants: number[] = [];
-      const walk = (id: number) => {
-        for (const c of db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, id) as Array<{ id: number }>) {
+      const walk = async (id: number) => {
+        for (const c of await db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, id) as Array<{ id: number }>) {
           descendants.push(c.id);
-          walk(c.id);
+          await walk(c.id);
         }
       };
-      walk(boxId);
+      await walk(boxId);
       if (descendants.includes(parentId)) {
         throw new AccountingError('INVALID_PARENT', 'لا يمكن نقل الخزينة تحت إحدى خزائنها الفرعية');
       }
@@ -2364,12 +2399,12 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
     // Currency must still match parent / children after the change.
     const finalParentId = parentId === undefined ? box.parent_box_id : parentId;
     if (finalParentId) {
-      const parent = db.prepare('SELECT currency FROM cash_boxes WHERE id = ?').get(finalParentId) as { currency: string } | undefined;
+      const parent = await db.prepare('SELECT currency FROM cash_boxes WHERE id = ?').get(finalParentId) as { currency: string } | undefined;
       if (parent && parent.currency !== currency) {
         throw new AccountingError('CURRENCY_MISMATCH', `عملة الخزينة (${currency}) يجب أن تطابق عملة الخزينة الأب (${parent.currency})`, 409);
       }
     }
-    const children = db.prepare('SELECT currency FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, boxId) as Array<{ currency: string }>;
+    const children = await db.prepare('SELECT currency FROM cash_boxes WHERE property_id = ? AND parent_box_id = ?').all(pid, boxId) as Array<{ currency: string }>;
     if (children.some((c) => c.currency !== currency)) {
       throw new AccountingError('CURRENCY_MISMATCH', 'لا يمكن تغيير عملة خزينة لديها خزائن فرعية بعملة مختلفة', 409);
     }
@@ -2385,15 +2420,15 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
     if (finalParentId && !department && !(departments && departments.length > 0)) {
       throw new AccountingError('DEPARTMENT_REQUIRED', 'الخزينة الفرعية تتطلب تحديد القسم التابعة له');
     }
-    const isShared = departments !== null ? (departments.length > 1 ? 1 : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? 1 : 0) : box.is_shared))
-      : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? 1 : 0) : box.is_shared);
+    const isShared = departments !== null ? (departments.length > 1 ? true : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : box.is_shared))
+      : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : box.is_shared);
 
     // Activate / deactivate.
     const isActive = b.isActive !== undefined || b.is_active !== undefined
-      ? (b.isActive ?? b.is_active ? 1 : 0)
+      ? (b.isActive ?? b.is_active ? true : false)
       : box.is_active;
-    if (isActive === 0 && box.is_active === 1) {
-      const activeChildren = (db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE property_id = ? AND parent_box_id = ? AND is_active = 1').get(pid, boxId) as { cnt: number }).cnt;
+    if (!isActive && box.is_active) {
+      const activeChildren = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE property_id = ? AND parent_box_id = ? AND is_active = true').get(pid, boxId) as { cnt: number }).cnt;
       if (activeChildren > 0) {
         throw new AccountingError('HAS_ACTIVE_CHILDREN', `لا يمكن إيقاف ${box.name_ar} — لديها ${activeChildren} خزينة فرعية نشطة`, 409);
       }
@@ -2402,18 +2437,18 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
       }
     }
 
-    db.prepare(
+    await db.prepare(
       `UPDATE cash_boxes SET name_ar = ?, name_en = ?, currency = ?, parent_box_id = ?, department = ?, provider = ?, account_ref = ?, is_shared = ?, is_active = ?
        WHERE id = ? AND property_id = ?`
     ).run(nameAr, nameEn, currency, finalParentId, department, provider, accountRef, isShared, isActive, boxId, pid);
     if (departments !== null) {
-      if (departments.length > 0) setBoxDepartments(db, pid, boxId, departments, department);
-      else db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(pid, boxId);
+      if (departments.length > 0) await setBoxDepartments(db, pid, boxId, departments, department);
+      else await db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(pid, boxId);
     } else if (b.department !== undefined && department) {
-      setBoxDepartments(db, pid, boxId, [department], department);
+      await setBoxDepartments(db, pid, boxId, [department], department);
     }
 
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2421,18 +2456,18 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
       entityType: 'CASH_BOX',
       entityId: boxId,
       entityLabel: box.code,
-      messageAr: `تم تعديل خزينة ${nameAr} (${box.code})${isActive === 0 ? ' — تم إيقافها' : ''}`,
+      messageAr: `تم تعديل خزينة ${nameAr} (${box.code})${!isActive ? ' — تم إيقافها' : ''}`,
       before: { name_ar: box.name_ar, department: box.department, parent_box_id: box.parent_box_id, provider: box.provider, is_active: box.is_active },
       after: { nameAr, department, parentBoxId: finalParentId, provider, isActive }
     });
-    const updated = enrichCashBoxes(db, pid).find((x) => x.id === boxId);
+    const updated = (await enrichCashBoxes(db, pid)).find((x) => x.id === boxId);
     return { box: updated };
   });
   res.json(out);
 });
 
-financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     // fromBoxId/toBoxId are the canonical names; fromCashBoxId /
     // toCashBoxId are accepted as aliases (same meaning).
@@ -2447,10 +2482,10 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
       throw new AccountingError('INVALID_TRANSFER', 'Valid positive amount and distinct cash boxes required');
     }
 
-    const fromBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromBoxId), pid) as
+    const fromBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromBoxId), pid) as
       | { id: number; current_balance: number; account_id: number; name_ar: string; currency: string }
       | undefined;
-    const toBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toBoxId), pid) as
+    const toBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toBoxId), pid) as
       | { id: number; current_balance: number; account_id: number; name_ar: string; currency: string }
       | undefined;
 
@@ -2474,13 +2509,13 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     // portion. (POST /api/cash/transfer has no UI caller today — the
     // Cash page transfer moves containers, not boxes — so this is an
     // API/admin flow.)
-    const fromContainer = getDefaultContainerForBox(db, pid, fromBox.id);
-    const toContainer = getDefaultContainerForBox(db, pid, toBox.id);
+    const fromContainer = await getDefaultContainerForBox(db, pid, fromBox.id);
+    const toContainer = await getDefaultContainerForBox(db, pid, toBox.id);
     if (!fromContainer || !toContainer) throw new AccountingError('CASH_CONTAINER_MISSING', 'إحدى الخزنتين بلا حاوية افتراضية للتحويل', 409);
-    const fromPortion = getPortionBalance(db, pid, fromContainer.id, fromBox.id);
+    const fromPortion = await getPortionBalance(db, pid, fromContainer.id, fromBox.id);
     if (fromPortion < amt) throw new AccountingError('INSUFFICIENT_CASH', `الرصيد في ${fromContainer.name_ar} بخزنة ${fromBox.name_ar} غير كافٍ (${fromPortion})`, 409);
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_TRANSFER',
@@ -2496,27 +2531,27 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     // container totals and the box balances (plus the box-tx rows) —
     // no direct box updates, so box totals can no longer diverge
     // from portion sums.
-    applyContainerDelta(db, pid, fromContainer, -amt, { txType: 'TRANSFER_OUT', boxTxType: 'TRANSFER_OUT', description: `تحويل إلى ${toBox.name_ar}`, journalEntryId: je.id, boxId: fromBox.id, counterContainerId: toContainer.id, userId: req.user!.id });
-    applyContainerDelta(db, pid, toContainer, amt, { txType: 'TRANSFER_IN', boxTxType: 'TRANSFER_IN', description: `تحويل من ${fromBox.name_ar}`, journalEntryId: je.id, boxId: toBox.id, counterContainerId: fromContainer.id, userId: req.user!.id });
-    const newFrom = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
-    const newTo = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
+    await applyContainerDelta(db, pid, fromContainer, -amt, { txType: 'TRANSFER_OUT', boxTxType: 'TRANSFER_OUT', description: `تحويل إلى ${toBox.name_ar}`, journalEntryId: je.id, boxId: fromBox.id, counterContainerId: toContainer.id, userId: req.user!.id });
+    await applyContainerDelta(db, pid, toContainer, amt, { txType: 'TRANSFER_IN', boxTxType: 'TRANSFER_IN', description: `تحويل من ${fromBox.name_ar}`, journalEntryId: je.id, boxId: toBox.id, counterContainerId: fromContainer.id, userId: req.user!.id });
+    const newFrom = roundMoney((await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
+    const newTo = roundMoney((await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
 
     return { body: { ok: true, fromBalance: newFrom, toBalance: newTo, journalEntryId: je.id } };
   });
 });
 
-financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { cashBoxId, reconcileType, actualBalance, statementRef, notes, containerId } = req.body || {};
-  const out = withTransaction(db, () => {
-    const cb = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
+  const out = await withTransaction(async () => {
+    const cb = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as
       | { id: number; current_balance: number; currency: string; name_ar: string; account_id: number }
       | undefined;
     if (!cb) throw new AccountingError('NOT_FOUND', 'Cash box not found', 404);
     const actual = roundMoney(Number(actualBalance));
     const variance = roundMoney(actual - cb.current_balance);
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO cash_reconciliations (property_id, cash_box_id, reconcile_date, reconcile_type, system_balance, actual_balance, variance, statement_ref, notes, performed_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -2540,17 +2575,17 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
       // CASH portion (BANK kind for a bank-statement match).
       let container: ContainerRow | null = null;
       if (containerId) {
-        container = getContainerOrThrow(db, pid, Number(containerId));
+        container = await getContainerOrThrow(db, pid, Number(containerId));
         if (String(container.currency).toUpperCase() !== String(cb.currency).toUpperCase()) {
           throw new AccountingError('CURRENCY_MISMATCH', `الحاوية ${container.name_ar} بعملة ${container.currency} ولا تطابق عملة الخزنة ${cb.currency}`, 409);
         }
       } else {
         const preferKind = reconcileType === 'BANK_STATEMENT' ? 'BANK' : 'CASH';
-        container = (db
+        container = (await db
           .prepare(
             `SELECT cc.* FROM cash_containers cc
              JOIN cash_box_containers cbc ON cbc.container_id = cc.id
-             WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = 1 AND UPPER(cc.currency) = ?
+             WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = true AND UPPER(cc.currency) = ?
              ORDER BY CASE WHEN cc.kind = ? THEN 0 ELSE 1 END, COALESCE(cbc.balance, 0) DESC, cc.id ASC LIMIT 1`
           )
           .get(pid, cb.id, String(cb.currency).toUpperCase(), preferKind) as ContainerRow | undefined) ?? null;
@@ -2559,8 +2594,8 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
         // No container in this box's currency (legacy box): fall back
         // to the box's own GL account + direct balance update, the
         // pre-container pattern, so the variance still reaches the GL.
-        const varAcc = getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
-        const je = postJournalEntry(db, {
+        const varAcc = await getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
+        const je = await postJournalEntry(db, {
           propertyId: pid,
           entryDate: formatDateISO(),
           sourceModule: 'CASH_RECONCILE',
@@ -2580,14 +2615,14 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
                   { accountId: varAcc, debit: 0, credit: variance, description: `زيادة جرد خزنة ${cb.name_ar}` }
                 ]
         });
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(actual, cb.id);
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(actual, cb.id);
         journalEntryId = je.id;
         journalNumber = je.entryNumber;
       } else {
         containerNameAr = container.name_ar;
         containerIdOut = container.id;
-        const varAcc = getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
-        const je = postJournalEntry(db, {
+        const varAcc = await getAccountIdByRole(db, pid, variance < 0 ? 'EXP_WASTE' : 'CASH_COUNT_GAIN');
+        const je = await postJournalEntry(db, {
           propertyId: pid,
           entryDate: formatDateISO(),
           sourceModule: 'CASH_RECONCILE',
@@ -2607,7 +2642,7 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
                   { accountId: varAcc, debit: 0, credit: variance, description: `زيادة جرد — ${container.name_ar}` }
                 ]
         });
-        applyContainerDelta(db, pid, container, variance, {
+        await applyContainerDelta(db, pid, container, variance, {
           txType: 'ADJUSTMENT',
           boxTxType: 'ADJUSTMENT',
           description: `مطابقة خزنة ${cb.name_ar} — فرق ${variance} ${cb.currency} (فعلي ${actual} مقابل نظام ${cb.current_balance})`,
@@ -2620,9 +2655,9 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
         journalEntryId = je.id;
         journalNumber = je.entryNumber;
       }
-      db.prepare('UPDATE cash_reconciliations SET journal_entry_id = ? WHERE id = ?').run(journalEntryId, recId);
+      await db.prepare('UPDATE cash_reconciliations SET journal_entry_id = ? WHERE id = ?').run(journalEntryId, recId);
     }
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2681,8 +2716,8 @@ type EnrichedContainer = ContainerRow & {
   total: number;
 };
 
-function getContainerBoxes(db: DatabaseSync, propertyId: number, containerId: number, primaryBoxId: number | null) {
-  const links = db
+async function getContainerBoxes(db: Db, propertyId: number, containerId: number, primaryBoxId: number | null) {
+  const links = await db
     .prepare(
       `SELECT cbc.cash_box_id AS box_id, cb.code AS box_code, cb.name_ar AS box_name_ar
        FROM cash_box_containers cbc JOIN cash_boxes cb ON cb.id = cbc.cash_box_id
@@ -2692,9 +2727,9 @@ function getContainerBoxes(db: DatabaseSync, propertyId: number, containerId: nu
   return links.map((l) => ({ ...l, is_primary: primaryBoxId === l.box_id ? 1 : 0 }));
 }
 
-function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContainer[] {
-  const base = getBaseCurrency(db, propertyId);
-  const rows = db
+async function enrichContainers(db: Db, propertyId: number): Promise<EnrichedContainer[]> {
+  const base = await getBaseCurrency(db, propertyId);
+  const rows = await db
     .prepare(
       `SELECT cc.*, coa.code AS account_code, coa.name_ar AS account_name_ar
        FROM cash_containers cc
@@ -2702,21 +2737,21 @@ function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContain
        WHERE cc.property_id = ? ORDER BY cc.id ASC`
     )
     .all(propertyId) as ContainerRow[];
-  return rows.map((c) => {
+  return await Promise.all(rows.map(async (c) => {
     // Migration 023: the container total is the sum of its per-box
     // portions (cash_box_containers.balance). The old mirror rule
     // (read the primary box's balance) is retired: the box balance
     // is now the box's OWN total, which for a shared container is
     // not the container total. A container with no links falls back
     // to its stored current_balance.
-    const portions = getContainerPortions(db, propertyId, c.id);
+    const portions = await getContainerPortions(db, propertyId, c.id);
     let balance = portions.length > 0
       ? roundMoney(portions.reduce((s, p) => s + p.balance, 0))
       : roundMoney(c.current_balance);
     let balanceBase = balance;
     let fxUnconverted = 0;
     if (c.currency && c.currency.toUpperCase() !== base.toUpperCase()) {
-      const stored = getStoredRate(db, propertyId, c.currency, base);
+      const stored = await getStoredRate(db, propertyId, c.currency, base);
       if (stored) balanceBase = roundMoney(balance * stored.rate);
       else fxUnconverted = 1;
     }
@@ -2726,10 +2761,10 @@ function enrichContainers(db: DatabaseSync, propertyId: number): EnrichedContain
       total: balance,
       balance_base: balanceBase,
       fx_unconverted: fxUnconverted,
-      boxes: getContainerBoxes(db, propertyId, c.id, c.primary_box_id),
+      boxes: await getContainerBoxes(db, propertyId, c.id, c.primary_box_id),
       portions
     };
-  });
+  }));
 }
 
 export function computeContainerTotals(containers: EnrichedContainer[], baseCurrency: string) {
@@ -2798,14 +2833,14 @@ function validateContainerKind(kind: string): string {
   return k;
 }
 
-function resolveContainerFxRate(
-  db: DatabaseSync,
+async function resolveContainerFxRate(
+  db: Db,
   propertyId: number,
   from: string,
   to: string,
   providedRate?: number | null
-): { rate: number; source: string } {
-  const stored = getStoredRate(db, propertyId, from, to);
+): Promise<{ rate: number; source: string }> {
+  const stored = await getStoredRate(db, propertyId, from, to);
   if (providedRate !== null && providedRate !== undefined) {
     const r = Number(providedRate);
     if (!Number.isFinite(r) || r <= 0) throw new AccountingError('INVALID_FX_RATE', 'سعر الصرف اليدوي يجب أن يكون أكبر من صفر');
@@ -2820,8 +2855,8 @@ function resolveContainerFxRate(
   return { rate: stored.rate, source: stored.source };
 }
 
-function nextContainerCode(db: DatabaseSync, propertyId: number): string {
-  const row = db.prepare('SELECT COUNT(*) AS cnt FROM cash_containers WHERE property_id = ?').get(propertyId) as { cnt: number };
+async function nextContainerCode(db: Db, propertyId: number): Promise<string> {
+  const row = await db.prepare('SELECT COUNT(*) AS cnt FROM cash_containers WHERE property_id = ?').get(propertyId) as { cnt: number };
   return `CNT-${String((row?.cnt || 0) + 1).padStart(3, '0')}`;
 }
 
@@ -2830,11 +2865,11 @@ function nextContainerCode(db: DatabaseSync, propertyId: number): string {
 // user with payments.record may list containers (names / currencies /
 // balances to pick from) even without cash.view. Cash management itself
 // (boxes, transfers, per-container transactions) stays cash.view-only.
-financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view', 'payments.record'), (req: AuthedRequest, res) => {
+financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view', 'payments.record'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const containers = enrichContainers(db, pid);
-  const transactions = db
+  const containers = await enrichContainers(db, pid);
+  const transactions = await db
     .prepare(
       `SELECT cct.*, cc.name_ar AS container_name_ar, cc.code AS container_code,
               cc2.name_ar AS counter_name_ar, u.full_name AS user_name
@@ -2845,7 +2880,7 @@ financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'
        WHERE cct.property_id = ? ORDER BY cct.id DESC LIMIT 100`
     )
     .all(pid);
-  res.json({ containers, transactions, totals: computeContainerTotals(containers, getBaseCurrency(db, pid)) });
+  res.json({ containers, transactions, totals: computeContainerTotals(containers, await getBaseCurrency(db, pid)) });
 });
 
 // ===== CASH SNAPSHOT (read-only, as-of a past moment) =====
@@ -2873,17 +2908,16 @@ financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'
 //     primary box's portion (residual rule, computed as-of) — the
 //     same derivation as migration 023's backfill.
 // No data changes: no writes of any kind in this handler.
-financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const atRaw = String(req.query.at || '');
   const atDate = new Date(atRaw);
   if (!atRaw || Number.isNaN(atDate.getTime())) {
     throw new AccountingError('VALIDATION_ERROR', 'حدد لحظة صحيحة للقطة (at بصيغة ISO مثل 2026-11-30T12:00:00Z)');
   }
   const atIso = atDate.toISOString();
-  const atSqlite = atIso.slice(0, 19).replace('T', ' ');
   const atDay = atIso.slice(0, 10);
 
   // Migration 023 — the migration-021 merge journal, as of `at`:
@@ -2899,7 +2933,7 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
   // the 'migration 021' marker in their description.)
   let mergeJeId: number | null = null;
   const mergeAllocByContainer = new Map<number, Map<number, number>>();
-  const mergeJe = db
+  const mergeJe = await db
     .prepare(
       `SELECT id, entry_date FROM journal_entries
        WHERE property_id = ? AND (reference_number = 'MERGE-CASH-021' OR entry_number = 'JE-MERGE-021')
@@ -2908,18 +2942,18 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
     .get(pid) as { id: number; entry_date: string } | undefined;
   if (mergeJe && String(mergeJe.entry_date || '') <= atDay) {
     mergeJeId = Number(mergeJe.id);
-    const mLines = db
+    const mLines = await db
       .prepare(
         `SELECT jl.account_id, jl.debit, jl.credit FROM journal_lines jl WHERE jl.journal_entry_id = ?`
       )
       .all(mergeJeId) as Array<{ account_id: number; debit: number; credit: number }>;
     const debitAccounts = new Set(mLines.filter((l) => Number(l.debit) > 0).map((l) => l.account_id));
     const mergedContainer = debitAccounts.size > 0
-      ? (db.prepare(`SELECT id FROM cash_containers WHERE property_id = ? AND account_id IN (${[...debitAccounts].map(() => '?').join(',')}) LIMIT 1`).get(pid, ...[...debitAccounts]) as { id: number } | undefined)
+      ? (await db.prepare(`SELECT id FROM cash_containers WHERE property_id = ? AND account_id IN (${[...debitAccounts].map(() => '?').join(',')}) LIMIT 1`).get(pid, ...[...debitAccounts]) as { id: number } | undefined)
       : undefined;
     if (mergedContainer) {
       const boxByAccount = new Map<number, number>();
-      for (const b of db.prepare('SELECT id, account_id FROM cash_boxes WHERE property_id = ?').all(pid) as Array<{ id: number; account_id: number }>) {
+      for (const b of await db.prepare('SELECT id, account_id FROM cash_boxes WHERE property_id = ?').all(pid) as Array<{ id: number; account_id: number }>) {
         boxByAccount.set(b.account_id, b.id);
       }
       const alloc = new Map<number, number>();
@@ -2927,7 +2961,7 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
         if (Number(line.credit) <= 0) continue;
         const boxId = boxByAccount.get(line.account_id);
         if (!boxId) continue;
-        const linked = db.prepare('SELECT 1 FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?').get(pid, mergedContainer.id, boxId);
+        const linked = await db.prepare('SELECT 1 FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?').get(pid, mergedContainer.id, boxId);
         if (!linked) continue;
         alloc.set(boxId, roundMoney((alloc.get(boxId) || 0) + Number(line.credit)));
       }
@@ -2935,28 +2969,28 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
     }
   }
 
-  const rateAsOf = (
+  const rateAsOf = async (
     from: string,
     to: string
-  ): { rate: number; source: string; fetchedAt: string; asof: 'at' | 'latest' } | null => {
-    const direct = (cutoff: string | null) => {
-      const row = db
+  ): Promise<{ rate: number; source: string; fetchedAt: string; asof: 'at' | 'latest' } | null> => {
+    const direct = async (cutoff: string | null) => {
+      const row = await db
         .prepare(
           `SELECT rate, source, fetched_at FROM exchange_rates
            WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-             ${cutoff ? 'AND datetime(fetched_at) <= datetime(?)' : ''}
-           ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+             ${cutoff ? 'AND fetched_at <= ?' : ''}
+           ORDER BY fetched_at DESC, id DESC LIMIT 1`
         )
         .get(pid, from, to, ...(cutoff ? [cutoff] : [])) as
         | { rate: number; source: string; fetched_at: string }
         | undefined;
       if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at };
-      const rev = db
+      const rev = await db
         .prepare(
           `SELECT rate, source, fetched_at FROM exchange_rates
            WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-             ${cutoff ? 'AND datetime(fetched_at) <= datetime(?)' : ''}
-           ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+             ${cutoff ? 'AND fetched_at <= ?' : ''}
+           ORDER BY fetched_at DESC, id DESC LIMIT 1`
         )
         .get(pid, to, from, ...(cutoff ? [cutoff] : [])) as
         | { rate: number; source: string; fetched_at: string }
@@ -2966,33 +3000,33 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
       }
       return null;
     };
-    const atRate = direct(atSqlite);
+    const atRate = await direct(atIso);
     if (atRate) return { ...atRate, asof: 'at' as const };
-    const latest = direct(null);
+    const latest = await direct(null);
     if (latest) return { ...latest, asof: 'latest' as const };
     return null;
   };
 
-  const containers = enrichContainers(db, pid).filter((c) => c.is_active === 1);
+  const containers = (await enrichContainers(db, pid)).filter((c) => Boolean(c.is_active));
   const byContainer = [];
   const byCurrencyMap = new Map<string, number>();
   const fxUnconverted: number[] = [];
   let fxRateAsof: 'at' | 'latest' | 'none' = 'at';
   let grandTotalBase = 0;
   for (const c of containers) {
-    const last = db
+    const last = await db
       .prepare(
         `SELECT balance_after FROM cash_container_transactions
-         WHERE property_id = ? AND container_id = ? AND datetime(created_at) <= datetime(?)
-         ORDER BY datetime(created_at) DESC, id DESC LIMIT 1`
+         WHERE property_id = ? AND container_id = ? AND created_at <= ?
+         ORDER BY created_at DESC, id DESC LIMIT 1`
       )
-      .get(pid, c.id, atSqlite) as { balance_after: number } | undefined;
+      .get(pid, c.id, atIso) as { balance_after: number } | undefined;
     const balance = roundMoney(last ? last.balance_after : c.opening_balance);
     let balanceBase = balance;
     let fxNote = '';
     let fxRate: { rate: number } | null = null;
     if (c.currency.toUpperCase() !== base.toUpperCase()) {
-      const r = rateAsOf(c.currency, base);
+      const r = await rateAsOf(c.currency, base);
       if (r) {
         fxRate = r;
         balanceBase = roundMoney(balance * r.rate);
@@ -3018,14 +3052,14 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
     const alloc = mergeAllocByContainer.get(c.id) || new Map<number, number>();
     const portions: Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number; balance_base: number }> = [];
     for (const p of c.portions) {
-      const sumRow = db
+      const sumRow = await db
         .prepare(
           `SELECT COALESCE(SUM(signed_amount), 0) AS s
            FROM cash_container_transactions
-           WHERE property_id = ? AND container_id = ? AND cash_box_id = ? AND datetime(created_at) <= datetime(?)
+           WHERE property_id = ? AND container_id = ? AND cash_box_id = ? AND created_at <= ?
              AND NOT (tx_type = 'ADJUSTMENT' AND (description LIKE '%migration 021%' ${mergeJeId ? 'OR journal_entry_id = ?' : ''}))`
         )
-        .get(pid, c.id, p.box_id, atSqlite, ...(mergeJeId ? [mergeJeId] : [])) as { s: number };
+        .get(pid, c.id, p.box_id, atIso, ...(mergeJeId ? [mergeJeId] : [])) as { s: number };
       const portionBalance = roundMoney(sumRow.s + (alloc.get(p.box_id) || 0));
       portions.push({
         box_id: p.box_id,
@@ -3084,7 +3118,7 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
       boxMap.set(p.box_id, entry);
     }
   }
-  const currentTotals = computeContainerTotals(enrichContainers(db, pid), base);
+  const currentTotals = computeContainerTotals(await enrichContainers(db, pid), base);
   res.json({
     at: atIso,
     baseCurrency: base,
@@ -3109,11 +3143,11 @@ financeRouter.get('/finance/cash/snapshot', requireAuth, requirePermission('cash
 // box. amounts are the payments' base-currency accounting amounts.
 // fb_credit_payments / staff_buffet_payments have no pending status
 // (they are settled on payment), so they are not part of pending.
-financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const rows = db
+  const base = await getBaseCurrency(db, pid);
+  const rows = await db
     .prepare(
       `SELECT COALESCE(p.cash_box_id, cc.primary_box_id) AS box_id,
               COUNT(*) AS cnt, COALESCE(SUM(p.amount), 0) AS total
@@ -3123,9 +3157,9 @@ financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermissio
        GROUP BY box_id ORDER BY total DESC`
     )
     .all(pid) as Array<{ box_id: number | null; cnt: number; total: number }>;
-  const byBox = rows.map((r) => {
+  const byBox = await Promise.all(rows.map(async (r) => {
     const box = r.box_id
-      ? (db.prepare('SELECT code, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(r.box_id, pid) as
+      ? (await db.prepare('SELECT code, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(r.box_id, pid) as
           | { code: string; name_ar: string }
           | undefined)
       : undefined;
@@ -3136,7 +3170,7 @@ financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermissio
       pending: roundMoney(r.total),
       count: r.cnt
     };
-  });
+  }));
   res.json({
     baseCurrency: base,
     total_pending: roundMoney(byBox.reduce((s, b) => s + b.pending, 0)),
@@ -3146,11 +3180,11 @@ financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermissio
   });
 });
 
-financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const container = getContainerOrThrow(db, pid, Number(req.params.id));
-  const transactions = db
+  const container = await getContainerOrThrow(db, pid, Number(req.params.id));
+  const transactions = await db
     .prepare(
       `SELECT cct.*, cc.name_ar AS container_name_ar, cc.code AS container_code,
               cc2.name_ar AS counter_name_ar, cb.name_ar AS box_name_ar, u.full_name AS user_name
@@ -3166,8 +3200,8 @@ financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermi
 });
 
 // ===== CASH CONTAINERS — CREATE / EDIT / LINK =====
-financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const b = (req.body || {}) as Record<string, unknown>;
     const nameAr = String(b.nameAr || b.name_ar || '').trim();
@@ -3181,7 +3215,7 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
     if (provider && !/^[A-Z0-9_]+$/.test(provider)) {
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
-    const currency = String(b.currency || getBaseCurrency(db, pid)).trim().toUpperCase();
+    const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
     const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
     const rawBoxIds: unknown[] = Array.isArray(b.boxIds) ? b.boxIds : Array.isArray(b.box_ids) ? (b.box_ids as unknown[]) : [];
@@ -3189,43 +3223,43 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
     if (boxIds.length === 0) {
       throw new AccountingError('VALIDATION_ERROR', 'اختر الخزنة التي تنتمي إليها الحاوية (خزنة واحدة على الأقل)');
     }
-    const boxes = boxIds.map((id) => {
-      const box = db.prepare('SELECT id, code, name_ar, currency FROM cash_boxes WHERE id = ? AND property_id = ?').get(id, pid) as
+    const boxes = await Promise.all(boxIds.map(async (id) => {
+      const box = await db.prepare('SELECT id, code, name_ar, currency FROM cash_boxes WHERE id = ? AND property_id = ?').get(id, pid) as
         | { id: number; code: string; name_ar: string; currency: string }
         | undefined;
       if (!box) throw new AccountingError('NOT_FOUND', `الخزينة رقم ${id} غير موجودة`, 404);
       return box;
-    });
-    const code = String(b.code || '').trim().toUpperCase() || nextContainerCode(db, pid);
-    const dup = db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND code = ?').get(pid, code);
+    }));
+    const code = String(b.code || '').trim().toUpperCase() || await nextContainerCode(db, pid);
+    const dup = await db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND code = ?').get(pid, code);
     if (dup) throw new AccountingError('DUPLICATE_CODE', `كود الحاوية ${code} مستخدم من قبل`, 409);
 
-    const accountId = resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
+    const accountId = await resolveCashBoxGlAccount(db, pid, b, nameAr, nameEn);
     // Primary box: the first linked box, unless it already mirrors
     // another container (one box mirrors at most one container).
     let primaryBoxId: number | null = null;
     for (const box of boxes) {
-      const taken = db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND primary_box_id = ?').get(pid, box.id);
+      const taken = await db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND primary_box_id = ?').get(pid, box.id);
       if (!taken) { primaryBoxId = box.id; break; }
     }
     const isShared = boxIds.length > 1 || Boolean(b.isShared ?? b.is_shared);
-    const ins = db.prepare(
+    const ins = await db.prepare(
       `INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-    ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared ? 1 : 0);
+    ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared);
     const containerId = Number(ins.lastInsertRowid);
     for (const box of boxes) {
       // Migration 023: the opening money physically sits in the
       // first linked box — that link carries the opening portion,
       // the other links start at 0.
-      db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, ?)')
+      await db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
         .run(pid, box.id, containerId, box.id === boxes[0].id ? opening : 0);
     }
 
     let journalEntryId: number | null = null;
     if (opening > 0) {
-      const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
-      const je = postJournalEntry(db, {
+      const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
+      const je = await postJournalEntry(db, {
         propertyId: pid,
         entryDate: formatDateISO(),
         sourceModule: 'CASH_CONTAINER',
@@ -3238,22 +3272,22 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
         ]
       });
       journalEntryId = je.id;
-      db.prepare(
+      await db.prepare(
         `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description, journal_entry_id, created_by)
          VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, ?, ?, ?)`
       ).run(pid, containerId, boxes[0].id, opening, opening, opening, currency, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
       // The money physically sits in the first linked box: keep the
       // legacy box total in sync with the container total.
-      const firstBox = db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(boxes[0].id) as { current_balance: number };
+      const firstBox = await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(boxes[0].id) as { current_balance: number };
       const newBoxBal = roundMoney(firstBox.current_balance + opening);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBoxBal, boxes[0].id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBoxBal, boxes[0].id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
          VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
       ).run(pid, boxes[0].id, opening, opening, newBoxBal, `رصيد افتتاحي حاوية ${nameAr}`, je.id, req.user!.id);
     }
 
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3264,32 +3298,32 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
       messageAr: `تم إنشاء حاوية ${nameAr} (${code}) — ${CONTAINER_KIND_AR[kind] || kind} ${currency} — في ${boxes.map((x) => x.name_ar).join('، ')}${isShared ? ' (مشتركة — تُحسب مرة واحدة في الإجمالي)' : ''} برصيد افتتاحي ${opening} ${currency}`,
       after: { code, nameAr, kind, provider, currency, opening, boxIds, isShared, accountId, journalEntryId }
     });
-    const created = enrichContainers(db, pid).find((x) => x.id === containerId);
+    const created = (await enrichContainers(db, pid)).find((x) => x.id === containerId);
     return { statusCode: 201, body: { container: created, journalEntryId } };
   });
 });
 
-financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
   const b = (req.body || {}) as Record<string, unknown>;
-  const out = withTransaction(db, () => {
-    const c = getContainerOrThrow(db, pid, containerId);
+  const out = await withTransaction(async () => {
+    const c = await getContainerOrThrow(db, pid, containerId);
     const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : c.name_ar;
     const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : c.name_en;
     if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي مطلوب');
     const accountRef = b.accountRef !== undefined || b.account_ref !== undefined ? String(b.accountRef ?? b.account_ref ?? '') : c.account_ref;
-    const isActive = b.isActive !== undefined || b.is_active !== undefined ? (b.isActive ?? b.is_active ? 1 : 0) : c.is_active;
-    if (isActive === 0 && c.is_active === 1) {
-      const bal = containerLiveBalance(db, pid, c);
+    const isActive = b.isActive !== undefined || b.is_active !== undefined ? (b.isActive ?? b.is_active ? true : false) : c.is_active;
+    if (!isActive && Boolean(c.is_active)) {
+      const bal = await containerLiveBalance(db, pid, c);
       if (roundMoney(bal) !== 0) {
         throw new AccountingError('NON_ZERO_BALANCE', `لا يمكن إيقاف ${c.name_ar} — رصيدها غير صفر (${bal} ${c.currency})، حوّل الرصيد أولًا`, 409);
       }
     }
-    db.prepare('UPDATE cash_containers SET name_ar = ?, name_en = ?, account_ref = ?, is_active = ? WHERE id = ? AND property_id = ?')
+    await db.prepare('UPDATE cash_containers SET name_ar = ?, name_en = ?, account_ref = ?, is_active = ? WHERE id = ? AND property_id = ?')
       .run(nameAr, nameEn, accountRef, isActive, containerId, pid);
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3297,32 +3331,32 @@ financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash
       entityType: 'CASH_CONTAINER',
       entityId: containerId,
       entityLabel: c.code,
-      messageAr: `تم تعديل حاوية ${nameAr} (${c.code})${isActive === 0 ? ' — تم إيقافها' : ''}`,
+      messageAr: `تم تعديل حاوية ${nameAr} (${c.code})${!isActive ? ' — تم إيقافها' : ''}`,
       before: { name_ar: c.name_ar, is_active: c.is_active },
       after: { nameAr, isActive }
     });
-    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    const updated = (await enrichContainers(db, pid)).find((x) => x.id === containerId);
     return { container: updated };
   });
   res.json(out);
 });
 
-financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
   const { boxId } = (req.body || {}) as { boxId?: number };
-  const out = withTransaction(db, () => {
-    const c = getContainerOrThrow(db, pid, containerId);
-    const box = db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
+  const out = await withTransaction(async () => {
+    const c = await getContainerOrThrow(db, pid, containerId);
+    const box = await db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
       | { id: number; name_ar: string }
       | undefined;
     if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
-    db.prepare('INSERT OR IGNORE INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0)').run(pid, box.id, containerId);
-    const links = db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
-    const isShared = links.cnt > 1 ? 1 : c.is_shared;
-    db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(isShared, containerId);
-    writeArabicAuditLog(db, {
+    await db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0) ON CONFLICT DO NOTHING').run(pid, box.id, containerId);
+    const links = await db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
+    const isShared = links.cnt > 1 ? true : Boolean(c.is_shared);
+    await db.prepare('UPDATE cash_containers SET is_shared = ? WHERE id = ?').run(isShared, containerId);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3333,20 +3367,20 @@ financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('
       messageAr: `تم ربط حاوية ${c.name_ar} (${c.code}) بخزنة ${box.name_ar}${isShared ? ' — الحاوية الآن مشتركة وتُحسب مرة واحدة في الإجمالي' : ''}`,
       after: { boxId: box.id, isShared }
     });
-    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    const updated = (await enrichContainers(db, pid)).find((x) => x.id === containerId);
     return { container: updated };
   });
   res.json(out);
 });
 
-financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
   const { boxId } = (req.body || {}) as { boxId?: number };
-  const out = withTransaction(db, () => {
-    const c = getContainerOrThrow(db, pid, containerId);
-    const links = db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
+  const out = await withTransaction(async () => {
+    const c = await getContainerOrThrow(db, pid, containerId);
+    const links = await db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?').get(pid, containerId) as { cnt: number };
     if (links.cnt <= 1) {
       throw new AccountingError('VALIDATION_ERROR', 'لا يمكن فك ربط آخر خزنة عن الحاوية — الحاوية يجب أن تنتمي لخزنة واحدة على الأقل', 409);
     }
@@ -3357,16 +3391,16 @@ financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission
     // this container would make that money vanish from the totals —
     // move the portion out first (transfer / withdraw from that
     // box's portion).
-    const portion = getPortionBalance(db, pid, containerId, Number(boxId));
+    const portion = await getPortionBalance(db, pid, containerId, Number(boxId));
     if (portion !== 0) {
       throw new AccountingError('NON_ZERO_PORTION', `لا يمكن فك ربط هذه الخزنة عن الحاوية — ما زال فيها ${portion} ${c.currency} من رصيد الحاوية، انقل الرصيد أولًا`, 409);
     }
-    const box = db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
+    const box = await db.prepare('SELECT id, name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(boxId), pid) as
       | { id: number; name_ar: string }
       | undefined;
     if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
-    db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND cash_box_id = ? AND container_id = ?').run(pid, box.id, containerId);
-    writeArabicAuditLog(db, {
+    await db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND cash_box_id = ? AND container_id = ?').run(pid, box.id, containerId);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3377,7 +3411,7 @@ financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission
       messageAr: `تم فك ربط حاوية ${c.name_ar} (${c.code}) عن خزنة ${box.name_ar}`,
       after: { boxId: box.id }
     });
-    const updated = enrichContainers(db, pid).find((x) => x.id === containerId);
+    const updated = (await enrichContainers(db, pid)).find((x) => x.id === containerId);
     return { container: updated };
   });
   res.json(out);
@@ -3398,16 +3432,16 @@ function cashBoxIdFromBody(b: Record<string, unknown>): number | null {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
-financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
-    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, notes } = (req.body || {}) as { amount?: number; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون أكبر من صفر');
-    const capitalId = getAccountIdByRole(db, pid, 'CAPITAL');
-    const je = postJournalEntry(db, {
+    const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_CONTAINER',
@@ -3419,7 +3453,7 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
         { accountId: capitalId, debit: 0, credit: amt, description: 'إيداع من المالك — رأس المال' }
       ]
     });
-    const after = applyContainerDelta(db, pid, c, amt, {
+    const after = await applyContainerDelta(db, pid, c, amt, {
       txType: 'DEPOSIT',
       boxTxType: 'DEPOSIT',
       description: `إيداع من المالك${notes ? ` — ${notes}` : ''}`,
@@ -3427,7 +3461,7 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       boxId,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3438,28 +3472,28 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       messageAr: `تم إيداع ${amt} ${c.currency} في حاوية ${c.name_ar} — الرصيد الآن ${after} ${c.currency}`,
       after: { amount: amt, balanceAfter: after, journalEntryId: je.id }
     });
-    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
-    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
+    const portionBoxId = await resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? await getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
-financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
-    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: number; counterAccountId?: number; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر');
     if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
-    const counter = db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
+    const counter = await db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
       | { id: number; code: string; name_ar: string; is_postable: number; is_active: number }
       | undefined;
     if (!counter || !counter.is_postable || !counter.is_active) {
       throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل غير موجود أو غير قابل للترحيل', 404);
     }
     if (counter.id === c.account_id) throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل لا يمكن أن يكون حساب الحاوية نفسه');
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_CONTAINER',
@@ -3471,7 +3505,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
         { accountId: c.account_id, debit: 0, credit: amt, description: `سحب من حاوية ${c.name_ar}` }
       ]
     });
-    const after = applyContainerDelta(db, pid, c, -amt, {
+    const after = await applyContainerDelta(db, pid, c, -amt, {
       txType: 'WITHDRAWAL',
       boxTxType: 'WITHDRAWAL',
       description: `سحب إلى ${counter.name_ar}${notes ? ` — ${notes}` : ''}`,
@@ -3479,7 +3513,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       boxId,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3490,16 +3524,16 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       messageAr: `تم سحب ${amt} ${c.currency} من حاوية ${c.name_ar} إلى ${counter.name_ar} — الرصيد الآن ${after} ${c.currency}`,
       after: { amount: amt, counterAccountId: counter.id, balanceAfter: after, journalEntryId: je.id }
     });
-    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
-    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
+    const portionBoxId = await resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? await getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
 // ===== PROFIT WITHDRAWAL (سحب أرباح) =====
-financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
-    const c = getContainerOrThrow(db, pid, Number(req.params.id));
+    const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, recipient, reason } = (req.body || {}) as { amount?: number; recipient?: string; reason?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
     const amt = roundMoney(Number(amount || 0));
@@ -3513,7 +3547,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
     // bypass every control of the profit-distribution scheme. Match
     // is by name (Arabic or English, case-insensitive); the 3201 path
     // stays open only for a non-partner owner.
-    const partnerMatch = db
+    const partnerMatch = await db
       .prepare(
         `SELECT id, name_ar FROM partners
          WHERE property_id = ? AND (LOWER(TRIM(name_ar)) = LOWER(TRIM(?)) OR (name_en <> '' AND LOWER(TRIM(name_en)) = LOWER(TRIM(?)))) LIMIT 1`
@@ -3526,8 +3560,8 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
         409
       );
     }
-    const drawingsId = getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
-    const je = postJournalEntry(db, {
+    const drawingsId = await getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_CONTAINER',
@@ -3539,7 +3573,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
         { accountId: c.account_id, debit: 0, credit: amt, description: `سحب أرباح من حاوية ${c.name_ar}` }
       ]
     });
-    const after = applyContainerDelta(db, pid, c, -amt, {
+    const after = await applyContainerDelta(db, pid, c, -amt, {
       txType: 'PROFIT_WITHDRAWAL',
       boxTxType: 'WITHDRAWAL',
       description: `سحب أرباح للمالك ${who} — ${why}`,
@@ -3547,7 +3581,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       boxId,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3559,8 +3593,8 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       reason: why,
       after: { amount: amt, recipient: who, balanceAfter: after, journalEntryId: je.id }
     });
-    const portionBoxId = resolvePortionBoxId(db, pid, c, boxId);
-    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? getPortionBalance(db, pid, c.id, portionBoxId) : null } };
+    const portionBoxId = await resolvePortionBoxId(db, pid, c, boxId);
+    return { body: { ok: true, balance: after, journalEntryId: je.id, boxId: portionBoxId, portionBalance: portionBoxId ? await getPortionBalance(db, pid, c.id, portionBoxId) : null } };
   });
 });
 
@@ -3572,8 +3606,8 @@ type TransferCover = { needed: number; legs: TransferCoverLeg[] };
 
 type CashBoxRowLite = { id: number; code: string; name_ar: string; currency: string; current_balance: number };
 
-function getCashBoxRowOrThrow(db: DatabaseSync, propertyId: number, boxId: number): CashBoxRowLite {
-  const box = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
+async function getCashBoxRowOrThrow(db: Db, propertyId: number, boxId: number): Promise<CashBoxRowLite> {
+  const box = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
     | CashBoxRowLite
     | undefined;
   if (!box) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
@@ -3587,21 +3621,21 @@ function getCashBoxRowOrThrow(db: DatabaseSync, propertyId: number, boxId: numbe
  * in other boxes, CB-MAIN first, then by box id. Every leg is at most
  * the portion available in that box, so no leg ever overdraws.
  */
-function planContainerCover(
-  db: DatabaseSync,
+async function planContainerCover(
+  db: Db,
   propertyId: number,
   from: ContainerRow,
   sourceBoxId: number,
   amount: number
-): {
+): Promise<{
   sourcePortion: number;
   sourceTaken: number;
   needed: number;
   legs: TransferCoverLeg[];
   totalAvailable: number;
   fullyCovered: boolean;
-} {
-  const portions = getContainerPortions(db, propertyId, from.id);
+}> {
+  const portions = await getContainerPortions(db, propertyId, from.id);
   const sourcePortion = roundMoney(portions.find((p) => p.box_id === sourceBoxId)?.balance ?? 0);
   const totalAvailable = roundMoney(portions.reduce((s, p) => s + p.balance, 0));
   const sourceTaken = Math.min(sourcePortion, amount);
@@ -3645,42 +3679,42 @@ function planContainerCover(
  * post-transfer portions, so its totals match what the page will
  * show after the transfer executes.
  */
-function valueBoxTotalsFromPortions(
-  db: DatabaseSync,
+async function valueBoxTotalsFromPortions(
+  db: Db,
   propertyId: number,
   portions: Array<{ box_id: number; balance: number; currency: string }>
-): Array<{ boxId: number; boxCode: string; total: number }> {
-  const base = getBaseCurrency(db, propertyId);
-  const boxes = db
+): Promise<Array<{ boxId: number; boxCode: string; total: number }>> {
+  const base = await getBaseCurrency(db, propertyId);
+  const boxes = await db
     .prepare('SELECT id, code FROM cash_boxes WHERE property_id = ? ORDER BY id ASC')
     .all(propertyId) as Array<{ id: number; code: string }>;
-  return boxes.map((b) => {
+  return await Promise.all(boxes.map(async (b) => {
     let total = 0;
     for (const p of portions) {
       if (p.box_id !== b.id || p.balance === 0) continue;
       const cur = String(p.currency || base).toUpperCase();
       if (cur === base.toUpperCase()) total = roundMoney(total + p.balance);
       else {
-        const stored = getStoredRate(db, propertyId, cur, base);
+        const stored = await getStoredRate(db, propertyId, cur, base);
         if (stored) total = roundMoney(total + roundMoney(p.balance * stored.rate));
       }
     }
     return { boxId: b.id, boxCode: b.code, total: roundMoney(total) };
-  });
+  }));
 }
 
-function computeBoxTotalsBase(
-  db: DatabaseSync,
+async function computeBoxTotalsBase(
+  db: Db,
   propertyId: number
-): Array<{ boxId: number; boxCode: string; total: number }> {
-  const portions = db
+): Promise<Array<{ boxId: number; boxCode: string; total: number }>> {
+  const portions = await db
     .prepare(
       `SELECT cbc.cash_box_id AS box_id, COALESCE(cbc.balance, 0) AS balance, cc.currency AS currency
        FROM cash_box_containers cbc JOIN cash_containers cc ON cc.id = cbc.container_id
        WHERE cbc.property_id = ?`
     )
     .all(propertyId) as Array<{ box_id: number; balance: number; currency: string }>;
-  return valueBoxTotalsFromPortions(db, propertyId, portions);
+  return await valueBoxTotalsFromPortions(db, propertyId, portions);
 }
 
 /**
@@ -3690,19 +3724,19 @@ function computeBoxTotalsBase(
  * rate needs payments.fx_override and must sit within 0.2×–5× of
  * the last known rate (when one exists).
  */
-function resolvePreviewFx(
-  db: DatabaseSync,
+async function resolvePreviewFx(
+  db: Db,
   propertyId: number,
   fromCurrency: string,
   toCurrency: string,
   manualRate: number | null,
   canOverrideFx: boolean
-): { rate: number | null; source: 'stored' | 'manual' | 'same-currency'; fetchedAt: string | null; issues: TransferPreviewIssue[] } {
+): Promise<{ rate: number | null; source: 'stored' | 'manual' | 'same-currency'; fetchedAt: string | null; issues: TransferPreviewIssue[] }> {
   const fromU = String(fromCurrency || '').toUpperCase();
   const toU = String(toCurrency || '').toUpperCase();
   if (fromU === toU) return { rate: 1, source: 'same-currency', fetchedAt: null, issues: [] };
   const issues: TransferPreviewIssue[] = [];
-  const stored = getStoredRate(db, propertyId, fromU, toU);
+  const stored = await getStoredRate(db, propertyId, fromU, toU);
   if (manualRate !== null) {
     if (!canOverrideFx) {
       issues.push({ code: 'FX_OVERRIDE_FORBIDDEN', message: 'ليس لديك صلاحية تعديل سعر الصرف يدويًا' });
@@ -3737,18 +3771,18 @@ function resolvePreviewFx(
  * destination is base currency, otherwise the source amount at the
  * latest stored from→base rate (null when no such rate is known).
  */
-function transferBaseAmount(
-  db: DatabaseSync,
+async function transferBaseAmount(
+  db: Db,
   propertyId: number,
   fromCurrency: string,
   toCurrency: string,
   amount: number,
   converted: number | null
-): number | null {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<number | null> {
+  const base = await getBaseCurrency(db, propertyId);
   if (String(fromCurrency).toUpperCase() === base.toUpperCase()) return amount;
   if (String(toCurrency).toUpperCase() === base.toUpperCase()) return converted;
-  const fromBase = getStoredRate(db, propertyId, fromCurrency, base);
+  const fromBase = await getStoredRate(db, propertyId, fromCurrency, base);
   return fromBase ? roundMoney(amount * fromBase.rate) : null;
 }
 
@@ -3760,7 +3794,7 @@ function transferBaseAmount(
 // false while any error issue exists. Balances "after" reflect the
 // plan only when the transfer could execute; otherwise they equal
 // the balances "before".
-financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePermission('cash.view'), (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const body = (req.body || {}) as Record<string, unknown>;
@@ -3772,20 +3806,20 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
     issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر' });
   }
 
-  const from = getContainerOrThrow(db, pid, Number(body.fromContainerId));
-  const to = getContainerOrThrow(db, pid, Number(body.toContainerId));
+  const from = await getContainerOrThrow(db, pid, Number(body.fromContainerId));
+  const to = await getContainerOrThrow(db, pid, Number(body.toContainerId));
   const optBox = (v: unknown): number | null => {
     const n = Number(v);
     return v !== undefined && v !== null && v !== '' && Number.isFinite(n) && n > 0 ? n : null;
   };
-  const fromBoxId = optBox(body.fromCashBoxId ?? body.from_cash_box_id) ?? resolvePortionBoxId(db, pid, from, null);
-  const toBoxId = optBox(body.toCashBoxId ?? body.to_cash_box_id) ?? resolvePortionBoxId(db, pid, to, null);
+  const fromBoxId = optBox(body.fromCashBoxId ?? body.from_cash_box_id) ?? await resolvePortionBoxId(db, pid, from, null);
+  const toBoxId = optBox(body.toCashBoxId ?? body.to_cash_box_id) ?? await resolvePortionBoxId(db, pid, to, null);
   if (!fromBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${from.name_ar} غير مرتبطة بأي خزنة`, 404);
   if (!toBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${to.name_ar} غير مرتبطة بأي خزنة`, 404);
-  const fromBox = getCashBoxRowOrThrow(db, pid, fromBoxId);
-  const toBox = getCashBoxRowOrThrow(db, pid, toBoxId);
-  const fromPortion = getPortionBalance(db, pid, from.id, fromBoxId);
-  const toPortion = getPortionBalance(db, pid, to.id, toBoxId);
+  const fromBox = await getCashBoxRowOrThrow(db, pid, fromBoxId);
+  const toBox = await getCashBoxRowOrThrow(db, pid, toBoxId);
+  const fromPortion = await getPortionBalance(db, pid, from.id, fromBoxId);
+  const toPortion = await getPortionBalance(db, pid, to.id, toBoxId);
 
   if (from.id === to.id && fromBoxId === toBoxId) {
     issues.push({
@@ -3797,7 +3831,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const manualRate =
     body.fxRate !== undefined && body.fxRate !== null && body.fxRate !== '' ? Number(body.fxRate) : null;
   const canOverrideFx = req.user!.permissions.includes('payments.fx_override');
-  const fx = resolvePreviewFx(db, pid, from.currency, to.currency, manualRate, canOverrideFx);
+  const fx = await resolvePreviewFx(db, pid, from.currency, to.currency, manualRate, canOverrideFx);
   issues.push(...fx.issues);
   const converted = fx.rate !== null && amt > 0 ? roundMoney(amt * fx.rate) : null;
 
@@ -3808,7 +3842,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
     if (fromPortion >= amt) {
       sourceTaken = amt;
     } else if (autoCover) {
-      const plan = planContainerCover(db, pid, from, fromBoxId, amt);
+      const plan = await planContainerCover(db, pid, from, fromBoxId, amt);
       if (plan.fullyCovered) {
         cover = { needed: plan.needed, legs: plan.legs };
         sourceTaken = plan.sourceTaken;
@@ -3833,11 +3867,11 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   // rate) the transfer cannot execute either.
   let baseAmount: number | null = null;
   if (amt > 0 && converted !== null) {
-    baseAmount = transferBaseAmount(db, pid, from.currency, to.currency, amt, converted);
+    baseAmount = await transferBaseAmount(db, pid, from.currency, to.currency, amt, converted);
     if (baseAmount === null) {
       issues.push({
         code: 'FX_RATE_UNKNOWN',
-        message: `لا يوجد سعر صرف معروف من ${from.currency} إلى ${getBaseCurrency(db, pid)} لحساب إجمالي الخزن`
+        message: `لا يوجد سعر صرف معروف من ${from.currency} إلى ${await getBaseCurrency(db, pid)} لحساب إجمالي الخزن`
       });
     }
   }
@@ -3848,7 +3882,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const fromBalanceAfter = roundMoney(fromPortion - (willMove ? sourceTaken : 0));
   const toBalanceAfter = roundMoney(toPortion + (willMove && converted !== null ? converted : 0));
 
-  const boxTotalsBefore = computeBoxTotalsBase(db, pid);
+  const boxTotalsBefore = await computeBoxTotalsBase(db, pid);
   let boxTotalsAfter: Array<{ boxCode: string; total: number }> = boxTotalsBefore.map((t) => ({
     boxCode: t.boxCode,
     total: t.total
@@ -3865,7 +3899,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
     // the source legs at the transfer rate, so a manual rate of 60
     // against a stored 50 claimed the grand total would not move
     // while the page total actually moved by +1,000.)
-    const portionRows = db
+    const portionRows = await db
       .prepare(
         `SELECT cbc.cash_box_id AS box_id, cbc.container_id AS container_id, COALESCE(cbc.balance, 0) AS balance, cc.currency AS currency
          FROM cash_box_containers cbc JOIN cash_containers cc ON cc.id = cbc.container_id
@@ -3879,14 +3913,14 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
     if (sourceTaken > 0) applyDelta(fromBoxId, from.id, -sourceTaken);
     if (cover) for (const leg of cover.legs) applyDelta(leg.boxId, from.id, -leg.amount);
     applyDelta(toBoxId, to.id, converted);
-    boxTotalsAfter = valueBoxTotalsFromPortions(db, pid, portionRows).map((t) => ({ boxCode: t.boxCode, total: t.total }));
+    boxTotalsAfter = (await valueBoxTotalsFromPortions(db, pid, portionRows)).map((t) => ({ boxCode: t.boxCode, total: t.total }));
     const sumBefore = roundMoney(boxTotalsBefore.reduce((s, t) => s + t.total, 0));
     const sumAfter = roundMoney(boxTotalsAfter.reduce((s, t) => s + t.total, 0));
     grandTotalUnchanged = sumBefore === sumAfter;
     if (fx.source === 'manual' && !grandTotalUnchanged) {
-      const storedPair = getStoredRate(db, pid, from.currency, to.currency);
+      const storedPair = await getStoredRate(db, pid, from.currency, to.currency);
       if (storedPair && storedPair.rate !== fx.rate) {
-        const base = getBaseCurrency(db, pid);
+        const base = await getBaseCurrency(db, pid);
         const delta = roundMoney(sumAfter - sumBefore);
         warnings.push({
           code: 'MANUAL_RATE_TOTAL_SHIFT',
@@ -3935,8 +3969,8 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
 });
 
 // ===== CONTAINER → CONTAINER TRANSFER =====
-financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const { fromContainerId, toContainerId, amount, notes, fxRate } = (req.body || {}) as {
       fromContainerId?: number; toContainerId?: number; amount?: number; notes?: string; fxRate?: number;
@@ -3957,13 +3991,13 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     if (amt <= 0) {
       throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
     }
-    const from = getContainerOrThrow(db, pid, Number(fromContainerId));
-    const to = getContainerOrThrow(db, pid, Number(toContainerId));
+    const from = await getContainerOrThrow(db, pid, Number(fromContainerId));
+    const to = await getContainerOrThrow(db, pid, Number(toContainerId));
     // The portion boxes resolve like any other container movement:
     // explicit box wins, else the container's primary box, else its
     // first linked box.
-    const fromBoxId = fromBoxIdExplicit ?? resolvePortionBoxId(db, pid, from, null);
-    const toBoxId = toBoxIdExplicit ?? resolvePortionBoxId(db, pid, to, null);
+    const fromBoxId = fromBoxIdExplicit ?? await resolvePortionBoxId(db, pid, from, null);
+    const toBoxId = toBoxIdExplicit ?? await resolvePortionBoxId(db, pid, to, null);
     if (!fromBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${from.name_ar} غير مرتبطة بأي خزنة`, 404);
     if (!toBoxId) throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${to.name_ar} غير مرتبطة بأي خزنة`, 404);
     // Same container is only a no-op when it is also the same box:
@@ -3972,15 +4006,15 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     if (from.id === to.id && fromBoxId === toBoxId) {
       throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
     }
-    const fromBox = getCashBoxRowOrThrow(db, pid, fromBoxId);
-    const toBox = getCashBoxRowOrThrow(db, pid, toBoxId);
+    const fromBox = await getCashBoxRowOrThrow(db, pid, fromBoxId);
+    const toBox = await getCashBoxRowOrThrow(db, pid, toBoxId);
 
     // Sufficiency is against the source PORTION, not the container
     // total — money sitting in another box's portion is not in this
     // drawer. With autoCover the shortfall is taken from the same
     // container's portions in other boxes (CB-MAIN first); without
     // it the transfer is refused 409 and nothing changes.
-    const fromPortion = getPortionBalance(db, pid, from.id, fromBoxId);
+    const fromPortion = await getPortionBalance(db, pid, from.id, fromBoxId);
     let cover: TransferCover | null = null;
     let sourceTaken = amt;
     if (fromPortion < amt) {
@@ -3991,7 +4025,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
           409
         );
       }
-      const plan = planContainerCover(db, pid, from, fromBoxId, amt);
+      const plan = await planContainerCover(db, pid, from, fromBoxId, amt);
       if (!plan.fullyCovered) {
         throw new AccountingError(
           'INSUFFICIENT_CASH',
@@ -4014,7 +4048,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       if (manual !== null && !req.user!.permissions.includes('payments.fx_override')) {
         throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
       }
-      fx = resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
+      fx = await resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
       converted = roundMoney(amt * fx.rate);
     }
     // The journal is posted in the base currency when the transfer
@@ -4022,14 +4056,14 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     // transfers post the raw amount (same precedent as box transfers).
     // The FX rate and both currency amounts are stored on the
     // container transactions either way.
-    const base = getBaseCurrency(db, pid);
+    const base = await getBaseCurrency(db, pid);
     let baseAmount: number;
     if (from.currency.toUpperCase() === base.toUpperCase()) {
       baseAmount = amt; // the source amount already is base currency
     } else if (to.currency.toUpperCase() === base.toUpperCase()) {
       baseAmount = converted; // converted into base by the transfer rate
     } else {
-      const fromBase = getStoredRate(db, pid, from.currency, base);
+      const fromBase = await getStoredRate(db, pid, from.currency, base);
       if (!fromBase) throw new AccountingError('FX_RATE_UNKNOWN', `لا يوجد سعر صرف معروف من ${from.currency} إلى ${base} لترحيل القيد`, 400);
       baseAmount = roundMoney(amt * fromBase.rate);
     }
@@ -4038,7 +4072,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     // portions the source side draws from: total out of the FROM
     // container (across all legs) equals total into the TO container
     // after FX. Every leg shares this journal (same reference).
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_CONTAINER_TRANSFER',
@@ -4060,10 +4094,10 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       ...(sourceTaken > 0 ? [{ boxId: fromBoxId, amount: sourceTaken, coverLeg: false }] : []),
       ...(cover ? cover.legs.map((l) => ({ boxId: l.boxId, amount: l.amount, coverLeg: true })) : [])
     ];
-    let fromAfter = containerLiveBalance(db, pid, from);
+    let fromAfter = await containerLiveBalance(db, pid, from);
     for (const leg of sourceLegs) {
-      const legBox = getCashBoxRowOrThrow(db, pid, leg.boxId);
-      fromAfter = applyContainerDelta(db, pid, from, -leg.amount, {
+      const legBox = await getCashBoxRowOrThrow(db, pid, leg.boxId);
+      fromAfter = await applyContainerDelta(db, pid, from, -leg.amount, {
         txType: 'TRANSFER_OUT',
         boxTxType: 'TRANSFER_OUT',
         description: outDescription + (leg.coverLeg ? ` — تغطية من خزنة ${legBox.name_ar}` : ''),
@@ -4076,7 +4110,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
         userId: req.user!.id
       });
     }
-    const toAfter = applyContainerDelta(db, pid, to, converted, {
+    const toAfter = await applyContainerDelta(db, pid, to, converted, {
       txType: 'TRANSFER_IN',
       boxTxType: 'TRANSFER_IN',
       description: `تحويل من حاوية ${from.name_ar}${fx ? ` — ${amt} ${from.currency} = ${converted} ${to.currency} بسعر ${fx.rate}` : ''}${notes ? ` — ${notes}` : ''}`,
@@ -4089,7 +4123,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       userId: req.user!.id
     });
 
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -4100,10 +4134,10 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       messageAr: `تم تحويل ${amt} ${from.currency} من حاوية ${from.name_ar} إلى حاوية ${to.name_ar}${fx ? ` = ${converted} ${to.currency} (سعر ${fx.rate})` : ''}${cover ? ` — بتغطية ${cover.needed} ${from.currency} من ${cover.legs.map((l) => `${l.boxName} (${l.amount})`).join('، ')}` : ''} — رصيد المصدر الآن ${fromAfter} ${from.currency} ورصيد المستلم ${toAfter} ${to.currency}`,
       after: { fromContainerId: from.id, toContainerId: to.id, amount: amt, converted, fxRate: fx?.rate ?? null, fromBalanceAfter: fromAfter, toBalanceAfter: toAfter, journalEntryId: je.id, cover }
     });
-    const fromPortions = sourceLegs.map((leg) => {
-      const legBox = getCashBoxRowOrThrow(db, pid, leg.boxId);
-      return { boxId: leg.boxId, boxCode: legBox.code, balanceAfter: getPortionBalance(db, pid, from.id, leg.boxId) };
-    });
+    const fromPortions = await Promise.all(sourceLegs.map(async (leg) => {
+      const legBox = await getCashBoxRowOrThrow(db, pid, leg.boxId);
+      return { boxId: leg.boxId, boxCode: legBox.code, balanceAfter: await getPortionBalance(db, pid, from.id, leg.boxId) };
+    }));
     return {
       body: {
         ok: true,
@@ -4117,7 +4151,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
         toBoxId,
         cover,
         fromPortions,
-        toPortion: { boxId: toBoxId, boxCode: toBox.code, balanceAfter: getPortionBalance(db, pid, to.id, toBoxId) }
+        toPortion: { boxId: toBoxId, boxCode: toBox.code, balanceAfter: await getPortionBalance(db, pid, to.id, toBoxId) }
       }
     };
   });

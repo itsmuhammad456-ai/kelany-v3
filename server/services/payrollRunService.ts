@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import {
@@ -23,6 +23,8 @@ import {
   monthEnd,
   monthStart,
   nextHrVoucher,
+  nextMonthStart,
+  nowSql,
   salaryOnDate,
   staffBuffetBalance,
   type HrSettings
@@ -86,14 +88,14 @@ export interface PayrollLineRow {
   excluded: number;
 }
 
-export function getRunOrThrow(db: DatabaseSync, propertyId: number, runId: number): PayrollRunRow {
-  const row = db.prepare('SELECT * FROM payroll_runs WHERE id = ? AND property_id = ?').get(runId, propertyId) as PayrollRunRow | undefined;
+export async function getRunOrThrow(db: Db, propertyId: number, runId: number): Promise<PayrollRunRow> {
+  const row = await db.prepare('SELECT * FROM payroll_runs WHERE id = ? AND property_id = ?').get(runId, propertyId) as PayrollRunRow | undefined;
   if (!row) throw hrError('NOT_FOUND', 'مسير الرواتب غير موجود', 404);
   return row;
 }
 
-export function getRunLines(db: DatabaseSync, propertyId: number, runId: number): PayrollLineRow[] {
-  return db
+export async function getRunLines(db: Db, propertyId: number, runId: number): Promise<PayrollLineRow[]> {
+  return await db
     .prepare(
       `SELECT pe.*, e.full_name, e.employee_code, e.department
        FROM payroll_entries pe JOIN employees e ON e.id = pe.employee_id
@@ -103,22 +105,22 @@ export function getRunLines(db: DatabaseSync, propertyId: number, runId: number)
 }
 
 /** Run totals are always the sum of the INCLUDED lines (excluded lines never post). */
-export function recalcRunTotals(db: DatabaseSync, propertyId: number, runId: number): { grossTotal: number; netTotal: number; employeeCount: number } {
-  const agg = db
+export async function recalcRunTotals(db: Db, propertyId: number, runId: number): Promise<{ grossTotal: number; netTotal: number; employeeCount: number }> {
+  const agg = await db
     .prepare(
       `SELECT COALESCE(SUM(gross_salary), 0) AS g, COALESCE(SUM(net_salary), 0) AS n, COUNT(*) AS c
-       FROM payroll_entries WHERE property_id = ? AND run_id = ? AND (excluded IS NULL OR excluded = 0)`
+       FROM payroll_entries WHERE property_id = ? AND run_id = ? AND (excluded IS NULL OR excluded = false)`
     )
     .get(propertyId, runId) as { g: number; n: number; c: number };
   const totals = { grossTotal: roundMoney(Number(agg.g || 0)), netTotal: roundMoney(Number(agg.n || 0)), employeeCount: Number(agg.c || 0) };
-  db.prepare(
-    `UPDATE payroll_runs SET gross_total = ?, net_total = ?, employee_count = ?, updated_at = datetime('now') WHERE id = ? AND property_id = ?`
-  ).run(totals.grossTotal, totals.netTotal, totals.employeeCount, runId, propertyId);
+  await db.prepare(
+    `UPDATE payroll_runs SET gross_total = ?, net_total = ?, employee_count = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+  ).run(totals.grossTotal, totals.netTotal, totals.employeeCount, nowSql(), runId, propertyId);
   return totals;
 }
 
-function upsertLine(
-  db: DatabaseSync,
+async function upsertLine(
+  db: Db,
   propertyId: number,
   run: PayrollRunRow,
   empId: number,
@@ -140,15 +142,15 @@ function upsertLine(
     payslipNumber: string;
   },
   preparedBy: number
-): void {
+): Promise<void> {
   const deductions = roundMoney(values.lateDeduction + values.absenceDeduction);
-  db.prepare(
+  await db.prepare(
     `INSERT INTO payroll_entries (
        property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
        status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
        absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
        present_days, payslip_number, excluded
-     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false)
      ON CONFLICT(employee_id, period_month) DO UPDATE SET
        run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
        deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
@@ -159,7 +161,7 @@ function upsertLine(
        absence_deduction = excluded.absence_deduction, buffet_deduction = excluded.buffet_deduction,
        advance_installment = excluded.advance_installment, advance_id = excluded.advance_id,
        gross_salary = excluded.gross_salary, present_days = excluded.present_days,
-       payslip_number = excluded.payslip_number, excluded = 0`
+       payslip_number = excluded.payslip_number, excluded = false`
   ).run(
     propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
     preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
@@ -174,26 +176,26 @@ function upsertLine(
  * attendance events + approved leaves, the open advance, the computed
  * staff buffet balance. Recompute overwrites DRAFT lines only.
  */
-export function computeRunLines(
-  db: DatabaseSync,
+export async function computeRunLines(
+  db: Db,
   propertyId: number,
   run: PayrollRunRow,
   settings: HrSettings
-): void {
-  const employees = db
+): Promise<void> {
+  const employees = await db
     .prepare(
-      `SELECT * FROM employees WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY id ASC`
+      `SELECT * FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY id ASC`
     )
     .all(propertyId) as Array<{ id: number }>;
   let seq = 0;
   for (const emp of employees) {
     seq++;
-    const salary = salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
-    const att = computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
-    syncAttendanceLogs(db, propertyId, emp.id, run.period_month, att);
-    const advance = nextInstallmentFor(db, propertyId, emp.id);
+    const salary = await salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
+    const att = await computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
+    await syncAttendanceLogs(db, propertyId, emp.id, run.period_month, att);
+    const advance = await nextInstallmentFor(db, propertyId, emp.id);
     const buffetBalance =
-      settings.buffetSettleDefault === 'payroll' ? staffBuffetBalance(db, propertyId, emp.id).remaining : 0;
+      settings.buffetSettleDefault === 'payroll' ? (await staffBuffetBalance(db, propertyId, emp.id)).remaining : 0;
     const line = computeSalaryLine({
       baseSalary: salary.baseSalary,
       allowances: allowancesTotal(salary.allowancesJson),
@@ -204,7 +206,7 @@ export function computeRunLines(
       buffetBalance,
       settings
     });
-    upsertLine(db, propertyId, run, emp.id, {
+    await upsertLine(db, propertyId, run, emp.id, {
       baseSalary: salary.baseSalary,
       allowances: line.allowances,
       overtimeAmount: line.overtimeAmount,
@@ -222,21 +224,21 @@ export function computeRunLines(
       payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
     }, run.prepared_by);
   }
-  recalcRunTotals(db, propertyId, run.id);
+  await recalcRunTotals(db, propertyId, run.id);
 }
 
-export function createRun(
-  db: DatabaseSync,
+export async function createRun(
+  db: Db,
   propertyId: number,
   periodMonth: string,
   preparedBy: AuthUser,
   notes?: string
-): PayrollRunRow {
+): Promise<PayrollRunRow> {
   if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
   // A closed month never gets a new run (migration 044): reopen it
   // first (manager, reason required, audited).
-  assertMonthOpen(db, propertyId, periodMonth);
-  const existing = db
+  await assertMonthOpen(db, propertyId, periodMonth);
+  const existing = await db
     .prepare(
       `SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? AND status NOT IN ('REVERSED','REJECTED') ORDER BY id DESC LIMIT 1`
     )
@@ -248,7 +250,7 @@ export function createRun(
       409
     );
   }
-  const legacy = db
+  const legacy = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM payroll_entries WHERE property_id = ? AND period_month = ? AND run_id IS NULL`
     )
@@ -262,72 +264,72 @@ export function createRun(
       409
     );
   }
-  const voucher = nextHrVoucher(db, propertyId, 'payroll_runs', 'voucher_number', 'PAY');
-  const settings = getHrSettings(db, propertyId);
-  const res = db
+  const voucher = await nextHrVoucher(db, propertyId, 'payroll_runs', 'voucher_number', 'PAY');
+  const settings = await getHrSettings(db, propertyId);
+  const res = await db
     .prepare(
       `INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, notes, settings_snapshot, prepared_by)
        VALUES (?, ?, ?, 'DRAFT', ?, ?, ?)`
     )
-    .run(propertyId, periodMonth, voucher, String(notes || ''), hrSettingsSnapshot(db, propertyId), preparedBy.id);
-  const run = getRunOrThrow(db, propertyId, Number(res.lastInsertRowid));
+    .run(propertyId, periodMonth, voucher, String(notes || ''), await hrSettingsSnapshot(db, propertyId), preparedBy.id);
+  const run = await getRunOrThrow(db, propertyId, Number(res.lastInsertRowid));
   try {
-    computeRunLines(db, propertyId, run, settings);
+    await computeRunLines(db, propertyId, run, settings);
   } catch (err) {
     // A failed draft must not leave a half-computed run behind.
-    db.prepare('DELETE FROM payroll_entries WHERE run_id = ?').run(run.id);
-    db.prepare('DELETE FROM payroll_runs WHERE id = ?').run(run.id);
+    await db.prepare('DELETE FROM payroll_entries WHERE run_id = ?').run(run.id);
+    await db.prepare('DELETE FROM payroll_runs WHERE id = ?').run(run.id);
     throw err;
   }
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: preparedBy, action: 'PAYROLL_RUN_CREATED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: voucher,
     messageAr: `تم إنشاء مسير رواتب شهر ${periodMonth} (${voucher}) كمسودة`,
     after: { voucherNumber: voucher, periodMonth }
   });
   broadcastEvent(propertyId, 'PAYROLL_RUN_CREATED', { runId: run.id, voucherNumber: voucher });
-  return getRunOrThrow(db, propertyId, run.id);
+  return await getRunOrThrow(db, propertyId, run.id);
 }
 
-export function recomputeRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
-  const run = getRunOrThrow(db, propertyId, runId);
-  assertMonthOpen(db, propertyId, run.period_month);
+export async function recomputeRun(db: Db, propertyId: number, runId: number, actor: AuthUser): Promise<PayrollRunRow> {
+  const run = await getRunOrThrow(db, propertyId, runId);
+  await assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن إعادة حساب مسير ${run.voucher_number} — حالته ${run.status} (إعادة الحساب للمسودة فقط)`, 409);
   }
-  computeRunLines(db, propertyId, run, getHrSettings(db, propertyId));
-  return getRunOrThrow(db, propertyId, runId);
+  await computeRunLines(db, propertyId, run, await getHrSettings(db, propertyId));
+  return await getRunOrThrow(db, propertyId, runId);
 }
 
 /** DRAFT -> PENDING_APPROVAL data for the route to file the approval request. */
-export function prepareSubmit(db: DatabaseSync, propertyId: number, runId: number): { run: PayrollRunRow; netTotal: number } {
-  const run = getRunOrThrow(db, propertyId, runId);
+export async function prepareSubmit(db: Db, propertyId: number, runId: number): Promise<{ run: PayrollRunRow; netTotal: number }> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن إرسال مسير ${run.voucher_number} للاعتماد — حالته ${run.status}`, 409);
   }
-  const totals = recalcRunTotals(db, propertyId, runId);
-  return { run: getRunOrThrow(db, propertyId, runId), netTotal: totals.netTotal };
+  const totals = await recalcRunTotals(db, propertyId, runId);
+  return { run: await getRunOrThrow(db, propertyId, runId), netTotal: totals.netTotal };
 }
 
-export function markRunPendingApproval(db: DatabaseSync, propertyId: number, runId: number, approvalRequestId: number): void {
-  const upd = db
-    .prepare(`UPDATE payroll_runs SET status = 'PENDING_APPROVAL', approval_request_id = ?, updated_at = datetime('now') WHERE id = ? AND property_id = ? AND status = 'DRAFT'`)
-    .run(approvalRequestId, runId, propertyId);
+export async function markRunPendingApproval(db: Db, propertyId: number, runId: number, approvalRequestId: number): Promise<void> {
+  const upd = await db
+    .prepare(`UPDATE payroll_runs SET status = 'PENDING_APPROVAL', approval_request_id = ?, updated_at = ? WHERE id = ? AND property_id = ? AND status = 'DRAFT'`)
+    .run(approvalRequestId, nowSql(), runId, propertyId);
   if (upd.changes !== 1) throw hrError('INVALID_RUN_STATE', 'تغيّرت حالة المسير أثناء الإرسال للاعتماد', 409);
 }
 
 /** Rejection side effect (called from approvalService): back to DRAFT-able REJECTED. */
-export function rejectRun(db: DatabaseSync, propertyId: number, runId: number, reason: string, user: AuthUser): void {
-  const run = getRunOrThrow(db, propertyId, runId);
+export async function rejectRun(db: Db, propertyId: number, runId: number, reason: string, user: AuthUser): Promise<void> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'PENDING_APPROVAL') return;
-  db.prepare(`UPDATE payroll_runs SET status = 'REJECTED', updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
-  logHrArabic(db, {
+  await db.prepare(`UPDATE payroll_runs SET status = 'REJECTED', updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  await logHrArabic(db, {
     propertyId, user, action: 'PAYROLL_RUN_REJECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
     messageAr: `تم رفض مسير رواتب شهر ${run.period_month} (${run.voucher_number}) — السبب: ${reason} — يمكن تصحيحه وإعادة إرساله`,
     reason, after: { status: 'REJECTED' }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId, type: 'PAYROLL_REJECTED', severity: 'error',
     audience: { userId: run.prepared_by },
     titleAr: `تم رفض مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Rejected (${run.voucher_number})`,
@@ -339,12 +341,12 @@ export function rejectRun(db: DatabaseSync, propertyId: number, runId: number, r
 }
 
 /** A REJECTED run goes back to DRAFT for correction (rejection is not terminal). */
-export function reopenRejectedRun(db: DatabaseSync, propertyId: number, runId: number, actor: AuthUser): PayrollRunRow {
-  const run = getRunOrThrow(db, propertyId, runId);
-  assertMonthOpen(db, propertyId, run.period_month);
+export async function reopenRejectedRun(db: Db, propertyId: number, runId: number, actor: AuthUser): Promise<PayrollRunRow> {
+  const run = await getRunOrThrow(db, propertyId, runId);
+  await assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'REJECTED') throw hrError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس مرفوضًا (${run.status})`, 409);
-  db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
-  return getRunOrThrow(db, propertyId, runId);
+  await db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  return await getRunOrThrow(db, propertyId, runId);
 }
 
 /**
@@ -353,15 +355,15 @@ export function reopenRejectedRun(db: DatabaseSync, propertyId: number, runId: n
  * 1207 Σadvance + 1203 Σbuffet — and marks the run APPROVED.
  * Idempotent: an already-APPROVED run returns its existing journal.
  */
-export function executePayrollRunApproval(
-  db: DatabaseSync,
+export async function executePayrollRunApproval(
+  db: Db,
   propertyId: number,
   runId: number,
   approver: AuthUser
-): { journalEntryId: number | null; journalNumber: string | null } {
-  const run = getRunOrThrow(db, propertyId, runId);
+): Promise<{ journalEntryId: number | null; journalNumber: string | null }> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'APPROVED' && run.journal_entry_id) {
-    const je = db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(run.journal_entry_id) as
+    const je = await db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(run.journal_entry_id) as
       | { entry_number: string }
       | undefined;
     return { journalEntryId: run.journal_entry_id, journalNumber: je?.entry_number || null };
@@ -369,7 +371,7 @@ export function executePayrollRunApproval(
   if (run.status !== 'PENDING_APPROVAL') {
     throw new AccountingError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس في حالة انتظار الاعتماد (${run.status})`, 409);
   }
-  const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded);
+  const lines = (await getRunLines(db, propertyId, runId)).filter((l) => !l.excluded);
   const grossTotal = roundMoney(lines.reduce((s, l) => s + Number(l.gross_salary || 0), 0));
   const netTotal = roundMoney(lines.reduce((s, l) => s + Number(l.net_salary || 0), 0));
   const advTotal = roundMoney(lines.reduce((s, l) => s + Number(l.advance_installment || 0), 0));
@@ -388,15 +390,15 @@ export function executePayrollRunApproval(
   if (grossTotal > 0) {
     const creditLines: Array<{ accountId: number; debit: number; credit: number; description: string; partyType?: string; partyId?: number | null }> = [];
     if (netTotal > 0) {
-      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: 0, credit: netTotal, description: `رواتب مستحقة — ${run.voucher_number}` });
+      creditLines.push({ accountId: await getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: 0, credit: netTotal, description: `رواتب مستحقة — ${run.voucher_number}` });
     }
     if (advTotal > 0) {
-      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: 0, credit: advTotal, description: `استرداد سلف من مسير ${run.voucher_number}` });
+      creditLines.push({ accountId: await getAccountIdByRole(db, propertyId, 'STAFF_ADVANCES'), debit: 0, credit: advTotal, description: `استرداد سلف من مسير ${run.voucher_number}` });
     }
     if (bufTotal > 0) {
-      creditLines.push({ accountId: getAccountIdByRole(db, propertyId, 'STAFF_AR'), debit: 0, credit: bufTotal, description: `خصم بوفيه من مسير ${run.voucher_number}` });
+      creditLines.push({ accountId: await getAccountIdByRole(db, propertyId, 'STAFF_AR'), debit: 0, credit: bufTotal, description: `خصم بوفيه من مسير ${run.voucher_number}` });
     }
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'HR_PAYROLL',
@@ -407,30 +409,30 @@ export function executePayrollRunApproval(
       approvedBy: approver.id,
       approvalRequestId: run.approval_request_id,
       lines: [
-        { accountId: getAccountIdByRole(db, propertyId, 'EXP_PAYROLL'), debit: grossTotal, credit: 0, description: `رواتب شهر ${run.period_month}`, costCenterId: getCostCenterIdByCode(db, propertyId, 'CC-ADMIN') },
+        { accountId: await getAccountIdByRole(db, propertyId, 'EXP_PAYROLL'), debit: grossTotal, credit: 0, description: `رواتب شهر ${run.period_month}`, costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ADMIN') },
         ...creditLines
       ]
     });
     journalEntryId = je.id;
     journalNumber = je.entryNumber;
   }
-  const upd = db
+  const upd = await db
     .prepare(
-      `UPDATE payroll_runs SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, gross_total = ?, net_total = ?, updated_at = datetime('now')
+      `UPDATE payroll_runs SET status = 'APPROVED', journal_entry_id = ?, approved_by = ?, gross_total = ?, net_total = ?, updated_at = ?
        WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
     )
-    .run(journalEntryId, approver.id, grossTotal, netTotal, runId, propertyId);
+    .run(journalEntryId, approver.id, grossTotal, netTotal, nowSql(), runId, propertyId);
   if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة المسير أثناء الاعتماد', 409);
-  db.prepare(`UPDATE payroll_entries SET status = 'APPROVED', journal_entry_id = ? WHERE run_id = ? AND (excluded IS NULL OR excluded = 0)`).run(
+  await db.prepare(`UPDATE payroll_entries SET status = 'APPROVED', journal_entry_id = ? WHERE run_id = ? AND (excluded IS NULL OR excluded = false)`).run(
     journalEntryId, runId
   );
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: approver, action: 'PAYROLL_RUN_APPROVED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
     messageAr: `تم اعتماد مسير رواتب شهر ${run.period_month} (${run.voucher_number}): إجمالي ${grossTotal} — صافي مستحق ${netTotal} — سلف ${advTotal} — بوفيه ${bufTotal}${journalNumber ? ` — قيد ${journalNumber}` : ''}`,
     after: { status: 'APPROVED', grossTotal, netTotal, advTotal, bufTotal, journalEntryId }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId, type: 'PAYROLL_APPROVED', severity: 'success',
     audience: { userId: run.prepared_by },
     titleAr: `تم اعتماد مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Approved (${run.voucher_number})`,
@@ -446,25 +448,25 @@ export function executePayrollRunApproval(
 
 // ---------- buffet settlement inside the run ----------
 
-function settleBuffetForLine(
-  db: DatabaseSync,
+async function settleBuffetForLine(
+  db: Db,
   propertyId: number,
   run: PayrollRunRow,
   line: PayrollLineRow,
   actor: AuthUser
-): void {
+): Promise<void> {
   const amount = roundMoney(line.buffet_deduction);
   if (amount <= 0) return;
   const start = monthStart(run.period_month);
   const end = monthEnd(run.period_month);
-  const setRes = db
+  const setRes = await db
     .prepare(
       `INSERT INTO staff_buffet_settlements (property_id, employee_id, period_start, period_end, total_amount, settlement_mode, journal_entry_id, created_by)
        VALUES (?, ?, ?, ?, ?, 'PAYROLL', ?, ?)`
     )
     .run(propertyId, line.employee_id, start, end, amount, run.journal_entry_id, actor.id);
   const settlementId = Number(setRes.lastInsertRowid);
-  const orders = db
+  const orders = await db
     .prepare(
       `SELECT po.id, po.total_amount,
               COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE pos_order_id = po.id), 0) AS paid
@@ -484,23 +486,23 @@ function settleBuffetForLine(
     const orderRemaining = roundMoney(Number(order.total_amount || 0) - Number(order.paid || 0));
     if (orderRemaining <= 0) continue;
     const pay = roundMoney(Math.min(orderRemaining, remaining));
-    insPay.run(propertyId, line.employee_id, pay, settlementId, run.journal_entry_id, order.id, `خصم من مسير الرواتب ${run.voucher_number}`, actor.id);
+    await insPay.run(propertyId, line.employee_id, pay, settlementId, run.journal_entry_id, order.id, `خصم من مسير الرواتب ${run.voucher_number}`, actor.id);
     remaining = roundMoney(remaining - pay);
     if (pay >= orderRemaining - 0.005) {
-      db.prepare(`UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`).run(order.id);
+      await db.prepare(`UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = true, archived_at = ? WHERE id = ?`).run(nowSql(), order.id);
     }
   }
   if (remaining > 0.005) {
     // Safety net: deduction exceeded the sum of open order remainders
     // (rounding) — the lump row keeps staffBalance() exact.
-    insPay.run(propertyId, line.employee_id, remaining, settlementId, run.journal_entry_id, null, `خصم من مسير الرواتب ${run.voucher_number} (متبقٍ)`, actor.id);
+    await insPay.run(propertyId, line.employee_id, remaining, settlementId, run.journal_entry_id, null, `خصم من مسير الرواتب ${run.voucher_number} (متبقٍ)`, actor.id);
   }
 }
 
 // ---------- pay ----------
 
-function findPaymentJournal(db: DatabaseSync, propertyId: number, voucher: string): { id: number; entry_number: string } | undefined {
-  return db
+async function findPaymentJournal(db: Db, propertyId: number, voucher: string): Promise<{ id: number; entry_number: string } | undefined> {
+  return await db
     .prepare(
       `SELECT id, entry_number FROM journal_entries WHERE property_id = ? AND source_module = 'HR_PAYROLL_PAYMENT' AND reference_number = ? ORDER BY id DESC LIMIT 1`
     )
@@ -514,38 +516,38 @@ function findPaymentJournal(db: DatabaseSync, propertyId: number, voucher: strin
  * container refuses the WHOLE run (409, nothing half-paid).
  * Idempotent: an already-PAID run returns its existing payment journal.
  */
-export function payRun(
-  db: DatabaseSync,
+export async function payRun(
+  db: Db,
   propertyId: number,
   runId: number,
   containerId: number,
   actor: AuthUser,
   lineContainers?: Record<number, number>
-): { paymentJournalEntryId: number | null; paymentJournalNumber: string | null; alreadyPaid: boolean } {
-  const run = getRunOrThrow(db, propertyId, runId);
+): Promise<{ paymentJournalEntryId: number | null; paymentJournalNumber: string | null; alreadyPaid: boolean }> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'PAID') {
-    const existing = findPaymentJournal(db, propertyId, run.voucher_number);
+    const existing = await findPaymentJournal(db, propertyId, run.voucher_number);
     return { paymentJournalEntryId: existing?.id ?? null, paymentJournalNumber: existing?.entry_number ?? null, alreadyPaid: true };
   }
   if (run.status !== 'APPROVED') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن صرف مسير ${run.voucher_number} — حالته ${run.status} (الصرف بعد الاعتماد فقط)`, 409);
   }
-  const base = getBaseCurrency(db, propertyId);
-  const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded);
+  const base = await getBaseCurrency(db, propertyId);
+  const lines = (await getRunLines(db, propertyId, runId)).filter((l) => !l.excluded);
   // Group net pay by container (run default, per-line override wins).
-  const byContainer = new Map<number, { container: ReturnType<typeof getContainerOrThrow>; boxId: number; boxName: string; amount: number }>();
-  const adminBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+  const byContainer = new Map<number, { container: Awaited<ReturnType<typeof getContainerOrThrow>>; boxId: number; boxName: string; amount: number }>();
+  const adminBoxId = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
   for (const line of lines) {
     const net = roundMoney(Number(line.net_salary || 0));
     if (net <= 0) continue;
     const cid = lineContainers?.[line.id] ?? line.paid_container_id ?? Number(containerId);
     let group = byContainer.get(cid);
     if (!group) {
-      const container = getContainerOrThrow(db, propertyId, cid);
-      assertBaseCurrencyContainer(db, propertyId, container);
-      const boxId = resolvePortionBoxId(db, propertyId, container, adminBoxId);
+      const container = await getContainerOrThrow(db, propertyId, cid);
+      await assertBaseCurrencyContainer(db, propertyId, container);
+      const boxId = await resolvePortionBoxId(db, propertyId, container, adminBoxId);
       if (!boxId) throw hrError('CASH_BOX_NOT_FOUND', `الحاوية ${container.name_ar} غير مرتبطة بأي خزنة`, 404);
-      const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
+      const box = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as
         | { name_ar: string }
         | undefined;
       group = { container, boxId, boxName: box?.name_ar || '', amount: 0 };
@@ -556,7 +558,7 @@ export function payRun(
   const netTotal = roundMoney([...byContainer.values()].reduce((s, g) => s + g.amount, 0));
   // Sufficiency FIRST (all containers), before anything is written.
   for (const group of byContainer.values()) {
-    const portion = getPortionBalance(db, propertyId, group.container.id, group.boxId);
+    const portion = await getPortionBalance(db, propertyId, group.container.id, group.boxId);
     if (portion < group.amount) {
       throw hrError(
         'INSUFFICIENT_CASH',
@@ -568,7 +570,7 @@ export function payRun(
   let paymentJournalEntryId: number | null = null;
   let paymentJournalNumber: string | null = null;
   if (netTotal > 0) {
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),
       sourceModule: 'HR_PAYROLL_PAYMENT',
@@ -578,7 +580,7 @@ export function payRun(
       createdBy: run.prepared_by,
       approvedBy: actor.id,
       lines: [
-        { accountId: getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: netTotal, credit: 0, description: `صرف رواتب — ${run.voucher_number}` },
+        { accountId: await getAccountIdByRole(db, propertyId, 'SALARY_PAYABLE'), debit: netTotal, credit: 0, description: `صرف رواتب — ${run.voucher_number}` },
         ...[...byContainer.values()].map((g) => ({
           accountId: g.container.account_id,
           debit: 0,
@@ -590,7 +592,7 @@ export function payRun(
     paymentJournalEntryId = je.id;
     paymentJournalNumber = je.entryNumber;
     for (const group of byContainer.values()) {
-      applyContainerDelta(db, propertyId, group.container, -group.amount, {
+      await applyContainerDelta(db, propertyId, group.container, -group.amount, {
         txType: 'WITHDRAWAL',
         boxTxType: 'PAYMENT',
         description: `صرف رواتب شهر ${run.period_month} (${run.voucher_number})`,
@@ -605,27 +607,27 @@ export function payRun(
   // Per-line effects: advance recoveries + buffet settlements.
   for (const line of lines) {
     if (Number(line.advance_installment || 0) > 0 && line.advance_id) {
-      recordRecovery(db, propertyId, line.advance_id, run.id, Number(line.advance_installment));
+      await recordRecovery(db, propertyId, line.advance_id, run.id, Number(line.advance_installment));
     }
     if (Number(line.buffet_deduction || 0) > 0) {
-      settleBuffetForLine(db, propertyId, run, line, actor);
+      await settleBuffetForLine(db, propertyId, run, line, actor);
     }
     const net = roundMoney(Number(line.net_salary || 0));
     const cid = lineContainers?.[line.id] ?? line.paid_container_id ?? Number(containerId);
-    db.prepare(
-      `UPDATE payroll_entries SET status = 'PAID', paid_container_id = ?, paid_at = datetime('now') WHERE id = ? AND property_id = ?`
-    ).run(net > 0 ? cid : line.paid_container_id ?? null, line.id, propertyId);
+    await db.prepare(
+      `UPDATE payroll_entries SET status = 'PAID', paid_container_id = ?, paid_at = ? WHERE id = ? AND property_id = ?`
+    ).run(net > 0 ? cid : line.paid_container_id ?? null, nowSql(), line.id, propertyId);
   }
-  db.prepare(
-    `UPDATE payroll_runs SET status = 'PAID', paid_by = ?, paid_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND property_id = ?`
-  ).run(actor.id, runId, propertyId);
-  logHrArabic(db, {
+  await db.prepare(
+    `UPDATE payroll_runs SET status = 'PAID', paid_by = ?, paid_at = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+  ).run(actor.id, nowSql(), nowSql(), runId, propertyId);
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'PAYROLL_RUN_PAID', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
     messageAr: `تم صرف مسير رواتب شهر ${run.period_month} (${run.voucher_number}): صافي ${netTotal} ${base}${paymentJournalNumber ? ` — قيد ${paymentJournalNumber}` : ''}`,
     after: { status: 'PAID', netTotal, paymentJournalEntryId }
   });
-  emitNotification(db, {
+  await emitNotification(db, {
     propertyId, type: 'PAYROLL_PAID', severity: 'success',
     audience: { userId: run.prepared_by },
     titleAr: `تم صرف مسير الرواتب (${run.voucher_number})`, titleEn: `Payroll Run Paid (${run.voucher_number})`,
@@ -641,23 +643,23 @@ export function payRun(
 
 // ---------- reversal ----------
 
-function mirrorJournal(
-  db: DatabaseSync,
+async function mirrorJournal(
+  db: Db,
   propertyId: number,
   entryId: number,
   sourceModule: string,
   referenceNumber: string,
   actor: AuthUser,
   createdBy: number
-): { id: number; entryNumber: string } {
-  const entry = db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(entryId, propertyId) as
+): Promise<{ id: number; entryNumber: string }> {
+  const entry = await db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(entryId, propertyId) as
     | { id: number; entry_number: string; status: string }
     | undefined;
   if (!entry) throw hrError('NOT_FOUND', 'القيد الأصلي غير موجود', 404);
-  const lines = db.prepare('SELECT * FROM journal_lines WHERE journal_entry_id = ? ORDER BY id ASC').all(entryId) as Array<{
+  const lines = await db.prepare('SELECT * FROM journal_lines WHERE journal_entry_id = ? ORDER BY id ASC').all(entryId) as Array<{
     account_id: number; cost_center_id: number | null; debit: number; credit: number; description: string; party_type: string; party_id: number | null;
   }>;
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule,
@@ -687,16 +689,16 @@ function mirrorJournal(
  * buffet settlements, and frees the month for a corrected re-run.
  * Idempotent: a second reverse returns the existing reversal journal.
  */
-export function reverseRun(
-  db: DatabaseSync,
+export async function reverseRun(
+  db: Db,
   propertyId: number,
   runId: number,
   actor: AuthUser,
   reason?: string
-): { reversalJournalEntryId: number | null; paymentReversalJournalEntryId: number | null } {
-  const run = getRunOrThrow(db, propertyId, runId);
+): Promise<{ reversalJournalEntryId: number | null; paymentReversalJournalEntryId: number | null }> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'REVERSED') {
-    const existing = db
+    const existing = await db
       .prepare(
         `SELECT id FROM journal_entries WHERE property_id = ? AND source_module = 'HR_PAYROLL_REVERSAL' AND reference_number = ? ORDER BY id DESC LIMIT 1`
       )
@@ -710,17 +712,17 @@ export function reverseRun(
   let reversalJournalEntryId: number | null = null;
   let paymentReversalJournalEntryId: number | null = null;
   if (run.journal_entry_id) {
-    const mirror = mirrorJournal(db, propertyId, run.journal_entry_id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R`, actor, run.prepared_by);
+    const mirror = await mirrorJournal(db, propertyId, run.journal_entry_id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R`, actor, run.prepared_by);
     reversalJournalEntryId = mirror.id;
   }
   if (run.status === 'PAID') {
-    const paymentJe = findPaymentJournal(db, propertyId, run.voucher_number);
+    const paymentJe = await findPaymentJournal(db, propertyId, run.voucher_number);
     if (paymentJe) {
-      const mirror = mirrorJournal(db, propertyId, paymentJe.id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R-PAY`, actor, run.prepared_by);
+      const mirror = await mirrorJournal(db, propertyId, paymentJe.id, 'HR_PAYROLL_REVERSAL', `${run.voucher_number}-R-PAY`, actor, run.prepared_by);
       paymentReversalJournalEntryId = mirror.id;
       // Restore the container portions the payment took.
-      const lines = getRunLines(db, propertyId, runId).filter((l) => !l.excluded && Number(l.net_salary || 0) > 0);
-      const adminBoxId = getBoxIdByDepartment(db, propertyId, 'ADMIN');
+      const lines = (await getRunLines(db, propertyId, runId)).filter((l) => !l.excluded && Number(l.net_salary || 0) > 0);
+      const adminBoxId = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
       const byContainer = new Map<number, number>();
       for (const line of lines) {
         const cid = Number(line.paid_container_id || 0);
@@ -728,13 +730,13 @@ export function reverseRun(
         byContainer.set(cid, roundMoney((byContainer.get(cid) || 0) + Number(line.net_salary || 0)));
       }
       for (const [cid, amount] of byContainer) {
-        const container = getContainerOrThrow(db, propertyId, cid);
-        applyContainerDelta(db, propertyId, container, amount, {
+        const container = await getContainerOrThrow(db, propertyId, cid);
+        await applyContainerDelta(db, propertyId, container, amount, {
           txType: 'DEPOSIT',
           boxTxType: 'RECEIPT',
           description: `عكس صرف رواتب ${run.voucher_number} — ${run.period_month}`,
           journalEntryId: mirror.id,
-          boxId: resolvePortionBoxId(db, propertyId, container, adminBoxId),
+          boxId: await resolvePortionBoxId(db, propertyId, container, adminBoxId),
           referenceType: 'PAYROLL',
           referenceId: String(run.id),
           userId: actor.id
@@ -744,32 +746,32 @@ export function reverseRun(
   }
   // Free the month + restore advances (recoveries of a REVERSED run
   // no longer count) and buffet settlements (per-order precise).
-  db.prepare(`UPDATE payroll_runs SET status = 'REVERSED', updated_at = datetime('now') WHERE id = ? AND property_id = ?`).run(runId, propertyId);
-  const affectedAdvances = db
+  await db.prepare(`UPDATE payroll_runs SET status = 'REVERSED', updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  const affectedAdvances = await db
     .prepare(`SELECT DISTINCT advance_id FROM employee_advance_recoveries WHERE payroll_run_id = ?`)
     .all(runId) as Array<{ advance_id: number }>;
   if (run.journal_entry_id) {
-    const settlements = db
+    const settlements = await db
       .prepare(`SELECT id FROM staff_buffet_settlements WHERE property_id = ? AND journal_entry_id = ? AND settlement_mode = 'PAYROLL'`)
       .all(propertyId, run.journal_entry_id) as Array<{ id: number }>;
     if (settlements.length > 0) {
       const ids = settlements.map((s) => s.id);
       const placeholders = ids.map(() => '?').join(',');
-      const orderIds = db
+      const orderIds = await db
         .prepare(`SELECT DISTINCT pos_order_id FROM staff_buffet_payments WHERE settlement_id IN (${placeholders}) AND pos_order_id IS NOT NULL`)
         .all(...ids) as Array<{ pos_order_id: number }>;
       for (const o of orderIds) {
-        db.prepare(`UPDATE pos_orders SET staff_pay_status = 'ON_ACCOUNT', is_archived = 0, archived_at = NULL WHERE id = ?`).run(o.pos_order_id);
+        await db.prepare(`UPDATE pos_orders SET staff_pay_status = 'ON_ACCOUNT', is_archived = false, archived_at = NULL WHERE id = ?`).run(o.pos_order_id);
       }
-      db.prepare(`DELETE FROM staff_buffet_payments WHERE settlement_id IN (${placeholders})`).run(...ids);
-      db.prepare(`DELETE FROM staff_buffet_settlements WHERE id IN (${placeholders})`).run(...ids);
+      await db.prepare(`DELETE FROM staff_buffet_payments WHERE settlement_id IN (${placeholders})`).run(...ids);
+      await db.prepare(`DELETE FROM staff_buffet_settlements WHERE id IN (${placeholders})`).run(...ids);
     }
   }
-  for (const a of affectedAdvances) recomputeAdvanceState(db, propertyId, a.advance_id);
-  db.prepare(
+  for (const a of affectedAdvances) await recomputeAdvanceState(db, propertyId, a.advance_id);
+  await db.prepare(
     `UPDATE payroll_entries SET status = 'DRAFT', journal_entry_id = NULL, paid_container_id = NULL, paid_at = NULL WHERE run_id = ?`
   ).run(runId);
-  logHrArabic(db, {
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'PAYROLL_RUN_REVERSED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
     messageAr: `تم عكس مسير رواتب شهر ${run.period_month} (${run.voucher_number}) — السبب: ${reason} — الشهر متاح الآن لمسير مصحح`,
@@ -781,8 +783,8 @@ export function reverseRun(
 
 // ---------- manual line correction (DRAFT only) ----------
 
-export function correctLine(
-  db: DatabaseSync,
+export async function correctLine(
+  db: Db,
   propertyId: number,
   runId: number,
   lineId: number,
@@ -804,13 +806,13 @@ export function correctLine(
     paidContainerId?: number | null;
   },
   actor: AuthUser
-): PayrollLineRow {
-  const run = getRunOrThrow(db, propertyId, runId);
+): Promise<PayrollLineRow> {
+  const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن تصحيح سطر في مسير ${run.voucher_number} — حالته ${run.status} (التصحيح للمسودة فقط)`, 409);
   }
   if (!input.reason || !String(input.reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
-  const line = db.prepare('SELECT * FROM payroll_entries WHERE id = ? AND run_id = ? AND property_id = ?').get(lineId, runId, propertyId) as
+  const line = await db.prepare('SELECT * FROM payroll_entries WHERE id = ? AND run_id = ? AND property_id = ?').get(lineId, runId, propertyId) as
     | PayrollLineRow
     | undefined;
   if (!line) throw hrError('NOT_FOUND', 'سطر المسير غير موجود', 404);
@@ -836,7 +838,7 @@ export function correctLine(
     );
   }
   const before = { ...line };
-  db.prepare(
+  await db.prepare(
     `UPDATE payroll_entries SET
        gross_salary = ?, net_salary = ?, allowances = ?, overtime_amount = ?, overtime_hours = ?,
        late_minutes = ?, late_deduction = ?, absent_days = ?, absence_deduction = ?,
@@ -854,14 +856,14 @@ export function correctLine(
     num(input.absenceDeduction, Number(line.absence_deduction || 0)),
     next.buffetDeduction, next.advanceInstallment,
     input.presentDays !== undefined ? roundMoney(Number(input.presentDays)) : Number(line.present_days || 0),
-    input.excluded !== undefined ? (input.excluded ? 1 : 0) : Number(line.excluded || 0),
+    input.excluded !== undefined ? Boolean(input.excluded) : Boolean(line.excluded),
     input.paidContainerId !== undefined ? (input.paidContainerId ? Number(input.paidContainerId) : null) : line.paid_container_id,
     roundMoney(num(input.lateDeduction, Number(line.late_deduction || 0)) + num(input.absenceDeduction, Number(line.absence_deduction || 0))),
     lineId, propertyId
   );
-  recalcRunTotals(db, propertyId, runId);
-  const after = db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as unknown as PayrollLineRow;
-  logHrArabic(db, {
+  await recalcRunTotals(db, propertyId, runId);
+  const after = await db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as unknown as PayrollLineRow;
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'PAYROLL_LINE_CORRECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
     messageAr: `تم تصحيح سطر الموظف في مسير ${run.voucher_number} يدويًا — السبب: ${input.reason}`,
@@ -874,30 +876,30 @@ export function correctLine(
 
 // ---------- read helpers ----------
 
-export function getRunDetail(db: DatabaseSync, propertyId: number, runId: number) {
-  const run = getRunOrThrow(db, propertyId, runId);
-  const lines = getRunLines(db, propertyId, runId).map((l) => {
+export async function getRunDetail(db: Db, propertyId: number, runId: number) {
+  const run = await getRunOrThrow(db, propertyId, runId);
+  const lines = await Promise.all((await getRunLines(db, propertyId, runId)).map(async (l) => {
     const emp = l as PayrollLineRow & { full_name: string; employee_code: string; department: string };
     // Buffet remainder: the live balance minus this run's deduction
     // (before pay); after pay the live balance already excludes it.
-    const live = staffBuffetBalance(db, propertyId, l.employee_id).remaining;
+    const live = (await staffBuffetBalance(db, propertyId, l.employee_id)).remaining;
     const buffetRemaining = run.status === 'PAID'
       ? live
       : roundMoney(Math.max(0, live - Number(l.buffet_deduction || 0)));
     return { ...emp, buffetRemaining };
-  });
+  }));
   return { run, lines };
 }
 
-export function getPayslip(db: DatabaseSync, propertyId: number, runId: number, employeeId: number) {
-  const run = getRunOrThrow(db, propertyId, runId);
-  const line = db
+export async function getPayslip(db: Db, propertyId: number, runId: number, employeeId: number) {
+  const run = await getRunOrThrow(db, propertyId, runId);
+  const line = await db
     .prepare(`SELECT * FROM payroll_entries WHERE run_id = ? AND employee_id = ? AND property_id = ?`)
     .get(runId, employeeId, propertyId) as PayrollLineRow | undefined;
   if (!line) throw hrError('NOT_FOUND', 'لا يوجد سطر لهذا الموظف في المسير', 404);
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const advance = line.advance_id
-    ? (db.prepare('SELECT voucher_number, amount, remaining FROM employee_advances WHERE id = ?').get(line.advance_id) as
+    ? (await db.prepare('SELECT voucher_number, amount, remaining FROM employee_advances WHERE id = ?').get(line.advance_id) as
         | { voucher_number: string; amount: number; remaining: number }
         | undefined)
     : null;
@@ -913,16 +915,16 @@ export function getPayslip(db: DatabaseSync, propertyId: number, runId: number, 
     line,
     advance,
     settingsSnapshot,
-    baseCurrency: getBaseCurrency(db, propertyId)
+    baseCurrency: await getBaseCurrency(db, propertyId)
   };
 }
 
 /** Points leaderboard — one query, SUM over the append-only ledger. */
-export function pointsLeaderboard(
-  db: DatabaseSync,
+export async function pointsLeaderboard(
+  db: Db,
   propertyId: number,
   period: 'day' | 'week' | 'month' | 'all'
-): Array<{ employeeId: number; fullName: string; employeeCode: string; department: string; points: number; byType: Array<{ eventType: string; points: number }> }> {
+): Promise<Array<{ employeeId: number; fullName: string; employeeCode: string; department: string; points: number; byType: Array<{ eventType: string; points: number }> }>> {
   const today = formatDateISO();
   const month = today.slice(0, 7);
   let where = '';
@@ -936,19 +938,19 @@ export function pointsLeaderboard(
     where = 'AND period_day >= ?';
     params.push(d.toISOString().slice(0, 10));
   } else if (period === 'month') {
-    where = 'AND substr(period_day, 1, 7) = ?';
-    params.push(month);
+    where = 'AND period_day >= ? AND period_day < ?';
+    params.push(`${month}-01`, nextMonthStart(month));
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT l.employee_id, e.full_name, e.employee_code, e.department, COALESCE(SUM(l.points), 0) AS points
        FROM housekeeping_points_ledger l JOIN employees e ON e.id = l.employee_id
        WHERE l.property_id = ? ${where}
-       GROUP BY l.employee_id ORDER BY points DESC`
+       GROUP BY l.employee_id, e.full_name, e.employee_code, e.department ORDER BY points DESC`
     )
     .all(...params) as Array<{ employee_id: number; full_name: string; employee_code: string; department: string; points: number }>;
-  return rows.map((r) => {
-    const byType = db
+  return await Promise.all(rows.map(async (r) => {
+    const byType = await db
       .prepare(
         `SELECT event_type, COALESCE(SUM(points), 0) AS points FROM housekeeping_points_ledger
          WHERE property_id = ? AND employee_id = ? ${where} GROUP BY event_type ORDER BY points DESC`
@@ -962,5 +964,5 @@ export function pointsLeaderboard(
       points: Number(r.points || 0),
       byType: byType.map((b) => ({ eventType: b.event_type, points: Number(b.points || 0) }))
     };
-  });
+  }));
 }

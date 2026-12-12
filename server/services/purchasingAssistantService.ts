@@ -99,7 +99,7 @@
  *   refused with no figures.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -366,17 +366,17 @@ function looseWords(s: string): string {
 }
 
 /** Match a free-text query against item names (ar/en) or SKU. */
-function resolveItem(
-  db: DatabaseSync,
+async function resolveItem(
+  db: Db,
   pid: number,
   query: string
-): { item: ItemRow } | { ambiguous: string[] } | { notFound: true } {
+): Promise<{ item: ItemRow } | { ambiguous: string[] } | { notFound: true }> {
   const q = normAr(query);
   if (!q) return { notFound: true };
-  const items = db
+  const items = await db
     .prepare(
       `SELECT id, sku, name_ar, name_en, uom FROM inventory_items
-       WHERE property_id = ? AND is_active = 1`
+       WHERE property_id = ? AND is_active`
     )
     .all(pid) as unknown as ItemRow[];
   // Exact match first (name or SKU), loose (ال-stripped) included.
@@ -408,14 +408,14 @@ function resolveItem(
 }
 
 /** Match a free-text query against supplier names (or code). */
-function resolveSupplier(
-  db: DatabaseSync,
+async function resolveSupplier(
+  db: Db,
   pid: number,
   query: string
-): { supplier: SupplierRow } | { ambiguous: string[] } | { notFound: true } {
+): Promise<{ supplier: SupplierRow } | { ambiguous: string[] } | { notFound: true }> {
   const q = normAr(query);
   if (!q) return { notFound: true };
-  const suppliers = db
+  const suppliers = await db
     .prepare(
       `SELECT id, code, name, is_active FROM suppliers WHERE property_id = ?`
     )
@@ -453,13 +453,13 @@ interface PoLinePriceRow {
 }
 
 /** Newest qualifying PO line per supplier for one item. */
-function latestPricePerSupplier(
-  db: DatabaseSync,
+async function latestPricePerSupplier(
+  db: Db,
   pid: number,
   itemId: number
-): PoLinePriceRow[] {
+): Promise<PoLinePriceRow[]> {
   const placeholders = PRICED_PO_STATUSES.map(() => '?').join(', ');
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT s.id AS supplier_id, s.name AS supplier_name, s.code AS supplier_code,
               pol.unit_cost AS price, po.order_date AS price_date, po.po_number AS po_number
@@ -481,12 +481,12 @@ function latestPricePerSupplier(
 }
 
 /** Newest qualifying PO line for one item (any supplier). */
-function latestPoLine(
-  db: DatabaseSync,
+async function latestPoLine(
+  db: Db,
   pid: number,
   itemId: number
-): PoLinePriceRow | null {
-  const rows = latestPricePerSupplier(db, pid, itemId);
+): Promise<PoLinePriceRow | null> {
+  const rows = await latestPricePerSupplier(db, pid, itemId);
   if (rows.length === 0) return null;
   // latestPricePerSupplier is ordered newest-first overall (the SQL
   // order is global), so the first row is the newest line overall.
@@ -500,25 +500,25 @@ function latestPoLine(
 }
 
 /** Newest RECEIPT movement for one item (fallback last-price source). */
-function latestReceipt(
-  db: DatabaseSync,
+async function latestReceipt(
+  db: Db,
   pid: number,
   itemId: number
-): { price: number; priceDate: string } | null {
-  const row = db
+): Promise<{ price: number; priceDate: string } | null> {
+  const row = await db
     .prepare(
-      `SELECT unit_cost AS price, substr(created_at, 1, 10) AS price_date
+      `SELECT unit_cost AS price, created_at AS price_date
        FROM stock_movements
        WHERE property_id = ? AND item_id = ? AND movement_type = 'RECEIPT'
        ORDER BY created_at DESC, id DESC LIMIT 1`
     )
     .get(pid, itemId) as { price: number; price_date: string } | undefined;
   if (!row) return null;
-  return { price: num(row.price), priceDate: String(row.price_date || '') };
+  return { price: num(row.price), priceDate: String(row.price_date || '').slice(0, 10) };
 }
 
-function toPoRow(
-  db: DatabaseSync,
+async function toPoRow(
+  db: Db,
   po: {
     po_number: string;
     supplier_name: string;
@@ -527,8 +527,8 @@ function toPoRow(
     total_amount: number;
     id: number;
   }
-): PurchPoRow {
-  const agg = db
+): Promise<PurchPoRow> {
+  const agg = await db
     .prepare(
       `SELECT COUNT(*) AS n, COALESCE(SUM(quantity), 0) AS oq, COALESCE(SUM(received_qty), 0) AS rq
        FROM purchase_order_lines WHERE purchase_order_id = ?`
@@ -749,14 +749,14 @@ function monthRange(today: string, period: PurchPeriod): { from: string; to: str
   return { from, to, label };
 }
 
-export function getPurchCheapestAnswer(
-  db: DatabaseSync,
+export async function getPurchCheapestAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   opts: { itemQuery?: string }
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('cheapest', base);
   const query = (opts.itemQuery || '').trim();
   if (!query) {
@@ -768,7 +768,7 @@ export function getPurchCheapestAnswer(
       notFound: 'أنهي صنف؟',
     };
   }
-  const resolved = resolveItem(db, propertyId, query);
+  const resolved = await resolveItem(db, propertyId, query);
   if ('notFound' in resolved) {
     rich.notFound = `مفيش صنف بالاسم «${query}»`;
     return {
@@ -790,7 +790,7 @@ export function getPurchCheapestAnswer(
   const item = resolved.item;
   rich.itemName = item.name_ar;
   rich.itemSku = item.sku;
-  const perSupplier = latestPricePerSupplier(db, propertyId, item.id);
+  const perSupplier = await latestPricePerSupplier(db, propertyId, item.id);
   if (perSupplier.length === 0) {
     rich.notFound = `مفيش سجل شراء للصنف «${item.name_ar}»`;
     return {
@@ -829,14 +829,14 @@ export function getPurchCheapestAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor(today) };
 }
 
-export function getPurchLastPriceAnswer(
-  db: DatabaseSync,
+export async function getPurchLastPriceAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   opts: { itemQuery?: string }
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('last_price', base);
   const query = (opts.itemQuery || '').trim();
   if (!query) {
@@ -848,7 +848,7 @@ export function getPurchLastPriceAnswer(
       notFound: 'أنهي صنف؟',
     };
   }
-  const resolved = resolveItem(db, propertyId, query);
+  const resolved = await resolveItem(db, propertyId, query);
   if ('notFound' in resolved) {
     rich.notFound = `مفيش صنف بالاسم «${query}»`;
     return {
@@ -870,7 +870,7 @@ export function getPurchLastPriceAnswer(
   const item = resolved.item;
   rich.itemName = item.name_ar;
   rich.itemSku = item.sku;
-  const line = latestPoLine(db, propertyId, item.id);
+  const line = await latestPoLine(db, propertyId, item.id);
   if (line) {
     rich.lastPrice = {
       price: num(line.price),
@@ -886,7 +886,7 @@ export function getPurchLastPriceAnswer(
       sources: sourcesFor(today),
     };
   }
-  const receipt = latestReceipt(db, propertyId, item.id);
+  const receipt = await latestReceipt(db, propertyId, item.id);
   if (receipt) {
     rich.lastPrice = {
       price: receipt.price,
@@ -912,18 +912,18 @@ export function getPurchLastPriceAnswer(
   };
 }
 
-export function getPurchMonthAnswer(
-  db: DatabaseSync,
+export async function getPurchMonthAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   opts: { period: PurchPeriod }
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('month', base);
   const { from, to, label } = monthRange(today, opts.period);
   rich.monthLabel = label;
-  const invoices = db
+  const invoices = await db
     .prepare(
       `SELECT pi.invoice_number, s.name AS supplier_name, pi.invoice_date,
               pi.total_amount, pi.paid_amount, pi.status
@@ -941,7 +941,7 @@ export function getPurchMonthAnswer(
       paid_amount: number;
       status: string;
     }[];
-  const pos = db
+  const pos = await db
     .prepare(
       `SELECT po.id, po.po_number, s.name AS supplier_name, po.order_date,
               po.status, po.total_amount
@@ -960,7 +960,7 @@ export function getPurchMonthAnswer(
       total_amount: number;
     }[];
   rich.monthInvoices = invoices.map(toInvoiceRow);
-  rich.monthPos = pos.map((p) => toPoRow(db, p));
+  rich.monthPos = await Promise.all(pos.map((p) => toPoRow(db, p)));
   rich.monthInvoiceTotal = invoices.reduce((s, i) => s + num(i.total_amount), 0);
   rich.monthInvoiceCount = invoices.length;
   rich.monthPaidTotal = invoices.reduce((s, i) => s + num(i.paid_amount), 0);
@@ -997,16 +997,16 @@ export function getPurchMonthAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor(today) };
 }
 
-export function getPurchOpenPosAnswer(
-  db: DatabaseSync,
+export async function getPurchOpenPosAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('open_pos', base);
   const placeholders = OPEN_PO_STATUSES.map(() => '?').join(', ');
-  const pos = db
+  const pos = await db
     .prepare(
       `SELECT po.id, po.po_number, s.name AS supplier_name, po.order_date,
               po.status, po.total_amount
@@ -1024,7 +1024,7 @@ export function getPurchOpenPosAnswer(
       status: string;
       total_amount: number;
     }[];
-  rich.openPos = pos.map((p) => toPoRow(db, p));
+  rich.openPos = await Promise.all(pos.map((p) => toPoRow(db, p)));
   if (pos.length === 0) {
     rich.notFound = 'مفيش أوامر شراء مفتوحة';
     return {
@@ -1047,14 +1047,14 @@ export function getPurchOpenPosAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor(today) };
 }
 
-export function getPurchSupplierAnswer(
-  db: DatabaseSync,
+export async function getPurchSupplierAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   opts: { supplierQuery?: string }
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('supplier', base);
   const query = (opts.supplierQuery || '').trim();
   if (!query) {
@@ -1066,13 +1066,13 @@ export function getPurchSupplierAnswer(
       notFound: 'أنهي مورد؟',
     };
   }
-  const resolved = resolveSupplier(db, propertyId, query);
+  const resolved = await resolveSupplier(db, propertyId, query);
   if ('notFound' in resolved) {
     rich.notFound = `مفيش مورد بالاسم «${query}»`;
     return {
-      answer: `مفيش مورد بالاسم «${query}» — تأكد من الاسم وقولي تاني. الموردين المسجلين دلوقتي: ${db
-        .prepare(`SELECT name FROM suppliers WHERE property_id = ? AND is_active = 1 ORDER BY name`)
-        .all(propertyId)
+      answer: `مفيش مورد بالاسم «${query}» — تأكد من الاسم وقولي تاني. الموردين المسجلين دلوقتي: ${(await db
+        .prepare(`SELECT name FROM suppliers WHERE property_id = ? AND is_active ORDER BY name`)
+        .all(propertyId))
         .map((r) => (r as { name: string }).name)
         .join('، ') || 'مفيش موردين مسجلين'}.`,
       rich,
@@ -1092,7 +1092,7 @@ export function getPurchSupplierAnswer(
   const supplier = resolved.supplier;
   rich.supplierName = supplier.name;
   rich.supplierCode = supplier.code;
-  const pos = db
+  const pos = await db
     .prepare(
       `SELECT po.id, po.po_number, s.name AS supplier_name, po.order_date,
               po.status, po.total_amount
@@ -1109,7 +1109,7 @@ export function getPurchSupplierAnswer(
       status: string;
       total_amount: number;
     }[];
-  const invoices = db
+  const invoices = await db
     .prepare(
       `SELECT pi.invoice_number, s.name AS supplier_name, pi.invoice_date,
               pi.total_amount, pi.paid_amount, pi.status
@@ -1126,7 +1126,7 @@ export function getPurchSupplierAnswer(
       paid_amount: number;
       status: string;
     }[];
-  const totals = db
+  const totals = await db
     .prepare(
       `SELECT
          (SELECT COUNT(*) FROM purchase_orders WHERE property_id = ? AND supplier_id = ? AND status != 'CANCELLED') AS po_count,
@@ -1167,7 +1167,7 @@ export function getPurchSupplierAnswer(
     cancelledPoCount: num(totals.cancelled_count),
     returnedInvoiceCount: num(totals.returned_count),
   };
-  rich.supplierPos = pos.map((p) => toPoRow(db, p));
+  rich.supplierPos = await Promise.all(pos.map((p) => toPoRow(db, p)));
   rich.supplierInvoices = invoices.map(toInvoiceRow);
   if (num(totals.po_count) === 0 && num(totals.inv_count) === 0) {
     rich.notFound = `المورد ${supplier.name} مفيش له أي تعامل شراء مسجل`;
@@ -1203,14 +1203,14 @@ export function getPurchSupplierAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor(today) };
 }
 
-export function getPurchPoOneAnswer(
-  db: DatabaseSync,
+export async function getPurchPoOneAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   opts: { poNumber?: string }
-): PurchAnswer {
-  const base = getBaseCurrency(db, propertyId);
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<PurchAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const rich = emptyRich('po_one', base);
   const raw = (opts.poNumber || '').trim();
   if (!raw) {
@@ -1238,7 +1238,7 @@ export function getPurchPoOneAnswer(
     // Zero-pad the suffix like shift recon does: «رقم 1» means
     // PO-YYYY-0001, and LIKE '%-1' would never match it.
     const suffix = raw.slice('__BY_SUFFIX__:'.length).padStart(4, '0');
-    po = db
+    po = await db
       .prepare(
         `SELECT po.id, po.po_number, s.name AS supplier_name, po.order_date,
                 po.expected_date, po.status, po.subtotal, po.tax_amount,
@@ -1250,7 +1250,7 @@ export function getPurchPoOneAnswer(
       )
       .get(propertyId, `%-${suffix}`) as typeof po;
   } else {
-    po = db
+    po = await db
       .prepare(
         `SELECT po.id, po.po_number, s.name AS supplier_name, po.order_date,
                 po.expected_date, po.status, po.subtotal, po.tax_amount,
@@ -1270,7 +1270,7 @@ export function getPurchPoOneAnswer(
       notFound: rich.notFound,
     };
   }
-  const poRow = toPoRow(db, {
+  const poRow = await toPoRow(db, {
     po_number: po.po_number,
     supplier_name: po.supplier_name,
     order_date: po.order_date,
@@ -1278,7 +1278,7 @@ export function getPurchPoOneAnswer(
     total_amount: po.total_amount,
     id: po.id,
   });
-  const lines = db
+  const lines = await db
     .prepare(
       `SELECT i.name_ar AS item_name, i.sku AS sku, i.uom AS uom,
               pol.quantity, pol.received_qty, pol.unit_cost, pol.line_total

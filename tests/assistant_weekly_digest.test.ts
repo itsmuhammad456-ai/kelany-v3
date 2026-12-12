@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
 import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { getDb as getAsyncDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { weekStartISO } from '../server/services/weeklyDigestAssistantService.ts';
 import { todayInPropertyTimezone } from '../server/services/collectionService.ts';
@@ -237,8 +238,8 @@ function seedIds() {
 type Ids = ReturnType<typeof seedIds>;
 
 /** Week of the property date (today), from the DB — never the UTC date. */
-function weekRange(ids: Ids) {
-  const today = todayInPropertyTimezone(ids.db, ids.pid);
+async function weekRange(ids: Ids) {
+  const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
   const curStart = weekStartISO(today);
   const curEnd = addDaysISO(curStart, 6);
   const prevStart = addDaysISO(curStart, -7);
@@ -449,9 +450,9 @@ function plantDirtyRoom(ids: Ids, opts: { room: string; daysAgo: number; today: 
   ids.db
     .prepare(
       `INSERT INTO housekeeping_tasks (property_id, room_id, task_type, status, created_at, work_date, priority)
-       VALUES (?, ?, 'CHECKOUT_CLEAN', 'PENDING', ?, date('now'), 'MEDIUM')`
+       VALUES (?, ?, 'CHECKOUT_CLEAN', 'PENDING', ?, ?, 'MEDIUM')`
     )
-    .run(ids.pid, room.id, `${addDaysISO(opts.today, -opts.daysAgo)} 10:00:00`);
+    .run(ids.pid, room.id, `${addDaysISO(opts.today, -opts.daysAgo)} 10:00:00`, opts.today);
 }
 
 // ---------------------------------------------------------------- detection
@@ -561,7 +562,7 @@ test('baseline: seed-only digest matches the DB seed rows', async () => {
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { curStart, curEnd, prevStart, prevEnd } = weekRange(ids);
+    const { curStart, curEnd, prevStart, prevEnd } = await weekRange(ids);
     const seedCur = seedWeekBaseline(ids, curStart, curEnd);
     const seedPrev = seedWeekBaseline(ids, prevStart, prevEnd);
     assert.equal(seedPrev.roomNights, 0, 'previous week must be clean in the seed');
@@ -620,7 +621,7 @@ test('scenario A: compare, both weeks planted — hand-computed figures and delt
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { curStart, curEnd, prevStart } = weekRange(ids);
+    const { curStart, curEnd, prevStart } = await weekRange(ids);
     const seedCur = seedWeekBaseline(ids, curStart, curEnd);
     const totalRooms = ids.totalRooms;
 
@@ -726,7 +727,7 @@ test('scenario B: previous week empty — honest no-data, no deltas', async () =
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { curStart, prevStart } = weekRange(ids);
+    const { curStart, prevStart } = await weekRange(ids);
 
     plantJournal(ids, { date: addDaysISO(curStart, 2), revenue: 10000 });
     plantJournal(ids, { date: addDaysISO(curStart, 3), expense: 2000 });
@@ -772,7 +773,7 @@ test('scenario C: previous week expense-only — no percentage when prev is zero
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { curStart, prevStart } = weekRange(ids);
+    const { curStart, prevStart } = await weekRange(ids);
 
     plantJournal(ids, { date: addDaysISO(prevStart, 2), expense: 1000 });
     plantJournal(ids, { date: addDaysISO(curStart, 2), revenue: 10000 });
@@ -809,7 +810,7 @@ test('scenario D: overdue, unconverted currency, dirty-room anomaly, notables', 
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { today, curStart, curEnd } = weekRange(ids);
+    const { today, curStart, curEnd } = await weekRange(ids);
     const seedCur = seedWeekBaseline(ids, curStart, curEnd);
     const base102 = ids.roomBaseRate('102');
 
@@ -884,7 +885,7 @@ test('gate: receptionist (no accounting.view) is refused with no figures', async
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'reception');
     const ids = seedIds();
-    const { curStart } = weekRange(ids);
+    const { curStart } = await weekRange(ids);
     plantJournal(ids, { date: addDaysISO(curStart, 2), revenue: 10000 });
 
     const res = await ask(api, token, 'ملخص الأسبوع؟');
@@ -909,7 +910,7 @@ test('single metric: revenue only — no other metric line', async () => {
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const { curStart } = weekRange(ids);
+    const { curStart } = await weekRange(ids);
     plantJournal(ids, { date: addDaysISO(curStart, 2), revenue: 10000 });
     plantJournal(ids, { date: addDaysISO(curStart, 3), expense: 2000 });
 

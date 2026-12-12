@@ -2,10 +2,13 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { initDatabase, getDb, runMigrations } from './db/connection.ts';
+import { initDatabase, runMigrations } from './db/connection.ts';
+import { getDb } from './db/database.ts';
 import { startMorningBriefingScheduler } from './services/proactiveBriefingService.ts';
 import { ALL_MIGRATIONS } from './db/migrations/index.ts';
 import { seedDatabase } from './db/seed.ts';
+import { runPgMigrations } from './db/pg-migrate.ts';
+import { ensurePgSeeded } from './db/bootSeed.ts';
 import { setupWebSocket } from './ws.ts';
 import { authRouter } from './routes/authRoutes.ts';
 import { notificationPushRouter } from './routes/notificationPushRoutes.ts';
@@ -31,13 +34,12 @@ import { TourControlError } from './services/tourControlService.ts';
 import { APP_VERSION } from './version.ts';
 import { describeLangPath } from './services/ocrLanguages.ts';
 
-export function createApp(options?: { dbPath?: string; seed?: boolean }) {
-  const db = initDatabase(options?.dbPath);
-  runMigrations(db, ALL_MIGRATIONS);
-  if (options?.seed !== false) {
-    seedDatabase(db);
-  }
-
+/**
+ * Builds the Express app (CORS, routes, static frontend, error
+ * handler). Database setup happens in createApp (SQLite) or
+ * createAppAsync (Postgres) before this is called.
+ */
+export function buildApp() {
   const app = express();
 
   // CORS for the deployed frontend (Vercel static hosting): the frontend
@@ -127,27 +129,65 @@ export function createApp(options?: { dbPath?: string; seed?: boolean }) {
   return app;
 }
 
+/**
+ * SQLite boot (unchanged behaviour): init + migrate + test seed,
+ * then build the app. Used by tests and local dev.
+ */
+export function createApp(options?: { dbPath?: string; seed?: boolean }) {
+  const db = initDatabase(options?.dbPath);
+  runMigrations(db, ALL_MIGRATIONS);
+  if (options?.seed !== false) {
+    seedDatabase(db);
+  }
+  return buildApp();
+}
+
+/**
+ * Postgres boot (Supabase): run pg migrations, then the boot-seed
+ * policy (no seed on a populated DB; skeleton-only on an empty DB),
+ * then build the app. Used when DATABASE_URL is set.
+ */
+export async function createAppAsync(options?: { seed?: boolean }) {
+  await runPgMigrations();
+  if (options?.seed !== false) {
+    await ensurePgSeeded();
+  }
+  return buildApp();
+}
+
 const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 
 if (isMainModule) {
   const port = Number(process.env.PORT || 3001);
-  const app = createApp();
-  const server = http.createServer(app);
-  setupWebSocket(server);
-  server.listen(port, () => {
-    console.log(`[Kelany HMS] Server running on http://localhost:${port} (version ${APP_VERSION})`);
-    // Proactive morning briefing (wave 2, item 7): 08:00 bell-only
-    // delivery. Started ONLY here (main module) — createApp() never
-    // starts it, so tests importing the app stay deterministic.
-    startMorningBriefingScheduler(getDb());
-    // OCR fingerprint at startup: proves which build is running AND
-    // whether the bundled language packs are present and intact — the
-    // two facts needed when a scan reads 0% on some machine.
-    const coreLangs = describeLangPath(['eng', 'ara'], 'fast');
-    console.log(
-      `[Kelany HMS] OCR langs: ${coreLangs.source} ${coreLangs.langPath ?? '(CDN default)'} ` +
-        `[${coreLangs.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(', ')}]`
-    );
+  // DATABASE_URL set → Supabase Postgres; unset → local SQLite
+  // (dev/tests unchanged).
+  const usePostgres = Boolean(process.env.DATABASE_URL);
+  const start = async () => {
+    const app = usePostgres ? await createAppAsync() : createApp();
+    const server = http.createServer(app);
+    setupWebSocket(server);
+    server.listen(port, async () => {
+      console.log(
+        `[Kelany HMS] Server running on http://localhost:${port} (version ${APP_VERSION})${usePostgres ? ' [Postgres]' : ' [SQLite]'}`
+      );
+      // Proactive morning briefing (wave 2, item 7): 08:00 bell-only
+      // delivery. Started ONLY here (main module) — createApp() never
+      // starts it, so tests importing the app stay deterministic. The
+      // scheduler takes the unified db, so it runs in both modes.
+      await startMorningBriefingScheduler(getDb());
+      // OCR fingerprint at startup: proves which build is running AND
+      // whether the bundled language packs are present and intact — the
+      // two facts needed when a scan reads 0% on some machine.
+      const coreLangs = describeLangPath(['eng', 'ara'], 'fast');
+      console.log(
+        `[Kelany HMS] OCR langs: ${coreLangs.source} ${coreLangs.langPath ?? '(CDN default)'} ` +
+          `[${coreLangs.files.map((f) => `${f.lang}=${f.size}${f.ok ? '' : '!BAD'}`).join(', ')}]`
+      );
+    });
+  };
+  start().catch((err) => {
+    console.error('[Kelany HMS] Fatal startup error:', err);
+    process.exit(1);
   });
 }

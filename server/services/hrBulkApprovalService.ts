@@ -1,6 +1,6 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { type AuthUser } from '../middleware/auth.ts';
-import { withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { AccountingError } from './accountingService.ts';
 import { decideApprovalRequest } from './approvalService.ts';
 
@@ -31,12 +31,12 @@ export interface PendingHrApproval {
   summaryAr: string;
 }
 
-export function listPendingHrApprovals(
-  db: DatabaseSync,
+export async function listPendingHrApprovals(
+  db: Db,
   propertyId: number,
   redactAmounts: boolean
-): PendingHrApproval[] {
-  const rows = db
+): Promise<PendingHrApproval[]> {
+  const rows = await db
     .prepare(
       `SELECT ar.*, u.full_name AS requester_name
        FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
@@ -45,7 +45,7 @@ export function listPendingHrApprovals(
        ORDER BY ar.requested_at ASC LIMIT 150`
     )
     .all(propertyId) as Array<Record<string, unknown> & { requester_name: string }>;
-  return rows.map((r) => {
+  return await Promise.all(rows.map(async (r) => {
     const payload = (() => {
       try {
         return JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>;
@@ -57,10 +57,10 @@ export function listPendingHrApprovals(
     if (r.operation_type === 'PAYROLL_RUN') {
       summaryAr = `مسير رواتب ${String(payload.periodMonth || '')} (${String(payload.voucherNumber || '')}) — ${Number(payload.employeeCount || 0)} موظف`;
     } else if (r.operation_type === 'SALARY_ADVANCE') {
-      const emp = db.prepare('SELECT full_name FROM employees WHERE id = ? AND property_id = ?').get(Number(payload.employeeId || 0), propertyId) as { full_name: string } | undefined;
+      const emp = await db.prepare('SELECT full_name FROM employees WHERE id = ? AND property_id = ?').get(Number(payload.employeeId || 0), propertyId) as { full_name: string } | undefined;
       summaryAr = `سلفة ${String(payload.voucherNumber || '')} — ${emp?.full_name || ''} — ${Number(payload.installments || 0)} قسط`;
     } else if (r.operation_type === 'LEAVE_REQUEST') {
-      const emp = db.prepare('SELECT full_name FROM employees WHERE id = ? AND property_id = ?').get(Number(payload.employeeId || 0), propertyId) as { full_name: string } | undefined;
+      const emp = await db.prepare('SELECT full_name FROM employees WHERE id = ? AND property_id = ?').get(Number(payload.employeeId || 0), propertyId) as { full_name: string } | undefined;
       summaryAr = `إجازة ${String(payload.leaveType || '')} — ${emp?.full_name || ''} (${String(payload.startDate || '')} — ${String(payload.endDate || '')})`;
     }
     return {
@@ -77,7 +77,7 @@ export function listPendingHrApprovals(
       requesterName: r.requester_name || '',
       summaryAr
     };
-  });
+  }));
 }
 
 export interface BulkDecideResult {
@@ -88,12 +88,12 @@ export interface BulkDecideResult {
   message?: string;
 }
 
-export function bulkDecideHrApprovals(
-  db: DatabaseSync,
+export async function bulkDecideHrApprovals(
+  db: Db,
   propertyId: number,
   input: { approvalIds: unknown; decision: unknown; reason?: unknown },
   user: AuthUser
-): { results: BulkDecideResult[]; decided: number; failed: number } {
+): Promise<{ results: BulkDecideResult[]; decided: number; failed: number }> {
   const decision = String(input.decision || '').toUpperCase();
   if (decision !== 'APPROVED' && decision !== 'REJECTED') {
     throw new AccountingError('VALIDATION_ERROR', 'decision must be APPROVED or REJECTED', 400);
@@ -110,8 +110,9 @@ export function bulkDecideHrApprovals(
   const results: BulkDecideResult[] = [];
   for (const approvalId of ids) {
     try {
-      const out = withTransaction(db, () => {
-        const row = db
+      const out = await withTransaction(async () => {
+        const db = getDb();
+        const row = await db
           .prepare('SELECT id, request_number, operation_type, status FROM approval_requests WHERE id = ? AND property_id = ?')
           .get(approvalId, propertyId) as
           | { id: number; request_number: string; operation_type: string; status: string }
@@ -123,7 +124,7 @@ export function bulkDecideHrApprovals(
         if (row.status !== 'PENDING_APPROVAL') {
           throw Object.assign(new Error(`Approval ${row.request_number} is already ${row.status}`), { code: 'ALREADY_DECIDED', statusCode: 409 });
         }
-        const decided = decideApprovalRequest(db, {
+        const decided = await decideApprovalRequest(db, {
           propertyId,
           approvalId,
           decision: decision as 'APPROVED' | 'REJECTED',

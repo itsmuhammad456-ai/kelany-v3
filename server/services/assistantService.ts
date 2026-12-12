@@ -16,7 +16,7 @@
 //   currency with no stored rate is EXCLUDED from totals (never 1:1)
 //   and named in the answer.
 // - A shared container is counted ONCE in any grand total.
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
 import { getChannelOutstanding } from './channelService.ts';
@@ -389,6 +389,13 @@ import {
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
+
+/** First day of the month after `month` (YYYY-MM) — for dialect-neutral month ranges. */
+function nextMonthStart(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+}
+
 
 export type AssistantIntent =
   | 'greeting'
@@ -3414,11 +3421,11 @@ export interface BoardData {
   checkedOutWithBalance: Array<{ booking_id: number; booking_number: string; guest_name: string; room_number: string; check_out_date: string; balance_due: number; guest_due: number; pending_amount: number; pending_covered_due: number; currency: string }>;
 }
 
-export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
+export async function getBoardData(db: Db, propertyId: number): Promise<BoardData> {
   const today = formatDateISO();
   const tomorrow = addDaysISO(today, 1);
   const thirtyDaysAgo = addDaysISO(today, -30);
-  const baseCurrency = getBaseCurrency(db, propertyId);
+  const baseCurrency = await getBaseCurrency(db, propertyId);
 
   const baseQuery = `
     SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar,
@@ -3431,10 +3438,10 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     WHERE s.property_id = ?
   `;
   const balanceCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
-  const balanceDueFor = (bookingId: number): number => {
+  const balanceDueFor = async (bookingId: number): Promise<number> => {
     const hit = balanceCache.get(bookingId);
     if (hit !== undefined) return hit.balanceDue;
-    const fin = getBookingFinancialSummary(db, bookingId);
+    const fin = await getBookingFinancialSummary(db, bookingId);
     const v = {
       balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
       guestDue: Math.max(0, roundMoney(fin.guestDue)),
@@ -3444,35 +3451,35 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     balanceCache.set(bookingId, v);
     return v.balanceDue;
   };
-  const finFor = (bookingId: number) => {
-    balanceDueFor(bookingId);
+  const finFor = async (bookingId: number) => {
+    await balanceDueFor(bookingId);
     return balanceCache.get(bookingId)!;
   };
-  const withBalance = (rows: Array<Record<string, unknown>>) =>
-    rows.map((row) => {
+  const withBalance = async (rows: Array<Record<string, unknown>>) =>
+    await Promise.all(rows.map(async (row) => {
       const { booking_currency, ...rest } = row;
       const currency = String(booking_currency || baseCurrency);
-      const fin = finFor(Number(row.booking_id));
+      const fin = await finFor(Number(row.booking_id));
       return { ...rest, balance_due: fin.balanceDue, guest_due: fin.guestDue, pending_amount: fin.pendingAmount, pending_covered_due: fin.pendingCoveredDue, balance_currency: currency };
-    });
+    }));
 
-  const arrivals = withBalance(
-    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
+  const arrivals = await withBalance(
+    await db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
   );
-  const departures = withBalance(
-    db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
+  const departures = await withBalance(
+    await db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
   );
   const inHouseCount = Number(
-    (db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'`).get(propertyId) as { cnt: number }).cnt
+    (await db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'`).get(propertyId) as { cnt: number }).cnt
   );
 
   const checkedOutWithBalance: BoardData['checkedOutWithBalance'] = [];
   {
-    const rows = db
+    const rows = await db
       .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
       .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
     for (const row of rows) {
-      const fin = finFor(Number(row.booking_id));
+      const fin = await finFor(Number(row.booking_id));
       if (fin.balanceDue <= 0) continue;
       checkedOutWithBalance.push({
         booking_id: Number(row.booking_id),
@@ -3491,12 +3498,12 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
   }
 
   const arrivalsDone = Number(
-    (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(propertyId, today) as { cnt: number }).cnt
+    (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(propertyId, today) as { cnt: number }).cnt
   );
   const departuresDone = Number(
-    (db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(propertyId, today) as { cnt: number }).cnt
+    (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(propertyId, today) as { cnt: number }).cnt
   );
-  const roomStats = db
+  const roomStats = await db
     .prepare(
       `SELECT COUNT(*) AS total,
          SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
@@ -3505,14 +3512,14 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
          SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
          SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active`
     )
     .get(propertyId) as BoardData['roomStats'];
   const totalRooms = Number(roomStats.total || 0);
   const occupancyPct = totalRooms > 0 ? roundMoney((Number(roomStats.occupied || 0) / totalRooms) * 100) : 0;
 
   const revenueToday = Number(
-    (db.prepare(
+    (await db.prepare(
       `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
@@ -3520,7 +3527,7 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     ).get(propertyId, today) as { amt: number }).amt || 0
   );
   const expensesToday = Number(
-    (db.prepare(
+    (await db.prepare(
       `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
@@ -3536,10 +3543,10 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     LEFT JOIN bookings bk ON bk.id = p.booking_id
     LEFT JOIN cash_containers cc ON cc.id = p.container_id
   `;
-  const approvedToday = db
-    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND date(p.created_at) = ?`)
-    .all(propertyId, today) as Array<Record<string, unknown>>;
-  const pendingRows = db
+  const approvedToday = await db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.created_at >= ? AND p.created_at < ?`)
+    .all(propertyId, today, tomorrow) as Array<Record<string, unknown>>;
+  const pendingRows = await db
     .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
     .all(propertyId) as Array<Record<string, unknown>>;
   const paymentBaseItem = (p: Record<string, unknown>): { amount: number; currency: string } => {
@@ -3548,8 +3555,8 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     }
     return { amount: Number(p.amount), currency: String(p.currency) };
   };
-  const collectedConv = sumInBaseCurrency(db, propertyId, approvedToday.map(paymentBaseItem));
-  const pendingConv = sumInBaseCurrency(db, propertyId, pendingRows.map(paymentBaseItem));
+  const collectedConv = await sumInBaseCurrency(db, propertyId, approvedToday.map(paymentBaseItem));
+  const pendingConv = await sumInBaseCurrency(db, propertyId, pendingRows.map(paymentBaseItem));
 
   const METHOD_LABELS: Record<string, string> = {
     CASH: 'نقدي', INSTAPAY: 'إنستاباي', CARD: 'بطاقة', BANK: 'تحويل بنكي', WALLET: 'محفظة', OTHER: 'أخرى'
@@ -3578,7 +3585,7 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
   };
   const byMethod = new Map<string, { amount: number; count: number }>();
   for (const p of approvedToday) {
-    const conv = sumInBaseCurrency(db, propertyId, [paymentBaseItem(p)]);
+    const conv = await sumInBaseCurrency(db, propertyId, [paymentBaseItem(p)]);
     if (conv.unconvertedCurrencies.length > 0) continue;
     const method = deriveMethod(p);
     const cur = byMethod.get(method) || { amount: 0, count: 0 };
@@ -3591,13 +3598,15 @@ export function getBoardData(db: DatabaseSync, propertyId: number): BoardData {
     .filter((m) => m.count > 0)
     .sort((a, b) => b.amount - a.amount);
 
-  const receivablesItems: Array<{ amount: number; currency: string }> = (
-    db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(propertyId) as Array<{ id: number; currency: string }>
-  ).map((b) => ({ amount: balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }));
-  const receivablesConv = sumInBaseCurrency(db, propertyId, receivablesItems);
+  const receivablesItems: Array<{ amount: number; currency: string }> = await Promise.all(
+    (
+      await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(propertyId) as Array<{ id: number; currency: string }>
+    ).map(async (b) => ({ amount: await balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }))
+  );
+  const receivablesConv = await sumInBaseCurrency(db, propertyId, receivablesItems);
 
   const pendingApprovalsCount = Number(
-    (db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(propertyId) as { cnt: number }).cnt
+    (await db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(propertyId) as { cnt: number }).cnt
   );
 
   return {
@@ -3648,15 +3657,15 @@ interface BuffetToday {
   dueFxUnconverted: string[];
 }
 
-function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
+async function getBuffetToday(db: Db, propertyId: number): Promise<BuffetToday> {
   const today = formatDateISO();
-  const baseCurrency = getBaseCurrency(db, propertyId);
-  const orders = db
+  const baseCurrency = await getBaseCurrency(db, propertyId);
+  const orders = await db
     .prepare(
       `SELECT subtotal, discount_amount, tax_amount, total_amount, total_cost FROM pos_orders
-       WHERE property_id = ? AND date(created_at) = ? AND payment_status != 'VOIDED'`
+       WHERE property_id = ? AND created_at >= ? AND created_at < ? AND payment_status != 'VOIDED'`
     )
-    .all(propertyId, today) as Array<{ subtotal: number; discount_amount: number; tax_amount: number; total_amount: number; total_cost: number }>;
+    .all(propertyId, today, addDaysISO(today, 1)) as Array<{ subtotal: number; discount_amount: number; tax_amount: number; total_amount: number; total_cost: number }>;
   const sales = roundMoney(orders.reduce((s, o) => s + Number(o.total_amount || 0) - Number(o.tax_amount || 0), 0));
   const cost = roundMoney(orders.reduce((s, o) => s + Number(o.total_cost || 0), 0));
   const profit = roundMoney(sales - cost);
@@ -3665,7 +3674,7 @@ function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
   // Guest due — open ROOM_CHARGE orders capped per booking at the
   // folio's own unpaid balance (same as openRoomBuffetDue in
   // operationsRoutes.ts).
-  const guestRows = db
+  const guestRows = await db
     .prepare(
       `SELECT booking_id, COALESCE(SUM(total_amount - COALESCE(
          (SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p
@@ -3673,16 +3682,16 @@ function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND')
             AND p.gateway_status != 'PENDING_GATEWAY'), 0)), 0) AS t
        FROM pos_orders po
-       WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'
+       WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND NOT is_archived AND payment_status != 'VOIDED'
        GROUP BY booking_id`
     )
     .all(propertyId, propertyId) as Array<{ booking_id: number; t: number }>;
   let dueGuests = 0;
   const unconverted = new Set<string>();
   for (const r of guestRows) {
-    const fin = getBookingFinancialSummary(db, r.booking_id);
+    const fin = await getBookingFinancialSummary(db, r.booking_id);
     const orderRemaining = Number(r.t || 0);
-    const rate = storedRateOrNull(db, propertyId, String(fin.currency || baseCurrency), baseCurrency);
+    const rate = await storedRateOrNull(db, propertyId, String(fin.currency || baseCurrency), baseCurrency);
     if (rate === null) {
       unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
       dueGuests = roundMoney(dueGuests + orderRemaining);
@@ -3690,17 +3699,17 @@ function getBuffetToday(db: DatabaseSync, propertyId: number): BuffetToday {
     }
     dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.guestDue) * rate)));
   }
-  const staffDueRow = db
+  const staffDueRow = await db
     .prepare(
       `SELECT COALESCE(SUM(po.total_amount), 0) - COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE property_id = ?), 0) AS due
        FROM pos_orders po WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.payment_status = 'CHARGED_TO_ROOM'`
     )
     .get(propertyId, propertyId) as { due: number };
   const dueStaff = roundMoney(Math.max(0, Number(staffDueRow.due || 0)));
-  const creditTot = db
+  const creditTot = await db
     .prepare(`SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders WHERE property_id = ? AND credit_customer_id IS NOT NULL AND payment_status != 'VOIDED'`)
     .get(propertyId) as { t: number };
-  const creditPaid = db
+  const creditPaid = await db
     .prepare(`SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments WHERE property_id = ?`)
     .get(propertyId) as { p: number };
   const dueCredit = roundMoney(Math.max(0, Number(creditTot.t || 0) - Number(creditPaid.p || 0)));
@@ -3726,8 +3735,8 @@ interface LowStockItem {
   est_cost: number;
 }
 
-function getLowStock(db: DatabaseSync, propertyId: number): LowStockItem[] {
-  const rows = db
+async function getLowStock(db: Db, propertyId: number): Promise<LowStockItem[]> {
+  const rows = await db
     .prepare(
       `SELECT sb.warehouse_id, w.name_ar AS warehouse_name_ar, w.code AS warehouse_code,
               ii.id AS item_id, ii.sku, ii.name_ar, ii.uom, ii.reorder_level, ii.avg_cost, ii.pack_size, ii.pack_unit,
@@ -3748,9 +3757,9 @@ function getLowStock(db: DatabaseSync, propertyId: number): LowStockItem[] {
   // (forecast part omitted: the assistant reports the reorder list).
   const byItem = new Map<number, (typeof rows)[number]>();
   for (const r of rows) if (!byItem.has(r.item_id)) byItem.set(r.item_id, r);
-  return [...byItem.values()].map((r) => {
+  return await Promise.all([...byItem.values()].map(async (r) => {
     const totalQty = Number(
-      (db.prepare(
+      (await db.prepare(
         `SELECT COALESCE(SUM(sb.quantity), 0) AS t FROM stock_balances sb
          JOIN warehouses w ON w.id = sb.warehouse_id
          WHERE w.property_id = ? AND w.department = 'FB' AND sb.item_id = ?`
@@ -3770,7 +3779,7 @@ function getLowStock(db: DatabaseSync, propertyId: number): LowStockItem[] {
       packs_to_buy: packs,
       est_cost: roundMoney((packs > 0 ? packs * Number(r.pack_size) : toBuy) * Number(r.avg_cost || 0))
     };
-  });
+  }));
 }
 
 /* ------------------------- housekeeping (same queries as the Housekeeping page) -------------------------
@@ -3817,9 +3826,9 @@ export interface HousekeepingData {
   blocking: HkBlockingArrival[];
 }
 
-export function getHousekeepingData(db: DatabaseSync, propertyId: number, workDate?: string): HousekeepingData {
+export async function getHousekeepingData(db: Db, propertyId: number, workDate?: string): Promise<HousekeepingData> {
   const date = workDate || formatDateISO();
-  const roomStats = db
+  const roomStats = await db
     .prepare(
       `SELECT
          COUNT(*) AS total,
@@ -3828,14 +3837,14 @@ export function getHousekeepingData(db: DatabaseSync, propertyId: number, workDa
          SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
          SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active`
     )
     .get(propertyId) as Record<string, number>;
-  const roomsByHk = (status: string): string[] =>
-    (db
-      .prepare(`SELECT room_number FROM rooms WHERE property_id = ? AND is_active = 1 AND hk_status = ? ORDER BY room_number`)
+  const roomsByHk = async (status: string): Promise<string[]> =>
+    (await db
+      .prepare(`SELECT room_number FROM rooms WHERE property_id = ? AND is_active AND hk_status = ? ORDER BY room_number`)
       .all(propertyId, status) as Array<{ room_number: string }>).map((r) => String(r.room_number));
-  const tasks = db
+  const tasks = await db
     .prepare(
       `SELECT ht.*, r.room_number, r.hk_status, u1.full_name AS assigned_name
        FROM housekeeping_tasks ht
@@ -3846,7 +3855,7 @@ export function getHousekeepingData(db: DatabaseSync, propertyId: number, workDa
                 ht.due_at ASC NULLS LAST, ht.id DESC`
     )
     .all(propertyId, date) as Array<Record<string, unknown>>;
-  const blocking = db
+  const blocking = await db
     .prepare(
       `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
               s.early_check_in_requested, s.early_check_in_time, g.vip_level,
@@ -3866,9 +3875,9 @@ export function getHousekeepingData(db: DatabaseSync, propertyId: number, workDa
   return {
     workDate: date,
     dirtyCount: Number(roomStats.dirty || 0),
-    dirtyRooms: roomsByHk('DIRTY'),
+    dirtyRooms: await roomsByHk('DIRTY'),
     readyCount: Number(roomStats.ready || 0),
-    readyRooms: roomsByHk('READY'),
+    readyRooms: await roomsByHk('READY'),
     cleaningCount: Number(roomStats.cleaning || 0),
     inspectedCount: Number(roomStats.inspected || 0),
     tasks: tasks.map((t) => ({
@@ -3920,8 +3929,8 @@ export interface MyPendingItem {
   guest_name: string | null;
 }
 
-export function getMyPending(db: DatabaseSync, user: AuthUser): MyPendingItem[] {
-  const rows = db
+export async function getMyPending(db: Db, user: AuthUser): Promise<MyPendingItem[]> {
+  const rows = await db
     .prepare(
       `SELECT ar.*, bk.booking_number, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en
        FROM approval_requests ar
@@ -3931,12 +3940,13 @@ export function getMyPending(db: DatabaseSync, user: AuthUser): MyPendingItem[] 
        ORDER BY ar.requested_at DESC LIMIT 50`
     )
     .all(user.propertyId, user.id) as Array<Record<string, unknown>>;
+  const baseCurrency = await getBaseCurrency(db, user.propertyId);
   return rows.map((r) => ({
     id: Number(r.id),
     request_number: String(r.request_number || ''),
     request_type: operationTypeLabel(r.operation_type),
     amount: roundMoney(Number(r.amount || 0)),
-    currency: String(r.currency || getBaseCurrency(db, user.propertyId)),
+    currency: String(r.currency || baseCurrency),
     status: String(r.status || ''),
     requested_at: String(r.requested_at || ''),
     booking_number: r.booking_number ? String(r.booking_number) : null,
@@ -3964,13 +3974,13 @@ export interface LateTodayResult {
   absent: Array<{ employee_id: number; full_name: string; department: string; shift_name: string }>;
 }
 
-export function getLateToday(db: DatabaseSync, propertyId: number): LateTodayResult {
+export async function getLateToday(db: Db, propertyId: number): Promise<LateTodayResult> {
   const today = formatDateISO();
-  const grace = Number(getSetting(db, propertyId, 'hr_late_grace_minutes', '15')) || 0;
-  const employees = db
-    .prepare(`SELECT id, full_name, department, shift_name FROM employees WHERE property_id = ? AND is_active = 1 ORDER BY full_name`)
+  const grace = Number(await getSetting(db, propertyId, 'hr_late_grace_minutes', '15')) || 0;
+  const employees = await db
+    .prepare(`SELECT id, full_name, department, shift_name FROM employees WHERE property_id = ? AND is_active ORDER BY full_name`)
     .all(propertyId) as Array<{ id: number; full_name: string; department: string; shift_name: string }>;
-  const logs = db
+  const logs = await db
     .prepare(`SELECT * FROM attendance_logs WHERE property_id = ? AND work_date = ?`)
     .all(propertyId, today) as Array<{ employee_id: number; shift_name: string; check_in_at: string | null; status: string }>;
   const logByEmp = new Map(logs.map((l) => [Number(l.employee_id), l]));
@@ -3980,7 +3990,7 @@ export function getLateToday(db: DatabaseSync, propertyId: number): LateTodayRes
   for (const emp of employees) {
     const log = logByEmp.get(Number(emp.id));
     if (!log) {
-      const onLeave = db
+      const onLeave = await db
         .prepare(
           `SELECT 1 FROM leave_requests WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
            AND start_date <= ? AND end_date >= ? LIMIT 1`
@@ -4001,7 +4011,7 @@ export function getLateToday(db: DatabaseSync, propertyId: number): LateTodayRes
     let minutesLate: number | null = null;
     if (log.check_in_at) {
       const shift = String(log.shift_name || emp.shift_name || 'MORNING').toUpperCase();
-      const startStr = getSetting(db, propertyId, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
+      const startStr = await getSetting(db, propertyId, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
       const [sh, sm] = startStr.split(':').map((x) => Number(x) || 0);
       const startMin = sh * 60 + sm + grace;
       const timePart = String(log.check_in_at).slice(11, 16);
@@ -4035,18 +4045,20 @@ export interface AnomalyFlag {
 }
 
 /** Advisory-only rules from design doc §7.1 (cheap, data-backed). */
-export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFlag[] {
+export async function getAnomalyFlags(db: Db, propertyId: number): Promise<AnomalyFlag[]> {
   const flags: AnomalyFlag[] = [];
   const today = formatDateISO();
   const month = today.slice(0, 7);
-  const base = getBaseCurrency(db, propertyId);
+  const monthStart = `${month}-01`;
+  const monthEndExcl = nextMonthStart(month);
+  const base = await getBaseCurrency(db, propertyId);
 
   // 1. Voids > 2% of revenue (this month, POS voids vs POSTED revenue).
   try {
-    const voids = db
-      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders WHERE property_id = ? AND payment_status = 'VOIDED' AND substr(created_at, 1, 7) = ?`)
-      .get(propertyId, month) as { n: number; t: number };
-    const pnl = getMonthlyPnL(db, propertyId, 1);
+    const voids = await db
+      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders WHERE property_id = ? AND payment_status = 'VOIDED' AND created_at >= ? AND created_at < ?`)
+      .get(propertyId, monthStart, monthEndExcl) as { n: number; t: number };
+    const pnl = await getMonthlyPnL(db, propertyId, 1);
     const revenue = pnl.months.find((m) => m.month === month)?.revenue ?? 0;
     if (revenue > 0 && Number(voids.t || 0) > revenue * 0.02) {
       flags.push({
@@ -4062,14 +4074,14 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
 
   // 2. Discount without a written reason (POS orders, last 30 days).
   try {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT id, discount_amount, created_at FROM pos_orders
          WHERE property_id = ? AND discount_amount > 0 AND (discount_reason IS NULL OR TRIM(discount_reason) = '')
-           AND date(created_at) >= date('now', '-30 days') AND payment_status != 'VOIDED'
+           AND created_at >= ? AND payment_status != 'VOIDED'
          ORDER BY created_at DESC LIMIT 5`
       )
-      .all(propertyId) as Array<{ id: number; discount_amount: number; created_at: string }>;
+      .all(propertyId, addDaysISO(today, -30)) as Array<{ id: number; discount_amount: number; created_at: string }>;
     for (const r of rows) {
       flags.push({
         rule: 'discount_without_reason',
@@ -4087,14 +4099,14 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
   // no note explains it (notes empty). Kept narrow: FIXED/PERCENT
   // discounts on active bookings, last 30 days, max 5.
   try {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT booking_number, discount_type, discount_value FROM bookings
          WHERE property_id = ? AND discount_type IN ('PERCENT','FIXED') AND discount_value > 0
-           AND status NOT IN ('CANCELLED','NO_SHOW') AND created_at >= date('now', '-30 days')
+           AND status NOT IN ('CANCELLED','NO_SHOW') AND created_at >= ?
          ORDER BY created_at DESC LIMIT 5`
       )
-      .all(propertyId) as Array<{ booking_number: string; discount_type: string; discount_value: number }>;
+      .all(propertyId, addDaysISO(today, -30)) as Array<{ booking_number: string; discount_type: string; discount_value: number }>;
     for (const r of rows) {
       flags.push({
         rule: 'booking_discount_unexplained',
@@ -4111,7 +4123,7 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
   // A booking covered only by pending payments is NOT flagged here: the
   // money was recorded, it is just awaiting confirmation.
   try {
-    const board = getBoardData(db, propertyId);
+    const board = await getBoardData(db, propertyId);
     for (const c of board.checkedOutWithBalance.slice(0, 5)) {
       if (c.guest_due <= 0.01) continue;
       flags.push({
@@ -4127,14 +4139,14 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
 
   // 5. Pending aging — approval requests pending > 3 days.
   try {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT ar.request_number, ar.operation_type, ar.amount, ar.currency, ar.requested_at, u.full_name AS requester_name
          FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
-         WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL' AND date(ar.requested_at) <= date('now', '-3 days')
+         WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL' AND ar.requested_at < ?
          ORDER BY ar.requested_at ASC LIMIT 5`
       )
-      .all(propertyId) as Array<{ request_number: string; operation_type: string; amount: number; currency: string; requested_at: string; requester_name: string }>;
+      .all(propertyId, addDaysISO(today, -2)) as Array<{ request_number: string; operation_type: string; amount: number; currency: string; requested_at: string; requester_name: string }>;
     for (const r of rows) {
       const ageDays = Math.max(0, Math.floor((new Date(`${today}T00:00:00Z`).getTime() - new Date(`${String(r.requested_at).slice(0, 10)}T00:00:00Z`).getTime()) / 86400000));
       flags.push({
@@ -4149,24 +4161,35 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
   } catch { /* ignore */ }
 
   // 6. Duplicate same-amount + same-category expense, same day.
+  // (GROUP_CONCAT is SQLite-only, so the grouping is done in JS —
+  // same groups, same order, same evidence text.)
   try {
-    const rows = db
+    const rawRows = await db
       .prepare(
-        `SELECT e.expense_date, e.category_id, ec.name_ar AS category_name, e.amount, COUNT(*) AS n,
-                GROUP_CONCAT(e.voucher_number) AS vouchers, GROUP_CONCAT(u.full_name) AS recorders
+        `SELECT e.expense_date, e.category_id, ec.name_ar AS category_name, e.amount,
+                e.voucher_number, u.full_name AS recorder_name
          FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
          LEFT JOIN users u ON u.id = e.recorded_by
-         WHERE e.property_id = ? AND e.expense_date >= date('now', '-30 days')
-         GROUP BY e.expense_date, e.category_id, e.amount HAVING COUNT(*) > 1
-         ORDER BY e.expense_date DESC LIMIT 5`
+         WHERE e.property_id = ? AND e.expense_date >= ?
+         ORDER BY e.expense_date DESC`
       )
-      .all(propertyId) as Array<{ expense_date: string; category_id: number; category_name: string; amount: number; n: number; vouchers: string; recorders: string }>;
+      .all(propertyId, addDaysISO(today, -30)) as Array<{ expense_date: string; category_id: number; category_name: string; amount: number; voucher_number: string | null; recorder_name: string | null }>;
+    const groups = new Map<string, { expense_date: string; category_id: number; category_name: string; amount: number; n: number; vouchers: string[]; recorders: string[] }>();
+    for (const row of rawRows) {
+      const key = `${row.expense_date}|${row.category_id}|${Number(row.amount || 0)}`;
+      const g = groups.get(key) || { expense_date: row.expense_date, category_id: row.category_id, category_name: row.category_name, amount: Number(row.amount || 0), n: 0, vouchers: [] as string[], recorders: [] as string[] };
+      g.n += 1;
+      if (row.voucher_number != null && row.voucher_number !== '') g.vouchers.push(String(row.voucher_number));
+      if (row.recorder_name != null && row.recorder_name !== '') g.recorders.push(String(row.recorder_name));
+      groups.set(key, g);
+    }
+    const rows = [...groups.values()].filter((g) => g.n > 1).slice(0, 5);
     for (const r of rows) {
       flags.push({
         rule: 'duplicate_expense_same_day',
         severity: 'medium',
         evidence: {
-          text: `مصروف مكرر: ${fmtMoney(Number(r.amount || 0), base)} في فئة «${r.category_name}» بتاريخ ${r.expense_date} — ${r.n} مرات (${String(r.vouchers || '')}). قد يكون إدخالًا مكررًا.`,
+          text: `مصروف مكرر: ${fmtMoney(Number(r.amount || 0), base)} في فئة «${r.category_name}» بتاريخ ${r.expense_date} — ${r.n} مرات (${r.vouchers.join(',')}). قد يكون إدخالًا مكررًا.`,
           ref: `expenses • ${r.expense_date} • ${r.category_name}`
         }
       });
@@ -4179,9 +4202,17 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
   // BANK_TRANSFER. Cash needs no reference (the cash in hand is the
   // proof). Last 30 days, max 5.
   try {
-    const hasProofCol = (db.prepare(`SELECT COUNT(*) AS n FROM pragma_table_info('payments') WHERE name = 'proof_photo_path'`).get() as { n: number }).n > 0;
+    // Column-existence probe without PRAGMA (SQLite-only): the column is
+    // present in the current schema on both backends; on an old SQLite
+    // DB without it the probe query fails and the proof condition is skipped.
+    let hasProofCol = true;
+    try {
+      await db.prepare(`SELECT proof_photo_path FROM payments LIMIT 0`).all();
+    } catch {
+      hasProofCol = false;
+    }
     const proofExpr = hasProofCol ? `AND (p.proof_photo_path IS NULL OR p.proof_photo_path = '')` : '';
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT p.id, p.payment_number, p.amount, p.currency, p.payment_method, p.created_at, cc.kind AS container_kind
          FROM payments p LEFT JOIN cash_containers cc ON cc.id = p.container_id
@@ -4189,10 +4220,10 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
            AND (cc.kind IN ('INSTAPAY','WALLET','BANK') OR p.payment_method IN ('WALLET','BANK_TRANSFER'))
            AND (p.gateway_reference IS NULL OR TRIM(p.gateway_reference) = '')
            ${proofExpr}
-           AND date(p.created_at) >= date('now', '-30 days')
+           AND p.created_at >= ?
          ORDER BY p.created_at DESC LIMIT 5`
       )
-      .all(propertyId) as Array<{ id: number; payment_number: string; amount: number; currency: string; payment_method: string; created_at: string; container_kind: string }>;
+      .all(propertyId, addDaysISO(today, -30)) as Array<{ id: number; payment_number: string; amount: number; currency: string; payment_method: string; created_at: string; container_kind: string }>;
     for (const r of rows) {
       flags.push({
         rule: 'electronic_payment_without_reference',
@@ -4220,23 +4251,23 @@ export function getAnomalyFlags(db: DatabaseSync, propertyId: number): AnomalyFl
  * container is counted once in the grand total. FX uses the latest
  * stored rate; a currency with no stored rate is excluded and named.
  */
-export function getCashSnapshot(db: DatabaseSync, propertyId: number, atDate: string): {
+export async function getCashSnapshot(db: Db, propertyId: number, atDate: string): Promise<{
   date: string;
   baseCurrency: string;
   containers: Array<{ code: string; name_ar: string; currency: string; balance: number; balance_base: number }>;
   grandTotalBase: number;
   unconvertedCurrencies: string[];
-} {
-  const base = getBaseCurrency(db, propertyId);
+}> {
+  const base = await getBaseCurrency(db, propertyId);
   const atEnd = `${atDate} 23:59:59`;
-  const containers = db
-    .prepare(`SELECT id, code, name_ar, currency, opening_balance FROM cash_containers WHERE property_id = ? AND is_active = 1 ORDER BY id ASC`)
+  const containers = await db
+    .prepare(`SELECT id, code, name_ar, currency, opening_balance FROM cash_containers WHERE property_id = ? AND is_active ORDER BY id ASC`)
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string; currency: string; opening_balance: number }>;
   const out: Array<{ code: string; name_ar: string; currency: string; balance: number; balance_base: number }> = [];
   const unconverted = new Set<string>();
   let grand = 0;
   for (const c of containers) {
-    const last = db
+    const last = await db
       .prepare(
         `SELECT balance_after FROM cash_container_transactions
          WHERE property_id = ? AND container_id = ? AND created_at <= ?
@@ -4247,7 +4278,7 @@ export function getCashSnapshot(db: DatabaseSync, propertyId: number, atDate: st
     const cur = String(c.currency || base).toUpperCase();
     let balanceBase = balance;
     if (cur !== base.toUpperCase()) {
-      const rate = storedRateOrNull(db, propertyId, cur, base);
+      const rate = await storedRateOrNull(db, propertyId, cur, base);
       if (rate === null) {
         unconverted.add(cur);
         out.push({ code: c.code, name_ar: c.name_ar, currency: cur, balance, balance_base: 0 });
@@ -4263,14 +4294,14 @@ export function getCashSnapshot(db: DatabaseSync, propertyId: number, atDate: st
 
 /* ------------------------- booking lookup ------------------------- */
 
-function findBookingByNumber(db: DatabaseSync, propertyId: number, bookingNumber: string) {
-  return db
+async function findBookingByNumber(db: Db, propertyId: number, bookingNumber: string) {
+  return await db
     .prepare(`SELECT id, booking_number, status, currency FROM bookings WHERE property_id = ? AND booking_number = ?`)
     .get(propertyId, bookingNumber) as { id: number; booking_number: string; status: string; currency: string } | undefined;
 }
 
-function findBookingByRoom(db: DatabaseSync, propertyId: number, roomNumber: string) {
-  const row = db
+async function findBookingByRoom(db: Db, propertyId: number, roomNumber: string) {
+  const row = await db
     .prepare(
       `SELECT b.id, b.booking_number, b.status, b.currency, s.status AS stay_status
        FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -4281,18 +4312,18 @@ function findBookingByRoom(db: DatabaseSync, propertyId: number, roomNumber: str
   return row;
 }
 
-function findBookingsByGuestName(db: DatabaseSync, propertyId: number, query: string) {
+async function findBookingsByGuestName(db: Db, propertyId: number, query: string) {
   const like = `%${query}%`;
-  const guests = db
+  const guests = await db
     .prepare(
       `SELECT id, full_name, full_name_ar FROM guests
-       WHERE property_id = ? AND merged_into_guest_id IS NULL AND (full_name LIKE ? OR full_name_ar LIKE ? OR phone LIKE ?)
+       WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) OR lower(full_name_ar) LIKE lower(?) OR phone LIKE ?)
        LIMIT 5`
     )
     .all(propertyId, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string }>;
   const out: Array<{ guest: { id: number; full_name: string; full_name_ar: string }; booking: { id: number; booking_number: string; status: string; currency: string } | undefined }> = [];
   for (const g of guests) {
-    const booking = db
+    const booking = await db
       .prepare(
         `SELECT id, booking_number, status, currency FROM bookings
          WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
@@ -4304,8 +4335,8 @@ function findBookingsByGuestName(db: DatabaseSync, propertyId: number, query: st
   return out;
 }
 
-function bookingBalanceText(db: DatabaseSync, booking: { id: number; booking_number: string; status: string; currency: string }, baseCurrency: string): { text: string; source: string } {
-  const fin = getBookingFinancialSummary(db, booking.id);
+async function bookingBalanceText(db: Db, booking: { id: number; booking_number: string; status: string; currency: string }, baseCurrency: string): Promise<{ text: string; source: string }> {
+  const fin = await getBookingFinancialSummary(db, booking.id);
   const cur = String(fin.currency || booking.currency || baseCurrency);
   const lines = [
     `الحجز ${booking.booking_number} — المتبقي عليه ${fmtMoney(fin.guestDue, cur)}.`,
@@ -4337,10 +4368,13 @@ interface ChannelReceivable {
   baseCurrency: string;
 }
 
-function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelReceivable {
-  const base = getBaseCurrency(db, propertyId);
-  const accountBalance = (code: string): number => {
-    const row = db
+async function getChannelReceivable(db: Db, propertyId: number): Promise<ChannelReceivable> {
+  const base = await getBaseCurrency(db, propertyId);
+  const month = formatDateISO().slice(0, 7);
+  const monthStart = `${month}-01`;
+  const monthEndExcl = nextMonthStart(month);
+  const accountBalance = async (code: string): Promise<number> => {
+    const row = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -4350,25 +4384,25 @@ function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelRece
       .get(propertyId, code) as { net: number };
     return roundMoney(Number(row.net || 0));
   };
-  const commissionMonth = db
+  const commissionMonth = await db
     .prepare(
       `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
        WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED') AND coa.code = '5205'
-         AND substr(je.entry_date, 1, 7) = ?`
+         AND je.entry_date >= ? AND je.entry_date < ?`
     )
-    .get(propertyId, formatDateISO().slice(0, 7)) as { net: number };
+    .get(propertyId, monthStart, monthEndExcl) as { net: number };
 
-  const channels = db
-    .prepare(`SELECT id, code, name_ar FROM channels WHERE property_id = ? AND is_active = 1 ORDER BY id ASC`)
+  const channels = await db
+    .prepare(`SELECT id, code, name_ar FROM channels WHERE property_id = ? AND is_active ORDER BY id ASC`)
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string }>;
   const perChannel: ChannelReceivable['perChannel'] = [];
   let totalRemaining = 0;
   for (const ch of channels) {
     const code = String(ch.code).toUpperCase();
     const glCode = code.includes('BOOKING') ? '1205' : code.includes('AIRBNB') ? '1206' : null;
-    const settlements = db
+    const settlements = await db
       .prepare(
         `SELECT COALESCE(SUM(gross_total), 0) AS gross, COALESCE(SUM(commission_total), 0) AS comm,
                 COALESCE(SUM(net_expected), 0) AS expected, COALESCE(SUM(received_total), 0) AS received
@@ -4377,7 +4411,7 @@ function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelRece
       .get(propertyId, ch.id) as { gross: number; comm: number; expected: number; received: number };
     // Outstanding on channel-collected stays not yet in a settlement:
     // sum getChannelOutstanding over their bookings.
-    const openStays = db
+    const openStays = await db
       .prepare(
         `SELECT DISTINCT s.booking_id FROM stays s JOIN bookings b ON b.id = s.booking_id
          WHERE s.property_id = ? AND b.channel_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED'
@@ -4386,7 +4420,7 @@ function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelRece
       .all(propertyId, ch.id) as Array<{ booking_id: number }>;
     let openOutstanding = 0;
     for (const s of openStays) {
-      openOutstanding = roundMoney(openOutstanding + getChannelOutstanding(db, propertyId, Number(s.booking_id)).outstanding);
+      openOutstanding = roundMoney(openOutstanding + (await getChannelOutstanding(db, propertyId, Number(s.booking_id))).outstanding);
     }
     const expected = roundMoney(Number(settlements.expected || 0) + openOutstanding);
     const received = roundMoney(Number(settlements.received || 0));
@@ -4395,7 +4429,7 @@ function getChannelReceivable(db: DatabaseSync, propertyId: number): ChannelRece
     perChannel.push({
       code: ch.code,
       name_ar: ch.name_ar,
-      glBalance: glCode ? accountBalance(glCode) : 0,
+      glBalance: glCode ? await accountBalance(glCode) : 0,
       expected,
       received,
       remaining,
@@ -4420,15 +4454,15 @@ interface JournalTraceHit {
   lines: Array<{ account_code: string; account_name_ar: string; debit: number; credit: number }>;
 }
 
-function traceJournals(db: DatabaseSync, propertyId: number, journalNumber?: string, amount?: number): JournalTraceHit[] {
+async function traceJournals(db: Db, propertyId: number, journalNumber?: string, amount?: number): Promise<JournalTraceHit[]> {
   let entries: Array<Record<string, unknown>>;
   if (journalNumber) {
     const full = /^JE-\d{4}-\d{4}$/.test(journalNumber)
-      ? db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number = ?`).all(propertyId, journalNumber)
-      : db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number LIKE ? ORDER BY id DESC LIMIT 10`).all(propertyId, `%${journalNumber}%`);
+      ? await db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number = ?`).all(propertyId, journalNumber)
+      : await db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND lower(entry_number) LIKE lower(?) ORDER BY id DESC LIMIT 10`).all(propertyId, `%${journalNumber}%`);
     entries = full as Array<Record<string, unknown>>;
   } else if (amount !== undefined) {
-    entries = db
+    entries = await db
       .prepare(
         `SELECT * FROM journal_entries WHERE property_id = ? AND (total_debit = ? OR total_credit = ?) ORDER BY entry_date DESC, id DESC LIMIT 10`
       )
@@ -4436,8 +4470,8 @@ function traceJournals(db: DatabaseSync, propertyId: number, journalNumber?: str
   } else {
     return [];
   }
-  return entries.map((e) => {
-    const lines = db
+  return await Promise.all(entries.map(async (e) => {
+    const lines = await db
       .prepare(
         `SELECT jl.*, coa.code AS account_code, coa.name_ar AS account_name_ar
          FROM journal_lines jl JOIN chart_of_accounts coa ON coa.id = jl.account_id
@@ -4461,21 +4495,21 @@ function traceJournals(db: DatabaseSync, propertyId: number, journalNumber?: str
         credit: roundMoney(Number(l.credit || 0))
       }))
     };
-  });
+  }));
 }
 
 /* ------------------------- main entry ------------------------- */
 
 const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «حصلنا كام النهاردة؟» — «كسبنا كام الشهر ده؟»';
 
-export function answerQuestion(
-  db: DatabaseSync,
+export async function answerQuestion(
+  db: Db,
   user: AuthUser,
   rawQuestion: string,
   ctx?: AssistantContext | null,
   currentPage?: string,
   lastAnswer?: string
-): AssistantAnswer {
+): Promise<AssistantAnswer> {
   // Learned mappings (wave-3 item 21): apply the labels the user
   // taught («الغرفة الذهبية» → «غرفة 101») to the question BEFORE
   // follow-up resolution and detection, so the normal router answers
@@ -4488,11 +4522,11 @@ export function answerQuestion(
   // on later money answers about the same metric (disputeNoteFor).
   const preDetected = detectIntent(rawQuestion);
   const isLearn = preDetected.intent === 'learn_correction' || preDetected.intent === 'learn_list';
-  const mappings = loadLearnedMappings(db, user.propertyId);
+  const mappings = await loadLearnedMappings(db, user.propertyId);
   const { text: aliased, applied } = isLearn
     ? { text: rawQuestion, applied: [] as LearnedMapping[] }
     : applyLearnedMappings(rawQuestion, mappings);
-  const result = answerQuestionInner(db, user, aliased, ctx, currentPage, lastAnswer);
+  const result = await answerQuestionInner(db, user, aliased, ctx, currentPage, lastAnswer);
   if (
     applied.length > 0 &&
     !result.refused &&
@@ -4503,20 +4537,20 @@ export function answerQuestion(
     result.answer += `\n\n💡 استخدمت الاسم اللي علمتني إياه: ${notes} — حسب ما قلتلي قبل كده.`;
   }
   if (!result.refused) {
-    const disputeNote = disputeNoteFor(db, user.propertyId, aliased, result.intent);
+    const disputeNote = await disputeNoteFor(db, user.propertyId, aliased, result.intent);
     if (disputeNote) result.answer += disputeNote;
   }
   return result;
 }
 
-function answerQuestionInner(
-  db: DatabaseSync,
+async function answerQuestionInner(
+  db: Db,
   user: AuthUser,
   rawQuestion: string,
   ctx?: AssistantContext | null,
   currentPage?: string,
   lastAnswer?: string
-): AssistantAnswer {
+): Promise<AssistantAnswer> {
   // Multi-turn context (v2): a follow-up is rewritten into a complete
   // question first («خاليهم 70» → «معاي 70 فرد يوم 2027-06-20»), so
   // the detector below never sees a fragment.
@@ -4543,7 +4577,7 @@ function answerQuestionInner(
         if (!hasPerm(user, 'housekeeping.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const hk = getHousekeepingData(db, pid);
+        const hk = await getHousekeepingData(db, pid);
         const src = [`النظافة وتجهيز الغرف • ${today}`];
         if (intent === 'hk_dirty_count') {
           const cleaningPart = hk.cleaningCount > 0 ? ` وفيه ${hk.cleaningCount} غرفة قيد التنظيف.` : '';
@@ -4571,7 +4605,7 @@ function answerQuestionInner(
         }
         if (intent === 'hk_room_cleaner') {
           const roomNumber = detected.roomNumber || '';
-          const room = db
+          const room = await db
             .prepare(`SELECT id, room_number, hk_status FROM rooms WHERE property_id = ? AND room_number = ?`)
             .get(pid, roomNumber) as { id: number; room_number: string; hk_status: string } | undefined;
           if (!room) {
@@ -4614,8 +4648,8 @@ function answerQuestionInner(
           return { intent, answer: `${summary} ${items}${more}.`, sources: src, refused: false };
         }
         if (intent === 'hk_points_leader') {
-          const board = hkLeaderboard(db, pid, 'day', today);
-          const lb = getLeaderboardData(db, pid, user);
+          const board = await hkLeaderboard(db, pid, 'day', today);
+          const lb = await getLeaderboardData(db, pid, user);
           const rich: HousekeepingRich = {
             kind: 'housekeeping',
             date: today,
@@ -4673,18 +4707,18 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'hk_assignment') {
-          const r = getAssignmentAnswer(db, pid, user);
+          const r = await getAssignmentAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'hk_room_status') {
-          const r = getRoomStatusAnswer(db, pid, detected.roomNumber || '', user);
+          const r = await getRoomStatusAnswer(db, pid, detected.roomNumber || '', user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'hk_absence') {
-          const r = getAbsenceAnswer(db, pid, detected.roomNumber, user);
+          const r = await getAbsenceAnswer(db, pid, detected.roomNumber, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getLateRoomsAnswer(db, pid, user);
+        const r = await getLateRoomsAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       // Wave-1 item 6: shifts & staff. Same gate as GET /api/shifts
@@ -4702,22 +4736,22 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'shift_now') {
-          const r = getShiftNowAnswer(db, pid, user);
+          const r = await getShiftNowAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'shift_next') {
-          const r = getShiftNextAnswer(db, pid, user);
+          const r = await getShiftNextAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'shift_shortage') {
-          const r = getShortageAnswer(db, pid, user);
+          const r = await getShortageAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'shift_handover') {
-          const r = getHandoverAnswer(db, pid, user);
+          const r = await getHandoverAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getShiftAbsenceAnswer(db, pid, user);
+        const r = await getShiftAbsenceAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       // Wave-1 item 7: channels — Booking.com monthly receivable +
@@ -4737,21 +4771,21 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'channel_monthly') {
-          const r = getChannelsMonthlyAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          const r = await getChannelsMonthlyAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
           if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'channel_commission') {
-          const r = getChannelCommissionAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
+          const r = await getChannelCommissionAnswer(db, pid, user, { channelCode: detected.channelCode, periodMonth: detected.periodMonth });
           if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'channel_airbnb') {
-          const r = getChannelAirbnbAnswer(db, pid, user, { periodMonth: detected.periodMonth });
+          const r = await getChannelAirbnbAnswer(db, pid, user, { periodMonth: detected.periodMonth });
           if (!r) return refusalAnswer(intent, PERMISSION_REFUSAL);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getChannelCollectionAnswer(db, pid, user, {
+        const r = await getChannelCollectionAnswer(db, pid, user, {
           channelCode: detected.channelCode,
           bookingNumber: detected.bookingNumber,
           roomNumber: detected.roomNumber
@@ -4774,28 +4808,28 @@ function answerQuestionInner(
         }
         const canSeeProfit = canSeeBuffetProfit(user);
         if (intent === 'fb_low_stock') {
-          const r = getFbLowStockAnswer(db, pid, user, canSeeProfit);
+          const r = await getFbLowStockAnswer(db, pid, user, canSeeProfit);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fb_sales_today') {
-          const r = getFbSalesAnswer(db, pid, user, canSeeProfit);
+          const r = await getFbSalesAnswer(db, pid, user, canSeeProfit);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fb_top_sellers') {
           const qn = normalizeArabic(question);
           const todayOnly = qn.includes('النهارده') || qn.includes('اليوم');
-          const r = getFbTopSellersAnswer(db, pid, user, canSeeProfit, todayOnly);
+          const r = await getFbTopSellersAnswer(db, pid, user, canSeeProfit, todayOnly);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fb_open_invoices') {
-          const r = getFbOpenInvoicesAnswer(db, pid, user, canSeeProfit);
+          const r = await getFbOpenInvoicesAnswer(db, pid, user, canSeeProfit);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fb_recipe_cost') {
-          const r = getFbRecipeAnswer(db, pid, user, canSeeProfit, question);
+          const r = await getFbRecipeAnswer(db, pid, user, canSeeProfit, question);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
+        const r = await getFbStaffAccountsAnswer(db, pid, user, canSeeProfit);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'price_action': {
@@ -4822,7 +4856,7 @@ function answerQuestionInner(
               refused: false
             };
           }
-          const r = getPriceSuggestAnswer(db, pid, user, {
+          const r = await getPriceSuggestAnswer(db, pid, user, {
             roomNumber: detected.roomNumber,
             typeCode: detected.priceTypeCode,
             dateISO: detected.priceDate
@@ -4830,17 +4864,17 @@ function answerQuestionInner(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'price_weekend') {
-          const r = getPriceWeekendAnswer(db, pid, user);
+          const r = await getPriceWeekendAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'price_channel_compare') {
-          const r = getPriceChannelCompareAnswer(db, pid, user, {
+          const r = await getPriceChannelCompareAnswer(db, pid, user, {
             typeCode: detected.priceTypeCode,
             dateISO: detected.priceDate
           });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getPriceAnomaliesAnswer(db, pid, user);
+        const r = await getPriceAnomaliesAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'forecast_occupancy':
@@ -4855,21 +4889,21 @@ function answerQuestionInner(
           if (!canSeeForecastOffer(user)) {
             return refusalAnswer(intent, PERMISSION_REFUSAL);
           }
-          const r = getForecastOfferAnswer(db, pid, user);
+          const r = await getForecastOfferAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (!canSeeForecast(user)) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'forecast_occupancy') {
-          const r = getForecastOccupancyAnswer(db, pid, user);
+          const r = await getForecastOccupancyAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'forecast_empty_nights') {
-          const r = getForecastEmptyNightsAnswer(db, pid, user);
+          const r = await getForecastEmptyNightsAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getForecastPeakAnswer(db, pid, user);
+        const r = await getForecastPeakAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'search_guest':
@@ -4893,7 +4927,7 @@ function answerQuestionInner(
         });
         if (intent === 'search_guest') {
           if (!canSeeSearchGuest(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = searchGuestsAnswer(db, user, detected.searchQuery || '');
+          const r = await searchGuestsAnswer(db, user, detected.searchQuery || '');
           return r.status === 'ok'
             ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
             : notFound(r.message);
@@ -4901,34 +4935,34 @@ function answerQuestionInner(
         if (intent === 'search_booking') {
           if (detected.invoiceNumber) {
             if (!canSeeSearchInvoice(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-            const r = searchInvoiceAnswer(db, user, detected.invoiceNumber);
+            const r = await searchInvoiceAnswer(db, user, detected.invoiceNumber);
             return r.status === 'ok'
               ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
               : notFound(r.message);
           }
           if (!canSeeSearchBooking(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = searchBookingAnswer(db, user, detected.bookingNumber || '');
+          const r = await searchBookingAnswer(db, user, detected.bookingNumber || '');
           return r.status === 'ok'
             ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
             : notFound(r.message);
         }
         if (intent === 'search_room') {
           if (!canSeeSearchBooking(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = searchRoomBookingsAnswer(db, user, detected.roomNumber || '');
+          const r = await searchRoomBookingsAnswer(db, user, detected.roomNumber || '');
           return r.status === 'ok'
             ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
             : notFound(r.message);
         }
         if (intent === 'search_notes') {
           if (!canSeeSearchGuest(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = searchNotesAnswer(db, user, detected.searchQuery || '');
+          const r = await searchNotesAnswer(db, user, detected.searchQuery || '');
           return r.status === 'ok'
             ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
             : notFound(r.message);
         }
         // search_employee
         if (!canSeeSearchEmployee(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-        const r = searchEmployeesAnswer(db, user, detected.searchQuery || '');
+        const r = await searchEmployeesAnswer(db, user, detected.searchQuery || '');
         return r.status === 'ok'
           ? { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich }
           : notFound(r.message);
@@ -4948,22 +4982,22 @@ function answerQuestionInner(
         // standard permission refusal — no names, no numbers.
         if (intent === 'ops_night_audit') {
           if (!canSeeNightAudit(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = getNightAuditAnswer(db, pid, user);
+          const r = await getNightAuditAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'ops_maintenance') {
           if (!canSeeMaintenance(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = getMaintenanceAnswer(db, pid, user, detected.roomNumber);
+          const r = await getMaintenanceAnswer(db, pid, user, detected.roomNumber);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'ops_leaderboard') {
           if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-          const r = getLeaderboardAnswer(db, pid, user, detected.opsPeriod || 'day');
+          const r = await getLeaderboardAnswer(db, pid, user, detected.opsPeriod || 'day');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         // ops_lost_found
         if (!canSeeOpsHousekeeping(user)) return refusalAnswer(intent, PERMISSION_REFUSAL);
-        const r = getLostFoundAnswer(db, pid, user, detected.opsLostStatus ?? null);
+        const r = await getLostFoundAnswer(db, pid, user, detected.opsLostStatus ?? null);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'wa_welcome':
@@ -4981,7 +5015,7 @@ function answerQuestionInner(
           intent === 'wa_foreign'
             ? detected.waTemplate || 'welcome'
             : (intent.slice(3) as WaDraftTemplate);
-        const r = getWhatsAppDraftAnswer(db, user, {
+        const r = await getWhatsAppDraftAnswer(db, user, {
           template,
           language: intent === 'wa_foreign' ? 'en' : 'ar',
           guestQuery: detected.guestQuery,
@@ -5018,7 +5052,7 @@ function answerQuestionInner(
                 : intent === 'rr_review_positive'
                   ? 'review_positive'
                   : 'review_ask';
-        const r = getReviewReplyAnswer(db, user, {
+        const r = await getReviewReplyAnswer(db, user, {
           kind,
           language: detected.rrLanguage,
           guestQuery: detected.guestQuery,
@@ -5046,18 +5080,18 @@ function answerQuestionInner(
           return { intent, answer: FX_ACTION_REFUSAL, sources: [`أسعار الصرف • ${today}`], refused: false, rich: null };
         }
         if (intent === 'fx_rate') {
-          const r = getFxRateAnswer(db, user, { from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          const r = await getFxRateAnswer(db, user, { from: detected.fxFromCurrency, to: detected.fxToCurrency });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fx_convert') {
-          const r = getFxConvertAnswer(db, user, { amount: detected.fxAmount, from: detected.fxFromCurrency, to: detected.fxToCurrency });
+          const r = await getFxConvertAnswer(db, user, { amount: detected.fxAmount, from: detected.fxFromCurrency, to: detected.fxToCurrency });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'fx_currencies') {
-          const r = getFxCurrenciesAnswer(db, user);
+          const r = await getFxCurrenciesAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getFxExchangeAnswer(db, user, { amount: detected.fxAmount, fromCurrency: detected.fxFromCurrency, toCurrency: detected.fxToCurrency });
+        const r = await getFxExchangeAnswer(db, user, { amount: detected.fxAmount, fromCurrency: detected.fxFromCurrency, toCurrency: detected.fxToCurrency });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'appr_list':
@@ -5079,18 +5113,18 @@ function answerQuestionInner(
           if (!detected.approvalNumber) {
             return { intent, answer: 'قولي رقم الموافقة — مثال APR-2026-0001 — أو اسألني «إيه الموافقات المعلقة؟» عشان تشوف الأرقام الموجودة.', sources: [`مركز الموافقات • ${today}`], refused: false, rich: null };
           }
-          const r = getApprDetailAnswer(db, user, detected.approvalNumber);
+          const r = await getApprDetailAnswer(db, user, detected.approvalNumber);
           return { intent, answer: r.answer, sources: r.sources, refused: r.refused, rich: r.rich };
         }
         if (intent === 'appr_urgent') {
-          const r = getApprUrgentAnswer(db, user);
+          const r = await getApprUrgentAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'appr_by_requester') {
-          const r = getApprByRequesterAnswer(db, user);
+          const r = await getApprByRequesterAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getApprListAnswer(db, user);
+        const r = await getApprListAnswer(db, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'audit_today':
@@ -5108,22 +5142,22 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'audit_booking_history') {
-          const r = getAuditBookingHistoryAnswer(db, user, detected.auditBookingNumber, detected.auditRoomNumber);
+          const r = await getAuditBookingHistoryAnswer(db, user, detected.auditBookingNumber, detected.auditRoomNumber);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'audit_price_change') {
-          const r = getAuditPriceChangeAnswer(db, user, detected.auditRoomNumber);
+          const r = await getAuditPriceChangeAnswer(db, user, detected.auditRoomNumber);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'audit_logins') {
-          const r = getAuditLoginsAnswer(db, user, detected.auditDateOffset ?? 0);
+          const r = await getAuditLoginsAnswer(db, user, detected.auditDateOffset ?? 0);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'audit_approval_decisions') {
-          const r = getAuditApprovalDecisionsAnswer(db, user, detected.auditDateOffset ?? 0, detected.auditDecisionFilter ?? 'all');
+          const r = await getAuditApprovalDecisionsAnswer(db, user, detected.auditDateOffset ?? 0, detected.auditDecisionFilter ?? 'all');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getAuditTodayAnswer(db, user, detected.auditDateOffset ?? 0);
+        const r = await getAuditTodayAnswer(db, user, detected.auditDateOffset ?? 0);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'corp_balance':
@@ -5140,14 +5174,14 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'corp_all') {
-          const r = getCorpAllAnswer(db, user);
+          const r = await getCorpAllAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'corp_paid') {
-          const r = getCorpPaidAnswer(db, user, detected.corpQuery, detected.corpPeriod ?? 'month');
+          const r = await getCorpPaidAnswer(db, user, detected.corpQuery, detected.corpPeriod ?? 'month');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getCorpBalanceAnswer(db, user, detected.corpQuery);
+        const r = await getCorpBalanceAnswer(db, user, detected.corpQuery);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'share_partner':
@@ -5165,8 +5199,7 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'share_status') {
-          const r = getShareStatusAnswer(
-            db,
+          const r = await getShareStatusAnswer(db,
             user,
             detected.sharePeriod ?? 'all',
             detected.shareStatusFilter ?? 'all',
@@ -5175,10 +5208,10 @@ function answerQuestionInner(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'share_withdrawals') {
-          const r = getShareWithdrawalsAnswer(db, user, detected.shareQuery, detected.sharePeriod ?? 'all');
+          const r = await getShareWithdrawalsAnswer(db, user, detected.shareQuery, detected.sharePeriod ?? 'all');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getSharePartnerAnswer(db, user, detected.shareQuery);
+        const r = await getSharePartnerAnswer(db, user, detected.shareQuery);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'docs_missing':
@@ -5195,14 +5228,14 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'docs_missing') {
-          const r = getDocsMissingAnswer(db, user);
+          const r = await getDocsMissingAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'docs_pending') {
-          const r = getDocsPendingAnswer(db, user);
+          const r = await getDocsPendingAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getDocsGuestAnswer(db, user, {
+        const r = await getDocsGuestAnswer(db, user, {
           query: detected.docQuery,
           roomNumber: detected.docRoomNumber,
           bookingNumber: detected.docBookingNumber
@@ -5228,7 +5261,7 @@ function answerQuestionInner(
           // The property date (not UTC) is the reference, so a
           // «بكره» asked at 01:00 EET still means tomorrow in Cairo.
           const pid = user.propertyId;
-          const propToday = todayInPropertyTimezone(db, pid);
+          const propToday = await todayInPropertyTimezone(db, pid);
           const parsed = parseArabicDate(question, propToday);
           if (!parsed) {
             return {
@@ -5239,12 +5272,12 @@ function answerQuestionInner(
               rich: null
             };
           }
-          const r = getArrivalsTomorrowAnswer(db, user, parsed.iso, parsed.note);
+          const r = await getArrivalsTomorrowAnswer(db, user, parsed.iso, parsed.note);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const propToday = todayInPropertyTimezone(db, user.propertyId);
+        const propToday = await todayInPropertyTimezone(db, user.propertyId);
         const parsed = parseArabicDate(question, propToday);
-        const r = getPrepGuestAnswer(db, user, {
+        const r = await getPrepGuestAnswer(db, user, {
           query: detected.prepQuery,
           roomNumber: detected.prepRoomNumber,
           bookingNumber: detected.prepBookingNumber,
@@ -5266,18 +5299,18 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'birthdays_today') {
-          const r = getBirthdaysTodayAnswer(db, user);
+          const r = await getBirthdaysTodayAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'birthdays_yesterday') {
-          const r = getBirthdaysYesterdayAnswer(db, user);
+          const r = await getBirthdaysYesterdayAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'birthdays_week') {
-          const r = getBirthdaysWeekAnswer(db, user, detected.birthdayNextWeek ?? false);
+          const r = await getBirthdaysWeekAnswer(db, user, detected.birthdayNextWeek ?? false);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getBirthdayGuestAnswer(db, user, {
+        const r = await getBirthdayGuestAnswer(db, user, {
           query: detected.birthdayQuery,
           roomNumber: detected.birthdayRoomNumber,
           bookingNumber: detected.birthdayBookingNumber
@@ -5297,18 +5330,18 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'complaints_open') {
-          const r = getComplaintsOpenAnswer(db, user);
+          const r = await getComplaintsOpenAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'complaints_today') {
-          const r = getComplaintsTodayAnswer(db, user);
+          const r = await getComplaintsTodayAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'complaints_yesterday') {
-          const r = getComplaintsYesterdayAnswer(db, user);
+          const r = await getComplaintsYesterdayAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getComplaintGuestAnswer(db, user, {
+        const r = await getComplaintGuestAnswer(db, user, {
           query: detected.complaintQuery,
           roomNumber: detected.complaintRoomNumber,
           bookingNumber: detected.complaintBookingNumber
@@ -5331,14 +5364,14 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'police_unregistered') {
-          const r = getPoliceListAnswer(db, user);
+          const r = await getPoliceListAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'police_missing') {
-          const r = getPoliceMissingAnswer(db, user);
+          const r = await getPoliceMissingAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getPoliceGuestAnswer(db, user, {
+        const r = await getPoliceGuestAnswer(db, user, {
           query: detected.policeQuery,
           roomNumber: detected.policeRoomNumber,
           bookingNumber: detected.policeBookingNumber
@@ -5361,18 +5394,18 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'laundry_open') {
-          const r = getLaundryOpenAnswer(db, user);
+          const r = await getLaundryOpenAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'laundry_prices') {
-          const r = getLaundryPricesAnswer(db, user, detected.laundryQuery);
+          const r = await getLaundryPricesAnswer(db, user, detected.laundryQuery);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'laundry_order') {
-          const r = getLaundryOrderAnswer(db, user, detected.laundryOrderNumber || '');
+          const r = await getLaundryOrderAnswer(db, user, detected.laundryOrderNumber || '');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getLaundryRoomAnswer(db, user, {
+        const r = await getLaundryRoomAnswer(db, user, {
           query: detected.laundryQuery,
           roomNumber: detected.laundryRoomNumber,
           bookingNumber: detected.laundryBookingNumber
@@ -5395,18 +5428,18 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'tour_prices') {
-          const r = getTourPricesAnswer(db, user, detected.tourQuery);
+          const r = await getTourPricesAnswer(db, user, detected.tourQuery);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'tour_booking') {
-          const r = getTourBookingAnswer(db, user, detected.tourBookingNumber || '');
+          const r = await getTourBookingAnswer(db, user, detected.tourBookingNumber || '');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         // Resolve the date the user means — the resolved date is
         // always shown in the answer, so a wrong guess is visible.
         // The property date (not UTC) is the reference, so a
         // «بكره» asked at 01:00 EET still means tomorrow in Cairo.
-        const propToday = todayInPropertyTimezone(db, user.propertyId);
+        const propToday = await todayInPropertyTimezone(db, user.propertyId);
         const parsed = parseArabicDate(question, propToday);
         if (intent === 'tour_day') {
           if (!parsed) {
@@ -5427,10 +5460,10 @@ function answerQuestionInner(
               rich: null
             };
           }
-          const r = getTourDayAnswer(db, user, parsed.iso);
+          const r = await getTourDayAnswer(db, user, parsed.iso);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getTourNamedAnswer(db, user, {
+        const r = await getTourNamedAnswer(db, user, {
           query: detected.tourQuery,
           dateISO: parsed && parsed.iso >= propToday ? parsed.iso : undefined
         });
@@ -5454,7 +5487,7 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'wo_open') {
-          const r = getWorkOpenAnswer(db, user, {
+          const r = await getWorkOpenAnswer(db, user, {
             priority: detected.woPriority,
             stopSaleOnly: detected.woStopSaleOnly,
             overdueOnly: detected.woOverdueOnly,
@@ -5463,14 +5496,14 @@ function answerQuestionInner(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'wo_oldest') {
-          const r = getWorkOldestAnswer(db, user);
+          const r = await getWorkOldestAnswer(db, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'wo_ticket') {
-          const r = getWorkTicketAnswer(db, user, detected.woTicketNumber || '');
+          const r = await getWorkTicketAnswer(db, user, detected.woTicketNumber || '');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getWorkRoomAnswer(db, user, {
+        const r = await getWorkRoomAnswer(db, user, {
           roomNumber: detected.woRoomNumber,
           bookingNumber: detected.woBookingNumber,
           costWord: detected.woCostWord
@@ -5490,7 +5523,7 @@ function answerQuestionInner(
         // are day + month labels only. "مين متأخر النهاردة؟" /
         // "مين غايب النهاردة؟" stay with rule 8 / 0c4.
         if (intent === 'hr_absence_month') {
-          const r = getHrAbsenceMonthAnswer(db, user, {
+          const r = await getHrAbsenceMonthAnswer(db, user, {
             period: detected.hrPeriod || 'this_month',
             sortBy: detected.hrSortBy || 'absent',
             departmentFilter: detected.hrDepartment
@@ -5498,14 +5531,14 @@ function answerQuestionInner(
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'hr_performance') {
-          const r = getHrPerformanceAnswer(db, user, {
+          const r = await getHrPerformanceAnswer(db, user, {
             period: detected.hrPeriod || 'this_month',
             employeeQuery: detected.hrEmployeeQuery,
             departmentFilter: detected.hrDepartment
           });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getHrPointsMonthAnswer(db, user, { period: detected.hrPeriod || 'this_month' });
+        const r = await getHrPointsMonthAnswer(db, user, { period: detected.hrPeriod || 'this_month' });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'shift_recon_last':
@@ -5521,21 +5554,21 @@ function answerQuestionInner(
         }
         if (intent === 'shift_recon_last') {
           if (detected.reconCurrent) {
-            const r = getReconCurrentAnswer(db, pid, user);
+            const r = await getReconCurrentAnswer(db, pid, user);
             return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
           }
-          const r = getReconLastAnswer(db, pid, user);
+          const r = await getReconLastAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'shift_recon_variance') {
-          const r = getReconVarianceAnswer(db, pid, user, { scope: detected.reconScope || 'all' });
+          const r = await getReconVarianceAnswer(db, pid, user, { scope: detected.reconScope || 'all' });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'shift_recon_open') {
-          const r = getReconOpenAnswer(db, pid, user);
+          const r = await getReconOpenAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getReconOneAnswer(db, pid, user, detected.reconShiftNumber || '');
+        const r = await getReconOneAnswer(db, pid, user, detected.reconShiftNumber || '');
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'purch_cheapest':
@@ -5556,26 +5589,26 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'purch_cheapest') {
-          const r = getPurchCheapestAnswer(db, pid, user, { itemQuery: detected.purchItemQuery });
+          const r = await getPurchCheapestAnswer(db, pid, user, { itemQuery: detected.purchItemQuery });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'purch_last_price') {
-          const r = getPurchLastPriceAnswer(db, pid, user, { itemQuery: detected.purchItemQuery });
+          const r = await getPurchLastPriceAnswer(db, pid, user, { itemQuery: detected.purchItemQuery });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'purch_month') {
-          const r = getPurchMonthAnswer(db, pid, user, { period: detected.purchPeriod || 'this_month' });
+          const r = await getPurchMonthAnswer(db, pid, user, { period: detected.purchPeriod || 'this_month' });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'purch_open_pos') {
-          const r = getPurchOpenPosAnswer(db, pid, user);
+          const r = await getPurchOpenPosAnswer(db, pid, user);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'purch_supplier') {
-          const r = getPurchSupplierAnswer(db, pid, user, { supplierQuery: detected.purchSupplierQuery });
+          const r = await getPurchSupplierAnswer(db, pid, user, { supplierQuery: detected.purchSupplierQuery });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getPurchPoOneAnswer(db, pid, user, { poNumber: detected.purchPoNumber });
+        const r = await getPurchPoOneAnswer(db, pid, user, { poNumber: detected.purchPoNumber });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'dish_cost':
@@ -5601,26 +5634,26 @@ function answerQuestionInner(
         }
         const canSeeProfit = canSeeBuffetProfit(user);
         if (intent === 'dish_cost') {
-          const r = getDishCostAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery });
+          const r = await getDishCostAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'dish_most_expensive') {
-          const r = getDishMostExpensiveAnswer(db, pid, user, canSeeProfit);
+          const r = await getDishMostExpensiveAnswer(db, pid, user, canSeeProfit);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'dish_cheapest') {
-          const r = getDishCheapestAnswer(db, pid, user, canSeeProfit);
+          const r = await getDishCheapestAnswer(db, pid, user, canSeeProfit);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'dish_margin') {
-          const r = getDishMarginAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery, marginDir: detected.dishMarginDir });
+          const r = await getDishMarginAnswer(db, pid, user, canSeeProfit, { dishQuery: detected.dishQuery, marginDir: detected.dishMarginDir });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'dish_uses_ingredient') {
-          const r = getDishUsesIngredientAnswer(db, pid, user, canSeeProfit, { ingredientQuery: detected.dishIngredientQuery });
+          const r = await getDishUsesIngredientAnswer(db, pid, user, canSeeProfit, { ingredientQuery: detected.dishIngredientQuery });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getDishWhatIfAnswer(db, pid, user, canSeeProfit, question, { newPrice: detected.dishNewPrice, percentChange: detected.dishPercentChange });
+        const r = await getDishWhatIfAnswer(db, pid, user, canSeeProfit, question, { newPrice: detected.dishNewPrice, percentChange: detected.dishPercentChange });
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'month_compare':
@@ -5643,14 +5676,14 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (intent === 'month_compare') {
-          const r = getMonthCompareAnswer(db, pid, {
+          const r = await getMonthCompareAnswer(db, pid, {
             monthA: detected.monthA || formatDateISO().slice(0, 7),
             monthB: detected.monthB || prevMonth(formatDateISO().slice(0, 7)),
             metric: detected.monthMetric || 'all'
           });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getMonthBestWorstAnswer(db, pid, {
+        const r = await getMonthBestWorstAnswer(db, pid, {
           direction: intent === 'month_best' ? 'best' : 'worst',
           months: detected.monthRange || [],
           rangeLabel: detected.monthRangeLabel || 'آخر 12 شهر',
@@ -5687,14 +5720,14 @@ function answerQuestionInner(
           guestQuery: detected.cashFlowGuestQuery
         };
         if (intent === 'cashflow_channel') {
-          const r = getCashFlowChannelAnswer(db, pid, detected.cashFlowChannelCode || 'BOOKING_COM');
+          const r = await getCashFlowChannelAnswer(db, pid, detected.cashFlowChannelCode || 'BOOKING_COM');
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
         if (intent === 'cashflow_guest') {
-          const r = getCashFlowGuestAnswer(db, pid, user, detected.cashFlowGuestQuery || '', cfDetected);
+          const r = await getCashFlowGuestAnswer(db, pid, user, detected.cashFlowGuestQuery || '', cfDetected);
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getCashFlowForecastAnswer(db, pid, cfDetected);
+        const r = await getCashFlowForecastAnswer(db, pid, cfDetected);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'week_digest':
@@ -5725,15 +5758,15 @@ function answerQuestionInner(
           // the detector only said "current" (0) or "previous" (-1),
           // so the digest and the compare can never disagree about
           // which week is "current" in the UTC/Cairo rollover window.
-          const curStart = currentWeekStart(db, pid);
+          const curStart = await currentWeekStart(db, pid);
           const weekStart = addDaysISO(curStart, (detected.weekOffset ?? 0) * 7);
-          const r = getWeekDigestAnswer(db, pid, user, {
+          const r = await getWeekDigestAnswer(db, pid, user, {
             weekStart,
             metric: detected.weekMetric || 'all'
           });
           return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
         }
-        const r = getWeekCompareAnswer(db, pid, user, detected.weekMetric || 'all', currentWeekStart(db, pid));
+        const r = await getWeekCompareAnswer(db, pid, user, detected.weekMetric || 'all', await currentWeekStart(db, pid));
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'learn_correction': {
@@ -5747,7 +5780,7 @@ function answerQuestionInner(
         // No salaries, no national IDs — the service never reads
         // employees/payroll and never selects id_number; the list
         // never echoes raw text.
-        const r = getCorrectionCapturedAnswer(
+        const r = await getCorrectionCapturedAnswer(
           db,
           pid,
           user,
@@ -5768,7 +5801,7 @@ function answerQuestionInner(
       case 'learn_list': {
         // The list is manager-facing in full (accounting.view); anyone
         // else sees only their own rows — enforced in the service.
-        const r = getCorrectionsListAnswer(db, pid, user);
+        const r = await getCorrectionsListAnswer(db, pid, user);
         return { intent, answer: r.answer, sources: r.sources, refused: false };
       }
       case 'room_photos': {
@@ -5782,7 +5815,7 @@ function answerQuestionInner(
         if (!canSeeRoomPhotos(user)) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const r = getRoomPhotosAnswer(db, pid, detected.roomPhotosNumber);
+        const r = await getRoomPhotosAnswer(db, pid, detected.roomPhotosNumber);
         return { intent, answer: r.answer, sources: r.sources, refused: false, rich: r.rich };
       }
       case 'availability':
@@ -5875,14 +5908,14 @@ function answerQuestionInner(
         // One specific room: «غرفة 103 فاضية يوم 20؟»
         if (intent === 'availability' && detected.roomNumber) {
           try {
-            const rc = checkRoomAvailability(db, pid, detected.roomNumber, checkIn, checkOut);
+            const rc = await checkRoomAvailability(db, pid, detected.roomNumber, checkIn, checkOut);
             const roomCtx: AssistantContext = { checkIn, checkOut, nights, roomNumber: detected.roomNumber, lastIntent: 'availability' };
             // The room's stored photos (wave-3 item 22) — the single
             // room the question named, so the panel can show it even
             // when it is NOT free (freeRooms only ever lists free
             // rooms). checkRoomAvailability throws when the room does
             // not exist, so the card is present here.
-            const card = getRoomPhotoCard(db, pid, detected.roomNumber);
+            const card = await getRoomPhotoCard(db, pid, detected.roomNumber);
             const checkedRoom = card
               ? {
                   roomId: card.roomId,
@@ -5899,7 +5932,7 @@ function answerQuestionInner(
               // Day figures are the real ones for the date (same
               // source as the day answer); the rooms list is scoped
               // to the room the question named, with its photos.
-              const dayForRoom = getDayAvailability(db, pid, checkIn, checkOut);
+              const dayForRoom = await getDayAvailability(db, pid, checkIn, checkOut);
               const roomItem: FreeRoomItem | null = card
                 ? {
                     roomId: card.roomId,
@@ -5929,7 +5962,7 @@ function answerQuestionInner(
                   freeByType: dayForRoom.freeByType,
                   suitesWhole: dayForRoom.suitesWhole.map((s) => ({ name: s.name, available: s.available })),
                   freeRooms: roomItem ? [roomItem] : [],
-                  currency: getBaseCurrency(db, pid),
+                  currency: await getBaseCurrency(db, pid),
                   alternatives: [],
                   cheapestShift: null,
                   draftText: null,
@@ -5943,7 +5976,7 @@ function answerQuestionInner(
                 : rc.reason === 'channel'
                   ? 'محجوزة من قناة حجز (Booking.com/Airbnb)'
                   : 'محجوزة في هذه التواريخ';
-            const alts = findAlternativeDates(db, pid, 1, checkIn, checkOut);
+            const alts = await findAlternativeDates(db, pid, 1, checkIn, checkOut);
             const altText = alts.length > 0 ? ` أقرب التواريخ المتاحة لها: ${alts.map((a) => a.dateLabel).join('، ')}.` : '';
             return {
               intent,
@@ -5964,7 +5997,7 @@ function answerQuestionInner(
                 suitesWhole: [],
                 freeRooms: [],
                 checkedRoom,
-                currency: getBaseCurrency(db, pid),
+                currency: await getBaseCurrency(db, pid),
                 alternatives: alts,
                 cheapestShift: null,
                 draftText: null,
@@ -5992,7 +6025,7 @@ function answerQuestionInner(
               context: { checkIn, checkOut, nights, lastIntent: 'group_availability' }
             };
           }
-          const fit = fitGroup(db, pid, guests, checkIn, checkOut);
+          const fit = await fitGroup(db, pid, guests, checkIn, checkOut);
           const day = fit.day;
           if (day.occupancyPct >= 80) hints.push(`الإشغال مرتفع (${fmtPct(day.occupancyPct)}) — يُفضل تأكيد الحجز مبكرًا.`);
           const distText = fit.placed
@@ -6004,13 +6037,13 @@ function answerQuestionInner(
           let alternatives: AlternativeDate[] = [];
           let cheapestShift: AvailabilityRich['cheapestShift'] = null;
           if (!fit.fits) {
-            alternatives = findAlternativeDates(db, pid, guests, checkIn, checkOut);
+            alternatives = await findAlternativeDates(db, pid, guests, checkIn, checkOut);
           } else {
             // «ماذا لو» قبل/بعد بيوم: أرخص نافذة مناسبة.
             for (const off of [-1, 1]) {
               const altIn = addDaysISO(checkIn, off);
               const altOut = addDaysISO(checkOut, off);
-              const altFit = fitGroup(db, pid, guests, altIn, altOut);
+              const altFit = await fitGroup(db, pid, guests, altIn, altOut);
               if (altFit.fits && altFit.totalPrice < fit.totalPrice) {
                 if (!cheapestShift || altFit.totalPrice < cheapestShift.totalPrice) {
                   cheapestShift = {
@@ -6089,9 +6122,9 @@ function answerQuestionInner(
 
         // Plain day availability: «هل متاح يوم 20؟» — the rooms list
         // leads (v2), from the same source as the endpoint.
-        const day = getDayAvailability(db, pid, checkIn, checkOut);
+        const day = await getDayAvailability(db, pid, checkIn, checkOut);
         if (day.occupancyPct >= 80) hints.push(`الإشغال مرتفع (${fmtPct(day.occupancyPct)}) — يُفضل تأكيد الحجز مبكرًا.`);
-        const freeRooms = getFreeRooms(db, pid, checkIn, checkOut);
+        const freeRooms = await getFreeRooms(db, pid, checkIn, checkOut);
         const dayCtx: AssistantContext = { checkIn, checkOut, nights, lastIntent: 'availability' };
         const rich: AvailabilityRich = {
           kind: 'availability',
@@ -6130,7 +6163,7 @@ function answerQuestionInner(
             rich
           };
         }
-        const alternatives = findAlternativeDates(db, pid, 1, checkIn, checkOut);
+        const alternatives = await findAlternativeDates(db, pid, 1, checkIn, checkOut);
         const altText = alternatives.length > 0 ? ` أقرب التواريخ المتاحة: ${alternatives.map((a) => a.dateLabel).join('، ')}.` : '';
         return {
           intent,
@@ -6148,7 +6181,7 @@ function answerQuestionInner(
         if (!canBoard && !canHk && !canApprovals) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const todayCairo = todayInPropertyTimezone(db, pid);
+        const todayCairo = await todayInPropertyTimezone(db, pid);
         const resolved = resolveBriefingDate(rawQuestion, todayCairo);
         const date = resolved.iso;
         const dateLabel = formatDateAr(date);
@@ -6164,8 +6197,8 @@ function answerQuestionInner(
         const noteText =
           resolved.note === 'next-month' ? ' (التاريخ ده عدى الشهر ده — فحسبت الشهر الجاي)' :
           resolved.note === 'next-year' ? ' (التاريخ ده عدى السنة دي — فحسبت السنة الجاية)' : '';
-        const briefing = getDailyBriefing(db, user, date);
-        const hk = canHk ? getHousekeepingData(db, pid) : null;
+        const briefing = await getDailyBriefing(db, user, date);
+        const hk = canHk ? await getHousekeepingData(db, pid) : null;
         const parts: string[] = [];
         const sources: string[] = [];
         const base = briefing.baseCurrency;
@@ -6280,7 +6313,7 @@ function answerQuestionInner(
         };
       }
       case 'collections': {
-        const coll = getCollectionsAnswer(db, user);
+        const coll = await getCollectionsAnswer(db, user);
         if (!coll) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
@@ -6336,7 +6369,7 @@ function answerQuestionInner(
         };
       }
       case 'alerts': {
-        const al = getAlertsAnswer(db, user);
+        const al = await getAlertsAnswer(db, user);
         if (!al) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
@@ -6378,7 +6411,7 @@ function answerQuestionInner(
             refused: false
           };
         }
-        const res = getGuestCrmAnswer(db, user, query, detected.roomNumber);
+        const res = await getGuestCrmAnswer(db, user, query, detected.roomNumber);
         if (!res) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
@@ -6482,12 +6515,12 @@ function answerQuestionInner(
         const opts = { query, roomNumber: detected.roomNumber, bookingNumber: detected.bookingNumber };
         const res =
           intent === 'folio_explain'
-            ? getFolioExplainAnswer(db, user, opts)
+            ? await getFolioExplainAnswer(db, user, opts)
             : intent === 'folio_why_due'
-              ? getFolioWhyDueAnswer(db, user, opts)
+              ? await getFolioWhyDueAnswer(db, user, opts)
               : intent === 'folio_upgrade'
-                ? getFolioUpgradeAnswer(db, user, opts)
-                : getFolioPreferencesAnswer(db, user, opts);
+                ? await getFolioUpgradeAnswer(db, user, opts)
+                : await getFolioPreferencesAnswer(db, user, opts);
         if (!res) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
@@ -6604,7 +6637,7 @@ function answerQuestionInner(
         if (!hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const board = getBoardData(db, pid);
+        const board = await getBoardData(db, pid);
         const src = [`لوحة الاستقبال • ${today}`];
         if (intent === 'arrivals') {
           if (board.arrivals.length === 0) {
@@ -6675,7 +6708,7 @@ function answerQuestionInner(
         return { intent, answer: `غادروا وعليهم فلوس: ${names}${more}.`, sources: src, refused: false };
       }
       case 'pending': {
-        const board = getBoardData(db, pid);
+        const board = await getBoardData(db, pid);
         const src = [`لوحة الاستقبال • ${today}`];
         if (hasPerm(user, 'approvals.view')) {
           const warn = board.pendingFxUnconverted.length > 0
@@ -6688,7 +6721,7 @@ function answerQuestionInner(
             refused: false
           };
         }
-        const mine = getMyPending(db, user);
+        const mine = await getMyPending(db, user);
         if (mine.length === 0) {
           return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا.', sources: ['معلقاتي • اليوم'], refused: false };
         }
@@ -6703,7 +6736,7 @@ function answerQuestionInner(
       }
       case 'approvals_pending': {
         if (hasPerm(user, 'approvals.view')) {
-          const rows = db
+          const rows = await db
             .prepare(
               `SELECT ar.*, u1.full_name AS requester_name, bk.booking_number
                FROM approval_requests ar JOIN users u1 ON u1.id = ar.requested_by
@@ -6715,14 +6748,15 @@ function answerQuestionInner(
           if (rows.length === 0) {
             return { intent, answer: 'لا توجد موافقات معلقة حاليًا.', sources: [`مركز الموافقات • ${today}`], refused: false };
           }
-          const total = db
+          const total = await db
             .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`)
             .get(pid) as { cnt: number };
-          const items = rows.slice(0, 5).map((r) => `${operationTypeLabel(r.operation_type)} ${fmtMoney(Number(r.amount || 0), String(r.currency || getBaseCurrency(db, pid)))} — ${String(r.requester_name)}${r.booking_number ? ` (${String(r.booking_number)})` : ''}`).join('، ');
+          const pendingBase = await getBaseCurrency(db, pid);
+          const items = rows.slice(0, 5).map((r) => `${operationTypeLabel(r.operation_type)} ${fmtMoney(Number(r.amount || 0), String(r.currency || pendingBase))} — ${String(r.requester_name)}${r.booking_number ? ` (${String(r.booking_number)})` : ''}`).join('، ');
           const more = Number(total.cnt) > 5 ? ` — والإجمالي ${total.cnt} طلبات معلقة` : '';
           return { intent, answer: `عندنا موافقات معلقة: ${items}${more}.`, sources: [`مركز الموافقات • ${today}`], refused: false };
         }
-        const mine = getMyPending(db, user);
+        const mine = await getMyPending(db, user);
         if (mine.length === 0) {
           return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا. تفاصيل موافقات الآخرين من صلاحيات المدير.', sources: ['معلقاتي • اليوم'], refused: false };
         }
@@ -6733,9 +6767,9 @@ function answerQuestionInner(
         if (!hasPerm(user, 'cash.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const boxes = enrichCashBoxes(db, pid);
-        const totals = computeCashTotals(boxes, getBaseCurrency(db, pid));
-        const base = getBaseCurrency(db, pid);
+        const boxes = await enrichCashBoxes(db, pid);
+        const totals = computeCashTotals(boxes, await getBaseCurrency(db, pid));
+        const base = await getBaseCurrency(db, pid);
         const lines = boxes
           .filter((b) => b.is_active)
           .map((b) => `${b.name_ar}: ${fmtMoney(Number(b.current_balance || 0), String(b.currency || base))}${String(b.currency || '').toUpperCase() !== base.toUpperCase() ? ` (≈ ${fmtMoney(Number(b.current_balance_base || 0), base)})` : ''}`);
@@ -6755,7 +6789,7 @@ function answerQuestionInner(
         }
         const daysAgo = detected.dateOffset ?? -1;
         const atDate = addDaysISO(today, daysAgo);
-        const snap = getCashSnapshot(db, pid, atDate);
+        const snap = await getCashSnapshot(db, pid, atDate);
         const label = daysAgo === -1 ? 'أمس' : `يوم ${atDate}`;
         const lines = snap.containers
           .filter((c) => c.balance !== 0)
@@ -6775,34 +6809,34 @@ function answerQuestionInner(
         if (!hasPerm(user, 'frontdesk.operate', 'reservations.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const base = getBaseCurrency(db, pid);
+        const base = await getBaseCurrency(db, pid);
         if (detected.bookingNumber) {
-          const booking = findBookingByNumber(db, pid, detected.bookingNumber);
+          const booking = await findBookingByNumber(db, pid, detected.bookingNumber);
           if (!booking) {
             return { intent, answer: `لم أجد حجزًا برقم ${detected.bookingNumber}.`, sources: [], refused: false };
           }
-          const { text, source } = bookingBalanceText(db, booking, base);
+          const { text, source } = await bookingBalanceText(db, booking, base);
           return { intent, answer: text, sources: [source], refused: false };
         }
         if (detected.roomNumber) {
-          const booking = findBookingByRoom(db, pid, detected.roomNumber);
+          const booking = await findBookingByRoom(db, pid, detected.roomNumber);
           if (!booking) {
             return { intent, answer: `لم أجد إقامة نشطة في الغرفة ${detected.roomNumber}.`, sources: [], refused: false };
           }
-          const { text, source } = bookingBalanceText(db, booking, base);
+          const { text, source } = await bookingBalanceText(db, booking, base);
           return { intent, answer: text, sources: [source], refused: false };
         }
         const query = (detected.guestQuery || '').trim();
         if (!query) {
           return { intent, answer: `حدد رقم الحجز (مثال BK-2026-0001) أو رقم الغرفة أو اسم الضيف. ${EXAMPLE_QUESTIONS}`, sources: [], refused: false };
         }
-        const matches = findBookingsByGuestName(db, pid, query);
+        const matches = await findBookingsByGuestName(db, pid, query);
         const withBooking = matches.filter((m) => m.booking);
         if (withBooking.length === 0) {
           return { intent, answer: `لم أجد ضيفًا أو حجزًا باسم «${query}».`, sources: [], refused: false };
         }
         if (withBooking.length === 1 && matches.length === 1) {
-          const { text, source } = bookingBalanceText(db, withBooking[0].booking!, base);
+          const { text, source } = await bookingBalanceText(db, withBooking[0].booking!, base);
           return { intent, answer: text, sources: [source], refused: false };
         }
         const list = withBooking.slice(0, 5).map((m) => `${String(m.guest.full_name_ar || m.guest.full_name)} — ${m.booking!.booking_number}`).join('، ');
@@ -6812,8 +6846,8 @@ function answerQuestionInner(
         if (!hasPerm(user, 'fb.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const fb = getBuffetToday(db, pid);
-        const base = getBaseCurrency(db, pid);
+        const fb = await getBuffetToday(db, pid);
+        const base = await getBaseCurrency(db, pid);
         const profitPart = canSeeBuffetProfit(user)
           ? ` والتكلفة ${fmtMoney(fb.cost, base)} والربح ${fmtMoney(fb.profit, base)}`
           : '';
@@ -6831,8 +6865,8 @@ function answerQuestionInner(
         if (!hasPerm(user, 'fb.view', 'inventory.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const items = getLowStock(db, pid);
-        const base = getBaseCurrency(db, pid);
+        const items = await getLowStock(db, pid);
+        const base = await getBaseCurrency(db, pid);
         if (items.length === 0) {
           return { intent, answer: 'لا توجد نواقص في مخزن البوفيه حاليًا — كل الأصناف فوق حد إعادة الطلب.', sources: [`مدير البوفيه • ${today}`], refused: false };
         }
@@ -6844,7 +6878,7 @@ function answerQuestionInner(
         if (!hasPerm(user, 'hr.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const res = getLateToday(db, pid);
+        const res = await getLateToday(db, pid);
         const parts: string[] = [];
         if (res.late.length === 0) parts.push('لا يوجد متأخرون اليوم');
         else {
@@ -6862,23 +6896,25 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         const month = today.slice(0, 7);
-        const bySection = db
+        const monthStart = `${month}-01`;
+        const monthEndExcl = nextMonthStart(month);
+        const bySection = await db
           .prepare(
             `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-             FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND substr(expense_date, 1, 7) = ?
+             FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?
              GROUP BY section ORDER BY section ASC`
           )
-          .all(pid, month) as Array<{ section: string; total: number; count: number }>;
-        const byCategory = db
+          .all(pid, monthStart, monthEndExcl) as Array<{ section: string; total: number; count: number }>;
+        const byCategory = await db
           .prepare(
             `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar, COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
              FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
-             WHERE e.property_id = ? AND e.status = 'APPROVED' AND substr(e.expense_date, 1, 7) = ?
+             WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?
              GROUP BY e.category_id, ec.name_ar ORDER BY total DESC LIMIT 5`
           )
-          .all(pid, month) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+          .all(pid, monthStart, monthEndExcl) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
         const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
-        const base = getBaseCurrency(db, pid);
+        const base = await getBaseCurrency(db, pid);
         const sectionNames: Record<string, string> = { BUFFET: 'بوفيه', OPERATIONS: 'تشغيل', FIXED: 'ثابت' };
         const secPart = bySection.length > 0
           ? bySection.map((r) => `${sectionNames[r.section] || r.section} ${fmtMoney(r.total, base)} (${r.count})`).join('، ')
@@ -6898,9 +6934,9 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         const month = today.slice(0, 7);
-        const pnl = getMonthlyPnL(db, pid, 1);
+        const pnl = await getMonthlyPnL(db, pid, 1);
         const row = pnl.months.find((m) => m.month === month) || { month, revenue: 0, expense: 0, netIncome: 0 };
-        const base = getBaseCurrency(db, pid);
+        const base = await getBaseCurrency(db, pid);
         return {
           intent,
           answer: `كسبنا في شهر ${month}: الإيراد ${fmtMoney(row.revenue, base)} ناقص المصروف ${fmtMoney(row.expense, base)} = صافي ربح ${fmtMoney(row.netIncome, base)} (قيود معتمدة POSTED فقط — المعلق لا يدخل لا إيرادًا ولا مصروفًا).`,
@@ -6913,7 +6949,7 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
-        const res = getPnlDetailAnswer(db, pid, user, { month });
+        const res = await getPnlDetailAnswer(db, pid, user, { month });
         return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'money_cash_flow': {
@@ -6921,7 +6957,7 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         if (detected.moneyPeriod === 'today') {
-          const res = getCashFlowAnswer(db, pid, user, {
+          const res = await getCashFlowAnswer(db, pid, user, {
             start: today,
             end: today,
             periodLabel: `اليوم (${formatDateAr(today)})`
@@ -6930,7 +6966,7 @@ function answerQuestionInner(
         }
         const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
         const range = monthRange(month);
-        const res = getCashFlowAnswer(db, pid, user, {
+        const res = await getCashFlowAnswer(db, pid, user, {
           start: range.start,
           end: range.end,
           periodLabel: `في شهر ${monthLabelAr(month)}`
@@ -6942,28 +6978,28 @@ function answerQuestionInner(
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         const month = detected.moneyPeriod === 'last_month' ? prevMonth(today.slice(0, 7)) : today.slice(0, 7);
-        const res = getTopExpenseAnswer(db, pid, user, { month });
+        const res = await getTopExpenseAnswer(db, pid, user, { month });
         return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'money_payables': {
         if (!canSeeDeeperMoney(user)) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const res = getPayablesAnswer(db, pid, user);
+        const res = await getPayablesAnswer(db, pid, user);
         return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'money_profit_distribution': {
         if (!canSeeDeeperMoney(user)) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const res = getProfitDistributionAnswer(db, pid, user);
+        const res = await getProfitDistributionAnswer(db, pid, user);
         return { intent, answer: res.answer, sources: res.sources, rich: res.rich, refused: false };
       }
       case 'channel_receivable': {
         if (!hasPerm(user, 'accounting.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const ch = getChannelReceivable(db, pid);
+        const ch = await getChannelReceivable(db, pid);
         const base = ch.baseCurrency;
         if (ch.perChannel.length === 0) {
           return { intent, answer: 'لا توجد قنوات حجز نشطة مسجلة.', sources: [`مستحقات القنوات • ${today}`], refused: false };
@@ -6983,8 +7019,8 @@ function answerQuestionInner(
         if (!hasPerm(user, 'accounting.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const tb = getTrialBalance(db, pid);
-        const base = getBaseCurrency(db, pid);
+        const tb = await getTrialBalance(db, pid);
+        const base = await getBaseCurrency(db, pid);
         const diff = roundMoney(tb.totals.total_debit - tb.totals.total_credit);
         if (tb.totals.is_balanced) {
           return {
@@ -7005,12 +7041,12 @@ function answerQuestionInner(
         if (!hasPerm(user, 'accounting.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
-        const hits = traceJournals(db, pid, detected.journalNumber, detected.amount);
+        const hits = await traceJournals(db, pid, detected.journalNumber, detected.amount);
         if (hits.length === 0) {
           const what = detected.journalNumber ? `بالرقم ${detected.journalNumber}` : detected.amount !== undefined ? `بالمبلغ ${detected.amount}` : '';
           return { intent, answer: `لا يوجد قيد ${what} في الدفتر.`, sources: [`دفتر الأستاذ • ${today}`], refused: false };
         }
-        const base = getBaseCurrency(db, pid);
+        const base = await getBaseCurrency(db, pid);
         const parts = hits.map((h) => {
           const lines = h.lines.map((l) => `${l.account_name_ar} (${l.account_code}): ${l.debit > 0 ? `مدين ${fmtMoney(l.debit, base)}` : `دائن ${fmtMoney(l.credit, base)}`}`).join('، ');
           const src = h.source_id ? ` — المصدر: ${h.source_module} ${h.source_id}` : '';
@@ -7029,7 +7065,7 @@ function answerQuestionInner(
         const sources = [`لوحة الاستقبال • ${today}`];
         const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view');
         if (canBoard) {
-          const board = getBoardData(db, pid);
+          const board = await getBoardData(db, pid);
           parts.push(`وصول اليوم ${board.arrivals.length} (تم ${board.arrivalsDone})، ومغادرة ${board.departures.length} (تم ${board.departuresDone})، والمقيمون ${board.inHouseCount}، والإشغال ${fmtPct(board.occupancyPct)}.`);
           parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
           if (board.checkedOutWithBalance.length > 0) {
@@ -7043,29 +7079,29 @@ function answerQuestionInner(
           if (hasPerm(user, 'approvals.view')) {
             parts.push(`موافقات معلقة: ${board.pendingApprovalsCount}.`);
           } else {
-            const mine = getMyPending(db, user);
+            const mine = await getMyPending(db, user);
             parts.push(mine.length > 0 ? `معلقاتك: ${mine.length} طلبات.` : 'لا توجد معلقات باسمك.');
           }
         }
         if (hasPerm(user, 'fb.view')) {
-          const fb = getBuffetToday(db, pid);
-          const base = getBaseCurrency(db, pid);
+          const fb = await getBuffetToday(db, pid);
+          const base = await getBaseCurrency(db, pid);
           parts.push(`مبيعات البوفيه اليوم ${fmtMoney(fb.sales, base)} على ${fb.ordersCount} طلبات${canSeeBuffetProfit(user) ? `، والربح ${fmtMoney(fb.profit, base)}` : ''}، والمستحق من البوفيه ${fmtMoney(fb.dueTotal, base)}.`);
-          const low = getLowStock(db, pid);
+          const low = await getLowStock(db, pid);
           if (low.length > 0) parts.push(`نواقص حرجة في البوفيه: ${low.slice(0, 3).map((i) => i.name_ar).join('، ')}.`);
           sources.push(`مدير البوفيه • ${today}`);
         }
         if (hasPerm(user, 'accounting.view')) {
           const month = today.slice(0, 7);
-          const pnl = getMonthlyPnL(db, pid, 1);
+          const pnl = await getMonthlyPnL(db, pid, 1);
           const row = pnl.months.find((m) => m.month === month);
           if (row) {
-            parts.push(`صافي ربح شهر ${month} حتى الآن ${fmtMoney(row.netIncome, getBaseCurrency(db, pid))}.`);
+            parts.push(`صافي ربح شهر ${month} حتى الآن ${fmtMoney(row.netIncome, await getBaseCurrency(db, pid))}.`);
             sources.push(`تقرير الربح/الخسارة الشهري • ${month}`);
           }
         }
         if (hasPerm(user, 'reports.view') || hasPerm(user, 'approvals.view')) {
-          const flags = getAnomalyFlags(db, pid);
+          const flags = await getAnomalyFlags(db, pid);
           if (flags.length > 0) {
             parts.push(`تنبيهات تستحق المراجعة (${flags.length}): ` + flags.slice(0, 3).map((f) => f.evidence.text).join(' — '));
             sources.push(`تنبيهات الشذوذ • ${today}`);

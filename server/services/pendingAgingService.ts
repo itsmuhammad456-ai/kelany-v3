@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { getSetting } from './fxService.ts';
+import type { Db } from '../db/database.ts';
 import { daysBetween, propertyTimezone, todayInPropertyTimezone, utcTimestampToTimezoneDate } from './collectionService.ts';
 import { emitNotification, type NotificationType } from './notificationService.ts';
 import { roundMoney } from '../utils/crypto.ts';
@@ -32,7 +32,7 @@ import { roundMoney } from '../utils/crypto.ts';
  *
  * ONCE-ONLY: each tier fires at most once per request. The claim is
  * recorded in pending_aging_escalations (migration 048) BEFORE the
- * emit (INSERT OR IGNORE on the UNIQUE key) so two concurrent digest
+ * emit (INSERT ... ON CONFLICT DO NOTHING on the UNIQUE key) so two concurrent digest
  * runs cannot double-send; if the emit itself fails the claim row is
  * removed so a later run retries. A decided request leaves
  * PENDING_APPROVAL and is never picked up again, and a tier whose
@@ -61,12 +61,12 @@ function clampDays(raw: string, fallback: number): number {
   return Math.min(30, Math.max(0, n));
 }
 
-export function getPendingAgingSettings(db: DatabaseSync, propertyId: number): PendingAgingSettings {
-  const enabled = getSetting(db, propertyId, 'pending_aging_enabled', '1') !== '0';
+export async function getPendingAgingSettings(db: Db, propertyId: number): Promise<PendingAgingSettings> {
+  const enabled = await getSetting(db, propertyId, 'pending_aging_enabled', '1') !== '0';
   return {
     enabled,
-    tier1Days: clampDays(getSetting(db, propertyId, 'pending_aging_tier1_days', '2'), 2),
-    tier2Days: clampDays(getSetting(db, propertyId, 'pending_aging_tier2_days', '5'), 5)
+    tier1Days: clampDays(await getSetting(db, propertyId, 'pending_aging_tier1_days', '2'), 2),
+    tier2Days: clampDays(await getSetting(db, propertyId, 'pending_aging_tier2_days', '5'), 5)
   };
 }
 
@@ -125,20 +125,20 @@ export interface PendingAgingResult {
  * Run both tiers for one property. Idempotent and once-only per
  * (request, tier) — safe to call from every digest run.
  */
-export function runPendingAgingEscalations(
-  db: DatabaseSync,
+export async function runPendingAgingEscalations(
+  db: Db,
   propertyId: number,
   todayOverride?: string
-): PendingAgingResult {
+): Promise<PendingAgingResult> {
   const result: PendingAgingResult = { created: [], tier1Count: 0, tier2Count: 0 };
-  const settings = getPendingAgingSettings(db, propertyId);
+  const settings = await getPendingAgingSettings(db, propertyId);
   if (!settings.enabled) return result;
   if (settings.tier1Days <= 0 && settings.tier2Days <= 0) return result;
 
-  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
-  const timezone = propertyTimezone(db, propertyId);
+  const today = todayOverride || await todayInPropertyTimezone(db, propertyId);
+  const timezone = await propertyTimezone(db, propertyId);
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ar.id, ar.request_number, ar.operation_type, ar.amount, ar.currency,
               ar.reason, ar.requested_by, ar.requested_at,
@@ -164,10 +164,10 @@ export function runPendingAgingEscalations(
       // Claim first (UNIQUE key): only the caller whose INSERT lands
       // owns this (request, tier). A concurrent digest run's INSERT is
       // ignored and it skips the emit — no double-send, ever.
-      const claim = db
+      const claim = await db
         .prepare(
-          `INSERT OR IGNORE INTO pending_aging_escalations (property_id, approval_request_id, tier)
-           VALUES (?, ?, ?)`
+          `INSERT INTO pending_aging_escalations (property_id, approval_request_id, tier)
+           VALUES (?, ?, ?) ON CONFLICT DO NOTHING`
         )
         .run(propertyId, r.id, tier);
       if (claim.changes === 0) continue;
@@ -177,7 +177,7 @@ export function runPendingAgingEscalations(
       const amount = `${roundMoney(Number(r.amount || 0))} ${r.currency || 'EGP'}`;
       const who = r.requester_name ? ` — سجّلها ${r.requester_name}` : '';
       try {
-        const ids = emitNotification(db, {
+        const ids = await emitNotification(db, {
           propertyId,
           type,
           severity: tier === 1 ? 'warning' : 'error',
@@ -227,7 +227,7 @@ export function runPendingAgingEscalations(
           dedupKey: `PENDING_AGING_T${tier}:${r.request_number}`
         });
         const notificationId = ids.length > 0 ? ids[0] : null;
-        db.prepare(
+        await db.prepare(
           'UPDATE pending_aging_escalations SET notification_id = ? WHERE property_id = ? AND approval_request_id = ? AND tier = ?'
         ).run(notificationId, propertyId, r.id, tier);
         if (tier === 1) {
@@ -240,7 +240,7 @@ export function runPendingAgingEscalations(
       } catch (err) {
         // Emit failed: release the claim so a later digest run retries
         // instead of silently losing this tier for this request.
-        db.prepare(
+        await db.prepare(
           'DELETE FROM pending_aging_escalations WHERE property_id = ? AND approval_request_id = ? AND tier = ?'
         ).run(propertyId, r.id, tier);
         console.error('[pending-aging] emit failed:', err instanceof Error ? err.message : err);

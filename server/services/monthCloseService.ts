@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { getAccountIdByRole, getTrialBalance } from './accountingService.ts';
 import {
@@ -68,19 +68,19 @@ export interface MonthReview {
   close: MonthCloseRow | null;
 }
 
-export function getMonthClose(
-  db: DatabaseSync,
+export async function getMonthClose(
+  db: Db,
   propertyId: number,
   periodMonth: string
-): MonthCloseRow | null {
-  return db
+): Promise<MonthCloseRow | null> {
+  return await db
     .prepare('SELECT * FROM hr_month_closes WHERE property_id = ? AND period_month = ?')
     .get(propertyId, periodMonth) as MonthCloseRow | undefined ?? null;
 }
 
 /** Throws 409 MONTH_CLOSED while the month is closed. */
-export function assertMonthOpen(db: DatabaseSync, propertyId: number, periodMonth: string): void {
-  const row = getMonthClose(db, propertyId, periodMonth);
+export async function assertMonthOpen(db: Db, propertyId: number, periodMonth: string): Promise<void> {
+  const row = await getMonthClose(db, propertyId, periodMonth);
   if (row && row.status === 'CLOSED') {
     throw hrError(
       'MONTH_CLOSED',
@@ -90,27 +90,27 @@ export function assertMonthOpen(db: DatabaseSync, propertyId: number, periodMont
   }
 }
 
-function accountBalanceByRole(
-  db: DatabaseSync,
+async function accountBalanceByRole(
+  db: Db,
   propertyId: number,
   tbAccounts: Array<{ id: number; net_balance: number }>,
   role: string
-): { debitBalance: number; creditBalance: number } {
-  const accountId = getAccountIdByRole(db, propertyId, role);
+): Promise<{ debitBalance: number; creditBalance: number }> {
+  const accountId = await getAccountIdByRole(db, propertyId, role);
   const row = tbAccounts.find((a) => a.id === accountId);
   const net = roundMoney(Number(row?.net_balance || 0));
   return { debitBalance: net > 0 ? net : 0, creditBalance: net < 0 ? Math.abs(net) : 0 };
 }
 
-export function monthReview(
-  db: DatabaseSync,
+export async function monthReview(
+  db: Db,
   propertyId: number,
   periodMonth: string
-): MonthReview {
+): Promise<MonthReview> {
   if (!isValidPeriodMonth(periodMonth)) {
     throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
   }
-  const run = db
+  const run = await db
     .prepare(
       `SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? AND status NOT IN ('REVERSED','REJECTED') ORDER BY id DESC LIMIT 1`
     )
@@ -119,25 +119,25 @@ export function monthReview(
     | undefined;
   const activeEmployees = Number(
     (
-      db
+      await db
         .prepare(
-          `SELECT COUNT(*) AS c FROM employees WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE'`
+          `SELECT COUNT(*) AS c FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE'`
         )
         .get(propertyId) as { c: number }
     ).c || 0
   );
-  const tb = getTrialBalance(db, propertyId);
+  const tb = await getTrialBalance(db, propertyId);
   const glBalances = [
-    { code: '2302', nameAr: 'رواتب مستحقة', ...accountBalanceByRole(db, propertyId, tb.accounts, 'SALARY_PAYABLE') },
-    { code: '1207', nameAr: 'سلف الموظفين', ...accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_ADVANCES') },
-    { code: '1203', nameAr: 'ذمم البوفيه — موظفون', ...accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_AR') }
+    { code: '2302', nameAr: 'رواتب مستحقة', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'SALARY_PAYABLE') },
+    { code: '1207', nameAr: 'سلف الموظفين', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_ADVANCES') },
+    { code: '1203', nameAr: 'ذمم البوفيه — موظفون', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_AR') }
   ];
-  const attAgg = db
+  const attAgg = await db
     .prepare(
       `SELECT status, COUNT(*) AS c FROM attendance_logs
-       WHERE property_id = ? AND substr(work_date, 1, 7) = ? GROUP BY status`
+       WHERE property_id = ? AND work_date >= ? AND work_date <= ? GROUP BY status`
     )
-    .all(propertyId, periodMonth) as Array<{ status: string; c: number }>;
+    .all(propertyId, monthStart(periodMonth), monthEnd(periodMonth)) as Array<{ status: string; c: number }>;
   const countStatus = (s: string) => Number(attAgg.find((r) => r.status === s)?.c || 0);
   const attendance = {
     present: countStatus('PRESENT'),
@@ -148,7 +148,7 @@ export function monthReview(
 
   const blockers: MonthCloseBlocker[] = [];
   const warnings: string[] = [];
-  const close = getMonthClose(db, propertyId, periodMonth);
+  const close = await getMonthClose(db, propertyId, periodMonth);
   if (close && close.status === 'CLOSED') {
     blockers.push({ code: 'ALREADY_CLOSED', messageAr: `الشهر مغلق بالفعل منذ ${String(close.closed_at || '').slice(0, 10)} — أعد فتحه أولًا إن أردت إغلاقه من جديد` });
   }
@@ -164,7 +164,7 @@ export function monthReview(
   }
   const pendingLeaves = Number(
     (
-      db
+      await db
         .prepare(
           `SELECT COUNT(*) AS c FROM leave_requests
            WHERE property_id = ? AND status = 'PENDING' AND start_date <= ? AND end_date >= ?`
@@ -178,7 +178,7 @@ export function monthReview(
   // Open IN sessions whose IN day is inside the month (an OUT at
   // 02:00 closes the previous day's IN, so the check is "no later OUT
   // exists at all", not "no OUT the same day").
-  const openSessions = db
+  const openSessions = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM attendance_events ev
        WHERE ev.property_id = ? AND ev.event_type = 'IN' AND ev.event_date BETWEEN ? AND ?
@@ -239,14 +239,14 @@ export function monthReview(
   };
 }
 
-export function closeMonth(
-  db: DatabaseSync,
+export async function closeMonth(
+  db: Db,
   propertyId: number,
   periodMonth: string,
   actor: AuthUser,
   notes?: string
-): { close: MonthCloseRow; review: MonthReview } {
-  const review = monthReview(db, propertyId, periodMonth);
+): Promise<{ close: MonthCloseRow; review: MonthReview }> {
+  const review = await monthReview(db, propertyId, periodMonth);
   if (!review.canClose) {
     const list = review.blockers.map((b) => `${b.code} — ${b.messageAr}`).join('؛ ');
     throw hrError('MONTH_CLOSE_BLOCKED', `لا يمكن إغلاق شهر ${periodMonth}: ${list}`, 409);
@@ -267,11 +267,11 @@ export function closeMonth(
     closedBy: actor.id,
     closedAt: new Date().toISOString()
   };
-  db.prepare(
+  await db.prepare(
     `INSERT INTO hr_month_closes
        (property_id, period_month, status, run_id, gross_total, net_total, employee_count,
         trial_balance_debit, trial_balance_credit, snapshot_json, closed_by, closed_at, notes, updated_at)
-     VALUES (?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, datetime('now'))
+     VALUES (?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(property_id, period_month) DO UPDATE SET
        status = 'CLOSED', run_id = excluded.run_id, gross_total = excluded.gross_total,
        net_total = excluded.net_total, employee_count = excluded.employee_count,
@@ -279,45 +279,45 @@ export function closeMonth(
        trial_balance_credit = excluded.trial_balance_credit,
        snapshot_json = excluded.snapshot_json, closed_by = excluded.closed_by,
        closed_at = excluded.closed_at, reopened_by = NULL, reopened_at = NULL,
-       reopen_reason = '', notes = excluded.notes, updated_at = datetime('now')`
+       reopen_reason = '', notes = excluded.notes, updated_at = excluded.updated_at`
   ).run(
     propertyId, periodMonth, run.id, run.grossTotal, run.netTotal, run.employeeCount,
     review.trialBalance.totalDebit, review.trialBalance.totalCredit,
-    JSON.stringify(snapshot), actor.id, String(notes || '')
+    JSON.stringify(snapshot), actor.id, new Date().toISOString(), String(notes || ''), new Date().toISOString()
   );
-  const close = getMonthClose(db, propertyId, periodMonth)!;
-  logHrArabic(db, {
+  const close = (await getMonthClose(db, propertyId, periodMonth))!;
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'HR_MONTH_CLOSED', entityType: 'HR_MONTH_CLOSE', entityId: close.id,
     entityLabel: periodMonth,
     messageAr: `تم إغلاق شهر ${periodMonth} للموارد البشرية — مسير ${run.voucherNumber}: إجمالي ${run.grossTotal}، صافي ${run.netTotal}، ${run.employeeCount} موظف — ميزان المراجعة متوازن (${review.trialBalance.totalDebit} = ${review.trialBalance.totalCredit})`,
     after: { status: 'CLOSED', runId: run.id, grossTotal: run.grossTotal, netTotal: run.netTotal, trialBalanceDebit: review.trialBalance.totalDebit, trialBalanceCredit: review.trialBalance.totalCredit }
   });
-  return { close, review: monthReview(db, propertyId, periodMonth) };
+  return { close, review: await monthReview(db, propertyId, periodMonth) };
 }
 
-export function reopenMonth(
-  db: DatabaseSync,
+export async function reopenMonth(
+  db: Db,
   propertyId: number,
   periodMonth: string,
   actor: AuthUser,
   reason: string
-): MonthCloseRow {
+): Promise<MonthCloseRow> {
   if (!isValidPeriodMonth(periodMonth)) {
     throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
   }
   if (!reason || !String(reason).trim()) {
     throw hrError('VALIDATION_ERROR', 'سبب إعادة الفتح مطلوب — يُسجَّل في التدقيق', 400);
   }
-  const row = getMonthClose(db, propertyId, periodMonth);
+  const row = await getMonthClose(db, propertyId, periodMonth);
   if (!row || row.status !== 'CLOSED') {
     throw hrError('NOT_CLOSED', `شهر ${periodMonth} ليس مغلقًا — لا شيء يُعاد فتحه`, 409);
   }
-  db.prepare(
-    `UPDATE hr_month_closes SET status = 'REOPENED', reopened_by = ?, reopened_at = datetime('now'),
-       reopen_reason = ?, updated_at = datetime('now') WHERE id = ? AND property_id = ?`
-  ).run(actor.id, String(reason).trim(), row.id, propertyId);
-  const reopened = getMonthClose(db, propertyId, periodMonth)!;
-  logHrArabic(db, {
+  await db.prepare(
+    `UPDATE hr_month_closes SET status = 'REOPENED', reopened_by = ?, reopened_at = ?,
+       reopen_reason = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+  ).run(actor.id, new Date().toISOString(), String(reason).trim(), new Date().toISOString(), row.id, propertyId);
+  const reopened = (await getMonthClose(db, propertyId, periodMonth))!;
+  await logHrArabic(db, {
     propertyId, user: actor, action: 'HR_MONTH_REOPENED', entityType: 'HR_MONTH_CLOSE', entityId: row.id,
     entityLabel: periodMonth,
     messageAr: `تمت إعادة فتح شهر ${periodMonth} للموارد البشرية — السبب: ${String(reason).trim()}`,

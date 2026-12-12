@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import {
@@ -13,7 +13,8 @@ import {
   getPendingAgingSettings,
   pendingOperationLabel
 } from './pendingAgingService.ts';
-import { addDaysISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+
 
 /**
  * Anomaly / attention alerts for the Kelany assistant (read-only).
@@ -199,8 +200,8 @@ interface StayPriceRow {
   guest_name: string;
 }
 
-function oddPriceFromStays(db: DatabaseSync, pid: number, today: string, base: string, seeAll: boolean, userId: number): AlertItem[] {
-  const rows = db
+async function oddPriceFromStays(db: Db, pid: number, today: string, base: string, seeAll: boolean, userId: number): Promise<AlertItem[]> {
+  const rows = await db
     .prepare(
       `SELECT s.id AS stay_id, s.nightly_rate, s.check_in_date, s.check_out_date, s.rate_plan_id,
               b.booking_number, b.currency, b.created_by,
@@ -231,7 +232,7 @@ function oddPriceFromStays(db: DatabaseSync, pid: number, today: string, base: s
     const cur = String(r.currency || base).toUpperCase();
     let effInBooking = effBase;
     if (cur !== base.toUpperCase()) {
-      const rate = storedRateOrNull(db, pid, base, cur);
+      const rate = await storedRateOrNull(db, pid, base, cur);
       if (rate === null) continue; // no stored rate — never convert 1:1
       effInBooking = roundMoney(effBase * rate);
     }
@@ -268,8 +269,8 @@ interface RateOverrideRow {
   guest_name: string;
 }
 
-function oddPriceFromOverrides(db: DatabaseSync, pid: number, seeAll: boolean, userId: number): AlertItem[] {
-  const rows = db
+async function oddPriceFromOverrides(db: Db, pid: number, seeAll: boolean, userId: number): Promise<AlertItem[]> {
+  const rows = await db
     .prepare(
       `SELECT ar.request_number, ar.amount, ar.currency, ar.payload_json, ar.requested_by,
               b.booking_number, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
@@ -327,8 +328,8 @@ interface PaymentRow {
   guest_name: string;
 }
 
-function duplicatePayments(db: DatabaseSync, pid: number, tz: string, seeAll: boolean, userId: number): AlertItem[] {
-  const rows = db
+async function duplicatePayments(db: Db, pid: number, tz: string, seeAll: boolean, userId: number): Promise<AlertItem[]> {
+  const rows = await db
     .prepare(
       `SELECT p.id, p.payment_number, p.amount, p.currency, p.created_at, p.booking_id, p.guest_id,
               b.booking_number, b.created_by, b.primary_guest_id,
@@ -339,10 +340,10 @@ function duplicatePayments(db: DatabaseSync, pid: number, tz: string, seeAll: bo
        LEFT JOIN guests g2 ON g2.id = b.primary_guest_id
        WHERE p.property_id = ? AND p.direction = 'INBOUND'
          AND p.status IN ('APPROVED','PENDING_APPROVAL')
-         AND date(p.created_at) >= date('now','-32 days')
+         AND p.created_at >= ?
        ORDER BY p.created_at ASC`
     )
-    .all(pid) as unknown as PaymentRow[];
+    .all(pid, addDaysISO(formatDateISO(), -32)) as unknown as PaymentRow[];
   const groups = new Map<string, PaymentRow[]>();
   for (const p of rows) {
     const guestKey = Number(p.guest_id ?? p.primary_guest_id);
@@ -380,15 +381,15 @@ function duplicatePayments(db: DatabaseSync, pid: number, tz: string, seeAll: bo
   return out;
 }
 
-function dirtyRooms(db: DatabaseSync, pid: number, today: string, tz: string): AlertItem[] {
-  const rooms = db
+async function dirtyRooms(db: Db, pid: number, today: string, tz: string): Promise<AlertItem[]> {
+  const rooms = await db
     .prepare(
-      `SELECT room_number, id FROM rooms WHERE property_id = ? AND is_active = 1 AND hk_status = 'DIRTY' ORDER BY room_number`
+      `SELECT room_number, id FROM rooms WHERE property_id = ? AND is_active AND hk_status = 'DIRTY' ORDER BY room_number`
     )
     .all(pid) as Array<{ room_number: string; id: number }>;
   const out: AlertItem[] = [];
   for (const room of rooms) {
-    const task = db
+    const task = await db
       .prepare(
         `SELECT MIN(created_at) AS first_created FROM housekeeping_tasks
          WHERE property_id = ? AND room_id = ?
@@ -426,10 +427,10 @@ interface PendingRow {
   booking_number: string | null;
 }
 
-function pendingAging(db: DatabaseSync, pid: number, today: string, tz: string, base: string, seeAll: boolean, userId: number): AlertItem[] {
-  const settings = getPendingAgingSettings(db, pid);
+async function pendingAging(db: Db, pid: number, today: string, tz: string, base: string, seeAll: boolean, userId: number): Promise<AlertItem[]> {
+  const settings = await getPendingAgingSettings(db, pid);
   if (!settings.enabled || settings.tier2Days <= 0) return [];
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ar.request_number, ar.operation_type, ar.amount, ar.currency, ar.requested_at, ar.requested_by,
               COALESCE(u.full_name, '') AS requester_name, b.booking_number
@@ -479,9 +480,9 @@ interface ArrivalRow {
   guest_name: string;
 }
 
-function noPaymentArrivals(db: DatabaseSync, pid: number, today: string, tz: string, seeAll: boolean, userId: number): AlertItem[] {
+async function noPaymentArrivals(db: Db, pid: number, today: string, tz: string, seeAll: boolean, userId: number): Promise<AlertItem[]> {
   const lastDay = addDaysISO(today, NO_PAYMENT_WINDOW_DAYS);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT b.id AS booking_id, b.booking_number, b.deposit_expected, b.currency, b.created_by, b.created_at,
               s.collection_mode AS stay_mode, b.collection_mode AS booking_mode,
@@ -511,7 +512,7 @@ function noPaymentArrivals(db: DatabaseSync, pid: number, today: string, tz: str
     if (stays.some((s) => s.stay_mode === 'CHANNEL_COLLECTED' || s.booking_mode === 'CHANNEL_COLLECTED')) continue;
     const createdDate = utcTimestampToTimezoneDate(String(first.created_at), tz) || String(first.created_at).slice(0, 10);
     if (createdDate >= today) continue; // created today — the recorder still has today to record the deposit
-    const paid = db
+    const paid = await db
       .prepare(
         `SELECT COUNT(*) AS n FROM payments WHERE property_id = ? AND booking_id = ? AND status IN ('APPROVED','PENDING_APPROVAL')`
       )
@@ -543,29 +544,29 @@ interface ExpenseMonthRow {
   category_id: number;
   category_name: string;
   currency: string;
-  ym: string;
+  expense_date: string;
   total: number;
 }
 
-function unusualExpenses(db: DatabaseSync, pid: number, today: string, base: string): AlertItem[] {
+async function unusualExpenses(db: Db, pid: number, today: string, base: string): Promise<AlertItem[]> {
   const thisMonth = today.slice(0, 7);
   const fromMonth = monthShift(thisMonth, -3);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ec.id AS category_id, ec.name_ar AS category_name, e.currency,
-              substr(e.expense_date, 1, 7) AS ym, COALESCE(SUM(e.amount), 0) AS total
+              e.expense_date AS expense_date, COALESCE(SUM(e.amount), 0) AS total
        FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
        WHERE e.property_id = ? AND e.status = 'APPROVED'
-         AND substr(e.expense_date, 1, 7) >= ? AND substr(e.expense_date, 1, 7) <= ?
-       GROUP BY ec.id, e.currency, ym
-       ORDER BY ym ASC`
+         AND e.expense_date >= ? AND e.expense_date < ?
+       GROUP BY ec.id, e.currency, e.expense_date
+       ORDER BY e.expense_date ASC`
     )
-    .all(pid, fromMonth, thisMonth) as unknown as ExpenseMonthRow[];
+    .all(pid, `${fromMonth}-01`, `${monthShift(thisMonth, 1)}-01`) as unknown as ExpenseMonthRow[];
   const byCat = new Map<string, { name: string; currency: string; months: Map<string, number> }>();
   for (const r of rows) {
     const key = `${r.category_id}|${String(r.currency).toUpperCase()}`;
     const entry = byCat.get(key) || { name: String(r.category_name), currency: String(r.currency).toUpperCase(), months: new Map<string, number>() };
-    entry.months.set(String(r.ym), Number(r.total || 0));
+    entry.months.set(String(r.expense_date).slice(0, 7), Number(r.total || 0));
     byCat.set(key, entry);
   }
   const out: AlertItem[] = [];
@@ -583,7 +584,7 @@ function unusualExpenses(db: DatabaseSync, pid: number, today: string, base: str
     // Noise floor, in base currency.
     let thisBase = thisTotal;
     if (entry.currency !== base.toUpperCase()) {
-      const rate = storedRateOrNull(db, pid, entry.currency, base);
+      const rate = await storedRateOrNull(db, pid, entry.currency, base);
       if (rate === null) continue;
       thisBase = roundMoney(thisTotal * rate);
     }
@@ -609,12 +610,12 @@ function unusualExpenses(db: DatabaseSync, pid: number, today: string, base: str
  * the caller may not see any section — the handler refuses then.
  * Otherwise always returns a payload, even when nothing is wrong.
  */
-export function getAlertsAnswer(db: DatabaseSync, user: AuthUser): AlertsRich | null {
+export async function getAlertsAnswer(db: Db, user: AuthUser): Promise<AlertsRich | null> {
   if (!canSeeAlerts(user)) return null;
   const pid = user.propertyId;
-  const baseCurrency = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
-  const tz = propertyTimezone(db, pid);
+  const baseCurrency = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const tz = await propertyTimezone(db, pid);
   const seeAll = alertsSeeAll(user);
   const canBoard =
     user.permissions.includes('frontdesk.operate') ||
@@ -626,19 +627,19 @@ export function getAlertsAnswer(db: DatabaseSync, user: AuthUser): AlertsRich | 
   const all: AlertItem[] = [];
   if (canBoard) {
     sections.push('bookings');
-    all.push(...oddPriceFromStays(db, pid, today, baseCurrency, seeAll, user.id));
-    all.push(...oddPriceFromOverrides(db, pid, seeAll, user.id));
-    all.push(...duplicatePayments(db, pid, tz, seeAll, user.id));
-    all.push(...pendingAging(db, pid, today, tz, baseCurrency, seeAll, user.id));
-    all.push(...noPaymentArrivals(db, pid, today, tz, seeAll, user.id));
+    all.push(...await oddPriceFromStays(db, pid, today, baseCurrency, seeAll, user.id));
+    all.push(...await oddPriceFromOverrides(db, pid, seeAll, user.id));
+    all.push(...await duplicatePayments(db, pid, tz, seeAll, user.id));
+    all.push(...await pendingAging(db, pid, today, tz, baseCurrency, seeAll, user.id));
+    all.push(...await noPaymentArrivals(db, pid, today, tz, seeAll, user.id));
   }
   if (canHk) {
     sections.push('housekeeping');
-    all.push(...dirtyRooms(db, pid, today, tz));
+    all.push(...await dirtyRooms(db, pid, today, tz));
   }
   if (seeAll) {
     sections.push('expenses');
-    all.push(...unusualExpenses(db, pid, today, baseCurrency));
+    all.push(...await unusualExpenses(db, pid, today, baseCurrency));
   }
 
   const sorted = sortAlerts(all);

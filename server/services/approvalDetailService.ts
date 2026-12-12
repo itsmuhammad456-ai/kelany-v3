@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { ApprovalError } from './approvalService.ts';
 import {
@@ -87,8 +87,8 @@ export type ApprovalRequestRow = {
   reversal_journal_entry_id: number | null;
 };
 
-export function getApprovalRequestOrThrow(db: DatabaseSync, propertyId: number, approvalId: number): ApprovalRequestRow {
-  const row = db
+export async function getApprovalRequestOrThrow(db: Db, propertyId: number, approvalId: number): Promise<ApprovalRequestRow> {
+  const row = await db
     .prepare('SELECT * FROM approval_requests WHERE id = ? AND property_id = ?')
     .get(approvalId, propertyId) as ApprovalRequestRow | undefined;
   if (!row) throw new ApprovalError('NOT_FOUND', 'طلب الاعتماد غير موجود', 404);
@@ -141,9 +141,11 @@ export function deriveDirection(operationType: string, payload: Record<string, u
   return null;
 }
 
-/** SQL CASE expressions (aliases: ar = approval_requests, p = payments) for the list endpoint. */
+/** SQL CASE expressions (aliases: ar = approval_requests, p = payments) for the list endpoint.
+ * `payload_json ->> 'direction'` is dual-dialect (SQLite JSON1 and
+ * Postgres jsonb both support ->>); json_extract() is SQLite-only. */
 export const APPROVAL_SOURCE_SQL = `CASE WHEN p.pos_order_id IS NOT NULL THEN 'buffet' WHEN ar.booking_id IS NOT NULL THEN 'bookings' ELSE 'manual' END`;
-export const APPROVAL_DIRECTION_SQL = `CASE WHEN ar.operation_type = 'PAYMENT_RECEIPT' THEN COALESCE(NULLIF(json_extract(ar.payload_json, '$.direction'), ''), 'INBOUND') WHEN ar.operation_type IN ('REFUND','EXPENSE_PAYMENT','SALARY_ADVANCE','PAYROLL_RUN','PARTNER_WITHDRAWAL') THEN 'OUTBOUND' ELSE NULL END`;
+export const APPROVAL_DIRECTION_SQL = `CASE WHEN ar.operation_type = 'PAYMENT_RECEIPT' THEN COALESCE(NULLIF(ar.payload_json ->> 'direction', ''), 'INBOUND') WHEN ar.operation_type IN ('REFUND','EXPENSE_PAYMENT','SALARY_ADVANCE','PAYROLL_RUN','PARTNER_WITHDRAWAL') THEN 'OUTBOUND' ELSE NULL END`;
 
 export type DetailKind =
   | 'BOOKING_PAYMENT'
@@ -162,14 +164,14 @@ export type DetailKind =
   | 'MANUAL_JOURNAL'
   | 'GENERIC';
 
-function userName(db: DatabaseSync, userId: number | null | undefined): string | undefined {
+async function userName(db: Db, userId: number | null | undefined): Promise<string | undefined> {
   if (!userId) return undefined;
-  const row = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
+  const row = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
   return row?.full_name;
 }
 
-function bookingBlock(db: DatabaseSync, bookingId: number) {
-  const bk = db
+async function bookingBlock(db: Db, bookingId: number) {
+  const bk = await db
     .prepare(
       `SELECT bk.id, bk.booking_number, bk.currency,
               g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en
@@ -187,13 +189,13 @@ function bookingBlock(db: DatabaseSync, bookingId: number) {
     | undefined;
   if (!bk) return undefined;
   // Dates + room live on the latest stay, not on the booking row.
-  const stay = db
+  const stay = await db
     .prepare(
       `SELECT r.room_number, s.check_in_date, s.check_out_date FROM stays s JOIN rooms r ON r.id = s.room_id
        WHERE s.booking_id = ? ORDER BY s.id DESC LIMIT 1`
     )
     .get(bookingId) as { room_number: string; check_in_date: string | null; check_out_date: string | null } | undefined;
-  const fin = getBookingFinancialSummary(db, bookingId);
+  const fin = await getBookingFinancialSummary(db, bookingId);
   return {
     number: bk.booking_number,
     guest_name: bk.guest_name_ar || bk.guest_name_en || '',
@@ -207,8 +209,8 @@ function bookingBlock(db: DatabaseSync, bookingId: number) {
   };
 }
 
-function paymentBlock(
-  db: DatabaseSync,
+async function paymentBlock(
+  db: Db,
   payment: {
     payment_number: string;
     payment_method: string;
@@ -224,7 +226,7 @@ function paymentBlock(
   }
 ) {
   const container = payment.container_id
-    ? (db.prepare('SELECT name_ar, kind FROM cash_containers WHERE id = ?').get(payment.container_id) as
+    ? (await db.prepare('SELECT name_ar, kind FROM cash_containers WHERE id = ?').get(payment.container_id) as
         | { name_ar: string; kind: string }
         | undefined)
     : undefined;
@@ -269,14 +271,14 @@ type PaymentRow = {
   pos_order_id: number | null;
 };
 
-function getPaymentRow(db: DatabaseSync, propertyId: number, paymentId: number): PaymentRow | undefined {
-  return db.prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?').get(paymentId, propertyId) as PaymentRow | undefined;
+async function getPaymentRow(db: Db, propertyId: number, paymentId: number): Promise<PaymentRow | undefined> {
+  return await db.prepare('SELECT * FROM payments WHERE id = ? AND property_id = ?').get(paymentId, propertyId) as PaymentRow | undefined;
 }
 
 /** Orders covered by one buffet payment, with lines — 2 prepared statements, no N+1. */
-function buffetBlock(db: DatabaseSync, propertyId: number, payment: PaymentRow) {
+async function buffetBlock(db: Db, propertyId: number, payment: PaymentRow) {
   if (!payment.pos_order_id) return undefined;
-  const orders = db
+  const orders = await db
     .prepare(
       `SELECT po.id, po.order_number, po.total_amount, po.booking_id,
               COALESCE(g.full_name_ar, po.customer_name, '') AS guest_name,
@@ -297,7 +299,7 @@ function buffetBlock(db: DatabaseSync, propertyId: number, payment: PaymentRow) 
   }>;
   if (orders.length === 0) return undefined;
   const ids = orders.map((o) => o.id);
-  const lines = db
+  const lines = await db
     .prepare(
       `SELECT pol.pos_order_id, mi.name_ar AS name, pol.quantity, pol.unit_price, pol.line_total
        FROM pos_order_lines pol JOIN menu_items mi ON mi.id = pol.menu_item_id
@@ -329,14 +331,14 @@ function buffetBlock(db: DatabaseSync, propertyId: number, payment: PaymentRow) 
   };
 }
 
-export function getApprovalDetail(db: DatabaseSync, propertyId: number, approvalId: number, user: AuthUser) {
-  const row = getApprovalRequestOrThrow(db, propertyId, approvalId);
+export async function getApprovalDetail(db: Db, propertyId: number, approvalId: number, user: AuthUser) {
+  const row = await getApprovalRequestOrThrow(db, propertyId, approvalId);
   // §7.5 visibility: a non-manager may only see their own requests.
   if (!isManagerRole(user) && row.requested_by !== user.id) {
     throw new ApprovalError('FORBIDDEN', 'لا يمكنك عرض تفاصيل طلب موظف آخر', 403);
   }
   const payload = parsePayload(row);
-  const decisions = db
+  const decisions = await db
     .prepare(
       `SELECT ad.level, ad.decision, ad.reason, u.full_name AS decider_name, ad.decided_at
        FROM approval_decisions ad JOIN users u ON u.id = ad.decided_by
@@ -344,9 +346,9 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     )
     .all(row.id) as Array<{ level: number; decision: 'APPROVED' | 'REJECTED'; reason: string; decider_name: string; decided_at: string }>;
   const cashBox = row.cash_box_id
-    ? (db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ?').get(row.cash_box_id) as { name_ar: string } | undefined)
+    ? (await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ?').get(row.cash_box_id) as { name_ar: string } | undefined)
     : undefined;
-  const lastCorrection = db
+  const lastCorrection = await db
     .prepare(
       `SELECT al.after_json, al.created_at, al.username, al.reason AS audit_reason, u.full_name AS user_full_name FROM audit_logs al
        LEFT JOIN users u ON u.id = al.user_id
@@ -383,16 +385,16 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     cash_box_name: cashBox?.name_ar,
     status: row.status,
     reason: row.reason,
-    requested_by_name: userName(db, row.requested_by) || '',
+    requested_by_name: await userName(db, row.requested_by) || '',
     requested_at: row.requested_at,
-    final_decision_by_name: userName(db, row.final_decision_by),
+    final_decision_by_name: await userName(db, row.final_decision_by),
     final_decision_at: row.final_decision_at || undefined,
     rejection_reason: row.rejection_reason || undefined,
     decisions,
     journal_entry_id: null as number | null,
     reversed_at: row.reversed_at || undefined,
     reversed_by: row.reversed_by ?? undefined,
-    reversed_by_name: userName(db, row.reversed_by),
+    reversed_by_name: await userName(db, row.reversed_by),
     reversal_reason: row.reversal_reason || undefined,
     reversal_journal_entry_id: row.reversal_journal_entry_id,
     reversed_amount: row.status === 'REVERSED' ? row.amount : undefined,
@@ -407,16 +409,16 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   };
 
   if ((op === 'PAYMENT_RECEIPT' || op === 'REFUND' || op === 'EXPENSE_PAYMENT') && row.entity_type === 'PAYMENT') {
-    const payment = getPaymentRow(db, propertyId, Number(row.entity_id));
+    const payment = await getPaymentRow(db, propertyId, Number(row.entity_id));
     if (!payment) {
       setGeneric('الدفعة المرتبطة بهذا الطلب غير موجودة — تُعرض بيانات الطلب فقط.');
     } else {
       request.journal_entry_id = payment.journal_entry_id;
-      if (payment.booking_id) detail.booking = bookingBlock(db, payment.booking_id);
-      detail.payment = paymentBlock(db, payment);
+      if (payment.booking_id) detail.booking = await bookingBlock(db, payment.booking_id);
+      detail.payment = await paymentBlock(db, payment);
       if (payment.pos_order_id) {
         detail.kind = 'BUFFET_COLLECTION';
-        const b = buffetBlock(db, propertyId, payment);
+        const b = await buffetBlock(db, propertyId, payment);
         if (b) detail.buffet = b;
         else setGeneric('طلب البوفيه المرتبط بالدفعة غير موجود — تُعرض بيانات الدفعة فقط.');
       } else if (op === 'REFUND') {
@@ -434,8 +436,8 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'EXPENSE_PAYMENT' && row.entity_type === 'EXPENSE') {
     detail.kind = 'EXPENSE';
     try {
-      const exp = getExpenseOrThrow(db, propertyId, Number(row.entity_id));
-      const cat = db.prepare('SELECT name_ar FROM expense_categories WHERE id = ?').get(exp.category_id) as
+      const exp = await getExpenseOrThrow(db, propertyId, Number(row.entity_id));
+      const cat = await db.prepare('SELECT name_ar FROM expense_categories WHERE id = ?').get(exp.category_id) as
         | { name_ar: string }
         | undefined;
       request.journal_entry_id = exp.journal_entry_id;
@@ -444,7 +446,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
         payee: exp.payee,
         receipt_url: exp.receipt_path,
         no_receipt_reason: exp.no_receipt_reason || undefined,
-        recorded_by: userName(db, exp.recorded_by)
+        recorded_by: await userName(db, exp.recorded_by)
       };
     } catch {
       setGeneric('سند الصرف المرتبط بهذا الطلب غير موجود — تُعرض بيانات الطلب فقط.');
@@ -452,7 +454,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'CURRENCY_EXCHANGE') {
     detail.kind = 'EXCHANGE';
     try {
-      const ex = getExchangeOrThrow(db, propertyId, Number(row.entity_id));
+      const ex = await getExchangeOrThrow(db, propertyId, Number(row.entity_id));
       request.journal_entry_id = ex.journal_entry_id;
       detail.exchange = {
         direction: ex.direction,
@@ -471,8 +473,8 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'SALARY_ADVANCE') {
     detail.kind = 'ADVANCE';
     try {
-      const adv = getAdvanceOrThrow(db, propertyId, Number(row.entity_id));
-      const emp = db.prepare('SELECT full_name FROM employees WHERE id = ?').get(adv.employee_id) as
+      const adv = await getAdvanceOrThrow(db, propertyId, Number(row.entity_id));
+      const emp = await db.prepare('SELECT full_name FROM employees WHERE id = ?').get(adv.employee_id) as
         | { full_name: string }
         | undefined;
       detail.advance = {
@@ -488,9 +490,9 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'PAYROLL_RUN') {
     detail.kind = 'PAYROLL_RUN';
     try {
-      const run = getRunOrThrow(db, propertyId, Number(row.entity_id));
+      const run = await getRunOrThrow(db, propertyId, Number(row.entity_id));
       request.journal_entry_id = run.journal_entry_id;
-      const lines = getRunLines(db, propertyId, run.id).filter((l) => !l.excluded);
+      const lines = (await getRunLines(db, propertyId, run.id)).filter((l) => !l.excluded);
       const employees = lines.map((l) => ({
         name: (l as unknown as { full_name: string }).full_name,
         base: roundMoney(Number(l.base_salary || 0) + Number(l.allowances || 0) + Number(l.overtime_amount || 0)),
@@ -512,8 +514,8 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'PROFIT_DISTRIBUTION') {
     detail.kind = 'PROFIT_DISTRIBUTION';
     try {
-      const dist = getDistributionOrThrow(db, propertyId, Number(row.entity_id));
-      const { lines } = getDistributionDetail(db, propertyId, Number(row.entity_id));
+      const dist = await getDistributionOrThrow(db, propertyId, Number(row.entity_id));
+      const { lines } = await getDistributionDetail(db, propertyId, Number(row.entity_id));
       request.journal_entry_id = dist.journal_entry_id;
       detail.profitDistribution = {
         distribution_number: dist.distribution_number,
@@ -537,7 +539,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'PARTNER_WITHDRAWAL') {
     detail.kind = 'PARTNER_WITHDRAWAL';
     try {
-      const w = getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
+      const w = await getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
       request.journal_entry_id = w.journal_entry_id;
       detail.partnerWithdrawal = {
         withdrawal_number: w.withdrawal_number,
@@ -557,7 +559,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     // payload/entity explicitly names a shift.
     const shiftId = Number(payload.shiftId || (row.entity_type === 'FD_SHIFT' ? row.entity_id : NaN));
     const shift = Number.isFinite(shiftId)
-      ? (db.prepare('SELECT * FROM fd_shifts WHERE id = ? AND property_id = ?').get(shiftId, propertyId) as
+      ? (await db.prepare('SELECT * FROM fd_shifts WHERE id = ? AND property_id = ?').get(shiftId, propertyId) as
           | {
               id: number;
               shift_number: string;
@@ -602,7 +604,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     detail.kind = 'DISCOUNT';
     const bookingId = Number(payload.bookingId || row.booking_id || NaN);
     if (op === 'EXCEPTIONAL_DISCOUNT' && Number.isFinite(bookingId)) {
-      const b = bookingBlock(db, bookingId);
+      const b = await bookingBlock(db, bookingId);
       detail.discount = {
         booking_number: b?.number,
         guest_name: b?.guest_name,
@@ -630,10 +632,10 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     // request was created (0 when the request did not touch half-day).
     detail.kind = 'RATE_CHANGE';
     const bookingId = Number(payload.bookingId || row.booking_id || NaN);
-    const b = Number.isFinite(bookingId) ? bookingBlock(db, bookingId) : undefined;
+    const b = Number.isFinite(bookingId) ? await bookingBlock(db, bookingId) : undefined;
     const stayId = Number(payload.stayId || row.entity_id || NaN);
     const stay = Number.isFinite(stayId)
-      ? (db.prepare(
+      ? (await db.prepare(
           `SELECT s.check_in_date, s.check_out_date, s.half_day_before, s.half_day_after, r.room_number
            FROM stays s JOIN rooms r ON r.id = s.room_id WHERE s.id = ?`
         ).get(stayId) as
@@ -665,7 +667,7 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
   } else if (op === 'BOOKING_CANCEL_FEE') {
     detail.kind = 'CANCEL_FEE';
     const bookingId = Number(payload.bookingId || row.booking_id || NaN);
-    const b = Number.isFinite(bookingId) ? bookingBlock(db, bookingId) : undefined;
+    const b = Number.isFinite(bookingId) ? await bookingBlock(db, bookingId) : undefined;
     detail.cancelFee = {
       booking_number: b?.number,
       guest_name: b?.guest_name,
@@ -673,14 +675,14 @@ export function getApprovalDetail(db: DatabaseSync, propertyId: number, approval
     };
   } else if (op === 'MANUAL_JOURNAL') {
     detail.kind = 'MANUAL_JOURNAL';
-    const je = db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(Number(row.entity_id), propertyId) as
+    const je = await db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(Number(row.entity_id), propertyId) as
       | { id: number }
       | undefined;
     if (!je) {
       setGeneric('القيد اليدوي المرتبط بهذا الطلب غير موجود — تُعرض بيانات الطلب فقط.');
     } else {
       request.journal_entry_id = Number(row.entity_id);
-      const lines = db
+      const lines = await db
         .prepare(
           `SELECT jl.debit, jl.credit, coa.code AS account_code, coa.name_ar AS account_name
            FROM journal_lines jl JOIN chart_of_accounts coa ON coa.id = jl.account_id
@@ -759,41 +761,41 @@ function serverMethodForKind(kind: string): string {
   return 'CASH';
 }
 
-function containerByKind(db: DatabaseSync, propertyId: number, kind: string, currency?: string): ContainerRow | null {
+async function containerByKind(db: Db, propertyId: number, kind: string, currency?: string): Promise<ContainerRow | null> {
   const cur = currency ? String(currency).toUpperCase() : '';
   if (cur) {
-    const exact = db
+    const exact = await db
       .prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND UPPER(currency) = ? ORDER BY id LIMIT 1`)
       .get(propertyId, kind, cur) as ContainerRow | undefined;
     if (exact) return exact;
   }
   return (
-    (db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? ORDER BY id LIMIT 1`).get(propertyId, kind) as
+    (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? ORDER BY id LIMIT 1`).get(propertyId, kind) as
       | ContainerRow
       | undefined) || null
   );
 }
 
 /** Translate a display key to the (server method, container) it lands in. */
-export function resolveDisplayMethod(
-  db: DatabaseSync,
+export async function resolveDisplayMethod(
+  db: Db,
   propertyId: number,
   displayKey: string,
   currency?: string
-): { method: string; container: ContainerRow } {
+): Promise<{ method: string; container: ContainerRow }> {
   const key = String(displayKey || '').trim().toUpperCase();
   let method: string;
   let container: ContainerRow | null = null;
   switch (key) {
     case 'CASH':
       method = 'CASH';
-      container = containerByKind(db, propertyId, 'CASH', currency);
+      container = await containerByKind(db, propertyId, 'CASH', currency);
       break;
     case 'CARD': {
       method = 'CARD';
-      const clearingId = getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
+      const clearingId = await getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
       container =
-        (db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND account_id = ? ORDER BY id LIMIT 1`).get(propertyId, clearingId) as
+        (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND account_id = ? ORDER BY id LIMIT 1`).get(propertyId, clearingId) as
           | ContainerRow
           | undefined) || null;
       break;
@@ -801,23 +803,23 @@ export function resolveDisplayMethod(
     case 'WALLET':
     case 'VODAFONE':
       method = 'WALLET';
-      container = containerByKind(db, propertyId, 'WALLET', currency);
+      container = await containerByKind(db, propertyId, 'WALLET', currency);
       break;
     case 'INSTAPAY':
       method = 'WALLET';
-      container = containerByKind(db, propertyId, 'INSTAPAY', currency);
+      container = await containerByKind(db, propertyId, 'INSTAPAY', currency);
       break;
     case 'FAWRY':
       method = 'WALLET';
-      container = containerByKind(db, propertyId, 'FAWRY', currency);
+      container = await containerByKind(db, propertyId, 'FAWRY', currency);
       break;
     case 'BANK_TRANSFER':
       method = 'BANK_TRANSFER';
-      container = containerByKind(db, propertyId, 'BANK', currency);
+      container = await containerByKind(db, propertyId, 'BANK', currency);
       break;
     case 'CHEQUE':
       method = 'CHEQUE';
-      container = containerByKind(db, propertyId, 'BANK', currency);
+      container = await containerByKind(db, propertyId, 'BANK', currency);
       break;
     case 'CORPORATE_AR':
       throw new ApprovalError(
@@ -861,8 +863,8 @@ export function translateMethodFilter(displayKey: string): { method: string; con
   }
 }
 
-function assertContainerCurrency(db: DatabaseSync, propertyId: number, container: ContainerRow, paymentCurrency: string): void {
-  const base = getBaseCurrency(db, propertyId);
+async function assertContainerCurrency(db: Db, propertyId: number, container: ContainerRow, paymentCurrency: string): Promise<void> {
+  const base = await getBaseCurrency(db, propertyId);
   const cur = String(container.currency || '').toUpperCase();
   const pay = String(paymentCurrency || base).toUpperCase();
   if (cur !== base.toUpperCase() && cur !== pay) {
@@ -875,20 +877,20 @@ function assertContainerCurrency(db: DatabaseSync, propertyId: number, container
 }
 
 /** Base-currency journal amount for a container→container move (same rule as POST /api/cash/containers/transfer). */
-function transferBaseAmount(db: DatabaseSync, propertyId: number, from: ContainerRow, to: ContainerRow, amount: number, converted: number): number {
-  const base = getBaseCurrency(db, propertyId);
+async function transferBaseAmount(db: Db, propertyId: number, from: ContainerRow, to: ContainerRow, amount: number, converted: number): Promise<number> {
+  const base = await getBaseCurrency(db, propertyId);
   if (String(from.currency).toUpperCase() === base.toUpperCase()) return amount;
   if (String(to.currency).toUpperCase() === base.toUpperCase()) return converted;
-  const fromBase = getStoredRate(db, propertyId, from.currency, base);
+  const fromBase = await getStoredRate(db, propertyId, from.currency, base);
   if (!fromBase) {
     throw new ApprovalError('FX_RATE_UNKNOWN', `لا يوجد سعر صرف معروف من ${from.currency} إلى ${base} لترحيل التصحيح`, 400);
   }
   return roundMoney(amount * fromBase.rate);
 }
 
-function convertBetweenContainers(db: DatabaseSync, propertyId: number, from: ContainerRow, to: ContainerRow, amount: number): number {
+async function convertBetweenContainers(db: Db, propertyId: number, from: ContainerRow, to: ContainerRow, amount: number): Promise<number> {
   if (String(from.currency).toUpperCase() === String(to.currency).toUpperCase()) return amount;
-  const stored = getStoredRate(db, propertyId, from.currency, to.currency);
+  const stored = await getStoredRate(db, propertyId, from.currency, to.currency);
   if (!stored) {
     throw new ApprovalError(
       'FX_RATE_UNKNOWN',
@@ -899,8 +901,8 @@ function convertBetweenContainers(db: DatabaseSync, propertyId: number, from: Co
   return roundMoney(amount * stored.rate);
 }
 
-export function correctPaymentMethod(
-  db: DatabaseSync,
+export async function correctPaymentMethod(
+  db: Db,
   propertyId: number,
   approvalId: number,
   user: AuthUser,
@@ -915,7 +917,7 @@ export function correctPaymentMethod(
     throw new ApprovalError('INVALID_METHOD', `طريقة الدفع غير صالحة — المسموح: ${DISPLAY_METHODS.join('، ')}`, 400);
   }
   const reason = String(reasonRaw || '').trim();
-  const row = getApprovalRequestOrThrow(db, propertyId, approvalId);
+  const row = await getApprovalRequestOrThrow(db, propertyId, approvalId);
   if (row.status === 'REVERSED') {
     throw new ApprovalError('ALREADY_REVERSED', 'لا يمكن تصحيح طريقة طلب معكوس', 409);
   }
@@ -935,7 +937,7 @@ export function correctPaymentMethod(
   let expenseId = 0;
 
   if (row.entity_type === 'PAYMENT') {
-    const payment = getPaymentRow(db, propertyId, Number(row.entity_id));
+    const payment = await getPaymentRow(db, propertyId, Number(row.entity_id));
     if (!payment) throw new ApprovalError('NOT_FOUND', 'الدفعة المرتبطة بهذا الطلب غير موجودة', 404);
     if (payment.gateway_status === 'PENDING_GATEWAY') {
       throw new ApprovalError(
@@ -945,25 +947,25 @@ export function correctPaymentMethod(
       );
     }
     oldServerMethod = payment.payment_method;
-    oldContainer = payment.container_id ? getContainerOrThrow(db, propertyId, payment.container_id) : null;
+    oldContainer = payment.container_id ? await getContainerOrThrow(db, propertyId, payment.container_id) : null;
     oldDisplayKey = displayKeyFor(oldServerMethod, oldContainer?.kind ?? null);
-    amountInOldContainer = oldContainer ? containerAmountForPayment(db, propertyId, oldContainer, payment) : roundMoney(payment.amount);
-    paymentCurrency = String(payment.currency || getBaseCurrency(db, propertyId));
+    amountInOldContainer = oldContainer ? await containerAmountForPayment(db, propertyId, oldContainer, payment) : roundMoney(payment.amount);
+    paymentCurrency = String(payment.currency || await getBaseCurrency(db, propertyId));
     sourceBoxId = payment.cash_box_id;
     destBoxId = payment.cash_box_id;
   } else if (row.entity_type === 'EXPENSE' && row.operation_type === 'EXPENSE_PAYMENT') {
-    const exp = getExpenseOrThrow(db, propertyId, Number(row.entity_id));
+    const exp = await getExpenseOrThrow(db, propertyId, Number(row.entity_id));
     isExpense = true;
     expenseId = exp.id;
-    oldContainer = getContainerOrThrow(db, propertyId, exp.container_id);
+    oldContainer = await getContainerOrThrow(db, propertyId, exp.container_id);
     // An expense has no payment_method column — its method IS its
     // container's kind (cash container → CASH, bank → BANK_TRANSFER…).
     const kind = String(oldContainer.kind || '').toUpperCase();
     oldServerMethod = serverMethodForKind(kind);
     oldDisplayKey = displayKeyFor(oldServerMethod, kind);
     amountInOldContainer = roundMoney(exp.amount);
-    paymentCurrency = String(exp.currency || getBaseCurrency(db, propertyId));
-    sourceBoxId = resolvePortionBoxId(db, propertyId, oldContainer, null);
+    paymentCurrency = String(exp.currency || await getBaseCurrency(db, propertyId));
+    sourceBoxId = await resolvePortionBoxId(db, propertyId, oldContainer, null);
     destBoxId = null; // destination uses the new container's primary box
   } else {
     throw new ApprovalError(
@@ -973,13 +975,13 @@ export function correctPaymentMethod(
     );
   }
 
-  const { method: newServerMethod, container: newContainer } = resolveDisplayMethod(db, propertyId, newDisplayKey, paymentCurrency);
+  const { method: newServerMethod, container: newContainer } = await resolveDisplayMethod(db, propertyId, newDisplayKey, paymentCurrency);
   const newDisplayResolved = displayKeyFor(newServerMethod, newContainer.kind);
   if (newDisplayResolved === oldDisplayKey) {
     throw new ApprovalError('SAME_METHOD', 'الطريقة الجديدة هي نفس الطريقة الحالية', 400);
   }
-  assertContainerCurrency(db, propertyId, newContainer, paymentCurrency);
-  const destBox = destBoxId ?? resolvePortionBoxId(db, propertyId, newContainer, null);
+  await assertContainerCurrency(db, propertyId, newContainer, paymentCurrency);
+  const destBox = destBoxId ?? await resolvePortionBoxId(db, propertyId, newContainer, null);
   if (!sourceBoxId || !destBox) {
     throw new ApprovalError('CASH_BOX_NOT_FOUND', 'تعذّر تحديد خزنة التصحيح', 404);
   }
@@ -996,21 +998,21 @@ export function correctPaymentMethod(
     // Executed: a real balanced transfer between the two containers.
     // INBOUND (money entered the old container) → old → new.
     // OUTBOUND/REFUND (money left the old container) → new → old.
-    const payment = row.entity_type === 'PAYMENT' ? getPaymentRow(db, propertyId, Number(row.entity_id)) : undefined;
+    const payment = row.entity_type === 'PAYMENT' ? await getPaymentRow(db, propertyId, Number(row.entity_id)) : undefined;
     const outbound = payment ? payment.direction !== 'INBOUND' : true;
     const from = outbound ? newContainer : oldContainer;
     const to = outbound ? oldContainer : newContainer;
     const fromBox = outbound ? destBox : sourceBoxId;
     const toBox = outbound ? sourceBoxId : destBox;
     const amountFrom = outbound
-      ? convertBetweenContainers(db, propertyId, oldContainer, newContainer, amountInOldContainer)
+      ? await convertBetweenContainers(db, propertyId, oldContainer, newContainer, amountInOldContainer)
       : amountInOldContainer;
     const amountTo = outbound
       ? amountInOldContainer
-      : convertBetweenContainers(db, propertyId, oldContainer, newContainer, amountInOldContainer);
-    const baseAmount = transferBaseAmount(db, propertyId, from, to, amountFrom, amountTo);
+      : await convertBetweenContainers(db, propertyId, oldContainer, newContainer, amountInOldContainer);
+    const baseAmount = await transferBaseAmount(db, propertyId, from, to, amountFrom, amountTo);
     // Sufficiency of the source portion is enforced by applyContainerDelta (409).
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId,
       entryDate: new Date().toISOString().slice(0, 10),
       sourceModule: 'PAYMENT_METHOD_CORRECTION',
@@ -1027,7 +1029,7 @@ export function correctPaymentMethod(
     });
     journalEntryId = je.id;
     journalNumber = je.entryNumber;
-    applyContainerDelta(db, propertyId, from, -amountFrom, {
+    await applyContainerDelta(db, propertyId, from, -amountFrom, {
       txType: 'TRANSFER_OUT',
       boxTxType: 'TRANSFER_OUT',
       description: `تصحيح طريقة دفع ${row.request_number}: ${oldDisplayKey} → ${newDisplayResolved}`,
@@ -1036,7 +1038,7 @@ export function correctPaymentMethod(
       boxId: fromBox,
       userId: user.id
     });
-    applyContainerDelta(db, propertyId, to, amountTo, {
+    await applyContainerDelta(db, propertyId, to, amountTo, {
       txType: 'TRANSFER_IN',
       boxTxType: 'TRANSFER_IN',
       description: `تصحيح طريقة دفع ${row.request_number}: ${oldDisplayKey} → ${newDisplayResolved}`,
@@ -1050,28 +1052,28 @@ export function correctPaymentMethod(
   // Persist the correction on the request + the underlying entity.
   // The STORED method is the server method (WALLET for InstaPay);
   // the display key lives in the audit trail, not on the row.
-  db.prepare('UPDATE approval_requests SET payment_method = ? WHERE id = ?').run(newServerMethod, row.id);
+  await db.prepare('UPDATE approval_requests SET payment_method = ? WHERE id = ?').run(newServerMethod, row.id);
   if (row.entity_type === 'PAYMENT') {
     const gatewayStatus = !isExecuted && newServerMethod === 'CARD' ? 'PENDING_GATEWAY' : !isExecuted ? 'NOT_APPLICABLE' : undefined;
     if (gatewayStatus !== undefined) {
-      db.prepare('UPDATE payments SET payment_method = ?, container_id = ?, gateway_status = ? WHERE id = ?').run(
+      await db.prepare('UPDATE payments SET payment_method = ?, container_id = ?, gateway_status = ? WHERE id = ?').run(
         newServerMethod,
         newContainer.id,
         gatewayStatus,
         Number(row.entity_id)
       );
     } else {
-      db.prepare('UPDATE payments SET payment_method = ?, container_id = ? WHERE id = ?').run(
+      await db.prepare('UPDATE payments SET payment_method = ?, container_id = ? WHERE id = ?').run(
         newServerMethod,
         newContainer.id,
         Number(row.entity_id)
       );
     }
   } else if (isExpense) {
-    db.prepare('UPDATE expenses SET container_id = ?, updated_at = datetime(\'now\') WHERE id = ?').run(newContainer.id, expenseId);
+    await db.prepare('UPDATE expenses SET container_id = ?, updated_at = ? WHERE id = ?').run(newContainer.id, new Date().toISOString(), expenseId);
   }
 
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -1095,7 +1097,7 @@ export function correctPaymentMethod(
       reason
     }
   });
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -1142,24 +1144,24 @@ const NOT_REVERSIBLE: Record<string, string> = {
   SHIFT_RECEIVE: 'استلام الوردية الجماعي خارج نطاق العكس — يُصحَّح عبر تدفقات الورديات الموجودة.'
 };
 
-function markReversed(
-  db: DatabaseSync,
+async function markReversed(
+  db: Db,
   row: ApprovalRequestRow,
   user: AuthUser,
   reason: string,
   reversalJournalEntryId: number | null
-): void {
-  const upd = db
+): Promise<void> {
+  const upd = await db
     .prepare(
       `UPDATE approval_requests
-       SET status = 'REVERSED', reversed_at = datetime('now'), reversed_by = ?, reversal_reason = ?, reversal_journal_entry_id = ?
+       SET status = 'REVERSED', reversed_at = ?, reversed_by = ?, reversal_reason = ?, reversal_journal_entry_id = ?
        WHERE id = ? AND status = 'APPROVED'`
     )
-    .run(user.id, reason, reversalJournalEntryId, row.id);
+    .run(new Date().toISOString(), user.id, reason, reversalJournalEntryId, row.id);
   if (upd.changes !== 1) {
     throw new ApprovalError('CONCURRENT_REVERSAL', 'تغيّرت حالة الطلب أثناء العكس', 409);
   }
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId: row.property_id,
     userId: user.id,
     username: user.username,
@@ -1169,7 +1171,7 @@ function markReversed(
     reason,
     after: { status: 'REVERSED', operationType: row.operation_type, requestNumber: row.request_number, reversalJournalEntryId }
   });
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: row.property_id,
     userId: user.id,
     username: user.username,
@@ -1184,19 +1186,19 @@ function markReversed(
 }
 
 /** Reverse the container/box movement of an executed payment (mirror of the approval settlement). */
-function reversePaymentMoney(
-  db: DatabaseSync,
+async function reversePaymentMoney(
+  db: Db,
   propertyId: number,
   payment: PaymentRow,
   reversalJeId: number,
   user: AuthUser
-): void {
+): Promise<void> {
   if (payment.gateway_status === 'PENDING_GATEWAY') return; // money never reached a container
   const signedBack = payment.direction === 'INBOUND' ? -1 : 1;
   if (payment.container_id) {
-    const container = getContainerOrThrow(db, propertyId, payment.container_id);
-    const containerAmount = containerAmountForPayment(db, propertyId, container, payment);
-    applyContainerDelta(db, propertyId, container, roundMoney(signedBack * containerAmount), {
+    const container = await getContainerOrThrow(db, propertyId, payment.container_id);
+    const containerAmount = await containerAmountForPayment(db, propertyId, container, payment);
+    await applyContainerDelta(db, propertyId, container, roundMoney(signedBack * containerAmount), {
       txType: payment.direction === 'INBOUND' ? 'WITHDRAWAL' : 'DEPOSIT',
       boxTxType: payment.direction === 'INBOUND' ? 'PAYMENT' : 'RECEIPT',
       description: `عكس دفعة ${payment.payment_number}`,
@@ -1208,8 +1210,8 @@ function reversePaymentMoney(
     });
   } else {
     // Legacy no-container payment: mirror the direct box-balance move.
-    const base = getBaseCurrency(db, propertyId);
-    const box = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(payment.cash_box_id, propertyId) as
+    const base = await getBaseCurrency(db, propertyId);
+    const box = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(payment.cash_box_id, propertyId) as
       | { id: number; current_balance: number; currency: string; name_ar: string }
       | undefined;
     if (!box) throw new ApprovalError('CASH_BOX_MISSING', 'الخزنة غير موجودة', 404);
@@ -1223,8 +1225,8 @@ function reversePaymentMoney(
     }
     const newBalance = roundMoney(box.current_balance + signedBack * boxAmount);
     if (newBalance < 0) throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${box.name_ar} لا يكفي لعكس الدفعة`, 409);
-    db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, box.id);
-    db.prepare(
+    await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBalance, box.id);
+    await db.prepare(
       `INSERT INTO cash_box_transactions (
         property_id, cash_box_id, tx_type, amount, signed_amount, balance_after,
         payment_method, reference_type, reference_id, description, journal_entry_id, created_by
@@ -1246,7 +1248,7 @@ function reversePaymentMoney(
   // Invoice paid amount: an inbound reversal removes the paid amount,
   // a refund reversal puts it back (never below 0 / never above total).
   if (payment.invoice_id) {
-    const inv = db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
+    const inv = await db.prepare('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?').get(payment.invoice_id) as
       | { id: number; total_amount: number; paid_amount: number }
       | undefined;
     if (inv) {
@@ -1254,15 +1256,15 @@ function reversePaymentMoney(
       const delta = payment.direction === 'INBOUND' ? -paidInBooking : paidInBooking;
       const newPaid = roundMoney(Math.max(0, Math.min(inv.total_amount, inv.paid_amount + delta)));
       const newStatus = newPaid >= inv.total_amount ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
-      db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
+      await db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
     }
   }
 }
 
 /** A reversed buffet payment re-opens the room card when a balance returns. */
-function reopenFbCardIfDue(db: DatabaseSync, propertyId: number, payment: PaymentRow): void {
+async function reopenFbCardIfDue(db: Db, propertyId: number, payment: PaymentRow): Promise<void> {
   if (!payment.booking_id || !payment.pos_order_id) return;
-  const remaining = db
+  const remaining = await db
     .prepare(
       `SELECT COALESCE(SUM(po.total_amount), 0) - COALESCE((
          SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END)
@@ -1274,15 +1276,15 @@ function reopenFbCardIfDue(db: DatabaseSync, propertyId: number, payment: Paymen
     )
     .get(propertyId, payment.booking_id, propertyId) as { rem: number } | undefined;
   if (remaining && roundMoney(Number(remaining.rem || 0)) > 0) {
-    db.prepare(
-      `UPDATE pos_orders SET is_archived = 0, archived_at = NULL
-       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 1 AND payment_status != 'VOIDED'`
+    await db.prepare(
+      `UPDATE pos_orders SET is_archived = false, archived_at = NULL
+       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = true AND payment_status != 'VOIDED'`
     ).run(payment.booking_id, propertyId);
   }
 }
 
-export function reverseApproval(
-  db: DatabaseSync,
+export async function reverseApproval(
+  db: Db,
   propertyId: number,
   approvalId: number,
   user: AuthUser,
@@ -1295,7 +1297,7 @@ export function reverseApproval(
   if (reason.length < 10) {
     throw new ApprovalError('REASON_TOO_SHORT', 'سبب العكس إجباري — اكتب سببًا لا يقل عن 10 أحرف', 400);
   }
-  const row = getApprovalRequestOrThrow(db, propertyId, approvalId);
+  const row = await getApprovalRequestOrThrow(db, propertyId, approvalId);
   if (row.status === 'REVERSED') {
     throw new ApprovalError('ALREADY_REVERSED', 'هذا الطلب معكوس أصلًا — لا يمكن عكسه مرتين', 409);
   }
@@ -1314,7 +1316,7 @@ export function reverseApproval(
   let reversalJournalNumber: string | null = null;
 
   if ((row.operation_type === 'PAYMENT_RECEIPT' || row.operation_type === 'REFUND' || row.operation_type === 'EXPENSE_PAYMENT') && row.entity_type === 'PAYMENT') {
-    const payment = getPaymentRow(db, propertyId, Number(row.entity_id));
+    const payment = await getPaymentRow(db, propertyId, Number(row.entity_id));
     if (!payment) throw new ApprovalError('NOT_FOUND', 'الدفعة المرتبطة بهذا الطلب غير موجودة', 404);
     if (payment.status !== 'APPROVED') {
       throw new ApprovalError('INVALID_PAYMENT_STATE', `الدفعة ليست في حالة معتمدة (${payment.status}) — لا يمكن عكسها`, 409);
@@ -1329,26 +1331,26 @@ export function reverseApproval(
     if (!payment.journal_entry_id) {
       throw new ApprovalError('NO_JOURNAL', 'الدفعة المعتمدة بلا قيد محاسبي — لا يمكن عكسها', 400);
     }
-    const rev = reverseJournalEntry(db, propertyId, payment.journal_entry_id, user.id, user.username, reason);
+    const rev = await reverseJournalEntry(db, propertyId, payment.journal_entry_id, user.id, user.username, reason);
     reversalJournalEntryId = rev.id;
     reversalJournalNumber = rev.entryNumber;
-    reversePaymentMoney(db, propertyId, payment, rev.id, user);
-    reopenFbCardIfDue(db, propertyId, payment);
-    db.prepare("UPDATE payments SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(payment.id);
+    await reversePaymentMoney(db, propertyId, payment, rev.id, user);
+    await reopenFbCardIfDue(db, propertyId, payment);
+    await db.prepare("UPDATE payments SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(payment.id);
   } else if (row.operation_type === 'EXPENSE_PAYMENT' && row.entity_type === 'EXPENSE') {
-    const exp = getExpenseOrThrow(db, propertyId, Number(row.entity_id));
+    const exp = await getExpenseOrThrow(db, propertyId, Number(row.entity_id));
     if (exp.status !== 'APPROVED') {
       throw new ApprovalError('INVALID_EXPENSE_STATE', `المصروف ليس في حالة معتمدة (${exp.status}) — لا يمكن عكسه`, 409);
     }
     if (!exp.journal_entry_id) {
       throw new ApprovalError('NO_JOURNAL', 'المصروف المعتمد بلا قيد محاسبي — لا يمكن عكسه', 400);
     }
-    const rev = reverseJournalEntry(db, propertyId, exp.journal_entry_id, user.id, user.username, reason);
+    const rev = await reverseJournalEntry(db, propertyId, exp.journal_entry_id, user.id, user.username, reason);
     reversalJournalEntryId = rev.id;
     reversalJournalNumber = rev.entryNumber;
-    const container = getContainerOrThrow(db, propertyId, exp.container_id);
-    const portionBoxId = resolvePortionBoxId(db, propertyId, container, null);
-    applyContainerDelta(db, propertyId, container, roundMoney(exp.amount), {
+    const container = await getContainerOrThrow(db, propertyId, exp.container_id);
+    const portionBoxId = await resolvePortionBoxId(db, propertyId, container, null);
+    await applyContainerDelta(db, propertyId, container, roundMoney(exp.amount), {
       txType: 'DEPOSIT',
       boxTxType: 'RECEIPT',
       description: `عكس سند صرف ${exp.voucher_number}`,
@@ -1358,21 +1360,21 @@ export function reverseApproval(
       referenceId: String(exp.id),
       userId: user.id
     });
-    db.prepare("UPDATE expenses SET status = 'REVERSED', updated_at = datetime('now') WHERE id = ? AND status = 'APPROVED'").run(exp.id);
+    await db.prepare("UPDATE expenses SET status = 'REVERSED', updated_at = ? WHERE id = ? AND status = 'APPROVED'").run(new Date().toISOString(), exp.id);
   } else if (row.operation_type === 'CURRENCY_EXCHANGE') {
-    const ex = getExchangeOrThrow(db, propertyId, Number(row.entity_id));
+    const ex = await getExchangeOrThrow(db, propertyId, Number(row.entity_id));
     if (ex.status !== 'APPROVED') {
       throw new ApprovalError('INVALID_EXCHANGE_STATE', `عملية الصرافة ليست في حالة معتمدة (${ex.status}) — لا يمكن عكسها`, 409);
     }
     if (!ex.journal_entry_id) {
       throw new ApprovalError('NO_JOURNAL', 'عملية الصرافة المعتمدة بلا قيد محاسبي — لا يمكن عكسها', 400);
     }
-    const { baseContainer, foreignContainer } = resolveExchangeContainers(db, propertyId, ex.foreign_currency);
+    const { baseContainer, foreignContainer } = await resolveExchangeContainers(db, propertyId, ex.foreign_currency);
     const { from, to } = exchangeSides(ex.direction, baseContainer, foreignContainer);
     const fromAmount = ex.direction === 'FOREIGN_TO_BASE' ? roundMoney(ex.base_amount) : roundMoney(ex.foreign_amount);
     const toAmount = ex.direction === 'FOREIGN_TO_BASE' ? roundMoney(ex.foreign_amount) : roundMoney(ex.base_amount);
     // The `to` container must still hold what the exchange gave it.
-    const toPortion = getPortionBalance(db, propertyId, to.id, ex.cash_box_id);
+    const toPortion = await getPortionBalance(db, propertyId, to.id, ex.cash_box_id);
     if (toPortion < toAmount) {
       throw new ApprovalError(
         'INSUFFICIENT_CASH',
@@ -1380,10 +1382,10 @@ export function reverseApproval(
         409
       );
     }
-    const rev = reverseJournalEntry(db, propertyId, ex.journal_entry_id, user.id, user.username, reason);
+    const rev = await reverseJournalEntry(db, propertyId, ex.journal_entry_id, user.id, user.username, reason);
     reversalJournalEntryId = rev.id;
     reversalJournalNumber = rev.entryNumber;
-    applyContainerDelta(db, propertyId, from, fromAmount, {
+    await applyContainerDelta(db, propertyId, from, fromAmount, {
       txType: 'DEPOSIT',
       boxTxType: 'RECEIPT',
       description: `عكس صرافة ${ex.exchange_number}`,
@@ -1394,7 +1396,7 @@ export function reverseApproval(
       referenceId: String(ex.id),
       userId: user.id
     });
-    applyContainerDelta(db, propertyId, to, -toAmount, {
+    await applyContainerDelta(db, propertyId, to, -toAmount, {
       txType: 'WITHDRAWAL',
       boxTxType: 'PAYMENT',
       description: `عكس صرافة ${ex.exchange_number}`,
@@ -1405,31 +1407,31 @@ export function reverseApproval(
       referenceId: String(ex.id),
       userId: user.id
     });
-    db.prepare("UPDATE currency_exchanges SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(ex.id);
+    await db.prepare("UPDATE currency_exchanges SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(ex.id);
   } else if (row.operation_type === 'SALARY_ADVANCE') {
-    const adv = getAdvanceOrThrow(db, propertyId, Number(row.entity_id));
+    const adv = await getAdvanceOrThrow(db, propertyId, Number(row.entity_id));
     if (adv.status === 'APPROVED') {
       // Approval alone moves no money (disbursement is a separate step).
-      db.prepare("UPDATE employee_advances SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(adv.id);
+      await db.prepare("UPDATE employee_advances SET status = 'REVERSED' WHERE id = ? AND status = 'APPROVED'").run(adv.id);
     } else if (adv.status === 'DISBURSED') {
       if (!adv.disbursed_journal_entry_id || !adv.disbursed_container_id) {
         throw new ApprovalError('NO_JOURNAL', 'السلفة المصروفة بلا قيد/حاوية صرف — لا يمكن عكسها', 400);
       }
-      const rev = reverseJournalEntry(db, propertyId, adv.disbursed_journal_entry_id, user.id, user.username, reason);
+      const rev = await reverseJournalEntry(db, propertyId, adv.disbursed_journal_entry_id, user.id, user.username, reason);
       reversalJournalEntryId = rev.id;
       reversalJournalNumber = rev.entryNumber;
-      const container = getContainerOrThrow(db, propertyId, adv.disbursed_container_id);
-      applyContainerDelta(db, propertyId, container, roundMoney(adv.amount), {
+      const container = await getContainerOrThrow(db, propertyId, adv.disbursed_container_id);
+      await applyContainerDelta(db, propertyId, container, roundMoney(adv.amount), {
         txType: 'DEPOSIT',
         boxTxType: 'RECEIPT',
         description: `عكس صرف سلفة ${adv.voucher_number}`,
         journalEntryId: rev.id,
-        boxId: resolvePortionBoxId(db, propertyId, container, null),
+        boxId: await resolvePortionBoxId(db, propertyId, container, null),
         referenceType: 'ADVANCE',
         referenceId: String(adv.id),
         userId: user.id
       });
-      db.prepare("UPDATE employee_advances SET status = 'REVERSED' WHERE id = ? AND status = 'DISBURSED'").run(adv.id);
+      await db.prepare("UPDATE employee_advances SET status = 'REVERSED' WHERE id = ? AND status = 'DISBURSED'").run(adv.id);
     } else {
       throw new ApprovalError(
         'INVALID_ADVANCE_STATE',
@@ -1438,17 +1440,17 @@ export function reverseApproval(
       );
     }
   } else if (row.operation_type === 'PAYROLL_RUN') {
-    const run = getRunOrThrow(db, propertyId, Number(row.entity_id));
+    const run = await getRunOrThrow(db, propertyId, Number(row.entity_id));
     if (run.status !== 'APPROVED' && run.status !== 'PAID') {
       throw new ApprovalError('INVALID_RUN_STATE', `لا يمكن عكس مسير في حالة ${run.status}`, 409);
     }
     // The HR track's sanctioned reversal: mirrors the accrual JE (and
     // the payment JE + containers when PAID), frees the month, restores
     // advance recoveries and buffet settlements.
-    const out = reverseRun(db, propertyId, run.id, user, reason);
+    const out = await reverseRun(db, propertyId, run.id, user, reason);
     reversalJournalEntryId = out.reversalJournalEntryId;
     if (reversalJournalEntryId) {
-      const je = db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(reversalJournalEntryId) as
+      const je = await db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(reversalJournalEntryId) as
         | { entry_number: string }
         | undefined;
       reversalJournalNumber = je?.entry_number || null;
@@ -1456,32 +1458,32 @@ export function reverseApproval(
   } else if (row.operation_type === 'PROFIT_DISTRIBUTION') {
     // Migration 043: a distribution reverses only while nothing was
     // withdrawn from it — the guard lives in the service.
-    const dist = getDistributionOrThrow(db, propertyId, Number(row.entity_id));
+    const dist = await getDistributionOrThrow(db, propertyId, Number(row.entity_id));
     if (dist.status !== 'APPROVED') {
       throw new ApprovalError('INVALID_DISTRIBUTION_STATE', `التوزيع ليس في حالة معتمدة (${dist.status}) — لا يمكن عكسه`, 409);
     }
-    const out = reverseProfitDistribution(db, { propertyId, distributionId: dist.id, user, reason });
+    const out = await reverseProfitDistribution(db, { propertyId, distributionId: dist.id, user, reason });
     reversalJournalEntryId = out.reversalJournalEntryId;
     reversalJournalNumber = out.reversalJournalNumber;
   } else if (row.operation_type === 'PARTNER_WITHDRAWAL') {
     // Migration 043: mirror journal + cash back into the CB-MAIN
     // portion + allocations removed.
-    const w = getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
+    const w = await getWithdrawalOrThrow(db, propertyId, Number(row.entity_id));
     if (w.status !== 'APPROVED') {
       throw new ApprovalError('INVALID_WITHDRAWAL_STATE', `السحب ليس في حالة معتمدة (${w.status}) — لا يمكن عكسه`, 409);
     }
-    const out = reversePartnerWithdrawal(db, { propertyId, withdrawalId: w.id, user, reason });
+    const out = await reversePartnerWithdrawal(db, { propertyId, withdrawalId: w.id, user, reason });
     reversalJournalEntryId = out.reversalJournalEntryId;
     reversalJournalNumber = out.reversalJournalNumber;
   } else if (row.operation_type === 'MANUAL_JOURNAL') {
-    const je = db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(Number(row.entity_id), propertyId) as
+    const je = await db.prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?').get(Number(row.entity_id), propertyId) as
       | { id: number; status: string }
       | undefined;
     if (!je) throw new ApprovalError('NOT_FOUND', 'القيد اليدوي غير موجود', 404);
     if (je.status !== 'POSTED') {
       throw new ApprovalError('INVALID_JOURNAL_STATE', `القيد اليدوي ليس مرحّلًا (${je.status}) — لا يمكن عكسه`, 409);
     }
-    const rev = reverseJournalEntry(db, propertyId, je.id, user.id, user.username, reason);
+    const rev = await reverseJournalEntry(db, propertyId, je.id, user.id, user.username, reason);
     reversalJournalEntryId = rev.id;
     reversalJournalNumber = rev.entryNumber;
   } else {
@@ -1492,7 +1494,7 @@ export function reverseApproval(
     );
   }
 
-  markReversed(db, row, user, reason, reversalJournalEntryId);
+  await markReversed(db, row, user, reason, reversalJournalEntryId);
   return {
     ok: true,
     status: 'REVERSED',

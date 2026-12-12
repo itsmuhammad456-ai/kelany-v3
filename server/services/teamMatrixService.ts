@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import {
   cairoToday,
   daysInMonth,
@@ -53,29 +53,29 @@ export interface TeamMonthMatrix {
   dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number }>;
 }
 
-export function teamMonthMatrix(
-  db: DatabaseSync,
+export async function teamMonthMatrix(
+  db: Db,
   propertyId: number,
   periodMonth: string
-): TeamMonthMatrix {
+): Promise<TeamMonthMatrix> {
   if (!isValidPeriodMonth(periodMonth)) {
     throw new Error('periodMonth must be YYYY-MM');
   }
-  const settings = getHrSettings(db, propertyId);
+  const settings = await getHrSettings(db, propertyId);
   const today = cairoToday();
   const totalDays = daysInMonth(periodMonth);
   const start = monthStart(periodMonth);
   const end = monthEnd(periodMonth);
-  const employees = db
+  const employees = await db
     .prepare(
       `SELECT id, full_name, employee_code, department, shift_name FROM employees
-       WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY full_name`
+       WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY full_name`
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
 
-  const rows: MatrixRow[] = employees.map((emp) => {
-    const att = computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
-    const { unpaid } = getApprovedLeaveDays(db, propertyId, emp.id, start, end);
+  const rows: MatrixRow[] = await Promise.all(employees.map(async (emp) => {
+    const att = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+    const { unpaid } = await getApprovedLeaveDays(db, propertyId, emp.id, start, end);
     const days: MatrixCell[] = att.days.map((d: DayAttendance) => {
       if (d.date > today) {
         return { date: d.date, code: 'F' as const, status: 'FUTURE', lateMinutes: 0, missingCheckout: false, autoCheckout: false };
@@ -111,7 +111,7 @@ export function teamMonthMatrix(
       lateMinutesTotal: past.reduce((s, d) => s + d.lateMinutes, 0),
       overtimeHoursTotal: att.overtimeHoursTotal
     };
-  });
+  }));
 
   const dayTotals: TeamMonthMatrix['dayTotals'] = [];
   for (let d = 1; d <= totalDays; d++) {
@@ -159,12 +159,12 @@ export interface RiskItem {
   detailAr: string;
 }
 
-export function attendanceRisks(
-  db: DatabaseSync,
+export async function attendanceRisks(
+  db: Db,
   propertyId: number,
   periodMonth: string
-): { periodMonth: string; items: RiskItem[] } {
-  const matrix = teamMonthMatrix(db, propertyId, periodMonth);
+): Promise<{ periodMonth: string; items: RiskItem[] }> {
+  const matrix = await teamMonthMatrix(db, propertyId, periodMonth);
   const items: RiskItem[] = [];
   const today = matrix.today;
   const isCurrentMonth = periodMonth === today.slice(0, 7);
@@ -224,7 +224,7 @@ export function attendanceRisks(
   for (let d = 1; d <= matrix.daysInMonth; d++) {
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
     if (date > today) break;
-    const anyIn = db
+    const anyIn = await db
       .prepare(
         `SELECT 1 FROM attendance_events WHERE property_id = ? AND event_date = ? AND event_type = 'IN' LIMIT 1`
       )
@@ -258,7 +258,7 @@ export function attendanceRisks(
   }
 
   // Leave requests still awaiting a decision for this month.
-  const pendingLeaves = db
+  const pendingLeaves = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM leave_requests
        WHERE property_id = ? AND status = 'PENDING' AND start_date <= ? AND end_date >= ?`

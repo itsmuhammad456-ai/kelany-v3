@@ -1,6 +1,6 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
-import { withTransaction } from '../db/connection.ts';
+import { withTransaction } from '../db/database.ts';
+import type { Db } from '../db/database.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
 import { getBaseCurrency, getStoredRate, sumInBaseCurrency } from './fxService.ts';
 
@@ -24,9 +24,9 @@ export interface JournalLineInput {
   partyId?: number | null;
 }
 
-export function getAccountIdByRole(db: DatabaseSync, propertyId: number, systemRole: string): number {
-  const row = db
-    .prepare('SELECT id FROM chart_of_accounts WHERE property_id = ? AND system_role = ? AND is_active = 1 LIMIT 1')
+export async function getAccountIdByRole(db: Db, propertyId: number, systemRole: string): Promise<number> {
+  const row = await db
+    .prepare('SELECT id FROM chart_of_accounts WHERE property_id = ? AND system_role = ? AND is_active = true LIMIT 1')
     .get(propertyId, systemRole) as { id: number } | undefined;
   if (!row) {
     throw new AccountingError('ACCOUNT_MISSING', `Missing chart of accounts system role: ${systemRole}`, 500);
@@ -34,8 +34,8 @@ export function getAccountIdByRole(db: DatabaseSync, propertyId: number, systemR
   return row.id;
 }
 
-export function assertOpenFiscalPeriod(db: DatabaseSync, propertyId: number, entryDate: string): void {
-  const closed = db
+export async function assertOpenFiscalPeriod(db: Db, propertyId: number, entryDate: string): Promise<void> {
+  const closed = await db
     .prepare(
       `SELECT id, period_name FROM fiscal_periods
        WHERE property_id = ? AND start_date <= ? AND end_date >= ? AND status = 'CLOSED' LIMIT 1`
@@ -51,22 +51,29 @@ export function assertOpenFiscalPeriod(db: DatabaseSync, propertyId: number, ent
   }
 }
 
-export function nextSequenceNumber(db: DatabaseSync, table: string, col: string, prefix: string, propertyId: number): string {
+export async function nextSequenceNumber(db: Db, table: string, col: string, prefix: string, propertyId: number): Promise<string> {
   // P2-5: sequence from MAX, not COUNT — COUNT(*)+1 reuses a number
   // (UNIQUE violation) when a row was ever deleted. Numbers are
   // `${prefix}-${year}-${NNNN}` zero-padded, so the numeric suffix is
   // the last 4 characters; take the max over this year's numbers.
   const year = new Date().getFullYear();
   const like = `${prefix}-${year}-%`;
-  const row = db
-    .prepare(`SELECT COALESCE(MAX(CAST(substr(${col}, length(${col}) - 3) AS INTEGER)), 0) AS mx FROM ${table} WHERE property_id = ? AND ${col} LIKE ?`)
-    .get(propertyId, like) as { mx: number };
-  const seq = (row?.mx || 0) + 1;
+  // Max numeric suffix in JS (substr/CAST is SQLite-only). Codes are
+  // `${prefix}-${year}-${NNNN}`, so the suffix is the last 4 chars.
+  const rows = await db
+    .prepare(`SELECT ${col} AS c FROM ${table} WHERE property_id = ? AND ${col} LIKE ?`)
+    .all(propertyId, like) as Array<{ c: string }>;
+  let mx = 0;
+  for (const r of rows) {
+    const n = parseInt(String(r.c || '').slice(-4), 10);
+    if (Number.isFinite(n) && n > mx) mx = n;
+  }
+  const seq = mx + 1;
   return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
 }
 
-export function postJournalEntry(
-  db: DatabaseSync,
+export async function postJournalEntry(
+  db: Db,
   params: {
     propertyId: number;
     entryDate?: string;
@@ -87,9 +94,9 @@ export function postJournalEntry(
     status?: 'DRAFT' | 'POSTED';
     lines: JournalLineInput[];
   }
-): { id: number; entryNumber: string; totalDebit: number; totalCredit: number; status: string } {
+): Promise<{ id: number; entryNumber: string; totalDebit: number; totalCredit: number; status: string }> {
   const entryDate = params.entryDate || formatDateISO();
-  assertOpenFiscalPeriod(db, params.propertyId, entryDate);
+  await assertOpenFiscalPeriod(db, params.propertyId, entryDate);
 
   if (!params.lines || params.lines.length < 2) {
     throw new AccountingError('INVALID_JOURNAL', 'Journal entry must contain at least 2 lines');
@@ -107,7 +114,7 @@ export function postJournalEntry(
     if ((d > 0 && c > 0) || (d === 0 && c === 0)) {
       throw new AccountingError('INVALID_LINE', 'Each journal line must have either debit > 0 or credit > 0');
     }
-    const acc = db
+    const acc = await db
       .prepare('SELECT id, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?')
       .get(line.accountId, params.propertyId) as { id: number; is_postable: number; is_active: number } | undefined;
     if (!acc || !acc.is_active) {
@@ -134,14 +141,14 @@ export function postJournalEntry(
   // creator (that was the G4 self-approval hole). A posted entry keeps
   // the old default (approved_by = created_by when not given).
   const approvedBy = status === 'DRAFT' ? null : (params.approvedBy ?? params.createdBy);
-  const entryNumber = nextSequenceNumber(db, 'journal_entries', 'entry_number', 'JE', params.propertyId);
+  const entryNumber = await nextSequenceNumber(db, 'journal_entries', 'entry_number', 'JE', params.propertyId);
 
   // P1-13: the header + its lines post atomically. withTransaction
   // nests via SAVEPOINT when a caller already opened a transaction,
   // so a mid-post failure can no longer leave a header with totals
   // and zero lines behind.
-  return withTransaction(db, () => {
-    const res = db
+  return await withTransaction(async () => {
+    const res = await db
       .prepare(
         `INSERT INTO journal_entries (
           property_id, entry_number, entry_date, source_module, source_id, reference_number,
@@ -157,7 +164,7 @@ export function postJournalEntry(
         params.referenceNumber || '',
         params.description,
         status,
-        params.isManual ? 1 : 0,
+        params.isManual ? true : false,
         params.reversalOfEntryId ?? null,
         totalDebit,
         totalCredit,
@@ -172,7 +179,7 @@ export function postJournalEntry(
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const l of params.lines) {
-      insertLine.run(
+      await insertLine.run(
         entryId,
         l.accountId,
         l.costCenterId ?? null,
@@ -196,14 +203,14 @@ export function postJournalEntry(
  * are never re-inserted — the entry already exists; only its status
  * changes, so the entry number and the audit trail stay stable.
  */
-export function postDraftJournalEntry(
-  db: DatabaseSync,
+export async function postDraftJournalEntry(
+  db: Db,
   propertyId: number,
   entryId: number,
   approverId: number,
   approverUsername = ''
-): { id: number; entryNumber: string; totalDebit: number; totalCredit: number } {
-  const entry = db
+): Promise<{ id: number; entryNumber: string; totalDebit: number; totalCredit: number }> {
+  const entry = await db
     .prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?')
     .get(entryId, propertyId) as
     | { id: number; entry_number: string; entry_date: string; status: string; total_debit: number; total_credit: number }
@@ -212,8 +219,8 @@ export function postDraftJournalEntry(
   if (entry.status !== 'DRAFT') {
     throw new AccountingError('NOT_DRAFT', `Journal entry ${entry.entry_number} is ${entry.status}, not DRAFT`, 409);
   }
-  assertOpenFiscalPeriod(db, propertyId, entry.entry_date);
-  const sums = db
+  await assertOpenFiscalPeriod(db, propertyId, entry.entry_date);
+  const sums = await db
     .prepare('SELECT COALESCE(SUM(debit), 0) AS d, COALESCE(SUM(credit), 0) AS c FROM journal_lines WHERE journal_entry_id = ?')
     .get(entryId) as { d: number; c: number };
   if (toMinorUnits(roundMoney(sums.d)) !== toMinorUnits(roundMoney(sums.c)) || toMinorUnits(roundMoney(sums.d)) === 0) {
@@ -223,12 +230,12 @@ export function postDraftJournalEntry(
     throw new AccountingError('JOURNAL_CHANGED', `Draft journal ${entry.entry_number} totals changed since creation — refusing to post`, 409);
   }
 
-  return withTransaction(db, () => {
-    db.prepare(`UPDATE journal_entries SET status = 'POSTED', approved_by = ? WHERE id = ? AND status = 'DRAFT'`).run(
+  return await withTransaction(async () => {
+    await db.prepare(`UPDATE journal_entries SET status = 'POSTED', approved_by = ? WHERE id = ? AND status = 'DRAFT'`).run(
       approverId,
       entryId
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId,
       userId: approverId,
       username: approverUsername,
@@ -242,15 +249,15 @@ export function postDraftJournalEntry(
 }
 
 /** Cost-center id by code (CC-ROOMS, CC-FB, …), null when unknown. */
-export function getCostCenterIdByCode(db: DatabaseSync, propertyId: number, code: string): number | null {
-  const row = db
-    .prepare('SELECT id FROM cost_centers WHERE property_id = ? AND code = ? AND is_active = 1')
+export async function getCostCenterIdByCode(db: Db, propertyId: number, code: string): Promise<number | null> {
+  const row = await db
+    .prepare('SELECT id FROM cost_centers WHERE property_id = ? AND code = ? AND is_active = true')
     .get(propertyId, code) as { id: number } | undefined;
   return row ? Number(row.id) : null;
 }
 
-export function reverseJournalEntry(
-  db: DatabaseSync,
+export async function reverseJournalEntry(
+  db: Db,
   propertyId: number,
   entryId: number,
   userId: number,
@@ -260,7 +267,7 @@ export function reverseJournalEntry(
   if (!reason || reason.trim().length < 3) {
     throw new AccountingError('REASON_REQUIRED', 'Reversal reason is required');
   }
-  const orig = db
+  const orig = await db
     .prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?')
     .get(entryId, propertyId) as
     | {
@@ -283,7 +290,7 @@ export function reverseJournalEntry(
     throw new AccountingError('ALREADY_REVERSED', 'Journal entry has already been reversed', 409);
   }
 
-  const lines = db
+  const lines = await db
     .prepare('SELECT * FROM journal_lines WHERE journal_entry_id = ?')
     .all(entryId) as Array<{
     account_id: number;
@@ -295,7 +302,7 @@ export function reverseJournalEntry(
     party_id: number | null;
   }>;
 
-  const rev = postJournalEntry(db, {
+  const rev = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: orig.source_module,
@@ -317,12 +324,12 @@ export function reverseJournalEntry(
     }))
   });
 
-  db.prepare(`UPDATE journal_entries SET status = 'REVERSED', reversed_by_entry_id = ? WHERE id = ?`).run(
+  await db.prepare(`UPDATE journal_entries SET status = 'REVERSED', reversed_by_entry_id = ? WHERE id = ?`).run(
     rev.id,
     orig.id
   );
 
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId,
     userId,
     username,
@@ -345,12 +352,12 @@ export function reverseJournalEntry(
  * bug class as the FX screenshot bug. A cross-currency receipt is a
  * payment + FX conversion, not a plain posting, so refuse it loudly.
  */
-export function assertCashBoxBaseCurrency(
-  db: DatabaseSync,
+export async function assertCashBoxBaseCurrency(
+  db: Db,
   propertyId: number,
   box: { currency?: string | null; name_ar?: string | null }
-): void {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<void> {
+  const base = await getBaseCurrency(db, propertyId);
   const cur = String(box.currency || base).toUpperCase();
   if (cur !== base.toUpperCase()) {
     throw new AccountingError(
@@ -372,8 +379,8 @@ export function assertCashBoxBaseCurrency(
  *
  * When no range is given, period == cumulative (old behaviour).
  */
-export function getTrialBalance(db: DatabaseSync, propertyId: number, startDate?: string, endDate?: string) {
-  const filters: string[] = ['coa.property_id = ?', 'coa.is_postable = 1'];
+export async function getTrialBalance(db: Db, propertyId: number, startDate?: string, endDate?: string) {
+  const filters: string[] = ['coa.property_id = ?', 'coa.is_postable = true'];
   // Cumulative: everything up to endDate. Period: only inside the range.
   const cumFilter = ["je.status IN ('POSTED','REVERSED')"];
   const cumParams: (string | number)[] = [];
@@ -396,7 +403,7 @@ export function getTrialBalance(db: DatabaseSync, propertyId: number, startDate?
   // before, now explicit in the two lists.
   const params: (string | number)[] = [...cumParams, ...cumParams, ...perParams, ...perParams, propertyId];
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT coa.id, coa.code, coa.name_ar, coa.name_en, coa.account_type,
               COALESCE(SUM(CASE WHEN ${cumFilter.join(' AND ')} THEN jl.debit ELSE 0 END), 0) AS total_debit,
@@ -467,14 +474,14 @@ export function getTrialBalance(db: DatabaseSync, propertyId: number, startDate?
   };
 }
 
-export function getFinancialStatements(db: DatabaseSync, propertyId: number, startDate?: string, endDate?: string) {
+export async function getFinancialStatements(db: Db, propertyId: number, startDate?: string, endDate?: string) {
   // getTrialBalance now returns CUMULATIVE balances (up to endDate) in
   // total_debit/total_credit and the in-range movements in
   // period_debit/period_credit. The income statement is period-based
   // (mapped onto the period columns so existing readers of
   // total_credit - total_debit keep working); the balance sheet is a
   // point-in-time statement on the cumulative balances.
-  const tb = getTrialBalance(db, propertyId, startDate, endDate);
+  const tb = await getTrialBalance(db, propertyId, startDate, endDate);
   const periodView = (a: (typeof tb.accounts)[number]) => {
     const periodNet = roundMoney(a.period_debit - a.period_credit);
     return {
@@ -522,8 +529,14 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
     cfFilters.push("date(cbt.created_at) <= ?");
     cfParams.push(endDate);
   }
-  const baseCurrency = getBaseCurrency(db, propertyId);
-  const cfRows = db
+  const baseCurrency = await getBaseCurrency(db, propertyId);
+  // GROUP BY 1 = group by the COALESCE(cb.currency, ?) output column.
+  // Spelling the expression again in GROUP BY binds a SECOND parameter,
+  // which Postgres treats as a different expression and rejects
+  // ("column cb.currency must appear in the GROUP BY clause" — the
+  // /api/reports/summary crash). Ordinal grouping is exact in both
+  // dialects: null-currency rows still merge into the base currency.
+  const cfRows = await db
     .prepare(
       `SELECT COALESCE(cb.currency, ?) AS currency,
          COALESCE(SUM(CASE WHEN cbt.signed_amount > 0 AND cbt.tx_type != 'TRANSFER_IN' THEN cbt.signed_amount ELSE 0 END), 0) AS cash_inflows,
@@ -531,20 +544,20 @@ export function getFinancialStatements(db: DatabaseSync, propertyId: number, sta
        FROM cash_box_transactions cbt
        LEFT JOIN cash_boxes cb ON cb.id = cbt.cash_box_id
        WHERE ${cfFilters.join(' AND ')}
-       GROUP BY COALESCE(cb.currency, ?)`
+       GROUP BY 1`
     )
-    .all(baseCurrency, ...cfParams, baseCurrency) as Array<{ currency: string; cash_inflows: number; cash_outflows: number }>;
+    .all(baseCurrency, ...cfParams) as Array<{ currency: string; cash_inflows: number; cash_outflows: number }>;
   // Cash-flow totals are in the base currency, converted at the latest
   // stored rate per box currency. A currency with NO stored rate is
   // EXCLUDED from the totals (never added 1:1) and listed in
   // fxUnconvertedCurrencies, so the report warns instead of showing a
   // wrong total. Rate 1 applies only to the base currency itself.
-  const { total: cashInflows, unconvertedCurrencies: cfUnconverted } = sumInBaseCurrency(
+  const { total: cashInflows, unconvertedCurrencies: cfUnconverted } = await sumInBaseCurrency(
     db,
     propertyId,
     cfRows.map((row) => ({ amount: Number(row.cash_inflows || 0), currency: String(row.currency) }))
   );
-  const { total: cashOutflows } = sumInBaseCurrency(
+  const { total: cashOutflows } = await sumInBaseCurrency(
     db,
     propertyId,
     cfRows.map((row) => ({ amount: Number(row.cash_outflows || 0), currency: String(row.currency) }))
@@ -594,23 +607,30 @@ export type MonthlyPnlRow = {
 };
 
 /** P1-1: P&L by month — revenue / expense / net per YYYY-MM. */
-export function getMonthlyPnL(db: DatabaseSync, propertyId: number, months = 12): { months: MonthlyPnlRow[]; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }> } {
+export async function getMonthlyPnL(db: Db, propertyId: number, months = 12): Promise<{ months: MonthlyPnlRow[]; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }> }> {
   const n = Math.min(Math.max(Number(months) || 12, 1), 24);
-  const rows = db
+  // Fill months with no movement so the table shows a continuous run.
+  const now = new Date();
+  const allMonths: string[] = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    allMonths.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+  }
+  const rows = await db
     .prepare(
-      `SELECT strftime('%Y-%m', je.entry_date) AS month, coa.id AS account_id, coa.code, coa.name_ar, coa.account_type,
+      `SELECT je.entry_date AS entry_date, coa.id AS account_id, coa.code, coa.name_ar, coa.account_type,
               COALESCE(SUM(jl.debit), 0) AS d, COALESCE(SUM(jl.credit), 0) AS c
        FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
        WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED')
          AND coa.account_type IN ('REVENUE','EXPENSE')
-         AND je.entry_date >= date('now', 'start of month', ?)
-       GROUP BY month, coa.id
-       ORDER BY month ASC, coa.code ASC`
+         AND je.entry_date >= ?
+       GROUP BY je.entry_date, coa.id
+       ORDER BY je.entry_date ASC, coa.code ASC`
     )
-    .all(propertyId, `-${n - 1} months`) as Array<{
-    month: string;
+    .all(propertyId, `${allMonths[0]}-01`) as Array<{
+    entry_date: string;
     account_id: number;
     code: string;
     name_ar: string;
@@ -622,22 +642,18 @@ export function getMonthlyPnL(db: DatabaseSync, propertyId: number, months = 12)
   const monthTotals = new Map<string, MonthlyPnlRow>();
   const byAccount = new Map<number, { id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }>();
   for (const r of rows) {
+    // Month derived in JS (strftime is SQLite-only); entry_date is a
+    // date, 'YYYY-MM-DD' in both dialects.
+    const month = r.entry_date.slice(0, 7);
     const net = r.account_type === 'REVENUE' ? roundMoney(r.c - r.d) : roundMoney(r.d - r.c);
-    const m = monthTotals.get(r.month) || { month: r.month, revenue: 0, expense: 0, netIncome: 0 };
+    const m = monthTotals.get(month) || { month, revenue: 0, expense: 0, netIncome: 0 };
     if (r.account_type === 'REVENUE') m.revenue = roundMoney(m.revenue + net);
     else m.expense = roundMoney(m.expense + net);
     m.netIncome = roundMoney(m.revenue - m.expense);
-    monthTotals.set(r.month, m);
+    monthTotals.set(month, m);
     const acc = byAccount.get(r.account_id) || { id: r.account_id, code: r.code, name_ar: r.name_ar, account_type: r.account_type, monthly: {} };
-    acc.monthly[r.month] = roundMoney((acc.monthly[r.month] || 0) + net);
+    acc.monthly[month] = roundMoney((acc.monthly[month] || 0) + net);
     byAccount.set(r.account_id, acc);
-  }
-  // Fill months with no movement so the table shows a continuous run.
-  const now = new Date();
-  const allMonths: string[] = [];
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    allMonths.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
   }
   const monthsOut = allMonths.map((m) => monthTotals.get(m) || { month: m, revenue: 0, expense: 0, netIncome: 0 });
   return { months: monthsOut, accounts: [...byAccount.values()] };
@@ -659,8 +675,8 @@ export type ArAgingRow = {
 };
 
 /** P1-3: AR aging by party — current / 31-60 / 61-90 / 90+ days. */
-export function getArAging(db: DatabaseSync, propertyId: number): { rows: ArAgingRow[]; totals: { current: number; d31: number; d61: number; d91: number; total: number } } {
-  const lines = db
+export async function getArAging(db: Db, propertyId: number): Promise<{ rows: ArAgingRow[]; totals: { current: number; d31: number; d61: number; d91: number; total: number } }> {
+  const lines = await db
     .prepare(
       `SELECT jl.account_id, coa.code AS account_code, coa.name_ar AS account_name_ar,
               jl.party_type, jl.party_id, je.entry_date,
@@ -670,7 +686,7 @@ export function getArAging(db: DatabaseSync, propertyId: number): { rows: ArAgin
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
        WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED')
          AND coa.code IN ('1201','1202','1203','1204','1205','1206')
-       GROUP BY jl.account_id, jl.party_type, jl.party_id, je.entry_date`
+       GROUP BY jl.account_id, coa.id, jl.party_type, jl.party_id, je.entry_date`
     )
     .all(propertyId) as Array<{
     account_id: number;
@@ -683,27 +699,27 @@ export function getArAging(db: DatabaseSync, propertyId: number): { rows: ArAgin
   }>;
 
   const labelMaps: Record<string, Map<number, string>> = {};
-  const loadLabels = (table: string, idCol: string, nameSql: string): Map<number, string> => {
+  const loadLabels = async (table: string, idCol: string, nameSql: string): Promise<Map<number, string>> => {
     const m = new Map<number, string>();
     try {
-      const rows = db.prepare(`SELECT ${idCol} AS id, ${nameSql} AS nm FROM ${table} WHERE property_id = ?`).all(propertyId) as Array<{ id: number; nm: string }>;
+      const rows = await db.prepare(`SELECT ${idCol} AS id, ${nameSql} AS nm FROM ${table} WHERE property_id = ?`).all(propertyId) as Array<{ id: number; nm: string }>;
       for (const r of rows) m.set(Number(r.id), String(r.nm || ''));
     } catch {
       // table may not exist on an older DB — labels fall back below.
     }
     return m;
   };
-  labelMaps.GUEST = loadLabels('guests', 'id', "COALESCE(NULLIF(full_name_ar, ''), full_name)");
-  labelMaps.CHANNEL = loadLabels('channels', 'id', 'name_ar');
-  labelMaps.CREDIT_CUSTOMER = loadLabels('fb_credit_customers', 'id', 'name_ar');
-  labelMaps.EMPLOYEE = loadLabels('employees', 'id', 'full_name');
-  labelMaps.SUPPLIER = loadLabels('suppliers', 'id', 'name');
+  labelMaps.GUEST = await loadLabels('guests', 'id', "COALESCE(NULLIF(full_name_ar, ''), full_name)");
+  labelMaps.CHANNEL = await loadLabels('channels', 'id', 'name_ar');
+  labelMaps.CREDIT_CUSTOMER = await loadLabels('fb_credit_customers', 'id', 'name_ar');
+  labelMaps.EMPLOYEE = await loadLabels('employees', 'id', 'full_name');
+  labelMaps.SUPPLIER = await loadLabels('suppliers', 'id', 'name');
 
   // Guests with a CHECKED_OUT stay — the "checked-out still owing" list
   // from the shifts design: their AR balance is money that walked out.
   const checkedOut = new Set<number>();
   try {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT DISTINCT b.guest_id AS gid FROM stays s JOIN bookings b ON b.id = s.booking_id
          WHERE s.property_id = ? AND s.status = 'CHECKED_OUT' AND b.guest_id IS NOT NULL`
@@ -772,16 +788,16 @@ export function getArAging(db: DatabaseSync, propertyId: number): { rows: ArAgin
  * `unassigned` is the P&L of lines that carry no cost center, so the
  * manager can see exactly how much is still unallocated.
  */
-export function getDepartmentPnL(
-  db: DatabaseSync,
+export async function getDepartmentPnL(
+  db: Db,
   propertyId: number,
   startDate?: string,
   endDate?: string,
   costCenterId?: number
-): {
+): Promise<{
   centers: Array<{ id: number | null; code: string; name_ar: string; revenue: number; expense: number; netIncome: number; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; net: number }> }>;
   totals: { revenue: number; expense: number; netIncome: number };
-} {
+}> {
   const filters: string[] = ["je.property_id = ?", "je.status IN ('POSTED','REVERSED')"];
   const params: (string | number)[] = [propertyId];
   if (startDate) {
@@ -796,7 +812,7 @@ export function getDepartmentPnL(
     filters.push('jl.cost_center_id = ?');
     params.push(costCenterId);
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT jl.cost_center_id, cc.code AS cc_code, cc.name_ar AS cc_name,
               coa.id AS account_id, coa.code AS account_code, coa.name_ar AS account_name_ar, coa.account_type,
@@ -806,7 +822,7 @@ export function getDepartmentPnL(
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
        LEFT JOIN cost_centers cc ON cc.id = jl.cost_center_id
        WHERE ${filters.join(' AND ')} AND coa.account_type IN ('REVENUE','EXPENSE')
-       GROUP BY jl.cost_center_id, coa.id
+       GROUP BY jl.cost_center_id, cc.id, coa.id
        ORDER BY cc.code ASC, coa.code ASC`
     )
     .all(...params) as Array<{
@@ -879,20 +895,20 @@ export type CashDriftRow = {
  * 1103), so its check uses the COMBINED balance of its account plus
  * the box accounts of the boxes holding its portions.
  */
-export function getCashDrift(db: DatabaseSync, propertyId: number): {
+export async function getCashDrift(db: Db, propertyId: number): Promise<{
   rows: CashDriftRow[];
   grandGlTotal: number;
   grandContainerTotalBase: number;
   grandDifference: number;
   isBalanced: boolean;
   fxUnconvertedCurrencies: string[];
-} {
-  const base = getBaseCurrency(db, propertyId);
-  const containers = db
+}> {
+  const base = await getBaseCurrency(db, propertyId);
+  const containers = await db
     .prepare(
       `SELECT cc.*, coa.code AS account_code
        FROM cash_containers cc JOIN chart_of_accounts coa ON coa.id = cc.account_id
-       WHERE cc.property_id = ? AND cc.is_active = 1 ORDER BY cc.id ASC`
+       WHERE cc.property_id = ? AND cc.is_active = true ORDER BY cc.id ASC`
     )
     .all(propertyId) as Array<{
     id: number;
@@ -905,8 +921,8 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
     is_shared: number;
   }>;
 
-  const glBalanceOf = (accountId: number): number => {
-    const row = db
+  const glBalanceOf = async (accountId: number): Promise<number> => {
+    const row = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -915,12 +931,12 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
       .get(accountId, propertyId) as { net: number };
     return roundMoney(row.net);
   };
-  const containerTotal = (containerId: number): number => {
-    const row = db
+  const containerTotal = async (containerId: number): Promise<number> => {
+    const row = await db
       .prepare('SELECT COALESCE(SUM(balance), 0) AS total, COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?')
       .get(propertyId, containerId) as { total: number; cnt: number };
     if (row.cnt > 0) return roundMoney(row.total);
-    const c = db.prepare('SELECT current_balance FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as
+    const c = await db.prepare('SELECT current_balance FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as
       | { current_balance: number }
       | undefined;
     return roundMoney(c?.current_balance ?? 0);
@@ -944,15 +960,15 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
   const boxTopUp = new Map<number, number>();
   const topUpNote = new Map<number, string>();
   const countedAccounts = new Set<number>(containers.map((c) => c.account_id));
-  const boxes = db
-    .prepare('SELECT id, code, name_ar, currency, account_id FROM cash_boxes WHERE property_id = ? AND is_active = 1')
+  const boxes = await db
+    .prepare('SELECT id, code, name_ar, currency, account_id FROM cash_boxes WHERE property_id = ? AND is_active = true')
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string; currency: string; account_id: number }>;
   for (const box of boxes) {
-    const defContainer = db
+    const defContainer = await db
       .prepare(
         `SELECT cc.* FROM cash_containers cc
          JOIN cash_box_containers cbc ON cbc.container_id = cc.id
-         WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = 1
+         WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = true
            AND UPPER(cc.currency) = ? AND cc.kind = 'CASH'
          ORDER BY COALESCE(cbc.balance, 0) DESC, cc.id ASC LIMIT 1`
       )
@@ -961,7 +977,7 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
     if (box.account_id === defContainer.account_id) continue;
     if (countedAccounts.has(box.account_id)) continue;
     countedAccounts.add(box.account_id);
-    const boxGl = glBalanceOf(box.account_id);
+    const boxGl = await glBalanceOf(box.account_id);
     boxTopUp.set(defContainer.id, roundMoney((boxTopUp.get(defContainer.id) || 0) + boxGl));
     if (boxGl !== 0) {
       const prev = topUpNote.get(defContainer.id) || '';
@@ -973,8 +989,8 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
   }
 
   for (const c of containers) {
-    const totalNative = containerTotal(c.id);
-    const gl = glBalanceOf(c.account_id);
+    const totalNative = await containerTotal(c.id);
+    const gl = await glBalanceOf(c.account_id);
     const topUp = boxTopUp.get(c.id) || 0;
     const glCombined = roundMoney(gl + topUp);
     let note = topUpNote.get(c.id) || '';
@@ -984,7 +1000,7 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
     let totalBase = totalNative;
     let fxUnconverted = false;
     if (String(c.currency).toUpperCase() !== base.toUpperCase()) {
-      const stored = getStoredRate(db, propertyId, c.currency, base);
+      const stored = await getStoredRate(db, propertyId, c.currency, base);
       if (stored) totalBase = roundMoney(totalNative * stored.rate);
       else {
         fxUnconverted = true;
@@ -1042,8 +1058,8 @@ export function getCashDrift(db: DatabaseSync, propertyId: number): {
 }
 
 /** P1-13: integrity check — journal headers with zero lines (orphans). */
-export function checkJournalIntegrity(db: DatabaseSync, propertyId: number): { orphanHeaders: Array<{ id: number; entry_number: string; entry_date: string; description: string; total_debit: number; total_credit: number }> } {
-  const orphanHeaders = db
+export async function checkJournalIntegrity(db: Db, propertyId: number): Promise<{ orphanHeaders: Array<{ id: number; entry_number: string; entry_date: string; description: string; total_debit: number; total_credit: number }> }> {
+  const orphanHeaders = await db
     .prepare(
       `SELECT je.id, je.entry_number, je.entry_date, je.description, je.total_debit, je.total_credit
        FROM journal_entries je
@@ -1068,23 +1084,23 @@ export type ClosePreview = {
 };
 
 /** P1-6: preview of the closing entries for a fiscal period. */
-export function getClosePreview(db: DatabaseSync, propertyId: number, periodId: number): ClosePreview {
-  const period = db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
+export async function getClosePreview(db: Db, propertyId: number, periodId: number): Promise<ClosePreview> {
+  const period = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
     | { id: number; period_name: string; start_date: string; end_date: string; status: string }
     | undefined;
   if (!period) throw new AccountingError('NOT_FOUND', 'Fiscal period not found', 404);
-  const tb = getTrialBalance(db, propertyId, period.start_date, period.end_date);
-  const reId = getAccountIdByRole(db, propertyId, 'RETAINED_EARNINGS');
-  const reRow = db.prepare('SELECT id, code, name_ar FROM chart_of_accounts WHERE id = ?').get(reId) as
+  const tb = await getTrialBalance(db, propertyId, period.start_date, period.end_date);
+  const reId = await getAccountIdByRole(db, propertyId, 'RETAINED_EARNINGS');
+  const reRow = await db.prepare('SELECT id, code, name_ar FROM chart_of_accounts WHERE id = ?').get(reId) as
     | { id: number; code: string; name_ar: string }
     | undefined;
   const draftJournalsInPeriod = (
-    db.prepare(
+    await db.prepare(
       `SELECT COUNT(*) AS cnt FROM journal_entries WHERE property_id = ? AND status = 'DRAFT' AND entry_date >= ? AND entry_date <= ?`
     ).get(propertyId, period.start_date, period.end_date) as { cnt: number }
   ).cnt;
   const pendingApprovals = (
-    db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`).get(propertyId) as { cnt: number }
+    await db.prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'`).get(propertyId) as { cnt: number }
   ).cnt;
   const closingLines: ClosePreview['closingLines'] = [];
   let netIncome = 0;
@@ -1122,14 +1138,14 @@ export function getClosePreview(db: DatabaseSync, propertyId: number, periodId: 
  * dated at the period end — then locks the period. A period with no
  * revenue/expense movement closes with no journal (nothing to close).
  */
-export function closeFiscalPeriod(
-  db: DatabaseSync,
+export async function closeFiscalPeriod(
+  db: Db,
   propertyId: number,
   periodId: number,
   userId: number,
   username: string
-): { periodId: number; periodName: string; journalEntryId: number | null; journalNumber: string | null; netIncome: number } {
-  const preview = getClosePreview(db, propertyId, periodId);
+): Promise<{ periodId: number; periodName: string; journalEntryId: number | null; journalNumber: string | null; netIncome: number }> {
+  const preview = await getClosePreview(db, propertyId, periodId);
   if (preview.period.status !== 'OPEN') {
     throw new AccountingError('PERIOD_NOT_OPEN', `Fiscal period "${preview.period.period_name}" is not OPEN`, 409);
   }
@@ -1151,7 +1167,7 @@ export function closeFiscalPeriod(
     throw new AccountingError('ACCOUNT_MISSING', 'Missing chart of accounts system role: RETAINED_EARNINGS', 500);
   }
 
-  return withTransaction(db, () => {
+  return await withTransaction(async () => {
     let journalEntryId: number | null = null;
     let journalNumber: string | null = null;
     if (preview.closingLines.length > 0) {
@@ -1165,7 +1181,7 @@ export function closeFiscalPeriod(
       const ni = preview.netIncome;
       if (ni > 0) lines.push({ accountId: reId, debit: 0, credit: ni, description: `صافي دخل ${preview.period.period_name} إلى الأرباح المحتجزة` });
       else if (ni < 0) lines.push({ accountId: reId, debit: Math.abs(ni), credit: 0, description: `صافي خسارة ${preview.period.period_name} إلى الأرباح المحتجزة` });
-      const je = postJournalEntry(db, {
+      const je = await postJournalEntry(db, {
         propertyId,
         entryDate: preview.period.end_date,
         sourceModule: 'CLOSING',
@@ -1179,10 +1195,10 @@ export function closeFiscalPeriod(
       journalEntryId = je.id;
       journalNumber = je.entryNumber;
     }
-    db.prepare(
-      `UPDATE fiscal_periods SET status = 'CLOSED', closed_by = ?, closed_at = datetime('now') WHERE id = ? AND property_id = ?`
-    ).run(userId, periodId, propertyId);
-    writeAuditLog(db, {
+    await db.prepare(
+      `UPDATE fiscal_periods SET status = 'CLOSED', closed_by = ?, closed_at = ? WHERE id = ? AND property_id = ?`
+    ).run(userId, new Date().toISOString(), periodId, propertyId);
+    await writeAuditLog(db, {
       propertyId,
       userId,
       username,
@@ -1196,25 +1212,25 @@ export function closeFiscalPeriod(
 }
 
 /** Re-open a closed period (admin/manager only, audit-logged). The closing journal stays — re-opening only allows new corrective entries. */
-export function reopenFiscalPeriod(
-  db: DatabaseSync,
+export async function reopenFiscalPeriod(
+  db: Db,
   propertyId: number,
   periodId: number,
   userId: number,
   username: string
-): { periodId: number; periodName: string } {
-  const period = db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
+): Promise<{ periodId: number; periodName: string }> {
+  const period = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
     | { id: number; period_name: string; status: string }
     | undefined;
   if (!period) throw new AccountingError('NOT_FOUND', 'Fiscal period not found', 404);
   if (period.status !== 'CLOSED') {
     throw new AccountingError('PERIOD_NOT_CLOSED', `Fiscal period "${period.period_name}" is not CLOSED`, 409);
   }
-  db.prepare(`UPDATE fiscal_periods SET status = 'OPEN', closed_by = NULL, closed_at = NULL WHERE id = ? AND property_id = ?`).run(
+  await db.prepare(`UPDATE fiscal_periods SET status = 'OPEN', closed_by = NULL, closed_at = NULL WHERE id = ? AND property_id = ?`).run(
     periodId,
     propertyId
   );
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId,
     userId,
     username,

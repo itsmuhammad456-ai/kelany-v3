@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { answerQuestion, detectIntent } from '../server/services/assistantService.ts';
 import type { AuthUser } from '../server/middleware/auth.ts';
 import { computeCollections, todayInPropertyTimezone } from '../server/services/collectionService.ts';
@@ -44,7 +44,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -94,16 +94,16 @@ async function ask(api: ReturnType<typeof makeApi>, token: string, question: str
   return res.json!;
 }
 
-function userId(username: string): number {
+async function userId(username: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
+  const row = await db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
   assert.ok(row, `seed user ${username} must exist`);
   return Number(row.id);
 }
 
 /** Insert a booking+stay directly (deterministic seeding). */
 let seedN = 0;
-function seedStay(opts: {
+async function seedStay(opts: {
   roomNumber: string;
   checkIn: string;
   checkOut: string;
@@ -116,20 +116,20 @@ function seedStay(opts: {
   payLaterNote?: string;
   lastReminderAt?: string | null;
   reminderIntervalDays?: number;
-}): number {
+}): Promise<number> {
   seedN += 1;
   const db = getDb();
-  const room = db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
+  const room = await db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
     id: number;
     room_type_id: number;
   };
   assert.ok(room, `seed room ${opts.roomNumber} must exist`);
-  const guest = db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
+  const guest = await db.prepare('SELECT id FROM guests WHERE property_id = 1 ORDER BY id LIMIT 1').get() as { id: number };
   const total = opts.totalRoomAmount ?? 2000;
   const nightly = opts.nightlyRate ?? 1000;
-  const createdBy = opts.createdBy ? userId(opts.createdBy) : 1;
+  const createdBy = opts.createdBy ? await userId(opts.createdBy) : 1;
   const bk = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO bookings (property_id, booking_number, primary_guest_id, status, currency, payment_schedule, collection_mode,
                              created_by, pay_later, pay_later_note, reminder_interval_days, last_reminder_at)
        VALUES (1, ?, ?, 'CONFIRMED', 'EGP', ?, 'PROPERTY_COLLECTED', ?, ?, ?, ?, ?)`
@@ -142,21 +142,21 @@ function seedStay(opts: {
       opts.payLaterNote ?? '',
       opts.reminderIntervalDays ?? 0,
       opts.lastReminderAt ?? null
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
-  db.prepare(
+  await db.prepare(
     `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, check_in_date, check_out_date,
                         adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount,
                         status, collection_mode, half_day_before, half_day_after)
      VALUES (1, ?, ?, ?, ?, ?, ?, 2, ?, ?, 0, 0, ?, ?, 'PROPERTY_COLLECTED', 0, 0)`
   ).run(bk, `ST-CL-${seedN}`, room.id, room.room_type_id, opts.checkIn, opts.checkOut, nightly, total, total, opts.status ?? 'CONFIRMED');
-  const stayId = Number((db.prepare(`SELECT id FROM stays WHERE booking_id = ?`).get(bk) as { id: number }).id);
+  const stayId = Number((await db.prepare(`SELECT id FROM stays WHERE booking_id = ?`).get(bk) as { id: number }).id);
   // Real booking creation posts the ROOM folio charge at check-in; a
   // CONFIRMED stay's total is the planned (unposted) amount instead.
   // Without the posted charge a CHECKED_IN stay's financial summary is
   // 0 — and the collection reminders (which read guestDue) see nothing.
   if ((opts.status ?? 'CONFIRMED') !== 'CONFIRMED') {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
                                   description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
        VALUES (1, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, 1)`
@@ -166,18 +166,18 @@ function seedStay(opts: {
 }
 
 /** Insert a payment directly (PENDING_APPROVAL or APPROVED). */
-function seedPayment(opts: {
+async function seedPayment(opts: {
   bookingId: number;
   amount: number;
   status: 'PENDING_APPROVAL' | 'APPROVED';
   recordedBy?: string;
   createdAt?: string;
-}): void {
+}): Promise<void> {
   seedN += 1;
   const db = getDb();
-  const recordedBy = opts.recordedBy ? userId(opts.recordedBy) : 1;
-  const bk = db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(opts.bookingId) as { primary_guest_id: number };
-  db.prepare(
+  const recordedBy = opts.recordedBy ? await userId(opts.recordedBy) : 1;
+  const bk = await db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(opts.bookingId) as { primary_guest_id: number };
+  await db.prepare(
     `INSERT INTO payments (property_id, payment_number, direction, booking_id, guest_id, cash_box_id, payment_method,
                            amount, currency, status, gateway_status, original_amount, amount_booking_currency,
                            recorded_by, created_at)
@@ -218,14 +218,14 @@ function seedPayment(opts: {
  * The seed's own bookings are schedule FULL, so they never enter the
  * collection cycle — the numbers below are exact, not just relative.
  */
-function seedScenario(today: string): void {
-  const bk103 = seedStay({ roomNumber: '103', checkIn: addDaysISO(today, -1), checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 2000, nightlyRate: 1000, createdBy: 'manager' });
-  seedPayment({ bookingId: bk103, amount: 500, status: 'PENDING_APPROVAL', recordedBy: 'reception' });
-  seedStay({ roomNumber: '104', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1500, nightlyRate: 750, createdBy: 'reception' });
-  const bk105 = seedStay({ roomNumber: '204', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 800, nightlyRate: 400, createdBy: 'manager' });
-  seedPayment({ bookingId: bk105, amount: 800, status: 'PENDING_APPROVAL', recordedBy: 'reception' });
-  seedStay({ roomNumber: '301', checkIn: addDaysISO(today, -1), checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1200, nightlyRate: 600, createdBy: 'reception', payLater: true, payLaterNote: 'ضيف موثوق — يدفع عند المغادرة' });
-  seedStay({ roomNumber: '303', checkIn: today, checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 1000, nightlyRate: 1000, createdBy: 'manager', lastReminderAt: addDaysISO(today, -1), reminderIntervalDays: 3 });
+async function seedScenario(today: string): Promise<void> {
+  const bk103 = await seedStay({ roomNumber: '103', checkIn: addDaysISO(today, -1), checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 2000, nightlyRate: 1000, createdBy: 'manager' });
+  await seedPayment({ bookingId: bk103, amount: 500, status: 'PENDING_APPROVAL', recordedBy: 'reception' });
+  await seedStay({ roomNumber: '104', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1500, nightlyRate: 750, createdBy: 'reception' });
+  const bk105 = await seedStay({ roomNumber: '204', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 800, nightlyRate: 400, createdBy: 'manager' });
+  await seedPayment({ bookingId: bk105, amount: 800, status: 'PENDING_APPROVAL', recordedBy: 'reception' });
+  await seedStay({ roomNumber: '301', checkIn: addDaysISO(today, -1), checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1200, nightlyRate: 600, createdBy: 'reception', payLater: true, payLaterNote: 'ضيف موثوق — يدفع عند المغادرة' });
+  await seedStay({ roomNumber: '303', checkIn: today, checkOut: addDaysISO(today, 1), status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 1000, nightlyRate: 1000, createdBy: 'manager', lastReminderAt: addDaysISO(today, -1), reminderIntervalDays: 3 });
 }
 
 /* ------------------------- intent detection (unit) ------------------------- */
@@ -259,7 +259,7 @@ test('collections as manager: every figure matches computeCollections', async ()
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
     const db = getDb();
-    const date = todayInPropertyTimezone(db, 1);
+    const date = await todayInPropertyTimezone(db, 1);
     seedScenario(date);
 
     const res = await ask(api, mgr, 'مين عليه فلوس؟');
@@ -273,7 +273,7 @@ test('collections as manager: every figure matches computeCollections', async ()
     assert.equal(rich.ownOnly, false, 'manager sees all');
 
     // Direct source: the same computeCollections the briefing uses.
-    const coll = computeCollections(db, 1, date);
+    const coll = await computeCollections(db, 1, date);
     assert.equal(rich.expectedToday, coll.monitor.expectedToday);
     assert.equal(rich.expectedToday, 3500, '1,000 PER_DAY due today (103) + 1,500 DEPOSIT_BALANCE due on checkout (104) + 1,000 PER_DAY due today (303)');
     assert.equal(rich.overdueTotal, coll.monitor.overdueTotal);
@@ -337,7 +337,7 @@ test('collections as manager: every figure matches computeCollections', async ()
     assert.equal(String(rich.followUps[0].roomNumber), '301');
     assert.equal(Number(rich.followUps[0].balanceDue), 1200);
     assert.equal(String(rich.followUps[0].payLaterNote), 'ضيف موثوق — يدفع عند المغادرة');
-    const fin106 = getBookingFinancialSummary(db, Number((db.prepare(`SELECT id FROM bookings WHERE booking_number = ?`).get(rich.followUps[0].bookingNumber) as { id: number }).id));
+    const fin106 = await getBookingFinancialSummary(db, Number((await db.prepare(`SELECT id FROM bookings WHERE booking_number = ?`).get(rich.followUps[0].bookingNumber) as { id: number }).id));
     assert.equal(Number(rich.followUps[0].balanceDue), Math.max(0, Math.round(fin106.balanceDue * 100) / 100));
 
     // The text answer carries the numbers and the sections.
@@ -364,9 +364,9 @@ test('collections as reception: own bookings only', async () => {
     const api = makeApi(baseUrl);
     const rec = await loginAs(api, 'reception');
     const db = getDb();
-    const date = todayInPropertyTimezone(db, 1);
+    const date = await todayInPropertyTimezone(db, 1);
     seedScenario(date);
-    const recId = userId('reception');
+    const recId = await userId('reception');
 
     const res = await ask(api, rec, 'مين عليه فلوس؟');
     assert.equal(res.intent, 'collections');
@@ -375,7 +375,7 @@ test('collections as reception: own bookings only', async () => {
     assert.equal(rich.ownOnly, true, 'reception has no approvals.view: own bookings only');
 
     // Direct source: the same computeCollections, scoped to his bookings.
-    const coll = computeCollections(db, 1, date, { createdBy: recId });
+    const coll = await computeCollections(db, 1, date, { createdBy: recId });
     assert.equal(rich.expectedToday, coll.monitor.expectedToday);
     assert.equal(rich.expectedToday, 1500, 'only 104 is his due today');
     assert.equal(rich.overdueTotal, coll.monitor.overdueTotal);
@@ -416,7 +416,7 @@ test('collections as accountant: sees all (approvals.view), ownOnly false', asyn
     const api = makeApi(baseUrl);
     const acc = await loginAs(api, 'accountant');
     const db = getDb();
-    const date = todayInPropertyTimezone(db, 1);
+    const date = await todayInPropertyTimezone(db, 1);
     seedScenario(date);
 
     const res = await ask(api, acc, 'إيه المتأخر؟');
@@ -424,7 +424,7 @@ test('collections as accountant: sees all (approvals.view), ownOnly false', asyn
     assert.equal(res.refused, false);
     const rich = res.rich;
     assert.equal(rich.ownOnly, false, 'accountant has approvals.view');
-    const coll = computeCollections(db, 1, date);
+    const coll = await computeCollections(db, 1, date);
     assert.equal(rich.expectedToday, coll.monitor.expectedToday);
     assert.equal(rich.expectedToday, 3500);
     assert.equal(rich.rowsTotal, 3);
@@ -451,7 +451,7 @@ test('collections refused for a user with no visible section', async () => {
       preferredLang: 'ar',
       permissions: []
     };
-    const res = answerQuestion(db, noPerm, 'مين عليه فلوس؟');
+    const res = await answerQuestion(db, noPerm, 'مين عليه فلوس؟');
     assert.equal(res.intent, 'collections');
     assert.equal(res.refused, true);
   } finally {
@@ -476,7 +476,7 @@ test('collections for a user with board access but no own bookings: calm empty, 
       preferredLang: 'ar',
       permissions: ['frontdesk.operate', 'reservations.view']
     };
-    const res = answerQuestion(db, fresh, 'مين عليه فلوس؟');
+    const res = await answerQuestion(db, fresh, 'مين عليه فلوس؟');
     assert.equal(res.intent, 'collections');
     assert.equal(res.refused, false, 'board access without own bookings is a calm empty, not a refusal');
     const rich = res.rich;
@@ -500,18 +500,18 @@ test('collections today: an approved payment counts as collected, pending does n
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
+    const today = await todayInPropertyTimezone(db, 1);
 
     // DEPOSIT_BALANCE checkout today, 1,000 — due today.
-    const bk = seedStay({ roomNumber: '304', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1000, nightlyRate: 500, createdBy: 'manager' });
+    const bk = await seedStay({ roomNumber: '304', checkIn: addDaysISO(today, -2), checkOut: today, status: 'CHECKED_IN', paymentSchedule: 'DEPOSIT_BALANCE', totalRoomAmount: 1000, nightlyRate: 500, createdBy: 'manager' });
     // 400 approved right now (counts as collected today) + 100 pending (never does).
-    seedPayment({ bookingId: bk, amount: 400, status: 'APPROVED', recordedBy: 'reception', createdAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
-    seedPayment({ bookingId: bk, amount: 100, status: 'PENDING_APPROVAL', recordedBy: 'reception', createdAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
+    await seedPayment({ bookingId: bk, amount: 400, status: 'APPROVED', recordedBy: 'reception', createdAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
+    await seedPayment({ bookingId: bk, amount: 100, status: 'PENDING_APPROVAL', recordedBy: 'reception', createdAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
 
     const res = await ask(api, mgr, 'مين أكلم النهاردة؟');
     assert.equal(res.intent, 'collections');
     const rich = res.rich;
-    const coll = computeCollections(db, 1, today);
+    const coll = await computeCollections(db, 1, today);
     assert.equal(rich.collectedToday, coll.monitor.collectedToday);
     assert.equal(rich.collectedToday, 400, 'approved only — the 100 pending is not collected');
     assert.equal(rich.pendingAwaitingConfirmation, coll.monitor.pendingAwaitingConfirmation);

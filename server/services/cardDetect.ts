@@ -368,7 +368,7 @@ export async function flattenQuad(image: Buffer, quadRelative: Quad): Promise<Bu
   const quad = relativeToAbsolute(corners, info.width, info.height);
   const { width, height } = quadOutputSize(quad);
   const warped = warpPerspectiveRgb(data, info.width, info.height, quad, width, height);
-  return sharp(Buffer.from(warped), { raw: { width, height, channels: 3 } })
+  return await sharp(Buffer.from(warped), { raw: { width, height, channels: 3 } })
     .jpeg({ quality: 90 })
     .toBuffer();
 }

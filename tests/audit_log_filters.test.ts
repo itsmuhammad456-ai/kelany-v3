@@ -11,7 +11,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { writeAuditLog } from '../server/middleware/auth.ts';
 
 let server: http.Server;
@@ -49,12 +49,12 @@ async function loginAs(username: string): Promise<string> {
   return String(res.json.token);
 }
 
-function propertyId(): number {
-  return (getDb().prepare(`SELECT id FROM properties LIMIT 1`).get() as { id: number }).id;
+async function propertyId(): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM properties LIMIT 1`).get() as { id: number }).id;
 }
 
-function userId(username: string): number {
-  return (getDb().prepare(`SELECT id FROM users WHERE username = ?`).get(username) as { id: number }).id;
+async function userId(username: string): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM users WHERE username = ?`).get(username) as { id: number }).id;
 }
 
 // Synthetic audit rows (12, all tagged AUD19- so the tests are isolated
@@ -63,26 +63,26 @@ function userId(username: string): number {
 // 3 × STAY / STAY_CHECKED_OUT, user audit_user_b, ids AUD19-ST-1..3
 // 3 × PAYMENT / PAYMENT_RECORDED, user audit_user_a, ids AUD19-PAY-1..3
 // 2 × USER / USER_CREATED, user audit_user_c, ids AUD19-USR-1..2
-function seedAuditRows(): void {
+async function seedAuditRows(): Promise<void> {
   const db = getDb();
-  const pid = propertyId();
-  const admin = userId('admin');
-  const mk = (entityType: string, action: string, entityId: string, username: string, reason: string) => {
-    writeAuditLog(db, {
+  const pid = await propertyId();
+  const admin = await userId('admin');
+  const mk = async (entityType: string, action: string, entityId: string, username: string, reason: string) => {
+    await writeAuditLog(db, {
       propertyId: pid, userId: admin, username, action, entityType, entityId, reason
     });
   };
   for (let i = 1; i <= 4; i++) {
-    mk('BOOKING', 'STAY_CHECKED_IN', `AUD19-BK-${i}`, 'audit_user_a', 'AUD19-REASON-CHECKIN');
+    await mk('BOOKING', 'STAY_CHECKED_IN', `AUD19-BK-${i}`, 'audit_user_a', 'AUD19-REASON-CHECKIN');
   }
   for (let i = 1; i <= 3; i++) {
-    mk('STAY', 'STAY_CHECKED_OUT', `AUD19-ST-${i}`, 'audit_user_b', 'AUD19-REASON-CHECKOUT');
+    await mk('STAY', 'STAY_CHECKED_OUT', `AUD19-ST-${i}`, 'audit_user_b', 'AUD19-REASON-CHECKOUT');
   }
   for (let i = 1; i <= 3; i++) {
-    mk('PAYMENT', 'PAYMENT_RECORDED', `AUD19-PAY-${i}`, 'audit_user_a', 'AUD19-REASON-PAYMENT');
+    await mk('PAYMENT', 'PAYMENT_RECORDED', `AUD19-PAY-${i}`, 'audit_user_a', 'AUD19-REASON-PAYMENT');
   }
   for (let i = 1; i <= 2; i++) {
-    mk('USER', 'USER_CREATED', `AUD19-USR-${i}`, 'audit_user_c', 'AUD19-REASON-USER');
+    await mk('USER', 'USER_CREATED', `AUD19-USR-${i}`, 'audit_user_c', 'AUD19-REASON-USER');
   }
 }
 
@@ -92,14 +92,14 @@ test.before(async () => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address() as { port: number };
   baseUrl = `http://127.0.0.1:${addr.port}`;
-  seedAuditRows();
+  await seedAuditRows();
 });
 
 test.after(async () => {
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  closeDatabase();
+  await closeDatabase();
   for (const suffix of ['', '-wal', '-shm']) {
     if (fs.existsSync(testDbPath + suffix)) {
       try {

@@ -200,7 +200,7 @@ export const EGY_ID_BACK_ZONE_MAP = EGY_ID_BACK_ZONES;
 export async function orientedBuffer(input: Buffer): Promise<Buffer> {
   const meta = await sharp(input).metadata();
   if (!meta.orientation || meta.orientation === 1) return input;
-  return sharp(input).rotate().png().toBuffer();
+  return await sharp(input).rotate().png().toBuffer();
 }
 
 /**
@@ -228,7 +228,7 @@ export async function cropZone(input: Buffer, zone: { x: number; y: number; widt
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(oriented)
+  return await sharp(oriented)
     .extract({ left, top, width, height })
     .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
     .greyscale()

@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { resolveExchangeContainers } from '../server/services/currencyExchangeService.ts';
 import { getPortionBalance } from '../server/services/cashContainerService.ts';
@@ -51,7 +51,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -102,16 +102,16 @@ async function ask(api: ReturnType<typeof makeApi>, token: string, question: str
 }
 
 /** Plant the controlled stored rates (fresh seed has none). */
-function plantRates() {
+async function plantRates() {
   const db = getDb();
   const now = new Date().toISOString();
   const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
   const ins = db.prepare(
     'INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at, is_manual) VALUES (1, ?, ?, ?, ?, ?, 0)'
   );
-  ins.run('USD', 'EGP', 54.0, 'open.er-api.com', now);
-  ins.run('EUR', 'EGP', 58.56, 'open.er-api.com', now);
-  ins.run('SAR', 'EGP', 14.4, 'frankfurter', stale);
+  await ins.run('USD', 'EGP', 54.0, 'open.er-api.com', now);
+  await ins.run('EUR', 'EGP', 58.56, 'open.er-api.com', now);
+  await ins.run('SAR', 'EGP', 14.4, 'frankfurter', stale);
 }
 
 /* ------------------------------------------------------------------ */
@@ -244,7 +244,7 @@ test('detection: bare «حوّل 100 دولار» (no target) → fx_convert, de
 test('live: fx_rate USD as manager — 54.00, source, fresh, no stale warning', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'سعر الدولار كام النهاردة؟');
@@ -267,7 +267,7 @@ test('live: fx_rate USD as manager — 54.00, source, fresh, no stale warning', 
 test('live: fx_rate SAR as manager — stale warning (3 days > 24h)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'سعر الريال السعودي كام؟');
@@ -286,7 +286,7 @@ test('live: fx_rate SAR as manager — stale warning (3 days > 24h)', async () =
 test('live: fx_rate GBP as manager — unknown, refuses, never 1:1', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'سعر الجنيه الإسترليني كام؟');
@@ -303,7 +303,7 @@ test('live: fx_rate GBP as manager — unknown, refuses, never 1:1', async () =>
 test('live: fx_rate EGP→USD as manager — reverse-row inversion (1/54)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'سعر الجنيه بالدولار؟');
@@ -318,7 +318,7 @@ test('live: fx_rate EGP→USD as manager — reverse-row inversion (1/54)', asyn
 test('live: fx_convert 100 USD → 5,400.00 EGP as manager', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'حوّل 100 دولار لكام جنيه؟');
@@ -338,7 +338,7 @@ test('live: fx_convert 100 USD → 5,400.00 EGP as manager', async () => {
 test('live: fx_convert cross EUR→USD — 100 EUR = 108.44 USD (via EGP)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'حوّل 100 يورو لكام دولار؟');
@@ -354,7 +354,7 @@ test('live: fx_convert cross EUR→USD — 100 EUR = 108.44 USD (via EGP)', asyn
 test('live: fx_convert unknown GBP — refuses, no converted amount', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'حوّل 100 جنيه استرليني لكام جنيه؟');
@@ -370,7 +370,7 @@ test('live: fx_convert unknown GBP — refuses, no converted amount', async () =
 test('live: fx_convert with no amount asks for the amount', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'حوّل دولار لجنيه؟');
@@ -385,7 +385,7 @@ test('live: fx_convert with no amount asks for the amount', async () => {
 test('live: fx_currencies as manager — all 6, USD/EUR known, SAR stale, GBP/AED unknown', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'إيه عملات الفندق؟');
@@ -414,12 +414,12 @@ test('live: fx_currencies as manager — all 6, USD/EUR known, SAR stale, GBP/AE
 test('live: fx_exchange 200 USD as manager — 10,800 EGP quote + drawer note', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const db = getDb();
-    const containers = resolveExchangeContainers(db, 1, 'USD');
-    const portion = getPortionBalance(db, 1, containers.baseContainer.id, containers.fdBoxId);
+    const containers = await resolveExchangeContainers(db, 1, 'USD');
+    const portion = await getPortionBalance(db, 1, containers.baseContainer.id, containers.fdBoxId);
     const res = await ask(api, token, 'الضيف عايز يبدّل 200 دولار');
     assert.equal(res.intent, 'fx_exchange');
     assert.match(res.answer, /10,800\.00 EGP/);
@@ -441,7 +441,7 @@ test('live: fx_exchange 200 USD as manager — 10,800 EGP quote + drawer note', 
 test('live: fx_exchange BASE_TO_FOREIGN — 2,000 EGP → 37.04 USD', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'يبدّل 2000 جنيه لدولار');
@@ -457,7 +457,7 @@ test('live: fx_exchange BASE_TO_FOREIGN — 2,000 EGP → 37.04 USD', async () =
 test('live: fx_exchange huge amount — drawer cannot cover it', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'الضيف عايز يبدّل 1000000 دولار');
@@ -472,7 +472,7 @@ test('live: fx_exchange huge amount — drawer cannot cover it', async () => {
 test('live: fx_exchange unknown GBP — refuses, never 1:1', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'الضيف عايز يبدّل 100 جنيه استرليني');
@@ -488,7 +488,7 @@ test('live: fx_exchange unknown GBP — refuses, never 1:1', async () => {
 test('live: fx_action as manager — specific refusal pointing at the Cash page', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'غيّر سعر الدولار');
@@ -503,7 +503,7 @@ test('live: fx_action as manager — specific refusal pointing at the Cash page'
 test('live: fx_rate as housekeeping — permission refusal, no numbers', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'housekeeping');
     const res = await ask(api, token, 'سعر الدولار كام؟');
@@ -519,7 +519,7 @@ test('live: fx_rate as housekeeping — permission refusal, no numbers', async (
 test('live: fx_rate as reception — allowed (cash.view)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
-    plantRates();
+    await plantRates();
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'reception');
     const res = await ask(api, token, 'سعر الدولار كام؟');

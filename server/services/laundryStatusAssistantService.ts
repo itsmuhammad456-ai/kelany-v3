@@ -74,7 +74,7 @@
  * list.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -449,13 +449,13 @@ interface ItemDbRow {
   quantity: number;
 }
 
-function loadOrderRows(
-  db: DatabaseSync,
+async function loadOrderRows(
+  db: Db,
   propertyId: number,
   where: string,
   params: Array<string | number>
-): OrderDbRow[] {
-  return db.prepare(
+): Promise<OrderDbRow[]> {
+  return await db.prepare(
     `SELECT lo.*, r.room_number, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
             bk.booking_number
      FROM laundry_orders lo
@@ -467,19 +467,19 @@ function loadOrderRows(
   ).all(propertyId, ...params) as unknown as OrderDbRow[];
 }
 
-function loadItems(db: DatabaseSync, orderId: number): ItemDbRow[] {
-  return db.prepare(
+async function loadItems(db: Db, orderId: number): Promise<ItemDbRow[]> {
+  return await db.prepare(
     'SELECT item_description, quantity FROM laundry_order_items WHERE laundry_order_id = ? ORDER BY id ASC'
   ).all(orderId) as unknown as ItemDbRow[];
 }
 
-function orderRow(
-  db: DatabaseSync,
+async function orderRow(
+  db: Db,
   propertyId: number,
   r: OrderDbRow,
   today: string
-): LaundryOrderRow {
-  const items = loadItems(db, r.id);
+): Promise<LaundryOrderRow> {
+  const items = await loadItems(db, r.id);
   const itemCount = items.reduce((sum, it) => sum + Number(it.quantity || 0), 0);
   const itemsSummary = items.length > 0
     ? items.map((it) => `${it.item_description} ×${Number(it.quantity || 0)}`).join('، ')
@@ -506,14 +506,14 @@ function orderRow(
     totalAmount: Number(r.total_amount || 0),
     billingMode: String(r.billing_mode || 'ROOM_CHARGE'),
     billingLabel: LAUNDRY_BILLING_LABEL[String(r.billing_mode || 'ROOM_CHARGE')] || String(r.billing_mode || ''),
-    hasIncident: Number(r.has_incident || 0) === 1,
+    hasIncident: Boolean(r.has_incident),
     overdue: open && String(r.expected_delivery_date || '') !== '' && String(r.expected_delivery_date) < today,
     ageDays: daysBetween(String(r.received_date || today), today)
   };
 }
 
-function loadServices(db: DatabaseSync, propertyId: number): LaundryServiceRow[] {
-  return (db.prepare(
+async function loadServices(db: Db, propertyId: number): Promise<LaundryServiceRow[]> {
+  return (await db.prepare(
     'SELECT code, name_ar, name_en, price FROM laundry_services WHERE property_id = ? ORDER BY id ASC'
   ).all(propertyId) as Array<{ code: string; name_ar: string; name_en: string; price: number }>).map((s) => ({
     code: String(s.code || ''),
@@ -523,8 +523,8 @@ function loadServices(db: DatabaseSync, propertyId: number): LaundryServiceRow[]
   }));
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`اللاندري — حالة الطلبات • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`اللاندري — حالة الطلبات • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: LaundrySection, date: string, baseCurrency: string): LaundryRich {
@@ -583,8 +583,8 @@ function orderLine(r: LaundryOrderRow, baseCurrency: string): string {
   return `• ${r.orderNumber} — ${who}${where} — ${LAUNDRY_STATUS_LABEL[r.status]} — ${r.itemsSummary} — ${fmt(r.totalAmount)} ${baseCurrency} (${r.billingLabel}) — التسليم المتوقع ${r.expectedLabel}${delivered}${flags.length > 0 ? ` — ${flags.join('، ')}` : ''}`;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): Array<{ id: number; full_name: string; full_name_ar: string }> {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<Array<{ id: number; full_name: string; full_name_ar: string }>> {
+  return await db.prepare(
     `SELECT id, full_name, full_name_ar FROM guests
      WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as Array<{ id: number; full_name: string; full_name_ar: string }>;
@@ -625,14 +625,13 @@ function resolveGuest(
 /*    first                                                           */
 /* ------------------------------------------------------------------ */
 
-export function getLaundryOpenAnswer(db: DatabaseSync, user: AuthUser): LaundryAnswer {
+export async function getLaundryOpenAnswer(db: Db, user: AuthUser): Promise<LaundryAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('open', today, base);
-  const rows = loadOrderRows(db, pid, `AND lo.status IN ('RECEIVED','PROCESSING','READY')`, [])
-    .map((r) => orderRow(db, pid, r, today));
+  const rows = await Promise.all((await loadOrderRows(db, pid, `AND lo.status IN ('RECEIVED','PROCESSING','READY')`, [])).map(async (r) => await orderRow(db, pid, r, today)));
   common.orders = rows;
   fillOpenCounts(common, rows);
   common.notes = [READONLY_NOTE, BILLING_NOTE, NO_PAGE_NOTE];
@@ -657,19 +656,18 @@ export function getLaundryOpenAnswer(db: DatabaseSync, user: AuthUser): LaundryA
 /* 2. «غسيل الغرفة 305 فين؟» — one room's / guest's orders        */
 /* ------------------------------------------------------------------ */
 
-export function getLaundryRoomAnswer(
-  db: DatabaseSync,
+export async function getLaundryRoomAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): LaundryAnswer {
+): Promise<LaundryAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('room', today, base);
-  const allGuests = listAllGuests(db, pid);
-  const allOpen = loadOrderRows(db, pid, `AND lo.status IN ('RECEIVED','PROCESSING','READY')`, [])
-    .map((r) => orderRow(db, pid, r, today));
+  const allGuests = await listAllGuests(db, pid);
+  const allOpen = await Promise.all((await loadOrderRows(db, pid, `AND lo.status IN ('RECEIVED','PROCESSING','READY')`, [])).map(async (r) => await orderRow(db, pid, r, today)));
   fillOpenCounts(common, allOpen);
   const seenGuestIds = new Set<number>();
   common.knownGuests = allOpen
@@ -689,7 +687,7 @@ export function getLaundryRoomAnswer(
   // --- Room lookup: that room's orders, newest first. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -698,9 +696,8 @@ export function getLaundryRoomAnswer(
         rich: { ...common, notFound: room }
       };
     }
-    const roomId = Number((db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) as { id: number }).id);
-    const rows = loadOrderRows(db, pid, 'AND lo.room_id = ?', [roomId])
-      .map((r) => orderRow(db, pid, r, today));
+    const roomId = Number((await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) as { id: number }).id);
+    const rows = await Promise.all((await loadOrderRows(db, pid, 'AND lo.room_id = ?', [roomId])).map(async (r) => await orderRow(db, pid, r, today)));
     if (rows.length === 0) {
       return {
         answer: `الغرفة ${room} مفيش عليها أي طلب غسيل مسجل.`,
@@ -715,7 +712,7 @@ export function getLaundryRoomAnswer(
   // --- Booking lookup: that booking's orders. ---
   if (opts.bookingNumber) {
     const bk = opts.bookingNumber.toUpperCase();
-    const booking = db.prepare(
+    const booking = await db.prepare(
       'SELECT id, booking_number, primary_guest_id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?'
     ).get(pid, bk) as { id: number; booking_number: string; primary_guest_id: number } | undefined;
     if (!booking) {
@@ -726,8 +723,7 @@ export function getLaundryRoomAnswer(
         rich: { ...common, notFound: bk }
       };
     }
-    const rows = loadOrderRows(db, pid, 'AND lo.booking_id = ?', [booking.id])
-      .map((r) => orderRow(db, pid, r, today));
+    const rows = await Promise.all((await loadOrderRows(db, pid, 'AND lo.booking_id = ?', [booking.id])).map(async (r) => await orderRow(db, pid, r, today)));
     if (rows.length === 0) {
       return {
         answer: `الحجز ${bk} مفيش عليه أي طلب غسيل مسجل.`,
@@ -768,8 +764,7 @@ export function getLaundryRoomAnswer(
       rich: { ...common, notFound: opts.query }
     };
   }
-  const rows = loadOrderRows(db, pid, 'AND lo.guest_id = ?', [resolved.guest.id])
-    .map((r) => orderRow(db, pid, r, today));
+  const rows = await Promise.all((await loadOrderRows(db, pid, 'AND lo.guest_id = ?', [resolved.guest.id])).map(async (r) => await orderRow(db, pid, r, today)));
   if (rows.length === 0) {
     return {
       answer: `${resolved.guest.full_name_ar} مفيش عليه أي طلب غسيل مسجل.`,
@@ -785,21 +780,20 @@ export function getLaundryRoomAnswer(
 /* 3. «طلب الغسيل LND-2026-0001 فين؟» — one order by number       */
 /* ------------------------------------------------------------------ */
 
-export function getLaundryOrderAnswer(
-  db: DatabaseSync,
+export async function getLaundryOrderAnswer(
+  db: Db,
   user: AuthUser,
   orderNumber: string
-): LaundryAnswer {
+): Promise<LaundryAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('order', today, base);
   const notes = [READONLY_NOTE, BILLING_NOTE];
   common.notes = notes;
   const num = orderNumber.toUpperCase();
-  const rows = loadOrderRows(db, pid, 'AND UPPER(lo.order_number) = ?', [num])
-    .map((r) => orderRow(db, pid, r, today));
+  const rows = await Promise.all((await loadOrderRows(db, pid, 'AND UPPER(lo.order_number) = ?', [num])).map(async (r) => await orderRow(db, pid, r, today)));
   if (rows.length === 0) {
     return {
       answer: `مفيش طلب غسيل بالرقم ${num} في النظام.`,
@@ -825,17 +819,17 @@ export function getLaundryOrderAnswer(
 /* 4. «أسعار الغسيل إيه؟» — the live price list                    */
 /* ------------------------------------------------------------------ */
 
-export function getLaundryPricesAnswer(
-  db: DatabaseSync,
+export async function getLaundryPricesAnswer(
+  db: Db,
   user: AuthUser,
   query?: string
-): LaundryAnswer {
+): Promise<LaundryAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('prices', today, base);
-  const all = loadServices(db, pid);
+  const all = await loadServices(db, pid);
   common.services = all;
   const notes = [READONLY_NOTE, 'الأسعار من قائمة خدمات اللاندري الحية — تغييرها من صفحة اللاندري (تعديل قائمة الأسعار).'];
   common.notes = notes;

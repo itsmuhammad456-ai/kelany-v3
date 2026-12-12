@@ -76,7 +76,7 @@
  * is never prep — 0c4 owns it.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
@@ -450,8 +450,8 @@ function fmtMoney(n: number): string {
   });
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`تجهيز الوصول • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`تجهيز الوصول • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: PrepSection): PrepRich {
@@ -515,12 +515,12 @@ interface StayRow {
   spouse_full_name: string;
 }
 
-function stayRowsForDate(
-  db: DatabaseSync,
+async function stayRowsForDate(
+  db: Db,
   propertyId: number,
   dateISO: string
-): StayRow[] {
-  return db.prepare(
+): Promise<StayRow[]> {
+  return await db.prepare(
     `SELECT s.id AS stay_id, s.booking_id, bk.booking_number,
             s.room_id, r.room_number, rt.name_ar AS room_type_name_ar,
             r.status AS room_status, r.hk_status,
@@ -543,8 +543,8 @@ function stayRowsForDate(
 
 /** Latest open housekeeping task for a room, if any (a READY or
  * CANCELLED task does not block the room). */
-function openHkTask(db: DatabaseSync, propertyId: number, roomId: number): PrepHkTask | null {
-  const row = db.prepare(
+async function openHkTask(db: Db, propertyId: number, roomId: number): Promise<PrepHkTask | null> {
+  const row = await db.prepare(
     `SELECT ht.task_type, ht.status, u.full_name AS assignee_name
      FROM housekeeping_tasks ht
      LEFT JOIN users u ON u.id = ht.assigned_to
@@ -569,10 +569,10 @@ function nightsOf(checkIn: string, checkOut: string): number {
   return Math.max(1, Math.round(ms / 86400000));
 }
 
-function buildRow(db: DatabaseSync, propertyId: number, s: StayRow): PrepArrivalRow {
-  const fin = getBookingFinancialSummary(db, Number(s.booking_id));
-  const { missing, pending } = getGuestDocSlots(db, propertyId, Number(s.guest_id));
-  const openTask = openHkTask(db, propertyId, Number(s.room_id));
+async function buildRow(db: Db, propertyId: number, s: StayRow): Promise<PrepArrivalRow> {
+  const fin = await getBookingFinancialSummary(db, Number(s.booking_id));
+  const { missing, pending } = await getGuestDocSlots(db, propertyId, Number(s.guest_id));
+  const openTask = await openHkTask(db, propertyId, Number(s.room_id));
   const hkStatus = String(s.hk_status || 'CLEAN');
   // A room is ready when housekeeping says so (READY or CLEAN)
   // AND no cleaning task is still open for it. INSPECTED means
@@ -589,7 +589,7 @@ function buildRow(db: DatabaseSync, propertyId: number, s: StayRow): PrepArrival
   const guestDue = Number(fin.guestDue || 0);
   const pendingCoveredDue = Number(fin.pendingCoveredDue || 0);
   const currency = String(fin.currency || s.currency || 'EGP');
-  const isBlacklisted = Number(s.is_blacklisted || 0) === 1;
+  const isBlacklisted = Boolean(s.is_blacklisted);
   const vipLevel = String(s.vip_level || 'STANDARD');
   const checks: PrepCheck[] = [];
   checks.push({
@@ -701,8 +701,8 @@ function rowLine(r: PrepArrivalRow): string {
   return `• ${r.guestName} — غرفة ${r.roomNumber} (${r.roomTypeNameAr}، ${r.nights} ${r.nights === 1 ? 'ليلة' : 'ليالٍ'}، ${mealPlanLabel(r.mealPlan)}) — ${flag}${money}`;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): Array<{ id: number; full_name: string; full_name_ar: string }> {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<Array<{ id: number; full_name: string; full_name_ar: string }>> {
+  return await db.prepare(
     `SELECT id, full_name, full_name_ar FROM guests
      WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as Array<{ id: number; full_name: string; full_name_ar: string }>;
@@ -742,13 +742,13 @@ function resolveGuest(
  * with check-in today or later; if the guest already checked in,
  * his current stay (the prep question is already late for him,
  * but the checklist still answers). */
-function stayRowForGuest(
-  db: DatabaseSync,
+async function stayRowForGuest(
+  db: Db,
   propertyId: number,
   guestId: number,
   today: string
-): StayRow | null {
-  const rows = db.prepare(
+): Promise<StayRow | null> {
+  const rows = await db.prepare(
     `SELECT s.id AS stay_id, s.booking_id, bk.booking_number,
             s.room_id, r.room_number, rt.name_ar AS room_type_name_ar,
             r.status AS room_status, r.hk_status,
@@ -774,13 +774,13 @@ function stayRowForGuest(
   return rows[0] || null;
 }
 
-function stayRowForRoom(
-  db: DatabaseSync,
+async function stayRowForRoom(
+  db: Db,
   propertyId: number,
   roomNumber: string,
   today: string
-): StayRow | null {
-  const rows = db.prepare(
+): Promise<StayRow | null> {
+  const rows = await db.prepare(
     `SELECT s.id AS stay_id, s.booking_id, bk.booking_number,
             s.room_id, r.room_number, rt.name_ar AS room_type_name_ar,
             r.status AS room_status, r.hk_status,
@@ -806,13 +806,13 @@ function stayRowForRoom(
   return rows[0] || null;
 }
 
-function stayRowForBooking(
-  db: DatabaseSync,
+async function stayRowForBooking(
+  db: Db,
   propertyId: number,
   bookingNumber: string,
   today: string
-): StayRow | null {
-  const rows = db.prepare(
+): Promise<StayRow | null> {
+  const rows = await db.prepare(
     `SELECT s.id AS stay_id, s.booking_id, bk.booking_number,
             s.room_id, r.room_number, rt.name_ar AS room_type_name_ar,
             r.status AS room_status, r.hk_status,
@@ -842,15 +842,15 @@ function stayRowForBooking(
 /* 1. «مين جاي بكره؟» — arrivals on a date, with readiness          */
 /* ------------------------------------------------------------------ */
 
-export function getArrivalsTomorrowAnswer(
-  db: DatabaseSync,
+export async function getArrivalsTomorrowAnswer(
+  db: Db,
   user: AuthUser,
   dateISO: string,
   dateNote?: string | null
-): PrepAnswer {
+): Promise<PrepAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('arrivals');
   const dateLabel = formatDateAr(dateISO);
   common.date = dateISO;
@@ -868,7 +868,7 @@ export function getArrivalsTomorrowAnswer(
     };
   }
 
-  const rows = stayRowsForDate(db, pid, dateISO).map((s) => buildRow(db, pid, s));
+  const rows = await Promise.all((await stayRowsForDate(db, pid, dateISO)).map(async (s) => await buildRow(db, pid, s)));
   // Needs attention first, then by room.
   rows.sort((a, b) => Number(b.needsAttention) - Number(a.needsAttention) || a.roomNumber.localeCompare(b.roomNumber));
   common.arrivals = rows;
@@ -898,14 +898,14 @@ export function getArrivalsTomorrowAnswer(
 /* 2. «الضيف ده محتاج إيه قبل ما ييجي؟» — one guest's checklist    */
 /* ------------------------------------------------------------------ */
 
-export function getPrepGuestAnswer(
-  db: DatabaseSync,
+export async function getPrepGuestAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string; dateISO?: string }
-): PrepAnswer {
+): Promise<PrepAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('guest');
   const notes = [READONLY_NOTE, DEPOSIT_NOTE, PENDING_NOTE, DOCS_NOTE];
   common.notes = notes;
@@ -917,7 +917,7 @@ export function getPrepGuestAnswer(
   //     إيه قبل ما ييجي؟» with no name — show tomorrow's arrivals
   //     with what each is missing, so the user can pick one. ---
   if (!opts.query && !opts.roomNumber && !opts.bookingNumber) {
-    const rows = stayRowsForDate(db, pid, listDate).map((s) => buildRow(db, pid, s));
+    const rows = await Promise.all((await stayRowsForDate(db, pid, listDate)).map(async (s) => await buildRow(db, pid, s)));
     rows.sort((a, b) => Number(b.needsAttention) - Number(a.needsAttention) || a.roomNumber.localeCompare(b.roomNumber));
     common.arrivals = rows;
     common.totalArrivals = rows.length;
@@ -950,13 +950,13 @@ export function getPrepGuestAnswer(
     return { answer: lines.join('\n'), sources, refused: false, rich: { ...common, notFound: 'no-name' } };
   }
 
-  const allGuests = listAllGuests(db, pid);
+  const allGuests = await listAllGuests(db, pid);
   let stay: StayRow | null = null;
 
   // --- Room lookup: the guest arriving in that room. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -965,7 +965,7 @@ export function getPrepGuestAnswer(
         rich: { ...common, notFound: room }
       };
     }
-    stay = stayRowForRoom(db, pid, room, today);
+    stay = await stayRowForRoom(db, pid, room, today);
     if (!stay) {
       return {
         answer: `الغرفة ${room} مفيش فيها وصول قادم ولا نزيل حالي — لا حجز مؤكد جاي ولا مقيم — فمفيش تجهيز أراجعه لها.`,
@@ -979,7 +979,7 @@ export function getPrepGuestAnswer(
   // --- Booking lookup. ---
   if (!stay && opts.bookingNumber) {
     const bk = opts.bookingNumber.toUpperCase();
-    const booking = db.prepare(
+    const booking = await db.prepare(
       'SELECT id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?'
     ).get(pid, bk) as { id: number } | undefined;
     if (!booking) {
@@ -990,7 +990,7 @@ export function getPrepGuestAnswer(
         rich: { ...common, notFound: bk }
       };
     }
-    stay = stayRowForBooking(db, pid, bk, today);
+    stay = await stayRowForBooking(db, pid, bk, today);
     if (!stay) {
       return {
         answer: `الحجز ${bk} موجود بس مفيش فيه إقامة قادمة ولا مقيم حالي (ملغي أو غادر أو لم يبدأ بعد بلا غرفة) — راجع الحجز من صفحة الحجوزات.`,
@@ -1020,7 +1020,7 @@ export function getPrepGuestAnswer(
         rich: { ...common, notFound: opts.query }
       };
     }
-    stay = stayRowForGuest(db, pid, resolved.guest.id, today);
+    stay = await stayRowForGuest(db, pid, resolved.guest.id, today);
     if (!stay) {
       return {
         answer: `${resolved.guest.full_name_ar} موجود في النظام بس مفيش له وصول قادم ولا إقامة حالية — راجع حجوزاته من صفحة الضيوف.`,
@@ -1032,7 +1032,7 @@ export function getPrepGuestAnswer(
   }
 
   // stay is set here (every branch above either returns or sets it).
-  const row = buildRow(db, pid, stay!);
+  const row = await buildRow(db, pid, stay!);
   common.guest = row;
   common.date = row.checkIn;
   common.dateLabel = formatDateAr(row.checkIn);

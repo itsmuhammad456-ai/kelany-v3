@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import * as XLSX from 'xlsx';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction, type Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
@@ -43,6 +43,7 @@ import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
 import { getSetting } from '../services/fxService.ts';
 
+
 export const opsRouter = Router();
 
 // ===== EXPANDED BUFFET HELPERS (migration 012) =====
@@ -60,12 +61,12 @@ export const opsRouter = Router();
 // contributes its uncapped order remaining (a real base-currency
 // figure, no conversion guessed) and its currency is reported in
 // fxUnconvertedCurrencies for the warning.
-function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: number; fxUnconvertedCurrencies: string[] } {
-  const baseCurrency = getBaseCurrency(db, pid);
+async function openRoomBuffetDue(db: Db, pid: number): Promise<{ due: number; fxUnconvertedCurrencies: string[] }> {
+  const baseCurrency = await getBaseCurrency(db, pid);
   // Per-order payments (migration 017): an order's remaining is its
   // total minus APPROVED payments linked to that order only — a folio
   // payment that is not linked to an order does not reduce one order.
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT booking_id, COALESCE(SUM(total_amount - COALESCE(
          (SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p
@@ -73,16 +74,16 @@ function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: nu
             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND')
             AND p.gateway_status != 'PENDING_GATEWAY'), 0)), 0) AS t
        FROM pos_orders po
-       WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'
+       WHERE property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = false AND payment_status != 'VOIDED'
        GROUP BY booking_id`
     )
     .all(pid, pid) as Array<{ booking_id: number; t: number }>;
   let due = 0;
   const unconverted = new Set<string>();
   for (const r of rows) {
-    const fin = getBookingFinancialSummary(db, r.booking_id);
+    const fin = await getBookingFinancialSummary(db, r.booking_id);
     const orderRemaining = Number(r.t || 0);
-    const rate = storedRateOrNull(db, pid, String(fin.currency || baseCurrency), baseCurrency);
+    const rate = await storedRateOrNull(db, pid, String(fin.currency || baseCurrency), baseCurrency);
     if (rate === null) {
       unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
       due = roundMoney(due + orderRemaining);
@@ -101,8 +102,8 @@ function openRoomBuffetDue(db: ReturnType<typeof getDb>, pid: number): { due: nu
 // Recipe cost = sum over ingredients (quantity × inventory avg cost).
 // The menu item's cost_price is kept in sync with this number whenever
 // a recipe is saved (PUT /fb/menu/:id/recipe).
-function recipeCostForItem(db: ReturnType<typeof getDb>, menuItemId: number): number {
-  const ings = db
+async function recipeCostForItem(db: Db, menuItemId: number): Promise<number> {
+  const ings = await db
     .prepare(
       `SELECT ri.quantity, ii.avg_cost FROM recipe_ingredients ri
        JOIN inventory_items ii ON ii.id = ri.inventory_item_id
@@ -121,8 +122,8 @@ function recipeCostForItem(db: ReturnType<typeof getDb>, menuItemId: number): nu
 // Total stock of one inventory item across ALL buffet locations
 // (fridge + kitchen store + any other FB store) — the number the
 // cashier sees, and the number a sale is checked against.
-function fbStockTotal(db: ReturnType<typeof getDb>, propertyId: number, itemId: number): number {
-  const row = db
+async function fbStockTotal(db: Db, propertyId: number, itemId: number): Promise<number> {
+  const row = await db
     .prepare(
       `SELECT COALESCE(SUM(sb.quantity), 0) AS t FROM stock_balances sb
        JOIN warehouses w ON w.id = sb.warehouse_id
@@ -135,14 +136,14 @@ function fbStockTotal(db: ReturnType<typeof getDb>, propertyId: number, itemId: 
 // Credit due across ALL open cards (migration 013) — the "credit" line
 // of the buffet due split. Orders minus payments; closed cards have
 // remaining 0 by construction, so they contribute nothing.
-function creditDueTotal(db: ReturnType<typeof getDb>, propertyId: number): number {
-  const tot = db
+async function creditDueTotal(db: Db, propertyId: number): Promise<number> {
+  const tot = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
        WHERE property_id = ? AND credit_customer_id IS NOT NULL AND payment_status != 'VOIDED'`
     )
     .get(propertyId) as { t: number };
-  const paid = db
+  const paid = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments WHERE property_id = ?`
     )
@@ -161,14 +162,14 @@ function creditDueTotal(db: ReturnType<typeof getDb>, propertyId: number): numbe
 // (treasury/manager copies) counted pay-now orders that were already
 // paid at the till and never touched Staff AR, inventing a phantom
 // debt that could be collected a second time.
-function staffBalance(db: ReturnType<typeof getDb>, propertyId: number, employeeId: number): { total: number; paid: number; remaining: number } {
-  const tot = db
+async function staffBalance(db: Db, propertyId: number, employeeId: number): Promise<{ total: number; paid: number; remaining: number }> {
+  const tot = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
        WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND payment_status = 'CHARGED_TO_ROOM'`
     )
     .get(propertyId, employeeId) as { t: number };
-  const paid = db
+  const paid = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS p FROM staff_buffet_payments
        WHERE property_id = ? AND employee_id = ?`
@@ -180,11 +181,11 @@ function staffBalance(db: ReturnType<typeof getDb>, propertyId: number, employee
 }
 
 // ===== RESTAURANT & BUFFET (F&B) =====
-opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const categories = db.prepare('SELECT * FROM menu_categories WHERE property_id = ? ORDER BY sort_order').all(pid);
-  const items = db
+  const categories = await db.prepare('SELECT * FROM menu_categories WHERE property_id = ? ORDER BY sort_order').all(pid);
+  const items = await db
     .prepare(
       `SELECT mi.*, mc.name_ar AS category_name_ar, mc.name_en AS category_name_en
        FROM menu_items mi LEFT JOIN menu_categories mc ON mc.id = mi.category_id
@@ -203,8 +204,8 @@ opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), (req: Authe
   // kitchen store). Null = no recipe, so no stock limit. The server
   // still blocks overselling at order time (NEGATIVE_STOCK_BLOCKED);
   // this is only the display number.
-  const enriched = items.map((it) => {
-    const ingredients = db
+  const enriched = await Promise.all(items.map(async (it) => {
+    const ingredients = await db
       .prepare(
         `SELECT ri.*, ii.name_ar, ii.name_en, ii.uom
          FROM recipe_ingredients ri JOIN inventory_items ii ON ii.id = ri.inventory_item_id
@@ -218,7 +219,7 @@ opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), (req: Authe
     if (ingredients.length > 0) {
       stockAvailable = Infinity;
       for (const ing of ingredients) {
-        const servings = Math.floor(fbStockTotal(db, pid, ing.inventory_item_id) / Number(ing.quantity || 1));
+        const servings = Math.floor(await fbStockTotal(db, pid, ing.inventory_item_id) / Number(ing.quantity || 1));
         if (servings < stockAvailable) stockAvailable = servings;
       }
       if (stockAvailable === Infinity) stockAvailable = 0;
@@ -226,20 +227,20 @@ opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), (req: Authe
       // STOCK item: how many sales can still be made from the linked raw
       // material on hand (total balance ÷ qty consumed per sale).
       const perSale = Number((it as { stock_qty_per_sale?: number }).stock_qty_per_sale || 1);
-      stockAvailable = Math.floor(fbStockTotal(db, pid, (it as { inventory_item_id: number }).inventory_item_id) / perSale);
+      stockAvailable = Math.floor(await fbStockTotal(db, pid, (it as { inventory_item_id: number }).inventory_item_id) / perSale);
     }
     return { ...it, ingredients, stock_available: stockAvailable, low_stock: stockAvailable !== null && stockAvailable <= 5 };
-  });
+  }));
   res.json({ categories, items: enriched });
 });
 
-opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { categoryId, code, nameAr, nameEn, mealPeriod, salePrice, costPrice, warehouseId, ingredients, itemType, inventoryItemId, stockQtyPerSale } = req.body || {};
   const type = ['RECIPE', 'STOCK', 'NON_STOCK'].includes(itemType) ? itemType : Array.isArray(ingredients) && ingredients.length > 0 ? 'RECIPE' : 'NON_STOCK';
-  const id = withTransaction(db, () => {
-    const r = db
+  const id = await withTransaction(async () => {
+    const r = await db
       .prepare(
         `INSERT INTO menu_items (property_id, category_id, code, name_ar, name_en, meal_period, sale_price, cost_price, warehouse_id, item_type, inventory_item_id, stock_qty_per_sale)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -261,14 +262,14 @@ opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), (req: Au
     const mid = Number(r.lastInsertRowid);
     if (Array.isArray(ingredients)) {
       for (const ing of ingredients) {
-        db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, ?)').run(
+        await db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, ?)').run(
           mid,
           Number(ing.inventoryItemId),
           Number(ing.quantity)
         );
       }
       if (type === 'RECIPE') {
-        db.prepare('UPDATE menu_items SET cost_price = ? WHERE id = ?').run(recipeCostForItem(db, mid), mid);
+        await db.prepare('UPDATE menu_items SET cost_price = ? WHERE id = ?').run(await recipeCostForItem(db, mid), mid);
       }
     }
     return mid;
@@ -280,10 +281,10 @@ opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), (req: Au
 // One overview for the management tabs: menu items with their type,
 // recipe cost and margin, raw-material stock with low-stock flags,
 // warehouses (incl. the fridge) and the staff list for staff accounts.
-opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const items = db
+  const items = await db
     .prepare(
       `SELECT mi.*, mc.name_ar AS category_name_ar,
               ii.name_ar AS linked_item_name_ar, ii.uom AS linked_item_uom
@@ -301,26 +302,26 @@ opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), (req: Aut
     inventory_item_id: number | null;
     stock_qty_per_sale: number;
   }>;
-  const menuItems = items.map((it) => {
-    const ingredients = db
+  const menuItems = await Promise.all(items.map(async (it) => {
+    const ingredients = await db
       .prepare(
         `SELECT ri.*, ii.name_ar, ii.name_en, ii.uom, ii.avg_cost
          FROM recipe_ingredients ri JOIN inventory_items ii ON ii.id = ri.inventory_item_id
          WHERE ri.menu_item_id = ?`
       )
       .all(it.id) as Array<{ inventory_item_id: number; quantity: number; avg_cost: number }>;
-    const recipeCost = ingredients.length > 0 ? recipeCostForItem(db, it.id) : null;
+    const recipeCost = ingredients.length > 0 ? await recipeCostForItem(db, it.id) : null;
     const cost = recipeCost !== null ? recipeCost : Number(it.cost_price || 0);
     // Stock summed across ALL buffet locations (fridge + store).
     let stockAvailable: number | null = null;
     if (ingredients.length > 0) {
       stockAvailable = Infinity;
       for (const ing of ingredients) {
-        stockAvailable = Math.min(stockAvailable, Math.floor(fbStockTotal(db, pid, ing.inventory_item_id) / Number(ing.quantity || 1)));
+        stockAvailable = Math.min(stockAvailable, Math.floor(await fbStockTotal(db, pid, ing.inventory_item_id) / Number(ing.quantity || 1)));
       }
       if (stockAvailable === Infinity) stockAvailable = 0;
     } else if (it.item_type === 'STOCK' && it.inventory_item_id) {
-      stockAvailable = Math.floor(fbStockTotal(db, pid, it.inventory_item_id) / Number(it.stock_qty_per_sale || 1));
+      stockAvailable = Math.floor(await fbStockTotal(db, pid, it.inventory_item_id) / Number(it.stock_qty_per_sale || 1));
     }
     return {
       ...it,
@@ -332,25 +333,29 @@ opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), (req: Aut
       stock_available: stockAvailable,
       low_stock: stockAvailable !== null && stockAvailable <= 5
     };
-  });
+  }));
 
   // Stock items: total across all locations + the split per location
   // (fridge vs outside storage) + pack info for carton purchases.
-  const stockItemsRaw = db
+  const stockItemsRaw = await db
     .prepare(
       `SELECT ii.*, ic.name_ar AS category_name_ar,
               COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.item_id = ii.id), 0) AS total_qty,
-              w.name_ar AS warehouse_name_ar, w.code AS warehouse_code
+              (SELECT w.name_ar FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id
+                WHERE sb.item_id = ii.id AND w.department = 'FB' ORDER BY w.code LIMIT 1) AS warehouse_name_ar,
+              (SELECT w.code FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id
+                WHERE sb.item_id = ii.id AND w.department = 'FB' ORDER BY w.code LIMIT 1) AS warehouse_code
        FROM inventory_items ii
        LEFT JOIN item_categories ic ON ic.id = ii.category_id
-       LEFT JOIN stock_balances sb ON sb.item_id = ii.id
-       LEFT JOIN warehouses w ON w.id = sb.warehouse_id
-       WHERE ii.property_id = ? AND (w.department = 'FB' OR sb.warehouse_id IS NULL)
-       GROUP BY ii.id ORDER BY ii.id`
+       WHERE ii.property_id = ?
+         AND (EXISTS (SELECT 1 FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id
+                       WHERE sb.item_id = ii.id AND w.department = 'FB')
+              OR NOT EXISTS (SELECT 1 FROM stock_balances sb WHERE sb.item_id = ii.id))
+       ORDER BY ii.id`
     )
     .all(pid) as Array<{ id: number; total_qty: number; reorder_level: number }>;
-  const stockItems = stockItemsRaw.map((it) => {
-    const locations = db
+  const stockItems = await Promise.all(stockItemsRaw.map(async (it) => {
+    const locations = await db
       .prepare(
         `SELECT sb.warehouse_id, w.name_ar AS warehouse_name_ar, w.code AS warehouse_code, sb.quantity
          FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id
@@ -358,9 +363,9 @@ opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), (req: Aut
       )
       .all(it.id) as Array<{ warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; quantity: number }>;
     return { ...it, locations, low_stock: Number(it.total_qty || 0) <= Number(it.reorder_level || 0) };
-  });
-  const warehouses = db.prepare("SELECT * FROM warehouses WHERE property_id = ? AND department = 'FB'").all(pid);
-  const employees = db
+  }));
+  const warehouses = await db.prepare("SELECT * FROM warehouses WHERE property_id = ? AND department = 'FB'").all(pid);
+  const employees = await db
     .prepare('SELECT id, employee_code, full_name, department, job_title, is_active FROM employees WHERE property_id = ? ORDER BY full_name')
     .all(pid);
   res.json({ menuItems, stockItems, warehouses, employees });
@@ -369,11 +374,11 @@ opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), (req: Aut
 // Edit a menu item (popup): name, category, meal period, prices, type,
 // linked raw material for STOCK items. Switching to RECIPE with an
 // existing recipe re-syncs the cost from the recipe.
-opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), (req: AuthedRequest, res) => {
+opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
-  const it = db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(id, pid) as
+  const it = await db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(id, pid) as
     | { id: number; item_type: string }
     | undefined;
   if (!it) {
@@ -382,8 +387,8 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), (re
   }
   const { nameAr, nameEn, categoryId, mealPeriod, salePrice, costPrice, itemType, inventoryItemId, stockQtyPerSale, isActive, warehouseId } = req.body || {};
   const type = itemType && ['RECIPE', 'STOCK', 'NON_STOCK'].includes(itemType) ? itemType : it.item_type;
-  withTransaction(db, () => {
-    db.prepare(
+  await withTransaction(async () => {
+    await db.prepare(
       `UPDATE menu_items SET
          name_ar = COALESCE(?, name_ar), name_en = COALESCE(?, name_en),
          category_id = COALESCE(?, category_id), meal_period = COALESCE(?, meal_period),
@@ -401,13 +406,13 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), (re
       type,
       type === 'STOCK' && inventoryItemId ? Number(inventoryItemId) : null,
       type === 'STOCK' ? Number(stockQtyPerSale || 1) : 1,
-      isActive !== undefined ? (isActive ? 1 : 0) : null,
+      isActive !== undefined ? (isActive ? true : false) : null,
       warehouseId ? Number(warehouseId) : null,
       id,
       pid
     );
     if (type === 'RECIPE') {
-      db.prepare('UPDATE menu_items SET cost_price = ? WHERE id = ?').run(recipeCostForItem(db, id), id);
+      await db.prepare('UPDATE menu_items SET cost_price = ? WHERE id = ?').run(await recipeCostForItem(db, id), id);
     }
   });
   res.json({ ok: true });
@@ -415,11 +420,11 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), (re
 
 // Replace a recipe (popup): ingredients with quantities; the item cost
 // is recomputed from ingredient costs and stored on the menu item.
-opsRouter.put('/fb/menu/:id/recipe', requireAuth, requirePermission('fb.manage'), (req: AuthedRequest, res) => {
+opsRouter.put('/fb/menu/:id/recipe', requireAuth, requirePermission('fb.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
-  const it = db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
+  const it = await db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
   if (!it) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Menu item not found' });
     return;
@@ -429,37 +434,37 @@ opsRouter.put('/fb/menu/:id/recipe', requireAuth, requirePermission('fb.manage')
     res.status(400).json({ error: 'INGREDIENTS_REQUIRED', message: 'ingredients array is required' });
     return;
   }
-  const out = withTransaction(db, () => {
-    db.prepare('DELETE FROM recipe_ingredients WHERE menu_item_id = ?').run(id);
+  const out = await withTransaction(async () => {
+    await db.prepare('DELETE FROM recipe_ingredients WHERE menu_item_id = ?').run(id);
     for (const ing of ingredients) {
-      const inv = db.prepare('SELECT id FROM inventory_items WHERE id = ? AND property_id = ?').get(Number(ing.inventoryItemId), pid);
+      const inv = await db.prepare('SELECT id FROM inventory_items WHERE id = ? AND property_id = ?').get(Number(ing.inventoryItemId), pid);
       if (!inv) throw new Error(`Inventory item ${ing.inventoryItemId} not found`);
       if (Number(ing.quantity) <= 0) throw new Error('Ingredient quantity must be positive');
-      db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, ?)').run(
+      await db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, ?)').run(
         id,
         Number(ing.inventoryItemId),
         Number(ing.quantity)
       );
     }
-    const cost = recipeCostForItem(db, id);
-    db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'RECIPE' WHERE id = ?").run(cost, id);
+    const cost = await recipeCostForItem(db, id);
+    await db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'RECIPE' WHERE id = ?").run(cost, id);
     return { cost };
   });
   res.json({ ok: true, cost: out.cost });
 });
 
-opsRouter.get('/fb/buffet', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/buffet', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const sessions = db
+  const sessions = await db
     .prepare('SELECT * FROM buffet_sessions WHERE property_id = ? ORDER BY session_date DESC, id DESC LIMIT 50')
     .all(req.user!.propertyId);
   res.json({ sessions });
 });
 
-opsRouter.post('/fb/buffet', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/buffet', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { sessionDate, mealType, includedCount, extraCount, notes } = req.body || {};
-  const r = db
+  const r = await db
     .prepare(
       'INSERT INTO buffet_sessions (property_id, session_date, meal_type, included_count, extra_count, notes, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
     )
@@ -467,9 +472,9 @@ opsRouter.post('/fb/buffet', requireAuth, requirePermission('fb.operate'), (req:
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
-opsRouter.get('/fb/orders', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/orders', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const orders = db
+  const orders = await db
     .prepare(
       `SELECT po.*, bk.booking_number, g.full_name_ar AS guest_name_ar
        FROM pos_orders po
@@ -489,11 +494,11 @@ opsRouter.get('/fb/orders', requireAuth, requirePermission('fb.view'), (req: Aut
 // balance due — the cashier sees whether the guest actually settled
 // before closing the card. Walk-in orders are paid at the till, so they
 // never open a card: they go straight to the archive (see POST /fb/orders).
-opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
 
-  const bookings = db
+  const bookings = await db
     .prepare(
       `SELECT DISTINCT bk.id, bk.booking_number, bk.status AS booking_status, g.full_name_ar AS guest_name_ar
        FROM bookings bk
@@ -501,15 +506,15 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
        WHERE bk.property_id = ?
          AND (
            EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')
-           OR EXISTS (SELECT 1 FROM pos_orders po WHERE po.booking_id = bk.id AND po.property_id = ? AND po.order_type = 'ROOM_CHARGE' AND po.is_archived = 0 AND po.payment_status != 'VOIDED')
-           OR EXISTS (SELECT 1 FROM pos_orders po2 WHERE po2.booking_id = bk.id AND po2.property_id = ? AND po2.order_type = 'ROOM_CHARGE' AND po2.is_archived = 1 AND po2.payment_status != 'VOIDED')
+           OR EXISTS (SELECT 1 FROM pos_orders po WHERE po.booking_id = bk.id AND po.property_id = ? AND po.order_type = 'ROOM_CHARGE' AND po.is_archived = false AND po.payment_status != 'VOIDED')
+           OR EXISTS (SELECT 1 FROM pos_orders po2 WHERE po2.booking_id = bk.id AND po2.property_id = ? AND po2.order_type = 'ROOM_CHARGE' AND po2.is_archived = true AND po2.payment_status != 'VOIDED')
          )
        ORDER BY bk.id DESC`
     )
     .all(pid, pid, pid) as Array<{ id: number; booking_number: string; booking_status: string; guest_name_ar: string }>;
 
-  const cards = bookings.map((bk) => {
-    const rooms = db
+  const cards = await Promise.all(bookings.map(async (bk) => {
+    const rooms = await db
       .prepare(
         `SELECT r.room_number, s.status AS stay_status FROM stays s JOIN rooms r ON r.id = s.room_id
          WHERE s.booking_id = ? ORDER BY s.id`
@@ -526,7 +531,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     // NOTE: the customer change is never derived or returned here
     // either — it is a momentary hint inside the payment window only
     // (migration 020 dropped the change_amount column 019 added).
-    const orders = db
+    const orders = await db
       .prepare(
         `SELECT po.*,
            COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
@@ -552,15 +557,15 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
         paid_amount: number;
         pending_amount: number;
       }>;
-    const withLines = orders.map((o) => ({
+    const withLines = await Promise.all(orders.map(async (o) => ({
       ...o,
-      lines: db
+      lines: await db
         .prepare(
           `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
            JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
         )
         .all(o.id)
-    }));
+    })));
     // Repeat-last-order (program item 7, GAP §7): the latest confirmed
     // order is what the card's «تكرار آخر طلب» button copies. Orders
     // are id-ascending, so the last element is the latest.
@@ -582,7 +587,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     const archived = withLines.filter((o) => o.is_archived);
     const sum = (rows: typeof withLines, f: 'subtotal' | 'discount_amount' | 'tax_amount' | 'total_amount') =>
       roundMoney(rows.reduce((s, o) => s + Number(o[f] || 0), 0));
-    const fin = getBookingFinancialSummary(db, bk.id);
+    const fin = await getBookingFinancialSummary(db, bk.id);
     // Buffet lines for the card details popup (migration 012): every
     // buffet item on this booking, flat, with its order — so the card
     // shows WHAT the guest ordered, not just a total. Buffet paid is
@@ -638,29 +643,29 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       pendingApprovalAmount: fin.pendingApprovalAmount,
       folioServicesTotal: fin.servicesTotal
     };
-  });
+  }));
 
-  const walkInOrders = db
+  const walkInOrders = await db
     .prepare(
       `SELECT * FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND credit_customer_id IS NULL AND payment_status != 'VOIDED'
        ORDER BY id DESC LIMIT 50`
     )
     .all(pid) as Array<{ id: number }>;
-  const walkInWithLines = walkInOrders.map((o) => ({
+  const walkInWithLines = await Promise.all(walkInOrders.map(async (o) => ({
     ...o,
-    lines: db
+    lines: await db
       .prepare(
         `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
          JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
       )
       .all(o.id)
-  }));
+  })));
 
   // Credit-customer cards (migration 013): a walk-in sitting in
   // reception with his own card — orders accumulate on it and he pays
   // when he leaves. Listed here alongside the guest cards, clearly
   // labelled; closed cards move to the Archive, never deleted.
-  const creditRows = db
+  const creditRows = await db
     .prepare(
       `SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`
     )
@@ -673,9 +678,9 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
     closed_at: string | null;
     notes: string;
   }>;
-  const creditCards = creditRows.map((cc) => {
-    const bal = creditBalance(db, pid, cc.id);
-    const orders = db
+  const creditCards = await Promise.all(creditRows.map(async (cc) => {
+    const bal = await creditBalance(db, pid, cc.id);
+    const orders = await db
       .prepare(
         `SELECT * FROM pos_orders WHERE credit_customer_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
       )
@@ -690,17 +695,17 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       is_archived: number;
       created_at: string;
     }>;
-    const withLines = orders.map((o) => ({
+    const withLines = await Promise.all(orders.map(async (o) => ({
       ...o,
       order_type: 'WALK_IN',
-      lines: db
+      lines: await db
         .prepare(
           `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
            JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
         )
         .all(o.id)
-    }));
-    const payments = db
+    })));
+    const payments = await db
       .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
       .all(pid, cc.id);
     return {
@@ -715,7 +720,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
       orders: withLines,
       payments
     };
-  });
+  }));
 
   res.json({ cards, walkInOrders: walkInWithLines, creditCards });
 });
@@ -726,19 +731,19 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), (req: Auth
 // created, and settlement itself is recorded through the booking payments
 // flow, so posting anything again would double-count. Closing only moves
 // the card to the archive; reopening restores it. Nothing is deleted.
-opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.bookingId);
-  const booking = db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
+  const booking = await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
   const openCount = (
-    db
+    await db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM pos_orders WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'`
+        `SELECT COUNT(*) AS cnt FROM pos_orders WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = false AND payment_status != 'VOIDED'`
       )
       .get(bookingId, pid) as { cnt: number }
   ).cnt;
@@ -746,27 +751,27 @@ opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.
     res.status(400).json({ error: 'NO_OPEN_CARD', message: 'This booking has no open POS card to close' });
     return;
   }
-  db.prepare(
-    `UPDATE pos_orders SET is_archived = 1, archived_at = datetime('now')
-     WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 0 AND payment_status != 'VOIDED'`
-  ).run(bookingId, pid);
+  await db.prepare(
+    `UPDATE pos_orders SET is_archived = true, archived_at = ?
+     WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = false AND payment_status != 'VOIDED'`
+  ).run(new Date().toISOString(), bookingId, pid);
   broadcastEvent(pid, 'FB_CARD_CLOSED', { bookingId, closedOrders: openCount });
   res.json({ ok: true, closedOrders: openCount });
 });
 
-opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.bookingId);
-  const booking = db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
+  const booking = await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
-  const r = db
+  const r = await db
     .prepare(
-      `UPDATE pos_orders SET is_archived = 0, archived_at = NULL
-       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = 1 AND payment_status != 'VOIDED'`
+      `UPDATE pos_orders SET is_archived = false, archived_at = NULL
+       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = true AND payment_status != 'VOIDED'`
     )
     .run(bookingId, pid);
   broadcastEvent(pid, 'FB_CARD_REOPENED', { bookingId, reopenedOrders: r.changes });
@@ -784,21 +789,21 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
 // server refuses it with 409 while anything is still owed.
 
 // Open a credit card for a walk-in customer (name, phone if given).
-opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { name, phone, notes, creditLimit } = req.body || {};
     const nameAr = String(name || '').trim();
     if (!nameAr) throw new Error('اسم العميل مطلوب لفتح الكارت');
     const limit = Math.max(0, roundMoney(Number(creditLimit || 0)));
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO fb_credit_customers (property_id, name_ar, phone, notes, opened_by, credit_limit)
          VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(pid, nameAr, String(phone || '').trim(), String(notes || '').trim(), req.user!.id, limit);
     const id = Number(r.lastInsertRowid);
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'ORDER',
       reference: `CRD-${id}`,
@@ -806,7 +811,7 @@ opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operat
       descriptionAr: `فتح كارت عميل آجل للعميل ${nameAr}${phone ? ` (${String(phone).trim()})` : ''} — يدفع عند المغادرة`,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -819,35 +824,35 @@ opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operat
     });
     return { statusCode: 201, body: { id, nameAr, status: 'OPEN', creditLimit: limit } };
   });
-  return out;
+  return;
 });
 
 // List all credit cards with live balances, orders and payments.
-opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const rows = db
+  const rows = await db
     .prepare(`SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`)
     .all(pid) as Array<{ id: number; name_ar: string; phone: string; status: string; opened_at: string; closed_at: string | null; notes: string; credit_limit: number }>;
-  const cards = rows.map((cc) => {
-    const bal = creditBalance(db, pid, cc.id);
-    const orders = db
+  const cards = await Promise.all(rows.map(async (cc) => {
+    const bal = await creditBalance(db, pid, cc.id);
+    const orders = await db
       .prepare(`SELECT * FROM pos_orders WHERE credit_customer_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`)
       .all(cc.id, pid) as Array<{ id: number }>;
-    const withLines = orders.map((o) => ({
+    const withLines = await Promise.all(orders.map(async (o) => ({
       ...o,
-      lines: db
+      lines: await db
         .prepare(
           `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
            JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
         )
         .all(o.id)
-    }));
-    const payments = db
+    })));
+    const payments = await db
       .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
       .all(pid, cc.id);
     return { id: cc.id, nameAr: cc.name_ar, phone: cc.phone, status: cc.status, openedAt: cc.opened_at, closedAt: cc.closed_at, notes: cc.notes, creditLimit: Number(cc.credit_limit || 0), ...bal, orders: withLines, payments };
-  });
+  }));
   res.json({ creditCards: cards });
 });
 
@@ -855,8 +860,8 @@ opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'),
 // the cash box / wallet, credit Credit AR (1204). A payment can never
 // exceed the remaining balance. When the remaining hits 0 the card
 // closes automatically and its orders are archived.
-opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
     const { amount, cashBoxId, containerId, notes, paymentMethod, orderId } = req.body || {};
@@ -865,7 +870,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     // InstaPay container). Stored on the payment row; the journal posts
     // immediately, like every direct buffet collection.
     const method = ['CASH', 'CARD', 'WALLET'].includes(String(paymentMethod || '')) ? String(paymentMethod) : 'CASH';
-    const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
+    const cc = await db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
     if (!cc) throw new Error('Credit card not found');
@@ -874,7 +879,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     }
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new Error('Amount must be positive');
-    const bal = creditBalance(db, pid, customerId);
+    const bal = await (await creditBalance(db, pid, customerId));
     if (amt > bal.remaining) {
       throw new ReservationError(
         'PAYMENT_EXCEEDS_REMAINING',
@@ -889,7 +894,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     const payOrderId = orderId ? Number(orderId) : null;
     let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; is_archived: number } | undefined;
     if (payOrderId) {
-      payOrder = db.prepare(
+      payOrder = await db.prepare(
         `SELECT id, order_number, total_amount, payment_status, is_archived FROM pos_orders
          WHERE id = ? AND property_id = ? AND credit_customer_id = ?`
       ).get(payOrderId, pid, customerId) as typeof payOrder;
@@ -900,7 +905,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       if (payOrder.is_archived) {
         throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (مُسدد) ولا يمكن الدفع عليه', 409);
       }
-      const linkedPaid = db.prepare(
+      const linkedPaid = await db.prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
@@ -915,16 +920,16 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     // Buffet flow: the money lands in the FB box's portion of the
     // picked container (migration 023) — the box is derived from the
     // source (buffet), never from the container's primary box.
-    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
+    const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
+    const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
-    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
-    else assertCashBoxBaseCurrency(db, pid, cb);
+    if (container) await assertContainerCurrency(db, pid, container, await getBaseCurrency(db, pid));
+    else await assertCashBoxBaseCurrency(db, pid, cb);
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_CREDIT',
@@ -933,12 +938,12 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       createdBy: req.user!.id,
       lines: [
         { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId },
-        { accountId: getAccountIdByRole(db, pid, 'CREDIT_AR'), debit: 0, credit: amt, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId }
+        { accountId: await getAccountIdByRole(db, pid, 'CREDIT_AR'), debit: 0, credit: amt, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId }
       ]
     });
     let newBal: number;
     if (container) {
-      newBal = applyContainerDelta(db, pid, container, amt, {
+      newBal = await applyContainerDelta(db, pid, container, amt, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
         description: `تحصيل بوفيه آجل ${cc.name_ar}`,
         journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
@@ -946,41 +951,41 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       });
     } else {
       newBal = roundMoney(cb.current_balance + amt);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CREDIT_BUFFET', ?, ?, ?, ?)`
       ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
     }
-    db.prepare(
+    await db.prepare(
       `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
 
-    const after = creditBalance(db, pid, customerId);
+    const after = await (await creditBalance(db, pid, customerId));
     let closed = false;
     let orderSettled = false;
     if (payOrderId && payOrder) {
-      const linkedPaidAfter = db.prepare(
+      const linkedPaidAfter = await db.prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       if (roundMoney(Number(linkedPaidAfter.t || 0)) >= roundMoney(Number(payOrder.total_amount || 0))) {
-        db.prepare(
-          `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`
-        ).run(payOrderId);
+        await db.prepare(
+          `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = true, archived_at = ? WHERE id = ?`
+        ).run(new Date().toISOString(), payOrderId);
         orderSettled = true;
       }
     } else if (after.remaining <= 0) {
-      db.prepare(
-        `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = datetime('now'), closed_by = ? WHERE id = ?`
-      ).run(req.user!.id, customerId);
-      db.prepare(
-        `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+      await db.prepare(
+        `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = ?, closed_by = ? WHERE id = ?`
+      ).run(new Date().toISOString(), req.user!.id, customerId);
+      await db.prepare(
+        `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = true, archived_at = ?
          WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
-      ).run(pid, customerId);
+      ).run(new Date().toISOString(), pid, customerId);
       closed = true;
     }
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'CREDIT_PAYMENT',
       reference: `CRD-${customerId}`,
@@ -990,7 +995,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         : `تحصيل بوفيه آجل ${amt} من العميل ${cc.name_ar} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1006,24 +1011,24 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, remaining: after.remaining, closed });
     return { body: { ok: true, remaining: after.remaining, closed, orderSettled, journalEntryId: je.id } };
   });
-  return out;
+  return;
 });
 
 // Manual close: only for a card with NOTHING owed (an empty card opened
 // by mistake, or one already at 0). While any balance remains the
 // server refuses with 409 — a card can never be closed with a debt.
-opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
-    const cc = db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
+    const cc = await db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
     if (!cc) throw new Error('Credit card not found');
     if (cc.status !== 'OPEN') {
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل', 409);
     }
-    const bal = creditBalance(db, pid, customerId);
+    const bal = await (await creditBalance(db, pid, customerId));
     if (bal.remaining > 0) {
       throw new ReservationError(
         'CARD_HAS_BALANCE',
@@ -1031,14 +1036,14 @@ opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission(
         409
       );
     }
-    db.prepare(
-      `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = datetime('now'), closed_by = ? WHERE id = ?`
-    ).run(req.user!.id, customerId);
-    db.prepare(
-      `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+    await db.prepare(
+      `UPDATE fb_credit_customers SET status = 'CLOSED', closed_at = ?, closed_by = ? WHERE id = ?`
+    ).run(new Date().toISOString(), req.user!.id, customerId);
+    await db.prepare(
+      `UPDATE pos_orders SET credit_pay_status = 'SETTLED', is_archived = true, archived_at = ?
        WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
-    ).run(pid, customerId);
-    writeArabicAuditLog(db, {
+    ).run(new Date().toISOString(), pid, customerId);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1051,11 +1056,11 @@ opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission(
     });
     return { body: { ok: true, closed: true } };
   });
-  return out;
+  return;
 });
 
-opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db): { statusCode: number; body: Record<string, unknown> } => {
+opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db): Promise<{ statusCode: number; body: Record<string, unknown> }> => {
     const pid = req.user!.propertyId;
     const body = (req.body || {}) as Record<string, unknown>;
     // P2-2 — discount >10% approval draft: a bare 403 stranded the
@@ -1072,7 +1077,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
       if (Array.isArray(items) && items.length > 0) {
         let subtotal = 0;
         for (const line of items) {
-          const mi = db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+          const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
             | { sale_price: number }
             | undefined;
           if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
@@ -1083,14 +1088,14 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
           if (!reason) {
             throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
           }
-          const approval = createApprovalRequest(db, {
+          const approval = await createApprovalRequest(db, {
             propertyId: pid,
             operationType: 'FB_ORDER_DISCOUNT',
             entityType: 'FB_ORDER',
             entityId: 'DRAFT',
             bookingId: body.bookingId ? Number(body.bookingId) : null,
             amount: disc,
-            currency: getBaseCurrency(db, pid),
+            currency: await getBaseCurrency(db, pid),
             reason,
             payload: { draft: body, requestedBy: req.user!.id, requestedByUsername: req.user!.username },
             requestedBy: req.user!.id
@@ -1099,7 +1104,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
         }
       }
     }
-    return createFbOrder(db, pid, req.user!, body);
+    return await (await createFbOrder(db, pid, req.user!, body));
   });
 });
 
@@ -1111,12 +1116,12 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), (req:
 // needs its own reason / manager approval). No previous order → 404
 // (the UI disables the button in that case); a checked-out guest →
 // the same GUEST_NOT_CHECKED_IN 409 as a fresh order.
-opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db): { statusCode: number; body: Record<string, unknown> } => {
+opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db): Promise<{ statusCode: number; body: Record<string, unknown> }> => {
     const pid = req.user!.propertyId;
     const bookingId = Number((req.body as Record<string, unknown> | undefined)?.bookingId);
     if (!bookingId) throw new Error('bookingId is required');
-    return repeatLastFbOrder(db, pid, req.user!, bookingId);
+    return await (await repeatLastFbOrder(db, pid, req.user!, bookingId));
   });
 });
 
@@ -1139,11 +1144,11 @@ opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate')
 //   currency, never 1:1), and a direct-pay order's cash moves by the
 //   DELTA only (more collected / change returned), refusing when the
 //   drawer no longer holds a negative delta.
-opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
-  const order = db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
+  const order = await db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
     | {
         id: number; order_number: string; order_type: string; booking_id: number | null; stay_id: number | null; guest_id: number | null;
         customer_name: string; subtotal: number; discount_amount: number; discount_reason: string; tax_amount: number;
@@ -1169,11 +1174,11 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
   if (!Array.isArray(items) || items.length === 0) throw new Error('Order items are required');
   const isManager = req.user!.permissions.includes('fb.manage') || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   // Linked payments block the edit (same rule as the void guard).
-  const linkedPay = db.prepare(
+  const linkedPay = await db.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE pos_order_id = ? AND property_id = ? AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')`
   ).get(orderId, pid) as { t: number };
-  const linkedStaff = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
-  const linkedCredit = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
+  const linkedStaff = await db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
+  const linkedCredit = await db.prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`).get(orderId, pid) as { t: number };
   if (roundMoney(Number(linkedPay.t || 0) + Number(linkedStaff.t || 0) + Number(linkedCredit.t || 0)) > 0) {
     throw new ReservationError(
       'ORDER_HAS_PAYMENTS',
@@ -1184,14 +1189,14 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
   // Price the new lines (no stock touched yet) for the manager check.
   let previewSubtotal = 0;
   for (const line of items) {
-    const mi = db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+    const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
       | { sale_price: number }
       | undefined;
     if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
     previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * Number(line.quantity || 1));
   }
   const previewDisc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
-  const prop0 = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+  const prop0 = await db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
   const previewTaxWanted = applyTax !== undefined ? Boolean(applyTax) : Number(order.tax_amount || 0) > 0;
   const previewNet = Math.max(0, roundMoney(previewSubtotal - previewDisc));
   const previewTax = prop0.pos_tax_enabled && previewTaxWanted ? roundMoney((previewNet * prop0.tax_rate) / 100) : 0;
@@ -1204,12 +1209,12 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     );
   }
 
-  const out = runIdempotent(req, res, (txDb) => {
-    const ord = txDb.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as typeof order;
+  await runIdempotent(req, res, async (txDb: Db) => {
+    const ord = await txDb.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as typeof order;
     if (!ord || ord.payment_status === 'VOIDED') throw new Error('Order not found or voided');
-    const defaultWh = txDb.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
+    const defaultWh = await txDb.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
     // 1. Restore the old deductions to their exact warehouses.
-    const traced = txDb
+    const traced = await txDb
       .prepare(
         `SELECT warehouse_id, item_id, COALESCE(SUM(quantity), 0) AS qty FROM stock_movements
          WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ? AND movement_type = 'POS_DEDUCTION'
@@ -1217,7 +1222,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       )
       .all(pid, ord.order_number) as Array<{ warehouse_id: number; item_id: number; qty: number }>;
     for (const t of traced) {
-      recordStockMovement(txDb, {
+      await recordStockMovement(txDb, {
         propertyId: pid, warehouseId: t.warehouse_id, itemId: t.item_id, movementType: 'RECEIPT',
         quantity: roundMoney(Number(t.qty || 0)), sourceModule: 'FB_EDIT', sourceId: ord.order_number,
         notes: `تعديل طلب ${ord.order_number}: إرجاع مخزون قبل إعادة الخصم`, user: req.user!, postAccounting: false
@@ -1225,11 +1230,11 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     }
     // 2. Reverse the old journal entry (balanced reversal).
     if (ord.journal_entry_id) {
-      reverseJournalEntry(txDb, pid, ord.journal_entry_id, req.user!.id, req.user!.username, `تعديل طلب بوفيه ${ord.order_number}`);
+      await reverseJournalEntry(txDb, pid, ord.journal_entry_id, req.user!.id, req.user!.username, `تعديل طلب بوفيه ${ord.order_number}`);
     }
     // 3. Remove the old folio charge (re-inserted below for ROOM_CHARGE).
     if (ord.order_type === 'ROOM_CHARGE' && ord.booking_id) {
-      txDb.prepare(`DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ?`).run(pid, String(orderId));
+      await txDb.prepare(`DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ?`).run(pid, String(orderId));
     }
     // 4. Re-price + re-deduct the new lines (same rules as creation).
     let subtotal = 0;
@@ -1238,7 +1243,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     let lossWarning = false;
     const resolvedLines: Array<{ menuItemId: number; nameAr: string; qty: number; unitPrice: number; unitCost: number; lineTotal: number; whId: number }> = [];
     for (const line of items) {
-      const mi = txDb.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+      const mi = await txDb.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
         | { id: number; name_ar: string; sale_price: number; cost_price: number; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
         | undefined;
       if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
@@ -1248,22 +1253,22 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       subtotal = roundMoney(subtotal + lineTotal);
       // Same recipe-link guard as creation: a recipe/stock item with
       // no link must never sell silently with no deduction.
-      assertMenuItemStockLinked(txDb, mi);
-      const ingredients = txDb.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{ inventory_item_id: number; quantity: number }>;
+      await assertMenuItemStockLinked(txDb, mi);
+      const ingredients = await txDb.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{ inventory_item_id: number; quantity: number }>;
       const whId = mi.warehouse_id || defaultWh?.id || 1;
       let lineRecipeCost = 0;
       if (mi.item_type === 'STOCK' && mi.inventory_item_id) {
-        lineRecipeCost = deductFbStock(txDb, {
+        lineRecipeCost = await (await deductFbStock(txDb, {
           propertyId: pid, itemId: mi.inventory_item_id,
           quantity: roundMoney(Number(mi.stock_qty_per_sale || 1) * qty),
           menuItemName: `${mi.name_ar} x${qty}`, preferredWarehouseId: mi.warehouse_id, sourceId: ord.order_number, user: req.user!
-        });
+        }));
       } else if (mi.item_type !== 'NON_STOCK') {
         for (const ing of ingredients) {
-          lineRecipeCost = roundMoney(lineRecipeCost + deductFbStock(txDb, {
+          lineRecipeCost = roundMoney(lineRecipeCost + await (await deductFbStock(txDb, {
             propertyId: pid, itemId: ing.inventory_item_id, quantity: roundMoney(ing.quantity * qty),
             menuItemName: `${mi.name_ar} x${qty}`, preferredWarehouseId: mi.warehouse_id, sourceId: ord.order_number, user: req.user!
-          }));
+          })));
         }
       }
       const computedCost = lineRecipeCost > 0 ? lineRecipeCost : roundMoney(mi.cost_price * qty);
@@ -1283,7 +1288,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       throw new ReservationError('DISCOUNT_NEEDS_MANAGER', 'خصم أكبر من 10% يحتاج مديراً — اطلب من مدير المطعم أو مدير الفندق اعتماده', 403);
     }
     const netSub = Math.max(0, roundMoney(subtotal - disc));
-    const prop = txDb.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+    const prop = await txDb.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
     const taxWanted = applyTax !== undefined ? Boolean(applyTax) : Number(ord.tax_amount || 0) > 0;
     const taxAmount = prop.pos_tax_enabled && taxWanted ? roundMoney((netSub * prop.tax_rate) / 100) : 0;
     const totalAmount = roundMoney(netSub + taxAmount);
@@ -1295,25 +1300,25 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     let debitAccountId: number;
     let editContainer: ContainerRow | null = null;
     let editBoxId: number | null = ord.cash_box_id;
-    if (isCredit) debitAccountId = getAccountIdByRole(txDb, pid, 'CREDIT_AR');
-    else if (staffOnAccount) debitAccountId = getAccountIdByRole(txDb, pid, 'STAFF_AR');
-    else if (ord.order_type === 'ROOM_CHARGE') debitAccountId = getAccountIdByRole(txDb, pid, 'GUEST_AR');
+    if (isCredit) debitAccountId = await getAccountIdByRole(txDb, pid, 'CREDIT_AR');
+    else if (staffOnAccount) debitAccountId = await getAccountIdByRole(txDb, pid, 'STAFF_AR');
+    else if (ord.order_type === 'ROOM_CHARGE') debitAccountId = await getAccountIdByRole(txDb, pid, 'GUEST_AR');
     else {
       // PAID_DIRECT: the cash account of the container the sale landed in.
       const cTx = ord.journal_entry_id
-        ? (txDb.prepare(
+        ? (await txDb.prepare(
             `SELECT container_id, cash_box_id FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
           ).get(pid, ord.journal_entry_id) as { container_id: number; cash_box_id: number } | undefined)
         : undefined;
       if (cTx) {
-        editContainer = txDb.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined ?? null;
+        editContainer = await txDb.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined ?? null;
         editBoxId = cTx.cash_box_id;
-        debitAccountId = editContainer ? editContainer.account_id : getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
+        debitAccountId = editContainer ? editContainer.account_id : await getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
       } else {
         const cb = ord.cash_box_id
-          ? (txDb.prepare('SELECT account_id FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { account_id: number } | undefined)
+          ? (await txDb.prepare('SELECT account_id FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { account_id: number } | undefined)
           : undefined;
-        debitAccountId = cb ? cb.account_id : getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
+        debitAccountId = cb ? cb.account_id : await getAccountIdByRole(txDb, pid, 'CASH_FRONT_DESK');
       }
     }
     const jeLines: JournalLineInput[] = [];
@@ -1324,14 +1329,14 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
         partyId: isCredit ? ord.credit_customer_id : isStaff ? ord.staff_employee_id : ord.guest_id
       });
     }
-    if (netSub > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${ord.order_number}`, costCenterId: getCostCenterIdByCode(txDb, pid, 'CC-FB') });
-    if (taxAmount > 0) jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
+    if (netSub > 0) jeLines.push({ accountId: await getAccountIdByRole(txDb, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${ord.order_number}`, costCenterId: await getCostCenterIdByCode(txDb, pid, 'CC-FB') });
+    if (taxAmount > 0) jeLines.push({ accountId: await getAccountIdByRole(txDb, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
     if (stockedCost > 0) {
-      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${ord.order_number}`, partyType: '', partyId: null, costCenterId: getCostCenterIdByCode(txDb, pid, 'CC-FB') });
-      jeLines.push({ accountId: getAccountIdByRole(txDb, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${ord.order_number}`, partyType: '', partyId: null });
+      jeLines.push({ accountId: await getAccountIdByRole(txDb, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${ord.order_number}`, partyType: '', partyId: null, costCenterId: await getCostCenterIdByCode(txDb, pid, 'CC-FB') });
+      jeLines.push({ accountId: await getAccountIdByRole(txDb, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${ord.order_number}`, partyType: '', partyId: null });
     }
     const je = jeLines.length > 0
-      ? postJournalEntry(txDb, {
+      ? await postJournalEntry(txDb, {
           propertyId: pid, entryDate: formatDateISO(), sourceModule: 'FB_POS', referenceNumber: ord.order_number,
           description: `تعديل طلب مطعم/بوفيه ${ord.order_number}`, createdBy: req.user!.id, lines: jeLines
         })
@@ -1342,42 +1347,42 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     if (ord.payment_status === 'PAID_DIRECT' && totalAmount !== oldTotal) {
       const delta = roundMoney(totalAmount - oldTotal);
       if (editContainer) {
-        applyContainerDelta(txDb, pid, editContainer, delta, {
+        await applyContainerDelta(txDb, pid, editContainer, delta, {
           txType: delta > 0 ? 'DEPOSIT' : 'WITHDRAWAL', boxTxType: delta > 0 ? 'RECEIPT' : 'PAYMENT',
           description: `تعديل طلب ${ord.order_number}: فرق ${delta}`,
           journalEntryId: je ? je.id : null, boxId: editBoxId ?? ord.cash_box_id ?? 1, userId: req.user!.id,
           referenceType: 'POS_ORDER_EDIT', referenceId: String(orderId)
         });
       } else if (ord.cash_box_id) {
-        const cb = txDb.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { current_balance: number; name_ar: string };
+        const cb = await txDb.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { current_balance: number; name_ar: string };
         const newBal = roundMoney(cb.current_balance + delta);
         if (newBal < 0) {
           throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن تعديل الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من فرق التعديل ${-delta}`, 409);
         }
-        txDb.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, ord.cash_box_id);
-        txDb.prepare(
+        await txDb.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, ord.cash_box_id);
+        await txDb.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, ?, ?, ?, ?, 'POS_ORDER_EDIT', ?, ?, ?, ?)`
         ).run(pid, ord.cash_box_id, delta > 0 ? 'RECEIPT' : 'PAYMENT', Math.abs(delta), delta, newBal, String(orderId), `تعديل طلب ${ord.order_number}: فرق ${delta}`, je ? je.id : null, req.user!.id);
       }
     }
     // 7. Replace lines + totals; kitchen ticket goes back to NEW.
-    txDb.prepare('DELETE FROM pos_order_lines WHERE pos_order_id = ?').run(orderId);
+    await txDb.prepare('DELETE FROM pos_order_lines WHERE pos_order_id = ?').run(orderId);
     for (const rl of resolvedLines) {
-      txDb.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
+      await txDb.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
         orderId, rl.menuItemId, rl.qty, rl.unitPrice, rl.unitCost, rl.lineTotal
       );
     }
-    txDb.prepare(
+    await txDb.prepare(
       `UPDATE pos_orders SET subtotal = ?, discount_amount = ?, discount_reason = ?, tax_amount = ?, total_amount = ?, total_cost = ?, journal_entry_id = ?, kot_status = 'NEW' WHERE id = ?`
     ).run(subtotal, disc, discReason, taxAmount, totalAmount, totalCost, je ? je.id : null, orderId);
     // 8. Folio charge replaced (booking currency, converted — never 1:1).
     if (ord.order_type === 'ROOM_CHARGE' && ord.booking_id) {
-      const bk = txDb.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(ord.booking_id, pid) as { currency: string } | undefined;
-      const folioUnit = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), netSub);
-      const folioTax = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), taxAmount);
-      const folioTotal = folioAmountInBookingCurrency(txDb, pid, bk?.currency || getBaseCurrency(txDb, pid), totalAmount);
-      txDb.prepare(
+      const bk = await txDb.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(ord.booking_id, pid) as { currency: string } | undefined;
+      const folioUnit = await (await folioAmountInBookingCurrency(txDb, pid, bk?.currency || await getBaseCurrency(txDb, pid), netSub));
+      const folioTax = await (await folioAmountInBookingCurrency(txDb, pid, bk?.currency || await getBaseCurrency(txDb, pid), taxAmount));
+      const folioTotal = await (await folioAmountInBookingCurrency(txDb, pid, bk?.currency || await getBaseCurrency(txDb, pid), totalAmount));
+      await txDb.prepare(
         `INSERT INTO folio_charges (
           property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
           description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -1387,12 +1392,12 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
         `مطعم وبوفيه (${ord.order_number})`, folioUnit, folioTax, folioTotal, formatDateISO(), je ? je.id : null, req.user!.id
       );
     }
-    logFbOperation(txDb, {
+    await logFbOperation(txDb, {
       propertyId: pid, type: 'ORDER', reference: ord.order_number, amount: totalAmount,
       descriptionAr: `تعديل طلب بوفيه ${ord.order_number}: الإجمالي من ${oldTotal} إلى ${totalAmount} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — بواسطة ${req.user!.fullName}`,
       userId: req.user!.id
     });
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(txDb, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username, action: 'FB_ORDER_EDITED',
       entityType: 'BOOKING', entityId: ord.booking_id ?? orderId, entityLabel: ord.order_number,
       messageAr: `تم تعديل طلب البوفيه ${ord.order_number}: الإجمالي من ${oldTotal} إلى ${totalAmount}`,
@@ -1401,7 +1406,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     broadcastEvent(pid, 'FB_ORDER_EDITED', { orderId, orderNumber: ord.order_number, totalAmount });
     return { body: { ok: true, orderId, orderNumber: ord.order_number, oldTotal, totalAmount, subtotal, discountAmount: disc, taxAmount, totalCost, lossWarning } };
   });
-  return out;
+  return;
 });
 
 // ===== KITCHEN ORDER TICKET (KOT) STATUS (P1-2, Track 2) =====
@@ -1409,7 +1414,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
 // The ticket itself is printed from the cashier (PrintModal) with
 // items + room/guest + time + order number; this endpoint only moves
 // its state so the cashier sees what the kitchen already served.
-opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
@@ -1418,7 +1423,7 @@ opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate
     res.status(400).json({ error: 'INVALID_KOT_STATUS', message: 'حالة تذكرة المطبخ غير صحيحة' });
     return;
   }
-  const order = db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
+  const order = await db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
     | { id: number; order_number: string; payment_status: string }
     | undefined;
   if (!order) {
@@ -1429,8 +1434,8 @@ opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate
     res.status(409).json({ error: 'ORDER_VOIDED', message: 'هذا الطلب ملغى' });
     return;
   }
-  db.prepare(`UPDATE pos_orders SET kot_status = ? WHERE id = ?`).run(String(status), orderId);
-  logFbOperation(db, {
+  await db.prepare(`UPDATE pos_orders SET kot_status = ? WHERE id = ?`).run(String(status), orderId);
+  await logFbOperation(db, {
     propertyId: pid, type: 'ORDER', reference: order.order_number, amount: 0,
     descriptionAr: `تذكرة مطبخ ${order.order_number}: الحالة ${status} — بواسطة ${req.user!.fullName}`,
     userId: req.user!.id
@@ -1440,11 +1445,11 @@ opsRouter.patch('/fb/orders/:id/kot', requireAuth, requirePermission('fb.operate
 });
 
 // ===== ONE ORDER WITH LINES + PAYMENTS (reprint / edit prefill) =====
-opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
-  const order = db.prepare(
+  const order = await db.prepare(
     `SELECT po.*, bk.booking_number, g.full_name_ar AS guest_name_ar, e.full_name AS staff_name, cc.name_ar AS credit_name
      FROM pos_orders po
      LEFT JOIN bookings bk ON bk.id = po.booking_id
@@ -1457,23 +1462,23 @@ opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req:
     res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'الطلب غير موجود' });
     return;
   }
-  const lines = db.prepare(
+  const lines = await db.prepare(
     `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
      JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
   ).all(orderId);
-  const folioPayments = db.prepare(
+  const folioPayments = await db.prepare(
     `SELECT payment_number, amount, status, direction, payment_method, receipt_number, created_at FROM payments
      WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
   ).all(orderId, pid);
-  const creditPayments = db.prepare(
+  const creditPayments = await db.prepare(
     `SELECT id, amount, payment_method, created_at FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
   ).all(orderId, pid);
-  const staffPayments = db.prepare(
+  const staffPayments = await db.prepare(
     `SELECT id, amount, payment_method, created_at FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ? ORDER BY id ASC`
   ).all(orderId, pid);
   // Guest credit (migration 041): spends on this order, so the receipt
   // reprint counts what the guest paid from his credit too.
-  const guestCreditSpends = db.prepare(
+  const guestCreditSpends = await db.prepare(
     `SELECT id, amount, status, created_at FROM guest_credit_transactions
      WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' ORDER BY id ASC`
   ).all(orderId, pid);
@@ -1488,8 +1493,8 @@ opsRouter.get('/fb/orders/:id', requireAuth, requirePermission('fb.view'), (req:
 // from the purchase, so the sale shows cost 170 / sale 220 / profit
 // 50. The sale itself posts NO second COGS (see POST /fb/orders:
 // NON_STOCK cost is already expensed here).
-opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { menuItemId, description, supplierName, quantity, unitCost, cashBoxId, containerId } = req.body || {};
     const qty = Number(quantity || 1);
@@ -1499,29 +1504,29 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
     // Buffet flow: the cashier pays from the BUFFET box's portion of
     // the picked container (migration 023) — the box is derived from
     // the source (buffet), never from the container's primary box.
-    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
+    const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
+    const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
-    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
-    else assertCashBoxBaseCurrency(db, pid, cb);
-    const liveBalance = container ? containerLiveBalance(db, pid, container) : cb.current_balance;
+    if (container) await assertContainerCurrency(db, pid, container, await getBaseCurrency(db, pid));
+    else await assertCashBoxBaseCurrency(db, pid, cb);
+    const liveBalance = container ? await containerLiveBalance(db, pid, container) : cb.current_balance;
     if (liveBalance < total) {
       throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${cashName} غير كافٍ (${liveBalance})`, 409);
     }
     let itemName = '';
     if (menuItemId) {
-      const mi = db.prepare('SELECT name_ar FROM menu_items WHERE id = ? AND property_id = ?').get(Number(menuItemId), pid) as
+      const mi = await db.prepare('SELECT name_ar FROM menu_items WHERE id = ? AND property_id = ?').get(Number(menuItemId), pid) as
         | { name_ar: string }
         | undefined;
       if (!mi) throw new Error('Menu item not found');
       itemName = mi.name_ar;
-      db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'NON_STOCK' WHERE id = ?").run(unit, Number(menuItemId));
+      await db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'NON_STOCK' WHERE id = ?").run(unit, Number(menuItemId));
     }
-    const ref = nextSequenceNumber(db, 'fb_operations_log', 'reference_number', 'EXTPUR', pid);
-    const je = postJournalEntry(db, {
+    const ref = await nextSequenceNumber(db, 'fb_operations_log', 'reference_number', 'EXTPUR', pid);
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_PURCHASE',
@@ -1529,13 +1534,13 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       description: `شراء خارجي بوفيه: ${description || itemName || ''} (${qty} × ${unit})${supplierName ? ` — ${supplierName}` : ''}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: total, credit: 0, description: `شراء خارجي: ${description || itemName}`, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') },
+        { accountId: await getAccountIdByRole(db, pid, 'COGS_FB'), debit: total, credit: 0, description: `شراء خارجي: ${description || itemName}`, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-FB') },
         { accountId: target.cashAccountId, debit: 0, credit: total, description: `دفع من ${cashName}` }
       ]
     });
     let newBal: number;
     if (container) {
-      newBal = applyContainerDelta(db, pid, container, -total, {
+      newBal = await applyContainerDelta(db, pid, container, -total, {
         txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
         description: `شراء خارجي بوفيه: ${description || itemName}`,
         journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
@@ -1543,13 +1548,13 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       });
     } else {
       newBal = roundMoney(cb.current_balance - total);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'FB_EXTERNAL_PURCHASE', ?, ?, ?, ?)`
       ).run(pid, cb.id, total, -total, newBal, ref, `شراء خارجي بوفيه: ${description || itemName}`, je.id, req.user!.id);
     }
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'EXPENSE',
       reference: ref,
@@ -1557,7 +1562,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       descriptionAr: `شراء خارجي بوفيه: ${description || itemName} — ${qty} × ${unit} = ${total} — دُفع من ${cashName}${supplierName ? ` للمورد ${supplierName}` : ''}`,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1570,7 +1575,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
     });
     return { body: { ok: true, reference: ref, total, newBalance: newBal, journalEntryId: je.id } };
   });
-  return out;
+  return;
 });
 
 // ===== PAY ONE BUFFET ORDER (migration 017) =====
@@ -1590,7 +1595,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
-  const order = db.prepare(
+  const order = await db.prepare(
     `SELECT po.*, bk.booking_number, bk.currency AS booking_currency FROM pos_orders po
      JOIN bookings bk ON bk.id = po.booking_id
      WHERE po.id = ? AND po.property_id = ?`
@@ -1611,11 +1616,11 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   }
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
   if (!(amt > 0)) throw new Error('Amount must be positive');
-  const paidRow = db.prepare(
+  const paidRow = await db.prepare(
     `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
   ).get(orderId, pid) as { t: number };
-  const pendingRow = db.prepare(
+  const pendingRow = await db.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'PENDING_APPROVAL' AND direction = 'INBOUND'`
   ).get(orderId, pid) as { t: number };
@@ -1623,7 +1628,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   // order reduce its remaining exactly like payments — a pending spend
   // already reserved the credit, so the same order can never be paid
   // twice (once from credit, once in cash).
-  const creditSpendRow = db.prepare(
+  const creditSpendRow = await db.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
      WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' AND status IN ('PENDING_APPROVAL', 'APPROVED')`
   ).get(orderId, pid) as { t: number };
@@ -1635,7 +1640,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       409
     );
   }
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   // ===== Pay from the guest's credit (migration 041) =====
   // No cash moves: the spend is recorded (reservation holds at once)
   // and the manager's approval posts the internal journal Dr 2304 /
@@ -1645,8 +1650,8 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     if (!order.guest_id) {
       throw new ReservationError('GUEST_CREDIT_NO_GUEST', 'هذا الطلب بلا ضيف — لا يوجد رصيد يُصرف منه', 409);
     }
-    const out = runIdempotent(req, res, (txDb) => {
-      const tx = createSpendTx(txDb, {
+    await runIdempotent(req, res, async (txDb: Db) => {
+      const tx = await createSpendTx(txDb, {
         propertyId: pid,
         user: req.user!,
         guestId: order.guest_id!,
@@ -1658,7 +1663,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         serviceReference: order.order_number,
         notes: `دفع طلب بوفيه ${order.order_number} من رصيد العميل — حجز ${order.booking_number}`
       });
-      const approval = createApprovalRequest(txDb, {
+      const approval = await createApprovalRequest(txDb, {
         propertyId: pid,
         operationType: 'GUEST_CREDIT_SPEND',
         entityType: 'GUEST_CREDIT',
@@ -1671,9 +1676,9 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         payload: { transactionId: tx.id, serviceType: 'FB', serviceOrderId: orderId },
         requestedBy: req.user!.id
       });
-      txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
-      const bal = getGuestCreditBalance(txDb, pid, order.guest_id!);
-      writeArabicAuditLog(txDb, {
+      await txDb.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      const bal = await getGuestCreditBalance(txDb, pid, order.guest_id!);
+      await writeArabicAuditLog(txDb, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -1684,7 +1689,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         messageAr: `تم تسجيل دفع ${amt} ${base} من رصيد العميل لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}، رصيد الضيف المتاح ${bal.available} ${base}`,
         after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), creditAvailableAfter: bal.available, pendingApproval: true }
       });
-      logFbOperation(txDb, {
+      await logFbOperation(txDb, {
         propertyId: pid,
         type: 'ORDER',
         reference: order.order_number,
@@ -1708,14 +1713,14 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         }
       };
     });
-    return out;
+    return;
   }
   // Buffet flow (migration 023): the payment is recorded against the
   // FB box — createPaymentRecord stores that box on the payment row,
   // and approval settlement moves the FB portion of the container.
   // The client-sent cashBoxId (if any) is ignored: the box comes from
   // the source, never from the payment window.
-  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+  const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
   // FX is resolved BEFORE the idempotent transaction: the live fetch is
   // async and runIdempotent's callback is synchronous (same pattern as
   // POST /payments in financeRoutes).
@@ -1725,8 +1730,8 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     amount: amt,
     bookingId: order.booking_id
   });
-  const out = runIdempotent(req, res, (txDb) => {
-    const pay = createPaymentRecord(txDb, {
+  await runIdempotent(req, res, async (txDb: Db) => {
+    const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
       user: req.user!,
       body: {
@@ -1741,7 +1746,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       },
       fx
     });
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(txDb, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1752,7 +1757,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       messageAr: `تم تسجيل دفع ${amt} ${base} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}`,
       after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), pendingApproval: true }
     });
-    logFbOperation(txDb, {
+    await logFbOperation(txDb, {
       propertyId: pid,
       type: 'ORDER',
       reference: order.order_number,
@@ -1773,7 +1778,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       }
     };
   });
-  return out;
+  return;
 });
 
 // ===== PARTIAL REFUND OF A BUFFET ORDER (P2-10) =====
@@ -1794,7 +1799,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
-  const order = db.prepare(
+  const order = await db.prepare(
     `SELECT po.*, bk.booking_number, bk.currency AS booking_currency FROM pos_orders po
      LEFT JOIN bookings bk ON bk.id = po.booking_id
      WHERE po.id = ? AND po.property_id = ?`
@@ -1821,7 +1826,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   if (!reason) {
     throw new ReservationError('REFUND_REASON_REQUIRED', 'الاسترداد يحتاج سبباً — اكتب سبب الاسترداد قبل الحفظ', 400);
   }
-  const sums = db.prepare(
+  const sums = await db.prepare(
     `SELECT
        COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS approved_in,
        COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS approved_ref,
@@ -1839,16 +1844,16 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       409
     );
   }
-  const base = getBaseCurrency(db, pid);
-  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+  const base = await getBaseCurrency(db, pid);
+  const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
   const fx = await resolvePaymentFx(db, pid, req.user!, {
     currency: base,
     originalAmount: amt,
     amount: amt,
     bookingId: order.booking_id || undefined
   });
-  const out = runIdempotent(req, res, (txDb) => {
-    const pay = createPaymentRecord(txDb, {
+  await runIdempotent(req, res, async (txDb: Db) => {
+    const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
       user: req.user!,
       body: {
@@ -1864,7 +1869,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       },
       fx
     });
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(txDb, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1875,7 +1880,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       messageAr: `تم تسجيل استرداد جزئي ${amt} ${base} لطلب البوفيه ${order.order_number} — السبب: ${reason} — بانتظار اعتماد المدير، القابل للاسترداد بعد هذا الطلب ${roundMoney(refundable - amt)}`,
       after: { orderId, orderNumber: order.order_number, amount: amt, reason, refundableAfter: roundMoney(refundable - amt), pendingApproval: true }
     });
-    logFbOperation(txDb, {
+    await logFbOperation(txDb, {
       propertyId: pid,
       type: 'ORDER',
       reference: order.order_number,
@@ -1896,7 +1901,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       }
     };
   });
-  return out;
+  return;
 });
 
 // ===== PAY A WHOLE BUFFET CARD (Sof-style "pay the card") =====
@@ -1913,7 +1918,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.bookingId);
-  const booking = db.prepare(
+  const booking = await db.prepare(
     `SELECT bk.id, bk.booking_number, bk.currency AS booking_currency, g.full_name_ar AS guest_name_ar
      FROM bookings bk JOIN guests g ON g.id = bk.primary_guest_id
      WHERE bk.id = ? AND bk.property_id = ?`
@@ -1923,7 +1928,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
   if (!booking) {
     return res.status(404).json({ error: { code: 'BOOKING_NOT_FOUND', message: 'الحجز غير موجود' } });
   }
-  const openOrders = db.prepare(
+  const openOrders = await db.prepare(
     `SELECT po.*,
        COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
          AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0) AS paid_amount,
@@ -1931,7 +1936,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
          AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
      FROM pos_orders po
      WHERE po.booking_id = ? AND po.property_id = ? AND po.order_type = 'ROOM_CHARGE'
-       AND po.payment_status != 'VOIDED' AND po.is_archived = 0
+       AND po.payment_status != 'VOIDED' AND po.is_archived = false
      ORDER BY po.id ASC`
   ).all(pid, pid, bookingId, pid) as Array<{
     id: number; order_number: string; total_amount: number; paid_amount: number; pending_amount: number;
@@ -1989,11 +1994,11 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       );
     }
   }
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   // Buffet flow (migration 023): every allocation is recorded against
   // the FB box (see the per-order pay endpoint) — the client-sent
   // cashBoxId, if any, is ignored.
-  const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
+  const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
   // FX is resolved BEFORE the idempotent transaction (same pattern as
   // the per-order pay endpoint).
   const fx = await resolvePaymentFx(db, pid, req.user!, {
@@ -2002,7 +2007,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     amount: amt,
     bookingId
   });
-  const out = runIdempotent(req, res, (txDb) => {
+  await runIdempotent(req, res, async (txDb: Db) => {
     let left = amt;
     const allocations: Array<{ orderId: number; orderNumber: string; amount: number }> = [];
     // P2-1: a chosen allocation is honoured in the cashier's order;
@@ -2014,7 +2019,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       if (left <= 0) break;
       const alloc = roundMoney(Math.min(o.remaining, left));
       if (alloc <= 0) continue;
-      createPaymentRecord(txDb, {
+      await createPaymentRecord(txDb, {
         propertyId: pid,
         user: req.user!,
         body: {
@@ -2040,7 +2045,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       allocations.push({ orderId: o.id, orderNumber: o.order_number, amount: alloc });
       left = roundMoney(left - alloc);
     }
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(txDb, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2051,7 +2056,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       messageAr: `تم تسجيل دفع ${amt} ${base} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')}) — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
       after: { bookingId, bookingNumber: booking.booking_number, amount: amt, allocations, remainingAfter: roundMoney(cardRemaining - amt), pendingApproval: true }
     });
-    logFbOperation(txDb, {
+    await logFbOperation(txDb, {
       propertyId: pid,
       type: 'ORDER',
       reference: booking.booking_number,
@@ -2072,7 +2077,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       }
     };
   });
-  return out;
+  return;
 });
 
 // ===== VOID A BUFFET ORDER (manager control) =====
@@ -2081,8 +2086,8 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
 // (recipe ingredients / stock item, into the item's default warehouse),
 // marks the order VOIDED and archives it. Nothing is deleted — the
 // voided order stays in the archive with its reason.
-opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const orderId = Number(req.params.id);
     const { reason } = req.body || {};
@@ -2094,7 +2099,7 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     if (!why) {
       throw new ReservationError('VOID_REASON_REQUIRED', 'إلغاء الطلب يحتاج سبباً — اكتب سبب الإلغاء', 400);
     }
-    const order = db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
+    const order = await db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
       | { id: number; order_number: string; payment_status: string; journal_entry_id: number | null; booking_id: number | null; total_amount: number; customer_name: string }
       | undefined;
     if (!order) throw new Error('Order not found');
@@ -2116,7 +2121,7 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     // - Staff / credit per-order payments (pos_order_id, migration
     //   031) are checked the same way — they settle immediately, so
     //   any linked row blocks the void.
-    const linkedPayments = db
+    const linkedPayments = await db
       .prepare(
         `SELECT id, payment_number, amount, status, approval_request_id FROM payments
          WHERE pos_order_id = ? AND property_id = ? AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')`
@@ -2131,10 +2136,10 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
         409
       );
     }
-    const linkedStaffPaid = db
+    const linkedStaffPaid = await db
       .prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`)
       .get(orderId, pid) as { t: number };
-    const linkedCreditPaid = db
+    const linkedCreditPaid = await db
       .prepare(`SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`)
       .get(orderId, pid) as { t: number };
     const linkedDirectPaid = roundMoney(Number(linkedStaffPaid.t || 0) + Number(linkedCreditPaid.t || 0));
@@ -2148,19 +2153,19 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     const pendingLinked = linkedPayments.filter((p) => p.status === 'PENDING_APPROVAL');
     let cancelledPending = 0;
     for (const p of pendingLinked) {
-      db.prepare(`UPDATE payments SET status = 'CANCELLED', rejection_reason = ? WHERE id = ?`).run(
+      await db.prepare(`UPDATE payments SET status = 'CANCELLED', rejection_reason = ? WHERE id = ?`).run(
         `أُلغيت مع إلغاء الطلب ${order.order_number}: ${why}`,
         p.id
       );
       if (p.approval_request_id) {
-        db.prepare(`UPDATE approval_requests SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING_APPROVAL'`).run(p.approval_request_id);
+        await db.prepare(`UPDATE approval_requests SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING_APPROVAL'`).run(p.approval_request_id);
       }
       cancelledPending += 1;
     }
 
     // 1. Reverse the original journal entry (balanced reversal).
     if (order.journal_entry_id) {
-      reverseJournalEntry(db, pid, order.journal_entry_id, req.user!.id, req.user!.username, `إلغاء طلب بوفيه ${order.order_number}: ${why}`);
+      await reverseJournalEntry(db, pid, order.journal_entry_id, req.user!.id, req.user!.username, `إلغاء طلب بوفيه ${order.order_number}: ${why}`);
     }
     // 2. Put the deducted stock back (same quantities that were taken).
     // The original deductions carry this order's number as their
@@ -2169,7 +2174,7 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     // into the item's default warehouse and the fridge/store split
     // drifted after every void. Orders created before this fix have
     // no traced movements, so they fall back to the default warehouse.
-    const traced = db
+    const traced = await db
       .prepare(
         `SELECT warehouse_id, item_id, COALESCE(SUM(quantity), 0) AS qty FROM stock_movements
          WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ? AND movement_type = 'POS_DEDUCTION'
@@ -2178,7 +2183,7 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       .all(pid, order.order_number) as Array<{ warehouse_id: number; item_id: number; qty: number }>;
     if (traced.length > 0) {
       for (const t of traced) {
-        recordStockMovement(db, {
+        await recordStockMovement(db, {
           propertyId: pid,
           warehouseId: t.warehouse_id,
           itemId: t.item_id,
@@ -2192,18 +2197,18 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
         });
       }
     } else {
-      const lines = db.prepare('SELECT * FROM pos_order_lines WHERE pos_order_id = ?').all(orderId) as Array<{
+      const lines = await db.prepare('SELECT * FROM pos_order_lines WHERE pos_order_id = ?').all(orderId) as Array<{
         menu_item_id: number;
         quantity: number;
       }>;
       for (const l of lines) {
-        const mi = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(l.menu_item_id) as
+        const mi = await db.prepare('SELECT * FROM menu_items WHERE id = ?').get(l.menu_item_id) as
           | { name_ar: string; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
           | undefined;
         if (!mi) continue;
-        const whId = mi.warehouse_id || (db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined)?.id || 1;
+        const whId = mi.warehouse_id || (await db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined)?.id || 1;
         if (mi.item_type === 'STOCK' && mi.inventory_item_id) {
-          recordStockMovement(db, {
+          await recordStockMovement(db, {
             propertyId: pid,
             warehouseId: whId,
             itemId: mi.inventory_item_id,
@@ -2216,12 +2221,12 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
             postAccounting: false
           });
         } else if (mi.item_type !== 'NON_STOCK') {
-          const ings = db.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(l.menu_item_id) as Array<{
+          const ings = await db.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(l.menu_item_id) as Array<{
             inventory_item_id: number;
             quantity: number;
           }>;
           for (const ing of ings) {
-            recordStockMovement(db, {
+            await recordStockMovement(db, {
               propertyId: pid,
               warehouseId: whId,
               itemId: ing.inventory_item_id,
@@ -2252,19 +2257,19 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       // (the same JE the void reverses above), and that row carries
       // the portion box it landed in.
       const cTx = order.journal_entry_id
-        ? (db
+        ? (await db
             .prepare(
               `SELECT container_id, cash_box_id FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
             )
             .get(pid, order.journal_entry_id) as { container_id: number; cash_box_id: number } | undefined)
         : undefined;
       if (cTx) {
-        const voidContainer = db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined;
+        const voidContainer = await db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined;
         if (voidContainer) {
           // applyContainerDelta refuses (INSUFFICIENT_CASH 409) when
           // the portion holds less than the order — same guard as the
           // old box-balance check, now against the right drawer.
-          applyContainerDelta(db, pid, voidContainer, -order.total_amount, {
+          await applyContainerDelta(db, pid, voidContainer, -order.total_amount, {
             txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
             description: `إلغاء طلب ${order.order_number}: ${why}`,
             boxId: cTx.cash_box_id, userId: req.user!.id,
@@ -2274,33 +2279,33 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       } else {
         // Orders sold before container portions existed: fall back to
         // the legacy box-only reversal.
-        const cbTx = db
+        const cbTx = await db
           .prepare(
             `SELECT cash_box_id FROM cash_box_transactions WHERE property_id = ? AND reference_type = 'POS_ORDER' AND reference_id = ? ORDER BY id DESC LIMIT 1`
           )
           .get(pid, String(orderId)) as { cash_box_id: number } | undefined;
         if (cbTx) {
-          const cb = db.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(cbTx.cash_box_id) as { current_balance: number; name_ar: string };
+          const cb = await db.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(cbTx.cash_box_id) as { current_balance: number; name_ar: string };
           const newBal = roundMoney(cb.current_balance - order.total_amount);
           if (newBal < 0) {
             throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن إلغاء الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من قيمة الطلب ${order.total_amount}`, 409);
           }
-          db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cbTx.cash_box_id);
-          db.prepare(
+          await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cbTx.cash_box_id);
+          await db.prepare(
             `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, created_by)
              VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'POS_VOID', ?, ?, ?)`
           ).run(pid, cbTx.cash_box_id, order.total_amount, -order.total_amount, newBal, String(orderId), `إلغاء طلب ${order.order_number}: ${why}`, req.user!.id);
         }
       }
     }
-    db.prepare(
-      `UPDATE pos_orders SET payment_status = 'VOIDED', is_archived = 1, archived_at = datetime('now'), void_reason = ?, voided_by = ? WHERE id = ?`
-    ).run(why, req.user!.id, orderId);
+    await db.prepare(
+      `UPDATE pos_orders SET payment_status = 'VOIDED', is_archived = true, archived_at = ?, void_reason = ?, voided_by = ? WHERE id = ?`
+    ).run(new Date().toISOString(), why, req.user!.id, orderId);
     if (order.booking_id) {
-      db.prepare(
+      await db.prepare(
         `DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'FB_POS' AND source_id = ?`
       ).run(pid, String(orderId));
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -2311,7 +2316,7 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
         after: { orderNumber: order.order_number, reason: why }
       });
     }
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'ORDER',
       reference: order.order_number,
@@ -2321,14 +2326,14 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     });
     return { body: { ok: true, orderNumber: order.order_number, cancelledPendingPayments: cancelledPending } };
   });
-  return out;
+  return;
 });
 
-opsRouter.post('/fb/waste', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/waste', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { warehouseId, itemId, quantity, notes } = req.body || {};
-  const mov = withTransaction(db, () =>
-    recordStockMovement(db, {
+  const mov = await withTransaction(async () =>
+    await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(warehouseId),
       itemId: Number(itemId),
@@ -2340,8 +2345,8 @@ opsRouter.post('/fb/waste', requireAuth, requirePermission('fb.operate'), (req: 
       postAccounting: true
     })
   );
-  const item = db.prepare('SELECT name_ar FROM inventory_items WHERE id = ?').get(Number(itemId)) as { name_ar: string } | undefined;
-  logFbOperation(db, {
+  const item = await db.prepare('SELECT name_ar FROM inventory_items WHERE id = ?').get(Number(itemId)) as { name_ar: string } | undefined;
+  await logFbOperation(db, {
     propertyId: req.user!.propertyId,
     type: 'WASTE',
     reference: mov.movementNumber,
@@ -2358,31 +2363,46 @@ opsRouter.post('/fb/waste', requireAuth, requirePermission('fb.operate'), (req: 
 // collected (cash) or deducted (payroll) at month end. Staff orders are
 // ALWAYS separate from guest orders — buyer_type = 'STAFF' — so a staff
 // balance can never be mixed into a guest folio or hotel collections.
-opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const employees = db
+  const employees = await db
     .prepare('SELECT id, employee_code, full_name, department, job_title, is_active FROM employees WHERE property_id = ? ORDER BY full_name')
     .all(pid) as Array<{ id: number; employee_code: string; full_name: string; department: string; job_title: string; is_active: number }>;
-  const accounts = employees.map((e) => {
-    const bal = staffBalance(db, pid, e.id);
-    const orders = db
+  const accounts = await Promise.all(employees.map(async (e) => {
+    const bal = await staffBalance(db, pid, e.id);
+    const orders = await db
       .prepare(
-        `SELECT po.*, GROUP_CONCAT(mi.name_ar || ' × ' || pol.quantity, '، ') AS items_summary
-         FROM pos_orders po
-         LEFT JOIN pos_order_lines pol ON pol.pos_order_id = po.id
-         LEFT JOIN menu_items mi ON mi.id = pol.menu_item_id
+        `SELECT po.* FROM pos_orders po
          WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.staff_employee_id = ? AND po.payment_status != 'VOIDED'
-         GROUP BY po.id ORDER BY po.id DESC LIMIT 20`
+         ORDER BY po.id DESC LIMIT 20`
       )
-      .all(pid, e.id);
-    const payments = db
+      .all(pid, e.id) as Array<Record<string, unknown> & { id: number }>;
+    // GROUP_CONCAT is SQLite-only: build each order's item summary in JS
+    // (NULL when the order has no lines, as GROUP_CONCAT would return).
+    const orderIds = orders.map((o) => o.id);
+    const orderLines = orderIds.length > 0 ? await db
+      .prepare(
+        `SELECT pol.pos_order_id, mi.name_ar, pol.quantity FROM pos_order_lines pol
+         JOIN menu_items mi ON mi.id = pol.menu_item_id
+         WHERE pol.pos_order_id IN (${orderIds.map(() => '?').join(',')})
+         ORDER BY pol.pos_order_id DESC, pol.id`
+      )
+      .all(...orderIds) as Array<{ pos_order_id: number; name_ar: string; quantity: number }>
+      : [];
+    const linesByOrder = new Map<number, string>();
+    for (const l of orderLines) {
+      const piece = `${l.name_ar} × ${l.quantity}`;
+      linesByOrder.set(l.pos_order_id, linesByOrder.has(l.pos_order_id) ? `${linesByOrder.get(l.pos_order_id)}، ${piece}` : piece);
+    }
+    for (const o of orders) o.items_summary = linesByOrder.get(o.id) ?? null;
+    const payments = await db
       .prepare(
         `SELECT * FROM staff_buffet_payments WHERE property_id = ? AND employee_id = ? ORDER BY id DESC LIMIT 20`
       )
       .all(pid, e.id);
     return { ...e, ...bal, orders, payments };
-  });
+  }));
   res.json({ accounts });
 });
 
@@ -2390,8 +2410,8 @@ opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), (req: Auth
 // Balanced journal: debit the cash box, credit Staff AR (STAFF_AR).
 // If the payment clears the whole remaining balance, the employee's
 // open on-account orders flip to SETTLED.
-opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const employeeId = Number(req.params.employeeId);
     const { amount, cashBoxId, containerId, notes, paymentMethod, orderId } = req.body || {};
@@ -2400,19 +2420,19 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     // InstaPay container). Stored on the payment row; the journal posts
     // immediately, like every direct buffet collection.
     const method = ['CASH', 'CARD', 'WALLET'].includes(String(paymentMethod || '')) ? String(paymentMethod) : 'CASH';
-    const emp = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(employeeId, pid) as
+    const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(employeeId, pid) as
       | { id: number; full_name: string }
       | undefined;
     if (!emp) throw new Error('Employee not found');
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0) throw new Error('Amount must be positive');
-    const bal = staffBalance(db, pid, employeeId);
+    const bal = await (await staffBalance(db, pid, employeeId));
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
     // P1-3 (Track 2): pay ONE staff order, linked via pos_order_id.
     const payOrderId = orderId ? Number(orderId) : null;
     let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; is_archived: number } | undefined;
     if (payOrderId) {
-      payOrder = db.prepare(
+      payOrder = await db.prepare(
         `SELECT id, order_number, total_amount, payment_status, staff_pay_status, is_archived FROM pos_orders
          WHERE id = ? AND property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ?`
       ).get(payOrderId, pid, employeeId) as typeof payOrder;
@@ -2423,7 +2443,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       if (payOrder.staff_pay_status !== 'ON_ACCOUNT' || payOrder.is_archived) {
         throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (مُسدد) ولا يمكن الدفع عليه', 409);
       }
-      const linkedPaid = db.prepare(
+      const linkedPaid = await db.prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
@@ -2438,16 +2458,16 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
 
     // Buffet flow: the collection lands in the FB box's portion of
     // the picked container (migration 023).
-    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
-    const target = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
+    const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
+    const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!target) throw new Error('Valid containerId required');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
-    if (container) assertContainerCurrency(db, pid, container, getBaseCurrency(db, pid));
-    else assertCashBoxBaseCurrency(db, pid, cb);
+    if (container) await assertContainerCurrency(db, pid, container, await getBaseCurrency(db, pid));
+    else await assertCashBoxBaseCurrency(db, pid, cb);
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_STAFF',
@@ -2456,11 +2476,11 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       createdBy: req.user!.id,
       lines: [
         { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId },
-        { accountId: getAccountIdByRole(db, pid, 'STAFF_AR'), debit: 0, credit: amt, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId }
+        { accountId: await getAccountIdByRole(db, pid, 'STAFF_AR'), debit: 0, credit: amt, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId }
       ]
     });
     if (container) {
-      applyContainerDelta(db, pid, container, amt, {
+      await applyContainerDelta(db, pid, container, amt, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
         description: `تحصيل بوفيه موظف ${emp.full_name}`,
         journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
@@ -2468,18 +2488,18 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       });
     } else {
       const newBal = roundMoney(cb.current_balance + amt);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_BUFFET', ?, ?, ?, ?)`
       ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
     }
-    db.prepare(
+    await db.prepare(
       `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
 
-    const after = staffBalance(db, pid, employeeId);
+    const after = await (await staffBalance(db, pid, employeeId));
     // Auto-archive: when the payment clears the whole remaining
     // balance, the employee's open on-account orders flip to SETTLED
     // AND move to the archive — no manual archive step. A distinct
@@ -2487,23 +2507,23 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     // Per-order pay (P1-3): settling one order archives only it.
     let orderSettled = false;
     if (payOrderId && payOrder) {
-      const linkedPaidAfter = db.prepare(
+      const linkedPaidAfter = await db.prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       if (roundMoney(Number(linkedPaidAfter.t || 0)) >= roundMoney(Number(payOrder.total_amount || 0))) {
-        db.prepare(
-          `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now') WHERE id = ?`
-        ).run(payOrderId);
+        await db.prepare(
+          `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = true, archived_at = ? WHERE id = ?`
+        ).run(new Date().toISOString(), payOrderId);
         orderSettled = true;
       }
     }
     const staffClosed = !payOrderId && after.remaining <= 0;
     if (staffClosed) {
-      db.prepare(
-        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+      await db.prepare(
+        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = true, archived_at = ?
          WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND staff_pay_status = 'ON_ACCOUNT'`
-      ).run(pid, employeeId);
-      writeArabicAuditLog(db, {
+      ).run(new Date().toISOString(), pid, employeeId);
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -2515,7 +2535,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         after: { amount: amt, remaining: after.remaining }
       });
     }
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'STAFF_PAYMENT',
       reference: `EMP-${employeeId}`,
@@ -2525,7 +2545,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         : `تحصيل بوفيه ${amt} من الموظف ${emp.full_name} إلى ${cashName} — المتبقي عليه ${after.remaining}`,
       userId: req.user!.id
     });
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2540,7 +2560,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     });
     return { body: { ok: true, remaining: after.remaining, closed: staffClosed, orderSettled, journalEntryId: je.id } };
   });
-  return out;
+  return;
 });
 
 // Month-end settlement: one action collects/deducts the WHOLE remaining
@@ -2549,8 +2569,8 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
 // CB-FB). PAYROLL = deducted from salary: debit Salaries Payable
 // (SALARY_PAYABLE), credit Staff AR — no cash moves. One balanced
 // journal entry per employee, one settlement row per employee.
-opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { employeeId, mode, cashBoxId, containerId, periodStart, periodEnd } = req.body || {};
     const settleMode = mode === 'PAYROLL' ? 'PAYROLL' : 'CASH';
@@ -2559,13 +2579,13 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
 
     let targets: Array<{ id: number; full_name: string }>;
     if (employeeId) {
-      const emp = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(Number(employeeId), pid) as
+      const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(Number(employeeId), pid) as
         | { id: number; full_name: string }
         | undefined;
       if (!emp) throw new Error('Employee not found');
       targets = [emp];
     } else {
-      targets = db.prepare('SELECT id, full_name FROM employees WHERE property_id = ? AND is_active = 1 ORDER BY full_name').all(pid) as Array<{
+      targets = await db.prepare('SELECT id, full_name FROM employees WHERE property_id = ? AND is_active = true ORDER BY full_name').all(pid) as Array<{
         id: number;
         full_name: string;
       }>;
@@ -2576,22 +2596,22 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
     // money, so it lands in the FB portion of the container.
     let cashTarget: ResolvedCashTarget | null = null;
     if (settleMode === 'CASH') {
-      const cbId = getBoxIdByDepartment(db, pid, 'FB') ?? (cashBoxId ? Number(cashBoxId) : null);
-      cashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
+      const cbId = await getBoxIdByDepartment(db, pid, 'FB') ?? (cashBoxId ? Number(cashBoxId) : null);
+      cashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
       if (!cashTarget) throw new Error('Valid containerId required for cash settlement');
-      if (cashTarget.container) assertContainerCurrency(db, pid, cashTarget.container, getBaseCurrency(db, pid));
-      else assertCashBoxBaseCurrency(db, pid, cashTarget.box);
+      if (cashTarget.container) await assertContainerCurrency(db, pid, cashTarget.container, await getBaseCurrency(db, pid));
+      else await assertCashBoxBaseCurrency(db, pid, cashTarget.box);
     }
     const cashBox = cashTarget?.box;
     const cashContainer = cashTarget?.container ?? null;
 
     const settled: Array<{ employeeId: number; name: string; amount: number; closed?: boolean }> = [];
     for (const emp of targets) {
-      const bal = staffBalance(db, pid, emp.id);
+      const bal = await (await staffBalance(db, pid, emp.id));
       if (bal.remaining <= 0) continue;
       const amt = bal.remaining;
-      const debitAccountId = settleMode === 'CASH' ? cashTarget!.cashAccountId : getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
-      const je = postJournalEntry(db, {
+      const debitAccountId = settleMode === 'CASH' ? cashTarget!.cashAccountId : await getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
+      const je = await postJournalEntry(db, {
         propertyId: pid,
         entryDate: formatDateISO(),
         sourceModule: 'FB_STAFF',
@@ -2603,12 +2623,12 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
         createdBy: req.user!.id,
         lines: [
           { accountId: debitAccountId, debit: amt, credit: 0, description: `تسوية بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: emp.id },
-          { accountId: getAccountIdByRole(db, pid, 'STAFF_AR'), debit: 0, credit: amt, description: `تسوية بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: emp.id }
+          { accountId: await getAccountIdByRole(db, pid, 'STAFF_AR'), debit: 0, credit: amt, description: `تسوية بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: emp.id }
         ]
       });
       if (settleMode === 'CASH') {
         if (cashContainer) {
-          applyContainerDelta(db, pid, cashContainer, amt, {
+          await applyContainerDelta(db, pid, cashContainer, amt, {
             txType: 'DEPOSIT', boxTxType: 'RECEIPT',
             description: `تسوية بوفيه موظف ${emp.full_name}`,
             journalEntryId: je.id, boxId: cashBox!.id, userId: req.user!.id,
@@ -2616,21 +2636,21 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
           });
         } else {
           const newBal = roundMoney(cashBox!.current_balance + amt);
-          db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBox!.id);
+          await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cashBox!.id);
           cashBox!.current_balance = newBal;
-          db.prepare(
+          await db.prepare(
             `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
              VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_SETTLEMENT', ?, ?, ?, ?)`
           ).run(pid, cashBox!.id, amt, amt, newBal, String(emp.id), `تسوية بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
         }
       }
-      const setRes = db
+      const setRes = await db
         .prepare(
           `INSERT INTO staff_buffet_settlements (property_id, employee_id, period_start, period_end, total_amount, settlement_mode, journal_entry_id, created_by)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(pid, emp.id, start, end, amt, settleMode, je.id, req.user!.id);
-      db.prepare(
+      await db.prepare(
         `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, settlement_id, journal_entry_id, notes, created_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
@@ -2647,11 +2667,11 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
       );
       // Auto-archive: a settled staff account's orders move to the
       // archive with it — no manual archive step.
-      db.prepare(
-        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = 1, archived_at = datetime('now')
+      await db.prepare(
+        `UPDATE pos_orders SET staff_pay_status = 'SETTLED', is_archived = true, archived_at = ?
          WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ? AND staff_pay_status = 'ON_ACCOUNT'`
-      ).run(pid, emp.id);
-      writeArabicAuditLog(db, {
+      ).run(new Date().toISOString(), pid, emp.id);
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -2662,7 +2682,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
         messageAr: `تم إغلاق حساب البوفيه للموظف ${emp.full_name} تلقائياً بعد تسوية نهاية الشهر ونقله إلى الأرشيف`,
         after: { amount: amt, mode: settleMode }
       });
-      logFbOperation(db, {
+      await logFbOperation(db, {
         propertyId: pid,
         type: 'STAFF_SETTLEMENT',
         reference: `STFSET-${emp.id}`,
@@ -2673,7 +2693,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
             : `تسوية نهاية شهر: خصم ${amt} بوفيه من راتب الموظف ${emp.full_name}`,
         userId: req.user!.id
       });
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -2691,7 +2711,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
     }
     return { body: { ok: true, settled, totalSettled: roundMoney(settled.reduce((s, x) => s + x.amount, 0)) } };
   });
-  return out;
+  return;
 });
 
 // ===== BUFFET TREASURY — MONEY KEPT SEPARATE =====
@@ -2705,17 +2725,17 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
 // A settlement moves money from the Buffet Wallet to the Hotel Treasury
 // (balanced journal, both boxes updated, recorded in fb_settlements and
 // in the operations log). It creates no money and destroys none.
-opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const box = (code: string) =>
-    db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code) as
+  const box = async (code: string) =>
+    await db.prepare('SELECT * FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code) as
       | { id: number; code: string; name_ar: string; current_balance: number; currency: string }
       | undefined;
-  const buffetWallet = box('CB-FB');
-  const hotelTreasury = box('CB-MAIN');
+  const buffetWallet = await box('CB-FB');
+  const hotelTreasury = await box('CB-MAIN');
 
-  const staffDue = db
+  const staffDue = await db
     .prepare(
       `SELECT COALESCE(SUM(po.total_amount), 0) - COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE property_id = ?), 0) AS due
        FROM pos_orders po WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.payment_status = 'CHARGED_TO_ROOM'`
@@ -2724,10 +2744,10 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
   // Same cap as the manager view: open buffet orders, but never more
   // than the folio's unpaid balance per booking — a fully-paid folio
   // contributes 0 here without anyone archiving the card.
-  const openRoomBuffet = openRoomBuffetDue(db, pid);
+  const openRoomBuffet = await openRoomBuffetDue(db, pid);
   // Credit customers (migration 013): open cards' remaining — real now,
   // not 0. Buffet-only, shown separately from guest and staff due.
-  const creditDue = creditDueTotal(db, pid);
+  const creditDue = await creditDueTotal(db, pid);
   const buffetDue = roundMoney(Math.max(0, Number(staffDue.due || 0)) + openRoomBuffet.due + creditDue);
 
   // Hotel collections due: every booking's folio balance due, summed.
@@ -2742,16 +2762,19 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
   // it is the hotel's unconfirmed receivable, and the pending total is
   // already reported separately on this page (openRoomBuffetDue's
   // pending is not part of it; see the buffet due split below).
-  const baseCurrency = getBaseCurrency(db, pid);
-  const bookingIds = db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
-  const { total: hotelDue, unconvertedCurrencies: hotelDueFxUnconverted } = sumInBaseCurrency(
+  const baseCurrency = await getBaseCurrency(db, pid);
+  const bookingIds = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
+  const hotelDueItems = await Promise.all(
+    bookingIds.map(async (b) => ({ amount: Math.max(0, (await getBookingFinancialSummary(db, b.id)).balanceDue), currency: String(b.currency || baseCurrency) }))
+  );
+  const { total: hotelDue, unconvertedCurrencies: hotelDueFxUnconverted } = await sumInBaseCurrency(
     db,
     pid,
-    bookingIds.map((b) => ({ amount: Math.max(0, getBookingFinancialSummary(db, b.id).balanceDue), currency: String(b.currency || baseCurrency) }))
+    hotelDueItems
   );
   const fxUnconvertedCurrencies = [...new Set([...openRoomBuffet.fxUnconvertedCurrencies, ...hotelDueFxUnconverted])].sort();
 
-  const settlements = db
+  const settlements = await db
     .prepare(
       `SELECT fs.*, cb1.name_ar AS from_name_ar, cb2.name_ar AS to_name_ar
        FROM fb_settlements fs
@@ -2776,22 +2799,22 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), (req: A
   });
 });
 
-opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { fromBoxId, toBoxId, amount, notes } = req.body || {};
     const fromId =
-      fromBoxId ?? (db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined)?.id;
+      fromBoxId ?? (await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined)?.id;
     const toId =
-      toBoxId ?? (db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-MAIN'").get(pid) as { id: number } | undefined)?.id;
+      toBoxId ?? (await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-MAIN'").get(pid) as { id: number } | undefined)?.id;
     const amt = roundMoney(Number(amount || 0));
     if (amt <= 0 || !fromId || !toId || Number(fromId) === Number(toId)) {
       throw new Error('Valid positive amount and two distinct cash boxes required');
     }
-    const fromBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromId), pid) as
+    const fromBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromId), pid) as
       | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
       | undefined;
-    const toBox = db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toId), pid) as
+    const toBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toId), pid) as
       | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
       | undefined;
     if (!fromBox || !toBox) throw new Error('Cash box not found');
@@ -2805,7 +2828,7 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
     if (fromBox.current_balance < amt) {
       throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${fromBox.name_ar} غير كافٍ (${fromBox.current_balance})`, 409);
     }
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_SETTLEMENT',
@@ -2829,8 +2852,8 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
     // total is unchanged. applyContainerDelta maintains each box's
     // current_balance and writes the TRANSFER_OUT / TRANSFER_IN box
     // transactions, so no direct box update is done here.
-    const fromContainer = getDefaultContainerForBox(db, pid, fromBox.id);
-    const toContainer = getDefaultContainerForBox(db, pid, toBox.id);
+    const fromContainer = await getDefaultContainerForBox(db, pid, fromBox.id);
+    const toContainer = await getDefaultContainerForBox(db, pid, toBox.id);
     if (!fromContainer || !toContainer) {
       throw new ReservationError(
         'CASH_CONTAINER_MISSING',
@@ -2838,7 +2861,7 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
         409
       );
     }
-    const fromPortion = getPortionBalance(db, pid, fromContainer.id, fromBox.id);
+    const fromPortion = await getPortionBalance(db, pid, fromContainer.id, fromBox.id);
     if (fromPortion < amt) {
       throw new ReservationError(
         'INSUFFICIENT_CASH',
@@ -2846,26 +2869,26 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
         409
       );
     }
-    applyContainerDelta(db, pid, fromContainer, -amt, {
+    await applyContainerDelta(db, pid, fromContainer, -amt, {
       txType: 'TRANSFER_OUT', boxTxType: 'TRANSFER_OUT',
       description: `تسوية بوفيه إلى ${toBox.name_ar}`,
       journalEntryId: je.id, boxId: fromBox.id, counterContainerId: toContainer.id, userId: req.user!.id,
       referenceType: 'FB_SETTLEMENT', referenceId: ''
     });
-    applyContainerDelta(db, pid, toContainer, amt, {
+    await applyContainerDelta(db, pid, toContainer, amt, {
       txType: 'TRANSFER_IN', boxTxType: 'TRANSFER_IN',
       description: `تسوية بوفيه من ${fromBox.name_ar}`,
       journalEntryId: je.id, boxId: toBox.id, counterContainerId: fromContainer.id, userId: req.user!.id,
       referenceType: 'FB_SETTLEMENT', referenceId: ''
     });
-    const newFrom = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
-    const newTo = roundMoney((db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
-    const setNum = nextSequenceNumber(db, 'fb_settlements', 'settlement_number', 'FBSET', pid);
-    db.prepare(
+    const newFrom = roundMoney((await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(fromBox.id) as { current_balance: number }).current_balance);
+    const newTo = roundMoney((await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(toBox.id) as { current_balance: number }).current_balance);
+    const setNum = await nextSequenceNumber(db, 'fb_settlements', 'settlement_number', 'FBSET', pid);
+    await db.prepare(
       `INSERT INTO fb_settlements (property_id, settlement_number, from_box_id, to_box_id, amount, journal_entry_id, notes, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(pid, setNum, fromBox.id, toBox.id, amt, je.id, notes || '', req.user!.id);
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'BUFFET_SETTLEMENT',
       reference: setNum,
@@ -2875,13 +2898,13 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), (
     });
     return { body: { ok: true, settlementNumber: setNum, fromBalance: newFrom, toBalance: newTo, journalEntryId: je.id } };
   });
-  return out;
+  return;
 });
 
 // ===== BUFFET OPERATIONS LOG =====
-opsRouter.get('/fb/log', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/log', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT l.*, u.full_name AS employee_name
        FROM fb_operations_log l
@@ -2896,7 +2919,7 @@ opsRouter.get('/fb/log', requireAuth, requirePermission('fb.view'), (req: Authed
 // Today's sales + profit, buffet due split into guests / staff /
 // credit customers, low-stock alerts, a ready purchase list built from
 // low-stock items, best/least sellers, profit per item and today's waste.
-opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   // P1-6 (Track 2): date range, not today-only. ?date= for one day,
@@ -2915,12 +2938,13 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   const periodDays = Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1;
   const prevTo = new Date(new Date(`${from}T00:00:00Z`).getTime() - 86400000).toISOString().slice(0, 10);
   const prevFrom = new Date(new Date(`${from}T00:00:00Z`).getTime() - periodDays * 86400000).toISOString().slice(0, 10);
+  const toExclusive = new Date(new Date(`${to}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
 
-  const todayOrders = db
+  const todayOrders = await db
     .prepare(
-      `SELECT * FROM pos_orders WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? AND payment_status != 'VOIDED'`
+      `SELECT * FROM pos_orders WHERE property_id = ? AND created_at >= ? AND created_at < ? AND payment_status != 'VOIDED'`
     )
-    .all(pid, from, to) as Array<{
+    .all(pid, from, toExclusive) as Array<{
     id: number;
     buyer_type: string;
     order_type: string;
@@ -2931,12 +2955,12 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     total_amount: number;
     total_cost: number;
   }>;
-  const prevOrders = db
+  const prevOrders = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount - tax_amount), 0) AS sales, COALESCE(SUM(total_amount - tax_amount - total_cost), 0) AS profit, COUNT(*) AS n
-       FROM pos_orders WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? AND payment_status != 'VOIDED'`
+       FROM pos_orders WHERE property_id = ? AND created_at >= ? AND created_at < ? AND payment_status != 'VOIDED'`
     )
-    .get(pid, prevFrom, prevTo) as { sales: number; profit: number; n: number };
+    .get(pid, prevFrom, from) as { sales: number; profit: number; n: number };
   // Per-method cash flow for the period (P1-6): recorded buffet
   // collections by method — folio per-order payments + credit
   // collections + staff collections. APPROVED and PENDING both count
@@ -2953,19 +2977,19 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
       else methodFlow.other = roundMoney(methodFlow.other + Number(r.t || 0));
     }
   };
-  addFlow(db.prepare(
+  addFlow(await db.prepare(
     `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM payments
      WHERE property_id = ? AND pos_order_id IS NOT NULL AND direction = 'INBOUND' AND status IN ('APPROVED', 'PENDING_APPROVAL')
-       AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
-  ).all(pid, from, to) as Array<{ m: string; t: number }>);
-  addFlow(db.prepare(
+       AND created_at >= ? AND created_at < ? GROUP BY payment_method`
+  ).all(pid, from, toExclusive) as Array<{ m: string; t: number }>);
+  addFlow(await db.prepare(
     `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments
-     WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
-  ).all(pid, from, to) as Array<{ m: string; t: number }>);
-  addFlow(db.prepare(
+     WHERE property_id = ? AND created_at >= ? AND created_at < ? GROUP BY payment_method`
+  ).all(pid, from, toExclusive) as Array<{ m: string; t: number }>);
+  addFlow(await db.prepare(
     `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments
-     WHERE property_id = ? AND date(created_at) BETWEEN ? AND ? GROUP BY payment_method`
-  ).all(pid, from, to) as Array<{ m: string; t: number }>);
+     WHERE property_id = ? AND created_at >= ? AND created_at < ? GROUP BY payment_method`
+  ).all(pid, from, toExclusive) as Array<{ m: string; t: number }>);
   // Sales and profit are both NET of VAT: total_amount includes tax,
   // and the tax collected is a liability, not revenue. (Profit was
   // already computed net of tax; sales was not, so sales − cost did
@@ -2983,19 +3007,19 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   // staff = on-account remaining; credit = open credit-customer
   // cards' remaining (migration 013 — real now: orders on credit
   // cards minus what those customers already paid).
-  const guestDue = openRoomBuffetDue(db, pid);
-  const staffDueRow = db
+  const guestDue = await openRoomBuffetDue(db, pid);
+  const staffDueRow = await db
     .prepare(
       `SELECT COALESCE(SUM(po.total_amount), 0) - COALESCE((SELECT SUM(amount) FROM staff_buffet_payments WHERE property_id = ?), 0) AS due
        FROM pos_orders po WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.payment_status = 'CHARGED_TO_ROOM'`
     )
     .get(pid, pid) as { due: number };
   const staffDue = roundMoney(Math.max(0, Number(staffDueRow.due || 0)));
-  const creditDue = creditDueTotal(db, pid);
+  const creditDue = await creditDueTotal(db, pid);
 
   // Low stock per item AND per location (an item can be fine in the
   // store but empty in the fridge — the manager sees both).
-  const lowStock = db
+  const lowStock = await db
     .prepare(
       `SELECT sb.warehouse_id, w.name_ar AS warehouse_name_ar, w.code AS warehouse_code,
               ii.id AS item_id, ii.sku, ii.name_ar, ii.uom, ii.reorder_level, ii.avg_cost, ii.pack_size, ii.pack_unit,
@@ -3029,7 +3053,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   // tomorrow's boxes joins the purchase list even if it is above
   // reorder level, and the target rises to cover the forecast.
   const tomorrowDate = new Date(new Date(`${today}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
-  const stayRows = db
+  const stayRows = await db
     .prepare(
       `SELECT COALESCE(SUM(adults + children), 0) AS covers, COUNT(*) AS rooms,
               COALESCE(SUM(CASE WHEN check_in_date = ? THEN 1 ELSE 0 END), 0) AS arrivals
@@ -3038,19 +3062,19 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
     )
     .get(tomorrowDate, pid, tomorrowDate, tomorrowDate) as { covers: number; rooms: number; arrivals: number };
   const covers = Number(stayRows.covers || 0);
-  const topRecipe = db
+  const topRecipe = await db
     .prepare(
       `SELECT mi.id, mi.name_ar FROM menu_items mi
        JOIN pos_order_lines pol ON pol.menu_item_id = mi.id
        JOIN pos_orders po ON po.id = pol.pos_order_id
        WHERE mi.property_id = ? AND mi.item_type = 'RECIPE' AND po.property_id = ?
-         AND date(po.created_at) >= date('now', '-30 days')
+         AND po.created_at >= ?
        GROUP BY mi.id ORDER BY SUM(pol.quantity) DESC LIMIT 1`
     )
-    .get(pid, pid) as { id: number; name_ar: string } | undefined;
+    .get(pid, pid, formatDateISO(new Date(Date.now() - 30 * 86400000))) as { id: number; name_ar: string } | undefined;
   const forecastByItem = new Map<number, number>();
   if (topRecipe && covers > 0) {
-    const comps = db
+    const comps = await db
       .prepare(`SELECT ri.inventory_item_id, ri.quantity FROM recipe_ingredients ri WHERE ri.menu_item_id = ?`)
       .all(topRecipe.id) as Array<{ inventory_item_id: number; quantity: number }>;
     for (const c of comps) {
@@ -3071,9 +3095,9 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   const purchaseRows = new Map(lowStock.map((r) => [r.item_id, r]));
   for (const [itemId, fq] of forecastByItem) {
     if (purchaseRows.has(itemId)) continue;
-    const totalQty = fbStockTotal(db, pid, itemId);
+    const totalQty = await fbStockTotal(db, pid, itemId);
     if (fq <= totalQty) continue;
-    const info = db
+    const info = await db
       .prepare(`SELECT id AS item_id, sku, name_ar, uom, reorder_level, avg_cost, pack_size, pack_unit FROM inventory_items WHERE id = ? AND property_id = ?`)
       .get(itemId, pid) as
       | { item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string }
@@ -3082,8 +3106,8 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
       purchaseRows.set(itemId, { ...info, warehouse_id: 0, warehouse_name_ar: '', warehouse_code: '', quantity: totalQty });
     }
   }
-  const purchaseList = [...purchaseRows.values()].map((r) => {
-    const totalQty = fbStockTotal(db, pid, r.item_id);
+  const purchaseList = await Promise.all([...purchaseRows.values()].map(async (r) => {
+    const totalQty = await fbStockTotal(db, pid, r.item_id);
     const forecastQty = forecastByItem.get(r.item_id) || 0;
     const target = Math.max(r.reorder_level * 2, forecastQty > 0 ? Math.ceil(forecastQty) : 0);
     const toBuy = Math.max(0, roundMoney(target - totalQty));
@@ -3099,10 +3123,10 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
       // to-buy quantity: buying 2 packs of 24 costs 48 × avg_cost.
       est_cost: roundMoney((packs > 0 ? packs * r.pack_size : toBuy) * Number(r.avg_cost || 0))
     };
-  });
+  }));
 
   // Best / least sellers + profit per item (all time, top/bottom 10).
-  const itemStats = db
+  const itemStats = await db
     .prepare(
       `SELECT mi.id, mi.code, mi.name_ar, mi.sale_price,
               COALESCE(SUM(pol.quantity), 0) AS qty_sold,
@@ -3125,17 +3149,17 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
   const bestSellers = profitPerItem.slice(0, 10);
   const leastSellers = [...profitPerItem].reverse().slice(0, 10);
 
-  const wasteToday = db
+  const wasteToday = await db
     .prepare(
       `SELECT COALESCE(SUM(ABS(total_cost)), 0) AS t, COUNT(*) AS n FROM stock_movements
-       WHERE property_id = ? AND movement_type = 'WASTE' AND date(created_at) BETWEEN ? AND ?`
+       WHERE property_id = ? AND movement_type = 'WASTE' AND created_at >= ? AND created_at < ?`
     )
-    .get(pid, from, to) as { t: number; n: number };
+    .get(pid, from, toExclusive) as { t: number; n: number };
 
-  const currentShift = db
+  const currentShift = await db
     .prepare(`SELECT * FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1`)
     .get(pid);
-  const pendingCounts = db
+  const pendingCounts = await db
     .prepare(`SELECT COUNT(*) AS n FROM fb_stock_counts WHERE property_id = ? AND status = 'PENDING'`)
     .get(pid) as { n: number };
 
@@ -3181,17 +3205,17 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), (req: Au
 // Photos are NOT stored yet — there is no Supabase Storage bucket
 // (the planned DB), so no photo column was added; the quick row is
 // the part that works today without a storage decision.
-opsRouter.get('/fb/quick-picks', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/quick-picks', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT pol.menu_item_id AS id, COALESCE(SUM(pol.quantity), 0) AS qty_today
        FROM pos_order_lines pol JOIN pos_orders po ON po.id = pol.pos_order_id
-       WHERE po.property_id = ? AND po.payment_status != 'VOIDED' AND date(po.created_at) = date('now')
+       WHERE po.property_id = ? AND po.payment_status != 'VOIDED' AND po.created_at >= ? AND po.created_at < ?
        GROUP BY pol.menu_item_id ORDER BY qty_today DESC LIMIT 6`
     )
-    .all(pid) as Array<{ id: number; qty_today: number }>;
+    .all(pid, formatDateISO(), formatDateISO(new Date(Date.now() + 86400000))) as Array<{ id: number; qty_today: number }>;
   return res.json({ picks: rows.map((r) => ({ id: Number(r.id), qtyToday: Number(r.qty_today || 0) })) });
 });
 
@@ -3202,7 +3226,7 @@ opsRouter.get('/fb/quick-picks', requireAuth, requirePermission('fb.view'), (req
 // due). ?from=&to= filters by scheduled check-out date, default the
 // last 30 days. Only open ROOM_CHARGE orders count; approved payments
 // reduce the balance, pending ones do not (they are shown separately).
-opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = req.query as Record<string, unknown>;
@@ -3210,22 +3234,21 @@ opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.
   const from = /^\d{4}-\d{2}-\d{2}$/.test(String(q.from || ''))
     ? String(q.from)
     : new Date(new Date(`${to}T00:00:00Z`).getTime() - 29 * 86400000).toISOString().slice(0, 10);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT bk.id AS booking_id, bk.booking_number,
          COALESCE(st.actual_out, st.co_date) AS checked_out_on,
          g.full_name_ar AS guest_name_ar, COALESCE(g.phone, '') AS phone,
-         (SELECT GROUP_CONCAT(r.room_number, '، ') FROM stays s JOIN rooms r ON r.id = s.room_id WHERE s.booking_id = bk.id AND s.property_id = ?) AS rooms,
          COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN 1 ELSE 0 END), 0) AS open_orders,
          COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.total_amount ELSE 0 END), 0) AS total,
          COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.paid_amount ELSE 0 END), 0) AS paid,
          COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.pending_amount ELSE 0 END), 0) AS pending,
          COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.total_amount - po.paid_amount - po.pending_amount ELSE 0 END), 0) AS remaining,
-         MIN(date(po.created_at)) AS oldest_order
+         MIN(po.created_at) AS oldest_order
        FROM bookings bk
        JOIN guests g ON g.id = bk.primary_guest_id
        JOIN (
-         SELECT booking_id, MAX(check_out_date) AS co_date, MAX(date(actual_check_out_at)) AS actual_out
+         SELECT booking_id, MAX(check_out_date) AS co_date, MAX(actual_check_out_at) AS actual_out
          FROM stays WHERE property_id = ? GROUP BY booking_id
        ) st ON st.booking_id = bk.id
        JOIN (
@@ -3236,27 +3259,41 @@ opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.
              AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0) AS pending_amount
          FROM pos_orders po2
          WHERE po2.property_id = ? AND po2.order_type = 'ROOM_CHARGE'
-           AND po2.payment_status != 'VOIDED' AND po2.is_archived = 0
+           AND po2.payment_status != 'VOIDED' AND po2.is_archived = false
        ) po ON po.booking_id = bk.id
        WHERE bk.property_id = ? AND bk.status = 'CHECKED_OUT' AND st.co_date BETWEEN ? AND ?
-       GROUP BY bk.id
-       HAVING remaining > 0
+       GROUP BY bk.id, st.co_date, st.actual_out, g.full_name_ar, g.phone
+       HAVING COALESCE(SUM(CASE WHEN po.total_amount - po.paid_amount - po.pending_amount > 0 THEN po.total_amount - po.paid_amount - po.pending_amount ELSE 0 END), 0) > 0
        ORDER BY remaining DESC`
     )
-    .all(pid, pid, pid, pid, pid, pid, from, to) as Array<{
+    .all(pid, pid, pid, pid, pid, from, to) as Array<{
       booking_id: number; booking_number: string; checked_out_on: string;
-      guest_name_ar: string; phone: string; rooms: string | null; open_orders: number;
+      guest_name_ar: string; phone: string; open_orders: number;
       total: number; paid: number; pending: number; remaining: number; oldest_order: string;
     }>;
-  const base = getBaseCurrency(db, pid);
+  // GROUP_CONCAT is SQLite-only: fetch the room numbers per booking in JS.
+  const bookingIds = rows.map((r) => r.booking_id);
+  const roomRows = bookingIds.length > 0 ? await db
+    .prepare(
+      `SELECT s.booking_id, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
+       WHERE s.property_id = ? AND s.booking_id IN (${bookingIds.map(() => '?').join(',')})
+       ORDER BY s.booking_id, s.id`
+    )
+    .all(pid, ...bookingIds) as Array<{ booking_id: number; room_number: string }>
+    : [];
+  const roomsByBooking = new Map<number, string>();
+  for (const rr of roomRows) {
+    roomsByBooking.set(rr.booking_id, roomsByBooking.has(rr.booking_id) ? `${roomsByBooking.get(rr.booking_id)}، ${rr.room_number}` : rr.room_number);
+  }
+  const base = await getBaseCurrency(db, pid);
   return res.json({
     from, to, currency: base,
     guests: rows.map((r) => ({
       bookingId: r.booking_id, bookingNumber: r.booking_number, guestNameAr: r.guest_name_ar, phone: r.phone,
-      rooms: r.rooms || '', checkedOutOn: r.checked_out_on, openOrders: Number(r.open_orders),
+      rooms: roomsByBooking.get(r.booking_id) || '', checkedOutOn: r.checked_out_on ? String(r.checked_out_on).slice(0, 10) : r.checked_out_on, openOrders: Number(r.open_orders),
       total: roundMoney(Number(r.total || 0)), paid: roundMoney(Number(r.paid || 0)),
       pending: roundMoney(Number(r.pending || 0)), remaining: roundMoney(Number(r.remaining || 0)),
-      oldestOrder: r.oldest_order
+      oldestOrder: r.oldest_order ? String(r.oldest_order).slice(0, 10) : r.oldest_order
     })),
     totalRemaining: roundMoney(rows.reduce((s, r) => s + Number(r.remaining || 0), 0)),
     guestCount: rows.length
@@ -3268,36 +3305,37 @@ opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.
 // abuse. This groups it: voids by employee (count + amount + reasons),
 // discounts by employee (count + amount, flagging >10%), shift
 // differences by cashier. ?from=&to=, default today.
-opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
   const q = req.query as Record<string, unknown>;
   const from = /^\d{4}-\d{2}-\d{2}$/.test(String(q.from || '')) ? String(q.from) : today;
   const to = /^\d{4}-\d{2}-\d{2}$/.test(String(q.to || '')) ? String(q.to) : from;
-  const voidsByUser = db
+  const toExclusive = new Date(new Date(`${to}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
+  const voidsByUser = await db
     .prepare(
       `SELECT COALESCE(u.full_name, '—') AS user_name, COUNT(*) AS count, COALESCE(SUM(po.total_amount), 0) AS amount
        FROM pos_orders po LEFT JOIN users u ON u.id = po.voided_by
-       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND date(po.archived_at) BETWEEN ? AND ?
-       GROUP BY po.voided_by ORDER BY amount DESC`
+       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND po.archived_at >= ? AND po.archived_at < ?
+       GROUP BY po.voided_by, u.full_name ORDER BY amount DESC`
     )
-    .all(pid, from, to) as Array<{ user_name: string; count: number; amount: number }>;
-  const voidsList = db
+    .all(pid, from, toExclusive) as Array<{ user_name: string; count: number; amount: number }>;
+  const voidsList = await db
     .prepare(
       `SELECT po.order_number, po.total_amount, po.void_reason, po.archived_at, COALESCE(u.full_name, '—') AS user_name
        FROM pos_orders po LEFT JOIN users u ON u.id = po.voided_by
-       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND date(po.archived_at) BETWEEN ? AND ?
+       WHERE po.property_id = ? AND po.payment_status = 'VOIDED' AND po.archived_at >= ? AND po.archived_at < ?
        ORDER BY po.archived_at DESC LIMIT 20`
     )
-    .all(pid, from, to);
-  const discountRows = db
+    .all(pid, from, toExclusive);
+  const discountRows = await db
     .prepare(
       `SELECT po.created_by, COALESCE(u.full_name, '—') AS user_name, po.discount_amount, po.subtotal
        FROM pos_orders po LEFT JOIN users u ON u.id = po.created_by
-       WHERE po.property_id = ? AND po.discount_amount > 0 AND po.payment_status != 'VOIDED' AND date(po.created_at) BETWEEN ? AND ?`
+       WHERE po.property_id = ? AND po.discount_amount > 0 AND po.payment_status != 'VOIDED' AND po.created_at >= ? AND po.created_at < ?`
     )
-    .all(pid, from, to) as Array<{ created_by: number; user_name: string; discount_amount: number; subtotal: number }>;
+    .all(pid, from, toExclusive) as Array<{ created_by: number; user_name: string; discount_amount: number; subtotal: number }>;
   const discountsByUser = [...new Map(discountRows.map((r) => [r.created_by, r.user_name])).entries()].map(([uid, name]) => {
     const rows = discountRows.filter((r) => r.created_by === uid);
     return {
@@ -3307,16 +3345,16 @@ opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), (req:
       bigCount: rows.filter((r) => Number(r.discount_amount || 0) > roundMoney(Number(r.subtotal || 0) * 0.1)).length
     };
   }).sort((a, b) => b.amount - a.amount);
-  const shiftsByUser = db
+  const shiftsByUser = await db
     .prepare(
       `SELECT COALESCE(u.full_name, '—') AS user_name, COUNT(*) AS count,
               COALESCE(SUM(CASE WHEN s.difference < 0 THEN -s.difference ELSE 0 END), 0) AS shortage,
               COALESCE(SUM(CASE WHEN s.difference > 0 THEN s.difference ELSE 0 END), 0) AS overage
        FROM fb_shifts s LEFT JOIN users u ON u.id = s.closed_by
-       WHERE s.property_id = ? AND s.status = 'CLOSED' AND date(s.closed_at) BETWEEN ? AND ?
-       GROUP BY s.closed_by ORDER BY shortage DESC`
+       WHERE s.property_id = ? AND s.status = 'CLOSED' AND s.closed_at >= ? AND s.closed_at < ?
+       GROUP BY s.closed_by, u.full_name ORDER BY shortage DESC`
     )
-    .all(pid, from, to) as Array<{ user_name: string; count: number; shortage: number; overage: number }>;
+    .all(pid, from, toExclusive) as Array<{ user_name: string; count: number; shortage: number; overage: number }>;
   res.json({ from, to, voidsByUser, voidsList, discountsByUser, shiftsByUser });
 });
 
@@ -3326,19 +3364,19 @@ opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), (req:
 // as PENDING — applying it (posting the ADJUSTMENT) needs a manager
 // (HOTEL_MANAGER / SYSTEM_ADMIN). A manager applying their own count
 // applies it immediately.
-opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = runIdempotent(req, res, (db) => {
+opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { itemId, warehouseId, countedQty, notes } = req.body || {};
     const counted = Number(countedQty);
     if (!Number.isFinite(counted) || counted < 0) throw new Error('Counted quantity must be a non-negative number');
-    const bal = db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(Number(warehouseId), Number(itemId)) as
+    const bal = await db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(Number(warehouseId), Number(itemId)) as
       | { quantity: number }
       | undefined;
     const systemQty = bal?.quantity || 0;
     const diff = roundMoney(counted - systemQty);
     const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO fb_stock_counts (property_id, item_id, warehouse_id, system_qty, counted_qty, difference, status, counted_by, approved_by, notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -3346,7 +3384,7 @@ opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), 
       .run(pid, Number(itemId), Number(warehouseId), systemQty, counted, diff, isManager ? 'APPLIED' : 'PENDING', req.user!.id, isManager ? req.user!.id : null, notes || '');
     const countId = Number(r.lastInsertRowid);
     if (isManager && diff !== 0) {
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         propertyId: pid,
         warehouseId: Number(warehouseId),
         itemId: Number(itemId),
@@ -3359,7 +3397,7 @@ opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), 
         postAccounting: true
       });
     }
-    logFbOperation(db, {
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'STOCK',
       reference: `COUNT-${countId}`,
@@ -3369,12 +3407,12 @@ opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), 
     });
     return { body: { ok: true, countId, systemQty, countedQty: counted, difference: diff, status: isManager ? 'APPLIED' : 'PENDING' } };
   });
-  return out;
+  return;
 });
 
-opsRouter.get('/fb/stock-counts', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/stock-counts', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT sc.*, ii.name_ar AS item_name_ar, ii.uom, w.name_ar AS warehouse_name_ar, u.full_name AS counted_by_name
        FROM fb_stock_counts sc
@@ -3387,7 +3425,7 @@ opsRouter.get('/fb/stock-counts', requireAuth, requirePermission('fb.view'), (re
   res.json({ counts: rows });
 });
 
-opsRouter.post('/fb/stock-count/:id/apply', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/stock-count/:id/apply', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
@@ -3395,14 +3433,14 @@ opsRouter.post('/fb/stock-count/:id/apply', requireAuth, requirePermission('fb.o
     res.status(403).json({ error: 'NEEDS_MANAGER', message: 'اعتماد الجرد يحتاج مديراً' });
     return;
   }
-  const out = withTransaction(db, () => {
-    const c = db.prepare('SELECT * FROM fb_stock_counts WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+  const out = await withTransaction(async () => {
+    const c = await db.prepare('SELECT * FROM fb_stock_counts WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
       | { id: number; item_id: number; warehouse_id: number; difference: number; status: string; counted_qty: number; system_qty: number }
       | undefined;
     if (!c) throw new Error('Stock count not found');
     if (c.status !== 'PENDING') throw new Error('Stock count is already decided');
     if (c.difference !== 0) {
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         propertyId: pid,
         warehouseId: c.warehouse_id,
         itemId: c.item_id,
@@ -3415,13 +3453,13 @@ opsRouter.post('/fb/stock-count/:id/apply', requireAuth, requirePermission('fb.o
         postAccounting: true
       });
     }
-    db.prepare("UPDATE fb_stock_counts SET status = 'APPLIED', approved_by = ? WHERE id = ?").run(req.user!.id, c.id);
+    await db.prepare("UPDATE fb_stock_counts SET status = 'APPLIED', approved_by = ? WHERE id = ?").run(req.user!.id, c.id);
     return { ok: true };
   });
   res.json(out);
 });
 
-opsRouter.post('/fb/stock-count/:id/reject', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/stock-count/:id/reject', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
@@ -3429,7 +3467,7 @@ opsRouter.post('/fb/stock-count/:id/reject', requireAuth, requirePermission('fb.
     res.status(403).json({ error: 'NEEDS_MANAGER', message: 'رفض الجرد يحتاج مديراً' });
     return;
   }
-  db.prepare("UPDATE fb_stock_counts SET status = 'REJECTED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'").run(
+  await db.prepare("UPDATE fb_stock_counts SET status = 'REJECTED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'").run(
     req.user!.id,
     Number(req.params.id),
     pid
@@ -3442,21 +3480,21 @@ opsRouter.post('/fb/stock-count/:id/reject', requireAuth, requirePermission('fb.
 // again — expected = opening cash + cash sales during the shift
 // (walk-in + staff pay-now + staff cash collections), difference =
 // shortage (negative) or overage (positive). One open shift at a time.
-opsRouter.post('/fb/shift/open', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/fb/shift/open', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const existing = db.prepare("SELECT id FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' LIMIT 1").get(pid);
+  const existing = await db.prepare("SELECT id FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' LIMIT 1").get(pid);
   if (existing) {
     res.status(409).json({ error: 'SHIFT_ALREADY_OPEN', message: 'يوجد وردية بوفيه مفتوحة بالفعل — أغلقها أولاً' });
     return;
   }
   const { openingCash, cashBoxId } = req.body || {};
-  const r = db
+  const r = await db
     .prepare(
       `INSERT INTO fb_shifts (property_id, opened_by, opening_cash, cash_box_id) VALUES (?, ?, ?, ?)`
     )
     .run(pid, req.user!.id, roundMoney(Number(openingCash || 0)), cashBoxId ? Number(cashBoxId) : null);
-  logFbOperation(db, {
+  await logFbOperation(db, {
     propertyId: pid,
     type: 'ORDER',
     reference: `SHIFT-${r.lastInsertRowid}`,
@@ -3467,10 +3505,10 @@ opsRouter.post('/fb/shift/open', requireAuth, requirePermission('fb.operate'), (
   res.status(201).json({ ok: true, shiftId: Number(r.lastInsertRowid) });
 });
 
-opsRouter.get('/fb/shift/current', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/shift/current', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const shift = db
+  const shift = await db
     .prepare(
       `SELECT s.*, u.full_name AS opened_by_name FROM fb_shifts s LEFT JOIN users u ON u.id = s.opened_by
        WHERE s.property_id = ? ORDER BY s.id DESC LIMIT 1`
@@ -3479,21 +3517,22 @@ opsRouter.get('/fb/shift/current', requireAuth, requirePermission('fb.view'), (r
   res.json({ shift: shift || null });
 });
 
-opsRouter.get('/fb/shifts', requireAuth, requirePermission('fb.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/fb/shifts', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const from = String((req.query as Record<string, unknown>).from || '');
   const to = String((req.query as Record<string, unknown>).to || '');
-  const rows = db
+  const toExclusive = /^\d{4}-\d{2}-\d{2}$/.test(to) ? new Date(new Date(`${to}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10) : null;
+  const rows = await db
     .prepare(
       `SELECT s.*, u1.full_name AS opened_by_name, u2.full_name AS closed_by_name
        FROM fb_shifts s
        LEFT JOIN users u1 ON u1.id = s.opened_by
        LEFT JOIN users u2 ON u2.id = s.closed_by
-       WHERE s.property_id = ? AND (? = '' OR date(s.opened_at) >= ?) AND (? = '' OR date(s.opened_at) <= ?)
+       WHERE s.property_id = ? AND (? = '' OR s.opened_at >= ?) AND (? = '' OR s.opened_at < ?)
        ORDER BY s.id DESC LIMIT 60`
     )
-    .all(pid, from, from, to, to) as Array<Record<string, unknown>>;
+    .all(pid, from, from, to, toExclusive) as Array<Record<string, unknown>>;
   res.json({
     shifts: rows.map((s) => ({
       ...s,
@@ -3508,11 +3547,11 @@ opsRouter.get('/fb/shifts', requireAuth, requirePermission('fb.view'), (req: Aut
   });
 });
 
-opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), (req: AuthedRequest, res) => {
-  const out = withTransaction(getDb(), () => {
+opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () => {
     const db = getDb();
     const pid = req.user!.propertyId;
-    const shift = db.prepare("SELECT * FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1").get(pid) as
+    const shift = await db.prepare("SELECT * FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1").get(pid) as
       | { id: number; opened_at: string; opening_cash: number; cash_box_id: number | null }
       | undefined;
     if (!shift) throw new Error('No open buffet shift');
@@ -3521,10 +3560,13 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     // Cash in/out during the shift, in the shift window. When the shift
     // was opened on a specific cash box, only that box's money counts —
     // another box's sales must not inflate (or deflate) this drawer.
-    // (The `? IS NULL OR cash_box_id = ?` pair is that filter: NULL box
-    // means "all boxes", as before.)
+    // NULL box means "all boxes", as before. The filter is a
+    // conditional clause, not `(? IS NULL OR cash_box_id = ?)`: that
+    // leaves a parameter Postgres cannot type-infer.
     const boxId = shift.cash_box_id ?? null;
-    const baseCurrency = getBaseCurrency(db, pid);
+    const boxClause = (col: string) => (boxId === null ? '' : `AND ${col} = ?`);
+    const boxParams = boxId === null ? [] : [boxId];
+    const baseCurrency = await getBaseCurrency(db, pid);
     // P0-2 (Track 2): expected DRAWER CASH must count CASH-container
     // money ONLY, in the base currency, at stored FX (never 1:1).
     // The old code summed ALL credit payments (creditCash had no
@@ -3538,24 +3580,24 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     // container portions existed have no such row and keep the legacy
     // treatment (counted as cash — they were cash-box sales).
     // Direct-pay sales by container kind (walk-in + staff pay-now).
-    const directByKind = db
+    const directByKind = await db
       .prepare(
         `SELECT cc.kind AS kind, COALESCE(SUM(po.total_amount), 0) AS t
          FROM pos_orders po
          JOIN cash_container_transactions cct ON cct.journal_entry_id = po.journal_entry_id AND cct.tx_type = 'DEPOSIT'
          JOIN cash_containers cc ON cc.id = cct.container_id
          WHERE po.property_id = ? AND po.payment_status = 'PAID_DIRECT' AND po.created_at >= ?
-           AND (? IS NULL OR po.cash_box_id = ?) AND cc.currency = ?
+           ${boxClause('po.cash_box_id')} AND cc.currency = ?
          GROUP BY cc.kind`
       )
-      .all(pid, shift.opened_at, boxId, boxId, baseCurrency) as Array<{ kind: string; t: number }>;
-    const directTotal = db
+      .all(pid, shift.opened_at, ...boxParams, baseCurrency) as Array<{ kind: string; t: number }>;
+    const directTotal = await db
       .prepare(
         `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
          WHERE property_id = ? AND payment_status = 'PAID_DIRECT' AND created_at >= ?
-         AND (? IS NULL OR cash_box_id = ?)`
+         ${boxClause('cash_box_id')}`
       )
-      .get(pid, shift.opened_at, boxId, boxId) as { t: number };
+      .get(pid, shift.opened_at, ...boxParams) as { t: number };
     const kindSum = (rows: Array<{ kind: string; t: number }>, kinds: string[]) =>
       roundMoney(rows.filter((r) => kinds.includes(r.kind)).reduce((s, r) => s + Number(r.t || 0), 0));
     const directTracedTotal = roundMoney(directByKind.reduce((s, r) => s + Number(r.t || 0), 0));
@@ -3567,16 +3609,16 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     const directOther = roundMoney(directTracedTotal - kindSum(directByKind, ['CASH', 'BANK', 'WALLET', 'INSTAPAY', 'FAWRY']));
     // Staff + credit collections, grouped by their recorded method
     // (CASH only reaches the drawer; CARD/WALLET go to bank/wallet).
-    const byMethod = (table: string) =>
-      db
+    const byMethod = async (table: string) =>
+      await db
         .prepare(
           `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM ${table}
-           WHERE property_id = ? AND created_at >= ? AND (? IS NULL OR cash_box_id = ?)
+           WHERE property_id = ? AND created_at >= ? ${boxClause('cash_box_id')}
            GROUP BY payment_method`
         )
-        .all(pid, shift.opened_at, boxId, boxId) as Array<{ m: string; t: number }>;
-    const staffByMethod = byMethod('staff_buffet_payments');
-    const creditByMethod = byMethod('fb_credit_payments');
+        .all(pid, shift.opened_at, ...boxParams) as Array<{ m: string; t: number }>;
+    const staffByMethod = await byMethod('staff_buffet_payments');
+    const creditByMethod = await byMethod('fb_credit_payments');
     const methodSum = (rows: Array<{ m: string; t: number }>, m: string) =>
       roundMoney(rows.filter((r) => r.m === m).reduce((s, r) => s + Number(r.t || 0), 0));
     const staffCash = methodSum(staffByMethod, 'CASH');
@@ -3587,33 +3629,33 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     const creditWallet = methodSum(creditByMethod, 'WALLET');
     // External purchases: only the part paid from a CASH container
     // leaves the drawer (a card-paid purchase never touches it).
-    const externalCash = db
+    const externalCash = await db
       .prepare(
         `SELECT COALESCE(SUM(cbt.amount), 0) AS t FROM cash_box_transactions cbt
          WHERE cbt.property_id = ? AND cbt.reference_type = 'FB_EXTERNAL_PURCHASE' AND cbt.created_at >= ?
-         AND (? IS NULL OR cbt.cash_box_id = ?)
+         ${boxClause('cbt.cash_box_id')}
          AND (EXISTS (SELECT 1 FROM cash_container_transactions cct JOIN cash_containers cc ON cc.id = cct.container_id
                        WHERE cct.journal_entry_id = cbt.journal_entry_id AND cc.kind = 'CASH')
               OR NOT EXISTS (SELECT 1 FROM cash_container_transactions cct2 WHERE cct2.journal_entry_id = cbt.journal_entry_id))`
       )
-      .get(pid, shift.opened_at, boxId, boxId) as { t: number };
-    const externalTotal = db
+      .get(pid, shift.opened_at, ...boxParams) as { t: number };
+    const externalTotal = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM cash_box_transactions
          WHERE property_id = ? AND reference_type = 'FB_EXTERNAL_PURCHASE' AND created_at >= ?
-         AND (? IS NULL OR cash_box_id = ?)`
+         ${boxClause('cash_box_id')}`
       )
-      .get(pid, shift.opened_at, boxId, boxId) as { t: number };
+      .get(pid, shift.opened_at, ...boxParams) as { t: number };
     // Buffet settlements move cash OUT of the shift box to the hotel
     // treasury during the shift — ignoring them made the shift look
     // short by exactly the settled amount.
-    const settlementsOut = db
+    const settlementsOut = await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_settlements
          WHERE property_id = ? AND created_at >= ?
-         AND (? IS NULL OR from_box_id = ?)`
+         ${boxClause('from_box_id')}`
       )
-      .get(pid, shift.opened_at, boxId, boxId) as { t: number };
+      .get(pid, shift.opened_at, ...boxParams) as { t: number };
     const cashIn = roundMoney(directCash + staffCash + creditCash);
     const externalOutCash = roundMoney(Number(externalCash.t || 0));
     const settlementsOutAmt = roundMoney(Number(settlementsOut.t || 0));
@@ -3636,10 +3678,10 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
       settlementsOut: settlementsOutAmt
     };
     const difference = roundMoney(counted - expected);
-    db.prepare(
-      `UPDATE fb_shifts SET closed_by = ?, closed_at = datetime('now'), counted_cash = ?, expected_cash = ?, difference = ?, method_breakdown_json = ?, status = 'CLOSED' WHERE id = ?`
-    ).run(req.user!.id, counted, expected, difference, JSON.stringify(methodBreakdown), shift.id);
-    logFbOperation(db, {
+    await db.prepare(
+      `UPDATE fb_shifts SET closed_by = ?, closed_at = ?, counted_cash = ?, expected_cash = ?, difference = ?, method_breakdown_json = ?, status = 'CLOSED' WHERE id = ?`
+    ).run(req.user!.id, new Date().toISOString(), counted, expected, difference, JSON.stringify(methodBreakdown), shift.id);
+    await logFbOperation(db, {
       propertyId: pid,
       type: 'ORDER',
       reference: `SHIFT-${shift.id}`,
@@ -3651,7 +3693,7 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     // cash. Amounts are in the hotel base currency — the shift drawer
     // is base-currency cash.
     if (difference !== 0) {
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId: pid,
         type: 'CASH_SHORTAGE',
         severity: 'error',
@@ -3673,8 +3715,8 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
 });
 
 // ===== LAUNDRY =====
-opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {
-  const services = getDb()
+opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'), async (req: AuthedRequest, res) => {
+  const services = await getDb()
     .prepare(
       `SELECT s.*,
               (SELECT COUNT(*) FROM laundry_order_items WHERE laundry_service_id = s.id) AS orders_count
@@ -3692,8 +3734,11 @@ opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'
 // history never dangles. Price management uses the existing
 // laundry.operate permission (laundry staff / receptionist / manager /
 // admin) — no new permission, no migration.
-function nextLaundryServiceCode(db: ReturnType<typeof getDb>, propertyId: number): string {
-  const rows = db
+// CONV-OPS BLOCKED: called only from the sync runIdempotent callback
+// below (auth.ts, CONV-PEOPLE). Stays sync until that callback goes
+// async — then this becomes async (db: Db) with an awaited query.
+async function nextLaundryServiceCode(db: Db, propertyId: number): Promise<string> {
+  const rows = await db
     .prepare(`SELECT code FROM laundry_services WHERE property_id = ? AND code LIKE 'LND-CUSTOM-%'`)
     .all(propertyId) as Array<{ code: string }>;
   let mx = 0;
@@ -3708,8 +3753,8 @@ function validLaundryMoney(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db): { statusCode?: number; body: { ok?: boolean; serviceId?: number; code?: string; error?: string; message?: string } } => {
+opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db): Promise<{ statusCode?: number; body: { ok?: boolean; serviceId?: number; code?: string; error?: string; message?: string } }> => {
     const pid = req.user!.propertyId;
     const { code, nameAr, nameEn, price, costEstimate } = req.body || {};
     const name_ar = typeof nameAr === 'string' ? nameAr.trim() : '';
@@ -3718,19 +3763,19 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.oper
     const cost_estimate = costEstimate === undefined ? 0 : costEstimate;
     if (!validLaundryMoney(cost_estimate)) throw new Error('Cost estimate must be a number >= 0');
     const finalCode =
-      typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : nextLaundryServiceCode(db, pid);
+      typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : await nextLaundryServiceCode(db, pid);
     if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new Error('Service code must be letters, digits and dashes only');
-    const dup = db.prepare('SELECT id FROM laundry_services WHERE property_id = ? AND code = ?').get(pid, finalCode);
+    const dup = await db.prepare('SELECT id FROM laundry_services WHERE property_id = ? AND code = ?').get(pid, finalCode);
     if (dup) {
       return { statusCode: 409, body: { error: 'DUPLICATE_CODE', message: `Laundry service code already exists: ${finalCode}` } };
     }
-    const ins = db
+    const ins = await db
       .prepare(
         'INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, ?, ?, ?, ?, ?)'
       )
       .run(pid, finalCode, name_ar, typeof nameEn === 'string' ? nameEn.trim() : '', price, cost_estimate);
     const serviceId = Number(ins.lastInsertRowid);
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -3745,10 +3790,10 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.oper
   });
 });
 
-opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+  const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
     | { id: number; code: string; name_ar: string; name_en: string; price: number; cost_estimate: number }
     | undefined;
   if (!svc) {
@@ -3797,8 +3842,8 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
     res.status(400).json({ error: 'NO_CHANGES', message: 'Nothing to update' });
     return;
   }
-  db.prepare(`UPDATE laundry_services SET ${updates.join(', ')} WHERE id = ?`).run(...vals, svc.id);
-  writeArabicAuditLog(db, {
+  await db.prepare(`UPDATE laundry_services SET ${updates.join(', ')} WHERE id = ?`).run(...vals, svc.id);
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -3813,17 +3858,17 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
   res.json({ ok: true });
 });
 
-opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
+  const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
     | { id: number; code: string; name_ar: string; price: number }
     | undefined;
   if (!svc) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
     return;
   }
-  const used = db.prepare('SELECT COUNT(*) AS n FROM laundry_order_items WHERE laundry_service_id = ?').get(svc.id) as { n: number };
+  const used = await db.prepare('SELECT COUNT(*) AS n FROM laundry_order_items WHERE laundry_service_id = ?').get(svc.id) as { n: number };
   if (used.n > 0) {
     res.status(409).json({
       error: 'LAUNDRY_SERVICE_IN_USE',
@@ -3831,8 +3876,8 @@ opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundr
     });
     return;
   }
-  db.prepare('DELETE FROM laundry_services WHERE id = ?').run(svc.id);
-  writeArabicAuditLog(db, {
+  await db.prepare('DELETE FROM laundry_services WHERE id = ?').run(svc.id);
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -3846,9 +3891,9 @@ opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundr
   res.json({ ok: true });
 });
 
-opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const orders = db
+  const orders = await db
     .prepare(
       `SELECT lo.*, r.room_number, g.full_name_ar AS guest_name_ar, bk.booking_number
        FROM laundry_orders lo
@@ -3858,15 +3903,15 @@ opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'),
        WHERE lo.property_id = ? ORDER BY lo.id DESC LIMIT 100`
     )
     .all(req.user!.propertyId) as Array<{ id: number }>;
-  const enriched = orders.map((o) => ({
+  const enriched = await Promise.all(orders.map(async (o) => ({
     ...o,
-    items: db.prepare('SELECT * FROM laundry_order_items WHERE laundry_order_id = ?').all(o.id)
-  }));
+    items: await db.prepare('SELECT * FROM laundry_order_items WHERE laundry_order_id = ?').all(o.id)
+  })));
   res.json({ orders: enriched });
 });
 
-opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { bookingId, stayId, expectedDeliveryDate, billingMode, items } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) throw new Error('Laundry items required');
@@ -3883,7 +3928,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     let lndBookingNumber = '';
     let lndBookingCurrency = '';
     if (bookingId) {
-      const bk = db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+      const bk = await db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
         | { primary_guest_id: number; booking_number: string; currency: string }
         | undefined;
       if (!bk) throw new Error('Booking not found');
@@ -3891,7 +3936,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       lndBookingCurrency = bk.currency;
       if (!guestId) guestId = bk.primary_guest_id;
       if (!roomId) {
-        const stay = db
+        const stay = await db
           .prepare(
             `SELECT room_id FROM stays WHERE booking_id = ? AND status IN ('CHECKED_IN','CONFIRMED') ORDER BY CASE WHEN status = 'CHECKED_IN' THEN 0 ELSE 1 END, id LIMIT 1`
           )
@@ -3904,7 +3949,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     let totalCost = 0;
     const resolved: Array<{ serviceId: number; desc: string; qty: number; price: number; lineTotal: number }> = [];
     for (const it of items) {
-      const svc = db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(it.serviceId), pid) as
+      const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(it.serviceId), pid) as
         | { id: number; name_ar: string; price: number; cost_estimate: number }
         | undefined;
       if (!svc) throw new Error('Laundry service not found');
@@ -3915,7 +3960,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       resolved.push({ serviceId: svc.id, desc: it.description || svc.name_ar, qty, price: svc.price, lineTotal: lt });
     }
 
-    const orderNumber = nextSequenceNumber(db, 'laundry_orders', 'order_number', 'LND', pid);
+    const orderNumber = await nextSequenceNumber(db, 'laundry_orders', 'order_number', 'LND', pid);
     // DIRECT_PAYMENT cash must land in a real container: the caller
     // picks a container, otherwise the front-desk container is the till
     // default. The old code debited the front-desk GL account but
@@ -3927,16 +3972,16 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       // Laundry flow (migration 023): direct cash lands in the
       // LAUNDRY box's portion of the picked container — never the
       // front-desk drawer the old CASH_FRONT_DESK default resolved.
-      const laundryBoxId = getBoxIdByDepartment(db, pid, 'LAUNDRY');
-      laundryTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: laundryBoxId ?? cashBoxId });
+      const laundryBoxId = await getBoxIdByDepartment(db, pid, 'LAUNDRY');
+      laundryTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: laundryBoxId ?? cashBoxId });
       if (!laundryTarget) throw new Error('A cash box is required for direct-payment laundry');
-      if (laundryTarget.container) assertContainerCurrency(db, pid, laundryTarget.container, getBaseCurrency(db, pid));
-      else assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
+      if (laundryTarget.container) await assertContainerCurrency(db, pid, laundryTarget.container, await getBaseCurrency(db, pid));
+      else await assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
     }
     const laundryBox = laundryTarget?.box;
     const laundryContainer = laundryTarget?.container ?? null;
-    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? laundryTarget!.cashAccountId : getAccountIdByRole(db, pid, 'GUEST_AR');
-    const je = postJournalEntry(db, {
+    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? laundryTarget!.cashAccountId : await getAccountIdByRole(db, pid, 'GUEST_AR');
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'LAUNDRY',
@@ -3945,11 +3990,11 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
-        { accountId: getAccountIdByRole(db, pid, 'REV_LAUNDRY'), debit: 0, credit: totalAmount, costCenterId: getCostCenterIdByCode(db, pid, 'CC-LAUNDRY') }
+        { accountId: await getAccountIdByRole(db, pid, 'REV_LAUNDRY'), debit: 0, credit: totalAmount, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-LAUNDRY') }
       ]
     });
 
-    const ins = db
+    const ins = await db
       .prepare(
         `INSERT INTO laundry_orders (
           property_id, order_number, booking_id, stay_id, room_id, guest_id, received_date,
@@ -3974,7 +4019,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
 
     const oid = Number(ins.lastInsertRowid);
     for (const rl of resolved) {
-      db.prepare('INSERT INTO laundry_order_items (laundry_order_id, laundry_service_id, item_description, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
+      await db.prepare('INSERT INTO laundry_order_items (laundry_order_id, laundry_service_id, item_description, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
         oid,
         rl.serviceId,
         rl.desc,
@@ -3986,7 +4031,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
 
     if (billingMode === 'DIRECT_PAYMENT' && laundryBox) {
       if (laundryContainer) {
-        applyContainerDelta(db, pid, laundryContainer, totalAmount, {
+        await applyContainerDelta(db, pid, laundryContainer, totalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
           description: `تحصيل لاندري ${orderNumber}`,
           journalEntryId: je.id, boxId: laundryBox.id, userId: req.user!.id,
@@ -3994,8 +4039,8 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         });
       } else {
         const newBal = roundMoney(laundryBox.current_balance + totalAmount);
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, laundryBox.id);
-        db.prepare(
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, laundryBox.id);
+        await db.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'LAUNDRY', ?, ?, ?, ?)`
         ).run(pid, laundryBox.id, totalAmount, totalAmount, newBal, String(oid), `تحصيل لاندري ${orderNumber}`, je.id, req.user!.id);
@@ -4005,14 +4050,14 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     if (billingMode !== 'DIRECT_PAYMENT' && bookingId) {
       // Folio amounts are in the BOOKING currency (converted from the
       // base-currency service price) — see folioAmountInBookingCurrency.
-      const folioTotal = folioAmountInBookingCurrency(db, pid, lndBookingCurrency, totalAmount);
-      db.prepare(
+      const folioTotal = await (await folioAmountInBookingCurrency(db, pid, lndBookingCurrency, totalAmount));
+      await db.prepare(
         `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id, description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by)
          VALUES (?, ?, ?, ?, 'LAUNDRY', 'LAUNDRY', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
       ).run(pid, Number(bookingId), stayId ? Number(stayId) : null, guestId ? Number(guestId) : null, String(oid), `لاندري (${orderNumber})`, folioTotal, folioTotal, formatDateISO(), je.id, req.user!.id);
       // Arabic audit on the booking, so the laundry charge shows in the
       // booking's audit view.
-      writeArabicAuditLog(db, {
+      await writeArabicAuditLog(db, {
         propertyId: pid,
         userId: req.user!.id,
         username: req.user!.username,
@@ -4032,7 +4077,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     // whole creation — no order without its payment.
     let creditSpend: { transactionId: number; approvalRequestId: number } | null = null;
     if (billingMode === 'GUEST_CREDIT') {
-      const tx = createSpendTx(db, {
+      const tx = await createSpendTx(db, {
         propertyId: pid,
         user: req.user!,
         guestId: Number(guestId),
@@ -4044,7 +4089,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         serviceReference: orderNumber,
         notes: `طلب لاندري ${orderNumber} من رصيد العميل — حجز ${lndBookingNumber}`
       });
-      const approval = createApprovalRequest(db, {
+      const approval = await createApprovalRequest(db, {
         propertyId: pid,
         operationType: 'GUEST_CREDIT_SPEND',
         entityType: 'GUEST_CREDIT',
@@ -4052,12 +4097,12 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         bookingId: Number(bookingId),
         guestId: Number(guestId),
         amount: totalAmount,
-        currency: getBaseCurrency(db, pid),
-        reason: `صرف ${totalAmount} ${getBaseCurrency(db, pid)} من رصيد الضيف — طلب لاندري ${orderNumber} (حجز ${lndBookingNumber})`,
+        currency: await getBaseCurrency(db, pid),
+        reason: `صرف ${totalAmount} ${await getBaseCurrency(db, pid)} من رصيد الضيف — طلب لاندري ${orderNumber} (حجز ${lndBookingNumber})`,
         payload: { transactionId: tx.id, serviceType: 'LAUNDRY', serviceOrderId: oid },
         requestedBy: req.user!.id
       });
-      db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      await db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
       creditSpend = { transactionId: tx.id, approvalRequestId: approval.id };
     }
 
@@ -4066,7 +4111,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
   });
 });
 
-opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('laundry.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { status, incidentNotes } = req.body || {};
   // Physical pipeline: RECEIVED (استلام) -> PROCESSING (قيد الغسيل) ->
@@ -4086,7 +4131,7 @@ opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('la
     res.status(400).json({ error: 'INVALID_STATUS', message: `Unknown laundry status: ${status}` });
     return;
   }
-  const order = db
+  const order = await db
     .prepare('SELECT status FROM laundry_orders WHERE id = ? AND property_id = ?')
     .get(Number(req.params.id), req.user!.propertyId) as { status: string } | undefined;
   if (!order) {
@@ -4097,23 +4142,23 @@ opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('la
     res.status(400).json({ error: 'INVALID_TRANSITION', message: `Cannot move laundry from ${order.status} to ${status}` });
     return;
   }
-  db.prepare(
+  await db.prepare(
     `UPDATE laundry_orders SET status = ?,
-     processing_at = CASE WHEN ? = 'PROCESSING' AND processing_at IS NULL THEN datetime('now') ELSE processing_at END,
-     ready_at = CASE WHEN ? = 'READY' AND ready_at IS NULL THEN datetime('now') ELSE ready_at END,
-     delivered_at = CASE WHEN ? = 'DELIVERED' THEN datetime('now') ELSE delivered_at END,
+     processing_at = CASE WHEN ? = 'PROCESSING' AND processing_at IS NULL THEN ? ELSE processing_at END,
+     ready_at = CASE WHEN ? = 'READY' AND ready_at IS NULL THEN ? ELSE ready_at END,
+     delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END,
      incident_notes = COALESCE(NULLIF(?, ''), incident_notes),
-     has_incident = CASE WHEN ? != '' THEN 1 ELSE has_incident END
+     has_incident = CASE WHEN ? != '' THEN true ELSE has_incident END
      WHERE id = ? AND property_id = ?`
-  ).run(status, status, status, status, incidentNotes || '', incidentNotes || '', Number(req.params.id), req.user!.propertyId);
+  ).run(status, status, new Date().toISOString(), status, new Date().toISOString(), status, new Date().toISOString(), incidentNotes || '', incidentNotes || '', Number(req.params.id), req.user!.propertyId);
   broadcastEvent(req.user!.propertyId, 'LAUNDRY_CHANGED', { orderId: Number(req.params.id), status });
   res.json({ ok: true });
 });
 
 // ===== TOURS =====
-opsRouter.get('/tours', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/tours', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const tours = db
+  const tours = await db
     .prepare(
       `SELECT t.*, s.name AS supplier_name FROM tours t LEFT JOIN suppliers s ON s.id = t.supplier_id WHERE t.property_id = ?`
     )
@@ -4121,9 +4166,9 @@ opsRouter.get('/tours', requireAuth, requirePermission('tours.view'), (req: Auth
   res.json({ tours });
 });
 
-opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const bookings = db
+  const bookings = await db
     .prepare(
       `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en, t.guide_name, t.transport_info, bk.booking_number
        FROM tour_bookings tb
@@ -4135,11 +4180,11 @@ opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), (
   res.json({ bookings });
 });
 
-opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { tourId, tourDate, bookingId, stayId, guestId, customerName, adults, children, billingMode, cashBoxId, containerId, participants } = req.body || {};
-    const tour = db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
+    const tour = await db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
       | { id: number; name_ar: string; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
       | undefined;
     if (!tour) throw new Error('Tour not found');
@@ -4151,7 +4196,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     // SQLite refused to bind it — a 500 on any booking without a date).
     const tourDateFinal = tourDate || formatDateISO();
     const bookedCount = (
-      db
+      await db
         .prepare("SELECT COALESCE(SUM(adults + children), 0) AS cnt FROM tour_bookings WHERE tour_id = ? AND tour_date = ? AND status != 'CANCELLED'")
         .get(tour.id, tourDateFinal) as { cnt: number }
     ).cnt;
@@ -4162,7 +4207,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     const totalAmount = roundMoney(ad * tour.adult_price + ch * tour.child_price);
     const totalCost = roundMoney((ad + ch) * tour.cost_per_person);
     const commissionAmount = roundMoney((totalAmount * tour.commission_percent) / 100);
-    const num = nextSequenceNumber(db, 'tour_bookings', 'tour_booking_number', 'TUR', pid);
+    const num = await nextSequenceNumber(db, 'tour_bookings', 'tour_booking_number', 'TUR', pid);
 
     // DIRECT_PAYMENT cash must land in the SAME container whose GL
     // account the journal debits. The old code always debited the
@@ -4176,16 +4221,16 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       // Tours flow (migration 023): direct cash lands in the TOURS
       // box's portion of the picked container — never the front-desk
       // drawer the old CASH_FRONT_DESK default resolved.
-      const toursBoxId = getBoxIdByDepartment(db, pid, 'TOURS');
-      tourTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
+      const toursBoxId = await getBoxIdByDepartment(db, pid, 'TOURS');
+      tourTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
       if (!tourTarget) throw new Error('A cash box is required for direct-payment tour booking');
-      if (tourTarget.container) assertContainerCurrency(db, pid, tourTarget.container, getBaseCurrency(db, pid));
-      else assertCashBoxBaseCurrency(db, pid, tourTarget.box);
+      if (tourTarget.container) await assertContainerCurrency(db, pid, tourTarget.container, await getBaseCurrency(db, pid));
+      else await assertCashBoxBaseCurrency(db, pid, tourTarget.box);
     }
     const tourBox = tourTarget?.box;
     const tourContainer = tourTarget?.container ?? null;
-    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? tourTarget!.cashAccountId : getAccountIdByRole(db, pid, 'GUEST_AR');
-    const je = postJournalEntry(db, {
+    const debitAcc = billingMode === 'DIRECT_PAYMENT' ? tourTarget!.cashAccountId : await getAccountIdByRole(db, pid, 'GUEST_AR');
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'TOURS',
@@ -4194,11 +4239,11 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
-        { accountId: getAccountIdByRole(db, pid, 'REV_TOURS'), debit: 0, credit: totalAmount, costCenterId: getCostCenterIdByCode(db, pid, 'CC-TOURS') }
+        { accountId: await getAccountIdByRole(db, pid, 'REV_TOURS'), debit: 0, credit: totalAmount, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-TOURS') }
       ]
     });
 
-    const ins = db
+    const ins = await db
       .prepare(
         `INSERT INTO tour_bookings (
           property_id, tour_booking_number, tour_id, tour_date, booking_id, stay_id, guest_id, customer_name,
@@ -4229,17 +4274,17 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     if (billingMode !== 'DIRECT_PAYMENT' && bookingId) {
       // Folio amounts are in the BOOKING currency (converted from the
       // base-currency tour price) — see folioAmountInBookingCurrency.
-      const tourBk = db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+      const tourBk = await db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
         | { currency: string }
         | undefined;
-      const folioTotal = folioAmountInBookingCurrency(db, pid, tourBk?.currency || '', totalAmount);
-      db.prepare(
+      const folioTotal = await (await folioAmountInBookingCurrency(db, pid, tourBk?.currency || '', totalAmount));
+      await db.prepare(
         `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id, description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by)
          VALUES (?, ?, ?, ?, 'TOUR', 'TOURS', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
       ).run(pid, Number(bookingId), stayId ? Number(stayId) : null, guestId ? Number(guestId) : null, String(tid), `رحلة ${tour.name_ar} (${num})`, folioTotal, folioTotal, formatDateISO(), je.id, req.user!.id);
     } else if (billingMode === 'DIRECT_PAYMENT' && tourBox) {
       if (tourContainer) {
-        applyContainerDelta(db, pid, tourContainer, totalAmount, {
+        await applyContainerDelta(db, pid, tourContainer, totalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
           description: `تحصيل رحلة ${num}`,
           journalEntryId: je.id, boxId: tourBox.id, userId: req.user!.id,
@@ -4247,8 +4292,8 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         });
       } else {
         const newBal = roundMoney(tourBox.current_balance + totalAmount);
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, tourBox.id);
-        db.prepare(
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, tourBox.id);
+        await db.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'TOUR', ?, ?, ?, ?)`
         ).run(pid, tourBox.id, totalAmount, totalAmount, newBal, String(tid), `تحصيل رحلة ${num}`, je.id, req.user!.id);
@@ -4267,13 +4312,13 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         ? Number(guestId)
         : Number(
             (
-              db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+              await db.prepare('SELECT primary_guest_id FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
                 | { primary_guest_id: number }
                 | undefined
             )?.primary_guest_id || 0
           );
       if (!tourGuestId) throw new Error('Booking has no guest to charge credit from');
-      const tx = createSpendTx(db, {
+      const tx = await createSpendTx(db, {
         propertyId: pid,
         user: req.user!,
         guestId: tourGuestId,
@@ -4285,7 +4330,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         serviceReference: num,
         notes: `رحلة ${tour.name_ar} (${num}) من رصيد العميل`
       });
-      const approval = createApprovalRequest(db, {
+      const approval = await createApprovalRequest(db, {
         propertyId: pid,
         operationType: 'GUEST_CREDIT_SPEND',
         entityType: 'GUEST_CREDIT',
@@ -4293,12 +4338,12 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         bookingId: Number(bookingId),
         guestId: tourGuestId,
         amount: totalAmount,
-        currency: getBaseCurrency(db, pid),
-        reason: `صرف ${totalAmount} ${getBaseCurrency(db, pid)} من رصيد الضيف — رحلة ${tour.name_ar} (${num})`,
+        currency: await getBaseCurrency(db, pid),
+        reason: `صرف ${totalAmount} ${await getBaseCurrency(db, pid)} من رصيد الضيف — رحلة ${tour.name_ar} (${num})`,
         payload: { transactionId: tx.id, serviceType: 'TOURS', serviceOrderId: tid },
         requestedBy: req.user!.id
       });
-      db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
+      await db.prepare('UPDATE guest_credit_transactions SET approval_request_id = ? WHERE id = ?').run(approval.id, tx.id);
       tourCreditSpend = { transactionId: tx.id, approvalRequestId: approval.id };
     }
 
@@ -4314,11 +4359,11 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
 // TOURS cash box with a balanced journal; it needs tours.settle (manager /
 // accounting / treasurer), NOT tours.operate — a receptionist may book a
 // tour but may never pay a supplier out of the safe.
-opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json(
-    getTourControl(db, req.user!.propertyId, {
+    await getTourControl(db, req.user!.propertyId, {
       from: q.from || undefined,
       to: q.to || undefined,
       supplierId: q.supplierId ? Number(q.supplierId) : undefined,
@@ -4327,11 +4372,11 @@ opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), (r
   );
 });
 
-opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json(
-    getTourProfitReport(db, req.user!.propertyId, {
+    await getTourProfitReport(db, req.user!.propertyId, {
       from: q.from || undefined,
       to: q.to || undefined,
       supplierId: q.supplierId ? Number(q.supplierId) : undefined,
@@ -4340,11 +4385,11 @@ opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view
   );
 });
 
-opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json({
-    settlements: listTourSettlements(db, req.user!.propertyId, {
+    settlements: await listTourSettlements(db, req.user!.propertyId, {
       supplierId: q.supplierId ? Number(q.supplierId) : undefined,
       from: q.from || undefined,
       to: q.to || undefined
@@ -4352,10 +4397,10 @@ opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.view')
   });
 });
 
-opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settle'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settle'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const b = req.body || {};
-    const out = recordSupplierSettlement(db, req.user!.propertyId, {
+    const out = await recordSupplierSettlement(db, req.user!.propertyId, {
       supplierId: Number(b.supplierId),
       tourBookingId: b.tourBookingId ? Number(b.tourBookingId) : null,
       amount: Number(b.amount),
@@ -4369,12 +4414,12 @@ opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settl
 });
 
 // ===== INVENTORY & PROCUREMENT =====
-opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const warehouses = db.prepare('SELECT * FROM warehouses WHERE property_id = ?').all(pid);
-  const categories = db.prepare('SELECT * FROM item_categories WHERE property_id = ?').all(pid);
-  const items = db
+  const warehouses = await db.prepare('SELECT * FROM warehouses WHERE property_id = ?').all(pid);
+  const categories = await db.prepare('SELECT * FROM item_categories WHERE property_id = ?').all(pid);
+  const items = await db
     .prepare(
       `SELECT ii.*, ic.name_ar AS category_name_ar,
               COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.item_id = ii.id), 0) AS total_qty
@@ -4382,7 +4427,7 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
        WHERE ii.property_id = ? ORDER BY ii.id`
     )
     .all(pid);
-  const balances = db
+  const balances = await db
     .prepare(
       `SELECT sb.*, w.name_ar AS warehouse_name_ar, ii.sku, ii.name_ar AS item_name_ar, ii.uom, ii.reorder_level
        FROM stock_balances sb
@@ -4391,7 +4436,7 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
        WHERE sb.property_id = ? ORDER BY w.id, ii.id`
     )
     .all(pid);
-  const movements = db
+  const movements = await db
     .prepare(
       `SELECT sm.*, w.name_ar AS warehouse_name_ar, ii.name_ar AS item_name_ar, u.full_name AS user_name
        FROM stock_movements sm
@@ -4401,8 +4446,8 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
        WHERE sm.property_id = ? ORDER BY sm.id DESC LIMIT 80`
     )
     .all(pid);
-  const suppliers = db.prepare('SELECT * FROM suppliers WHERE property_id = ?').all(pid);
-  const purchaseOrders = db
+  const suppliers = await db.prepare('SELECT * FROM suppliers WHERE property_id = ?').all(pid);
+  const purchaseOrders = await db
     .prepare(
       `SELECT po.*, s.name AS supplier_name, w.name_ar AS warehouse_name_ar
        FROM purchase_orders po
@@ -4414,10 +4459,10 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
   res.json({ warehouses, categories, items, balances, movements, suppliers, purchaseOrders });
 });
 
-opsRouter.post('/inventory/items', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/inventory/items', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { sku, barcode, nameAr, nameEn, categoryId, uom, reorderLevel, avgCost } = req.body || {};
-  const r = db
+  const r = await db
     .prepare(
       'INSERT INTO inventory_items (property_id, sku, barcode, name_ar, name_en, category_id, uom, reorder_level, avg_cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     )
@@ -4425,10 +4470,10 @@ opsRouter.post('/inventory/items', requireAuth, requirePermission('inventory.ope
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
-opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const { warehouseId, itemId, movementType, quantity, unitCost, batchNumber, expiryDate, notes, supplierId } = req.body || {};
-    const mov = recordStockMovement(db, {
+    const mov = await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(warehouseId),
       itemId: Number(itemId),
@@ -4446,10 +4491,10 @@ opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory
   });
 });
 
-opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const { fromWarehouseId, toWarehouseId, itemId, quantity, notes } = req.body || {};
-    const out = recordStockMovement(db, {
+    const out = await (await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(fromWarehouseId),
       targetWarehouseId: Number(toWarehouseId),
@@ -4458,8 +4503,8 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
       quantity: Number(quantity),
       notes: notes || 'Warehouse transfer out',
       user: req.user!
-    });
-    const inn = recordStockMovement(db, {
+    }));
+    const inn = await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(toWarehouseId),
       targetWarehouseId: Number(fromWarehouseId),
@@ -4474,15 +4519,15 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
   });
 });
 
-opsRouter.post('/inventory/suppliers', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/inventory/suppliers', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   const { code, name, contactPerson, phone, email, taxNumber } = req.body || {};
-  const r = getDb()
+  const r = await getDb()
     .prepare('INSERT INTO suppliers (property_id, code, name, contact_person, phone, email, tax_number) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(req.user!.propertyId, code, name, contactPerson || '', phone || '', email || '', taxNumber || '');
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
-opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { supplierId, warehouseId, expectedDate, lines, notes } = req.body || {};
@@ -4490,10 +4535,10 @@ opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.opera
     res.status(400).json({ error: 'LINES_REQUIRED', message: 'PO lines required' });
     return;
   }
-  const out = withTransaction(db, () => {
-    const poNumber = nextSequenceNumber(db, 'purchase_orders', 'po_number', 'PO', pid);
+  const out = await withTransaction(async () => {
+    const poNumber = await nextSequenceNumber(db, 'purchase_orders', 'po_number', 'PO', pid);
     const subtotal = roundMoney(lines.reduce((s: number, l: { quantity: number; unitCost: number }) => s + Number(l.quantity) * Number(l.unitCost), 0));
-    const poRes = db
+    const poRes = await db
       .prepare(
         `INSERT INTO purchase_orders (property_id, po_number, supplier_id, warehouse_id, order_date, expected_date, status, subtotal, total_amount, notes, created_by)
          VALUES (?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?)`
@@ -4502,7 +4547,7 @@ opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.opera
     const poId = Number(poRes.lastInsertRowid);
     for (const l of lines) {
       const lt = roundMoney(Number(l.quantity) * Number(l.unitCost));
-      db.prepare('INSERT INTO purchase_order_lines (purchase_order_id, item_id, quantity, unit_cost, line_total) VALUES (?, ?, ?, ?, ?)').run(
+      await db.prepare('INSERT INTO purchase_order_lines (purchase_order_id, item_id, quantity, unit_cost, line_total) VALUES (?, ?, ?, ?, ?)').run(
         poId,
         Number(l.itemId),
         Number(l.quantity),
@@ -4515,16 +4560,16 @@ opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.opera
   res.status(201).json(out);
 });
 
-opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inventory.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const poId = Number(req.params.id);
-    const po = db.prepare('SELECT * FROM purchase_orders WHERE id = ? AND property_id = ?').get(poId, pid) as
+    const po = await db.prepare('SELECT * FROM purchase_orders WHERE id = ? AND property_id = ?').get(poId, pid) as
       | { id: number; po_number: string; supplier_id: number; warehouse_id: number; status: string; total_amount: number }
       | undefined;
     if (!po || po.status === 'RECEIVED') throw new Error('PO not found or already received');
 
-    const lines = db.prepare('SELECT * FROM purchase_order_lines WHERE purchase_order_id = ?').all(poId) as Array<{
+    const lines = await db.prepare('SELECT * FROM purchase_order_lines WHERE purchase_order_id = ?').all(poId) as Array<{
       id: number;
       item_id: number;
       quantity: number;
@@ -4534,7 +4579,7 @@ opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inv
 
     let totalReceived = 0;
     for (const l of lines) {
-      const mov = recordStockMovement(db, {
+      const mov = await (await recordStockMovement(db, {
         propertyId: pid,
         warehouseId: po.warehouse_id,
         itemId: l.item_id,
@@ -4546,12 +4591,12 @@ opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inv
         notes: `استلام أمر شراء ${po.po_number}`,
         user: req.user!,
         postAccounting: false
-      });
+      }));
       totalReceived = roundMoney(totalReceived + mov.totalCost);
-      db.prepare('UPDATE purchase_order_lines SET received_qty = quantity WHERE id = ?').run(l.id);
+      await db.prepare('UPDATE purchase_order_lines SET received_qty = quantity WHERE id = ?').run(l.id);
     }
 
-    const je = postJournalEntry(db, {
+    const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'PROCUREMENT',
@@ -4560,28 +4605,28 @@ opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inv
       description: `فاتورة مشتريات واستلام مخزني لأمر شراء ${po.po_number}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: getAccountIdByRole(db, pid, 'INVENTORY'), debit: totalReceived, credit: 0 },
-        { accountId: getAccountIdByRole(db, pid, 'SUPPLIER_AP'), debit: 0, credit: totalReceived, partyType: 'SUPPLIER', partyId: po.supplier_id }
+        { accountId: await getAccountIdByRole(db, pid, 'INVENTORY'), debit: totalReceived, credit: 0 },
+        { accountId: await getAccountIdByRole(db, pid, 'SUPPLIER_AP'), debit: 0, credit: totalReceived, partyType: 'SUPPLIER', partyId: po.supplier_id }
       ]
     });
 
-    const invNum = nextSequenceNumber(db, 'purchase_invoices', 'invoice_number', 'PINV', pid);
-    db.prepare(
+    const invNum = await nextSequenceNumber(db, 'purchase_invoices', 'invoice_number', 'PINV', pid);
+    await db.prepare(
       `INSERT INTO purchase_invoices (property_id, invoice_number, supplier_id, purchase_order_id, warehouse_id, invoice_date, subtotal, total_amount, journal_entry_id, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(pid, invNum, po.supplier_id, po.id, po.warehouse_id, formatDateISO(), totalReceived, totalReceived, je.id, req.user!.id);
 
-    db.prepare('UPDATE suppliers SET balance = balance + ? WHERE id = ?').run(totalReceived, po.supplier_id);
-    db.prepare("UPDATE purchase_orders SET status = 'RECEIVED' WHERE id = ?").run(po.id);
+    await db.prepare('UPDATE suppliers SET balance = balance + ? WHERE id = ?').run(totalReceived, po.supplier_id);
+    await db.prepare("UPDATE purchase_orders SET status = 'RECEIVED' WHERE id = ?").run(po.id);
 
     return { body: { ok: true, invoiceNumber: invNum, totalReceived, journalEntryId: je.id } };
   });
 });
 
 // ===== MAINTENANCE & HOUSEKEEPING =====
-opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const tickets = db
+  const tickets = await db
     .prepare(
       `SELECT mr.*, r.room_number, u.full_name AS assigned_name
        FROM maintenance_requests mr
@@ -4593,21 +4638,21 @@ opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenanc
   res.json({ tickets });
 });
 
-opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenance.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenance.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { roomId, category, priority, title, description, stopSaleRoom, isPreventive, scheduledDate } = req.body || {};
-  const out = withTransaction(db, () => {
-    const num = nextSequenceNumber(db, 'maintenance_requests', 'ticket_number', 'MNT', pid);
-    const ins = db
+  const out = await withTransaction(async () => {
+    const num = await nextSequenceNumber(db, 'maintenance_requests', 'ticket_number', 'MNT', pid);
+    const ins = await db
       .prepare(
         `INSERT INTO maintenance_requests (
           property_id, ticket_number, room_id, category, priority, title, description, stop_sale_room, is_preventive, scheduled_date, reported_by
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(pid, num, roomId ? Number(roomId) : null, category || 'GENERAL', priority || 'MEDIUM', title, description || '', stopSaleRoom ? 1 : 0, isPreventive ? 1 : 0, scheduledDate || null, req.user!.id);
+      .run(pid, num, roomId ? Number(roomId) : null, category || 'GENERAL', priority || 'MEDIUM', title, description || '', stopSaleRoom ? true : false, isPreventive ? true : false, scheduledDate || null, req.user!.id);
     if (roomId && stopSaleRoom) {
-      db.prepare("UPDATE rooms SET status = 'MAINTENANCE' WHERE id = ? AND property_id = ?").run(Number(roomId), pid);
+      await db.prepare("UPDATE rooms SET status = 'MAINTENANCE' WHERE id = ? AND property_id = ?").run(Number(roomId), pid);
     }
     return { id: Number(ins.lastInsertRowid), ticketNumber: num };
   });
@@ -4615,20 +4660,20 @@ opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenan
   res.status(201).json(out);
 });
 
-opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('maintenance.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('maintenance.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const tid = Number(req.params.id);
   const { status, laborCost, sparePartItemId, sparePartWarehouseId, sparePartQty } = req.body || {};
-  withTransaction(db, () => {
-    const tk = db.prepare('SELECT * FROM maintenance_requests WHERE id = ? AND property_id = ?').get(tid, pid) as
+  await withTransaction(async () => {
+    const tk = await db.prepare('SELECT * FROM maintenance_requests WHERE id = ? AND property_id = ?').get(tid, pid) as
       | { id: number; room_id: number | null; stop_sale_room: number; parts_cost: number }
       | undefined;
     if (!tk) throw new Error('Ticket not found');
 
     let addedPartsCost = 0;
     if (sparePartItemId && sparePartWarehouseId && sparePartQty) {
-      const mov = recordStockMovement(db, {
+      const mov = await recordStockMovement(db, {
         propertyId: pid,
         warehouseId: Number(sparePartWarehouseId),
         itemId: Number(sparePartItemId),
@@ -4643,19 +4688,19 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
       addedPartsCost = mov.totalCost;
     }
 
-    db.prepare(
+    await db.prepare(
       `UPDATE maintenance_requests SET
          status = COALESCE(?, status),
          labor_cost = COALESCE(?, labor_cost),
          parts_cost = parts_cost + ?,
-         completed_at = CASE WHEN ? = 'COMPLETED' THEN datetime('now') ELSE completed_at END
+         completed_at = CASE WHEN ? = 'COMPLETED' THEN ? ELSE completed_at END
        WHERE id = ?`
-    ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, addedPartsCost, status || '', tid);
+    ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, addedPartsCost, status || '', new Date().toISOString(), tid);
 
     if (status === 'COMPLETED' && tk.room_id && tk.stop_sale_room) {
-      db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
+      await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
       // Resume housekeeping tasks the maintenance block had put ON_HOLD.
-      db.prepare(
+      await db.prepare(
         `UPDATE housekeeping_tasks SET status = 'PENDING' WHERE room_id = ? AND status = 'ON_HOLD'`
       ).run(tk.room_id);
     }
@@ -4672,11 +4717,11 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
 // Points are awarded only at READY after a passed inspection, from
 // hotel_settings hk_* keys, into the append-only ledger.
 
-function hkTaskRow(db: ReturnType<typeof getDb>, pid: number, taskId: number) {
-  return db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ? AND property_id = ?').get(taskId, pid) as HkTaskRow | undefined;
+async function hkTaskRow(db: Db, pid: number, taskId: number) {
+  return await db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ? AND property_id = ?').get(taskId, pid) as HkTaskRow | undefined;
 }
 
-function hkTaskView(db: ReturnType<typeof getDb>, pid: number, t: Record<string, unknown>) {
+async function hkTaskView(db: Db, pid: number, t: Record<string, unknown>) {
   const items = normalizeChecklist(String(t.checklist_json || '[]'));
   const prog = checklistProgress(items);
   const workDate = String(t.work_date || formatDateISO());
@@ -4688,7 +4733,7 @@ function hkTaskView(db: ReturnType<typeof getDb>, pid: number, t: Record<string,
     checklist_required_done: prog.requiredDone,
     checklist_required_total: prog.requiredTotal,
     checklist_complete: prog.allRequiredDone,
-    blocking: isBlockingArrival(db, pid, Number(t.room_id), workDate)
+    blocking: await isBlockingArrival(db, pid, Number(t.room_id), workDate)
   };
 }
 
@@ -4699,7 +4744,7 @@ function hkCanSeeAll(req: AuthedRequest): boolean {
   return true;
 }
 
-opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const mine = String(req.query.mine || '') === '1' || !hkCanSeeAll(req);
@@ -4736,16 +4781,18 @@ opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeepin
     vals.push(type);
   }
   if (search) {
-    conds.push('(r.room_number LIKE ? OR u1.full_name LIKE ?)');
+    conds.push('(lower(r.room_number) LIKE lower(?) OR lower(u1.full_name) LIKE lower(?))');
     vals.push(`%${search}%`, `%${search}%`);
   }
-  const tasks = db
+  const today = formatDateISO();
+  vals.unshift(today, today);
+  const tasks = await db
     .prepare(
       `SELECT ht.*, r.room_number, r.status AS room_status, r.hk_status, r.floor_id, r.building_id,
               u1.full_name AS assigned_name, u2.full_name AS approved_name,
               (SELECT g.full_name_ar FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN guests g ON g.id = b.primary_guest_id
-                WHERE s.room_id = ht.room_id AND s.check_in_date = date('now') AND s.status = 'CONFIRMED' LIMIT 1) AS arrival_guest,
-              (SELECT s.early_check_in_requested FROM stays s WHERE s.room_id = ht.room_id AND s.check_in_date = date('now') AND s.status = 'CONFIRMED' LIMIT 1) AS early_requested
+                WHERE s.room_id = ht.room_id AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1) AS arrival_guest,
+              (SELECT s.early_check_in_requested FROM stays s WHERE s.room_id = ht.room_id AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1) AS early_requested
        FROM housekeeping_tasks ht
        JOIN rooms r ON r.id = ht.room_id
        LEFT JOIN users u1 ON u1.id = ht.assigned_to
@@ -4755,71 +4802,71 @@ opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeepin
                 ht.due_at ASC NULLS LAST, ht.id DESC LIMIT 200`
     )
     .all(...vals) as Array<Record<string, unknown>>;
-  res.json({ tasks: tasks.map((t) => hkTaskView(db, pid, t)) });
+  res.json({ tasks: await Promise.all(tasks.map(async (t) => await hkTaskView(db, pid, t))) });
 });
 
-opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.assign', 'housekeeping.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.assign', 'housekeeping.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { roomId, taskType, assignedTo, workDate, dueAt, notes, stayId } = req.body || {};
   const type = HK_TASK_TYPES.includes(taskType) ? taskType : 'CHECKOUT_CLEAN';
   const date = String(workDate || formatDateISO());
-  const out = withTransaction(db, () => {
+  const out = await withTransaction(async () => {
     // One open task per room: a new trigger while one is open upgrades
     // priority + attaches a note instead of duplicating.
-    const open = db
+    const open = await db
       .prepare(
         `SELECT * FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
          AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') ORDER BY id DESC LIMIT 1`
       )
       .get(pid, Number(roomId)) as HkTaskRow | undefined;
     if (open) {
-      const newPrio = derivePriority(db, pid, Number(roomId), type, date) === 'HIGH' || open.priority === 'HIGH' ? 'HIGH' : open.priority;
-      db.prepare('UPDATE housekeeping_tasks SET priority = ?, notes = ? WHERE id = ?').run(
+      const newPrio = await derivePriority(db, pid, Number(roomId), type, date) === 'HIGH' || open.priority === 'HIGH' ? 'HIGH' : open.priority;
+      await db.prepare('UPDATE housekeeping_tasks SET priority = ?, notes = ? WHERE id = ?').run(
         newPrio,
         `${open.notes || ''}\n[${type}] ${notes || 'مهمة إضافية لنفس الغرفة'}`.trim(),
         open.id
       );
-      return { task: hkTaskView(db, pid, hkTaskRow(db, pid, open.id) as unknown as Record<string, unknown>), deduped: true };
+      return { task: await hkTaskView(db, pid, await hkTaskRow(db, pid, open.id) as unknown as Record<string, unknown>), deduped: true };
     }
-    const room = db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ?').get(Number(roomId), pid) as { id: number } | undefined;
+    const room = await db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ?').get(Number(roomId), pid) as { id: number } | undefined;
     if (!room) throw new Error('Room not found');
-    const items = getChecklistTemplate(db, pid, type);
-    const priority = derivePriority(db, pid, Number(roomId), type, date);
-    const due = dueAt ? String(dueAt) : deriveDueAt(db, pid, Number(roomId), type, date);
-    const ins = db.prepare(
+    const items = await getChecklistTemplate(db, pid, type);
+    const priority = await derivePriority(db, pid, Number(roomId), type, date);
+    const due = dueAt ? String(dueAt) : await deriveDueAt(db, pid, Number(roomId), type, date);
+    const ins = await db.prepare(
       `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, assigned_to, status, checklist_json, notes, work_date, priority, due_at)
        VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
     );
     const id = Number(
-      ins.run(pid, Number(roomId), stayId ? Number(stayId) : null, type, assignedTo ? Number(assignedTo) : null, JSON.stringify(items), notes || '', date, priority, due).lastInsertRowid
+      (await ins.run(pid, Number(roomId), stayId ? Number(stayId) : null, type, assignedTo ? Number(assignedTo) : null, JSON.stringify(items), notes || '', date, priority, due)).lastInsertRowid
     );
-    db.prepare(
+    await db.prepare(
       `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note) VALUES (?, ?, NULL, 'PENDING', ?, ?)`
     ).run(pid, id, req.user!.id, `Created ${type}`);
-    return { task: hkTaskView(db, pid, hkTaskRow(db, pid, id) as unknown as Record<string, unknown>), deduped: false };
+    return { task: await hkTaskView(db, pid, await hkTaskRow(db, pid, id) as unknown as Record<string, unknown>), deduped: false };
   });
   broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId: (out.task as unknown as { id: number }).id });
   res.status(201).json(out);
 });
 
-opsRouter.post('/housekeeping/tasks/day-board', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/tasks/day-board', requireAuth, requirePermission('housekeeping.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const workDate = String(req.body?.workDate || formatDateISO());
-  const out = withTransaction(db, () => buildDayBoard(db, pid, workDate));
+  const out = await withTransaction(async () => await buildDayBoard(db, pid, workDate));
   broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { dayBoard: workDate, created: out.created });
   res.json({ ...out, workDate });
 });
 
-opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('housekeeping.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { taskIds, userId, auto, workDate, coverageOf, assignments } = req.body || {};
   const ids: number[] = Array.isArray(taskIds) ? taskIds.map(Number) : [];
   if (ids.length === 0 && !Array.isArray(assignments)) return res.status(400).json({ error: 'NO_TASKS', message: 'taskIds required' });
   const date = String(workDate || formatDateISO());
-  const out = withTransaction(db, () => {
+  const out = await withTransaction(async () => {
     let list: Array<{ taskId: number; userId: number }> = [];
     if (Array.isArray(assignments)) {
       // Explicit per-task mapping (coverage confirm): each cover keeps
@@ -4829,7 +4876,7 @@ opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('hou
         .filter((a) => a && a.taskId && a.userId)
         .map((a) => ({ taskId: Number(a.taskId), userId: Number(a.userId) }));
     } else if (auto) {
-      const { suggestions, unassigned } = suggestAssignment(db, pid, ids, date);
+      const { suggestions, unassigned } = await suggestAssignment(db, pid, ids, date);
       list = suggestions.map((s) => ({ taskId: s.taskId, userId: s.userId }));
       if (unassigned.length > 0) {
         return { applied: [] as Array<{ taskId: number; userId: number }>, unassigned, auto: true };
@@ -4840,16 +4887,16 @@ opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('hou
     }
     const applied: Array<{ taskId: number; userId: number }> = [];
     for (const a of list) {
-      const task = hkTaskRow(db, pid, a.taskId);
+      const task = await hkTaskRow(db, pid, a.taskId);
       if (!task || task.status === 'READY' || task.status === 'CANCELLED') continue;
       const prev = task.assigned_to;
       const isCover = Boolean(coverageOf) || Array.isArray(assignments); // explicit mapping = coverage confirm
-      db.prepare('UPDATE housekeeping_tasks SET assigned_to = ?, coverage_of = CASE WHEN ? THEN id ELSE coverage_of END WHERE id = ?').run(
+      await db.prepare('UPDATE housekeeping_tasks SET assigned_to = ?, coverage_of = CASE WHEN ? THEN id ELSE coverage_of END WHERE id = ?').run(
         a.userId,
-        isCover ? 1 : 0,
+        isCover ? true : false,
         a.taskId
       );
-      db.prepare(
+      await db.prepare(
         `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(pid, a.taskId, task.status, task.status, req.user!.id, `REASSIGNED${coverageOf ? '_COVERAGE' : ''}: ${prev ?? 'unassigned'} -> ${a.userId}`);
@@ -4861,52 +4908,52 @@ opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('hou
   res.json(out);
 });
 
-opsRouter.post('/housekeeping/tasks/coverage-suggest', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/tasks/coverage-suggest', requireAuth, requirePermission('housekeeping.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { absentUserId, workDate } = req.body || {};
   if (!absentUserId) return res.status(400).json({ error: 'ABSENT_USER_REQUIRED', message: 'absentUserId required' });
-  const out = suggestCoverage(db, pid, Number(absentUserId), String(workDate || formatDateISO()));
+  const out = await suggestCoverage(db, pid, Number(absentUserId), String(workDate || formatDateISO()));
   res.json(out);
 });
 
 // Explicit inspect verb: score + pass/fail. The inspector is never the
 // assignee (enforced in the service); score < pass threshold fails.
-opsRouter.post('/housekeeping/tasks/:id/inspect', requireAuth, requirePermission('housekeeping.inspect'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/tasks/:id/inspect', requireAuth, requirePermission('housekeeping.inspect'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const taskId = Number(req.params.id);
   const { score, note, pass } = req.body || {};
-  const settings = getHkSettings(db, pid);
+  const settings = await getHkSettings(db, pid);
   const numScore = score === undefined || score === null ? null : Number(score);
   const to = pass === undefined ? (numScore !== null && numScore >= settings.inspectionPassScore ? 'INSPECTED' : 'NEEDS_RECLEAN') : pass ? 'INSPECTED' : 'NEEDS_RECLEAN';
-  const out = withTransaction(db, () => {
-    const task = hkTaskRow(db, pid, taskId);
+  const out = await withTransaction(async () => {
+    const task = await hkTaskRow(db, pid, taskId);
     if (!task) throw new Error('Task not found');
     if (task.status === 'NEEDS_RECLEAN' && to === 'NEEDS_RECLEAN') throw new Error('ALREADY_NEEDS_RECLEAN');
     // Third fail escalates: max 2 re-cleans, then the supervisor decides
     // (task stays NEEDS_RECLEAN with a flag note; no silent 3rd loop).
     if (to === 'NEEDS_RECLEAN' && task.reclean_count >= 2) {
-      db.prepare(
+      await db.prepare(
         `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note, score)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       ).run(pid, taskId, task.status, 'NEEDS_RECLEAN', req.user!.id, `ESCALATED: 3rd fail — supervisor decision required. ${note || ''}`, numScore);
-      return { task: hkTaskView(db, pid, task as unknown as Record<string, unknown>), escalated: true, to };
+      return { task: await hkTaskView(db, pid, task as unknown as Record<string, unknown>), escalated: true, to };
     }
-    const updated = applyTaskTransition(db, pid, task, to, req.user!, { score: numScore, note: note || '' });
-    return { task: hkTaskView(db, pid, updated as unknown as Record<string, unknown>), escalated: false, to };
+    const updated = await applyTaskTransition(db, pid, task, to, req.user!, { score: numScore, note: note || '' });
+    return { task: await hkTaskView(db, pid, updated as unknown as Record<string, unknown>), escalated: false, to };
   });
   broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId, status: to });
   res.json(out);
 });
 
-opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('housekeeping.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const taskId = Number(req.params.id);
   const { status, checklistJson, lostFoundNotes, notes, assignedTo, score, note } = req.body || {};
-  const out = withTransaction(db, () => {
-    let task = hkTaskRow(db, pid, taskId);
+  const out = await withTransaction(async () => {
+    let task = await hkTaskRow(db, pid, taskId);
     if (!task) throw new Error('Task not found');
 
     // Reassignment (manager/supervisor only) — logs history.
@@ -4917,12 +4964,12 @@ opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('house
       }
       if (!perms.includes('housekeeping.assign')) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'ASSIGN_PERMISSION_REQUIRED', 403);
       const prev = task.assigned_to;
-      db.prepare('UPDATE housekeeping_tasks SET assigned_to = ? WHERE id = ?').run(Number(assignedTo), taskId);
-      db.prepare(
+      await db.prepare('UPDATE housekeeping_tasks SET assigned_to = ? WHERE id = ?').run(Number(assignedTo), taskId);
+      await db.prepare(
         `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(pid, taskId, task.status, task.status, req.user!.id, `REASSIGNED: ${prev ?? 'unassigned'} -> ${assignedTo}`);
-      task = hkTaskRow(db, pid, taskId)!;
+      task = (await hkTaskRow(db, pid, taskId))!;
     }
 
     // Checklist ticking: stamp done_at/done_by for newly ticked items so
@@ -4938,41 +4985,41 @@ opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('house
         if (!it.done) return { ...it, done_at: null, done_by: null };
         return { ...it, done_at: old?.done_at || now, done_by: old?.done_by ?? req.user!.id };
       });
-      db.prepare('UPDATE housekeeping_tasks SET checklist_json = ? WHERE id = ?').run(JSON.stringify(stamped), taskId);
-      task = hkTaskRow(db, pid, taskId)!;
+      await db.prepare('UPDATE housekeeping_tasks SET checklist_json = ? WHERE id = ?').run(JSON.stringify(stamped), taskId);
+      task = (await hkTaskRow(db, pid, taskId))!;
     }
 
     if (lostFoundNotes !== undefined && lostFoundNotes !== null) {
-      db.prepare('UPDATE housekeeping_tasks SET lost_found_notes = ? WHERE id = ?').run(String(lostFoundNotes), taskId);
+      await db.prepare('UPDATE housekeeping_tasks SET lost_found_notes = ? WHERE id = ?').run(String(lostFoundNotes), taskId);
     }
     if (notes !== undefined && notes !== null) {
-      db.prepare('UPDATE housekeeping_tasks SET notes = ? WHERE id = ?').run(String(notes), taskId);
+      await db.prepare('UPDATE housekeeping_tasks SET notes = ? WHERE id = ?').run(String(notes), taskId);
     }
 
     if (status) {
-      task = hkTaskRow(db, pid, taskId)!;
+      task = (await hkTaskRow(db, pid, taskId))!;
       // The old free dropdown is gone: every move goes through the state
       // machine (validateTransition), with inspector separation.
-      const updated = applyTaskTransition(db, pid, task, String(status), req.user!, {
+      const updated = await applyTaskTransition(db, pid, task, String(status), req.user!, {
         score: score === undefined ? null : Number(score),
         note: note || ''
       });
       broadcastEvent(pid, 'HOUSEKEEPING_CHANGED', { taskId, status });
-      return { task: hkTaskView(db, pid, updated as unknown as Record<string, unknown>) };
+      return { task: await hkTaskView(db, pid, updated as unknown as Record<string, unknown>) };
     }
-    task = hkTaskRow(db, pid, taskId)!;
-    return { task: hkTaskView(db, pid, task as unknown as Record<string, unknown>) };
+    task = (await hkTaskRow(db, pid, taskId))!;
+    return { task: await hkTaskView(db, pid, task as unknown as Record<string, unknown>) };
   });
   res.json(out);
 });
 
-opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
   const workDate = String(req.query.workDate || today);
 
-  const roomStats = db
+  const roomStats = await db
     .prepare(
       `SELECT
          COUNT(*) AS total,
@@ -4984,11 +5031,11 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS oos,
          SUM(CASE WHEN status = 'AVAILABLE' AND hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS vacant_clean,
          SUM(CASE WHEN status IN ('AVAILABLE','DIRTY') AND hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS vacant_dirty
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active = true`
     )
     .get(pid) as Record<string, number>;
 
-  const taskStats = db
+  const taskStats = await db
     .prepare(
       `SELECT
          COUNT(*) AS total,
@@ -5001,7 +5048,7 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
     .get(pid, workDate) as Record<string, number>;
 
   // Blocking arrivals: arrival today AND room not ready.
-  const blocking = db
+  const blocking = await db
     .prepare(
       `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
               s.early_check_in_requested, s.early_check_in_time, g.vip_level,
@@ -5019,21 +5066,21 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
     )
     .all(workDate, pid, workDate) as Array<Record<string, unknown>>;
 
-  const earlyWaiting = db
+  const earlyWaiting = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM stays s WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
-       AND s.early_check_in_requested = 1
+       AND s.early_check_in_requested = true
        AND EXISTS (SELECT 1 FROM rooms r WHERE r.id = s.room_id AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED'))`
     )
     .get(pid, workDate) as { c: number };
 
-  const checkoutsPending = db
+  const checkoutsPending = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_IN'`
     )
     .get(pid, workDate) as { c: number };
 
-  const vipArrivals = db
+  const vipArrivals = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN guests g ON g.id = b.primary_guest_id
        WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' AND COALESCE(g.vip_level, 0) > 0`
@@ -5041,7 +5088,7 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
     .get(pid, workDate) as { c: number };
 
   const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-  const slaDue = db
+  const slaDue = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM housekeeping_tasks
        WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL AND due_at <= ?
@@ -5049,24 +5096,46 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
     )
     .get(pid, workDate, nowStamp) as { c: number };
 
-  const avgRow = db
+  // Average cleaning minutes, computed in JS (julianday is
+  // SQLite-only). AVG ignores NULLs in SQL, so unparseable timestamps
+  // are skipped and no countable rows average to null — exactly the
+  // old AVG((julianday(completed_at)-julianday(started_at))*24*60).
+  // Timestamps arrive as ISO (pg timestamptz, e.g. '... +00') or
+  // legacy SQLite space-format (UTC) — normalise like reportsService.
+  const parseTsMs = (s: string): number => {
+    let t = String(s || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return new Date(`${t}T00:00:00Z`).getTime();
+    if (!t.includes('T')) t = t.replace(' ', 'T');
+    if (/[+-]\d{2}$/.test(t)) t += ':00';
+    else if (!/[Zz]$/.test(t) && !/[+-]\d{2}:\d{2}$/.test(t)) t += 'Z';
+    return new Date(t).getTime();
+  };
+  const avgRows = await db
     .prepare(
-      `SELECT AVG((julianday(completed_at) - julianday(started_at)) * 24 * 60) AS avg_min
-       FROM housekeeping_tasks
+      `SELECT started_at, completed_at FROM housekeeping_tasks
        WHERE property_id = ? AND work_date = ? AND status = 'READY' AND started_at IS NOT NULL AND completed_at IS NOT NULL`
     )
-    .get(pid, workDate) as { avg_min: number | null };
+    .all(pid, workDate) as Array<{ started_at: string; completed_at: string }>;
+  let avgMinSum = 0;
+  let avgMinCount = 0;
+  for (const r of avgRows) {
+    const ms = parseTsMs(r.completed_at) - parseTsMs(r.started_at);
+    if (!Number.isFinite(ms)) continue;
+    avgMinSum += ms / 60000;
+    avgMinCount += 1;
+  }
+  const avgMin = avgMinCount > 0 ? avgMinSum / avgMinCount : null;
 
   const todayTotal = Number(taskStats.total || 0);
   const todayReady = Number(taskStats.ready || 0);
   const progressPct = todayTotal > 0 ? Math.round((todayReady / todayTotal) * 100) : 100;
 
   // Floor heat map: per floor, rooms by hk_status.
-  const floors = db
+  const floors = await db
     .prepare(
       `SELECT f.id AS floor_id, f.name_ar AS floor_name, r.id AS room_id, r.room_number, r.hk_status, r.status
        FROM floors f JOIN rooms r ON r.floor_id = f.id
-       WHERE f.property_id = ? AND r.property_id = ? AND r.is_active = 1
+       WHERE f.property_id = ? AND r.property_id = ? AND r.is_active = true
        ORDER BY f.floor_number, r.room_number`
     )
     .all(pid, pid) as Array<{ floor_id: number; floor_name: string; room_id: number; room_number: string; hk_status: string; status: string }>;
@@ -5100,35 +5169,36 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
       tasksToday: todayTotal,
       tasksReadyToday: todayReady,
       todayProgressPct: progressPct,
-      avgCleaningMinutes: avgRow.avg_min !== null ? Math.round(avgRow.avg_min) : null
+      avgCleaningMinutes: avgMin !== null ? Math.round(avgMin) : null
     },
     blocking,
     heatMap
   });
 });
 
-opsRouter.get('/housekeeping/team', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/team', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const workDate = String(req.query.workDate || formatDateISO());
-  const keepers = listHousekeepers(db, pid);
-  const team = keepers.map((k) => {
-    const attendance = attendanceStatusFor(db, pid, k.employee_id, k.user_id, workDate);
+  const nextWorkDate = /^\d{4}-\d{2}-\d{2}$/.test(workDate) ? new Date(new Date(`${workDate}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10) : workDate;
+  const keepers = await listHousekeepers(db, pid);
+  const team = await Promise.all(keepers.map(async (k) => {
+    const attendance = await attendanceStatusFor(db, pid, k.employee_id, k.user_id, workDate);
     const load = k.user_id
-      ? (db.prepare(
+      ? (await db.prepare(
           `SELECT COUNT(*) AS open, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS done
            FROM housekeeping_tasks WHERE property_id = ? AND assigned_to = ? AND work_date = ?`
         ).get(pid, k.user_id, workDate) as { open: number; done: number })
       : { open: 0, done: 0 };
     const pts = k.employee_id
-      ? (db.prepare(
+      ? (await db.prepare(
           `SELECT COALESCE(SUM(points), 0) AS p FROM housekeeping_points_ledger WHERE property_id = ? AND employee_id = ? AND period_day = ?`
         ).get(pid, k.employee_id, workDate) as { p: number }).p
       : 0;
     const avg = k.user_id
-      ? (db.prepare(
-          `SELECT AVG(inspection_score) AS a FROM housekeeping_tasks WHERE property_id = ? AND assigned_to = ? AND status = 'READY' AND inspection_score IS NOT NULL AND date(completed_at) = ?`
-        ).get(pid, k.user_id, workDate) as { a: number | null }).a
+      ? (await db.prepare(
+          `SELECT AVG(inspection_score) AS a FROM housekeeping_tasks WHERE property_id = ? AND assigned_to = ? AND status = 'READY' AND inspection_score IS NOT NULL AND completed_at >= ? AND completed_at < ?`
+        ).get(pid, k.user_id, workDate, nextWorkDate) as { a: number | null }).a
       : null;
     return {
       employee_id: k.employee_id,
@@ -5141,17 +5211,17 @@ opsRouter.get('/housekeeping/team', requireAuth, requirePermission('housekeeping
       points_today: Number(pts || 0),
       avg_score: avg !== null ? Math.round(avg * 10) / 10 : null
     };
-  });
+  }));
   res.json({ workDate, team });
 });
 
-opsRouter.get('/housekeeping/leaderboard', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/leaderboard', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const period = (String(req.query.period || 'day') === 'week' ? 'week' : String(req.query.period || 'day') === 'month' ? 'month' : 'day') as 'day' | 'week' | 'month';
   const refDate = String(req.query.date || formatDateISO());
-  const board = hkLeaderboard(db, pid, period, refDate);
-  const settings = getHkSettings(db, pid);
+  const board = await hkLeaderboard(db, pid, period, refDate);
+  const settings = await getHkSettings(db, pid);
   // Housekeepers without view_team see only their own row.
   const perms = req.user!.permissions || [];
   const canSeeAll = perms.includes('housekeeping.view_team') || perms.includes('housekeeping.assign');
@@ -5159,43 +5229,43 @@ opsRouter.get('/housekeeping/leaderboard', requireAuth, requirePermission('house
   res.json({ period, refDate, pointsEnabled: settings.pointsEnabled, leaderboard: rows });
 });
 
-opsRouter.get('/housekeeping/points-settings', requireAuth, requirePermission('housekeeping.points_manage'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/points-settings', requireAuth, requirePermission('housekeeping.points_manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json({ settings: getHkSettingsRaw(db, req.user!.propertyId) });
+  res.json({ settings: await getHkSettingsRaw(db, req.user!.propertyId) });
 });
 
-opsRouter.get('/housekeeping/templates', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/templates', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const templates = db
+  const templates = await db
     .prepare(
-      `SELECT * FROM housekeeping_checklist_templates WHERE property_id = ? AND is_active = 1 ORDER BY task_type, sort_order`
+      `SELECT * FROM housekeeping_checklist_templates WHERE property_id = ? AND is_active = true ORDER BY task_type, sort_order`
     )
     .all(req.user!.propertyId);
   res.json({ templates });
 });
 
-opsRouter.post('/housekeeping/templates', requireAuth, requirePermission('housekeeping.assign'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/templates', requireAuth, requirePermission('housekeeping.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { taskType, itemLabelAr, itemLabelEn, isRequired } = req.body || {};
   if (!taskType || !itemLabelAr) return res.status(400).json({ error: 'INVALID_TEMPLATE', message: 'taskType and itemLabelAr required' });
-  const maxOrd = db
+  const maxOrd = await db
     .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM housekeeping_checklist_templates WHERE property_id = ? AND task_type = ?')
     .get(req.user!.propertyId, taskType) as { m: number };
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO housekeeping_checklist_templates (property_id, task_type, item_label_ar, item_label_en, is_required, sort_order)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(req.user!.propertyId, taskType, itemLabelAr, itemLabelEn || '', isRequired ? 1 : 0, (maxOrd.m || 0) + 1);
+    .run(req.user!.propertyId, taskType, itemLabelAr, itemLabelEn || '', isRequired ? true : false, (maxOrd.m || 0) + 1);
   res.status(201).json({ id: Number(ins.lastInsertRowid) });
 });
 
 // ===== LOST & FOUND =====
-opsRouter.get('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = String(req.query.status || '');
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT lf.*, r.room_number, u.full_name AS found_by_name
        FROM lost_found_items lf
@@ -5208,12 +5278,12 @@ opsRouter.get('/housekeeping/lost-found', requireAuth, requirePermission('housek
   res.json({ items: rows });
 });
 
-opsRouter.post('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
+opsRouter.post('/housekeeping/lost-found', requireAuth, requirePermission('housekeeping.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { roomId, stayId, taskId, itemName, description, notes } = req.body || {};
   if (!itemName) return res.status(400).json({ error: 'ITEM_NAME_REQUIRED', message: 'itemName required' });
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO lost_found_items (property_id, room_id, stay_id, task_id, item_name, description, found_by, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -5232,46 +5302,46 @@ opsRouter.post('/housekeeping/lost-found', requireAuth, requirePermission('house
   res.status(201).json({ id: Number(ins.lastInsertRowid) });
 });
 
-opsRouter.patch('/housekeeping/lost-found/:id', requireAuth, requirePermission('housekeeping.operate'), (req: AuthedRequest, res) => {
+opsRouter.patch('/housekeeping/lost-found/:id', requireAuth, requirePermission('housekeeping.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { status, claimedByName, handedTo, notes } = req.body || {};
-  const item = db.prepare('SELECT * FROM lost_found_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
+  const item = await db.prepare('SELECT * FROM lost_found_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
   if (!item) return res.status(404).json({ error: 'NOT_FOUND', message: 'Lost & found item not found' });
   if (status && !['HELD', 'CLAIMED', 'DISPOSED', 'HANDED_TO_GUEST'].includes(status)) {
     return res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid lost & found status' });
   }
-  db.prepare(
+  await db.prepare(
     `UPDATE lost_found_items SET
        status = COALESCE(?, status),
        claimed_by_name = COALESCE(?, claimed_by_name),
-       claimed_at = CASE WHEN ? IN ('CLAIMED','HANDED_TO_GUEST') THEN datetime('now') ELSE claimed_at END,
+       claimed_at = CASE WHEN ? IN ('CLAIMED','HANDED_TO_GUEST') THEN ? ELSE claimed_at END,
        handed_to = COALESCE(?, handed_to),
        notes = COALESCE(?, notes)
      WHERE id = ?`
-  ).run(status ?? null, claimedByName ?? null, status || '', handedTo ?? null, notes ?? null, id);
+  ).run(status ?? null, claimedByName ?? null, status || '', new Date().toISOString(), handedTo ?? null, notes ?? null, id);
   res.json({ ok: true });
 });
 
 // ===== HR & PAYROLL =====
-opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const employees = db.prepare('SELECT * FROM employees WHERE property_id = ? ORDER BY id').all(pid) as Array<Record<string, unknown>>;
-  const attendance = db
+  const employees = await db.prepare('SELECT * FROM employees WHERE property_id = ? ORDER BY id').all(pid) as Array<Record<string, unknown>>;
+  const attendance = await db
     .prepare(
       `SELECT al.*, e.full_name, e.department FROM attendance_logs al JOIN employees e ON e.id = al.employee_id
        WHERE al.property_id = ? ORDER BY al.work_date DESC LIMIT 100`
     )
     .all(pid);
-  const leaves = db
+  const leaves = await db
     .prepare(
       `SELECT lr.*, e.full_name, e.department FROM leave_requests lr JOIN employees e ON e.id = lr.employee_id
        WHERE lr.property_id = ? ORDER BY lr.id DESC LIMIT 50`
     )
     .all(pid);
-  const payroll = db
+  const payroll = await db
     .prepare(
       `SELECT pe.*, e.full_name, e.department FROM payroll_entries pe JOIN employees e ON e.id = pe.employee_id
        WHERE pe.property_id = ? ORDER BY pe.period_month DESC, pe.id DESC LIMIT 100`
@@ -5279,18 +5349,18 @@ opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), (req: A
     .all(pid);
   // HR dashboard numbers (new overview fields; the legacy arrays above
   // keep feeding the old page until the frontend replaces it).
-  const today = todayBoard(db, pid);
+  const today = await todayBoard(db, pid);
   const currentMonth = new Date().toISOString().slice(0, 7);
-  const currentRun = db
+  const currentRun = await db
     .prepare(`SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? ORDER BY id DESC LIMIT 1`)
     .get(pid, currentMonth) as { voucher_number?: string; status?: string; net_total?: number } | undefined;
-  const openAdvances = db
+  const openAdvances = await db
     .prepare(
       `SELECT a.*, e.full_name, e.employee_code FROM employee_advances a JOIN employees e ON e.id = a.employee_id
        WHERE a.property_id = ? AND a.status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING') ORDER BY a.id DESC`
     )
     .all(pid);
-  const payDay = Number(getSetting(db, pid, 'hr_pay_day', '28'));
+  const payDay = Number(await getSetting(db, pid, 'hr_pay_day', '28'));
   res.json({
     employees: employees.map((e) => stripSalaryFields(e, req.user!)),
     attendance,
@@ -5306,19 +5376,19 @@ opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), (req: A
         }
       : null,
     openAdvances,
-    pointsTop5: pointsLeaderboard(db, pid, 'month').slice(0, 5)
+    pointsTop5: (await pointsLeaderboard(db, pid, 'month')).slice(0, 5)
   });
 });
 
-opsRouter.post('/hr/employees', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
+opsRouter.post('/hr/employees', requireAuth, requirePermission('hr.manage'), async (req: AuthedRequest, res) => {
   // Delegates to the same service as POST /hr/employees in hrRoutes
   // (user linking, allowances, salary history) — whichever router
   // wins the mount order, the behaviour is identical.
   const db = getDb();
   const { employeeCode, fullName, department, jobTitle, phone, hireDate, baseSalary, shiftName, userId, nationalId, allowances, salaryEffectiveFrom, defaultContainerId } = req.body || {};
   try {
-    const emp = withTransaction(db, () =>
-      createEmployee(db, req.user!.propertyId, {
+    const emp = await withTransaction(async () =>
+      await createEmployee(db, req.user!.propertyId, {
         employeeCode, fullName, department, jobTitle, phone, hireDate,
         baseSalary: Number(baseSalary || 0), shiftName, userId, nationalId,
         allowances, salaryEffectiveFrom, defaultContainerId
@@ -5331,22 +5401,25 @@ opsRouter.post('/hr/employees', requireAuth, requirePermission('hr.manage'), (re
   }
 });
 
-opsRouter.post('/hr/attendance', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
+opsRouter.post('/hr/attendance', requireAuth, requirePermission('hr.manage'), async (req: AuthedRequest, res) => {
   const { employeeId, workDate, shiftName, status, notes } = req.body || {};
-  getDb()
+  await getDb()
     .prepare(
-      `INSERT OR REPLACE INTO attendance_logs (property_id, employee_id, work_date, shift_name, check_in_at, status, notes)
-       VALUES (?, ?, ?, ?, datetime('now'), ?, ?)`
+      `INSERT INTO attendance_logs (property_id, employee_id, work_date, shift_name, check_in_at, status, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (employee_id, work_date) DO UPDATE SET
+         property_id = excluded.property_id, shift_name = excluded.shift_name,
+         check_in_at = excluded.check_in_at, status = excluded.status, notes = excluded.notes`
     )
-    .run(req.user!.propertyId, Number(employeeId), workDate || formatDateISO(), shiftName || 'MORNING', status || 'PRESENT', notes || '');
+    .run(req.user!.propertyId, Number(employeeId), workDate || formatDateISO(), shiftName || 'MORNING', new Date().toISOString(), status || 'PRESENT', notes || '');
   res.status(201).json({ ok: true });
 });
 
-opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => {
+opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { employeeId, periodMonth, bonuses, advances, deductions, cashBoxId, containerId } = req.body || {};
-    const emp = db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(Number(employeeId), pid) as
+    const emp = await db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(Number(employeeId), pid) as
       | { id: number; full_name: string; base_salary: number }
       | undefined;
     if (!emp) throw new Error('Employee not found');
@@ -5364,8 +5437,8 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
     // and Salaries Payable was never credited at all, so a month-end
     // buffet deduction (PAYROLL settlement, Dr Salaries Payable)
     // drove that liability negative.
-    const salaryPayableId = getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
-    const accrualJe = postJournalEntry(db, {
+    const salaryPayableId = await getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
+    const accrualJe = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'HR_PAYROLL',
@@ -5373,7 +5446,7 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
       description: `استحقاق راتب ${emp.full_name} (${periodMonth})`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: getAccountIdByRole(db, pid, 'EXP_PAYROLL'), debit: net, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id, costCenterId: getCostCenterIdByCode(db, pid, 'CC-ADMIN') },
+        { accountId: await getAccountIdByRole(db, pid, 'EXP_PAYROLL'), debit: net, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-ADMIN') },
         { accountId: salaryPayableId, debit: 0, credit: net, partyType: 'EMPLOYEE', partyId: emp.id }
       ]
     });
@@ -5383,7 +5456,7 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
     // buffet amounts already settled against the salary via the
     // month-end PAYROLL settlement. Run the settlement BEFORE payroll
     // so the deduction actually reduces the cash paid.
-    const payableRow = db
+    const payableRow = await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
          FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -5396,18 +5469,18 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
       // Default paying container: the container behind the CASH_MAIN
       // GL account (CB-MAIN), or the caller-picked container. Must be
       // base currency.
-      const payTarget = resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_MAIN' });
+      const payTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_MAIN' });
       if (!payTarget) throw new Error('A cash box is required to pay the salary');
       const payBox = payTarget.box;
       const payContainer = payTarget.container;
       const payName = payContainer ? payContainer.name_ar : payBox.name_ar;
-      if (payContainer) assertContainerCurrency(db, pid, payContainer, getBaseCurrency(db, pid));
-      else assertCashBoxBaseCurrency(db, pid, payBox);
-      const payLiveBalance = payContainer ? containerLiveBalance(db, pid, payContainer) : payBox.current_balance;
+      if (payContainer) await assertContainerCurrency(db, pid, payContainer, await getBaseCurrency(db, pid));
+      else await assertCashBoxBaseCurrency(db, pid, payBox);
+      const payLiveBalance = payContainer ? await containerLiveBalance(db, pid, payContainer) : payBox.current_balance;
       if (payLiveBalance < cashToPay) {
         throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${payName} غير كافٍ لدفع الراتب (${payLiveBalance})`, 409);
       }
-      paymentJe = postJournalEntry(db, {
+      paymentJe = await postJournalEntry(db, {
         propertyId: pid,
         entryDate: formatDateISO(),
         sourceModule: 'HR_PAYROLL',
@@ -5423,7 +5496,7 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
         // Payroll pays out of the RESOLVED box's portion (the acting
         // box — CB-MAIN by default, or the caller-picked box), never
         // the container's primary portion (migration 023).
-        applyContainerDelta(db, pid, payContainer, -cashToPay, {
+        await applyContainerDelta(db, pid, payContainer, -cashToPay, {
           txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
           description: `صرف راتب ${emp.full_name} (${periodMonth})`,
           journalEntryId: paymentJe.id, boxId: payBox.id, userId: req.user!.id,
@@ -5431,15 +5504,15 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
         });
       } else {
         const newBal = roundMoney(payBox.current_balance - cashToPay);
-        db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, payBox.id);
-        db.prepare(
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, payBox.id);
+        await db.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'PAYROLL', ?, ?, ?, ?)`
         ).run(pid, payBox.id, cashToPay, -cashToPay, newBal, `${emp.id}-${periodMonth}`, `صرف راتب ${emp.full_name} (${periodMonth})`, paymentJe.id, req.user!.id);
       }
     }
 
-    const ins = db
+    const ins = await db
       .prepare(
         `INSERT INTO payroll_entries (property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary, status, journal_entry_id, created_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -5454,7 +5527,7 @@ opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), (req:
 // (no electricity tab), ready-made period presets, one CSV per tab,
 // print. READ-ONLY — every figure comes from the same live sources
 // the GL page uses (see server/services/reportsService.ts).
-opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view'), (req: AuthedRequest, res) => {
+opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   let range;
@@ -5466,10 +5539,10 @@ opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view')
     }
     throw e;
   }
-  const data = getReportsData(db, pid, range);
+  const data = await getReportsData(db, pid, range);
   // Full original statements object (same functions, same range) so the
   // old shape stays exactly backward compatible.
-  const statements = getFinancialStatements(db, pid, range.startDate, range.endDate);
+  const statements = await getFinancialStatements(db, pid, range.startDate, range.endDate);
 
   // Backward-compatible top-level shape (same keys as before) + new sections.
   res.json({
@@ -5500,17 +5573,17 @@ opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view')
   });
 });
 
-opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'), (req: AuthedRequest, res) => {
+opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const tb = getTrialBalance(db, pid);
-  const bookings = db
+  const tb = await getTrialBalance(db, pid);
+  const bookings = await db
     .prepare(
       `SELECT bk.booking_number, g.full_name_ar AS guest_name, bk.status, bk.created_at
        FROM bookings bk JOIN guests g ON g.id = bk.primary_guest_id WHERE bk.property_id = ? ORDER BY bk.id DESC`
     )
     .all(pid);
-  const payments = db
+  const payments = await db
     .prepare('SELECT payment_number, direction, payment_method, amount, status, gateway_status, created_at FROM payments WHERE property_id = ? ORDER BY id DESC')
     .all(pid);
 
@@ -5526,7 +5599,7 @@ opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
 });
 
 // One CSV per report tab. Same range rules as /reports/summary.
-opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.export'), (req: AuthedRequest, res) => {
+opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.export'), async (req: AuthedRequest, res) => {
   const tab = String(req.params.tab || '');
   if (!(REPORT_TABS as string[]).includes(tab)) {
     return res.status(400).json({ error: 'UNKNOWN_TAB', message: `tab must be one of: ${REPORT_TABS.join(', ')}` });
@@ -5540,7 +5613,7 @@ opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.expor
     }
     throw e;
   }
-  const data = getReportsData(getDb(), req.user!.propertyId, range);
+  const data = await getReportsData(getDb(), req.user!.propertyId, range);
   const csv = buildReportCsv(tab as ReportTab, data);
   const fileName = `kelany-report-${tab}-${range.startDate}_${range.endDate}.csv`;
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');

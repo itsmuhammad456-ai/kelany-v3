@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 types.setTypeParser(1700, (v) => parseFloat(v)); // numeric -> number
 types.setTypeParser(20, (v) => parseInt(v, 10)); // int8 -> number
+types.setTypeParser(16, (v) => (v === 't' ? 1 : 0)); // boolean -> 0/1, exactly like SQLite (node:sqlite returns INTEGER 0/1 for boolean columns). The whole app — server truthy checks AND the frontend's strict `=== 1` comparisons — relies on 0/1, so Postgres must not return native true/false here.
 types.setTypeParser(1114, (v) => v); // timestamp -> ISO string
 types.setTypeParser(1184, (v) => v); // timestamptz -> ISO string
 types.setTypeParser(1082, (v) => v); // date -> 'YYYY-MM-DD' string
@@ -48,6 +49,10 @@ function getPool(): Pool {
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
+    // Session timezone UTC, set at connection startup (no race): the
+    // converted code keeps `date(col)` filters and space-format bounds,
+    // which match the SQLite (UTC) behaviour only under a UTC session.
+    options: '-c timezone=UTC',
   });
   return pool;
 }

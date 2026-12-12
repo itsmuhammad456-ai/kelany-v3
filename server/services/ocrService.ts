@@ -385,8 +385,8 @@ async function recognizeWithEngine(
 ): Promise<OcrJobResult> {
   const useTesseract =
     engineChoice === 'tesseract' || kind === 'mrz' || opts.languageSet.startsWith('cjk');
-  if (useTesseract) return getOcrPool().recognize(image, opts);
-  return getPaddleEngine().recognize(image, opts);
+  if (useTesseract) return await getOcrPool().recognize(image, opts);
+  return await getPaddleEngine().recognize(image, opts);
 }
 
 /** Engine name reported on a scan result (first-pass engine). */
@@ -2369,7 +2369,7 @@ async function cropUserZone(input: Buffer, zone: UserZone): Promise<Buffer> {
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(oriented).extract({ left, top, width, height }).jpeg({ quality: 90 }).toBuffer();
+  return await sharp(oriented).extract({ left, top, width, height }).jpeg({ quality: 90 }).toBuffer();
 }
 
 /**
@@ -2400,7 +2400,7 @@ async function cropUserZoneStrip(input: Buffer, zone: UserZone): Promise<Buffer>
   const top = Math.max(0, Math.floor(h * zone.y));
   const width = Math.min(w - left, Math.max(1, Math.floor(w * zone.width)));
   const height = Math.min(h - top, Math.max(1, Math.floor(h * zone.height)));
-  return sharp(oriented)
+  return await sharp(oriented)
     .extract({ left, top, width, height })
     .resize({ width: 1600, kernel: 'lanczos3' })
     .greyscale()
@@ -3033,9 +3033,9 @@ export async function refocusOcrField(
     };
     const variants: Array<{ name: string; build: () => Promise<Buffer> }> = [
       { name: 'raw', build: async () => baseStrip },
-      { name: 'upscaled-2x', build: async () => sharp(baseStrip).resize({ width: 3200, kernel: 'lanczos3' }).png().toBuffer() },
-      { name: 'rotated+3', build: async () => sharp(baseStrip).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
-      { name: 'rotated-3', build: async () => sharp(baseStrip).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
+      { name: 'upscaled-2x', build: async () => await sharp(baseStrip).resize({ width: 3200, kernel: 'lanczos3' }).png().toBuffer() },
+      { name: 'rotated+3', build: async () => await sharp(baseStrip).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
+      { name: 'rotated-3', build: async () => await sharp(baseStrip).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
     ];
     if (zoneSource === 'drawn') {
       // Drawn zone: the de-slanted strip is the most different evidence
@@ -3046,7 +3046,7 @@ export async function refocusOcrField(
         build: async () => {
           const m = await mappedZone();
           if (!m) throw new Error('no mapped zone');
-          return cropUserZoneStrip(m.flat, m.zone);
+          return await cropUserZoneStrip(m.flat, m.zone);
         }
       });
     }
@@ -3080,18 +3080,18 @@ export async function refocusOcrField(
         build: async () => {
           const m = await mappedZone();
           if (!m) throw new Error('no mapped zone');
-          return cropZone(m.flat, m.zone);
+          return await cropZone(m.flat, m.zone);
         }
       },
       {
         name: 'wider',
-        build: async () => cropZone(base, focusExpandZone(zone!, 0.15))
+        build: async () => await cropZone(base, focusExpandZone(zone!, 0.15))
       }
     );
   }
   variants.push(
-    { name: 'rotated+3', build: async () => sharp(baseCrop).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
-    { name: 'rotated-3', build: async () => sharp(baseCrop).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
+    { name: 'rotated+3', build: async () => await sharp(baseCrop).rotate(3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() },
+    { name: 'rotated-3', build: async () => await sharp(baseCrop).rotate(-3, { background: { r: 255, g: 255, b: 255 } }).png().toBuffer() }
   );
   for (const v of variants) {
     if (!budgetLeft()) { warnings.push(`Focus budget (${FOCUS_FIELD_BUDGET_MS / 1000}s) reached after ${variantsTried.length} variants.`); break; }
@@ -3173,7 +3173,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // (card detection, preprocessing race, whole-page, union, ladder,
   // lazy) never runs for a zones scan.
   if (opts.zones) {
-    return runUserZonesOcr(original, {
+    return await runUserZonesOcr(original, {
       zones: opts.zones,
       templateId: opts.templateId,
       side: opts.side,
@@ -3434,8 +3434,8 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
           : null;
   let currentReason = retryReason;
   for (const cand of [
-    { name: 'raw-resize' as const, build: () => resizeOnlyImage(original, mode) },
-    { name: 'minimal' as const, build: () => preprocessMinimal(original, mode) }
+    { name: 'raw-resize' as const, build: async () => await resizeOnlyImage(original, mode) },
+    { name: 'minimal' as const, build: async () => await preprocessMinimal(original, mode) }
   ]) {
     // Crop-first mode: no preprocessing race — the cropped card gets
     // one preprocessImage pass + one first pass (the race exists

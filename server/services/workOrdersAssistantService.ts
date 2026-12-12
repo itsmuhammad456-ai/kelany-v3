@@ -87,7 +87,7 @@
  * own recorded costs — never from the guest folio.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -499,14 +499,14 @@ interface TicketDbRow {
   created_at: string;
 }
 
-function loadTicketRows(
-  db: DatabaseSync,
+async function loadTicketRows(
+  db: Db,
   propertyId: number,
   where: string,
   params: Array<string | number>,
   orderBy: string
-): TicketDbRow[] {
-  return db.prepare(
+): Promise<TicketDbRow[]> {
+  return await db.prepare(
     `SELECT mr.*, r.room_number,
             u.full_name AS assigned_name, rb.full_name AS reported_name
      FROM maintenance_requests mr
@@ -518,7 +518,7 @@ function loadTicketRows(
   ).all(propertyId, ...params) as unknown as TicketDbRow[];
 }
 
-function ticketRow(db: DatabaseSync, propertyId: number, r: TicketDbRow, today: string): WorkOrderRow {
+function ticketRow(db: Db, propertyId: number, r: TicketDbRow, today: string): WorkOrderRow {
   const status = String(r.status || 'OPEN') as WorkOrderStatus;
   const createdDate = cairoDateOf(String(r.created_at || ''));
   const ageDays = Math.max(0, daysBetween(createdDate, today));
@@ -539,8 +539,8 @@ function ticketRow(db: DatabaseSync, propertyId: number, r: TicketDbRow, today: 
     description: scrubFreeText(String(r.description || '')),
     assignedName: r.assigned_name ? String(r.assigned_name) : '',
     reportedByName: r.reported_name ? String(r.reported_name) : '',
-    stopSale: Number(r.stop_sale_room || 0) === 1,
-    isPreventive: Number(r.is_preventive || 0) === 1,
+    stopSale: Boolean(r.stop_sale_room),
+    isPreventive: Boolean(r.is_preventive),
     scheduledDate,
     scheduledLabel: scheduledDate ? dayMonthLabel(scheduledDate) : '',
     partsCost,
@@ -558,8 +558,8 @@ function ticketRow(db: DatabaseSync, propertyId: number, r: TicketDbRow, today: 
   };
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`أوامر الشغل المفتوحة • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`أوامر الشغل المفتوحة • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: WorkOrderSection, date: string, baseCurrency: string): WorkOrderRich {
@@ -618,10 +618,10 @@ function ticketDetailLines(t: WorkOrderRow, baseCurrency: string): string[] {
 }
 
 /** Hotel-wide open counts (context for every answer). */
-function openCounts(db: DatabaseSync, propertyId: number, today: string): {
+async function openCounts(db: Db, propertyId: number, today: string): Promise<{
   open: number; inProgress: number; urgent: number; stopSale: number; overdue: number;
-} {
-  const rows = db.prepare(
+}> {
+  const rows = await db.prepare(
     `SELECT status, priority, stop_sale_room, scheduled_date
      FROM maintenance_requests
      WHERE property_id = ? AND status IN ('OPEN','IN_PROGRESS')`
@@ -639,17 +639,17 @@ function openCounts(db: DatabaseSync, propertyId: number, today: string): {
 /* 1. «إيه أوامر الشغل المفتوحة؟» — the open list, oldest first  */
 /* ------------------------------------------------------------------ */
 
-export function getWorkOpenAnswer(
-  db: DatabaseSync,
+export async function getWorkOpenAnswer(
+  db: Db,
   user: AuthUser,
   opts: { priority?: string; stopSaleOnly?: boolean; overdueOnly?: boolean; costWord?: boolean } = {}
-): WorkOrderAnswer {
+): Promise<WorkOrderAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('open', today, base);
-  const counts = openCounts(db, pid, today);
+  const counts = await openCounts(db, pid, today);
   common.openCount = counts.open;
   common.inProgressCount = counts.inProgress;
   common.urgentCount = counts.urgent;
@@ -657,12 +657,12 @@ export function getWorkOpenAnswer(
   common.overdueCount = counts.overdue;
   common.totalOpen = counts.open + counts.inProgress;
 
-  let rows = loadTicketRows(
+  let rows = (await loadTicketRows(
     db, pid,
     `AND mr.status IN ('OPEN','IN_PROGRESS')`,
     [],
     `ORDER BY mr.created_at ASC, mr.id ASC LIMIT 50`
-  ).map((r) => ticketRow(db, pid, r, today));
+  )).map((r) => ticketRow(db, pid, r, today));
 
   const filterParts: string[] = [];
   if (opts.priority) {
@@ -709,13 +709,13 @@ export function getWorkOpenAnswer(
 /* 2. «أقدم أمر شغل إيه؟» — the single oldest open order         */
 /* ------------------------------------------------------------------ */
 
-export function getWorkOldestAnswer(db: DatabaseSync, user: AuthUser): WorkOrderAnswer {
+export async function getWorkOldestAnswer(db: Db, user: AuthUser): Promise<WorkOrderAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('oldest', today, base);
-  const counts = openCounts(db, pid, today);
+  const counts = await openCounts(db, pid, today);
   common.openCount = counts.open;
   common.inProgressCount = counts.inProgress;
   common.urgentCount = counts.urgent;
@@ -724,12 +724,12 @@ export function getWorkOldestAnswer(db: DatabaseSync, user: AuthUser): WorkOrder
   common.totalOpen = counts.open + counts.inProgress;
   common.notes = [READONLY_NOTE, OPEN_NOTE];
 
-  const rows = loadTicketRows(
+  const rows = (await loadTicketRows(
     db, pid,
     `AND mr.status IN ('OPEN','IN_PROGRESS')`,
     [],
     `ORDER BY mr.created_at ASC, mr.id ASC LIMIT 1`
-  ).map((r) => ticketRow(db, pid, r, today));
+  )).map((r) => ticketRow(db, pid, r, today));
   if (rows.length === 0) {
     return {
       answer: 'مفيش أوامر شغل مفتوحة — كل الطلبات مكتملة أو ملغاة.',
@@ -753,17 +753,17 @@ export function getWorkOldestAnswer(db: DatabaseSync, user: AuthUser): WorkOrder
 /* 3. «أمر الشغل في الغرفة 101 إيه؟» — one room's orders         */
 /* ------------------------------------------------------------------ */
 
-export function getWorkRoomAnswer(
-  db: DatabaseSync,
+export async function getWorkRoomAnswer(
+  db: Db,
   user: AuthUser,
   opts: { roomNumber?: string; bookingNumber?: string; costWord?: boolean }
-): WorkOrderAnswer {
+): Promise<WorkOrderAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('room', today, base);
-  const counts = openCounts(db, pid, today);
+  const counts = await openCounts(db, pid, today);
   common.openCount = counts.open;
   common.inProgressCount = counts.inProgress;
   common.urgentCount = counts.urgent;
@@ -776,7 +776,7 @@ export function getWorkRoomAnswer(
   let roomNumber = opts.roomNumber || '';
   if (opts.bookingNumber) {
     common.bookingNumber = opts.bookingNumber;
-    const stay = db.prepare(
+    const stay = await db.prepare(
       `SELECT s.room_id AS room_id, r.room_number AS room_number
        FROM stays s JOIN rooms r ON r.id = s.room_id
        WHERE s.booking_id = (SELECT id FROM bookings WHERE property_id = ? AND booking_number = ?)
@@ -793,7 +793,7 @@ export function getWorkRoomAnswer(
     roomId = Number(stay.room_id);
     roomNumber = String(stay.room_number);
   } else if (roomNumber) {
-    const room = db.prepare(
+    const room = await db.prepare(
       'SELECT id FROM rooms WHERE property_id = ? AND room_number = ?'
     ).get(pid, roomNumber) as { id: number } | undefined;
     if (!room) {
@@ -815,18 +815,18 @@ export function getWorkRoomAnswer(
   }
   common.roomNumber = roomNumber;
 
-  const open = loadTicketRows(
+  const open = (await loadTicketRows(
     db, pid,
     `AND mr.room_id = ? AND mr.status IN ('OPEN','IN_PROGRESS')`,
     [roomId],
     `ORDER BY mr.created_at ASC, mr.id ASC`
-  ).map((r) => ticketRow(db, pid, r, today));
-  const history = loadTicketRows(
+  )).map((r) => ticketRow(db, pid, r, today));
+  const history = (await loadTicketRows(
     db, pid,
     `AND mr.room_id = ? AND mr.status IN ('COMPLETED','CANCELLED')`,
     [roomId],
     `ORDER BY mr.created_at DESC, mr.id DESC LIMIT 5`
-  ).map((r) => ticketRow(db, pid, r, today));
+  )).map((r) => ticketRow(db, pid, r, today));
   common.tickets = [...open, ...history];
   common.totalCost = opts.costWord ? open.reduce((sum, t) => sum + t.totalCost, 0) : 0;
 
@@ -856,17 +856,17 @@ export function getWorkRoomAnswer(
 /* 4. «تذكرة MNT-2026-0001 دي إيه؟» — one ticket by number       */
 /* ------------------------------------------------------------------ */
 
-export function getWorkTicketAnswer(
-  db: DatabaseSync,
+export async function getWorkTicketAnswer(
+  db: Db,
   user: AuthUser,
   ticketNumber: string
-): WorkOrderAnswer {
+): Promise<WorkOrderAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('ticket', today, base);
-  const counts = openCounts(db, pid, today);
+  const counts = await openCounts(db, pid, today);
   common.openCount = counts.open;
   common.inProgressCount = counts.inProgress;
   common.urgentCount = counts.urgent;
@@ -885,12 +885,12 @@ export function getWorkTicketAnswer(
     `${prefix}-${year}-${String(seqNum)}`,
     `${prefix}-${year}-${String(seqNum).padStart(4, '0')}`
   ])];
-  const rows = loadTicketRows(
+  const rows = (await loadTicketRows(
     db, pid,
     `AND UPPER(mr.ticket_number) IN (${variants.map(() => '?').join(',')})`,
     variants,
     ''
-  ).map((r) => ticketRow(db, pid, r, today));
+  )).map((r) => ticketRow(db, pid, r, today));
   if (rows.length === 0) {
     return {
       answer: `مفيش تذكرة صيانة بالرقم ${num} في النظام.`,

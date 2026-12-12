@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getDailyBriefing } from './briefingAssistantService.ts';
 import { fmtMoney, getHousekeepingData } from './assistantService.ts';
@@ -64,8 +64,8 @@ function timeInTimezone(timezone: string, now: Date): string {
   return `${get('hour')}:${get('minute')}`;
 }
 
-function propertyTimezone(db: DatabaseSync, propertyId: number): string {
-  const row = db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+async function propertyTimezone(db: Db, propertyId: number): Promise<string> {
+  const row = await db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
     | { timezone: string }
     | undefined;
   return row?.timezone || 'Africa/Cairo';
@@ -81,12 +81,12 @@ function expiresIn48h(): string {
  * member of that role. id 0: no real user — the approvals section is
  * never read from this user (see buildMorningBriefingSummary).
  */
-export function roleUser(db: DatabaseSync, propertyId: number, roleCode: string): AuthUser | null {
-  const role = db.prepare('SELECT id, code, name_ar, name_en FROM roles WHERE code = ?').get(roleCode) as
+export async function roleUser(db: Db, propertyId: number, roleCode: string): Promise<AuthUser | null> {
+  const role = await db.prepare('SELECT id, code, name_ar, name_en FROM roles WHERE code = ?').get(roleCode) as
     | { id: number; code: string; name_ar: string; name_en: string }
     | undefined;
   if (!role) return null;
-  const permRows = db
+  const permRows = await db
     .prepare(
       `SELECT p.code FROM role_permissions rp
        JOIN permissions p ON p.id = rp.permission_id
@@ -121,18 +121,18 @@ export interface MorningBriefingSummary {
  * would answer for a member of this role. Returns null when the role
  * has no user row (unknown role code).
  */
-export function buildMorningBriefingSummary(
-  db: DatabaseSync,
+export async function buildMorningBriefingSummary(
+  db: Db,
   propertyId: number,
   dateISO: string,
   roleCode: string
-): MorningBriefingSummary | null {
-  const user = roleUser(db, propertyId, roleCode);
+): Promise<MorningBriefingSummary | null> {
+  const user = await roleUser(db, propertyId, roleCode);
   if (!user) return null;
-  const briefing = getDailyBriefing(db, user, dateISO);
+  const briefing = await getDailyBriefing(db, user, dateISO);
   const canHk = user.permissions.includes('housekeeping.view');
   const canSeeAllApprovals = user.permissions.includes('approvals.view');
-  const hk = canHk ? getHousekeepingData(db, propertyId) : null;
+  const hk = canHk ? await getHousekeepingData(db, propertyId) : null;
   const base = briefing.baseCurrency;
   const dateLabel = briefing.dateLabel;
 
@@ -238,12 +238,12 @@ export interface MorningBriefingResult {
  * place while unread, so a second call on the same day never
  * duplicates. No-op before 08:00 in the property timezone.
  */
-export function runMorningBriefing(
-  db: DatabaseSync,
+export async function runMorningBriefing(
+  db: Db,
   propertyId: number,
   now: Date = new Date()
-): MorningBriefingResult {
-  const timezone = propertyTimezone(db, propertyId);
+): Promise<MorningBriefingResult> {
+  const timezone = await propertyTimezone(db, propertyId);
   const today = dateInTimezone(timezone, now);
   const time = timeInTimezone(timezone, now);
   if (time < '08:00') {
@@ -251,9 +251,9 @@ export function runMorningBriefing(
   }
   const roles: string[] = [];
   for (const roleCode of MORNING_BRIEFING_ROLES) {
-    const summary = buildMorningBriefingSummary(db, propertyId, today, roleCode);
+    const summary = await buildMorningBriefingSummary(db, propertyId, today, roleCode);
     if (!summary) continue;
-    const ids = emitNotification(db, {
+    const ids = await emitNotification(db, {
       propertyId,
       type: 'MORNING_BRIEFING',
       audience: { roleCode },
@@ -285,25 +285,25 @@ export function shouldRunBriefingAt(timezone: string, now: Date): boolean {
  * timer is unref'd so it never keeps a process alive on its own.
  * Started ONLY from the server's main block — never by createApp.
  */
-export function startMorningBriefingScheduler(db: DatabaseSync): ReturnType<typeof setInterval> {
+export async function startMorningBriefingScheduler(db: Db): Promise<ReturnType<typeof setInterval>> {
   const lastRun = new Map<number, string>();
-  const tick = () => {
+  const tick = async () => {
     try {
-      const props = db.prepare('SELECT id FROM properties WHERE is_active = 1').all() as Array<{ id: number }>;
+      const props = await db.prepare('SELECT id FROM properties WHERE is_active = ?').all(true) as Array<{ id: number }>;
       for (const p of props) {
-        const tz = propertyTimezone(db, p.id);
+        const tz = await propertyTimezone(db, p.id);
         const now = new Date();
         if (!shouldRunBriefingAt(tz, now)) continue;
         const today = dateInTimezone(tz, now);
         if (lastRun.get(p.id) === today) continue;
-        const res = runMorningBriefing(db, p.id, now);
+        const res = await runMorningBriefing(db, p.id, now);
         if (res.created) lastRun.set(p.id, today);
       }
     } catch (err) {
       console.error('[morning-briefing] scheduler tick failed:', err instanceof Error ? err.message : err);
     }
   };
-  tick();
+  await tick();
   const timer = setInterval(tick, 60_000);
   if (typeof (timer as unknown as { unref?: unknown }).unref === 'function') {
     (timer as unknown as { unref: () => void }).unref();

@@ -1,5 +1,6 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { getSetting } from './fxService.ts';
+
 
 /**
  * Geofence — is the employee physically at the hotel when they tap
@@ -32,12 +33,12 @@ export interface GeofenceCheck {
 
 export const DEFAULT_GEOFENCE_RADIUS_M = 150;
 
-export function getGeofenceConfig(db: DatabaseSync, propertyId: number): GeofenceConfig {
-  const latRaw = getSetting(db, propertyId, 'hotel_latitude', '').trim();
-  const lngRaw = getSetting(db, propertyId, 'hotel_longitude', '').trim();
+export async function getGeofenceConfig(db: Db, propertyId: number): Promise<GeofenceConfig> {
+  const latRaw = (await getSetting(db, propertyId, 'hotel_latitude', '')).trim();
+  const lngRaw = (await getSetting(db, propertyId, 'hotel_longitude', '')).trim();
   const lat = latRaw === '' ? NaN : Number(latRaw);
   const lng = lngRaw === '' ? NaN : Number(lngRaw);
-  const radiusRaw = Number(getSetting(db, propertyId, 'hotel_geofence_radius_m', String(DEFAULT_GEOFENCE_RADIUS_M)));
+  const radiusRaw = Number(await getSetting(db, propertyId, 'hotel_geofence_radius_m', String(DEFAULT_GEOFENCE_RADIUS_M)));
   const radiusM = Number.isFinite(radiusRaw) ? Math.min(5000, Math.max(10, Math.round(radiusRaw))) : DEFAULT_GEOFENCE_RADIUS_M;
   const configured =
     Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
@@ -66,8 +67,8 @@ export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: 
  * misconfigured hotel — it denies with NOT_CONFIGURED instead, so the
  * caller can log the attempt and answer 409.
  */
-export function checkGeofence(db: DatabaseSync, propertyId: number, latitude: number, longitude: number): GeofenceCheck {
-  const cfg = getGeofenceConfig(db, propertyId);
+export async function checkGeofence(db: Db, propertyId: number, latitude: number, longitude: number): Promise<GeofenceCheck> {
+  const cfg = await getGeofenceConfig(db, propertyId);
   if (!cfg.configured || cfg.latitude === null || cfg.longitude === null) {
     return {
       allowed: false,

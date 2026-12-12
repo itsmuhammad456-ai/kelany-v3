@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { setupWebSocket } from '../server/ws.ts';
 import { setSetting } from '../server/services/fxService.ts';
 
@@ -29,9 +29,9 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
     // Backdate seed rows by 26h so the seed sample payment never counts
     // as "collected today" (even near midnight Cairo time).
     const db = getDb();
-    db.prepare(`UPDATE payments SET created_at = datetime('now', '-26 hours')`).run();
-    db.prepare(`UPDATE cash_container_transactions SET created_at = datetime('now', '-26 hours')`).run();
-    db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-26 hours')`).run();
+    await db.prepare(`UPDATE payments SET created_at = datetime('now', '-26 hours')`).run();
+    await db.prepare(`UPDATE cash_container_transactions SET created_at = datetime('now', '-26 hours')`).run();
+    await db.prepare(`UPDATE journal_entries SET created_at = datetime('now', '-26 hours')`).run();
   }
   const server = http.createServer(app);
   setupWebSocket(server);
@@ -40,7 +40,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -168,7 +168,7 @@ async function plantPerDayStay(
   const ci = await api(`/api/reservations/stays/${stayId}/check-in`, { method: 'POST', token: rec, body: {} });
   assert.equal(ci.status, 200, `Check-in failed: ${JSON.stringify(ci.json)}`);
 
-  const stayRow = getDb().prepare('SELECT total_room_amount FROM stays WHERE id = ?').get(stayId) as { total_room_amount: number };
+  const stayRow = await getDb().prepare('SELECT total_room_amount FROM stays WHERE id = ?').get(stayId) as { total_room_amount: number };
   return { bookingId, stayId, roomNumber: room.room_number, rate, totalRoomAmount: Number(stayRow.total_room_amount) };
 }
 
@@ -269,7 +269,7 @@ test('1. 4-day pay-daily stay: day 2 due = 1 night; pay it -> clears; day 3 due 
     // Day 3: move the stay one day back (check-in 2 days ago) — the next
     // morning shows exactly 1 night due again (night 3).
     const db = getDb();
-    db.prepare('UPDATE stays SET check_in_date = ?, check_out_date = ? WHERE id = ?').run(
+    await db.prepare('UPDATE stays SET check_in_date = ?, check_out_date = ? WHERE id = ?').run(
       addDaysISO(ctx.today, -2),
       addDaysISO(ctx.today, 2),
       stay.stayId
@@ -369,7 +369,7 @@ test('4. Per-booking reminder interval is honored (every 3 days, not daily)', as
     // Arrived today, first night due at arrival, interval 3 days, reminded yesterday.
     const stay = await plantPerDayStay(ctx, { checkInOffset: 0, reminderIntervalDays: 3 });
     const db = getDb();
-    db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ?').run(addDaysISO(ctx.today, -1), stay.bookingId);
+    await db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ?').run(addDaysISO(ctx.today, -1), stay.bookingId);
 
     let today = await collectionsToday(ctx);
     assert.equal(
@@ -379,7 +379,7 @@ test('4. Per-booking reminder interval is honored (every 3 days, not daily)', as
     );
 
     // 3 days since the last reminder: it becomes remindable again.
-    db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ?').run(addDaysISO(ctx.today, -3), stay.bookingId);
+    await db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ?').run(addDaysISO(ctx.today, -3), stay.bookingId);
     today = await collectionsToday(ctx);
     const row = today.rows.find((r) => r.bookingId === stay.bookingId);
     assert.ok(row, 'Booking must be remindable again after its 3-day interval');
@@ -396,7 +396,7 @@ test('5. Frequency setting: day1 shows once, day2 shows again (count tracked per
     const ctx = await setupCtx(baseUrl);
     const stay = await plantPerDayStay(ctx, { checkInOffset: 0 });
     const db = getDb();
-    setSetting(db, 1, 'collection_reminder_frequency', 'day1');
+    await setSetting(db, 1, 'collection_reminder_frequency', 'day1');
 
     let today = await collectionsToday(ctx);
     assert.equal(today.frequency.raw, 'day1');
@@ -411,14 +411,14 @@ test('5. Frequency setting: day1 shows once, day2 shows again (count tracked per
     assert.equal(shown.status, 200);
     assert.equal((shown.json.window as { shownCount: number }).shownCount, 1);
     // mark-shown stamps last_reminder_at on the shown booking.
-    const stamped = db.prepare('SELECT last_reminder_at FROM bookings WHERE id = ?').get(stay.bookingId) as { last_reminder_at: string };
+    const stamped = await db.prepare('SELECT last_reminder_at FROM bookings WHERE id = ?').get(stay.bookingId) as { last_reminder_at: string };
     assert.equal(stamped.last_reminder_at, ctx.today);
 
     today = await collectionsToday(ctx);
     assert.equal(today.window.show, false, 'After 1 showing at 1x/day the window must stop until tomorrow');
 
     // Management raises the count to 2x/day: it shows once more.
-    setSetting(db, 1, 'collection_reminder_frequency', 'day2');
+    await setSetting(db, 1, 'collection_reminder_frequency', 'day2');
     today = await collectionsToday(ctx);
     assert.equal(today.window.show, true, 'At 2x/day the window must show again after 1 showing');
     assert.equal(today.window.times, 2);

@@ -29,6 +29,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-c.sql',
     ids: Array.from({ length: 7 }, (_, i) => String(i + 43).padStart(3, '0')),
   },
+  {
+    // Migration 050 (assistant_corrections) ships separately: schema-c.sql
+    // is not idempotent, and the live cloud ledger already holds 001-049,
+    // so 050 must apply alone (see schema-d.sql header).
+    file: 'schema-d.sql',
+    name: 'schema-d.sql',
+    ids: ['050'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

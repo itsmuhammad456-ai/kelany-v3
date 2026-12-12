@@ -1,8 +1,14 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { getSetting } from './fxService.ts';
 import { formatDateISO } from '../utils/crypto.ts';
 import { emitNotification } from './notificationService.ts';
 import { ReservationError } from './reservationService.ts';
+
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
+function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
 
 /**
  * Housekeeping service — the task state machine, points engine,
@@ -99,43 +105,43 @@ export type HkSettings = {
   requireCleanForCheckin: boolean;
 };
 
-export function getHkSettings(db: DatabaseSync, propertyId: number): HkSettings {
-  const get = (key: string): string => getSetting(db, propertyId, key, HK_DEFAULTS[key] ?? '');
-  const num = (key: string): number => {
-    const n = Number(get(key));
+export async function getHkSettings(db: Db, propertyId: number): Promise<HkSettings> {
+  const get = async (key: string): Promise<string> => await getSetting(db, propertyId, key, HK_DEFAULTS[key] ?? '');
+  const num = async (key: string): Promise<number> => {
+    const n = Number(await get(key));
     return Number.isFinite(n) ? n : Number(HK_DEFAULTS[key] ?? 0);
   };
   return {
-    pointsEnabled: get('hk_points_enabled') === '1',
+    pointsEnabled: await get('hk_points_enabled') === '1',
     pointsByType: {
-      CHECKOUT_CLEAN: num('hk_points_checkout_clean'),
-      STAYOVER: num('hk_points_stayover'),
-      DEEP_CLEAN: num('hk_points_deep_clean'),
-      TURNOVER: num('hk_points_turnover'),
-      TOUCH_UP: num('hk_points_touch_up'),
+      CHECKOUT_CLEAN: await num('hk_points_checkout_clean'),
+      STAYOVER: await num('hk_points_stayover'),
+      DEEP_CLEAN: await num('hk_points_deep_clean'),
+      TURNOVER: await num('hk_points_turnover'),
+      TOUCH_UP: await num('hk_points_touch_up'),
       INSPECTION: 0
     },
-    blockingBonus: num('hk_points_blocking_bonus'),
-    earlyBonus: num('hk_points_early_bonus'),
-    earlyMinutes: num('hk_points_early_minutes'),
-    scoreBonus: num('hk_points_score_bonus'),
-    scoreThreshold: num('hk_points_score_threshold'),
-    failPenalty: num('hk_points_fail_penalty'),
-    latePenalty: num('hk_points_late_penalty'),
-    coverBonus: num('hk_points_cover_bonus'),
-    inspectionRequired: get('hk_inspection_required') === '1',
-    inspectionPassScore: num('hk_inspection_pass_score'),
-    maxRoomsPerShift: num('hk_max_rooms_per_housekeeper_per_shift'),
-    defaultDeadlineTime: get('hk_default_deadline_time') || '14:00',
-    slaMinutesTurnover: num('hk_sla_minutes_turnover'),
-    requireCleanForCheckin: get('hk_require_clean_for_checkin') === '1'
+    blockingBonus: await num('hk_points_blocking_bonus'),
+    earlyBonus: await num('hk_points_early_bonus'),
+    earlyMinutes: await num('hk_points_early_minutes'),
+    scoreBonus: await num('hk_points_score_bonus'),
+    scoreThreshold: await num('hk_points_score_threshold'),
+    failPenalty: await num('hk_points_fail_penalty'),
+    latePenalty: await num('hk_points_late_penalty'),
+    coverBonus: await num('hk_points_cover_bonus'),
+    inspectionRequired: await get('hk_inspection_required') === '1',
+    inspectionPassScore: await num('hk_inspection_pass_score'),
+    maxRoomsPerShift: await num('hk_max_rooms_per_housekeeper_per_shift'),
+    defaultDeadlineTime: await get('hk_default_deadline_time') || '14:00',
+    slaMinutesTurnover: await num('hk_sla_minutes_turnover'),
+    requireCleanForCheckin: await get('hk_require_clean_for_checkin') === '1'
   };
 }
 
 /** All hk_* keys with their defaults, for the settings UI. */
-export function getHkSettingsRaw(db: DatabaseSync, propertyId: number): Record<string, string> {
+export async function getHkSettingsRaw(db: Db, propertyId: number): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const k of Object.keys(HK_DEFAULTS)) out[k] = getSetting(db, propertyId, k, HK_DEFAULTS[k]);
+  for (const k of Object.keys(HK_DEFAULTS)) out[k] = await getSetting(db, propertyId, k, HK_DEFAULTS[k]);
   return out;
 }
 
@@ -174,12 +180,12 @@ export function checklistProgress(items: ChecklistItem[]): {
   return { done, total, requiredDone, requiredTotal: req.length, allRequiredDone: req.every((i) => i.done) };
 }
 
-export function getChecklistTemplate(db: DatabaseSync, propertyId: number, taskType: string): ChecklistItem[] {
-  const rows = db
+export async function getChecklistTemplate(db: Db, propertyId: number, taskType: string): Promise<ChecklistItem[]> {
+  const rows = await db
     .prepare(
       `SELECT item_label_ar, item_label_en, is_required, sort_order
        FROM housekeeping_checklist_templates
-       WHERE property_id = ? AND task_type = ? AND is_active = 1
+       WHERE property_id = ? AND task_type = ? AND is_active = true
        ORDER BY sort_order ASC, id ASC`
     )
     .all(propertyId, taskType) as Array<{ item_label_ar: string; item_label_en: string; is_required: number; sort_order: number }>;
@@ -198,7 +204,7 @@ export function getChecklistTemplate(db: DatabaseSync, propertyId: number, taskT
     done: false,
     done_at: null,
     done_by: null,
-    required: r.is_required === 1
+    required: Boolean(r.is_required)
   }));
 }
 
@@ -217,12 +223,12 @@ export type HousekeeperRow = {
  * users holding the HOUSEKEEPING_STAFF role. Each row carries the user
  * id (for assignment) and the employee id (for the points ledger).
  */
-export function listHousekeepers(db: DatabaseSync, propertyId: number): HousekeeperRow[] {
-  const rows = db
+export async function listHousekeepers(db: Db, propertyId: number): Promise<HousekeeperRow[]> {
+  const rows = await db
     .prepare(
       `SELECT e.id AS employee_id, e.user_id AS user_id, e.full_name, e.shift_name
        FROM employees e
-       WHERE e.property_id = ? AND e.is_active = 1
+       WHERE e.property_id = ? AND e.is_active = true
          AND (e.department LIKE '%نظافة%' OR e.department LIKE '%housekeeping%'
               OR e.user_id IN (SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'HOUSEKEEPING_STAFF'))
        ORDER BY e.full_name`
@@ -230,11 +236,11 @@ export function listHousekeepers(db: DatabaseSync, propertyId: number): Housekee
     .all(propertyId) as HousekeeperRow[];
   const seenUsers = new Set(rows.map((r) => r.user_id));
   // Role holders without an employee row still count as housekeepers.
-  const extra = db
+  const extra = await db
     .prepare(
       `SELECT NULL AS employee_id, u.id AS user_id, u.full_name, 'MORNING' AS shift_name
        FROM users u JOIN roles r ON r.id = u.role_id
-       WHERE u.property_id = ? AND r.code = 'HOUSEKEEPING_STAFF' AND u.is_active = 1`
+       WHERE u.property_id = ? AND r.code = 'HOUSEKEEPING_STAFF' AND u.is_active = true`
     )
     .all(propertyId) as HousekeeperRow[];
   for (const e of extra) {
@@ -244,19 +250,19 @@ export function listHousekeepers(db: DatabaseSync, propertyId: number): Housekee
 }
 
 /** Attendance state for one housekeeper on one date: PRESENT/LATE/ABSENT/LEAVE. */
-export function attendanceStatusFor(
-  db: DatabaseSync,
+export async function attendanceStatusFor(
+  db: Db,
   propertyId: number,
   employeeId: number | null,
   userId: number | null,
   workDate: string
-): string {
+): Promise<string> {
   if (employeeId !== null) {
-    const att = db
+    const att = await db
       .prepare('SELECT status FROM attendance_logs WHERE property_id = ? AND employee_id = ? AND work_date = ?')
       .get(propertyId, employeeId, workDate) as { status: string } | undefined;
     if (att) return att.status;
-    const leave = db
+    const leave = await db
       .prepare(
         `SELECT 1 FROM leave_requests WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
          AND start_date <= ? AND end_date >= ? LIMIT 1`
@@ -269,18 +275,18 @@ export function attendanceStatusFor(
 }
 
 /** The ledger needs an employee_id; auto-create a minimal employee row for a user who has none. */
-export function resolveEmployeeId(db: DatabaseSync, propertyId: number, userId: number): number {
-  const row = db.prepare('SELECT id FROM employees WHERE property_id = ? AND user_id = ?').get(propertyId, userId) as
+export async function resolveEmployeeId(db: Db, propertyId: number, userId: number): Promise<number> {
+  const row = await db.prepare('SELECT id FROM employees WHERE property_id = ? AND user_id = ?').get(propertyId, userId) as
     | { id: number }
     | undefined;
   if (row) return row.id;
-  const user = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
+  const user = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
   const code = `EMP-HK-${userId}`;
   const ins = db.prepare(
     `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name)
      VALUES (?, ?, ?, ?, 'النظافة', 'عامل نظافة', '', ?, 0, 'MORNING')`
   );
-  const r = ins.run(propertyId, code, userId, user?.full_name || `User ${userId}`, formatDateISO());
+  const r = await ins.run(propertyId, code, userId, user?.full_name || `User ${userId}`, formatDateISO());
   return Number(r.lastInsertRowid);
 }
 
@@ -296,8 +302,8 @@ export type ArrivalInfo = {
 };
 
 /** Arrival context for a room today: drives priority, due_at and the blocking flag. */
-export function arrivalInfoForRoom(db: DatabaseSync, propertyId: number, roomId: number, workDate: string): ArrivalInfo {
-  const row = db
+export async function arrivalInfoForRoom(db: Db, propertyId: number, roomId: number, workDate: string): Promise<ArrivalInfo> {
+  const row = await db
     .prepare(
       `SELECT s.early_check_in_requested, s.early_check_in_time, g.full_name_ar, g.vip_level, p.check_in_time
        FROM stays s
@@ -311,36 +317,36 @@ export function arrivalInfoForRoom(db: DatabaseSync, propertyId: number, roomId:
     | { early_check_in_requested: number; early_check_in_time: string | null; full_name_ar: string; vip_level: number | null; check_in_time: string }
     | undefined;
   if (!row) {
-    const prop = db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined;
+    const prop = await db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined;
     return { hasArrivalToday: false, isVip: false, earlyRequested: false, earlyTime: null, guestName: null, checkInTime: prop?.check_in_time || '14:00' };
   }
   return {
     hasArrivalToday: true,
     isVip: Number(row.vip_level || 0) > 0,
-    earlyRequested: row.early_check_in_requested === 1,
+    earlyRequested: Boolean(row.early_check_in_requested),
     earlyTime: row.early_check_in_time,
     guestName: row.full_name_ar,
     checkInTime: row.check_in_time || '14:00'
   };
 }
 
-export function derivePriority(db: DatabaseSync, propertyId: number, roomId: number, taskType: string, workDate: string): string {
-  const info = arrivalInfoForRoom(db, propertyId, roomId, workDate);
+export async function derivePriority(db: Db, propertyId: number, roomId: number, taskType: string, workDate: string): Promise<string> {
+  const info = await arrivalInfoForRoom(db, propertyId, roomId, workDate);
   if (info.hasArrivalToday || info.earlyRequested) return 'HIGH';
   if (taskType === 'TURNOVER') return 'HIGH';
   if (taskType === 'DEEP_CLEAN' || taskType === 'STAYOVER') return 'LOW';
   // Checked out today with no arrival: sellable stock for walk-ins.
-  const co = db
+  const co = await db
     .prepare(`SELECT 1 FROM stays WHERE property_id = ? AND room_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT' LIMIT 1`)
     .get(propertyId, roomId, workDate);
   return co ? 'MEDIUM' : 'LOW';
 }
 
 /** due_at 'YYYY-MM-DD HH:MM': turnover = arrival time − SLA; else the default deadline time. */
-export function deriveDueAt(db: DatabaseSync, propertyId: number, roomId: number, taskType: string, workDate: string): string {
-  const settings = getHkSettings(db, propertyId);
+export async function deriveDueAt(db: Db, propertyId: number, roomId: number, taskType: string, workDate: string): Promise<string> {
+  const settings = await getHkSettings(db, propertyId);
   if (taskType === 'TURNOVER') {
-    const info = arrivalInfoForRoom(db, propertyId, roomId, workDate);
+    const info = await arrivalInfoForRoom(db, propertyId, roomId, workDate);
     const [h, m] = (info.earlyTime || info.checkInTime || '14:00').split(':').map(Number);
     const totalMin = h * 60 + m - settings.slaMinutesTurnover;
     const hh = String(Math.max(0, Math.floor(totalMin / 60))).padStart(2, '0');
@@ -351,10 +357,10 @@ export function deriveDueAt(db: DatabaseSync, propertyId: number, roomId: number
 }
 
 /** Is this room blocking an arrival today (arrival + hk not ready)? */
-export function isBlockingArrival(db: DatabaseSync, propertyId: number, roomId: number, workDate: string): boolean {
-  const info = arrivalInfoForRoom(db, propertyId, roomId, workDate);
+export async function isBlockingArrival(db: Db, propertyId: number, roomId: number, workDate: string): Promise<boolean> {
+  const info = await arrivalInfoForRoom(db, propertyId, roomId, workDate);
   if (!info.hasArrivalToday) return false;
-  const room = db.prepare('SELECT hk_status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, propertyId) as
+  const room = await db.prepare('SELECT hk_status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, propertyId) as
     | { hk_status: string }
     | undefined;
   return room ? ['DIRTY', 'CLEANING', 'INSPECTED'].includes(room.hk_status) : false;
@@ -428,19 +434,19 @@ export function validateTransition(
   }
 }
 
-function logHistory(db: DatabaseSync, propertyId: number, task: HkTaskRow, to: string, actorId: number, note = '', score: number | null = null): void {
-  db.prepare(
+async function logHistory(db: Db, propertyId: number, task: HkTaskRow, to: string, actorId: number, note = '', score: number | null = null): Promise<void> {
+  await db.prepare(
     `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note, score)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(propertyId, task.id, task.status, to, actorId, note, score);
 }
 
-function setRoomHk(db: DatabaseSync, roomId: number, hkStatus: string): void {
-  db.prepare('UPDATE rooms SET hk_status = ? WHERE id = ?').run(hkStatus, roomId);
+async function setRoomHk(db: Db, roomId: number, hkStatus: string): Promise<void> {
+  await db.prepare('UPDATE rooms SET hk_status = ? WHERE id = ?').run(hkStatus, roomId);
 }
 
-function insertLedger(
-  db: DatabaseSync,
+async function insertLedger(
+  db: Db,
   propertyId: number,
   employeeId: number,
   userId: number | null,
@@ -450,8 +456,8 @@ function insertLedger(
   periodDay: string,
   snapshot: Record<string, unknown>,
   createdBy: number
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO housekeeping_points_ledger (property_id, employee_id, user_id, task_id, event_type, points, period_day, settings_snapshot, created_by)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(propertyId, employeeId, userId, taskId, eventType, points, periodDay, JSON.stringify(snapshot), createdBy);
@@ -475,14 +481,14 @@ export function checklistShares(items: ChecklistItem[]): Array<{ userId: number;
  * room split the base); the cover bonus goes to the cover only.
  * Late penalty applies when READY lands after due_at.
  */
-export function awardPointsForReady(
-  db: DatabaseSync,
+export async function awardPointsForReady(
+  db: Db,
   propertyId: number,
   task: HkTaskRow,
   actorId: number,
   opts: { wasBlocking: boolean; finishedAt: string }
-): void {
-  const settings = getHkSettings(db, propertyId);
+): Promise<void> {
+  const settings = await getHkSettings(db, propertyId);
   if (!settings.pointsEnabled) return;
   const items = normalizeChecklist(task.checklist_json);
   const shares = checklistShares(items);
@@ -519,18 +525,18 @@ export function awardPointsForReady(
     : 0;
 
   for (const e of earners) {
-    const empId = resolveEmployeeId(db, propertyId, e.userId);
+    const empId = await resolveEmployeeId(db, propertyId, e.userId);
     const baseShare = Math.round(base * e.share);
-    if (baseShare !== 0) insertLedger(db, propertyId, empId, e.userId, task.id, 'CLEAN_BASE', baseShare, day, snapshot, actorId);
-    if (blocking) insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_BLOCKING', Math.round(blocking * e.share), day, snapshot, actorId);
-    if (early) insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_EARLY', Math.round(early * e.share), day, snapshot, actorId);
-    if (scoreBonus) insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_SCORE', Math.round(scoreBonus * e.share), day, snapshot, actorId);
-    if (late) insertLedger(db, propertyId, empId, e.userId, task.id, 'PENALTY_LATE', -Math.round(late * e.share), day, snapshot, actorId);
+    if (baseShare !== 0) await insertLedger(db, propertyId, empId, e.userId, task.id, 'CLEAN_BASE', baseShare, day, snapshot, actorId);
+    if (blocking) await insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_BLOCKING', Math.round(blocking * e.share), day, snapshot, actorId);
+    if (early) await insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_EARLY', Math.round(early * e.share), day, snapshot, actorId);
+    if (scoreBonus) await insertLedger(db, propertyId, empId, e.userId, task.id, 'BONUS_SCORE', Math.round(scoreBonus * e.share), day, snapshot, actorId);
+    if (late) await insertLedger(db, propertyId, empId, e.userId, task.id, 'PENALTY_LATE', -Math.round(late * e.share), day, snapshot, actorId);
   }
   // Cover bonus: only the cover (the assignee at READY when the task was a cover).
   if (task.coverage_of !== null && task.assigned_to) {
-    const empId = resolveEmployeeId(db, propertyId, task.assigned_to);
-    insertLedger(db, propertyId, empId, task.assigned_to, task.id, 'BONUS_COVER', settings.coverBonus, day, snapshot, actorId);
+    const empId = await resolveEmployeeId(db, propertyId, task.assigned_to);
+    await insertLedger(db, propertyId, empId, task.assigned_to, task.id, 'BONUS_COVER', settings.coverBonus, day, snapshot, actorId);
   }
 }
 
@@ -539,16 +545,16 @@ export function awardPointsForReady(
  * timestamps, writes history, fires notifications and (on READY)
  * awards points. Caller must already hold the DB transaction.
  */
-export function applyTaskTransition(
-  db: DatabaseSync,
+export async function applyTaskTransition(
+  db: Db,
   propertyId: number,
   task: HkTaskRow,
   to: string,
   actor: Actor,
   opts: { score?: number | null; note?: string; now?: string } = {}
-): HkTaskRow {
+): Promise<HkTaskRow> {
   const now = opts.now || new Date().toISOString().slice(0, 19).replace('T', ' ');
-  const settings = getHkSettings(db, propertyId);
+  const settings = await getHkSettings(db, propertyId);
   const err = validateTransition(task, to, actor, { ...opts, inspectionRequired: settings.inspectionRequired });
   if (err) throw new ReservationError(err, err, 409);
 
@@ -573,58 +579,59 @@ export function applyTaskTransition(
     }
   }
 
-  logHistory(db, propertyId, task, to, actor.id, opts.note || '', opts.score ?? null);
+  await logHistory(db, propertyId, task, to, actor.id, opts.note || '', opts.score ?? null);
 
-  const wasBlocking = isBlockingArrival(db, propertyId, task.room_id, task.work_date || formatDateISO());
+  const wasBlocking = await isBlockingArrival(db, propertyId, task.room_id, task.work_date || formatDateISO());
   const sets: string[] = ['status = ?'];
   const vals: Array<string | number | null> = [to];
   if (to === 'IN_PROGRESS') {
-    sets.push("started_at = COALESCE(started_at, datetime('now'))");
+    sets.push('started_at = COALESCE(started_at, ?)');
+    vals.push(nowSql());
     if (task.status === 'NEEDS_RECLEAN') {
       sets.push('reclean_count = reclean_count + 1');
     }
   }
-  if (to === 'SUBMITTED') sets.push("submitted_at = datetime('now')");
+  if (to === 'SUBMITTED') { sets.push('submitted_at = ?'); vals.push(nowSql()); }
   if (to === 'INSPECTED' || to === 'NEEDS_RECLEAN') {
     sets.push('inspection_score = ?', 'inspection_notes = ?', 'inspected_by = ?');
     vals.push(opts.score ?? null, opts.note || '', actor.id);
   }
-  if (to === 'INSPECTED') sets.push("completed_at = datetime('now')");
+  if (to === 'INSPECTED') { sets.push('completed_at = ?'); vals.push(nowSql()); }
   if (to === 'READY') {
-    sets.push("completed_at = datetime('now')", 'approved_by = ?', "approved_at = datetime('now')");
-    vals.push(actor.id);
+    sets.push('completed_at = ?', 'approved_by = ?', 'approved_at = ?');
+    vals.push(nowSql(), actor.id, nowSql());
   }
-  db.prepare(`UPDATE housekeeping_tasks SET ${sets.join(', ')} WHERE id = ?`).run(...vals, task.id);
+  await db.prepare(`UPDATE housekeeping_tasks SET ${sets.join(', ')} WHERE id = ?`).run(...vals, task.id);
 
   // Room coupling (the task machine drives hk_status).
-  if (to === 'IN_PROGRESS') setRoomHk(db, task.room_id, 'CLEANING');
-  else if (to === 'SUBMITTED') setRoomHk(db, task.room_id, 'INSPECTED');
-  else if (to === 'NEEDS_RECLEAN') setRoomHk(db, task.room_id, 'DIRTY');
-  else if (to === 'INSPECTED') setRoomHk(db, task.room_id, 'INSPECTED');
+  if (to === 'IN_PROGRESS') await setRoomHk(db, task.room_id, 'CLEANING');
+  else if (to === 'SUBMITTED') await setRoomHk(db, task.room_id, 'INSPECTED');
+  else if (to === 'NEEDS_RECLEAN') await setRoomHk(db, task.room_id, 'DIRTY');
+  else if (to === 'INSPECTED') await setRoomHk(db, task.room_id, 'INSPECTED');
   else if (to === 'READY') {
-    setRoomHk(db, task.room_id, 'READY');
-    db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status IN ('DIRTY','CLEANING')").run(task.room_id);
+    await setRoomHk(db, task.room_id, 'READY');
+    await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status IN ('DIRTY','CLEANING')").run(task.room_id);
   }
 
-  const updated = db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ?').get(task.id) as HkTaskRow;
+  const updated = await db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ?').get(task.id) as HkTaskRow;
 
   // Fail penalty: −5 to the cleaner who submitted it (never hidden).
   if (to === 'NEEDS_RECLEAN' && settings.pointsEnabled && task.assigned_to) {
-    const empId = resolveEmployeeId(db, propertyId, task.assigned_to);
-    insertLedger(db, propertyId, empId, task.assigned_to, task.id, 'PENALTY_FAIL', -settings.failPenalty, (now || formatDateISO()).slice(0, 10), { failPenalty: settings.failPenalty }, actor.id);
+    const empId = await resolveEmployeeId(db, propertyId, task.assigned_to);
+    await insertLedger(db, propertyId, empId, task.assigned_to, task.id, 'PENALTY_FAIL', -settings.failPenalty, (now || formatDateISO()).slice(0, 10), { failPenalty: settings.failPenalty }, actor.id);
   }
 
   // Points on READY (after a passed inspection — INSPECTED is the only
   // path here; auto-READY when inspection is off goes SUBMITTED->READY).
   if (to === 'READY') {
-    awardPointsForReady(db, propertyId, updated, actor.id, { wasBlocking, finishedAt: now });
+    await awardPointsForReady(db, propertyId, updated, actor.id, { wasBlocking, finishedAt: now });
   }
 
   // Notifications.
-  const room = db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(task.room_id) as { room_number: string } | undefined;
+  const room = await db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(task.room_id) as { room_number: string } | undefined;
   const rn = room?.room_number || String(task.room_id);
   if (to === 'SUBMITTED') {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'HOUSEKEEPING',
       audience: { roleCode: 'HOUSEKEEPING_STAFF' },
@@ -639,7 +646,7 @@ export function applyTaskTransition(
       dedupKey: `HK_SUBMIT:${task.id}`
     });
   } else if (to === 'NEEDS_RECLEAN') {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'HOUSEKEEPING',
       audience: { roleCode: 'HOUSEKEEPING_STAFF' },
@@ -654,7 +661,7 @@ export function applyTaskTransition(
       dedupKey: `HK_RECLEAN:${task.id}:${updated.reclean_count}`
     });
   } else if (to === 'READY' && wasBlocking) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'HOUSEKEEPING',
       audience: { roleCode: 'RECEPTIONIST' },
@@ -681,11 +688,11 @@ export function applyTaskTransition(
  * - STAYOVER for every occupied room whose stay continues past today.
  * Returns { created, skipped }.
  */
-export function buildDayBoard(db: DatabaseSync, propertyId: number, workDate: string): { created: number; skipped: number; tasks: HkTaskRow[] } {
+export async function buildDayBoard(db: Db, propertyId: number, workDate: string): Promise<{ created: number; skipped: number; tasks: HkTaskRow[] }> {
   const created: HkTaskRow[] = [];
   let skipped = 0;
-  const hasOpen = (roomId: number, type?: string): boolean => {
-    const row = db
+  const hasOpen = async (roomId: number, type?: string): Promise<boolean> => {
+    const row = await db
       .prepare(
         `SELECT 1 FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
          AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
@@ -694,54 +701,54 @@ export function buildDayBoard(db: DatabaseSync, propertyId: number, workDate: st
       .get(propertyId, roomId, ...(type ? [type] : []));
     return Boolean(row);
   };
-  const createTask = (roomId: number, stayId: number | null, type: string): HkTaskRow => {
-    const items = getChecklistTemplate(db, propertyId, type);
-    const priority = derivePriority(db, propertyId, roomId, type, workDate);
-    const dueAt = deriveDueAt(db, propertyId, roomId, type, workDate);
+  const createTask = async (roomId: number, stayId: number | null, type: string): Promise<HkTaskRow> => {
+    const items = await getChecklistTemplate(db, propertyId, type);
+    const priority = await derivePriority(db, propertyId, roomId, type, workDate);
+    const dueAt = await deriveDueAt(db, propertyId, roomId, type, workDate);
     const ins = db.prepare(
       `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes, work_date, priority, due_at)
        VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
     );
     const id = Number(
-      ins.run(propertyId, roomId, stayId, type, JSON.stringify(items), '', workDate, priority, dueAt).lastInsertRowid
+      (await ins.run(propertyId, roomId, stayId, type, JSON.stringify(items), '', workDate, priority, dueAt)).lastInsertRowid
     );
-    return db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ?').get(id) as HkTaskRow;
+    return await db.prepare('SELECT * FROM housekeeping_tasks WHERE id = ?').get(id) as HkTaskRow;
   };
 
   // Check-outs today -> checkout clean / turnover.
-  const checkouts = db
+  const checkouts = await db
     .prepare(
       `SELECT DISTINCT s.room_id, s.id AS stay_id FROM stays s
        WHERE s.property_id = ? AND s.check_out_date = ? AND s.status = 'CHECKED_OUT'`
     )
     .all(propertyId, workDate) as Array<{ room_id: number; stay_id: number }>;
   for (const co of checkouts) {
-    if (hasOpen(co.room_id)) {
+    if (await hasOpen(co.room_id)) {
       skipped++;
       continue;
     }
-    const info = arrivalInfoForRoom(db, propertyId, co.room_id, workDate);
-    created.push(createTask(co.room_id, co.stay_id, info.hasArrivalToday ? 'TURNOVER' : 'CHECKOUT_CLEAN'));
+    const info = await arrivalInfoForRoom(db, propertyId, co.room_id, workDate);
+    created.push(await createTask(co.room_id, co.stay_id, info.hasArrivalToday ? 'TURNOVER' : 'CHECKOUT_CLEAN'));
   }
 
   // Occupied continuing stays -> stayover service.
-  const stayovers = db
+  const stayovers = await db
     .prepare(
       `SELECT DISTINCT s.room_id, s.id AS stay_id FROM stays s
        WHERE s.property_id = ? AND s.status = 'CHECKED_IN' AND s.check_out_date > ?`
     )
     .all(propertyId, workDate) as Array<{ room_id: number; stay_id: number }>;
   for (const sv of stayovers) {
-    if (hasOpen(sv.room_id, 'STAYOVER')) {
+    if (await hasOpen(sv.room_id, 'STAYOVER')) {
       skipped++;
       continue;
     }
     // A room with an open checkout/turnover task is not stayover-serviced.
-    if (hasOpen(sv.room_id)) {
+    if (await hasOpen(sv.room_id)) {
       skipped++;
       continue;
     }
-    created.push(createTask(sv.room_id, sv.stay_id, 'STAYOVER'));
+    created.push(await createTask(sv.room_id, sv.stay_id, 'STAYOVER'));
   }
   return { created: created.length, skipped, tasks: created };
 }
@@ -750,8 +757,8 @@ export function buildDayBoard(db: DatabaseSync, propertyId: number, workDate: st
 
 export type AssignSuggestion = { taskId: number; roomNumber: string; userId: number; userName: string; newLoad: number; reason: string };
 
-function openLoads(db: DatabaseSync, propertyId: number, workDate: string): Map<number, number> {
-  const rows = db
+async function openLoads(db: Db, propertyId: number, workDate: string): Promise<Map<number, number>> {
+  const rows = await db
     .prepare(
       `SELECT assigned_to, COUNT(*) AS c FROM housekeeping_tasks
        WHERE property_id = ? AND work_date = ? AND assigned_to IS NOT NULL
@@ -762,8 +769,8 @@ function openLoads(db: DatabaseSync, propertyId: number, workDate: string): Map<
   return new Map(rows.map((r) => [r.assigned_to, r.c]));
 }
 
-function pointsToday(db: DatabaseSync, propertyId: number, workDate: string): Map<number, number> {
-  const rows = db
+async function pointsToday(db: Db, propertyId: number, workDate: string): Promise<Map<number, number>> {
+  const rows = await db
     .prepare(
       `SELECT user_id, COALESCE(SUM(points),0) AS p FROM housekeeping_points_ledger
        WHERE property_id = ? AND period_day = ? AND user_id IS NOT NULL GROUP BY user_id`
@@ -779,18 +786,20 @@ function pointsToday(db: DatabaseSync, propertyId: number, workDate: string): Ma
  * floor; never exceed hk_max_rooms_per_housekeeper_per_shift unless
  * no candidate has capacity (then flag it).
  */
-export function suggestAssignment(
-  db: DatabaseSync,
+export async function suggestAssignment(
+  db: Db,
   propertyId: number,
   taskIds: number[],
   workDate: string
-): { suggestions: AssignSuggestion[]; unassigned: Array<{ taskId: number; roomNumber: string; reason: string }> } {
-  const settings = getHkSettings(db, propertyId);
-  const keepers = listHousekeepers(db, propertyId).filter((k) => k.user_id !== null);
-  const present = keepers.filter(
-    (k) => attendanceStatusFor(db, propertyId, k.employee_id, k.user_id, workDate) === 'PRESENT' || attendanceStatusFor(db, propertyId, k.employee_id, k.user_id, workDate) === 'LATE'
-  );
-  const tasks = db
+): Promise<{ suggestions: AssignSuggestion[]; unassigned: Array<{ taskId: number; roomNumber: string; reason: string }> }> {
+  const settings = await getHkSettings(db, propertyId);
+  const keepers = (await listHousekeepers(db, propertyId)).filter((k) => k.user_id !== null);
+  const present: typeof keepers = [];
+  for (const k of keepers) {
+    const st = await attendanceStatusFor(db, propertyId, k.employee_id, k.user_id, workDate);
+    if (st === 'PRESENT' || st === 'LATE') present.push(k);
+  }
+  const tasks = await db
     .prepare(
       `SELECT ht.*, r.room_number, r.floor_id FROM housekeeping_tasks ht JOIN rooms r ON r.id = ht.room_id
        WHERE ht.property_id = ? AND ht.id IN (${taskIds.map(() => '?').join(',') || 'NULL'})`
@@ -799,11 +808,11 @@ export function suggestAssignment(
   const prioRank: Record<string, number> = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   tasks.sort((a, b) => prioRank[a.priority] - prioRank[b.priority] || String(a.due_at || '').localeCompare(String(b.due_at || '')));
 
-  const loads = openLoads(db, propertyId, workDate);
-  const pts = pointsToday(db, propertyId, workDate);
+  const loads = await openLoads(db, propertyId, workDate);
+  const pts = await pointsToday(db, propertyId, workDate);
   // Floors each housekeeper already owns today.
   const ownedFloors = new Map<number, Set<number>>();
-  const owned = db
+  const owned = await db
     .prepare(
       `SELECT ht.assigned_to, r.floor_id FROM housekeeping_tasks ht JOIN rooms r ON r.id = ht.room_id
        WHERE ht.property_id = ? AND ht.work_date = ? AND ht.assigned_to IS NOT NULL
@@ -859,32 +868,32 @@ export function suggestAssignment(
  * rooms, tie-break fewest points this week. Returns the preview list;
  * the caller confirms it (assign endpoint with coverageOf).
  */
-export function suggestCoverage(
-  db: DatabaseSync,
+export async function suggestCoverage(
+  db: Db,
   propertyId: number,
   absentUserId: number,
   workDate: string
-): { absentName: string; suggestions: AssignSuggestion[]; uncovered: Array<{ taskId: number; roomNumber: string; reason: string }> } {
-  const absent = db.prepare('SELECT full_name FROM users WHERE id = ?').get(absentUserId) as { full_name: string } | undefined;
-  const openTasks = db
+): Promise<{ absentName: string; suggestions: AssignSuggestion[]; uncovered: Array<{ taskId: number; roomNumber: string; reason: string }> }> {
+  const absent = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(absentUserId) as { full_name: string } | undefined;
+  const openTasks = await db
     .prepare(
       `SELECT ht.id FROM housekeeping_tasks ht
        WHERE ht.property_id = ? AND ht.assigned_to = ? AND ht.work_date = ?
          AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
     )
     .all(propertyId, absentUserId, workDate) as Array<{ id: number }>;
-  const { suggestions, unassigned } = suggestAssignment(db, propertyId, openTasks.map((t) => t.id), workDate);
+  const { suggestions, unassigned } = await suggestAssignment(db, propertyId, openTasks.map((t) => t.id), workDate);
   return { absentName: absent?.full_name || `User ${absentUserId}`, suggestions, uncovered: unassigned };
 }
 
 // ---------- leaderboard ----------
 
-export function leaderboard(
-  db: DatabaseSync,
+export async function leaderboard(
+  db: Db,
   propertyId: number,
   period: 'day' | 'week' | 'month',
   refDate: string
-): Array<{
+): Promise<Array<{
   employee_id: number;
   user_id: number | null;
   full_name: string;
@@ -892,7 +901,7 @@ export function leaderboard(
   rooms_completed: number;
   avg_score: number | null;
   breakdown: Record<string, number>;
-}> {
+}>> {
   let start = refDate;
   if (period === 'week') {
     const d = new Date(refDate + 'T00:00:00Z');
@@ -902,7 +911,7 @@ export function leaderboard(
   } else if (period === 'month') {
     start = refDate.slice(0, 7) + '-01';
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT l.employee_id, l.user_id, e.full_name,
               COALESCE(SUM(l.points), 0) AS points,
@@ -936,7 +945,7 @@ export function leaderboard(
   }
   const out = [...byEmp.values()];
   for (const e of out) {
-    const sc = db
+    const sc = await db
       .prepare(
         `SELECT AVG(inspection_score) AS avg FROM housekeeping_tasks
          WHERE property_id = ? AND assigned_to = ? AND status = 'READY'

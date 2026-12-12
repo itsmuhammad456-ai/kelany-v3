@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { leaderboard } from './housekeepingService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
@@ -221,12 +221,12 @@ function oldestRequestedAt(rows: Array<{ oldest: string }>): string {
   return oldest || formatDateISO();
 }
 
-export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData {
-  const today = todayInPropertyTimezone(db, pid);
+export async function getNightAuditData(db: Db, pid: number): Promise<NightAuditData> {
+  const today = await todayInPropertyTimezone(db, pid);
   const checks: OpsCheck[] = [];
 
   // 1. Open FD shifts — a shift left OPEN blocks the day close.
-  const openShifts = db
+  const openShifts = await db
     .prepare(
       `SELECT s.shift_number, s.shift_name, s.opened_at, u.full_name AS opened_by_name
        FROM fd_shifts s LEFT JOIN users u ON u.id = s.opened_by
@@ -249,7 +249,7 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
   });
 
   // 2. Pending approvals — money decisions still waiting on a manager.
-  const pendingRows = db
+  const pendingRows = await db
     .prepare(
       `SELECT operation_type, COUNT(*) AS c, MIN(requested_at) AS oldest
        FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'
@@ -270,7 +270,7 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
   });
 
   // 3. Closed shifts never received by the manager (envelope not handed over).
-  const unreceived = db
+  const unreceived = await db
     .prepare(
       `SELECT shift_number, shift_name FROM fd_shifts
        WHERE property_id = ? AND status = 'CLOSED' AND received_by IS NULL ORDER BY closed_at ASC`
@@ -287,7 +287,7 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
   });
 
   // 4. Shifts whose counted cash differed from expected (shortage/overage).
-  const variance = db
+  const variance = await db
     .prepare(
       `SELECT shift_number, shift_name, status, variance FROM fd_shifts
        WHERE property_id = ? AND status != 'OPEN' AND variance IS NOT NULL AND ABS(variance) > 0.005
@@ -314,7 +314,7 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
 
   // 5. Folio charges awaiting approval — informational (each maps to an
   // approval request, so they are NOT a second blocker).
-  const pendingCharges = db
+  const pendingCharges = await db
     .prepare(
       `SELECT b.currency AS currency, COUNT(*) AS c, COALESCE(SUM(fc.total_amount), 0) AS total
        FROM folio_charges fc JOIN bookings b ON b.id = fc.booking_id
@@ -336,16 +336,16 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
 
   // 6. Today's arrivals not yet checked in (attention, not a blocker —
   // they may still arrive, or be marked no-show).
-  const arrivals = db
+  const arrivals = await db
     .prepare(
       `SELECT s.check_in_date AS d, r.room_number, g.full_name_ar AS guest_name
        FROM stays s JOIN rooms r ON r.id = s.room_id
-       LEFT JOIN stay_guests sg ON sg.stay_id = s.id AND sg.is_primary = 1
+       LEFT JOIN stay_guests sg ON sg.stay_id = s.id AND sg.is_primary = ?
        LEFT JOIN guests g ON g.id = sg.guest_id
        WHERE s.property_id = ? AND s.check_in_date <= ? AND s.status = 'CONFIRMED'
        ORDER BY s.check_in_date ASC, r.room_number ASC`
     )
-    .all(pid, today) as Array<{ d: string; room_number: string; guest_name: string | null }>;
+    .all(true, pid, today) as Array<{ d: string; room_number: string; guest_name: string | null }>;
   checks.push({
     label: 'وصول متوقع لم يسجّل دخول بعد',
     ok: arrivals.length === 0,
@@ -359,16 +359,16 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
   });
 
   // 7. Today's departures not yet checked out (attention — late checkout).
-  const departures = db
+  const departures = await db
     .prepare(
       `SELECT s.check_out_date AS d, r.room_number, g.full_name_ar AS guest_name
        FROM stays s JOIN rooms r ON r.id = s.room_id
-       LEFT JOIN stay_guests sg ON sg.stay_id = s.id AND sg.is_primary = 1
+       LEFT JOIN stay_guests sg ON sg.stay_id = s.id AND sg.is_primary = ?
        LEFT JOIN guests g ON g.id = sg.guest_id
        WHERE s.property_id = ? AND s.check_out_date <= ? AND s.status = 'CHECKED_IN'
        ORDER BY s.check_out_date ASC, r.room_number ASC`
     )
-    .all(pid, today) as Array<{ d: string; room_number: string; guest_name: string | null }>;
+    .all(true, pid, today) as Array<{ d: string; room_number: string; guest_name: string | null }>;
   checks.push({
     label: 'مغادرة متوقعة لم تسجّل خروج بعد',
     ok: departures.length === 0,
@@ -385,12 +385,12 @@ export function getNightAuditData(db: DatabaseSync, pid: number): NightAuditData
   return { date: today, dateLabel: formatDateAr(today), ready, checks };
 }
 
-export function getNightAuditAnswer(
-  db: DatabaseSync,
+export async function getNightAuditAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: OpsRich; sources: string[] } {
-  const d = getNightAuditData(db, pid);
+): Promise<{ answer: string; rich: OpsRich; sources: string[] }> {
+  const d = await getNightAuditData(db, pid);
   const rich: OpsRich = {
     kind: 'ops',
     section: 'night_audit',
@@ -449,29 +449,29 @@ function toOpsTicket(r: Record<string, unknown>, today: string): OpsTicket {
     statusLabel: MAINT_STATUS_AR[String(r.status || '')] || String(r.status || ''),
     scheduledDate: scheduled,
     overdue: scheduled !== null && scheduled < today,
-    isPreventive: Number(r.is_preventive || 0) === 1,
-    stopSale: Number(r.stop_sale_room || 0) === 1,
+    isPreventive: Boolean(r.is_preventive),
+    stopSale: Boolean(r.stop_sale_room),
     assignedName: r.assigned_name ? String(r.assigned_name) : null
   };
 }
 
-export function getMaintenanceData(
-  db: DatabaseSync,
+export async function getMaintenanceData(
+  db: Db,
   pid: number,
   roomNumber?: string | null
-): MaintenanceData {
-  const today = todayInPropertyTimezone(db, pid);
+): Promise<MaintenanceData> {
+  const today = await todayInPropertyTimezone(db, pid);
   const roomId =
     roomNumber != null
       ? (
-          db.prepare(`SELECT id FROM rooms WHERE property_id = ? AND room_number = ?`).get(pid, roomNumber) as
+          await db.prepare(`SELECT id FROM rooms WHERE property_id = ? AND room_number = ?`).get(pid, roomNumber) as
             | { id: number }
             | undefined
         )?.id ?? null
       : null;
   const roomFilter = roomId !== null ? 'AND mr.room_id = ?' : '';
   const params: Array<string | number> = [pid, ...(roomId !== null ? [roomId] : [])];
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT mr.*, r.room_number, u.full_name AS assigned_name
        FROM maintenance_requests mr
@@ -491,13 +491,13 @@ export function getMaintenanceData(
   return { date: today, dateLabel: formatDateAr(today), tickets, preventiveDue, preventiveOverdue, preventiveUpcoming, openTickets };
 }
 
-export function getMaintenanceAnswer(
-  db: DatabaseSync,
+export async function getMaintenanceAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   roomNumber?: string | null
-): { answer: string; rich: OpsRich; sources: string[] } {
-  const d = getMaintenanceData(db, pid, roomNumber);
+): Promise<{ answer: string; rich: OpsRich; sources: string[] }> {
+  const d = await getMaintenanceData(db, pid, roomNumber);
   const rich: OpsRich = {
     kind: 'ops',
     section: 'maintenance',
@@ -557,14 +557,14 @@ export interface LeaderboardData {
   ownOnly: boolean;
 }
 
-export function getLeaderboardData(
-  db: DatabaseSync,
+export async function getLeaderboardData(
+  db: Db,
   pid: number,
   user: AuthUser,
   period: OpsPeriod
-): LeaderboardData {
-  const today = todayInPropertyTimezone(db, pid);
-  const board = leaderboard(db, pid, period, today);
+): Promise<LeaderboardData> {
+  const today = await todayInPropertyTimezone(db, pid);
+  const board = await leaderboard(db, pid, period, today);
   const rows: OpsLeaderRow[] = board.map((r, i) => ({
     rank: i + 1,
     name: r.full_name,
@@ -589,13 +589,13 @@ export function getLeaderboardData(
   };
 }
 
-export function getLeaderboardAnswer(
-  db: DatabaseSync,
+export async function getLeaderboardAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   period: OpsPeriod
-): { answer: string; rich: OpsRich; sources: string[] } {
-  const d = getLeaderboardData(db, pid, user, period);
+): Promise<{ answer: string; rich: OpsRich; sources: string[] }> {
+  const d = await getLeaderboardData(db, pid, user, period);
   const rich: OpsRich = {
     kind: 'ops',
     section: 'leaderboard',
@@ -637,12 +637,12 @@ export interface LostFoundData {
   totalCount: number;
 }
 
-export function getLostFoundData(
-  db: DatabaseSync,
+export async function getLostFoundData(
+  db: Db,
   pid: number,
   filter: OpsLostFilter
-): LostFoundData {
-  const today = todayInPropertyTimezone(db, pid);
+): Promise<LostFoundData> {
+  const today = await todayInPropertyTimezone(db, pid);
   const where =
     filter === 'HELD'
       ? `AND lf.status = 'HELD'`
@@ -651,7 +651,7 @@ export function getLostFoundData(
         : filter === 'DISPOSED'
           ? `AND lf.status = 'DISPOSED'`
           : '';
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT lf.*, r.room_number, u.full_name AS found_by_name
        FROM lost_found_items lf
@@ -663,13 +663,13 @@ export function getLostFoundData(
     .all(pid) as Array<Record<string, unknown>>;
   const heldCount = Number(
     (
-      db
+      await db
         .prepare(`SELECT COUNT(*) AS c FROM lost_found_items WHERE property_id = ? AND status = 'HELD'`)
         .get(pid) as { c: number }
     ).c || 0
   );
   const totalCount = Number(
-    (db.prepare(`SELECT COUNT(*) AS c FROM lost_found_items WHERE property_id = ?`).get(pid) as { c: number }).c || 0
+    (await db.prepare(`SELECT COUNT(*) AS c FROM lost_found_items WHERE property_id = ?`).get(pid) as { c: number }).c || 0
   );
   const items: OpsLostItem[] = rows.map((r) => ({
     itemName: String(r.item_name || ''),
@@ -683,13 +683,13 @@ export function getLostFoundData(
   return { date: today, dateLabel: formatDateAr(today), items, heldCount, totalCount };
 }
 
-export function getLostFoundAnswer(
-  db: DatabaseSync,
+export async function getLostFoundAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   filter: OpsLostFilter
-): { answer: string; rich: OpsRich; sources: string[] } {
-  const d = getLostFoundData(db, pid, filter);
+): Promise<{ answer: string; rich: OpsRich; sources: string[] }> {
+  const d = await getLostFoundData(db, pid, filter);
   const rich: OpsRich = {
     kind: 'ops',
     section: 'lost_found',

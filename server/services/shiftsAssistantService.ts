@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getCurrentShift, type ShiftRow } from './shiftService.ts';
 import { listHandoversToday } from './custodyService.ts';
@@ -199,9 +199,9 @@ export interface ShiftsRich {
   totalStaff?: number;
 }
 
-function userName(db: DatabaseSync, userId: number | null | undefined): string {
+async function userName(db: Db, userId: number | null | undefined): Promise<string> {
   if (!userId) return '—';
-  const row = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
+  const row = await db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as { full_name: string } | undefined;
   return row?.full_name || '—';
 }
 
@@ -220,18 +220,18 @@ export function canSeeAllShifts(user: AuthUser): boolean {
 }
 
 /** Attendance state for one employee — the `getLateToday` rule (assistantService.ts). */
-function staffDayState(
-  db: DatabaseSync,
+async function staffDayState(
+  db: Db,
   pid: number,
   employeeId: number,
   empShift: string,
   date: string
-): { state: StaffDayState; checkInAt: string | null; minutesLate: number | null } {
-  const log = db
+): Promise<{ state: StaffDayState; checkInAt: string | null; minutesLate: number | null }> {
+  const log = await db
     .prepare('SELECT * FROM attendance_logs WHERE property_id = ? AND employee_id = ? AND work_date = ?')
     .get(pid, employeeId, date) as { status: string; check_in_at: string | null; shift_name: string | null } | undefined;
   if (!log) {
-    const leave = db
+    const leave = await db
       .prepare(
         `SELECT 1 FROM leave_requests WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
          AND start_date <= ? AND end_date >= ? LIMIT 1`
@@ -244,9 +244,9 @@ function staffDayState(
   if (s === 'LEAVE') return { state: 'LEAVE', checkInAt: null, minutesLate: null };
   // Minutes late = check-in time minus (shift start + grace) — same
   // derivation as getLateToday (night shift crosses midnight).
-  const grace = Number(getSetting(db, pid, 'hr_late_grace_minutes', '15')) || 0;
+  const grace = Number(await getSetting(db, pid, 'hr_late_grace_minutes', '15')) || 0;
   const shift = normalizeShift(log.shift_name || empShift || 'MORNING');
-  const startStr = getSetting(db, pid, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
+  const startStr = await getSetting(db, pid, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
   const [sh, sm] = String(startStr).split(':').map((x) => Number(x) || 0);
   const startMin = sh * 60 + sm + grace;
   const checkInAt = log.check_in_at ? String(log.check_in_at) : null;
@@ -262,7 +262,7 @@ function staffDayState(
   return { state: isLate ? 'LATE' : 'PRESENT', checkInAt, minutesLate };
 }
 
-function chainInfo(db: DatabaseSync, shift: ShiftRow): ShiftChainInfo {
+async function chainInfo(db: Db, shift: ShiftRow): Promise<ShiftChainInfo> {
   const key = normalizeShift(shift.shift_name);
   return {
     shiftNumber: shift.shift_number,
@@ -270,18 +270,18 @@ function chainInfo(db: DatabaseSync, shift: ShiftRow): ShiftChainInfo {
     shiftAr: shiftLabel(key),
     status: shift.status,
     statusAr: SHIFT_STATUS_AR[shift.status] || shift.status,
-    openedBy: shift.opened_by_name || userName(db, shift.opened_by),
+    openedBy: shift.opened_by_name || await userName(db, shift.opened_by),
     openedAt: shift.opened_at,
-    closedBy: shift.closed_by ? shift.closed_by_name || userName(db, shift.closed_by) : null,
+    closedBy: shift.closed_by ? shift.closed_by_name || await userName(db, shift.closed_by) : null,
     closedAt: shift.closed_at,
-    receivedBy: shift.received_by ? shift.received_by_name || userName(db, shift.received_by) : null,
+    receivedBy: shift.received_by ? shift.received_by_name || await userName(db, shift.received_by) : null,
     receivedAt: shift.received_at,
     variance: shift.variance === null || shift.variance === undefined ? null : Number(shift.variance)
   };
 }
 
-function latestClosedShift(db: DatabaseSync, pid: number): ShiftRow | null {
-  const row = db
+async function latestClosedShift(db: Db, pid: number): Promise<ShiftRow | null> {
+  const row = await db
     .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? AND status != 'OPEN' ORDER BY opened_at DESC, id DESC LIMIT 1`)
     .get(pid) as ShiftRow | undefined;
   return row || null;
@@ -321,9 +321,9 @@ interface ShiftsData {
   custody: CustodyHandoverItem[];
 }
 
-function getShiftsData(db: DatabaseSync, pid: number, user: AuthUser): ShiftsData {
+async function getShiftsData(db: Db, pid: number, user: AuthUser): Promise<ShiftsData> {
   const date = formatDateISO();
-  const current = getCurrentShift(db, pid);
+  const current = await getCurrentShift(db, pid);
   const currentKey = current ? normalizeShift(current.shift_name) : null;
   let nextKey = 'MORNING';
   if (currentKey && (FD_ROTATION as readonly string[]).includes(currentKey)) {
@@ -332,17 +332,17 @@ function getShiftsData(db: DatabaseSync, pid: number, user: AuthUser): ShiftsDat
   const ownOnly = !canSeeAllShifts(user);
   let scopeKey: string | null = null;
   if (ownOnly) {
-    const emp = getEmployeeForUser(db, pid, user.id);
+    const emp = await getEmployeeForUser(db, pid, user.id);
     scopeKey = emp?.shift_name ? normalizeShift(emp.shift_name) : currentKey;
   }
-  const emps = db
+  const emps = await db
     .prepare(
       `SELECT id, full_name, department, job_title, shift_name FROM employees
-       WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY full_name`
+       WHERE property_id = ? AND is_active = ? AND employment_status = 'ACTIVE' ORDER BY full_name`
     )
-    .all(pid) as Array<{ id: number; full_name: string; department: string; job_title: string; shift_name: string }>;
-  const allStaff: ShiftStaffRow[] = emps.map((e) => {
-    const st = staffDayState(db, pid, Number(e.id), String(e.shift_name || ''), date);
+    .all(pid, true) as Array<{ id: number; full_name: string; department: string; job_title: string; shift_name: string }>;
+  const allStaff: ShiftStaffRow[] = await Promise.all(emps.map(async (e) => {
+    const st = await staffDayState(db, pid, Number(e.id), String(e.shift_name || ''), date);
     const key = normalizeShift(e.shift_name);
     return {
       employeeId: Number(e.id),
@@ -356,7 +356,7 @@ function getShiftsData(db: DatabaseSync, pid: number, user: AuthUser): ShiftsDat
       checkInAt: st.checkInAt,
       minutesLate: st.minutesLate
     };
-  });
+  }));
   // Scoped counts, same as the HK strip: a receptionist's numbers cover
   // her own shift only.
   const visibleStaff = ownOnly ? (scopeKey ? allStaff.filter((s) => s.shiftKey === scopeKey) : []) : allStaff;
@@ -368,8 +368,8 @@ function getShiftsData(db: DatabaseSync, pid: number, user: AuthUser): ShiftsDat
   for (const key of FD_ROTATION) {
     groups.push(groupFor(key, allStaff.filter((s) => s.shiftKey === key)));
   }
-  const lastShift = current && current.status !== 'OPEN' ? current : latestClosedShift(db, pid);
-  const custody = listHandoversToday(db, pid, date);
+  const lastShift = current && current.status !== 'OPEN' ? current : await latestClosedShift(db, pid);
+  const custody = await listHandoversToday(db, pid, date);
   const handovers: CustodyHandoverItem[] = custody.handovers.map((h) => ({
     fromName: String(h.from_user_name || '—'),
     toName: String(h.to_user_name || '—'),
@@ -448,19 +448,19 @@ function summaryFor(d: ShiftsData, focus: ShiftGroup | null): ShiftsRich['summar
 
 /* ------------------------- current shift ------------------------- */
 
-export function getShiftNowAnswer(
-  db: DatabaseSync,
+export async function getShiftNowAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: ShiftsRich; sources: string[] } {
-  const d = getShiftsData(db, pid, user);
+): Promise<{ answer: string; rich: ShiftsRich; sources: string[] }> {
+  const d = await getShiftsData(db, pid, user);
   const currentGroup = d.currentKey ? d.groups.find((g) => g.key === d.currentKey) || null : null;
   const currentStaff = currentGroup ? currentGroup.staff : [];
   const rich: ShiftsRich = {
     ...richBase(d),
     section: 'now',
     summary: summaryFor(d, currentGroup),
-    currentShift: d.current ? chainInfo(db, d.current) : null,
+    currentShift: d.current ? await chainInfo(db, d.current) : null,
     staff: currentStaff
   };
   if (!d.current) {
@@ -470,7 +470,7 @@ export function getShiftNowAnswer(
       sources: shiftSources(d.date)
     };
   }
-  const info = chainInfo(db, d.current);
+  const info = await chainInfo(db, d.current);
   const head =
     d.current.status === 'OPEN'
       ? `الوردية الحالية: ${info.shiftAr} (${info.shiftNumber}) — فتحها ${info.openedBy} الساعة ${info.openedAt.slice(11, 16)}.`
@@ -515,12 +515,12 @@ export function getShiftNowAnswer(
 
 /* ------------------------- next shift ------------------------- */
 
-export function getShiftNextAnswer(
-  db: DatabaseSync,
+export async function getShiftNextAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: ShiftsRich; sources: string[] } {
-  const d = getShiftsData(db, pid, user);
+): Promise<{ answer: string; rich: ShiftsRich; sources: string[] }> {
+  const d = await getShiftsData(db, pid, user);
   const nextGroup = d.groups.find((g) => g.key === d.nextKey)!;
   // Next-shift staff have not arrived yet — they are expected, never
   // "absent" (their shift has not started).
@@ -533,7 +533,7 @@ export function getShiftNextAnswer(
     ...richBase(d),
     section: 'next',
     summary: summaryFor(d, nextGroup),
-    currentShift: d.current ? chainInfo(db, d.current) : null,
+    currentShift: d.current ? await chainInfo(db, d.current) : null,
     staff
   };
   const coming = raw.filter((s) => s.state !== 'LEAVE');
@@ -564,12 +564,12 @@ export function getShiftNextAnswer(
 
 /* ------------------------- shortage ------------------------- */
 
-export function getShortageAnswer(
-  db: DatabaseSync,
+export async function getShortageAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: ShiftsRich; sources: string[] } {
-  const d = getShiftsData(db, pid, user);
+): Promise<{ answer: string; rich: ShiftsRich; sources: string[] }> {
+  const d = await getShiftsData(db, pid, user);
   const nextGroup = d.groups.find((g) => g.key === d.nextKey)!;
   const currentGroup = d.currentKey ? d.groups.find((g) => g.key === d.currentKey) || null : null;
   // A scoped user is judged on her own shift only — other shifts' staff
@@ -580,7 +580,7 @@ export function getShortageAnswer(
     ...richBase(d),
     section: 'shortage',
     summary: summaryFor(d, focus),
-    currentShift: d.current ? chainInfo(db, d.current) : null,
+    currentShift: d.current ? await chainInfo(db, d.current) : null,
     groups: groupsShown
   };
   const gaps: string[] = [];
@@ -622,22 +622,22 @@ export function getShortageAnswer(
 
 /* ------------------------- handover ------------------------- */
 
-export function getHandoverAnswer(
-  db: DatabaseSync,
+export async function getHandoverAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: ShiftsRich; sources: string[] } {
-  const d = getShiftsData(db, pid, user);
+): Promise<{ answer: string; rich: ShiftsRich; sources: string[] }> {
+  const d = await getShiftsData(db, pid, user);
   const rich: ShiftsRich = {
     ...richBase(d),
     section: 'handover',
     summary: summaryFor(d, null),
-    lastShift: d.lastShift ? chainInfo(db, d.lastShift) : null,
+    lastShift: d.lastShift ? await chainInfo(db, d.lastShift) : null,
     handovers: d.custody
   };
   const lines: string[] = [];
   if (d.lastShift) {
-    const info = chainInfo(db, d.lastShift);
+    const info = await chainInfo(db, d.lastShift);
     const recvPart = info.receivedBy
       ? `واستلمها ${info.receivedBy} الساعة ${(info.receivedAt || '').slice(11, 16)}`
       : 'ولم تُستلم بعد';
@@ -673,12 +673,12 @@ function suggestShiftCover(pool: ShiftStaffRow[], absentee: ShiftStaffRow): stri
   return out.slice(0, 2);
 }
 
-export function getShiftAbsenceAnswer(
-  db: DatabaseSync,
+export async function getShiftAbsenceAnswer(
+  db: Db,
   pid: number,
   user: AuthUser
-): { answer: string; rich: ShiftsRich; sources: string[] } {
-  const d = getShiftsData(db, pid, user);
+): Promise<{ answer: string; rich: ShiftsRich; sources: string[] }> {
+  const d = await getShiftsData(db, pid, user);
   const absentStaff = d.visibleStaff.filter((s) => s.state === 'ABSENT');
   const onLeaveStaff = d.visibleStaff.filter((s) => s.state === 'LEAVE');
   const presentCount = d.visibleStaff.filter((s) => s.state === 'PRESENT' || s.state === 'LATE').length;

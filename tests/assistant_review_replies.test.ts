@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import type { AuthUser } from '../server/middleware/auth.ts';
 import { todayInPropertyTimezone } from '../server/services/collectionService.ts';
@@ -63,7 +63,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -113,9 +113,9 @@ async function ask(api: ReturnType<typeof makeApi>, token: string, question: str
   return res.json!;
 }
 
-function userId(username: string): number {
+async function userId(username: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
+  const row = await db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
   assert.ok(row, `seed user ${username} must exist`);
   return Number(row.id);
 }
@@ -123,7 +123,7 @@ function userId(username: string): number {
 let seedN = 0;
 
 /** Insert a synthetic test guest directly. */
-function seedGuest(opts: {
+async function seedGuest(opts: {
   nameAr: string;
   nameEn: string;
   phone?: string;
@@ -133,12 +133,12 @@ function seedGuest(opts: {
   blacklisted?: boolean;
   blacklistReason?: string;
   createdBy?: string;
-}): { id: number; code: string } {
+}): Promise<{ id: number; code: string }> {
   seedN += 1;
   const db = getDb();
   const code = `GST-RR-${seedN}`;
   const id = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO guests (property_id, guest_code, full_name, full_name_ar, document_type, id_number,
                            nationality, date_of_birth, phone, vip_level, is_blacklisted, blacklist_reason, created_by)
        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -154,14 +154,14 @@ function seedGuest(opts: {
       opts.vipLevel ?? 'STANDARD',
       opts.blacklisted ? 1 : 0,
       opts.blacklistReason ?? '',
-      userId(opts.createdBy ?? 'reception')
-    ).lastInsertRowid
+      await userId(opts.createdBy ?? 'reception')
+    )).lastInsertRowid
   );
   return { id, code };
 }
 
 /** Insert a booking + stay + stay_guests row directly (with the posted ROOM folio charge for non-CONFIRMED stays). */
-function seedStayForGuest(opts: {
+async function seedStayForGuest(opts: {
   guestId: number;
   roomNumber: string;
   checkIn: string;
@@ -170,10 +170,10 @@ function seedStayForGuest(opts: {
   total?: number;
   status?: 'CONFIRMED' | 'CHECKED_IN' | 'CHECKED_OUT';
   createdBy?: string;
-}): { bookingId: number; stayId: number; bookingNumber: string } {
+}): Promise<{ bookingId: number; stayId: number; bookingNumber: string }> {
   seedN += 1;
   const db = getDb();
-  const room = db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
+  const room = await db.prepare('SELECT id, room_type_id FROM rooms WHERE property_id = 1 AND room_number = ?').get(opts.roomNumber) as {
     id: number;
     room_type_id: number;
   };
@@ -182,7 +182,7 @@ function seedStayForGuest(opts: {
   const stayStatus = opts.status ?? 'CONFIRMED';
   const total = opts.total ?? opts.nightlyRate;
   const bk = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO bookings (property_id, booking_number, primary_guest_id, status, currency, payment_schedule,
                              deposit_expected, collection_mode, created_by, created_at)
        VALUES (1, ?, ?, ?, 'EGP', 'FULL', 0, 'PROPERTY_COLLECTED', ?, ?)`
@@ -190,12 +190,12 @@ function seedStayForGuest(opts: {
       bookingNumber,
       opts.guestId,
       stayStatus,
-      opts.createdBy ? userId(opts.createdBy) : userId('reception'),
+      opts.createdBy ? await userId(opts.createdBy) : await userId('reception'),
       new Date().toISOString().slice(0, 19).replace('T', ' ')
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
   const stayId = Number(
-    db.prepare(
+    (await db.prepare(
       `INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, meal_plan,
                           check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount,
                           service_charge_amount, total_room_amount, status, collection_mode)
@@ -211,11 +211,11 @@ function seedStayForGuest(opts: {
       total,
       total,
       stayStatus
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
-  db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stayId, opts.guestId);
+  await db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stayId, opts.guestId);
   if (stayStatus !== 'CONFIRMED') {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO folio_charges (property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
                                   description, quantity, unit_price, tax_amount, total_amount, charge_date, created_by)
        VALUES (1, ?, ?, ?, 'ROOM', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, 1)`
@@ -225,26 +225,26 @@ function seedStayForGuest(opts: {
 }
 
 /** Plant the two scenario guests (blacklisted + manager-created) on a fresh DB. */
-function plantScenarioGuests(): void {
-  const today = todayInPropertyTimezone(getDb(), 1);
+async function plantScenarioGuests(): Promise<void> {
+  const today = await todayInPropertyTimezone(getDb(), 1);
   const tomorrow = new Date(Date.parse(`${today}T12:00:00Z`) + 86400000).toISOString().slice(0, 10);
   const minus3 = new Date(Date.parse(`${today}T12:00:00Z`) - 3 * 86400000).toISOString().slice(0, 10);
   const minus2 = new Date(Date.parse(`${today}T12:00:00Z`) - 2 * 86400000).toISOString().slice(0, 10);
-  const banned = seedGuest({
+  const banned = await seedGuest({
     nameAr: 'سليم المحظور',
     nameEn: 'Salim El Mahzour',
     phone: '+201555000111',
     blacklisted: true,
     blacklistReason: 'تلف في الغرفة وعدم دفع',
   });
-  seedStayForGuest({ guestId: banned.id, roomNumber: '103', checkIn: today, checkOut: tomorrow, nightlyRate: 800, status: 'CHECKED_IN' });
-  const mgrGuest = seedGuest({
+  await seedStayForGuest({ guestId: banned.id, roomNumber: '103', checkIn: today, checkOut: tomorrow, nightlyRate: 800, status: 'CHECKED_IN' });
+  const mgrGuest = await seedGuest({
     nameAr: 'وليد المدير',
     nameEn: 'Walid El Mudir',
     phone: '+201555000222',
     createdBy: 'manager',
   });
-  seedStayForGuest({
+  await seedStayForGuest({
     guestId: mgrGuest.id,
     roomNumber: '104',
     checkIn: minus3,
@@ -346,7 +346,7 @@ test('live: reception sees her own-booking guest (Elena) but not a manager-creat
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    plantScenarioGuests();
+    await plantScenarioGuests();
     const rec = await loginAs(api, 'reception');
     const mgr = await loginAs(api, 'manager');
     // Elena's booking was created by reception — her own booking.
@@ -405,7 +405,7 @@ test('live: blacklisted guest — warning first, draft still shown, flagged in r
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    plantScenarioGuests();
+    await plantScenarioGuests();
     const mgr = await loginAs(api, 'manager');
     const r = await ask(api, mgr, 'جهّز رسالة وداع لضيف غرفة 103');
     assert.equal(r.intent, 'rr_farewell');

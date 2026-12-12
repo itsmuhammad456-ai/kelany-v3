@@ -83,7 +83,7 @@
  * بكام؟» is a tour price, not a room-price suggestion.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -504,8 +504,8 @@ interface BookingDbRow {
 /** GUEST_CREDIT spend still PENDING_APPROVAL per tour booking
  * (service_type='TOURS', service_order_id = tour booking id) —
  * never counted as paid/collected. */
-function pendingCreditByBooking(db: DatabaseSync, propertyId: number): Map<number, number> {
-  const rows = db.prepare(
+async function pendingCreditByBooking(db: Db, propertyId: number): Promise<Map<number, number>> {
+  const rows = await db.prepare(
     `SELECT service_order_id AS booking_id, COALESCE(SUM(amount), 0) AS pending
      FROM guest_credit_transactions
      WHERE property_id = ? AND service_type = 'TOURS' AND type = 'SPEND' AND status = 'PENDING_APPROVAL'
@@ -536,21 +536,21 @@ function parseParticipants(raw: string | null | undefined): string[] {
   }
 }
 
-function loadTours(db: DatabaseSync, propertyId: number): TourDbRow[] {
-  return db.prepare(
+async function loadTours(db: Db, propertyId: number): Promise<TourDbRow[]> {
+  return await db.prepare(
     `SELECT id, code, name_ar, name_en, guide_name, transport_info, capacity,
             adult_price, child_price, is_active
      FROM tours WHERE property_id = ? ORDER BY id ASC`
   ).all(propertyId) as unknown as TourDbRow[];
 }
 
-function loadBookingRows(
-  db: DatabaseSync,
+async function loadBookingRows(
+  db: Db,
   propertyId: number,
   where: string,
   params: Array<string | number>
-): BookingDbRow[] {
-  return db.prepare(
+): Promise<BookingDbRow[]> {
+  return await db.prepare(
     `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en,
             t.guide_name, t.transport_info, t.capacity, t.adult_price, t.child_price,
             g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
@@ -570,7 +570,7 @@ function loadBookingRows(
 }
 
 function bookingRow(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   r: BookingDbRow,
   pendingCredit: Map<number, number>
@@ -622,7 +622,7 @@ function manifestRow(
     capacity,
     adultPrice: Number(tour.adult_price || 0),
     childPrice: Number(tour.child_price || 0),
-    isActive: Number(tour.is_active || 0) === 1,
+    isActive: Boolean(tour.is_active),
     date,
     dateLabel: dayMonthLabel(date),
     bookings,
@@ -633,8 +633,8 @@ function manifestRow(
   };
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`الرحلات — قوائم الجولات • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`الرحلات — قوائم الجولات • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: TourSection, date: string, baseCurrency: string): TourRich {
@@ -720,15 +720,15 @@ function manifestLines(m: TourManifestRow, baseCurrency: string): string[] {
 /* 1. «جولة بكرة فيها كام فرد؟» — all tours on a date             */
 /* ------------------------------------------------------------------ */
 
-export function getTourDayAnswer(db: DatabaseSync, user: AuthUser, dateISO: string): TourAnswer {
+export async function getTourDayAnswer(db: Db, user: AuthUser, dateISO: string): Promise<TourAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('day', dateISO, base);
-  const tours = loadTours(db, pid);
-  const pendingCredit = pendingCreditByBooking(db, pid);
-  const rows = loadBookingRows(db, pid, `AND tb.tour_date = ? AND tb.status != 'CANCELLED'`, [dateISO])
+  const tours = await loadTours(db, pid);
+  const pendingCredit = await pendingCreditByBooking(db, pid);
+  const rows = (await loadBookingRows(db, pid, `AND tb.tour_date = ? AND tb.status != 'CANCELLED'`, [dateISO]))
     .map((r) => bookingRow(db, pid, r, pendingCredit));
   const manifests = tours
     .map((t) => manifestRow(t, dateISO, rows.filter((b) => b.tourId === Number(t.id))))
@@ -760,18 +760,18 @@ export function getTourDayAnswer(db: DatabaseSync, user: AuthUser, dateISO: stri
 /*    (or the named date)                                            */
 /* ------------------------------------------------------------------ */
 
-export function getTourNamedAnswer(
-  db: DatabaseSync,
+export async function getTourNamedAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; dateISO?: string }
-): TourAnswer {
+): Promise<TourAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('named', opts.dateISO || today, base);
-  const tours = loadTours(db, pid);
-  const pendingCredit = pendingCreditByBooking(db, pid);
+  const tours = await loadTours(db, pid);
+  const pendingCredit = await pendingCreditByBooking(db, pid);
   const notes = [READONLY_NOTE, MONEY_NOTE, CANCELLED_NOTE];
   common.notes = notes;
 
@@ -805,11 +805,11 @@ export function getTourNamedAnswer(
 
   // A named date: that date's manifest for this tour.
   if (opts.dateISO) {
-    const rows = loadBookingRows(
+    const rows = (await loadBookingRows(
       db, pid,
       `AND tb.tour_id = ? AND tb.tour_date = ? AND tb.status != 'CANCELLED'`,
       [tour.id, opts.dateISO]
-    ).map((r) => bookingRow(db, pid, r, pendingCredit));
+    )).map((r) => bookingRow(db, pid, r, pendingCredit));
     const m = manifestRow(tour, opts.dateISO, rows);
     common.tour = m;
     common.tours = [m];
@@ -834,7 +834,7 @@ export function getTourNamedAnswer(
 
   // No date: the next upcoming occurrence (today onwards) + the
   // tour's other upcoming dates.
-  const upcoming = (db.prepare(
+  const upcoming = (await db.prepare(
     `SELECT tour_date AS date, COUNT(*) AS bookings, COALESCE(SUM(adults + children), 0) AS pax
      FROM tour_bookings WHERE property_id = ? AND tour_id = ? AND tour_date >= ? AND status != 'CANCELLED'
      GROUP BY tour_date ORDER BY tour_date ASC LIMIT 4`
@@ -854,11 +854,11 @@ export function getTourNamedAnswer(
     };
   }
   const nextDate = upcoming[0].date;
-  const rows = loadBookingRows(
+  const rows = (await loadBookingRows(
     db, pid,
     `AND tb.tour_id = ? AND tb.tour_date = ? AND tb.status != 'CANCELLED'`,
     [tour.id, nextDate]
-  ).map((r) => bookingRow(db, pid, r, pendingCredit));
+  )).map((r) => bookingRow(db, pid, r, pendingCredit));
   const m = manifestRow(tour, nextDate, rows);
   common.tour = m;
   common.tours = [m];
@@ -881,21 +881,21 @@ export function getTourNamedAnswer(
 /* 3. «حجز الجولة TUR-2026-0001» — one booking by number          */
 /* ------------------------------------------------------------------ */
 
-export function getTourBookingAnswer(
-  db: DatabaseSync,
+export async function getTourBookingAnswer(
+  db: Db,
   user: AuthUser,
   bookingNumber: string
-): TourAnswer {
+): Promise<TourAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('booking', today, base);
   const notes = [READONLY_NOTE, MONEY_NOTE];
   common.notes = notes;
   const num = bookingNumber.toUpperCase();
-  const pendingCredit = pendingCreditByBooking(db, pid);
-  const rows = loadBookingRows(db, pid, 'AND UPPER(tb.tour_booking_number) = ?', [num])
+  const pendingCredit = await pendingCreditByBooking(db, pid);
+  const rows = (await loadBookingRows(db, pid, 'AND UPPER(tb.tour_booking_number) = ?', [num]))
     .map((r) => bookingRow(db, pid, r, pendingCredit));
   if (rows.length === 0) {
     return {
@@ -923,17 +923,17 @@ export function getTourBookingAnswer(
 /* 4. «أسعار الرحلات إيه؟» — the live tour catalogue              */
 /* ------------------------------------------------------------------ */
 
-export function getTourPricesAnswer(
-  db: DatabaseSync,
+export async function getTourPricesAnswer(
+  db: Db,
   user: AuthUser,
   query?: string
-): TourAnswer {
+): Promise<TourAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('prices', today, base);
-  const all = loadTours(db, pid);
+  const all = await loadTours(db, pid);
   const notes = [READONLY_NOTE, 'الأسعار والسعة والمرشد من قائمة الرحلات الحية — تغييرها من صفحة الرحلات.'];
   common.notes = notes;
   common.tours = all.map((t) => manifestRow(t, today, []));
@@ -967,7 +967,7 @@ export function getTourPricesAnswer(
     const t = resolved.tour;
     common.tours = [manifestRow(t, today, [])];
     return {
-      answer: `أسعار الرحلات — «${query}»:\n• ${t.name_ar} — بالغ ${fmt(Number(t.adult_price || 0))} ${base} / طفل ${fmt(Number(t.child_price || 0))} ${base} — السعة ${t.capacity}${t.guide_name ? ` — المرشد: ${t.guide_name}` : ''}${Number(t.is_active) !== 1 ? ' — موقوفة حاليًا' : ''}\n${notes.join('\n')}`,
+      answer: `أسعار الرحلات — «${query}»:\n• ${t.name_ar} — بالغ ${fmt(Number(t.adult_price || 0))} ${base} / طفل ${fmt(Number(t.child_price || 0))} ${base} — السعة ${t.capacity}${t.guide_name ? ` — المرشد: ${t.guide_name}` : ''}${!t.is_active ? ' — موقوفة حاليًا' : ''}\n${notes.join('\n')}`,
       sources,
       refused: false,
       rich: common

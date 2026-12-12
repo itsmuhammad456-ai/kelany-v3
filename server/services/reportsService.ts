@@ -23,8 +23,8 @@
  *
  * No migration, no package.json change, no money movement.
  */
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import {
   getFinancialStatements,
   getTrialBalance
@@ -102,9 +102,6 @@ export function parseReportRange(query: Record<string, unknown>): ReportRange {
   return { preset: rawPreset as ReportPreset, startDate: addDays(today, -(days - 1)), endDate: today, days };
 }
 
-/** Nights of a stay overlapping [start, end] (inclusive). */
-const OVERLAP_NIGHTS = `CAST(julianday(MIN(s.check_out_date, date(?, '+1 day'))) - julianday(MAX(s.check_in_date, ?)) AS INTEGER)`;
-
 interface StayOverlapRow {
   stay_id: number;
   room_id: number;
@@ -119,18 +116,17 @@ interface StayOverlapRow {
   status: string;
 }
 
-function overlappingStays(
-  db: DatabaseSync,
+async function overlappingStays(
+  db: Db,
   pid: number,
   startDate: string,
   endDate: string
-): StayOverlapRow[] {
-  return db
+): Promise<StayOverlapRow[]> {
+  const rows = await db
     .prepare(
       `SELECT s.id AS stay_id, s.room_id, r.room_number, s.room_type_id,
               COALESCE(rt.name_ar, '') AS type_name_ar,
               s.check_in_date, s.check_out_date,
-              ${OVERLAP_NIGHTS} AS nights,
               s.total_room_amount, s.nightly_rate, s.status
        FROM stays s
        JOIN rooms r ON r.id = s.room_id
@@ -138,7 +134,17 @@ function overlappingStays(
        WHERE s.property_id = ? AND s.status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
          AND s.check_in_date <= ? AND s.check_out_date >= ?`
     )
-    .all(endDate, startDate, pid, endDate, startDate) as unknown as StayOverlapRow[];
+    .all(pid, endDate, startDate) as unknown as StayOverlapRow[];
+  // Nights of a stay overlapping [startDate, endDate] (inclusive):
+  // overlap nights = days between max(check_in, start) and
+  // min(check_out, end + 1 day). daysBetween() is INCLUSIVE (+1),
+  // so subtract 1. (Computed in JS — julianday is SQLite-only.)
+  const endPlus1 = addDays(endDate, 1);
+  return rows.map((r) => {
+    const from = r.check_in_date > startDate ? r.check_in_date : startDate;
+    const to = r.check_out_date < endPlus1 ? r.check_out_date : endPlus1;
+    return { ...r, nights: daysBetween(from, to) - 1 };
+  });
 }
 
 export interface RoomRevenueRow {
@@ -190,7 +196,7 @@ export interface ReportsData {
     totalRevenue: number;
     totalExpense: number;
     netIncome: number;
-    trialBalance: ReturnType<typeof getTrialBalance>;
+    trialBalance: Awaited<ReturnType<typeof getTrialBalance>>;
     cashFlow: { cashInflows: number; cashOutflows: number; netCashFlow: number; fxUnconvertedCurrencies: string[] };
   };
   expenses: {
@@ -229,19 +235,19 @@ export interface ReportsData {
   bookingsBySource: Array<{ source_name: string; count: number }>;
 }
 
-export function getReportsData(
-  db: DatabaseSync,
+export async function getReportsData(
+  db: Db,
   pid: number,
   range: ReportRange
-): ReportsData {
+): Promise<ReportsData> {
   const { startDate, endDate, days } = range;
   const today = formatDateISO().slice(0, 10);
 
   const totalRooms = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(pid) as { cnt: number }
+    await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true').get(pid) as { cnt: number }
   ).cnt || 0;
 
-  const stays = overlappingStays(db, pid, startDate, endDate);
+  const stays = await overlappingStays(db, pid, startDate, endDate);
   const roomNights = stays.reduce((s, x) => s + Math.max(0, x.nights), 0);
   const totalRoomRevenue = roundMoney(stays.reduce((s, x) => s + Number(x.total_room_amount || 0), 0));
   const roomNightsAvailable = totalRooms * days;
@@ -270,11 +276,11 @@ export function getReportsData(
     .sort((a, b) => b.revenue - a.revenue || a.roomNumber.localeCompare(b.roomNumber));
 
   // --- Room-type performance ---
-  const typeIds = db
+  const typeIds = await db
     .prepare('SELECT id, name_ar FROM room_types WHERE property_id = ?')
     .all(pid) as Array<{ id: number; name_ar: string }>;
-  const roomsPerType = db
-    .prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1 GROUP BY room_type_id')
+  const roomsPerType = await db
+    .prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
     .all(pid) as Array<{ room_type_id: number; cnt: number }>;
   const roomsByType = new Map(roomsPerType.map((r) => [r.room_type_id, r.cnt]));
   const perfByType = new Map<number, { nights: number; revenue: number }>();
@@ -314,7 +320,7 @@ export function getReportsData(
   }
 
   // --- Today strip (owner daily report) ---
-  const todayStays = overlappingStays(db, pid, today, today);
+  const todayStays = await overlappingStays(db, pid, today, today);
   const todayRoomRevenue = roundMoney(
     todayStays.reduce((s, x) => s + Number(x.total_room_amount || 0), 0)
   );
@@ -322,7 +328,7 @@ export function getReportsData(
     (s) => s.check_in_date <= today && s.check_out_date > today
   ).length;
   const collectedIn = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS total FROM payments
          WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND'
@@ -331,7 +337,7 @@ export function getReportsData(
       .get(pid, today) as { total: number }
   ).total;
   const expensesToday = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS total FROM expenses
          WHERE property_id = ? AND status = 'APPROVED' AND expense_date = ?`
@@ -339,7 +345,7 @@ export function getReportsData(
       .get(pid, today) as { total: number }
   ).total;
   const arrivals = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ?
          AND status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')`
@@ -347,7 +353,7 @@ export function getReportsData(
       .get(pid, today) as { cnt: number }
   ).cnt;
   const departures = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ?
          AND status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')`
@@ -356,8 +362,8 @@ export function getReportsData(
   ).cnt;
 
   // --- Financial — the GL page's own functions, same range ---
-  const trialBalance = getTrialBalance(db, pid, startDate, endDate);
-  const statements = getFinancialStatements(db, pid, startDate, endDate);
+  const trialBalance = await getTrialBalance(db, pid, startDate, endDate);
+  const statements = await getFinancialStatements(db, pid, startDate, endDate);
   const glExpenseTotal = roundMoney(
     statements.incomeStatement.expenses.reduce(
       (s, a) => s + (Number(a.total_debit || 0) - Number(a.total_credit || 0)),
@@ -366,7 +372,7 @@ export function getReportsData(
   );
 
   // --- Expenses (approved) by section / category / currency ---
-  const expensesByCategory = db
+  const expensesByCategory = await db
     .prepare(
       `SELECT e.section AS section, COALESCE(ec.name_ar, '') AS category, e.currency AS currency,
               COUNT(*) AS count, COALESCE(SUM(e.amount), 0) AS total
@@ -375,7 +381,7 @@ export function getReportsData(
        GROUP BY e.section, ec.name_ar, e.currency ORDER BY total DESC`
     )
     .all(pid, startDate, endDate) as ReportsData['expenses']['byCategory'];
-  const expensesBySection = db
+  const expensesBySection = await db
     .prepare(
       `SELECT section, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
        FROM expenses WHERE property_id = ? AND status = 'APPROVED'
@@ -383,7 +389,7 @@ export function getReportsData(
        GROUP BY section, currency ORDER BY total DESC`
     )
     .all(pid, startDate, endDate) as ReportsData['expenses']['bySection'];
-  const expensesPending = db
+  const expensesPending = await db
     .prepare(
       `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM expenses
        WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND expense_date >= ? AND expense_date <= ?`
@@ -391,7 +397,7 @@ export function getReportsData(
     .get(pid, startDate, endDate) as { count: number; total: number };
 
   // --- Payments (approved) by method / direction / currency ---
-  const paymentsByMethod = db
+  const paymentsByMethod = await db
     .prepare(
       `SELECT payment_method AS paymentMethod, direction, currency,
               COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
@@ -400,14 +406,14 @@ export function getReportsData(
        GROUP BY payment_method, direction, currency ORDER BY total DESC`
     )
     .all(pid, startDate, endDate) as ReportsData['payments']['byMethod'];
-  const paymentsByStatus = db
+  const paymentsByStatus = await db
     .prepare(
       `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
        FROM payments WHERE property_id = ? AND date(created_at) >= ? AND date(created_at) <= ?
        GROUP BY status ORDER BY total DESC`
     )
     .all(pid, startDate, endDate) as ReportsData['payments']['byStatus'];
-  const paymentsPending = db
+  const paymentsPending = await db
     .prepare(
       `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM payments
        WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND date(created_at) >= ? AND date(created_at) <= ?`
@@ -415,7 +421,7 @@ export function getReportsData(
     .get(pid, startDate, endDate) as { count: number; total: number };
 
   // --- Cashbox transfers in range + live box balances ---
-  const transferRows = db
+  const transferRows = await db
     .prepare(
       `SELECT cbt.id, date(cbt.created_at) AS date, cb.code AS boxCode, cb.name_ar AS boxName,
               cbt.tx_type AS txType, cbt.amount, cbt.description
@@ -425,7 +431,7 @@ export function getReportsData(
        ORDER BY cbt.id DESC`
     )
     .all(pid, startDate, endDate) as ReportsData['transfers']['rows'];
-  const transfersByBox = db
+  const transfersByBox = await db
     .prepare(
       `SELECT cb.code AS boxCode, cb.name_ar AS boxName, cb.currency AS currency,
               COALESCE(SUM(CASE WHEN cbt.tx_type = 'TRANSFER_IN' THEN 1 ELSE 0 END), 0) AS inCount,
@@ -438,21 +444,21 @@ export function getReportsData(
        GROUP BY cb.id ORDER BY cb.code`
     )
     .all(pid, startDate, endDate) as ReportsData['transfers']['byBox'];
-  const cashBoxes = db
+  const cashBoxes = await db
     .prepare(
-      'SELECT code, name_ar AS nameAr, currency, current_balance AS currentBalance FROM cash_boxes WHERE property_id = ? AND is_active = 1 ORDER BY code'
+      'SELECT code, name_ar AS nameAr, currency, current_balance AS currentBalance FROM cash_boxes WHERE property_id = ? AND is_active = true ORDER BY code'
     )
     .all(pid) as ReportsData['cashBoxes'];
 
   // --- Room status snapshot (live) ---
-  const roomStatus = db
+  const roomStatus = await db
     .prepare(
-      'SELECT status, COUNT(*) AS count FROM rooms WHERE property_id = ? AND is_active = 1 GROUP BY status ORDER BY count DESC'
+      'SELECT status, COUNT(*) AS count FROM rooms WHERE property_id = ? AND is_active = true GROUP BY status ORDER BY count DESC'
     )
     .all(pid) as ReportsData['roomStatus']['byStatus'];
 
   // --- Staff: attendance counts + payroll-run aggregates (no per-employee pay) ---
-  const attendance = db
+  const attendance = await db
     .prepare(
       `SELECT e.id AS employeeId, e.full_name AS fullName, e.department AS department,
               COUNT(DISTINCT CASE WHEN ae.event_type = 'IN' THEN ae.event_date END) AS presentDays,
@@ -463,11 +469,11 @@ export function getReportsData(
        LEFT JOIN attendance_events ae
          ON ae.employee_id = e.id AND ae.property_id = e.property_id
          AND ae.event_date >= ? AND ae.event_date <= ?
-       WHERE e.property_id = ? AND e.is_active = 1
+       WHERE e.property_id = ? AND e.is_active = true
        GROUP BY e.id ORDER BY e.full_name`
     )
     .all(startDate, endDate, pid) as ReportsData['staff']['attendance'];
-  const payrollRuns = db
+  const payrollRuns = await db
     .prepare(
       `SELECT period_month AS periodMonth, voucher_number AS voucherNumber, status,
               employee_count AS employeeCount, gross_total AS grossTotal, net_total AS netTotal
@@ -475,7 +481,7 @@ export function getReportsData(
        ORDER BY period_month DESC`
     )
     .all(pid, startDate.slice(0, 7), endDate.slice(0, 7)) as ReportsData['staff']['payrollRuns'];
-  const openAdvances = db
+  const openAdvances = await db
     .prepare(
       `SELECT COUNT(*) AS count, COALESCE(SUM(remaining), 0) AS remainingTotal FROM employee_advances
        WHERE property_id = ? AND status IN ('APPROVED','DISBURSED','RECOVERING')`
@@ -483,19 +489,19 @@ export function getReportsData(
     .get(pid) as { count: number; remainingTotal: number };
 
   // --- Departments: all-time summaries (kept for backward compat) + in-range ---
-  const fbSummary = db
+  const fbSummary = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
        FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED'`
     )
     .get(pid) as ReportsData['fbSummary'];
-  const laundrySummary = db
+  const laundrySummary = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
        FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED'`
     )
     .get(pid) as ReportsData['laundrySummary'];
-  const toursSummary = db
+  const toursSummary = await db
     .prepare(
       `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
               COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
@@ -503,19 +509,19 @@ export function getReportsData(
        FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED'`
     )
     .get(pid) as ReportsData['toursSummary'];
-  const fbRange = db
+  const fbRange = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
        FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND date(created_at) >= ? AND date(created_at) <= ?`
     )
     .get(pid, startDate, endDate) as ReportsData['fbRange'];
-  const laundryRange = db
+  const laundryRange = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
        FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date <= ?`
     )
     .get(pid, startDate, endDate) as ReportsData['laundryRange'];
-  const toursRange = db
+  const toursRange = await db
     .prepare(
       `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
               COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
@@ -524,21 +530,50 @@ export function getReportsData(
     )
     .get(pid, startDate, endDate) as ReportsData['toursRange'];
 
-  const bookingsBySource = db
+  const bookingsBySource = await db
     .prepare(
       `SELECT COALESCE(bs.name_ar, 'غير محدد') AS source_name, COUNT(bk.id) AS count
        FROM bookings bk LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
        WHERE bk.property_id = ? GROUP BY bs.id`
     )
     .all(pid) as ReportsData['bookingsBySource'];
-  const approvalStats = db
+  const approvalStatsBase = await db
     .prepare(
-      `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total_amount,
-              COALESCE(AVG((julianday(final_decision_at) - julianday(requested_at)) * 24), 0) AS avg_hours
+      `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total_amount
        FROM approval_requests WHERE property_id = ? GROUP BY status`
     )
-    .all(pid) as ReportsData['approvalStats'];
-  const rejections = db
+    .all(pid) as Array<{ status: string; count: number; total_amount: number }>;
+  const approvalDecisions = await db
+    .prepare(
+      `SELECT status, requested_at, final_decision_at FROM approval_requests
+       WHERE property_id = ? AND requested_at IS NOT NULL AND final_decision_at IS NOT NULL`
+    )
+    .all(pid) as Array<{ status: string; requested_at: string; final_decision_at: string }>;
+  // Average decision time in hours per status, computed in JS
+  // (julianday is SQLite-only). AVG ignores NULLs in SQL, so only
+  // rows with both timestamps count; a status with no decided rows
+  // averages 0. Timestamps arrive as ISO (pg) or legacy SQLite
+  // space-format (UTC) — normalise like rateAgeHours in fxService.
+  const parseTsMs = (s: string): number => {
+    let t = String(s || '').trim();
+    if (!t.includes('T')) t = t.replace(' ', 'T');
+    if (!/[Zz]$/.test(t) && !/[+-]\d{2}:?\d{2}$/.test(t)) t += 'Z';
+    return new Date(t).getTime();
+  };
+  const hoursByStatus = new Map<string, { sum: number; n: number }>();
+  for (const r of approvalDecisions) {
+    const ms = parseTsMs(r.final_decision_at) - parseTsMs(r.requested_at);
+    if (!Number.isFinite(ms)) continue;
+    const acc = hoursByStatus.get(r.status) || { sum: 0, n: 0 };
+    acc.sum += ms / 3600000;
+    acc.n += 1;
+    hoursByStatus.set(r.status, acc);
+  }
+  const approvalStats = approvalStatsBase.map((r) => {
+    const acc = hoursByStatus.get(r.status);
+    return { ...r, avg_hours: acc && acc.n > 0 ? acc.sum / acc.n : 0 };
+  }) as ReportsData['approvalStats'];
+  const rejections = await db
     .prepare(
       `SELECT request_number, operation_type, amount, rejection_reason, final_decision_at
        FROM approval_requests WHERE property_id = ? AND status = 'REJECTED' ORDER BY id DESC LIMIT 20`

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
-import { getDb, withTransaction } from '../db/connection.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
@@ -75,6 +75,12 @@ import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
 
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
+function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
+
 const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
 const upload = multer({
@@ -110,7 +116,7 @@ async function resolveBookingFxRate(
   currency: string | undefined,
   staleRateConfirmed?: boolean
 ): Promise<number> {
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   const cur = String(currency || base).toUpperCase();
   if (cur === base) return 1;
   const fx = await getExchangeRate(db, propertyId, base, cur);
@@ -123,7 +129,7 @@ async function resolveBookingFxRate(
   if (fx.stale && !staleRateConfirmed) {
     throw new AccountingError(
       'FX_RATE_STALE',
-      `سعر صرف ${base} إلى ${cur} قديم (منذ ${fx.staleHours ?? '?'} ساعة، والحد المسموح ${getFxStaleHours(db, propertyId)} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
+      `سعر صرف ${base} إلى ${cur} قديم (منذ ${fx.staleHours ?? '?'} ساعة، والحد المسموح ${await getFxStaleHours(db, propertyId)} ساعة) — أكّد استخدام السعر القديم أو حدّثه قبل المتابعة`,
       409
     );
   }
@@ -173,12 +179,12 @@ type RateCutEntry = {
   rateChanged: boolean;
 };
 
-function pendingRateRequest(
+async function pendingRateRequest(
   db: ReturnType<typeof getDb>,
   propertyId: number,
   stayId: number
-): { request_number: string } | undefined {
-  return db
+): Promise<{ request_number: string } | undefined> {
+  return await db
     .prepare(
       `SELECT request_number FROM approval_requests
        WHERE property_id = ? AND operation_type = 'RATE_OVERRIDE' AND entity_type = 'STAY'
@@ -191,7 +197,7 @@ function pendingRateRequest(
  * `halfDayOverride` is an explicit requested half-day total (reference
  * edit model); without it the half-day is the derived default at the
  * requested rate. */
-function rateCutAmount(
+async function rateCutAmount(
   db: ReturnType<typeof getDb>,
   propertyId: number,
   args: {
@@ -214,8 +220,8 @@ function rateCutAmount(
     discountType: string;
     discountValue: number;
   }
-): { amount: number; nights: number; halfDayNew: number; newTotal: number } {
-  const pricing = calculateStayPricing(
+): Promise<{ amount: number; nights: number; halfDayNew: number; newTotal: number }> {
+  const pricing = await calculateStayPricing(
     db,
     propertyId,
     args.roomId,
@@ -230,7 +236,7 @@ function rateCutAmount(
   const halfDayNew =
     args.halfDayOverride !== undefined
       ? roundMoney(args.halfDayOverride)
-      : halfDayAmount(pricing.nightlyRate, getHalfDayPercent(db, propertyId), hdCount);
+      : halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, propertyId), hdCount);
   const newTotal = roundMoney(pricing.totalRoomAmount + halfDayNew);
   const factor = args.discountType === 'PERCENT' ? Math.max(0, 1 - Math.max(0, args.discountValue) / 100) : 1;
   return { amount: roundMoney(Math.abs(newTotal - args.oldTotal) * factor), nights: pricing.nights, halfDayNew, newTotal };
@@ -248,7 +254,7 @@ function rateCutAmount(
 // suite pricing, so there is no cut to gate.
 type CreateRateCut = RateCutEntry & { inputIndex: number };
 
-function computeCreateRateCuts(
+async function computeCreateRateCuts(
   db: ReturnType<typeof getDb>,
   pid: number,
   args: {
@@ -261,25 +267,25 @@ function computeCreateRateCuts(
     halfDayMode?: string;
     suiteMode: string;
   }
-): CreateRateCut[] {
+): Promise<CreateRateCut[]> {
   if (args.suiteMode === 'WHOLE') return [];
   const modeFlags = halfDayFlagsFromMode(args.halfDayMode ?? 'NONE');
   const cuts: CreateRateCut[] = [];
-  args.stays.forEach((st, idx) => {
+  for (const [idx, st] of args.stays.entries()) {
     const roomId = Number(st.roomId);
     const checkIn = String(st.checkInDate || '');
     const checkOut = String(st.checkOutDate || '');
-    if (!roomId || !checkIn || !checkOut) return; // createBooking throws
-    const room = db.prepare('SELECT room_number, room_type_id FROM rooms WHERE id = ?').get(roomId) as
+    if (!roomId || !checkIn || !checkOut) continue; // createBooking throws
+    const room = await db.prepare('SELECT room_number, room_type_id FROM rooms WHERE id = ?').get(roomId) as
       | { room_number: string; room_type_id: number }
       | undefined;
-    if (!room) return; // createBooking throws ROOM_NOT_FOUND
+    if (!room) continue; // createBooking throws ROOM_NOT_FOUND
     const stayChannelId =
       st.channelId !== undefined && st.channelId !== null ? Number(st.channelId) : (args.channelId ?? null);
     const stayMode = (st.collectionMode as string | undefined) ?? args.collectionMode;
     const isChannelStay = Boolean(stayChannelId) && stayMode === 'CHANNEL_COLLECTED' && !st.extensionOfStayId;
     const ratePlanId = (st.ratePlanId as number | undefined) ?? args.ratePlanId ?? null;
-    const base = computeStandardNightlyRate(db, pid, {
+    const base = await computeStandardNightlyRate(db, pid, {
       roomId,
       ratePlanId,
       checkInDate: checkIn,
@@ -298,7 +304,7 @@ function computeCreateRateCuts(
     const targetTotal =
       st.totalRoomAmount !== undefined && st.totalRoomAmount !== null ? Number(st.totalRoomAmount) : undefined;
     if (targetTotal !== undefined && Number.isFinite(targetTotal)) {
-      const derived = deriveNightlyFromTotal(db, pid, {
+      const derived = await deriveNightlyFromTotal(db, pid, {
         roomId,
         ratePlanId,
         checkInDate: checkIn,
@@ -308,7 +314,7 @@ function computeCreateRateCuts(
         targetTotalRoomAmount: targetTotal
       });
       if (requested !== undefined) {
-        const implied = calculateStayPricing(db, pid, roomId, ratePlanId, checkIn, checkOut, requested, args.taxExempt, args.fxRate);
+        const implied = await calculateStayPricing(db, pid, roomId, ratePlanId, checkIn, checkOut, requested, args.taxExempt, args.fxRate);
         if (Math.abs(roundMoney(implied.totalRoomAmount) - roundMoney(targetTotal)) > 0.01 + 0.01 * nights) {
           throw new ReservationError(
             'RATE_TOTAL_MISMATCH',
@@ -330,7 +336,7 @@ function computeCreateRateCuts(
       const targetNightly = requested ?? base;
       requestedHdTotal = resolveExplicitHalfDayAmount({
         nightlyRate: targetNightly,
-        percent: getHalfDayPercent(db, pid),
+        percent: await getHalfDayPercent(db, pid),
         before: targetHdBefore,
         after: targetHdAfter,
         halfDayAmount: st.halfDayAmount as number | undefined,
@@ -339,13 +345,13 @@ function computeCreateRateCuts(
       });
       const defaultHdTotal = halfDayAmount(
         targetNightly,
-        getHalfDayPercent(db, pid),
+        await getHalfDayPercent(db, pid),
         (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0)
       );
       hdCut = roundMoney(requestedHdTotal) < roundMoney(defaultHdTotal) - 0.01;
     }
     const rateCut = requested !== undefined && roundMoney(requested) < roundMoney(base);
-    if (!rateCut && !hdCut) return;
+    if (!rateCut && !hdCut) continue;
     cuts.push({
       inputIndex: idx,
       stayId: null,
@@ -363,7 +369,7 @@ function computeCreateRateCuts(
       halfDayAfter: targetHdAfter,
       rateChanged: requested !== undefined && roundMoney(requested) !== roundMoney(base)
     });
-  });
+  }
   return cuts;
 }
 
@@ -374,7 +380,7 @@ function computeCreateRateCuts(
  * (same order as the input stays); `bookingChannelId`/`suiteMode` are
  * the booking's own values.
  */
-function createRateApprovalsForCuts(
+async function createRateApprovalsForCuts(
   db: ReturnType<typeof getDb>,
   pid: number,
   args: {
@@ -393,7 +399,7 @@ function createRateApprovalsForCuts(
     cuts: CreateRateCut[];
     createdStays: Array<{ id?: number; roomNumber?: string }>;
   }
-): Array<Record<string, unknown>> {
+): Promise<Array<Record<string, unknown>>> {
   const rateApprovals: Array<Record<string, unknown>> = [];
   for (const cut of args.cuts) {
     const created = args.createdStays[cut.inputIndex];
@@ -401,7 +407,7 @@ function createRateApprovalsForCuts(
       throw new ReservationError('STAY_NOT_FOUND', 'الإقامة الجديدة لم تُنشأ — تعذّر إنشاء طلب الاعتماد', 500);
     }
     const stayId = Number(created.id);
-    const fresh = db.prepare('SELECT * FROM stays WHERE id = ?').get(stayId) as {
+    const fresh = await db.prepare('SELECT * FROM stays WHERE id = ?').get(stayId) as {
       id: number;
       room_id: number;
       room_type_id: number;
@@ -419,7 +425,7 @@ function createRateApprovalsForCuts(
     };
     const isChannelStay =
       Boolean(args.bookingChannelId) && fresh.collection_mode === 'CHANNEL_COLLECTED' && !fresh.extension_of_stay_id;
-    const amt = rateCutAmount(db, pid, {
+    const amt = await rateCutAmount(db, pid, {
       roomId: fresh.room_id,
       ratePlanId: fresh.rate_plan_id,
       checkInDate: fresh.check_in_date,
@@ -432,13 +438,13 @@ function createRateApprovalsForCuts(
       suiteMode: args.suiteMode,
       requestedRate: cut.requestedNightlyRate,
       oldTotal: roundMoney(fresh.total_room_amount + (fresh.half_day_amount || 0)),
-      halfDayBefore: cut.halfDayBefore ?? fresh.half_day_before === 1,
-      halfDayAfter: cut.halfDayAfter ?? fresh.half_day_after === 1,
+      halfDayBefore: cut.halfDayBefore ?? Boolean(fresh.half_day_before),
+      halfDayAfter: cut.halfDayAfter ?? Boolean(fresh.half_day_after),
       halfDayOverride: cut.halfDayNew,
       discountType: args.discountType,
       discountValue: args.discountValue
     });
-    const approval = createApprovalRequest(db, {
+    const approval = await createApprovalRequest(db, {
       propertyId: pid,
       operationType: 'RATE_OVERRIDE',
       entityType: 'STAY',
@@ -459,8 +465,8 @@ function createRateApprovalsForCuts(
         reason: args.reason,
         halfDayOld: fresh.half_day_amount || 0,
         halfDayNew: amt.halfDayNew,
-        halfDayBefore: cut.halfDayBefore ?? fresh.half_day_before === 1,
-        halfDayAfter: cut.halfDayAfter ?? fresh.half_day_after === 1
+        halfDayBefore: cut.halfDayBefore ?? Boolean(fresh.half_day_before),
+        halfDayAfter: cut.halfDayAfter ?? Boolean(fresh.half_day_after)
       },
       requestedBy: args.requestedBy
     });
@@ -468,7 +474,7 @@ function createRateApprovalsForCuts(
       cut.halfDayNew !== undefined
         ? ` ونصف اليوم من ${fresh.half_day_amount || 0} إلى ${cut.halfDayNew} ${args.currency}`
         : '';
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: args.requestedBy,
       username: args.requesterName,
@@ -499,8 +505,8 @@ function createRateApprovalsForCuts(
 }
 
 /** Remaining / paid / currency for a booking, for create/edit responses. */
-function bookingBalanceBlock(db: ReturnType<typeof getDb>, bookingId: number, currency: string) {
-  const fin = getBookingFinancialSummary(db, bookingId);
+async function bookingBalanceBlock(db: ReturnType<typeof getDb>, bookingId: number, currency: string) {
+  const fin = await getBookingFinancialSummary(db, bookingId);
   return {
     remaining: fin.balanceDue,
     guestDue: fin.guestDue,
@@ -515,14 +521,14 @@ function bookingBalanceBlock(db: ReturnType<typeof getDb>, bookingId: number, cu
  * (addendum 1 + addendum 4): the same blocks on list, detail and room
  * page, so the card never has to guess. `live_base_rate` comes from
  * the stays SELECT (COALESCE room override / type rate). */
-function enrichBookingPayload(
+async function enrichBookingPayload(
   db: ReturnType<typeof getDb>,
   pid: number,
   bookingId: number,
   stays: Array<Record<string, unknown>>
 ) {
-  const badge = getBookingChannelBadge(db, pid, bookingId);
-  const pendingRateRequests = db
+  const badge = await getBookingChannelBadge(db, pid, bookingId);
+  const pendingRateRequests = await db
     .prepare(
       `SELECT request_number, entity_id AS stay_id, amount, currency, requested_at
        FROM approval_requests
@@ -544,34 +550,34 @@ function enrichBookingPayload(
   return {
     channel: badge.channel,
     pendingRateRequests,
-    dailySchedule: getBookingDailySchedule(db, pid, bookingId),
+    dailySchedule: await getBookingDailySchedule(db, pid, bookingId),
     stays: enrichedStays
   };
 }
 
 // ===== ROOMS & PROPERTY STRUCTURE =====
-pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const buildings = db.prepare('SELECT * FROM buildings WHERE property_id = ?').all(pid);
-  const floors = db.prepare('SELECT * FROM floors WHERE property_id = ? ORDER BY building_id, floor_number').all(pid);
-  const roomTypes = db.prepare(
-    `SELECT rt.*, (SELECT COUNT(*) FROM rooms r WHERE r.room_type_id = rt.id AND r.property_id = ? AND r.is_active = 1) AS rooms_count
+  const buildings = await db.prepare('SELECT * FROM buildings WHERE property_id = ?').all(pid);
+  const floors = await db.prepare('SELECT * FROM floors WHERE property_id = ? ORDER BY building_id, floor_number').all(pid);
+  const roomTypes = await db.prepare(
+    `SELECT rt.*, (SELECT COUNT(*) FROM rooms r WHERE r.room_type_id = rt.id AND r.property_id = ? AND r.is_active = true) AS rooms_count
      FROM room_types rt WHERE rt.property_id = ?`
   ).all(pid, pid);
-  const ratePlans = db.prepare('SELECT * FROM rate_plans WHERE property_id = ? AND is_active = 1').all(pid);
-  const bookingSources = db.prepare('SELECT * FROM booking_sources WHERE property_id = ? AND is_active = 1').all(pid);
-  const corporateAccounts = db.prepare('SELECT * FROM corporate_accounts WHERE property_id = ? AND is_active = 1').all(pid);
-  const roomStats = db.prepare(
-    `SELECT status, COUNT(*) AS c FROM rooms WHERE property_id = ? AND is_active = 1 GROUP BY status`
+  const ratePlans = await db.prepare('SELECT * FROM rate_plans WHERE property_id = ? AND is_active = true').all(pid);
+  const bookingSources = await db.prepare('SELECT * FROM booking_sources WHERE property_id = ? AND is_active = true').all(pid);
+  const corporateAccounts = await db.prepare('SELECT * FROM corporate_accounts WHERE property_id = ? AND is_active = true').all(pid);
+  const roomStats = await db.prepare(
+    `SELECT status, COUNT(*) AS c FROM rooms WHERE property_id = ? AND is_active = true GROUP BY status`
   ).all(pid);
   res.json({ buildings, floors, roomTypes, ratePlans, bookingSources, corporateAccounts, roomStats });
 });
 
-pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const rooms = db
+  const rooms = await db
     .prepare(
       `SELECT r.*, rt.code AS room_type_code, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
               rt.base_rate, COALESCE(r.base_rate_override, rt.base_rate) AS effective_rate,
@@ -587,7 +593,7 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: Auth
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN buildings b ON b.id = r.building_id
        JOIN floors f ON f.id = r.floor_id
-       WHERE r.property_id = ? AND r.is_active = 1
+       WHERE r.property_id = ? AND r.is_active = true
        ORDER BY r.room_number ASC`
     )
     .all(pid);
@@ -602,12 +608,12 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), (req: Auth
 // roomPhotosAssistantService.ts for the format contract);
 // parseRoomImagePaths drops absolute paths and `..` escapes, and the
 // resolve below refuses anything that would escape the uploads dir.
-pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const roomId = Number(req.params.id);
   const index = Number(req.params.index);
-  const room = db
-    .prepare('SELECT id, images_json FROM rooms WHERE id = ? AND property_id = ? AND is_active = 1')
+  const room = await db
+    .prepare('SELECT id, images_json FROM rooms WHERE id = ? AND property_id = ? AND is_active = true')
     .get(roomId, req.user!.propertyId) as { id: number; images_json: unknown } | undefined;
   if (!room) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
@@ -638,7 +644,7 @@ pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.v
   res.send(imageBytes);
 });
 
-pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes, bathroomType } = req.body || {};
@@ -647,7 +653,7 @@ pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: A
     return;
   }
   const bt = ['PRIVATE', 'SHARED', 'EXTERNAL'].includes(String(bathroomType || '')) ? String(bathroomType) : 'PRIVATE';
-  const r = db
+  const r = await db
     .prepare(
       `INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, base_rate_override, notes, bathroom_type)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -657,7 +663,7 @@ pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), (req: A
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
-pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manage', 'housekeeping.operate', 'maintenance.operate'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manage', 'housekeeping.operate', 'maintenance.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const roomId = Number(req.params.id);
@@ -667,16 +673,17 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
     res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid room status' });
     return;
   }
-  withTransaction(db, () => {
-    const rm = db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
+  await withTransaction(async () => {
+    const db = getDb();
+    const rm = await db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
     if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
-    db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, roomId);
+    await db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, roomId);
     // Keep the cleanliness dimension in sync when the manual status is
     // itself a cleanliness state; the check-in gate still reads hk_status.
-    if (status === 'DIRTY') db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(roomId);
-    if (status === 'CLEANING') db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(roomId);
-    if (status === 'AVAILABLE') db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(roomId);
-    db.prepare(
+    if (status === 'DIRTY') await db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(roomId);
+    if (status === 'CLEANING') await db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(roomId);
+    if (status === 'AVAILABLE') await db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(roomId);
+    await db.prepare(
       'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(pid, roomId, rm.status, status, reason || 'Manual update', req.user!.id);
   });
@@ -694,7 +701,7 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
 // a stay stores its own nightly_rate at creation.
 const BULK_ROOM_STATUSES = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'] as const;
 
-pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = (req.body || {}) as { roomIds?: unknown; action?: string; status?: string; baseRateOverride?: unknown; reason?: string };
@@ -734,7 +741,7 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (r
   const failed: Array<{ roomId: number; roomNumber: string | null; error: string; message: string }> = [];
   const rooms: Array<{ id: number; room_number: string; status: string; base_rate_override: number | null }> = [];
   for (const id of ids) {
-    const rm = db
+    const rm = await db
       .prepare('SELECT id, room_number, status, base_rate_override FROM rooms WHERE id = ? AND property_id = ?')
       .get(id, pid) as { id: number; room_number: string; status: string; base_rate_override: number | null } | undefined;
     if (!rm) {
@@ -742,7 +749,7 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (r
       continue;
     }
     if (action === 'deactivate') {
-      const active = db
+      const active = await db
         .prepare(`SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`)
         .get(id) as { c: number };
       if (active.c > 0) {
@@ -757,30 +764,31 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (r
     return;
   }
 
-  withTransaction(db, () => {
+  await withTransaction(async () => {
+    const db = getDb();
     for (const rm of rooms) {
       if (action === 'status' && status) {
-        db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, rm.id);
+        await db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, rm.id);
         // Same hk_status sync as the single-room status endpoint.
-        if (status === 'DIRTY') db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(rm.id);
-        if (status === 'CLEANING') db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(rm.id);
-        if (status === 'AVAILABLE') db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(rm.id);
-        db.prepare(
+        if (status === 'DIRTY') await db.prepare("UPDATE rooms SET hk_status = 'DIRTY' WHERE id = ?").run(rm.id);
+        if (status === 'CLEANING') await db.prepare("UPDATE rooms SET hk_status = 'CLEANING' WHERE id = ?").run(rm.id);
+        if (status === 'AVAILABLE') await db.prepare("UPDATE rooms SET hk_status = 'CLEAN' WHERE id = ? AND hk_status IN ('DIRTY','CLEANING')").run(rm.id);
+        await db.prepare(
           'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
         ).run(pid, rm.id, rm.status, status, reason, req.user!.id);
-        roomAudit(db, pid, req.user!, 'ROOM_STATUS_CHANGED', 'ROOM', rm.id, rm.room_number,
+        await roomAudit(db, pid, req.user!, 'ROOM_STATUS_CHANGED', 'ROOM', rm.id, rm.room_number,
           `تم تغيير حالة الغرفة ${rm.room_number} جماعياً من ${rm.status} إلى ${status}`,
           { status: rm.status }, { status });
       } else if (action === 'price') {
-        db.prepare('UPDATE rooms SET base_rate_override = ? WHERE id = ?').run(price ?? null, rm.id);
-        roomAudit(db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', rm.id, rm.room_number,
+        await db.prepare('UPDATE rooms SET base_rate_override = ? WHERE id = ?').run(price ?? null, rm.id);
+        await roomAudit(db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', rm.id, rm.room_number,
           price === null
             ? `تم تعديل سعر الغرفة ${rm.room_number} جماعياً — عودة للسعر الأساسي للنوع (يطبَّق على الحجوزات الجديدة فقط)`
             : `تم تعديل سعر الغرفة ${rm.room_number} جماعياً إلى ${price} (يطبَّق على الحجوزات الجديدة فقط)`,
           { base_rate_override: rm.base_rate_override }, { base_rate_override: price ?? null });
       } else {
-        db.prepare('UPDATE rooms SET is_active = 0 WHERE id = ?').run(rm.id);
-        roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', rm.id, rm.room_number,
+        await db.prepare('UPDATE rooms SET is_active = false WHERE id = ?').run(rm.id);
+        await roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', rm.id, rm.room_number,
           `تم إيقاف الغرفة ${rm.room_number} جماعياً (إيقاف وليس حذفاً نهائياً)`);
       }
       broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: rm.id });
@@ -789,7 +797,7 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), (r
   res.json({ ok: true, count: rooms.length, applied: rooms.map((r) => ({ roomId: r.id, roomNumber: r.room_number })) });
 });
 
-pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { code, nameAr, nameEn, baseRate, maxAdults, maxChildren, amenities, descriptionAr, descriptionEn } = req.body || {};
@@ -802,7 +810,7 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (
     return;
   }
   const typeCode = String(code || `RT${Date.now() % 100000}`).trim();
-  const r = db
+  const r = await db
     .prepare(
       `INSERT INTO room_types (property_id, code, name_ar, name_en, base_rate, max_adults, max_children, amenities_json, description_ar, description_en)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -819,7 +827,7 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (
       descriptionAr || '',
       descriptionEn || ''
     );
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -836,8 +844,8 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), (
 // Price changes only ever affect FUTURE bookings: a stay stores its own
 // nightly_rate at creation, so editing a type price or a room override
 // never rewrites an old booking or payment.
-function roomAudit(db: ReturnType<typeof getDb>, pid: number, user: NonNullable<AuthedRequest['user']>, action: string, entityType: string, entityId: number, label: string, messageAr: string, before?: unknown, after?: unknown) {
-  writeArabicAuditLog(db, {
+async function roomAudit(db: ReturnType<typeof getDb>, pid: number, user: NonNullable<AuthedRequest['user']>, action: string, entityType: string, entityId: number, label: string, messageAr: string, before?: unknown, after?: unknown) {
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: user!.id,
     username: user!.username,
@@ -851,7 +859,7 @@ function roomAudit(db: ReturnType<typeof getDb>, pid: number, user: NonNullable<
   });
 }
 
-pmsRouter.post('/rooms/buildings', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/buildings', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { code, nameAr, nameEn } = req.body || {};
@@ -861,64 +869,64 @@ pmsRouter.post('/rooms/buildings', requireAuth, requirePermission('rooms.manage'
   }
   const bCode = String(code || `BLD${Date.now() % 100000}`).trim();
   try {
-    const r = db
+    const r = await db
       .prepare('INSERT INTO buildings (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)')
       .run(pid, bCode, nameAr, nameEn);
     const id = Number(r.lastInsertRowid);
-    roomAudit(db, pid, req.user!, 'BUILDING_CREATED', 'BUILDING', id, String(nameAr), `تم إنشاء مبنى جديد: ${nameAr}`);
+    await roomAudit(db, pid, req.user!, 'BUILDING_CREATED', 'BUILDING', id, String(nameAr), `تم إنشاء مبنى جديد: ${nameAr}`);
     res.status(201).json({ id });
   } catch {
     res.status(409).json({ error: 'DUPLICATE_CODE', message: 'كود المبنى مستخدم من قبل' });
   }
 });
 
-pmsRouter.patch('/rooms/buildings/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/buildings/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { nameAr, nameEn, isActive } = req.body || {};
-  const old = db.prepare('SELECT * FROM buildings WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM buildings WHERE id = ? AND property_id = ?').get(id, pid) as
     | { name_ar: string }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
   const sets: string[] = [];
-  const vals: Array<string | number> = [];
+  const vals: Array<string | number | boolean> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
-  if (sets.length > 0) db.prepare(`UPDATE buildings SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
-  roomAudit(db, pid, req.user!, 'BUILDING_UPDATED', 'BUILDING', id, old.name_ar, `تم تعديل المبنى: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`, { name_ar: old.name_ar }, { name_ar: nameAr ?? old.name_ar });
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (sets.length > 0) await db.prepare(`UPDATE buildings SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  await roomAudit(db, pid, req.user!, 'BUILDING_UPDATED', 'BUILDING', id, old.name_ar, `تم تعديل المبنى: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`, { name_ar: old.name_ar }, { name_ar: nameAr ?? old.name_ar });
   res.json({ ok: true });
 });
 
-pmsRouter.post('/rooms/floors', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/floors', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { buildingId, floorNumber, nameAr, nameEn } = req.body || {};
-  const b = db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
+  const b = await db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
   if (!b) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
   if (floorNumber === undefined || floorNumber === null) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رقم الطابق مطلوب' });
     return;
   }
   try {
-    const r = db
+    const r = await db
       .prepare('INSERT INTO floors (property_id, building_id, floor_number, name_ar, name_en) VALUES (?, ?, ?, ?, ?)')
       .run(pid, Number(buildingId), Number(floorNumber), nameAr || `الطابق ${floorNumber}`, nameEn || `Floor ${floorNumber}`);
     const id = Number(r.lastInsertRowid);
-    roomAudit(db, pid, req.user!, 'FLOOR_CREATED', 'FLOOR', id, String(nameAr || floorNumber), `تم إنشاء طابق جديد: ${nameAr || `الطابق ${floorNumber}`}`);
+    await roomAudit(db, pid, req.user!, 'FLOOR_CREATED', 'FLOOR', id, String(nameAr || floorNumber), `تم إنشاء طابق جديد: ${nameAr || `الطابق ${floorNumber}`}`);
     res.status(201).json({ id });
   } catch {
     res.status(409).json({ error: 'DUPLICATE_FLOOR', message: 'هذا الطابق موجود بالفعل في المبنى' });
   }
 });
 
-pmsRouter.patch('/rooms/floors/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/floors/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { nameAr, nameEn } = req.body || {};
-  const old = db.prepare('SELECT * FROM floors WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM floors WHERE id = ? AND property_id = ?').get(id, pid) as
     | { name_ar: string }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الطابق غير موجود' }); return; }
@@ -926,17 +934,17 @@ pmsRouter.patch('/rooms/floors/:id', requireAuth, requirePermission('rooms.manag
   const vals: Array<string | number> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
-  if (sets.length > 0) db.prepare(`UPDATE floors SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
-  roomAudit(db, pid, req.user!, 'FLOOR_UPDATED', 'FLOOR', id, old.name_ar, `تم تعديل الطابق: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`);
+  if (sets.length > 0) await db.prepare(`UPDATE floors SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  await roomAudit(db, pid, req.user!, 'FLOOR_UPDATED', 'FLOOR', id, old.name_ar, `تم تعديل الطابق: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`);
   res.json({ ok: true });
 });
 
-pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { nameAr, nameEn, baseRate, maxAdults, maxChildren, amenities, descriptionAr, descriptionEn } = req.body || {};
-  const old = db.prepare('SELECT * FROM room_types WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM room_types WHERE id = ? AND property_id = ?').get(id, pid) as
     | { name_ar: string; base_rate: number }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
@@ -954,12 +962,12 @@ pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage
   if (amenities !== undefined) { sets.push('amenities_json = ?'); vals.push(JSON.stringify(Array.isArray(amenities) ? amenities : [])); }
   if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
-  if (sets.length > 0) db.prepare(`UPDATE room_types SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  if (sets.length > 0) await db.prepare(`UPDATE room_types SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   const priceNote =
     baseRate !== undefined && Number(baseRate) !== old.base_rate
       ? ` — تم تعديل السعر الأساسي من ${old.base_rate} إلى ${Number(baseRate)} (يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر حجوزات أو دفعات سابقة)`
       : '';
-  roomAudit(
+  await roomAudit(
     db, pid, req.user!, 'ROOM_TYPE_UPDATED', 'ROOM_TYPE', id, old.name_ar,
     `تم تعديل نوع الغرفة: ${old.name_ar}${priceNote}`,
     { name_ar: old.name_ar, base_rate: old.base_rate },
@@ -968,21 +976,21 @@ pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage
   res.json({ ok: true });
 });
 
-pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { buildingId, floorId, roomTypeId, roomNumber, baseRateOverride, notes, status, isActive } = req.body || {};
-  const old = db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
     | { room_number: string; base_rate_override: number | null; status: string }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الغرفة غير موجودة' }); return; }
   if (buildingId !== undefined) {
-    const b = db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
+    const b = await db.prepare('SELECT id FROM buildings WHERE id = ? AND property_id = ?').get(Number(buildingId), pid);
     if (!b) { res.status(404).json({ error: 'NOT_FOUND', message: 'المبنى غير موجود' }); return; }
   }
   if (floorId !== undefined) {
-    const f = db.prepare('SELECT id, building_id FROM floors WHERE id = ? AND property_id = ?').get(Number(floorId), pid) as
+    const f = await db.prepare('SELECT id, building_id FROM floors WHERE id = ? AND property_id = ?').get(Number(floorId), pid) as
       | { building_id: number }
       | undefined;
     if (!f) { res.status(404).json({ error: 'NOT_FOUND', message: 'الطابق غير موجود' }); return; }
@@ -993,7 +1001,7 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
     }
   }
   if (roomTypeId !== undefined) {
-    const t = db.prepare('SELECT id FROM room_types WHERE id = ? AND property_id = ?').get(Number(roomTypeId), pid);
+    const t = await db.prepare('SELECT id FROM room_types WHERE id = ? AND property_id = ?').get(Number(roomTypeId), pid);
     if (!t) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
   }
   if (baseRateOverride !== undefined && baseRateOverride !== null && Number(baseRateOverride) < 0) {
@@ -1006,7 +1014,7 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
     return;
   }
   const sets: string[] = [];
-  const vals: Array<string | number | null> = [];
+  const vals: Array<string | number | boolean | null> = [];
   if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(Number(buildingId)); }
   if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(Number(floorId)); }
   if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(Number(roomTypeId)); }
@@ -1025,16 +1033,16 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
   }
   if (notes !== undefined) { sets.push('notes = ?'); vals.push(notes); }
   if (status !== undefined) { sets.push('status = ?'); vals.push(status); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
   if (sets.length === 0) { res.json({ ok: true }); return; }
   try {
-    db.prepare(`UPDATE rooms SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+    await db.prepare(`UPDATE rooms SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   } catch {
     res.status(409).json({ error: 'DUPLICATE_ROOM', message: 'رقم الغرفة مستخدم من قبل' });
     return;
   }
   if (status !== undefined && status !== old.status) {
-    db.prepare(
+    await db.prepare(
       'INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(pid, id, old.status, status, 'تعديل من إدارة الغرف', req.user!.id);
   }
@@ -1042,7 +1050,7 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
     baseRateOverride !== undefined && Number(baseRateOverride ?? old.base_rate_override) !== Number(old.base_rate_override ?? NaN)
       ? ` — تم تعديل سعر الغرفة (يطبَّق على الحجوزات الجديدة فقط)`
       : '';
-  roomAudit(
+  await roomAudit(
     db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', id, old.room_number,
     `تم تعديل الغرفة ${old.room_number}${roomNumber !== undefined && roomNumber !== old.room_number ? ` إلى ${roomNumber}` : ''}${priceNote}`,
     { room_number: old.room_number, base_rate_override: old.base_rate_override },
@@ -1052,15 +1060,15 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (r
   res.json({ ok: true });
 });
 
-pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
-  const old = db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM rooms WHERE id = ? AND property_id = ?').get(id, pid) as
     | { room_number: string }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الغرفة غير موجودة' }); return; }
-  const active = db
+  const active = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`
     )
@@ -1069,8 +1077,8 @@ pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (
     res.status(409).json({ error: 'ROOM_IN_USE', message: 'لا يمكن إيقاف الغرفة — لديها حجوزات نشطة' });
     return;
   }
-  db.prepare('UPDATE rooms SET is_active = 0 WHERE id = ?').run(id);
-  roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', id, old.room_number, `تم إيقاف الغرفة ${old.room_number} (إيقاف وليس حذفاً نهائياً)`);
+  await db.prepare('UPDATE rooms SET is_active = false WHERE id = ?').run(id);
+  await roomAudit(db, pid, req.user!, 'ROOM_DEACTIVATED', 'ROOM', id, old.room_number, `تم إيقاف الغرفة ${old.room_number} (إيقاف وليس حذفاً نهائياً)`);
   broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: id });
   res.json({ ok: true });
 });
@@ -1078,7 +1086,7 @@ pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), (
 // Rate plans = seasonal / date-range pricing. A plan with dates and a
 // fixed rate (or multiplier) overrides the room-type base rate for stays
 // inside its range — the same table calculateStayPricing already uses.
-pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { code, nameAr, nameEn, mealPlan, roomTypeId, corporateAccountId, multiplier, fixedRate, startDate, endDate } = req.body || {};
@@ -1100,7 +1108,7 @@ pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage
   }
   const planCode = String(code || `RP${Date.now() % 100000}`).trim();
   try {
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO rate_plans (property_id, code, name_ar, name_en, meal_plan, room_type_id, corporate_account_id, multiplier, fixed_rate, start_date, end_date)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1114,19 +1122,19 @@ pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage
         startDate || null, endDate || null
       );
     const id = Number(r.lastInsertRowid);
-    roomAudit(db, pid, req.user!, 'RATE_PLAN_CREATED', 'RATE_PLAN', id, String(nameAr), `تم إنشاء خطة سعر جديدة: ${nameAr}${startDate ? ` (${startDate} إلى ${endDate || '—'})` : ''}`);
+    await roomAudit(db, pid, req.user!, 'RATE_PLAN_CREATED', 'RATE_PLAN', id, String(nameAr), `تم إنشاء خطة سعر جديدة: ${nameAr}${startDate ? ` (${startDate} إلى ${endDate || '—'})` : ''}`);
     res.status(201).json({ id });
   } catch {
     res.status(409).json({ error: 'DUPLICATE_CODE', message: 'كود خطة السعر مستخدم من قبل' });
   }
 });
 
-pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { nameAr, nameEn, mealPlan, roomTypeId, corporateAccountId, multiplier, fixedRate, startDate, endDate, isActive } = req.body || {};
-  const old = db.prepare('SELECT * FROM rate_plans WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM rate_plans WHERE id = ? AND property_id = ?').get(id, pid) as
     | { name_ar: string; start_date: string | null; end_date: string | null }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'خطة السعر غير موجودة' }); return; }
@@ -1137,7 +1145,7 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
     return;
   }
   const sets: string[] = [];
-  const vals: Array<string | number | null> = [];
+  const vals: Array<string | number | boolean | null> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
   if (mealPlan !== undefined) { sets.push('meal_plan = ?'); vals.push(mealPlan); }
@@ -1147,9 +1155,9 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
   if (fixedRate !== undefined) { sets.push('fixed_rate = ?'); vals.push(fixedRate === null || fixedRate === '' ? null : Number(fixedRate)); }
   if (startDate !== undefined) { sets.push('start_date = ?'); vals.push(startDate || null); }
   if (endDate !== undefined) { sets.push('end_date = ?'); vals.push(endDate || null); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
-  if (sets.length > 0) db.prepare(`UPDATE rate_plans SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
-  roomAudit(db, pid, req.user!, 'RATE_PLAN_UPDATED', 'RATE_PLAN', id, old.name_ar, `تم تعديل خطة السعر: ${old.name_ar} (يطبَّق على الحجوزات الجديدة فقط)`);
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (sets.length > 0) await db.prepare(`UPDATE rate_plans SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  await roomAudit(db, pid, req.user!, 'RATE_PLAN_UPDATED', 'RATE_PLAN', id, old.name_ar, `تم تعديل خطة السعر: ${old.name_ar} (يطبَّق على الحجوزات الجديدة فقط)`);
   res.json({ ok: true });
 });
 
@@ -1159,22 +1167,22 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
 // nightly price and is bookable ONLY when every child room is free.
 // A whole-suite booking is stored as one stay per child room, so the
 // normal per-room overlap checks enforce the rule automatically.
-pmsRouter.get('/rooms/suites', requireAuth, requirePermission('rooms.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/rooms/suites', requireAuth, requirePermission('rooms.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const checkInDate = String(req.query.checkInDate || formatDateISO());
   const checkOutDate = String(req.query.checkOutDate || checkInDate);
-  const suites = db.prepare('SELECT * FROM suites WHERE property_id = ? ORDER BY name_ar ASC').all(pid) as Array<{
+  const suites = await db.prepare('SELECT * FROM suites WHERE property_id = ? ORDER BY name_ar ASC').all(pid) as Array<{
     id: number; code: string; name_ar: string; name_en: string; building_id: number | null; floor_id: number | null;
     whole_rate: number; max_adults: number; max_children: number; description_ar: string; description_en: string; is_active: number;
   }>;
-  const out = suites.map((s) => {
-    const children = getSuiteChildren(db, pid, s.id);
+  const out = await Promise.all(suites.map(async (s) => {
+    const children = await getSuiteChildren(db, pid, s.id);
     let status: 'FREE' | 'PARTIAL' | 'FULL' = 'FREE';
     let available = true;
     let blockedRooms: string[] = [];
     try {
-      const avail = getSuiteAvailability(db, pid, s.id, checkInDate, checkOutDate);
+      const avail = await getSuiteAvailability(db, pid, s.id, checkInDate, checkOutDate);
       available = avail.available;
       blockedRooms = avail.blockedRooms;
       status = blockedRooms.length === 0 ? 'FREE' : blockedRooms.length >= children.length ? 'FULL' : 'PARTIAL';
@@ -1182,11 +1190,11 @@ pmsRouter.get('/rooms/suites', requireAuth, requirePermission('rooms.view'), (re
       status = 'FREE';
     }
     return { ...s, children, status, available, blockedRooms, checkInDate, checkOutDate };
-  });
+  }));
   res.json({ suites: out });
 });
 
-pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -1204,19 +1212,20 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السويت يجب أن يضم غرفتين على الأقل' });
     return;
   }
-  const suiteId = withTransaction(db, () => {
+  const suiteId = await withTransaction(async () => {
+    const db = getDb();
     for (const roomId of rooms) {
-      const room = db.prepare('SELECT id, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
+      const room = await db.prepare('SELECT id, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
         | { id: number; is_active: number }
         | undefined;
       if (!room || !room.is_active) throw new ReservationError('ROOM_NOT_FOUND', `Room ${roomId} not found or inactive`, 404);
-      const taken = db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid) as
+      const taken = await db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid) as
         | { suite_id: number }
         | undefined;
       if (taken) throw new ReservationError('ROOM_IN_SUITE', `الغرفة ${roomId} تنتمي بالفعل إلى سويت آخر`, 409);
     }
     const codeVal = String(code || `SUI${Date.now() % 100000}`).trim();
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO suites (property_id, code, name_ar, name_en, building_id, floor_id, whole_rate, max_adults, max_children, description_ar, description_en)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1224,23 +1233,23 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
       .run(pid, codeVal, nameAr, nameEn, buildingId ? Number(buildingId) : null, floorId ? Number(floorId) : null,
         Number(wholeRate), Number(maxAdults || 0), Number(maxChildren || 0), descriptionAr || '', descriptionEn || '');
     const id = Number(r.lastInsertRowid);
-    rooms.forEach((roomId, idx) => {
-      db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
+    for (const [idx, roomId] of rooms.entries()) {
+      await db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
         .run(pid, id, roomId, idx);
-    });
+    }
     return id;
   });
-  roomAudit(db, pid, req.user!, 'SUITE_CREATED', 'SUITE', suiteId, nameAr, `تم إنشاء السويت: ${nameAr} بسعر كامل ${Number(wholeRate)} / ليلة (${rooms.length} غرف)`);
+  await roomAudit(db, pid, req.user!, 'SUITE_CREATED', 'SUITE', suiteId, nameAr, `تم إنشاء السويت: ${nameAr} بسعر كامل ${Number(wholeRate)} / ليلة (${rooms.length} غرف)`);
   broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
   res.status(201).json({ id: suiteId });
 });
 
-pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
   const { nameAr, nameEn, buildingId, floorId, wholeRate, maxAdults, maxChildren, descriptionAr, descriptionEn, isActive } = req.body || {};
-  const old = db.prepare('SELECT * FROM suites WHERE id = ? AND property_id = ?').get(id, pid) as
+  const old = await db.prepare('SELECT * FROM suites WHERE id = ? AND property_id = ?').get(id, pid) as
     | { name_ar: string; whole_rate: number }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
@@ -1249,7 +1258,7 @@ pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manag
     return;
   }
   const sets: string[] = [];
-  const vals: Array<string | number | null> = [];
+  const vals: Array<string | number | boolean | null> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
   if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(buildingId ? Number(buildingId) : null); }
@@ -1259,51 +1268,51 @@ pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manag
   if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
   if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? 1 : 0); }
-  if (sets.length > 0) db.prepare(`UPDATE suites SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (sets.length > 0) await db.prepare(`UPDATE suites SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   if (wholeRate !== undefined && Number(wholeRate) !== old.whole_rate) {
-    roomAudit(db, pid, req.user!, 'SUITE_PRICE_UPDATED', 'SUITE', id, old.name_ar,
+    await roomAudit(db, pid, req.user!, 'SUITE_PRICE_UPDATED', 'SUITE', id, old.name_ar,
       `تم تعديل سعر السويت الكامل "${old.name_ar}" من ${old.whole_rate} إلى ${Number(wholeRate)} / ليلة — يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر أي حجز أو دفعة سابقة`,
       { wholeRate: old.whole_rate }, { wholeRate: Number(wholeRate) });
   } else {
-    roomAudit(db, pid, req.user!, 'SUITE_UPDATED', 'SUITE', id, old.name_ar, `تم تعديل السويت: ${old.name_ar}`);
+    await roomAudit(db, pid, req.user!, 'SUITE_UPDATED', 'SUITE', id, old.name_ar, `تم تعديل السويت: ${old.name_ar}`);
   }
   broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId: id });
   res.json({ ok: true });
 });
 
-pmsRouter.post('/rooms/suites/:id/rooms', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/rooms/suites/:id/rooms', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const suiteId = Number(req.params.id);
   const roomId = Number(req.body?.roomId);
-  const suite = getSuiteWithChildren(db, pid, suiteId);
+  const suite = await getSuiteWithChildren(db, pid, suiteId);
   if (!suite) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
-  const room = db.prepare('SELECT id, room_number, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
+  const room = await db.prepare('SELECT id, room_number, is_active FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as
     | { id: number; room_number: string; is_active: number }
     | undefined;
   if (!room || !room.is_active) { res.status(404).json({ error: 'ROOM_NOT_FOUND', message: 'الغرفة غير موجودة أو غير مفعّلة' }); return; }
-  const taken = db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid);
+  const taken = await db.prepare('SELECT suite_id FROM suite_rooms WHERE room_id = ? AND property_id = ?').get(roomId, pid);
   if (taken) { res.status(409).json({ error: 'ROOM_IN_SUITE', message: 'الغرفة تنتمي بالفعل إلى سويت آخر' }); return; }
-  db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
+  await db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
     .run(pid, suiteId, roomId, suite.children.length);
-  roomAudit(db, pid, req.user!, 'SUITE_ROOM_ADDED', 'SUITE', suiteId, suite.name_ar, `تمت إضافة الغرفة #${room.room_number} إلى السويت "${suite.name_ar}"`);
+  await roomAudit(db, pid, req.user!, 'SUITE_ROOM_ADDED', 'SUITE', suiteId, suite.name_ar, `تمت إضافة الغرفة #${room.room_number} إلى السويت "${suite.name_ar}"`);
   broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
   res.status(201).json({ ok: true });
 });
 
-pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermission('rooms.manage'), (req: AuthedRequest, res) => {
+pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermission('rooms.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const suiteId = Number(req.params.id);
   const roomId = Number(req.params.roomId);
-  const suite = getSuiteWithChildren(db, pid, suiteId);
+  const suite = await getSuiteWithChildren(db, pid, suiteId);
   if (!suite) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
   if (suite.children.length <= 2) {
     res.status(409).json({ error: 'SUITE_TOO_SMALL', message: 'السويت يجب أن يضم غرفتين على الأقل — لا يمكن حذف هذه الغرفة' });
     return;
   }
-  const activeStay = db
+  const activeStay = await db
     .prepare(
       `SELECT s.id FROM stays s JOIN bookings b ON b.id = s.booking_id
        WHERE s.property_id = ? AND s.suite_id = ? AND s.room_id = ? AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT') LIMIT 1`
@@ -1313,19 +1322,19 @@ pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermissi
     res.status(409).json({ error: 'ROOM_IN_USE', message: 'الغرفة لها حجوزات نشطة في هذا السويت — لا يمكن حذفها الآن' });
     return;
   }
-  db.prepare('DELETE FROM suite_rooms WHERE property_id = ? AND suite_id = ? AND room_id = ?').run(pid, suiteId, roomId);
-  roomAudit(db, pid, req.user!, 'SUITE_ROOM_REMOVED', 'SUITE', suiteId, suite.name_ar, `تمت إزالة غرفة من السويت "${suite.name_ar}"`);
+  await db.prepare('DELETE FROM suite_rooms WHERE property_id = ? AND suite_id = ? AND room_id = ?').run(pid, suiteId, roomId);
+  await roomAudit(db, pid, req.user!, 'SUITE_ROOM_REMOVED', 'SUITE', suiteId, suite.name_ar, `تمت إزالة غرفة من السويت "${suite.name_ar}"`);
   broadcastEvent(pid, 'ROOMS_CHANGED', { suiteId });
   res.json({ ok: true });
 });
 
 // ===== GUESTS & CRM =====
-pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = String(req.query.q || '').trim();
   const like = `%${q}%`;
-  const guests = db
+  const guests = await db
     .prepare(
       `SELECT g.*,
               (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
@@ -1346,7 +1355,7 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
        FROM guests g
        LEFT JOIN users u ON u.id = g.created_by
        WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
-         AND (? = '' OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.id_number LIKE ? OR g.phone LIKE ? OR g.email LIKE ?)
+         AND (? = '' OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.id_number) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR lower(g.email) LIKE lower(?))
        ORDER BY g.id DESC LIMIT 100`
     )
     .all(pid, q, like, like, like, like, like);
@@ -1361,10 +1370,10 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), (req: Au
 // Rows are oldest-first: the review queue. Unlinked scans (guest_id NULL)
 // are included — a draft not yet attached to a guest is still pending.
 // No LIMIT on the count; the list itself is capped at 100 rows.
-pmsRouter.get('/guests/pending-documents', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/guests/pending-documents', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT o.id, o.document_type, o.overall_confidence, o.status, o.created_at,
               o.guest_id, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name,
@@ -1376,7 +1385,7 @@ pmsRouter.get('/guests/pending-documents', requireAuth, requirePermission('guest
        ORDER BY o.created_at ASC, o.id ASC LIMIT 100`
     )
     .all(pid) as Array<Record<string, unknown>>;
-  const totalRow = db
+  const totalRow = await db
     .prepare(`SELECT COUNT(*) AS c FROM ocr_documents WHERE property_id = ? AND status = 'PENDING_REVIEW'`)
     .get(pid) as { c: number };
   res.json({
@@ -1394,14 +1403,14 @@ pmsRouter.get('/guests/pending-documents', requireAuth, requirePermission('guest
   });
 });
 
-pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const gid = Number(req.params.id);
   // Program item 16 (GAP §16): same quick fields as the directory list
   // (visit count, last visit, created-by name) so the guest card shows
   // them without a second round-trip.
-  const guest = db
+  const guest = await db
     .prepare(
       `SELECT g.*,
               (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
@@ -1416,7 +1425,7 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req
     res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
     return;
   }
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.*, r.room_number, bk.booking_number
        FROM stays s
@@ -1427,14 +1436,14 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), (req
        ORDER BY s.check_in_date DESC`
     )
     .all(gid, pid);
-  const notes = db.prepare('SELECT * FROM guest_notes WHERE guest_id = ? ORDER BY created_at DESC').all(gid);
-  const payments = db
+  const notes = await db.prepare('SELECT * FROM guest_notes WHERE guest_id = ? ORDER BY created_at DESC').all(gid);
+  const payments = await db
     .prepare('SELECT * FROM payments WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC')
     .all(gid, pid);
   res.json({ guest, stays, notes, payments });
 });
 
-pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -1444,7 +1453,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req:
   }
   // Duplicate prevention check by ID number or phone
   if (b.idNumber) {
-    const dup = db
+    const dup = await db
       .prepare('SELECT id, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
       .get(pid, String(b.idNumber).trim());
     if (dup && !b.forceCreate) {
@@ -1452,7 +1461,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req:
       return;
     }
   }
-  const code = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+  const code = await nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
   // Guest flags are manager-only (migration 049): a receptionist may
   // create a plain guest, but a VIP level is a manager decision — the
   // booking wizard never sends vipLevel, so reception is unaffected.
@@ -1460,7 +1469,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req:
     res.status(403).json({ error: 'FORBIDDEN', message: 'تعيين مستوى VIP صلاحية مدير فقط' });
     return;
   }
-  const r = db
+  const r = await db
     .prepare(
       `INSERT INTO guests (
         property_id, guest_code, full_name, full_name_ar, document_type, id_number, nationality,
@@ -1485,15 +1494,15 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), (req:
       b.vipLevel || 'STANDARD',
       req.user!.id
     );
-  const guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
+  const guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
   res.status(201).json({ guest });
 });
 
-pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const gid = Number(req.params.id);
   const { noteType, title, details } = req.body || {};
-  const r = db
+  const r = await db
     .prepare('INSERT INTO guest_notes (property_id, guest_id, note_type, title, details, created_by) VALUES (?, ?, ?, ?, ?, ?)')
     .run(req.user!.propertyId, gid, noteType || 'NOTE', title || 'Note', details || '', req.user!.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
@@ -1504,7 +1513,7 @@ pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manag
 // receptionist sees them (badge + check-in warning) but cannot change
 // them. Blacklisting requires a non-empty reason; un-blacklisting
 // clears it. The change is audit-logged (who flagged whom, and why).
-pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.manage'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const gid = Number(req.params.id);
@@ -1513,7 +1522,7 @@ pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.mana
     return;
   }
   const b = req.body || {};
-  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ? AND merged_into_guest_id IS NULL').get(gid, pid) as Record<string, unknown> | undefined;
+  const guest = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ? AND merged_into_guest_id IS NULL').get(gid, pid) as Record<string, unknown> | undefined;
   if (!guest) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
     return;
@@ -1541,15 +1550,15 @@ pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.mana
         res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سبب القائمة السوداء مطلوب' });
         return;
       }
-      sets.push('is_blacklisted = 1', 'blacklist_reason = ?');
+      sets.push('is_blacklisted = true', 'blacklist_reason = ?');
       vals.push(reason.slice(0, 500));
     } else {
-      sets.push('is_blacklisted = 0', "blacklist_reason = ''");
+      sets.push('is_blacklisted = false', "blacklist_reason = ''");
     }
   } else if (b.blacklistReason !== undefined) {
     // Reason edit without toggling the flag — only meaningful when
     // the guest is already blacklisted.
-    if (Number(guest.is_blacklisted) !== 1) {
+    if (!guest.is_blacklisted) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الضيف ليس في القائمة السوداء' });
       return;
     }
@@ -1561,13 +1570,13 @@ pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.mana
     return;
   }
   const before = { vip_level: guest.vip_level, vip_reason: guest.vip_reason, is_blacklisted: guest.is_blacklisted, blacklist_reason: guest.blacklist_reason };
-  db.prepare(`UPDATE guests SET ${sets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(...vals, gid);
-  const after = db.prepare('SELECT vip_level, vip_reason, is_blacklisted, blacklist_reason FROM guests WHERE id = ?').get(gid);
-  roomAudit(db, pid, req.user!, 'GUEST_FLAGS_UPDATED', 'GUEST', gid, String(guest.full_name_ar || guest.full_name || ''), `تم تحديث علامات النزيل ${guest.full_name_ar || guest.full_name}`, before, after);
+  await db.prepare(`UPDATE guests SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`).run(...vals, nowSql(), gid);
+  const after = await db.prepare('SELECT vip_level, vip_reason, is_blacklisted, blacklist_reason FROM guests WHERE id = ?').get(gid);
+  await roomAudit(db, pid, req.user!, 'GUEST_FLAGS_UPDATED', 'GUEST', gid, String(guest.full_name_ar || guest.full_name || ''), `تم تحديث علامات النزيل ${guest.full_name_ar || guest.full_name}`, before, after);
   res.json({ ok: true, flags: after });
 });
 
-pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), (req: AuthedRequest, res) => {
+pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { sourceGuestId, targetGuestId, reason } = req.body || {};
@@ -1575,24 +1584,25 @@ pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), 
     res.status(400).json({ error: 'INVALID_MERGE', message: 'Distinct sourceGuestId, targetGuestId, and reason are required' });
     return;
   }
-  withTransaction(db, () => {
-    const src = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(sourceGuestId), pid);
-    const tgt = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(targetGuestId), pid);
+  await withTransaction(async () => {
+    const db = getDb();
+    const src = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(sourceGuestId), pid);
+    const tgt = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(targetGuestId), pid);
     if (!src || !tgt) throw new ReservationError('NOT_FOUND', 'Guest not found', 404);
 
-    db.prepare('UPDATE bookings SET primary_guest_id = ? WHERE primary_guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    db.prepare('UPDATE OR IGNORE stay_guests SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    db.prepare('DELETE FROM stay_guests WHERE guest_id = ?').run(Number(sourceGuestId));
-    db.prepare('UPDATE payments SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    db.prepare('UPDATE guest_notes SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    db.prepare('UPDATE ocr_documents SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    db.prepare('UPDATE guests SET merged_into_guest_id = ? WHERE id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    await db.prepare('UPDATE bookings SET primary_guest_id = ? WHERE primary_guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    await db.prepare('UPDATE stay_guests SET guest_id = ? WHERE guest_id = ? AND NOT EXISTS (SELECT 1 FROM stay_guests sg2 WHERE sg2.stay_id = stay_guests.stay_id AND sg2.guest_id = ?)').run(Number(targetGuestId), Number(sourceGuestId), Number(targetGuestId));
+    await db.prepare('DELETE FROM stay_guests WHERE guest_id = ?').run(Number(sourceGuestId));
+    await db.prepare('UPDATE payments SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    await db.prepare('UPDATE guest_notes SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    await db.prepare('UPDATE ocr_documents SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
+    await db.prepare('UPDATE guests SET merged_into_guest_id = ? WHERE id = ?').run(Number(targetGuestId), Number(sourceGuestId));
 
-    db.prepare(
+    await db.prepare(
       'INSERT INTO guest_merge_logs (property_id, source_guest_id, target_guest_id, merged_by, reason, snapshot_json) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(pid, Number(sourceGuestId), Number(targetGuestId), req.user!.id, String(reason), JSON.stringify(src));
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -1607,14 +1617,14 @@ pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), 
 });
 
 // ===== OCR DOCUMENTS =====
-pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.approve'), (req: AuthedRequest, res) => {
+pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.approve'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const canViewPii = req.user!.permissions.includes('ocr.view_pii');
   // Crop-first (2026-12-05): the guest-details page fetches its own
   // saved (cropped) documents with ?guestId=.
   const guestIdParam = typeof req.query?.guestId === 'string' ? Number(req.query.guestId) : NaN;
   const byGuest = Number.isFinite(guestIdParam) && guestIdParam > 0;
-  const docs = db
+  const docs = await db
     .prepare(
       `SELECT o.*, u1.full_name AS scanned_by_name, u2.full_name AS approved_by_name
        FROM ocr_documents o
@@ -1656,9 +1666,9 @@ pmsRouter.get('/ocr/documents', requireAuth, requirePermission('ocr.scan', 'ocr.
   res.json({ documents: sanitized, canViewPii });
 });
 
-pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), (req: AuthedRequest, res) => {
+pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const doc = db
+  const doc = await db
     .prepare('SELECT image_path FROM ocr_documents WHERE id = ? AND property_id = ?')
     .get(Number(req.params.id), req.user!.propertyId) as { image_path: string } | undefined;
   if (!doc || !fs.existsSync(doc.image_path)) {
@@ -1666,7 +1676,7 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
     return;
   }
   // Audit every PII image view (who looked at which document, when).
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId: req.user!.propertyId,
     userId: req.user!.id,
     username: req.user!.username,
@@ -1842,7 +1852,7 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // 49-image specimen set (2026-12-04 final comparison) PaddleOCR
   // scored 73.9% field accuracy with 16 false accepts vs Tesseract's
   // 83.9% / 5, at ~2x the single-core time — it did not win the set.
-  const engineSetting = getSetting(db, pid, 'ocr_engine', 'tesseract').trim().toLowerCase();
+  const engineSetting = (await getSetting(db, pid, 'ocr_engine', 'tesseract')).trim().toLowerCase();
   let extraction;
   try {
     extraction = await runDocumentOcr(file.path, {
@@ -1887,12 +1897,12 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // Duplicate check against existing guests
   const idNum = extraction.fields.idNumber.value;
   const duplicateGuest = idNum
-    ? db
+    ? await db
         .prepare('SELECT id, guest_code, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
         .get(pid, idNum)
     : null;
 
-  const ins = db
+  const ins = await db
     .prepare(
       `INSERT INTO ocr_documents (
         property_id, booking_id, document_type, image_path, raw_text, extracted_json,
@@ -1930,7 +1940,7 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     );
 
   const docId = Number(ins.lastInsertRowid);
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -1970,7 +1980,7 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
     return res.status(400).json({ error: 'FOCUS_FIELD_INVALID', message: 'field must be fullNameAr, idNumber or husbandName' });
   }
   const focusField = field as FocusFieldKey;
-  const row = db.prepare('SELECT image_path, extracted_json FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+  const row = await db.prepare('SELECT image_path, extracted_json FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
     { image_path: string; extracted_json: string } | undefined;
   if (!row) return res.status(404).json({ error: 'OCR_DOCUMENT_NOT_FOUND' });
   let stored: Record<string, unknown> = {};
@@ -2003,7 +2013,7 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
   }
 });
 
-pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.approve'), (req: AuthedRequest, res) => {
+pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.approve'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const docId = Number(req.params.id);
@@ -2014,8 +2024,9 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     return;
   }
 
-  const outcome = withTransaction(db, () => {
-    const doc = db.prepare('SELECT * FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+  const outcome = await withTransaction(async () => {
+    const db = getDb();
+    const doc = await db.prepare('SELECT * FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
       | { id: number; status: string; extracted_json: string; document_type: string; booking_id: number | null }
       | undefined;
     if (!doc) throw new ReservationError('NOT_FOUND', 'OCR document not found', 404);
@@ -2024,9 +2035,9 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     }
 
     if (decision === 'REJECT') {
-      db.prepare(
-        "UPDATE ocr_documents SET status = 'REJECTED', reviewed_by = ?, reviewed_at = datetime('now'), notes = ? WHERE id = ?"
-      ).run(req.user!.id, notes || 'Rejected by reviewer', docId);
+      await db.prepare(
+        "UPDATE ocr_documents SET status = 'REJECTED', reviewed_by = ?, reviewed_at = ?, notes = ? WHERE id = ?"
+      ).run(req.user!.id, nowSql(), notes || 'Rejected by reviewer', docId);
       return { status: 'REJECTED' };
     }
 
@@ -2096,8 +2107,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     // (duplicate match or explicit link): corrected fields are applied,
     // empty ones preserve the stored value. Linking used to skip all
     // guest updates entirely, so corrections on a linked guest were lost.
-    const applyCorrectedToGuest = (gid: number) => {
-      db.prepare(
+    const applyCorrectedToGuest = async (gid: number) => {
+      await db.prepare(
         `UPDATE guests SET
            full_name = COALESCE(NULLIF(?, ''), full_name),
            full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
@@ -2109,7 +2120,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
            address = COALESCE(NULLIF(?, ''), address),
            spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
            spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
-           updated_at = datetime('now')
+           updated_at = ?
          WHERE id = ?`
       ).run(
         fullName,
@@ -2122,27 +2133,28 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         fields.address || '',
         spouseFullName,
         spouseIdNumber,
+        nowSql(),
         gid
       );
     };
 
     let guestId = linkGuestId ? Number(linkGuestId) : null;
     if (guestId) {
-      const linked = db
+      const linked = await db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id = ? AND merged_into_guest_id IS NULL')
         .get(pid, guestId) as { id: number } | undefined;
       if (!linked) throw new ReservationError('NOT_FOUND', 'Linked guest not found', 404);
-      applyCorrectedToGuest(guestId);
+      await applyCorrectedToGuest(guestId);
     } else {
-      const existing = db
+      const existing = await db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
         .get(pid, idNumber) as { id: number } | undefined;
       if (existing) {
         guestId = existing.id;
-        applyCorrectedToGuest(guestId);
+        await applyCorrectedToGuest(guestId);
       } else {
-        const gCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
-        const gIns = db
+        const gCode = await nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+        const gIns = await db
           .prepare(
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
@@ -2191,12 +2203,12 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       const spouseNameAr = /[\u0600-\u06FF]/.test(spouseFullName) ? spouseFullName : '';
       const spouseDob = String(fields.spouseDateOfBirth || '').trim();
       const spouseNat = String(fields.spouseNationality || '').trim();
-      const existingSpouse = db
+      const existingSpouse = await db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
         .get(pid, spouseIdNumber) as { id: number } | undefined;
       if (existingSpouse) {
         spouseGuestId = existingSpouse.id;
-        db.prepare(
+        await db.prepare(
           `UPDATE guests SET
              full_name = COALESCE(NULLIF(?, ''), full_name),
              full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
@@ -2205,12 +2217,12 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
              gender = COALESCE(NULLIF(?, ''), gender),
              spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
              spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
-             updated_at = datetime('now')
+             updated_at = ?
            WHERE id = ?`
-        ).run(spouseFullName, spouseNameAr, spouseNat, spouseDob, 'female', fullName, idNumber, spouseGuestId);
+        ).run(spouseFullName, spouseNameAr, spouseNat, spouseDob, 'female', fullName, idNumber, nowSql(), spouseGuestId);
       } else {
-        const sCode = nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
-        const sIns = db
+        const sCode = await nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
+        const sIns = await db
           .prepare(
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
@@ -2234,15 +2246,15 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       }
     }
 
-    db.prepare(
+    await db.prepare(
       `UPDATE ocr_documents
        SET status = 'APPROVED', guest_id = ?, booking_id = COALESCE(?, booking_id),
            corrected_json = ?, reviewed_by = ?, approved_by = ?,
-           reviewed_at = datetime('now'), approved_at = datetime('now'), notes = ?
+           reviewed_at = ?, approved_at = ?, notes = ?
        WHERE id = ?`
-    ).run(guestId, bookingId ? Number(bookingId) : null, JSON.stringify(fields), req.user!.id, req.user!.id, notes || '', docId);
+    ).run(guestId, bookingId ? Number(bookingId) : null, JSON.stringify(fields), req.user!.id, req.user!.id, nowSql(), nowSql(), notes || '', docId);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2261,11 +2273,11 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
 // DELETE an OCR document: removes the row AND its image file from disk.
 // Manager-only (ocr.approve, like review). 404 when the document does
 // not exist. A missing image file never blocks deleting the row.
-pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.approve'), (req: AuthedRequest, res) => {
+pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.approve'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const docId = Number(req.params.id);
-  const doc = db.prepare('SELECT id, image_path, status FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
+  const doc = await db.prepare('SELECT id, image_path, status FROM ocr_documents WHERE id = ? AND property_id = ?').get(docId, pid) as
     | { id: number; image_path: string; status: string }
     | undefined;
   if (!doc) {
@@ -2279,8 +2291,8 @@ pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.appro
       // best effort: the row delete below still runs
     }
   }
-  db.prepare('DELETE FROM ocr_documents WHERE id = ?').run(docId);
-  writeAuditLog(db, {
+  await db.prepare('DELETE FROM ocr_documents WHERE id = ?').run(docId);
+  await writeAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -2293,10 +2305,10 @@ pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.appro
 });
 
 // ===== RESERVATIONS, GROUPS & CALENDAR =====
-pmsRouter.get('/reservations/availability', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/availability', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { checkInDate, checkOutDate, roomTypeId, excludeStayId } = req.query;
-  const rooms = getAvailableRooms(
+  const rooms = await getAvailableRooms(
     db,
     req.user!.propertyId,
     String(checkInDate || ''),
@@ -2306,23 +2318,23 @@ pmsRouter.get('/reservations/availability', requireAuth, requirePermission('rese
   );
   // Suites for the same range: a suite is bookable as a whole ONLY when
   // every child room is free; individual children stay bookable.
-  const suites = (db.prepare('SELECT id FROM suites WHERE property_id = ? AND is_active = 1').all(req.user!.propertyId) as Array<{ id: number }>).map(
-    (s) => {
-      const suite = getSuiteWithChildren(db, req.user!.propertyId, s.id)!;
-      const avail = getSuiteAvailability(db, req.user!.propertyId, s.id, String(checkInDate || ''), String(checkOutDate || ''));
+  const suites = await Promise.all((await db.prepare('SELECT id FROM suites WHERE property_id = ? AND is_active = true').all(req.user!.propertyId) as Array<{ id: number }>).map(
+    async (s) => {
+      const suite = (await getSuiteWithChildren(db, req.user!.propertyId, s.id))!;
+      const avail = await getSuiteAvailability(db, req.user!.propertyId, s.id, String(checkInDate || ''), String(checkOutDate || ''));
       return { ...suite, children: avail.children, available: avail.available, blockedRooms: avail.blockedRooms };
     }
-  );
+  ));
   res.json({ rooms, suites });
 });
 
-pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const startDate = String(req.query.startDate || formatDateISO());
   const endDate = String(req.query.endDate || startDate);
 
-  const rooms = db
+  const rooms = await db
     .prepare(
       `SELECT r.id, r.room_number, r.status, r.building_id, r.floor_id, r.room_type_id,
               rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en, rt.base_rate,
@@ -2334,8 +2346,8 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
        JOIN buildings b ON b.id = r.building_id
        JOIN floors f ON f.id = r.floor_id
        LEFT JOIN suite_rooms sr ON sr.room_id = r.id AND sr.property_id = r.property_id
-       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = 1
-       WHERE r.property_id = ? AND r.is_active = 1
+       LEFT JOIN suites su ON su.id = sr.suite_id AND su.is_active = true
+       WHERE r.property_id = ? AND r.is_active = true
        ORDER BY r.room_number ASC`
     )
     .all(pid);
@@ -2344,12 +2356,12 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
   // and any whole-suite booking overlapping the range — so the calendar
   // can group a suite's rooms together and show at a glance whether the
   // suite is fully booked, partially occupied, or free.
-  const suites = (db.prepare('SELECT * FROM suites WHERE property_id = ? AND is_active = 1 ORDER BY name_ar ASC').all(pid) as Array<{
+  const suites = await Promise.all((await db.prepare('SELECT * FROM suites WHERE property_id = ? AND is_active = true ORDER BY name_ar ASC').all(pid) as Array<{
     id: number; name_ar: string; name_en: string; whole_rate: number;
-  }>).map((s) => {
-    const children = getSuiteChildren(db, pid, s.id);
+  }>).map(async (s) => {
+    const children = await getSuiteChildren(db, pid, s.id);
     const childIds = new Set(children.map((c) => c.room_id));
-    const overlapping = (db.prepare(
+    const overlapping = (await db.prepare(
       `SELECT DISTINCT s.booking_id, bk.booking_number, g.full_name_ar, g.full_name,
               MIN(s.check_in_date) AS check_in_date, MAX(s.check_out_date) AS check_out_date
        FROM stays s
@@ -2358,7 +2370,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
        WHERE s.property_id = ? AND s.suite_id = ? AND bk.suite_mode = 'WHOLE'
          AND s.status NOT IN ('CANCELLED','NO_SHOW')
          AND s.check_in_date <= ? AND s.check_out_date >= ?
-       GROUP BY s.booking_id`
+       GROUP BY s.booking_id, bk.booking_number, g.full_name_ar, g.full_name`
     ).all(pid, s.id, endDate, startDate) as Array<Record<string, unknown>>).map((b) => ({
       bookingId: b.booking_id, bookingNumber: b.booking_number,
       guestNameAr: b.full_name_ar, guestName: b.full_name,
@@ -2366,7 +2378,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     }));
     // Per-child occupancy in this range (any overlapping non-cancelled stay).
     const occupiedChildIds = new Set<number>();
-    for (const st of db.prepare(
+    for (const st of await db.prepare(
       `SELECT room_id FROM stays
        WHERE property_id = ? AND suite_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
          AND check_in_date <= ? AND check_out_date >= ?`
@@ -2378,9 +2390,9 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
       children: children.map((c) => ({ roomId: c.room_id, roomNumber: c.room_number, occupied: occupiedChildIds.has(c.room_id) })),
       occupiedCount, totalCount: children.length, status, wholeBookings: overlapping
     };
-  });
+  }));
 
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.*, bk.booking_number, bk.booking_group_id, bk.suite_mode, g.full_name, g.full_name_ar, g.vip_level,
               g.is_blacklisted, g.blacklist_reason, g.vip_reason,
@@ -2409,7 +2421,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     return { ...s, effectiveCheckInDate: effectiveIn, effectiveCheckOutDate: effectiveOut };
   });
 
-  res.json({ rooms, stays: staysWithEffective, suites, channelBlocks: db
+  res.json({ rooms, stays: staysWithEffective, suites, channelBlocks: await db
     .prepare(
       `SELECT cb.*, c.code AS channel_code, c.name_ar AS channel_name_ar, r.room_number
        FROM channel_blocks cb
@@ -2423,7 +2435,7 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
     .all(pid, endDate, startDate) });
 });
 
-pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = String(req.query.q || '').trim();
@@ -2431,7 +2443,7 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
   const where: string[] = ['bg.property_id = ?'];
   const params: Array<string | number> = [pid];
   if (q) {
-    where.push('(bg.group_name LIKE ? OR bg.group_code LIKE ? OR ca.name LIKE ?)');
+    where.push('(lower(bg.group_name) LIKE lower(?) OR lower(bg.group_code) LIKE lower(?) OR lower(ca.name) LIKE lower(?))');
     const like = `%${q}%`;
     params.push(like, like, like);
   }
@@ -2439,7 +2451,7 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
     where.push('bg.status = ?');
     params.push(statusFilter);
   }
-  const groups = db
+  const groups = await db
     .prepare(
       `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name,
               (SELECT COUNT(*) FROM bookings b WHERE b.booking_group_id = bg.id) AS bookings_count,
@@ -2460,13 +2472,13 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
   // each booking's own financial summary (total and net collected, in
   // the booking currency) and convert each to base at the latest
   // stored rate before adding — never add across currencies.
-  const base = getBaseCurrency(db, pid);
-  const enriched = groups.map((g) => {
+  const base = await getBaseCurrency(db, pid);
+  const enriched = await Promise.all(groups.map(async (g) => {
     // Keep the stored lifecycle status truthful: it used to never be
     // written at all, so a group stayed ACTIVE forever. Sync from the
     // bookings on read (only writes when the derived status changed).
-    const derived = syncGroupStatus(db, g.id);
-    const bookings = db
+    const derived = await syncGroupStatus(db, g.id);
+    const bookings = await db
       .prepare('SELECT id, currency FROM bookings WHERE property_id = ? AND booking_group_id = ?')
       .all(pid, g.id) as Array<{ id: number; currency: string }>;
     // Group totals in the BASE currency. A booking in a currency with
@@ -2475,12 +2487,12 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
     // converted total. Pending-approval money and overpayment are
     // reported as their own figures: pending NEVER reduces the due,
     // and overpayment is shown, never netted silently (P1-11).
-    const fins = bookings.map((b) => ({ fin: getBookingFinancialSummary(db, b.id), currency: String(b.currency || base) }));
-    const totalConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.totalAmount, currency: x.currency })));
-    const paidConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.netCollected, currency: x.currency })));
-    const dueConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.balanceDue, currency: x.currency })));
-    const pendingConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.pendingApprovalAmount, currency: x.currency })));
-    const overConv = sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.overpayment, currency: x.currency })));
+    const fins = await Promise.all(bookings.map(async (b) => ({ fin: await getBookingFinancialSummary(db, b.id), currency: String(b.currency || base) })));
+    const totalConv = await sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.totalAmount, currency: x.currency })));
+    const paidConv = await sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.netCollected, currency: x.currency })));
+    const dueConv = await sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.balanceDue, currency: x.currency })));
+    const pendingConv = await sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.pendingApprovalAmount, currency: x.currency })));
+    const overConv = await sumInBaseCurrency(db, pid, fins.map((x) => ({ amount: x.fin.overpayment, currency: x.currency })));
     const fxUnconvertedCurrencies = [...new Set([...totalConv.unconvertedCurrencies, ...paidConv.unconvertedCurrencies])].sort();
     return {
       ...g,
@@ -2494,15 +2506,15 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
       fx_unconverted: fxUnconvertedCurrencies.length > 0 ? 1 : 0,
       fx_unconverted_currencies: fxUnconvertedCurrencies
     };
-  });
+  }));
   res.json({ groups: enriched });
 });
 
-pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const groupId = Number(req.params.id);
-  const group = db
+  const group = await db
     .prepare(
       `SELECT bg.*, ca.name AS corporate_name, g.full_name_ar AS leader_name
        FROM booking_groups bg
@@ -2515,7 +2527,7 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
     res.status(404).json({ error: 'NOT_FOUND', message: 'Group not found' });
     return;
   }
-  const bookings = db
+  const bookings = await db
     .prepare(
       `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
        FROM bookings bk
@@ -2525,8 +2537,8 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
        ORDER BY bk.id DESC`
     )
     .all(pid, groupId) as Array<{ id: number }>;
-  const enriched = bookings.map((b) => {
-    const stays = db
+  const enriched = await Promise.all(bookings.map(async (b) => {
+    const stays = await db
       .prepare(
         `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
                 su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
@@ -2535,16 +2547,16 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
          WHERE s.booking_id = ? ORDER BY s.id ASC`
       )
       .all(b.id);
-    const financials = getBookingFinancialSummary(db, b.id);
+    const financials = await getBookingFinancialSummary(db, b.id);
     return { ...b, stays, financials };
-  });
+  }));
   // The group folio: one balance for the whole group (sum of the
   // bookings' summaries, FX-safe, pending shown separately) + the
   // master payment history (each group payment with its per-booking
   // allocations). The stored status is synced from the bookings.
-  const summary = getGroupFinancialSummary(db, pid, groupId);
-  syncGroupStatus(db, groupId);
-  const groupPayments = db
+  const summary = await getGroupFinancialSummary(db, pid, groupId);
+  await syncGroupStatus(db, groupId);
+  const groupPayments = await db
     .prepare(
       `SELECT gp.*, u.full_name AS recorded_by_name, cc.name_ar AS container_name_ar
        FROM group_payments gp
@@ -2553,9 +2565,9 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
        WHERE gp.property_id = ? AND gp.group_id = ? ORDER BY gp.id DESC`
     )
     .all(pid, groupId) as Array<Record<string, unknown> & { id: number }>;
-  const paymentsWithAllocations = groupPayments.map((gp) => ({
+  const paymentsWithAllocations = await Promise.all(groupPayments.map(async (gp) => ({
     ...gp,
-    allocations: db
+    allocations: await db
       .prepare(
         `SELECT a.*, bk.booking_number, p.payment_number
          FROM group_payment_allocations a
@@ -2564,11 +2576,11 @@ pmsRouter.get('/reservations/groups/:id', requireAuth, requirePermission('reserv
          WHERE a.group_payment_id = ? ORDER BY a.id ASC`
       )
       .all(gp.id)
-  }));
+  })));
   res.json({ group: { ...group, status: summary.derivedStatus }, bookings: enriched, summary, groupPayments: paymentsWithAllocations });
 });
 
-pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservations.create'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservations.create'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { groupName, corporateAccountId, leaderGuestId, contactPhone, contactEmail, notes } = req.body || {};
@@ -2576,8 +2588,8 @@ pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservati
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'groupName is required' });
     return;
   }
-  const code = nextSequenceNumber(db, 'booking_groups', 'group_code', 'GRP', pid);
-  const r = db
+  const code = await nextSequenceNumber(db, 'booking_groups', 'group_code', 'GRP', pid);
+  const r = await db
     .prepare(
       `INSERT INTO booking_groups (property_id, group_code, group_name, corporate_account_id, leader_guest_id, contact_phone, contact_email, notes, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -2590,11 +2602,11 @@ pmsRouter.post('/reservations/groups', requireAuth, requirePermission('reservati
 // Edit the master record (rename, corporate, leader, contact, notes).
 // The status lifecycle is derived from the bookings (syncGroupStatus),
 // never typed in by hand.
-pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const groupId = Number(req.params.id);
-  const group = db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid);
+  const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid);
   if (!group) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Group not found' });
     return;
@@ -2619,9 +2631,10 @@ pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('rese
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Nothing to update' });
     return;
   }
-  sets.push("updated_at = datetime('now')");
-  db.prepare(`UPDATE booking_groups SET ${sets.join(', ')} WHERE id = ?`).run(...params, groupId);
-  writeArabicAuditLog(db, {
+  sets.push('updated_at = ?');
+  params.push(nowSql());
+  await db.prepare(`UPDATE booking_groups SET ${sets.join(', ')} WHERE id = ?`).run(...params, groupId);
+  await writeArabicAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
     username: req.user!.username,
@@ -2640,23 +2653,23 @@ pmsRouter.patch('/reservations/groups/:id', requireAuth, requirePermission('rese
 // still apply per stay; the response lists what moved and what failed,
 // with the reason, per room. (Check-in is not gated on the deposit —
 // owner decision 2026-12-03.)
-pmsRouter.post('/reservations/groups/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = bulkGroupCheckIn(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  const out = await bulkGroupCheckIn(db, req.user!.propertyId, Number(req.params.id), req.user!);
   res.json({ ok: true, ...out });
 });
 
-pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = bulkGroupCheckOut(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  const out = await bulkGroupCheckOut(db, req.user!.propertyId, Number(req.params.id), req.user!);
   res.json({ ok: true, ...out });
 });
 
 // Cancel a whole group (every CONFIRMED stay, policy fee each). A guest
 // who is already checked in is skipped, never cancelled by a group action.
-pmsRouter.post('/reservations/groups/:id/cancel', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups/:id/cancel', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const out = cancelGroup(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason || 'Group cancelled');
+  const out = await cancelGroup(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason || 'Group cancelled');
   res.json({ ok: true, ...out });
 });
 
@@ -2673,7 +2686,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   const pid = req.user!.propertyId;
   const groupId = Number(req.params.id);
   const b = req.body || {};
-  const summary = getGroupFinancialSummary(db, pid, groupId);
+  const summary = await getGroupFinancialSummary(db, pid, groupId);
   const base = summary.baseCurrency;
   const amountBase = roundMoney(Number(b.amountBase ?? b.amount ?? 0));
   if (!(amountBase > 0)) {
@@ -2694,7 +2707,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'containerId is required — pick the container, never the cashbox' });
     return;
   }
-  const target = resolveCashTarget(db, pid, { containerId });
+  const target = await resolveCashTarget(db, pid, { containerId });
   if (!target) {
     res.status(404).json({ error: 'CASH_BOX_NOT_FOUND', message: 'Container not found' });
     return;
@@ -2709,14 +2722,14 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
     // Guest view: a booking whose due is already covered by pending
     // payments owes nothing more — never allocate a new payment to it.
     if (line.guestDue <= 0.005) continue;
-    const dueConv = sumInBaseCurrency(db, pid, [{ amount: line.guestDue, currency: line.currency }]);
+    const dueConv = await sumInBaseCurrency(db, pid, [{ amount: line.guestDue, currency: line.currency }]);
     if (dueConv.unconvertedCurrencies.length > 0) {
       skipped.push({ bookingNumber: line.bookingNumber, currency: line.currency, reason: 'NO_FX_RATE' });
       continue;
     }
     const allocBase = Math.min(remaining, roundMoney(dueConv.total));
     if (allocBase <= 0.005) continue;
-    const rate = storedRateOrNull(db, pid, base, line.currency);
+    const rate = await storedRateOrNull(db, pid, base, line.currency);
     if (rate === null) {
       skipped.push({ bookingNumber: line.bookingNumber, currency: line.currency, reason: 'NO_FX_RATE' });
       continue;
@@ -2746,14 +2759,14 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
     });
     resolved.push({ planItem, fx });
   }
-  runIdempotent(req, res, (txDb) => {
-    const paymentNumber = nextSequenceNumber(txDb, 'group_payments', 'payment_number', 'GRP-PAY', pid);
+  await runIdempotent(req, res, async (txDb) => {
+    const paymentNumber = await nextSequenceNumber(txDb, 'group_payments', 'payment_number', 'GRP-PAY', pid);
     const allocations: Array<{ bookingNumber: string; paymentNumber: string; amountBase: number; amountBookingCurrency: number; bookingCurrency: string }> = [];
     let totalBase = 0;
     const createdPayments: Array<{ paymentId: number; bookingId: number; amountBase: number; amountBookingCurrency: number; bookingCurrency: string }> = [];
     for (const { planItem, fx } of resolved) {
-      const guestRow = txDb.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(planItem.line.bookingId) as { primary_guest_id: number } | undefined;
-      const created = createPaymentRecord(txDb, {
+      const guestRow = await txDb.prepare('SELECT primary_guest_id FROM bookings WHERE id = ?').get(planItem.line.bookingId) as { primary_guest_id: number } | undefined;
+      const created = await createPaymentRecord(txDb, {
         propertyId: pid,
         user: req.user!,
         body: {
@@ -2785,22 +2798,22 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
       });
     }
     const gpId = Number(
-      txDb
+      (await txDb
         .prepare(
           `INSERT INTO group_payments (property_id, group_id, payment_number, total_base, currency, container_id, payment_method, gateway_reference, notes, recorded_by)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(pid, groupId, paymentNumber, totalBase, base, containerId, b.paymentMethod || 'CASH', b.gatewayReference || '', b.notes || '', req.user!.id).lastInsertRowid
+        .run(pid, groupId, paymentNumber, totalBase, base, containerId, b.paymentMethod || 'CASH', b.gatewayReference || '', b.notes || '', req.user!.id)).lastInsertRowid
     );
     for (const cp of createdPayments) {
-      txDb
+      await txDb
         .prepare(
           `INSERT INTO group_payment_allocations (group_payment_id, payment_id, booking_id, amount_base, amount_booking_currency, booking_currency)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
         .run(gpId, cp.paymentId, cp.bookingId, cp.amountBase, cp.amountBookingCurrency, cp.bookingCurrency);
     }
-    writeArabicAuditLog(txDb, {
+    await writeArabicAuditLog(txDb, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -2811,7 +2824,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
       messageAr: `تم تسجيل دفعة جماعية ${paymentNumber} بقيمة ${totalBase} ${base} للمجموعة ${summary.groupCode} — موزعة على ${allocations.length} حجوزات — بانتظار الاعتماد`,
       after: { paymentNumber, totalBase, currency: base, allocations }
     });
-    const after = getGroupFinancialSummary(txDb, pid, groupId);
+    const after = await getGroupFinancialSummary(txDb, pid, groupId);
     return {
       statusCode: 201,
       body: {
@@ -2857,12 +2870,12 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'checkInDate and checkOutDate are required' });
     return;
   }
-  const guest = db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(Number(b.leaderGuestId), pid);
+  const guest = await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(Number(b.leaderGuestId), pid);
   if (!guest) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Leader guest not found' });
     return;
   }
-  const available = getAvailableRooms(db, pid, checkInDate, checkOutDate, Number(b.roomTypeId));
+  const available = await getAvailableRooms(db, pid, checkInDate, checkOutDate, Number(b.roomTypeId));
   if (available.length < roomsCount) {
     res.status(409).json({
       error: 'ROOMS_NOT_AVAILABLE',
@@ -2873,29 +2886,29 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
     return;
   }
   const fxRate = await resolveBookingFxRate(db, pid, b.currency, Boolean(b.staleRateConfirmed));
-  runIdempotent(req, res, (txDb) => {
+  await runIdempotent(req, res, async (txDb) => {
     let groupId = b.groupId ? Number(b.groupId) : null;
     let groupCode = '';
     if (groupId) {
-      const g = txDb.prepare('SELECT group_code FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid) as { group_code: string } | undefined;
+      const g = await txDb.prepare('SELECT group_code FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, pid) as { group_code: string } | undefined;
       if (!g) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
       groupCode = g.group_code;
     } else {
       const groupName = String(b.groupName || '').trim();
       if (!groupName) throw new ReservationError('GROUP_NAME_REQUIRED', 'groupName is required when creating a new group', 400);
-      groupCode = nextSequenceNumber(txDb, 'booking_groups', 'group_code', 'GRP', pid);
+      groupCode = await nextSequenceNumber(txDb, 'booking_groups', 'group_code', 'GRP', pid);
       groupId = Number(
-        txDb
+        (await txDb
           .prepare(
             `INSERT INTO booking_groups (property_id, group_code, group_name, corporate_account_id, leader_guest_id, contact_phone, contact_email, notes, created_by)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
-          .run(pid, groupCode, groupName, b.corporateAccountId ? Number(b.corporateAccountId) : null, Number(b.leaderGuestId), b.contactPhone || '', b.contactEmail || '', b.notes || '', req.user!.id).lastInsertRowid
+          .run(pid, groupCode, groupName, b.corporateAccountId ? Number(b.corporateAccountId) : null, Number(b.leaderGuestId), b.contactPhone || '', b.contactEmail || '', b.notes || '', req.user!.id)).lastInsertRowid
       );
     }
     const rooms = available.slice(0, roomsCount) as Array<{ id: number; room_number: string }>;
     const nightlyRate = b.nightlyRate !== undefined && b.nightlyRate !== null && b.nightlyRate !== '' ? Number(b.nightlyRate) : undefined;
-    const currency = (b.currency || getBaseCurrency(txDb, pid)).toUpperCase();
+    const currency = (b.currency || await getBaseCurrency(txDb, pid)).toUpperCase();
     // Create-time rate gate (addendum 2, nightly only — quick-booking
     // has no total field): below-standard rooms are created at the
     // standard rate and wait for approval. SYSTEM_ADMIN is direct.
@@ -2911,7 +2924,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
     const quickCuts =
       req.user!.roleCode === 'SYSTEM_ADMIN'
         ? []
-        : computeCreateRateCuts(txDb, pid, {
+        : await computeCreateRateCuts(txDb, pid, {
             stays: quickStays,
             ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
             taxExempt: true,
@@ -2926,7 +2939,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
       const { nightlyRateOverride: _removed, ...rest } = s;
       return rest;
     });
-    const out = createBooking(txDb, {
+    const out = await createBooking(txDb, {
       propertyId: pid,
       primaryGuestId: Number(b.leaderGuestId),
       bookingGroupId: groupId,
@@ -2943,7 +2956,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
       user: req.user!
     });
     const reason = String(b.reason || '').trim() || 'خفض سعر الليلة عند إنشاء الحجز — بانتظار اعتماد المدير';
-    const rateApprovals = createRateApprovalsForCuts(txDb, pid, {
+    const rateApprovals = await createRateApprovalsForCuts(txDb, pid, {
       bookingId: out.bookingId,
       bookingNumber: out.bookingNumber,
       currency,
@@ -2959,8 +2972,8 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
       cuts: quickCuts,
       createdStays: out.stays as Array<{ id?: number; roomNumber?: string }>
     });
-    const financials = getBookingFinancialSummary(txDb, out.bookingId);
-    const balance = bookingBalanceBlock(txDb, out.bookingId, currency);
+    const financials = await getBookingFinancialSummary(txDb, out.bookingId);
+    const balance = await bookingBalanceBlock(txDb, out.bookingId, currency);
     return {
       statusCode: 201,
       body: {
@@ -2980,7 +2993,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
   });
 });
 
-pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = req.query.status ? String(req.query.status) : '';
@@ -2994,7 +3007,7 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
     params.push(status);
   }
   if (q) {
-    where.push('(bk.booking_number LIKE ? OR g.full_name LIKE ? OR g.full_name_ar LIKE ? OR g.phone LIKE ? OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = bk.id AND rq.room_number LIKE ?))');
+    where.push('(lower(bk.booking_number) LIKE lower(?) OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = bk.id AND lower(rq.room_number) LIKE lower(?)))');
     params.push(q, q, q, q, q);
   }
   if (req.query.sourceId) {
@@ -3019,11 +3032,10 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
   }
   params.push(limit);
 
-  const bookings = db
+  const bookings = await db
     .prepare(
       `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.is_blacklisted, g.blacklist_reason, g.vip_level, g.vip_reason, bg.group_code, bg.group_name,
-              bs.name_ar AS source_name_ar, bs.name_en AS source_name_en,
-              (SELECT GROUP_CONCAT(DISTINCT pm.payment_method) FROM payments pm WHERE pm.booking_id = bk.id AND pm.status != 'REJECTED') AS payment_methods
+              bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
        FROM bookings bk
        JOIN guests g ON g.id = bk.primary_guest_id
        LEFT JOIN booking_groups bg ON bg.id = bk.booking_group_id
@@ -3031,10 +3043,36 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
        WHERE ${where.join(' AND ')}
        ORDER BY bk.id DESC LIMIT ?`
     )
-    .all(...params) as Array<{ id: number }>;
+    .all(...params) as Array<{ id: number } & Record<string, unknown>>;
 
-  const enriched = bookings.map((b) => {
-    const stays = db
+  // GROUP_CONCAT(DISTINCT pm.payment_method) is SQLite-only (Postgres:
+  // function group_concat(text) does not exist): build each booking's
+  // distinct payment-method list in JS — comma-joined, NULL when the
+  // booking has no non-REJECTED payment, exactly as GROUP_CONCAT
+  // returned. Same pattern as operationsRoutes items_summary.
+  const bookingIds = bookings.map((b) => b.id);
+  const methodRows = bookingIds.length > 0 ? await db
+    .prepare(
+      `SELECT booking_id, payment_method FROM payments
+       WHERE booking_id IN (${bookingIds.map(() => '?').join(',')}) AND status != 'REJECTED'
+       ORDER BY booking_id, id`
+    )
+    .all(...bookingIds) as Array<{ booking_id: number; payment_method: string | null }>
+    : [];
+  const methodsByBooking = new Map<number, string[]>();
+  for (const m of methodRows) {
+    if (m.payment_method === null || m.payment_method === undefined) continue;
+    const list = methodsByBooking.get(m.booking_id) ?? [];
+    if (!list.includes(m.payment_method)) list.push(m.payment_method);
+    methodsByBooking.set(m.booking_id, list);
+  }
+  for (const b of bookings) {
+    const list = methodsByBooking.get(b.id);
+    b.payment_methods = list && list.length > 0 ? list.join(',') : null;
+  }
+
+  const enriched = await Promise.all(bookings.map(async (b) => {
+    const stays = await db
       .prepare(
         `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
                 COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
@@ -3046,22 +3084,22 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
          WHERE s.booking_id = ? ORDER BY s.id ASC`
       )
       .all(b.id);
-    const financials = getBookingFinancialSummary(db, b.id);
+    const financials = await getBookingFinancialSummary(db, b.id);
     // Buffet-only summary (base currency) so the booking card can say
     // "طلبات بوفيه: X — متبقي Y" and link to the buffet card.
-    const buffet = getBookingBuffetSummary(db, b.id);
-    const extra = enrichBookingPayload(db, pid, b.id, stays as Array<Record<string, unknown>>);
+    const buffet = await getBookingBuffetSummary(db, b.id);
+    const extra = await enrichBookingPayload(db, pid, b.id, stays as Array<Record<string, unknown>>);
     return { ...b, stays: extra.stays, financials, buffet, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule };
-  });
+  }));
 
   res.json({ bookings: enriched });
 });
 
-pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.id);
-  const booking = db
+  const booking = await db
     .prepare(
       `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.id_number, g.nationality,
               bg.group_code, bg.group_name
@@ -3076,7 +3114,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
     return;
   }
 
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
               COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
@@ -3089,38 +3127,38 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
     )
     .all(bookingId) as Array<{ id: number }>;
 
-  const staysWithGuests = stays.map((st) => ({
+  const staysWithGuests = await Promise.all(stays.map(async (st) => ({
     ...st,
-    guests: db
+    guests: await db
       .prepare(
         `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.phone, sg.is_primary
          FROM stay_guests sg JOIN guests g ON g.id = sg.guest_id WHERE sg.stay_id = ?`
       )
       .all(st.id)
-  }));
-  const extra = enrichBookingPayload(db, pid, bookingId, staysWithGuests as Array<Record<string, unknown>>);
+  })));
+  const extra = await enrichBookingPayload(db, pid, bookingId, staysWithGuests as Array<Record<string, unknown>>);
 
-  const charges = db
+  const charges = await db
     .prepare('SELECT * FROM folio_charges WHERE booking_id = ? ORDER BY created_at DESC')
     .all(bookingId);
-  const payments = db
+  const payments = await db
     .prepare(
       `SELECT p.*, cb.name_ar AS cash_box_name_ar, cb.name_en AS cash_box_name_en
        FROM payments p JOIN cash_boxes cb ON cb.id = p.cash_box_id
        WHERE p.booking_id = ? ORDER BY p.created_at DESC`
     )
     .all(bookingId);
-  const history = db
+  const history = await db
     .prepare(
       `SELECT sh.*, u.full_name AS user_name
        FROM stay_history sh LEFT JOIN users u ON u.id = sh.performed_by
        WHERE sh.booking_id = ? ORDER BY sh.created_at DESC`
     )
     .all(bookingId);
-  const financials = getBookingFinancialSummary(db, bookingId);
+  const financials = await getBookingFinancialSummary(db, bookingId);
   // Guest credit (migration 041): the primary guest's balance, so the
   // booking card / room page can show it next to the folio due.
-  const guestCredit = getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
+  const guestCredit = await getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
 
   res.json({ booking, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
 });
@@ -3162,14 +3200,14 @@ interface StayDocGuestEntry {
 /** One guest of a stay, with the front/back slots of their latest
  * APPROVED ID documents. Only APPROVED documents are printed — a
  * pending-review scan is not confirmed data and never appears here. */
-function stayDocGuestEntry(
+async function stayDocGuestEntry(
   db: ReturnType<typeof getDb>,
   pid: number,
   guest: Record<string, unknown>,
   isPrimary: number,
   canViewPii: boolean
-): StayDocGuestEntry {
-  const docs = db.prepare(
+): Promise<StayDocGuestEntry> {
+  const docs = await db.prepare(
     `SELECT id, document_type, extracted_json FROM ocr_documents
      WHERE guest_id = ? AND property_id = ? AND status = 'APPROVED' ORDER BY created_at DESC`
   ).all(Number(guest.id), pid) as Array<{ id: number; document_type: string; extracted_json: string }>;
@@ -3203,42 +3241,42 @@ function stayDocGuestEntry(
   };
 }
 
-pmsRouter.get('/reservations/bookings/:id/stay-documents', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings/:id/stay-documents', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.id);
-  const booking = db.prepare('SELECT id, booking_number, status, notes FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+  const booking = await db.prepare('SELECT id, booking_number, status, notes FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
     | { id: number; booking_number: string; status: string; notes: string }
     | undefined;
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
-  const stays = db.prepare(
+  const stays = await db.prepare(
     `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
      WHERE s.booking_id = ? AND s.property_id = ? ORDER BY s.check_in_date ASC`
   ).all(bookingId, pid) as Array<Record<string, unknown>>;
   const canViewPii = req.user!.permissions.includes('ocr.view_pii');
-  const staysOut = stays.map((s) => {
-    const guests = db.prepare(
+  const staysOut = await Promise.all(stays.map(async (s) => {
+    const guests = await db.prepare(
       `SELECT g.*, sg.is_primary FROM stay_guests sg JOIN guests g ON g.id = sg.guest_id
        WHERE sg.stay_id = ? AND g.property_id = ? ORDER BY sg.is_primary DESC, g.id ASC`
     ).all(Number(s.id), pid) as Array<Record<string, unknown>>;
-    return { ...s, guests: guests.map((g) => stayDocGuestEntry(db, pid, g, Number(g.is_primary || 0), canViewPii)) };
-  });
+    return { ...s, guests: await Promise.all(guests.map(async (g) => await stayDocGuestEntry(db, pid, g, Number(g.is_primary || 0), canViewPii))) };
+  }));
   res.json({ booking, stays: staysOut, canViewPii });
 });
 
-pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('guests.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const gid = Number(req.params.id);
-  const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid) as Record<string, unknown> | undefined;
+  const guest = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid) as Record<string, unknown> | undefined;
   if (!guest) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
     return;
   }
-  const stays = db.prepare(
+  const stays = await db.prepare(
     `SELECT s.*, r.room_number, bk.booking_number FROM stays s
      JOIN stay_guests sg ON sg.stay_id = s.id
      JOIN rooms r ON r.id = s.room_id
@@ -3247,7 +3285,7 @@ pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('gues
   ).all(gid, pid) as Array<Record<string, unknown>>;
   const canViewPii = req.user!.permissions.includes('ocr.view_pii');
   // Per-guest sheet: each stay section shows only this guest.
-  const staysOut = stays.map((s) => ({ ...s, guests: [stayDocGuestEntry(db, pid, guest, 1, canViewPii)] }));
+  const staysOut = await Promise.all(stays.map(async (s) => ({ ...s, guests: [await stayDocGuestEntry(db, pid, guest, 1, canViewPii)] })));
   res.json({
     guest: {
       id: guest.id,
@@ -3260,47 +3298,47 @@ pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('gues
   });
 });
 
-pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const bookingId = Number(req.params.id);
-  const booking = db
+  const booking = await db
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, req.user!.propertyId);
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
-  res.json({ financials: getBookingFinancialSummary(db, bookingId), services: getBookingServicesSummary(db, bookingId) });
+  res.json({ financials: await getBookingFinancialSummary(db, bookingId), services: await getBookingServicesSummary(db, bookingId) });
 });
 
-pmsRouter.get('/reservations/bookings/:id/services', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings/:id/services', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const bookingId = Number(req.params.id);
-  const booking = db
+  const booking = await db
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, req.user!.propertyId);
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
-  res.json(getBookingServicesSummary(db, bookingId));
+  res.json(await getBookingServicesSummary(db, bookingId));
 });
 
-pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission('reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.id);
-  const booking = db
+  const booking = await db
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, pid);
   if (!booking) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
     return;
   }
-  const stayIds = db
+  const stayIds = await db
     .prepare('SELECT id FROM stays WHERE booking_id = ?')
     .all(bookingId) as Array<{ id: number }>;
-  const paymentIds = db
+  const paymentIds = await db
     .prepare('SELECT id FROM payments WHERE booking_id = ?')
     .all(bookingId) as Array<{ id: number }>;
   const stayIdStrs = stayIds.map((s) => String(s.id));
@@ -3311,7 +3349,7 @@ pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission
   // appearing in the audit of the booking that owns payment 4).
   const stayPlaceholders = stayIdStrs.length > 0 ? stayIdStrs.map(() => '?').join(',') : "''";
   const payPlaceholders = paymentIdStrs.length > 0 ? paymentIdStrs.map(() => '?').join(',') : "''";
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, reason, before_json, after_json, created_at
        FROM audit_logs
@@ -3332,7 +3370,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
   const b = req.body || {};
   // Price the edit in the (possibly new) booking currency — live rate,
   // resolved before the transaction (see resolveBookingFxRate).
-  const bookingRow = db
+  const bookingRow = await db
     .prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, pid) as
     | {
@@ -3355,7 +3393,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
   const fxRate = await resolveBookingFxRate(db, pid, b.currency || bookingRow.currency, Boolean(b.staleRateConfirmed));
   const isSystemAdmin = req.user!.roleCode === 'SYSTEM_ADMIN';
   const currency = (b.currency || bookingRow.currency || 'EGP').toUpperCase();
-  const taxExempt = b.taxExempt !== undefined ? Boolean(b.taxExempt) : bookingRow.tax_exempt === 1;
+  const taxExempt = b.taxExempt !== undefined ? Boolean(b.taxExempt) : Boolean(bookingRow.tax_exempt);
   const discountType = b.discountType !== undefined ? b.discountType : bookingRow.discount_type;
   const discountValue =
     b.discountValue !== undefined && b.discountValue !== null ? Number(b.discountValue) : Number(bookingRow.discount_value || 0);
@@ -3392,7 +3430,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
   // BEFORE anything is written. A below-standard cut by a non-admin is
   // stripped from the edit (the rest applies immediately) and becomes a
   // RATE_OVERRIDE request; an admin applies it directly, audited.
-  const existingStays = db
+  const existingStays = await db
     .prepare(
       `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
        WHERE s.booking_id = ? ORDER BY s.id ASC`
@@ -3440,15 +3478,15 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         const targetOut = (entry.checkOutDate as string | undefined) ?? old.check_out_date;
         const targetPlanId = (entry.ratePlanId as number | undefined) ?? old.rate_plan_id;
         const nights = Math.max(1, Math.round((Date.parse(targetOut) - Date.parse(targetIn)) / 86400000) || 0);
-        const targetHdBefore = (entry.halfDayBefore as boolean | undefined) ?? old.half_day_before === 1;
-        const targetHdAfter = (entry.halfDayAfter as boolean | undefined) ?? old.half_day_after === 1;
+        const targetHdBefore = (entry.halfDayBefore as boolean | undefined) ?? Boolean(old.half_day_before);
+        const targetHdAfter = (entry.halfDayAfter as boolean | undefined) ?? Boolean(old.half_day_after);
         // Rate ↔ total (reference edit model): either may be sent; the
         // nightly is derived from the total, and when both are sent they
         // must agree within a piastre per night (0.01 + 0.01 × nights).
         let requested = entry.nightlyRateOverride as number | undefined;
         if (requested !== undefined && !Number.isFinite(requested)) requested = undefined;
         if (targetTotal !== undefined && Number.isFinite(targetTotal)) {
-          const derived = deriveNightlyFromTotal(db, pid, {
+          const derived = await deriveNightlyFromTotal(db, pid, {
             roomId: targetRoomId,
             ratePlanId: targetPlanId,
             checkInDate: targetIn,
@@ -3458,7 +3496,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             targetTotalRoomAmount: targetTotal
           });
           if (requested !== undefined) {
-            const implied = calculateStayPricing(db, pid, targetRoomId, targetPlanId, targetIn, targetOut, requested, taxExempt, fxRate);
+            const implied = await calculateStayPricing(db, pid, targetRoomId, targetPlanId, targetIn, targetOut, requested, taxExempt, fxRate);
             if (Math.abs(roundMoney(implied.totalRoomAmount) - roundMoney(targetTotal)) > 0.01 + 0.01 * nights) {
               throw new ReservationError(
                 'RATE_TOTAL_MISMATCH',
@@ -3479,7 +3517,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           const targetNightly = requested ?? old.nightly_rate;
           requestedHdTotal = resolveExplicitHalfDayAmount({
             nightlyRate: targetNightly,
-            percent: getHalfDayPercent(db, pid),
+            percent: await getHalfDayPercent(db, pid),
             before: targetHdBefore,
             after: targetHdAfter,
             halfDayAmount: entry.halfDayAmount as number | undefined,
@@ -3488,7 +3526,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           });
           const defaultHdTotal = halfDayAmount(
             targetNightly,
-            getHalfDayPercent(db, pid),
+            await getHalfDayPercent(db, pid),
             (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0)
           );
           hdCut = roundMoney(requestedHdTotal) < roundMoney(defaultHdTotal) - 0.01;
@@ -3510,7 +3548,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         const base =
           old.base_nightly_rate !== null && old.base_nightly_rate !== undefined
             ? Number(old.base_nightly_rate)
-            : computeStandardNightlyRate(db, pid, {
+            : await computeStandardNightlyRate(db, pid, {
                 roomId: targetRoomId,
                 ratePlanId: targetPlanId,
                 checkInDate: targetIn,
@@ -3553,14 +3591,14 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             409
           );
         }
-        const room = db.prepare('SELECT room_number, room_type_id FROM rooms WHERE id = ?').get(entry.roomId as number) as
+        const room = await db.prepare('SELECT room_number, room_type_id FROM rooms WHERE id = ?').get(entry.roomId as number) as
           | { room_number: string; room_type_id: number }
           | undefined;
         if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
         const stayChannelId = (entry.channelId as number | undefined) ?? bookingRow.channel_id;
         const stayMode = (entry.collectionMode as string | undefined) ?? bookingRow.collection_mode;
         const isChannelStay = Boolean(stayChannelId) && stayMode === 'CHANNEL_COLLECTED' && !entry.extensionOfStayId;
-        const base = computeStandardNightlyRate(db, pid, {
+        const base = await computeStandardNightlyRate(db, pid, {
           roomId: entry.roomId as number,
           ratePlanId: entry.ratePlanId as number | undefined,
           checkInDate: entry.checkInDate as string,
@@ -3578,7 +3616,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         let requested = entry.nightlyRateOverride as number | undefined;
         if (requested !== undefined && !Number.isFinite(requested)) requested = undefined;
         if (targetTotal !== undefined && Number.isFinite(targetTotal)) {
-          const derived = deriveNightlyFromTotal(db, pid, {
+          const derived = await deriveNightlyFromTotal(db, pid, {
             roomId: entry.roomId as number,
             ratePlanId: entry.ratePlanId as number | undefined,
             checkInDate: entry.checkInDate as string,
@@ -3588,7 +3626,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             targetTotalRoomAmount: targetTotal
           });
           if (requested !== undefined) {
-            const implied = calculateStayPricing(
+            const implied = await calculateStayPricing(
               db,
               pid,
               entry.roomId as number,
@@ -3619,7 +3657,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           const targetNightly = requested ?? base;
           requestedHdTotal = resolveExplicitHalfDayAmount({
             nightlyRate: targetNightly,
-            percent: getHalfDayPercent(db, pid),
+            percent: await getHalfDayPercent(db, pid),
             before: targetHdBefore,
             after: targetHdAfter,
             halfDayAmount: entry.halfDayAmount as number | undefined,
@@ -3628,7 +3666,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           });
           const defaultHdTotal = halfDayAmount(
             targetNightly,
-            getHalfDayPercent(db, pid),
+            await getHalfDayPercent(db, pid),
             (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0)
           );
           hdCut = roundMoney(requestedHdTotal) < roundMoney(defaultHdTotal) - 0.01;
@@ -3665,7 +3703,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
     // inside the transaction below, where the request is created).
     for (const cut of rateCuts) {
       if (cut.stayId === null) continue;
-      const dup = pendingRateRequest(db, pid, cut.stayId);
+      const dup = await pendingRateRequest(db, pid, cut.stayId);
       if (dup) {
         res.status(409).json({
           error: 'DUPLICATE_RATE_REQUEST',
@@ -3689,8 +3727,9 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
     return rest;
   });
 
-  const result = withTransaction(db, () => {
-    const out = updateBooking(db, {
+  const result = await withTransaction(async () => {
+    const db = getDb();
+    const out = await updateBooking(db, {
       propertyId: pid,
       bookingId,
       user: req.user!,
@@ -3725,7 +3764,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       // The stay's rate AFTER the non-price changes is the "old" rate
       // the request is measured against — so a same-edit room change
       // cannot make the request stale the moment it is created.
-      const freshBooking = db.prepare('SELECT discount_type, discount_value, tax_exempt FROM bookings WHERE id = ?').get(bookingId) as {
+      const freshBooking = await db.prepare('SELECT discount_type, discount_value, tax_exempt FROM bookings WHERE id = ?').get(bookingId) as {
         discount_type: string;
         discount_value: number;
         tax_exempt: number;
@@ -3733,7 +3772,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       for (const cut of rateCuts) {
         let stayId = cut.stayId;
         if (stayId === null) {
-          const created = db
+          const created = await db
             .prepare(
               `SELECT id FROM stays WHERE booking_id = ? AND room_id = ? AND check_in_date = ? AND check_out_date = ?
                AND status = 'CONFIRMED' ORDER BY id DESC LIMIT 1`
@@ -3744,7 +3783,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           }
           stayId = created.id;
         }
-        const dup = pendingRateRequest(db, pid, stayId);
+        const dup = await pendingRateRequest(db, pid, stayId);
         if (dup) {
           throw new ReservationError(
             'DUPLICATE_RATE_REQUEST',
@@ -3752,7 +3791,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             409
           );
         }
-        const fresh = db.prepare('SELECT * FROM stays WHERE id = ?').get(stayId) as {
+        const fresh = await db.prepare('SELECT * FROM stays WHERE id = ?').get(stayId) as {
           id: number;
           room_id: number;
           room_type_id: number;
@@ -3770,12 +3809,12 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         };
         const isChannelStay =
           Boolean(bookingRow.channel_id) && fresh.collection_mode === 'CHANNEL_COLLECTED' && !fresh.extension_of_stay_id;
-        const amt = rateCutAmount(db, pid, {
+        const amt = await rateCutAmount(db, pid, {
           roomId: fresh.room_id,
           ratePlanId: fresh.rate_plan_id,
           checkInDate: fresh.check_in_date,
           checkOutDate: fresh.check_out_date,
-          taxExempt: freshBooking.tax_exempt === 1,
+          taxExempt: Boolean(freshBooking.tax_exempt),
           fxRate,
           channelId: isChannelStay ? bookingRow.channel_id : null,
           roomTypeId: fresh.room_type_id,
@@ -3783,13 +3822,13 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           suiteMode: bookingRow.suite_mode,
           requestedRate: cut.requestedNightlyRate,
           oldTotal: roundMoney(fresh.total_room_amount + (fresh.half_day_amount || 0)),
-          halfDayBefore: cut.halfDayBefore ?? fresh.half_day_before === 1,
-          halfDayAfter: cut.halfDayAfter ?? fresh.half_day_after === 1,
+          halfDayBefore: cut.halfDayBefore ?? Boolean(fresh.half_day_before),
+          halfDayAfter: cut.halfDayAfter ?? Boolean(fresh.half_day_after),
           halfDayOverride: cut.halfDayNew,
           discountType: freshBooking.discount_type,
           discountValue: Number(freshBooking.discount_value || 0)
         });
-        const approval = createApprovalRequest(db, {
+        const approval = await createApprovalRequest(db, {
           propertyId: pid,
           operationType: 'RATE_OVERRIDE',
           entityType: 'STAY',
@@ -3810,8 +3849,8 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
             reason,
             halfDayOld: fresh.half_day_amount || 0,
             halfDayNew: amt.halfDayNew,
-            halfDayBefore: cut.halfDayBefore ?? fresh.half_day_before === 1,
-            halfDayAfter: cut.halfDayAfter ?? fresh.half_day_after === 1
+            halfDayBefore: cut.halfDayBefore ?? Boolean(fresh.half_day_before),
+            halfDayAfter: cut.halfDayAfter ?? Boolean(fresh.half_day_after)
           },
           requestedBy: req.user!.id
         });
@@ -3821,7 +3860,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           cut.halfDayNew !== undefined
             ? ` ونصف اليوم من ${fresh.half_day_amount || 0} إلى ${cut.halfDayNew} ${currency}`
             : '';
-        writeArabicAuditLog(db, {
+        await writeArabicAuditLog(db, {
           propertyId: pid,
           userId: req.user!.id,
           username: req.user!.username,
@@ -3857,7 +3896,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       for (const ch of directChanges) {
         let stayId = ch.stayId;
         if (stayId === null) {
-          const created = db
+          const created = await db
             .prepare(
               `SELECT id, nightly_rate, total_room_amount, half_day_amount FROM stays
                WHERE booking_id = ? AND room_id = ? AND check_in_date = ? AND check_out_date = ? AND status = 'CONFIRMED'
@@ -3871,7 +3910,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           if (roundMoney(created.nightly_rate) !== roundMoney(ch.requestedNightlyRate)) continue;
           const newHdPart =
             ch.halfDayNew !== undefined ? ` ونصف اليوم من ${ch.halfDayOld} إلى ${ch.halfDayNew} ${currency}` : '';
-          writeArabicAuditLog(db, {
+          await writeArabicAuditLog(db, {
             propertyId: pid,
             userId: req.user!.id,
             username: req.user!.username,
@@ -3892,13 +3931,13 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           });
           continue;
         }
-        const fresh = db.prepare('SELECT nightly_rate, total_room_amount, half_day_amount FROM stays WHERE id = ?').get(stayId) as
+        const fresh = await db.prepare('SELECT nightly_rate, total_room_amount, half_day_amount FROM stays WHERE id = ?').get(stayId) as
           | { nightly_rate: number; total_room_amount: number; half_day_amount: number }
           | undefined;
         if (!fresh || roundMoney(fresh.nightly_rate) !== roundMoney(ch.requestedNightlyRate)) continue;
         const hdPart =
           ch.halfDayNew !== undefined ? ` ونصف اليوم من ${ch.halfDayOld} إلى ${ch.halfDayNew} ${currency}` : '';
-        writeArabicAuditLog(db, {
+        await writeArabicAuditLog(db, {
           propertyId: pid,
           userId: req.user!.id,
           username: req.user!.username,
@@ -3926,7 +3965,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
   // Remaining / paid / currency alongside the prices (reference edit
   // model §3): the windows show the remaining next to the new price,
   // computed AFTER the save (and after any requests were created).
-  const balance = bookingBalanceBlock(db, bookingId, currency);
+  const balance = await bookingBalanceBlock(db, bookingId, currency);
 
   if (result.rateApprovals.length > 0) {
     res.json({
@@ -3950,11 +3989,11 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
   // POST /payments). Without this, a foreign-currency booking stored
   // base-currency numbers 1:1 (1,800 EGP saved as 1,800 USD).
   const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, b.currency, Boolean(b.staleRateConfirmed));
-  runIdempotent(req, res, (db) => {
+  await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const isSystemAdmin = req.user!.roleCode === 'SYSTEM_ADMIN';
     const taxExempt = b.taxExempt !== undefined ? Boolean(b.taxExempt) : true;
-    const currency = (b.currency || getBaseCurrency(db, pid)).toUpperCase();
+    const currency = (b.currency || await getBaseCurrency(db, pid)).toUpperCase();
     const discountType = b.discountType || 'NONE';
     const discountValue = Number(b.discountValue || 0);
     const suiteMode = b.suiteMode || 'NONE';
@@ -3974,7 +4013,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
     // cut rate immediately (createBooking audits it).
     const cuts = isSystemAdmin
       ? []
-      : computeCreateRateCuts(db, pid, {
+      : await computeCreateRateCuts(db, pid, {
           stays: normalizedStays,
           ratePlanId: b.ratePlanId ? Number(b.ratePlanId) : null,
           taxExempt,
@@ -3990,7 +4029,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       const { nightlyRateOverride: _removed, totalRoomAmount: _total, halfDayAmount: _hd, halfDayBeforeAmount: _hdb, halfDayAfterAmount: _hda, ...rest } = s;
       return rest;
     });
-    const out = createBooking(db, {
+    const out = await createBooking(db, {
       propertyId: pid,
       primaryGuestId: Number(b.primaryGuestId),
       bookingGroupId: b.bookingGroupId ? Number(b.bookingGroupId) : null,
@@ -4024,7 +4063,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
     // The create endpoint has no reason UI — a generic reason is
     // recorded for create-time requests (minor deviation, see report).
     const reason = String(b.reason || '').trim() || 'خفض سعر الليلة عند إنشاء الحجز — بانتظار اعتماد المدير';
-    const rateApprovals = createRateApprovalsForCuts(db, pid, {
+    const rateApprovals = await createRateApprovalsForCuts(db, pid, {
       bookingId: out.bookingId,
       bookingNumber: out.bookingNumber,
       currency,
@@ -4040,8 +4079,8 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       cuts,
       createdStays: out.stays as Array<{ id?: number; roomNumber?: string }>
     });
-    const financials = getBookingFinancialSummary(db, out.bookingId);
-    const balance = bookingBalanceBlock(db, out.bookingId, currency);
+    const financials = await getBookingFinancialSummary(db, out.bookingId);
+    const balance = await bookingBalanceBlock(db, out.bookingId, currency);
     return {
       statusCode: 201,
       body: {
@@ -4065,12 +4104,11 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
   const db = getDb();
   // Price the edit in the booking's currency (live rate, resolved before
   // the transaction — see resolveBookingFxRate).
-  const stayRow = db
+  const stayRow = await db
     .prepare('SELECT b.currency FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
     .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
   const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, stayRow?.currency, Boolean(req.body?.staleRateConfirmed));
-  const result = withTransaction(db, () =>
-    updateStayDatesOrRoom(db, {
+  const result = await withTransaction(async () => { const db = getDb(); return await updateStayDatesOrRoom(db, {
       propertyId: req.user!.propertyId,
       stayId: Number(req.params.id),
       newRoomId: req.body?.roomId ? Number(req.body.roomId) : undefined,
@@ -4079,12 +4117,12 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
       reason: req.body?.reason,
       user: req.user!,
       fxRate
-    })
+    }); }
   );
   res.json(result);
 });
 
-pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const { stayIdA, stayIdB, reason } = req.body || {};
   if (!stayIdA || !stayIdB || stayIdA === stayIdB) {
     res.status(400).json({ error: 'INVALID_SWAP', message: 'Two distinct stay IDs required' });
@@ -4092,11 +4130,12 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
   }
   const db = getDb();
   const pid = req.user!.propertyId;
-  withTransaction(db, () => {
-    const a = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdA), pid) as
+  await withTransaction(async () => {
+    const db = getDb();
+    const a = await db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdA), pid) as
       | { id: number; room_id: number; check_in_date: string; check_out_date: string; status: string }
       | undefined;
-    const b = db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdB), pid) as
+    const b = await db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdB), pid) as
       | { id: number; room_id: number; check_in_date: string; check_out_date: string; status: string }
       | undefined;
     if (!a || !b) throw new ReservationError('NOT_FOUND', 'Stay not found', 404);
@@ -4105,7 +4144,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     // must be excluded from the overlap checks. (The old code only
     // excluded A here, so every same-date swap was rejected as
     // "overlapping" with B itself.)
-    const conflictA = db
+    const conflictA = await db
       .prepare(
         `SELECT id FROM stays WHERE property_id = ? AND room_id = ? AND id NOT IN (?, ?)
          AND status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
@@ -4116,7 +4155,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
     }
     // Notice: if b also overlaps with another stay on a.room_id (other than a itself), reject
-    const otherConflictB = db
+    const otherConflictB = await db
       .prepare(
         `SELECT id FROM stays WHERE property_id = ? AND room_id = ? AND id NOT IN (?, ?)
          AND status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
@@ -4127,7 +4166,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
     }
 
-    const swapInfo = db
+    const swapInfo = await db
       .prepare(
         `SELECT s.id, s.booking_id, s.stay_number, r.room_number, b.booking_number
          FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -4137,9 +4176,9 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     const infoA = swapInfo.find((r) => r.id === a.id);
     const infoB = swapInfo.find((r) => r.id === b.id);
 
-    db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(b.room_id, a.id);
-    db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(a.room_id, b.id);
-    db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
+    await db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(b.room_id, a.id);
+    await db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(a.room_id, b.id);
+    await db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
       'ROOM_SWAPPED',
       reason || 'Room swap between two stays',
       req.user!.id,
@@ -4153,7 +4192,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
         [infoA, infoA.room_number, infoB.room_number],
         [infoB, infoB.room_number, infoA.room_number]
       ] as const) {
-        writeArabicAuditLog(db, {
+        await writeArabicAuditLog(db, {
           propertyId: pid,
           userId: req.user!.id,
           username: req.user!.username,
@@ -4173,17 +4212,17 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
   res.json({ ok: true });
 });
 
-pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission('reservations.edit'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const stayId = Number(req.params.id);
   const { guestId, action } = req.body || {};
   if (action === 'REMOVE') {
-    db.prepare('DELETE FROM stay_guests WHERE stay_id = ? AND guest_id = ?').run(stayId, Number(guestId));
+    await db.prepare('DELETE FROM stay_guests WHERE stay_id = ? AND guest_id = ?').run(stayId, Number(guestId));
   } else {
-    db.prepare('INSERT OR IGNORE INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 0)').run(stayId, Number(guestId));
+    await db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, false) ON CONFLICT DO NOTHING').run(stayId, Number(guestId));
   }
   // Arabic audit on the stay, so the guest change shows in the booking's audit view.
-  const gInfo = db
+  const gInfo = await db
     .prepare(
       `SELECT s.stay_number, s.booking_id, r.room_number, b.booking_number,
               COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name
@@ -4195,7 +4234,7 @@ pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission(
     | { stay_number: string; booking_id: number; room_number: string; booking_number: string; guest_name: string | null }
     | undefined;
   if (gInfo) {
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: req.user!.propertyId,
       userId: req.user!.id,
       username: req.user!.username,
@@ -4213,17 +4252,17 @@ pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission(
   res.json({ ok: true });
 });
 
-pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => ({
-    body: checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
+pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => ({
+    body: await checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
       forceClean: Boolean((req.body || {}).forceClean)
     })
   }));
 });
 
-pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db) => ({
-    body: checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
+pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => ({
+    body: await checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
       forceWithBalance: Boolean((req.body || {}).forceWithBalance),
       overrideReason: (req.body || {}).overrideReason
     })
@@ -4233,13 +4272,13 @@ pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermissi
 // The policy fee for a stay (read-only): the cancel dialog shows it
 // before the receptionist types a fee, so a waiver is a visible choice,
 // not a silent zero.
-pmsRouter.get('/reservations/stays/:id/cancel-policy', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+pmsRouter.get('/reservations/stays/:id/cancel-policy', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const pol = getPolicyCancellationFee(db, req.user!.propertyId, Number(req.params.id));
+  const pol = await getPolicyCancellationFee(db, req.user!.propertyId, Number(req.params.id));
   res.json({ ok: true, ...pol });
 });
 
-pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
@@ -4255,15 +4294,14 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
   // directly exactly as before. A negative fee still falls through to
   // cancelStay, which rejects it.
   if (override !== undefined && !Number.isNaN(override) && override >= 0) {
-    const pol = getPolicyCancellationFee(db, pid, stayId);
+    const pol = await getPolicyCancellationFee(db, pid, stayId);
     const isChannelCollected = Boolean(pol.channelId) && pol.collectionMode === 'CHANNEL_COLLECTED';
     const commissionOk =
       !isChannelCollected ||
       (commissionTreatment && ['WAIVED', 'CHARGED', 'CHARGED_PARTIAL'].includes(commissionTreatment));
     if (override < pol.policyFee - 0.005 && commissionOk) {
       const waivedAmount = roundMoney(pol.policyFee - override);
-      const approval = withTransaction(db, () =>
-        createApprovalRequest(db, {
+      const approval = await withTransaction(async () => { const db = getDb(); return await createApprovalRequest(db, {
           propertyId: pid,
           operationType: 'BOOKING_CANCEL_FEE',
           entityType: 'STAY',
@@ -4283,7 +4321,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
             commissionAmount: commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
           },
           requestedBy: req.user!.id
-        })
+        }); }
       );
       return res.status(202).json({
         ok: false,
@@ -4300,8 +4338,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
     }
   }
 
-  const result = withTransaction(db, () =>
-    cancelStay(
+  const result = await withTransaction(async () => { const db = getDb(); return await cancelStay(
       db,
       pid,
       stayId,
@@ -4310,7 +4347,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
       override,
       commissionTreatment,
       commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
-    )
+    ); }
   );
   res.json({ ok: true, ...result });
 });
@@ -4318,20 +4355,19 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
 // Mark a stay as no-show (migration 014): the guest never arrived.
 // Fee = no_show_fee_nights × nightly rate (Settings, default 1 night),
 // charged once as a folio charge with a balanced journal entry.
-pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission('reservations.cancel'), (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
   const { reason, noShowFee } = req.body || {};
-  const result = withTransaction(db, () =>
-    markStayNoShow(
+  const result = await withTransaction(async () => { const db = getDb(); return await markStayNoShow(
       db,
       pid,
       stayId,
       req.user!,
       reason || 'No-show',
       noShowFee !== undefined && noShowFee !== null ? Number(noShowFee) : undefined
-    )
+    ); }
   );
   res.json({ ok: true, ...result });
 });
@@ -4346,7 +4382,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
   // computed once on the suite total, distributed across the rooms) so the
   // wizard preview matches the saved booking exactly.
   if (suiteMode === 'WHOLE' && suiteId) {
-    const suitePricing = calculateWholeSuitePricing(
+    const suitePricing = await calculateWholeSuitePricing(
       db,
       req.user!.propertyId,
       Number(suiteId),
@@ -4358,7 +4394,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     );
     const halfDayCount =
       halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
-    const halfDayPercent = getHalfDayPercent(db, req.user!.propertyId);
+    const halfDayPercent = await getHalfDayPercent(db, req.user!.propertyId);
     const halfDayAmt = halfDayAmount(suitePricing.suiteRate, halfDayPercent, halfDayCount);
     res.json({
       nights: suitePricing.nights,
@@ -4379,7 +4415,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     });
     return;
   }
-  const pricing = calculateStayPricing(
+  const pricing = await calculateStayPricing(
     db,
     req.user!.propertyId,
     Number(roomId),
@@ -4393,7 +4429,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
   );
   const halfDayCount =
     halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
-  const halfDayPercent = getHalfDayPercent(db, req.user!.propertyId);
+  const halfDayPercent = await getHalfDayPercent(db, req.user!.propertyId);
   const halfDayAmt = halfDayAmount(pricing.nightlyRate, halfDayPercent, halfDayCount);
   res.json({ ...pricing, halfDayMode: halfDayMode || 'NONE', halfDayCount, halfDayPercent, halfDayAmount: halfDayAmt });
 });
@@ -4404,11 +4440,11 @@ pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermiss
   const b = req.body || {};
   // Price the preview in the (possibly new) booking currency — live rate,
   // resolved before the read (see resolveBookingFxRate).
-  const bookingRow = db
+  const bookingRow = await db
     .prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?')
     .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
   const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, b.currency || bookingRow?.currency, Boolean(b.staleRateConfirmed));
-  const out = previewBookingEdit(db, {
+  const out = await previewBookingEdit(db, {
     propertyId: req.user!.propertyId,
     bookingId: Number(req.params.id),
     currency: b.currency,
@@ -4438,13 +4474,13 @@ pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermiss
 });
 
 // ===== FRONT DESK =====
-pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
   const tomorrow = addDaysISO(today, 1);
   const thirtyDaysAgo = addDaysISO(today, -30);
-  const baseCurrency = getBaseCurrency(db, pid);
+  const baseCurrency = await getBaseCurrency(db, pid);
 
   const baseQuery = `
     SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
@@ -4470,10 +4506,10 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // pending_covered_due (how much of the official due it covers), so
   // the board can show "معلّق بانتظار التأكيد" instead of "غير مدفوع".
   const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
-  const finFor = (bookingId: number) => {
+  const finFor = async (bookingId: number) => {
     const hit = finCache.get(bookingId);
     if (hit) return hit;
-    const fin = getBookingFinancialSummary(db, bookingId);
+    const fin = await getBookingFinancialSummary(db, bookingId);
     const v = {
       balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
       guestDue: Math.max(0, roundMoney(fin.guestDue)),
@@ -4483,26 +4519,26 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     finCache.set(bookingId, v);
     return v;
   };
-  const balanceDueFor = (bookingId: number): number => finFor(bookingId).balanceDue;
+  const balanceDueFor = async (bookingId: number): Promise<number> => (await finFor(bookingId)).balanceDue;
   // Channel badge per booking, cached (addendum 1): the room page
   // shows the channel badge + channel vs direct nightly + settlement
   // state from the same source as the booking card.
-  const badgeCache = new Map<number, ReturnType<typeof getBookingChannelBadge>>();
-  const badgeFor = (bookingId: number) => {
+  const badgeCache = new Map<number, Awaited<ReturnType<typeof getBookingChannelBadge>>>();
+  const badgeFor = async (bookingId: number) => {
     const hit = badgeCache.get(bookingId);
     if (hit) return hit;
-    const badge = getBookingChannelBadge(db, pid, bookingId);
+    const badge = await getBookingChannelBadge(db, pid, bookingId);
     badgeCache.set(bookingId, badge);
     return badge;
   };
   // Attach balance_due (booking currency) to every stay row. The
   // booking_currency column is internal — stripped from the payload.
-  const withBalance = (rows: any[]) =>
-    rows.map((row) => {
+  const withBalance = async (rows: any[]) =>
+    await Promise.all(rows.map(async (row) => {
       const { booking_currency, ...rest } = row as Record<string, unknown>;
       const currency = String((booking_currency as string) || baseCurrency);
-      const fin = finFor(Number((row as Record<string, unknown>).booking_id));
-      const badge = badgeFor(Number((row as Record<string, unknown>).booking_id));
+      const fin = await finFor(Number((row as Record<string, unknown>).booking_id));
+      const badge = await badgeFor(Number((row as Record<string, unknown>).booking_id));
       const stayBadge = badge.stays[Number((row as Record<string, unknown>).id)];
       return {
         ...rest,
@@ -4519,15 +4555,15 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
         channel_received: stayBadge?.channelReceived ?? 0,
         channel_outstanding: stayBadge?.channelOutstanding ?? 0
       };
-    });
+    }));
 
-  const arrivals = db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
-  const departures = db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today);
-  const inHouse = db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid);
-  const overdue = db
+  const arrivals = await db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
+  const departures = await db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today);
+  const inHouse = await db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid);
+  const overdue = await db
     .prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`)
     .all(pid, today, today);
-  const tomorrowArrivals = db
+  const tomorrowArrivals = await db
     .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
     .all(pid, tomorrow);
 
@@ -4555,15 +4591,15 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     settlement_status: string | null;
   }> = [];
   {
-    const checkedOutRows = db
+    const checkedOutRows = await db
       .prepare(
         `${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`
       )
       .all(pid, thirtyDaysAgo, today) as any[];
     for (const row of checkedOutRows) {
-      const fin = finFor(Number(row.booking_id));
+      const fin = await finFor(Number(row.booking_id));
       if (fin.balanceDue <= 0) continue;
-      const badge = badgeFor(Number(row.booking_id));
+      const badge = await badgeFor(Number(row.booking_id));
       const stayBadge = badge.stays[Number(row.id)];
       checkedOutWithBalance.push({
         booking_id: Number(row.booking_id),
@@ -4586,18 +4622,18 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 
   // ---- KPIs ----
   const arrivalsDone = (
-    db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, today) as {
+    await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, today) as {
       cnt: number;
     }
   ).cnt;
   const departuresDone = (
-    db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, today) as {
+    await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, today) as {
       cnt: number;
     }
   ).cnt;
 
   // Same roomStats query as /dashboard (active rooms only).
-  const roomStats = db
+  const roomStats = await db
     .prepare(
       `SELECT
          COUNT(*) AS total,
@@ -4607,14 +4643,14 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
          SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
          SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active = true`
     )
     .get(pid) as Record<string, number>;
 
   // POSTED revenue JE lines today (same query as /dashboard revToday).
   // JE lines are already in the base currency — no FX conversion here.
   const revenueToday = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
          FROM journal_lines jl
@@ -4626,7 +4662,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   ).amt;
   // POSTED expense JE lines today (same pattern as /dashboard expMonth).
   const expensesToday = (
-    db
+    await db
       .prepare(
         `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
          FROM journal_lines jl
@@ -4642,8 +4678,8 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // derive its collection method: the amount in the booking's currency
   // (migration 007), the booking's currency, the payment's own currency
   // and the container kind (migration 016). created_at is
-  // datetime('now') — 'YYYY-MM-DD HH:MM:SS' — so date(created_at) is
-  // the UTC calendar day, matching formatDateISO (also UTC-based).
+  // datetime('now') — 'YYYY-MM-DD HH:MM:SS' — so a half-open range on
+  // created_at is the UTC calendar day, matching formatDateISO (also UTC-based).
   const paymentCols = `
     SELECT p.id, p.amount, p.currency, p.amount_booking_currency, p.payment_method,
            p.container_id, p.created_at,
@@ -4652,10 +4688,10 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     LEFT JOIN bookings bk ON bk.id = p.booking_id
     LEFT JOIN cash_containers cc ON cc.id = p.container_id
   `;
-  const approvedToday = db
-    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND date(p.created_at) = ?`)
-    .all(pid, today) as any[];
-  const pendingRows = db
+  const approvedToday = await db
+    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.created_at >= ? AND p.created_at < ?`)
+    .all(pid, today + ' 00:00:00', addDaysISO(today, 1) + ' 00:00:00') as any[];
+  const pendingRows = await db
     .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
     .all(pid) as any[];
 
@@ -4673,13 +4709,13 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // Collected today: APPROVED payments created today, converted to base
   // at the latest stored rate. A currency with no stored rate is
   // EXCLUDED (never 1:1) and reported so the UI can warn.
-  const collectedConv = sumInBaseCurrency(db, pid, approvedToday.map(paymentBaseItem));
+  const collectedConv = await sumInBaseCurrency(db, pid, approvedToday.map(paymentBaseItem));
   const collectedToday = roundMoney(collectedConv.total);
   const collectedFxUnconvertedCurrencies = collectedConv.unconvertedCurrencies;
 
   // Pending approvals: PENDING_APPROVAL payments, any date, same
   // conversion. Pending never reduces any due balance.
-  const pendingConv = sumInBaseCurrency(db, pid, pendingRows.map(paymentBaseItem));
+  const pendingConv = await sumInBaseCurrency(db, pid, pendingRows.map(paymentBaseItem));
   const pendingAmount = roundMoney(pendingConv.total);
   const pendingCount = pendingRows.length;
   const pendingFxUnconvertedCurrencies = pendingConv.unconvertedCurrencies;
@@ -4691,10 +4727,10 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // stays here; the pending total is reported separately as
   // pendingAmount/pendingCount above, and the guest view per stay is
   // guest_due on the stay rows.
-  const receivablesItems: Array<{ amount: number; currency: string }> = (
-    db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>
-  ).map((b) => ({ amount: balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }));
-  const receivablesConv = sumInBaseCurrency(db, pid, receivablesItems);
+  const receivablesItems: Array<{ amount: number; currency: string }> = await Promise.all((
+    await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>
+  ).map(async (b) => ({ amount: await balanceDueFor(b.id), currency: String(b.currency || baseCurrency) })));
+  const receivablesConv = await sumInBaseCurrency(db, pid, receivablesItems);
   const receivablesBase = roundMoney(Math.max(0, receivablesConv.total));
   const receivablesFxUnconvertedCurrencies = receivablesConv.unconvertedCurrencies;
 
@@ -4735,7 +4771,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   };
   const byMethod = new Map<string, { amount: number; count: number }>();
   for (const p of approvedToday) {
-    const conv = sumInBaseCurrency(db, pid, [paymentBaseItem(p)]);
+    const conv = await sumInBaseCurrency(db, pid, [paymentBaseItem(p)]);
     if (conv.unconvertedCurrencies.length > 0) continue;
     const method = deriveMethod(p);
     const cur = byMethod.get(method) || { amount: 0, count: 0 };
@@ -4749,24 +4785,24 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     .sort((a, b) => b.amount - a.amount);
 
   const pendingApprovalsCount = (
-    db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(pid) as { cnt: number }
+    await db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(pid) as { cnt: number }
   ).cnt;
 
   // ---- Housekeeping summary (migration 029) ----
   // Blocking arrivals = arrival today whose room is not ready (hk DIRTY /
   // CLEANING / INSPECTED). One compact object for the dashboard strip;
   // the full board lives at GET /api/housekeeping/board.
-  const hkStats = db
+  const hkStats = await db
     .prepare(
       `SELECT
          SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
          SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS ready,
          SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
-       FROM rooms WHERE property_id = ? AND is_active = 1`
+       FROM rooms WHERE property_id = ? AND is_active = true`
     )
     .get(pid) as Record<string, number>;
-  const hkBlocking = db
+  const hkBlocking = await db
     .prepare(
       `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
               s.early_check_in_requested, s.early_check_in_time,
@@ -4783,13 +4819,13 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
        ORDER BY r.room_number LIMIT 5`
     )
     .all(today, pid, today) as Array<Record<string, unknown>>;
-  const hkTasksToday = db
+  const hkTasksToday = await db
     .prepare(
       `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready
        FROM housekeeping_tasks WHERE property_id = ? AND work_date = ?`
     )
     .get(pid, today) as { total: number; ready: number };
-  const hkSlaDue = db
+  const hkSlaDue = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM housekeeping_tasks
        WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL
@@ -4818,15 +4854,15 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // custody ledger in the Shifts page (custody_handovers, via
   // listHandoversToday) — created today only, completed vs pending
   // distinguished. No money moves: handovers are operational records.
-  const handoversToday = listHandoversToday(db, pid, today);
+  const handoversToday = await listHandoversToday(db, pid, today);
 
   res.json({
     today,
-    arrivals: withBalance(arrivals),
-    departures: withBalance(departures),
-    inHouse: withBalance(inHouse),
-    overdue: withBalance(overdue),
-    tomorrowArrivals: withBalance(tomorrowArrivals),
+    arrivals: await withBalance(arrivals),
+    departures: await withBalance(departures),
+    inHouse: await withBalance(inHouse),
+    overdue: await withBalance(overdue),
+    tomorrowArrivals: await withBalance(tomorrowArrivals),
     checkedOutWithBalance,
     kpis: {
       arrivalsTotal: arrivals.length,
@@ -4864,11 +4900,11 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 // GET /api/frontdesk/recent-activities — the reception activity feed:
 // the latest audit rows (who did what, when), for the Today board.
 // Read-only; the audit log is the single source of truth.
-pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const limit = Math.min(30, Math.max(1, Number(req.query.limit || 15)));
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, created_at
        FROM audit_logs WHERE property_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`
@@ -4891,12 +4927,12 @@ pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('fr
 // collected today / remaining / overdue with aging + trusted follow-ups.
 // POST /api/collections/mark-shown — record one window showing for the
 // current period (also stamps last_reminder_at on the shown bookings).
-pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const result = computeCollections(db, pid, today);
-  const window = getWindowState(db, pid, result.rows.filter((r) => r.dueToday > 0.005).length, today);
+  const today = await todayInPropertyTimezone(db, pid);
+  const result = await computeCollections(db, pid, today);
+  const window = await getWindowState(db, pid, result.rows.filter((r) => r.dueToday > 0.005).length, today);
   res.json({
     date: result.date,
     baseCurrency: result.baseCurrency,
@@ -4916,10 +4952,10 @@ pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.op
   });
 });
 
-pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const result = computeCollections(db, pid);
+  const result = await computeCollections(db, pid);
   const roleCode = req.user!.roleCode;
   const canSeeMonitor = roleCode === 'HOTEL_MANAGER' || roleCode === 'SYSTEM_ADMIN' || roleCode === 'FRONT_DESK_MANAGER';
   res.json({
@@ -4938,13 +4974,13 @@ pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.
   });
 });
 
-pmsRouter.post('/collections/mark-shown', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), (req: AuthedRequest, res) => {
+pmsRouter.post('/collections/mark-shown', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
   const bookingIds = Array.isArray(b.bookingIds) ? b.bookingIds.map((n: unknown) => Number(n)).filter((n: number) => Number.isFinite(n)) : [];
-  const window = recordWindowShown(db, pid, bookingIds);
-  res.json({ ok: true, window, frequency: getCollectionReminderFrequency(db, pid) });
+  const window = await recordWindowShown(db, pid, bookingIds);
+  res.json({ ok: true, window, frequency: await getCollectionReminderFrequency(db, pid) });
 });
 
 // ===== GUEST CURRENCY EXCHANGE (الصرافة) — front desk =====
@@ -4957,20 +4993,20 @@ pmsRouter.post('/collections/mark-shown', requireAuth, requirePermission('frontd
 
 // GET /api/frontdesk/exchange/options — base currency, FD box, and
 // the foreign cash currencies that can be exchanged.
-pmsRouter.get('/frontdesk/exchange/options', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/exchange/options', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const fdBoxId = getBoxIdByDepartment(db, pid, 'FRONT_DESK');
+  const base = await getBaseCurrency(db, pid);
+  const fdBoxId = await getBoxIdByDepartment(db, pid, 'FRONT_DESK');
   const fdBox = fdBoxId
-    ? (db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
+    ? (await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
         | { name_ar: string }
         | undefined)
     : undefined;
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT id, currency, name_ar FROM cash_containers
-       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) != ? AND is_active = 1
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) != ? AND is_active = true
        ORDER BY currency ASC`
     )
     .all(pid, base) as Array<{ id: number; currency: string; name_ar: string }>;
@@ -4986,14 +5022,14 @@ pmsRouter.get('/frontdesk/exchange/options', requireAuth, requirePermission('fro
 // exchange and shows its exact effect without changing any data.
 // Problems are reported in `issues` (same codes as the transfer
 // preview); `canExecute` is false while any error issue exists.
-pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const direction = String(req.query.direction || 'FOREIGN_TO_BASE').toUpperCase();
   const foreignCurrency = String(req.query.foreignCurrency || '').toUpperCase();
   const foreignAmountRaw = Number(req.query.foreignAmount);
   const foreignAmount = Number.isFinite(foreignAmountRaw) ? roundMoney(foreignAmountRaw) : 0;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const issues: Array<{ code: string; message: string; maxAvailable?: number }> = [];
 
   if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
@@ -5008,10 +5044,10 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
 
   // Containers resolve nullable here (a quote must report problems,
   // not throw) — the POST path resolves them strictly instead.
-  const baseContainer = db
+  const baseContainer = await db
     .prepare(
       `SELECT * FROM cash_containers
-       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = 1 AND is_active = 1
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = true AND is_active = true
        ORDER BY id ASC LIMIT 1`
     )
     .get(pid, base) as { id: number; name_ar: string; currency: string } | undefined;
@@ -5019,23 +5055,23 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
     throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية مشتركة بالعملة الأساسية (${base})`, 404);
   }
   const foreignContainer = foreignCurrency
-    ? (db
+    ? (await db
         .prepare(
           `SELECT * FROM cash_containers
-           WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = 1
+           WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = true
            ORDER BY id ASC LIMIT 1`
         )
         .get(pid, foreignCurrency) as { id: number; name_ar: string; currency: string } | undefined)
     : undefined;
-  const fdBoxId = getBoxIdByDepartment(db, pid, 'FRONT_DESK');
+  const fdBoxId = await getBoxIdByDepartment(db, pid, 'FRONT_DESK');
   if (!fdBoxId) {
     throw new AccountingError('CASH_BOX_NOT_FOUND', 'لا توجد خزنة استقبال (FRONT_DESK) لتنفيذ الصرافة منها', 404);
   }
-  const fdBox = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
+  const fdBox = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, pid) as
     | { name_ar: string }
     | undefined;
 
-  const stored = foreignCurrency && foreignCurrency !== base ? getStoredRate(db, pid, foreignCurrency, base) : null;
+  const stored = foreignCurrency && foreignCurrency !== base ? await getStoredRate(db, pid, foreignCurrency, base) : null;
   if (foreignCurrency && foreignCurrency !== base && !stored) {
     issues.push({
       code: 'FX_RATE_UNKNOWN',
@@ -5060,7 +5096,7 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
 
   let sourcePortion: number | null = null;
   if (fromContainer) {
-    sourcePortion = getPortionBalance(db, pid, fromContainer.id, fdBoxId);
+    sourcePortion = await getPortionBalance(db, pid, fromContainer.id, fdBoxId);
     if (fromAmount !== null && sourcePortion < fromAmount) {
       issues.push({
         code: 'INSUFFICIENT_PORTION',
@@ -5102,8 +5138,8 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
 // the exchange PENDING + an approval request (nothing moves until
 // the manager approves in the Approvals Center). PHONE executes
 // immediately (the recorder attests the manager's phone approval).
-pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
-  runIdempotent(req, res, (db): { statusCode?: number; body: Record<string, unknown> } => {
+pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db): Promise<{ statusCode?: number; body: Record<string, unknown> }> => {
     const pid = req.user!.propertyId;
     const b = (req.body || {}) as Record<string, unknown>;
     const guestName = String(b.guestName || '').trim();
@@ -5114,7 +5150,7 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
     const approvalMethod = String(b.approvalMethod || '').toUpperCase();
     const approverName = String(b.approverName || '').trim();
     const notes = String(b.notes || '').trim() || null;
-    const base = getBaseCurrency(db, pid);
+    const base = await getBaseCurrency(db, pid);
 
     if (!guestName) throw new AccountingError('VALIDATION', 'اسم الضيف مطلوب', 400);
     if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
@@ -5137,13 +5173,13 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
     // Quote first: an unknown rate refuses 400 here, before any
     // container lookup (a currency with neither a rate nor a
     // container is a rate problem first).
-    const quote = computeExchangeQuote(db, pid, dir, foreignCurrency, foreignAmount);
-    const { baseContainer, foreignContainer, fdBoxId } = resolveExchangeContainers(db, pid, foreignCurrency);
+    const quote = await computeExchangeQuote(db, pid, dir, foreignCurrency, foreignAmount);
+    const { baseContainer, foreignContainer, fdBoxId } = await resolveExchangeContainers(db, pid, foreignCurrency);
 
     // Sufficiency dry-run against the FD portion (no auto-cover).
     const { from, to } = exchangeSides(dir, baseContainer, foreignContainer);
     const fromAmount = dir === 'FOREIGN_TO_BASE' ? quote.baseAmount : foreignAmount;
-    const sourcePortion = getPortionBalance(db, pid, from.id, fdBoxId);
+    const sourcePortion = await getPortionBalance(db, pid, from.id, fdBoxId);
     if (sourcePortion < fromAmount) {
       throw new AccountingError(
         'INSUFFICIENT_CASH',
@@ -5152,8 +5188,8 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
       );
     }
 
-    const exchangeNumber = nextExchangeNumber(db, pid);
-    const ins = db
+    const exchangeNumber = await nextExchangeNumber(db, pid);
+    const ins = await db
       .prepare(
         `INSERT INTO currency_exchanges (
           property_id, exchange_number, guest_name, guest_id, booking_id, stay_id, room_number,
@@ -5188,10 +5224,10 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
         req.user!.id
       );
     const exchangeId = Number(ins.lastInsertRowid);
-    let exchange = getExchangeOrThrow(db, pid, exchangeId);
+    let exchange = await getExchangeOrThrow(db, pid, exchangeId);
 
     if (approvalMethod === 'SYSTEM') {
-      const approval = createApprovalRequest(db, {
+      const approval = await createApprovalRequest(db, {
         propertyId: pid,
         operationType: 'CURRENCY_EXCHANGE',
         entityType: 'CURRENCY_EXCHANGE',
@@ -5209,8 +5245,8 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
         },
         requestedBy: req.user!.id
       });
-      db.prepare('UPDATE currency_exchanges SET approval_request_id = ? WHERE id = ?').run(approval.id, exchangeId);
-      exchange = getExchangeOrThrow(db, pid, exchangeId);
+      await db.prepare('UPDATE currency_exchanges SET approval_request_id = ? WHERE id = ?').run(approval.id, exchangeId);
+      exchange = await getExchangeOrThrow(db, pid, exchangeId);
       return {
         statusCode: 201,
         body: {
@@ -5229,15 +5265,15 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
     // PHONE: manager approved by phone — execute immediately. The
     // recorder (req.user) attests the approval; the manager's name
     // and the time are recorded in the audit log below.
-    const exec = executeExchangeTransfer(db, pid, exchange, req.user!);
-    db.prepare(
+    const exec = await executeExchangeTransfer(db, pid, exchange, req.user!);
+    await db.prepare(
       `UPDATE currency_exchanges
        SET status = 'APPROVED', approval_method = 'PHONE', approver_name = ?,
            journal_entry_id = ?, approved_by = ?,
-           approved_at = datetime('now'), executed_at = datetime('now'), voucher_number = ?
+           approved_at = ?, executed_at = ?, voucher_number = ?
        WHERE id = ?`
-    ).run(approverName, exec.journalEntryId, req.user!.id, exchangeNumber, exchangeId);
-    writeArabicAuditLog(db, {
+    ).run(approverName, exec.journalEntryId, req.user!.id, nowSql(), nowSql(), exchangeNumber, exchangeId);
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
       username: req.user!.username,
@@ -5259,7 +5295,7 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
         fxRate: quote.fxRate
       }
     });
-    exchange = getExchangeOrThrow(db, pid, exchangeId);
+    exchange = await getExchangeOrThrow(db, pid, exchangeId);
     return {
       statusCode: 201,
       body: {
@@ -5280,9 +5316,9 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
 // approver names, for the receipt modal. Serialized camelCase (see
 // serializeExchange) — the raw snake_case row would render every
 // field undefined in the modal.
-pmsRouter.get('/frontdesk/exchange/:id', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/exchange/:id', requireAuth, requirePermission('frontdesk.operate', 'cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const row = db
+  const row = await db
     .prepare(
       `SELECT ce.*, u1.full_name AS requesterName, u2.full_name AS approverUserName,
               ar.request_number AS approvalRequestNumber, je.entry_number AS journalNumber,
@@ -5316,9 +5352,9 @@ pmsRouter.get('/frontdesk/exchange/:id', requireAuth, requirePermission('frontde
   });
 });
 
-pmsRouter.get('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+pmsRouter.get('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT sh.*, u1.full_name AS outgoing_name, u2.full_name AS incoming_name, cb.name_ar AS cash_box_name_ar
        FROM shift_handovers sh
@@ -5331,18 +5367,18 @@ pmsRouter.get('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.
   res.json({ handovers: rows });
 });
 
-pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), (req: AuthedRequest, res) => {
+pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { shiftName, cashBoxId, countedCash, openIssues, notes } = req.body || {};
   const cb = cashBoxId
-    ? (db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as { current_balance: number } | undefined)
+    ? (await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as { current_balance: number } | undefined)
     : undefined;
   const expected = cb ? cb.current_balance : 0;
   const counted = Number(countedCash || 0);
   const variance = Math.round((counted - expected) * 100) / 100;
 
-  const r = db
+  const r = await db
     .prepare(
       `INSERT INTO shift_handovers (property_id, outgoing_user_id, shift_name, shift_date, cash_box_id, expected_cash, counted_cash, variance, open_issues, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -5353,8 +5389,8 @@ pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk
   // Shift handover submitted: the manager must receive it (one row per
   // handover). A non-zero variance is also a cash shortage (error).
   // Amounts are in the hotel base currency — the cash box balance is.
-  const baseCurrency = getBaseCurrency(db, pid);
-  emitNotification(db, {
+  const baseCurrency = await getBaseCurrency(db, pid);
+  await emitNotification(db, {
     propertyId: pid,
     type: 'SHIFT_HANDOVER_SUBMITTED',
     audience: { roleCode: 'HOTEL_MANAGER' },
@@ -5369,7 +5405,7 @@ pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk
     dedupKey: `SHIFT_HANDOVER:${handoverId}`
   });
   if (variance !== 0) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId: pid,
       type: 'CASH_SHORTAGE',
       severity: 'error',

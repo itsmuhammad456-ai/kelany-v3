@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
 import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { getDb as getAsyncDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { getMonthFigures } from '../server/services/monthComparisonAssistantService.ts';
 import { prevMonth } from '../server/services/deeperMoneyAssistantService.ts';
@@ -627,10 +628,10 @@ test('cross-check: month figures equal getMonthlyPnL and getReportsData', async 
     const api = makeApi(baseUrl);
     const ids = seedIds();
     plantNovOct(ids);
-    const db = getDb();
+    const db = getAsyncDb();
     const pid = ids.pid;
-    // Money: getMonthlyPnL aggregates the same journals by strftime.
-    const pnl = getMonthlyPnL(db, pid, 2);
+    // Money: getMonthlyPnL aggregates the same journals by month.
+    const pnl = await getMonthlyPnL(db, pid, 2);
     const novPnl = pnl.months.find((m) => m.month === '2026-11')!;
     const octPnl = pnl.months.find((m) => m.month === '2026-10');
     assert.equal(novPnl.revenue, 6000);
@@ -639,21 +640,21 @@ test('cross-check: month figures equal getMonthlyPnL and getReportsData', async 
     // October is outside the last-2-months window (Nov+Dec) — the
     // service still reads it directly via getFinancialStatements.
     assert.equal(octPnl, undefined);
-    const figsNov = getMonthFigures(db, pid, '2026-11');
+    const figsNov = await getMonthFigures(db, pid, '2026-11');
     assert.equal(figsNov.revenue, novPnl.revenue);
     assert.equal(figsNov.expense, novPnl.expense);
     assert.equal(figsNov.netIncome, novPnl.netIncome);
-    const figsOct = getMonthFigures(db, pid, '2026-10');
+    const figsOct = await getMonthFigures(db, pid, '2026-10');
     assert.equal(figsOct.revenue, 4000);
     assert.equal(figsOct.expense, 800);
     assert.equal(figsOct.netIncome, 3200);
     // Occupancy: getReportsData uses the same overlap SQL.
-    const reportsNov = getReportsData(db, pid, { preset: 'custom', startDate: '2026-11-01', endDate: '2026-11-30', days: 30 });
+    const reportsNov = await getReportsData(db, pid, { preset: 'custom', startDate: '2026-11-01', endDate: '2026-11-30', days: 30 });
     assert.equal(reportsNov.hotelKpis.roomNights, 7);
     assert.equal(reportsNov.hotelKpis.occupancyPct, 1.56);
     assert.equal(figsNov.roomNights, reportsNov.hotelKpis.roomNights);
     assert.equal(figsNov.occupancyPct, reportsNov.hotelKpis.occupancyPct);
-    const reportsOct = getReportsData(db, pid, { preset: 'custom', startDate: '2026-10-01', endDate: '2026-10-31', days: 31 });
+    const reportsOct = await getReportsData(db, pid, { preset: 'custom', startDate: '2026-10-01', endDate: '2026-10-31', days: 31 });
     assert.equal(reportsOct.hotelKpis.roomNights, 2);
     assert.equal(reportsOct.hotelKpis.occupancyPct, 0.43);
     assert.equal(figsOct.roomNights, reportsOct.hotelKpis.roomNights);

@@ -43,7 +43,7 @@
  * - Margin = (sale_price − cost) / sale_price × 100, rounded with
  *   roundMoney; 0 when the sale price is 0 or less. Profit =
  *   sale_price − cost, in money.
- * - Rankings cover ALL active menu items (is_active = 1), all
+ * - Rankings cover ALL active menu items (is_active), all
  *   three types together — a NON_STOCK dish can be the most
  *   expensive dish, and a STOCK dish can be the cheapest.
  *
@@ -106,7 +106,7 @@
  *   hold it and are refused with no figures.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { roundMoney } from '../utils/crypto.ts';
@@ -322,8 +322,8 @@ function looseWords(s: string): string {
 // ---------------------------------------------------------------- live cost
 
 /** Recipe cost = sum over ingredients (quantity × inventory avg cost) —\n * the same formula as recipeCostForItem in operationsRoutes.ts. */
-function recipeCostForItem(db: DatabaseSync, menuItemId: number): number {
-  const ings = db
+async function recipeCostForItem(db: Db, menuItemId: number): Promise<number> {
+  const ings = await db
     .prepare(
       `SELECT ri.quantity, ii.avg_cost FROM recipe_ingredients ri
        JOIN inventory_items ii ON ii.id = ri.inventory_item_id
@@ -333,8 +333,8 @@ function recipeCostForItem(db: DatabaseSync, menuItemId: number): number {
   return roundMoney(ings.reduce((s, i) => s + Number(i.quantity || 0) * Number(i.avg_cost || 0), 0));
 }
 
-function loadDishIngredients(db: DatabaseSync, menuItemId: number): IngredientRow[] {
-  return db
+async function loadDishIngredients(db: Db, menuItemId: number): Promise<IngredientRow[]> {
+  return await db
     .prepare(
       `SELECT ri.inventory_item_id, ri.quantity, ii.name_ar, ii.sku, ii.uom, ii.avg_cost
        FROM recipe_ingredients ri JOIN inventory_items ii ON ii.id = ri.inventory_item_id
@@ -350,7 +350,7 @@ function loadDishIngredients(db: DatabaseSync, menuItemId: number): IngredientRo
  * (RECIPE), the single linked-item line (STOCK), or none
  * (NON_STOCK).
  */
-function dishDetail(db: DatabaseSync, propertyId: number, row: MenuItemRow): DishRow {
+async function dishDetail(db: Db, propertyId: number, row: MenuItemRow): Promise<DishRow> {
   const salePrice = num(row.sale_price);
   const storedCost = num(row.cost_price);
   const type = (row.item_type === 'RECIPE' || row.item_type === 'STOCK' ? row.item_type : 'NON_STOCK') as DishRow['itemType'];
@@ -358,7 +358,7 @@ function dishDetail(db: DatabaseSync, propertyId: number, row: MenuItemRow): Dis
   let liveLineTotal: number | null = null;
   let cost = storedCost;
   if (type === 'RECIPE') {
-    const ings = loadDishIngredients(db, row.id);
+    const ings = await loadDishIngredients(db, row.id);
     for (const g of ings) {
       lines.push({
         ingredientName: g.name_ar,
@@ -369,9 +369,9 @@ function dishDetail(db: DatabaseSync, propertyId: number, row: MenuItemRow): Dis
         lineCost: roundMoney(num(g.quantity) * num(g.avg_cost)),
       });
     }
-    cost = recipeCostForItem(db, row.id);
+    cost = await recipeCostForItem(db, row.id);
   } else if (type === 'STOCK' && row.inventory_item_id) {
-    const linked = db
+    const linked = await db
       .prepare(`SELECT name_ar, sku, uom, avg_cost FROM inventory_items WHERE id = ? AND property_id = ?`)
       .get(row.inventory_item_id, propertyId) as
       | { name_ar: string; sku: string; uom: string; avg_cost: number }
@@ -408,28 +408,28 @@ function dishDetail(db: DatabaseSync, propertyId: number, row: MenuItemRow): Dis
   };
 }
 
-function loadAllDishes(db: DatabaseSync, propertyId: number): DishRow[] {
-  const rows = db
+async function loadAllDishes(db: Db, propertyId: number): Promise<DishRow[]> {
+  const rows = await db
     .prepare(
       `SELECT mi.*, mc.name_ar AS category_name_ar
        FROM menu_items mi LEFT JOIN menu_categories mc ON mc.id = mi.category_id
-       WHERE mi.property_id = ? AND mi.is_active = 1 ORDER BY mi.id`
+       WHERE mi.property_id = ? AND mi.is_active ORDER BY mi.id`
     )
     .all(propertyId) as unknown as MenuItemRow[];
-  return rows.map((r) => dishDetail(db, propertyId, r));
+  return await Promise.all(rows.map((r) => dishDetail(db, propertyId, r)));
 }
 
 // ---------------------------------------------------------------- resolving
 
 /** Match a free-text query against dish names (ar/en) or code. */
-function resolveDish(
-  db: DatabaseSync,
+async function resolveDish(
+  db: Db,
   pid: number,
   query: string
-): { dish: DishRow } | { ambiguous: string[] } | { notFound: true } {
+): Promise<{ dish: DishRow } | { ambiguous: string[] } | { notFound: true }> {
   const q = normAr(query);
   if (!q) return { notFound: true };
-  const dishes = loadAllDishes(db, pid);
+  const dishes = await loadAllDishes(db, pid);
   const looseQ = looseWords(q);
   for (const d of dishes) {
     const code = normAr(d.code);
@@ -461,17 +461,17 @@ interface InventoryItemRow {
 }
 
 /** Match a free-text query against inventory item names (ar/en) or SKU. */
-function resolveIngredient(
-  db: DatabaseSync,
+async function resolveIngredient(
+  db: Db,
   pid: number,
   query: string
-): { item: InventoryItemRow } | { ambiguous: string[] } | { notFound: true } {
+): Promise<{ item: InventoryItemRow } | { ambiguous: string[] } | { notFound: true }> {
   const q = normAr(query);
   if (!q) return { notFound: true };
-  const items = db
+  const items = await db
     .prepare(
       `SELECT id, sku, name_ar, name_en, uom, avg_cost FROM inventory_items
-       WHERE property_id = ? AND is_active = 1`
+       WHERE property_id = ? AND is_active`
     )
     .all(pid) as unknown as InventoryItemRow[];
   const looseQ = looseWords(q);
@@ -502,12 +502,12 @@ function resolveIngredient(
 }
 
 /** Longest inventory-item name appearing in the question (what-if). */
-function findNamedIngredient(db: DatabaseSync, pid: number, question: string): InventoryItemRow | null {
+async function findNamedIngredient(db: Db, pid: number, question: string): Promise<InventoryItemRow | null> {
   const q = normAr(question);
-  const items = db
+  const items = await db
     .prepare(
       `SELECT id, sku, name_ar, name_en, uom, avg_cost FROM inventory_items
-       WHERE property_id = ? AND is_active = 1`
+       WHERE property_id = ? AND is_active`
     )
     .all(pid) as unknown as InventoryItemRow[];
   let best: { item: InventoryItemRow; len: number } | null = null;
@@ -523,9 +523,9 @@ function findNamedIngredient(db: DatabaseSync, pid: number, question: string): I
 }
 
 /** Longest menu-item name appearing in the question (what-if's dish). */
-function findNamedDish(db: DatabaseSync, pid: number, question: string): DishRow | null {
+async function findNamedDish(db: Db, pid: number, question: string): Promise<DishRow | null> {
   const q = normAr(question);
-  const dishes = loadAllDishes(db, pid);
+  const dishes = await loadAllDishes(db, pid);
   let best: { dish: DishRow; len: number } | null = null;
   for (const d of dishes) {
     for (const cand of [d.dishName, d.code]) {
@@ -709,18 +709,18 @@ function dishHeadline(d: DishRow, base: string, canSeeProfit: boolean): string {
   return `${d.dishName}: سعر البيع ${fmtMoney(d.salePrice, base)}، التكلفة ${fmtMoney(d.cost, base)}، ${marginText(d, base)}.`;
 }
 
-export function getDishCostAnswer(
-  db: DatabaseSync,
+export async function getDishCostAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean,
   opts: { dishQuery?: string }
-): DishAnswer {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<DishAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
   const rich = emptyRich('cost', base, canSeeProfit);
   const query = (opts.dishQuery || '').trim();
   if (!query) {
-    const dishes = loadAllDishes(db, propertyId);
+    const dishes = await loadAllDishes(db, propertyId);
     rich.notFound = 'أنهي طبق؟';
     if (dishes.length === 0) {
       return {
@@ -738,7 +738,7 @@ export function getDishCostAnswer(
       notFound: rich.notFound,
     };
   }
-  const resolved = resolveDish(db, propertyId, query);
+  const resolved = await resolveDish(db, propertyId, query);
   if ('notFound' in resolved) {
     rich.notFound = `مفيش طبق بالاسم «${query}»`;
     return {
@@ -789,15 +789,15 @@ export function getDishCostAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor() };
 }
 
-function rankingAnswer(
-  db: DatabaseSync,
+async function rankingAnswer(
+  db: Db,
   propertyId: number,
   canSeeProfit: boolean,
   section: DishSection,
   sorted: DishRow[],
   title: string
-): DishAnswer {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<DishAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
   const rich = emptyRich(section, base, canSeeProfit);
   if (sorted.length === 0) {
     rich.notFound = 'مفيش أطباق';
@@ -825,38 +825,38 @@ function rankingAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor() };
 }
 
-export function getDishMostExpensiveAnswer(
-  db: DatabaseSync,
+export async function getDishMostExpensiveAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean
-): DishAnswer {
-  const dishes = loadAllDishes(db, propertyId).sort((a, b) => b.cost - a.cost || a.dishName.localeCompare(b.dishName, 'ar'));
-  return rankingAnswer(db, propertyId, canSeeProfit, 'most_expensive', dishes, 'أغلى الأطباق من ناحية التكلفة');
+): Promise<DishAnswer> {
+  const dishes = (await loadAllDishes(db, propertyId)).sort((a, b) => b.cost - a.cost || a.dishName.localeCompare(b.dishName, 'ar'));
+  return await rankingAnswer(db, propertyId, canSeeProfit, 'most_expensive', dishes, 'أغلى الأطباق من ناحية التكلفة');
 }
 
-export function getDishCheapestAnswer(
-  db: DatabaseSync,
+export async function getDishCheapestAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean
-): DishAnswer {
-  const dishes = loadAllDishes(db, propertyId).sort((a, b) => a.cost - b.cost || a.dishName.localeCompare(b.dishName, 'ar'));
-  return rankingAnswer(db, propertyId, canSeeProfit, 'cheapest', dishes, 'أرخص الأطباق من ناحية التكلفة');
+): Promise<DishAnswer> {
+  const dishes = (await loadAllDishes(db, propertyId)).sort((a, b) => a.cost - b.cost || a.dishName.localeCompare(b.dishName, 'ar'));
+  return await rankingAnswer(db, propertyId, canSeeProfit, 'cheapest', dishes, 'أرخص الأطباق من ناحية التكلفة');
 }
 
-export function getDishMarginAnswer(
-  db: DatabaseSync,
+export async function getDishMarginAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean,
   opts: { dishQuery?: string; marginDir?: 'highest' | 'lowest' }
-): DishAnswer {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<DishAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
   const query = (opts.dishQuery || '').trim();
   if (query) {
     const rich = emptyRich('margin', base, canSeeProfit);
-    const resolved = resolveDish(db, propertyId, query);
+    const resolved = await resolveDish(db, propertyId, query);
     if ('notFound' in resolved) {
       rich.notFound = `مفيش طبق بالاسم «${query}»`;
       return {
@@ -891,10 +891,10 @@ export function getDishMarginAnswer(
     };
   }
   const dir = opts.marginDir || 'highest';
-  const dishes = loadAllDishes(db, propertyId).sort((a, b) =>
+  const dishes = (await loadAllDishes(db, propertyId)).sort((a, b) =>
     dir === 'highest' ? b.margin - a.margin || b.cost - a.cost : a.margin - b.margin || a.cost - b.cost
   );
-  return rankingAnswer(
+  return await rankingAnswer(
     db,
     propertyId,
     canSeeProfit,
@@ -904,14 +904,14 @@ export function getDishMarginAnswer(
   );
 }
 
-export function getDishUsesIngredientAnswer(
-  db: DatabaseSync,
+export async function getDishUsesIngredientAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean,
   opts: { ingredientQuery?: string }
-): DishAnswer {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<DishAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
   const rich = emptyRich('uses_ingredient', base, canSeeProfit);
   const query = (opts.ingredientQuery || '').trim();
   if (!query) {
@@ -923,7 +923,7 @@ export function getDishUsesIngredientAnswer(
       notFound: rich.notFound,
     };
   }
-  const resolved = resolveIngredient(db, propertyId, query);
+  const resolved = await resolveIngredient(db, propertyId, query);
   if ('notFound' in resolved) {
     rich.notFound = `مفيش خامة بالاسم «${query}»`;
     return {
@@ -947,7 +947,7 @@ export function getDishUsesIngredientAnswer(
   rich.ingredientSku = item.sku;
   rich.ingredientUom = item.uom;
   rich.ingredientOldPrice = num(item.avg_cost);
-  const dishes = loadAllDishes(db, propertyId);
+  const dishes = await loadAllDishes(db, propertyId);
   const used: DishCostingRich['dishes'] = [];
   for (const d of dishes) {
     for (const l of d.lines) {
@@ -991,17 +991,17 @@ export function getDishUsesIngredientAnswer(
   return { answer: lines.join('\n'), rich, sources: sourcesFor() };
 }
 
-export function getDishWhatIfAnswer(
-  db: DatabaseSync,
+export async function getDishWhatIfAnswer(
+  db: Db,
   propertyId: number,
   _user: AuthUser,
   canSeeProfit: boolean,
   rawQuestion: string,
   opts: { newPrice?: number; percentChange?: number }
-): DishAnswer {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<DishAnswer> {
+  const base = await getBaseCurrency(db, propertyId);
   const rich = emptyRich('whatif', base, canSeeProfit);
-  const item = findNamedIngredient(db, propertyId, rawQuestion);
+  const item = await findNamedIngredient(db, propertyId, rawQuestion);
   if (!item) {
     rich.notFound = 'أنهي خامة؟';
     return {
@@ -1041,7 +1041,7 @@ export function getDishWhatIfAnswer(
     };
   }
   // Dishes using this ingredient (RECIPE lines + STOCK linked item).
-  const dishes = loadAllDishes(db, propertyId);
+  const dishes = await loadAllDishes(db, propertyId);
   const affected: DishWhatIfRow[] = [];
   for (const d of dishes) {
     for (const l of d.lines) {
@@ -1077,7 +1077,7 @@ export function getDishWhatIfAnswer(
     };
   }
   // One dish named in the question → detail it; otherwise all affected.
-  const named = findNamedDish(db, propertyId, rawQuestion);
+  const named = await findNamedDish(db, propertyId, rawQuestion);
   const rows = named ? affected.filter((r) => r.dishId === named.dishId) : affected.slice(0, 5);
   rich.whatifRows = rows;
   const pricePart =

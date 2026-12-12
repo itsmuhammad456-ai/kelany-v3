@@ -63,7 +63,7 @@
  * lookup — detectBirthdayIntent returns null and 0c0 owns it.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import {
@@ -71,6 +71,7 @@ import {
   weekdayOfISO
 } from './availabilityAssistantService.ts';
 import { addDaysISO } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -372,8 +373,8 @@ function whenLabelFor(daysUntil: number): string {
   return `منذ ${-daysUntil} ${-daysUntil === 1 ? 'يوم' : 'أيام'}`;
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`أعياد ميلاد الضيوف • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`أعياد ميلاد الضيوف • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 function baseRich(section: BirthdaySection): BirthdayRich {
@@ -436,13 +437,13 @@ const STAY_GUEST_SELECT = `
 /** Stays overlapping [startISO, endISO] whose guest has a DOB
  * on file. The DOB itself is filtered in JS (month-day window,
  * year-boundary safe) — SQL only narrows to guests with a DOB. */
-function stayRowsInWindow(
-  db: DatabaseSync,
+async function stayRowsInWindow(
+  db: Db,
   propertyId: number,
   startISO: string,
   endISO: string
-): StayGuestRow[] {
-  return db.prepare(
+): Promise<StayGuestRow[]> {
+  return await db.prepare(
     `${STAY_GUEST_SELECT}
      WHERE s.property_id = ? AND s.status IN ('CONFIRMED', 'CHECKED_IN')
        AND g.date_of_birth IS NOT NULL AND g.date_of_birth != ''
@@ -455,14 +456,14 @@ function stayRowsInWindow(
  * inside [startISO, endISO], or nothing when his birthday
  * falls outside the window. A guest with two stays in the
  * window appears once (earliest stay wins). */
-function buildBirthdayList(
-  db: DatabaseSync,
+async function buildBirthdayList(
+  db: Db,
   propertyId: number,
   startISO: string,
   endISO: string,
   today: string
-): BirthdayRow[] {
-  const rows = stayRowsInWindow(db, propertyId, startISO, endISO);
+): Promise<BirthdayRow[]> {
+  const rows = await stayRowsInWindow(db, propertyId, startISO, endISO);
   const byGuest = new Map<number, StayGuestRow>();
   for (const r of rows) {
     if (!byGuest.has(Number(r.guest_id))) byGuest.set(Number(r.guest_id), r);
@@ -496,8 +497,8 @@ function buildBirthdayList(
   return out;
 }
 
-function listAllGuests(db: DatabaseSync, propertyId: number): Array<{ id: number; full_name: string; full_name_ar: string }> {
-  return db.prepare(
+async function listAllGuests(db: Db, propertyId: number): Promise<Array<{ id: number; full_name: string; full_name_ar: string }>> {
+  return await db.prepare(
     `SELECT id, full_name, full_name_ar FROM guests
      WHERE property_id = ? AND merged_into_guest_id IS NULL ORDER BY id ASC`
   ).all(propertyId) as unknown as Array<{ id: number; full_name: string; full_name_ar: string }>;
@@ -533,8 +534,8 @@ function resolveGuest(
   return { candidates: [], notFound: query };
 }
 
-function guestRow(db: DatabaseSync, propertyId: number, guestId: number): { id: number; full_name_ar: string; full_name: string; date_of_birth: string } | null {
-  return (db.prepare(
+async function guestRow(db: Db, propertyId: number, guestId: number): Promise<{ id: number; full_name_ar: string; full_name: string; date_of_birth: string } | null> {
+  return (await db.prepare(
     `SELECT id, full_name_ar, full_name, date_of_birth FROM guests
      WHERE property_id = ? AND id = ?`
   ).get(propertyId, guestId) as
@@ -545,8 +546,8 @@ function guestRow(db: DatabaseSync, propertyId: number, guestId: number): { id: 
 /** The guest's current or next stay (CONFIRMED future first,
  * then CHECKED_IN current) — the same ordering as the prep
  * track, so «الضيف في غرفة 101» names the stay the user means. */
-function stayForGuest(db: DatabaseSync, propertyId: number, guestId: number, today: string): StayGuestRow | null {
-  const rows = db.prepare(
+async function stayForGuest(db: Db, propertyId: number, guestId: number, today: string): Promise<StayGuestRow | null> {
+  const rows = await db.prepare(
     `${STAY_GUEST_SELECT}
      WHERE s.property_id = ? AND bk.primary_guest_id = ?
        AND s.status IN ('CONFIRMED', 'CHECKED_IN')
@@ -558,8 +559,8 @@ function stayForGuest(db: DatabaseSync, propertyId: number, guestId: number, tod
   return rows[0] || null;
 }
 
-function stayForRoom(db: DatabaseSync, propertyId: number, roomNumber: string, today: string): StayGuestRow | null {
-  const rows = db.prepare(
+async function stayForRoom(db: Db, propertyId: number, roomNumber: string, today: string): Promise<StayGuestRow | null> {
+  const rows = await db.prepare(
     `${STAY_GUEST_SELECT}
      WHERE s.property_id = ? AND r.room_number = ?
        AND s.status IN ('CONFIRMED', 'CHECKED_IN')
@@ -571,8 +572,8 @@ function stayForRoom(db: DatabaseSync, propertyId: number, roomNumber: string, t
   return rows[0] || null;
 }
 
-function stayForBooking(db: DatabaseSync, propertyId: number, bookingNumber: string, today: string): StayGuestRow | null {
-  const rows = db.prepare(
+async function stayForBooking(db: Db, propertyId: number, bookingNumber: string, today: string): Promise<StayGuestRow | null> {
+  const rows = await db.prepare(
     `${STAY_GUEST_SELECT}
      WHERE s.property_id = ? AND UPPER(bk.booking_number) = ?
        AND s.status IN ('CONFIRMED', 'CHECKED_IN')
@@ -601,15 +602,15 @@ function rowLine(r: BirthdayRow): string {
 /* 1. «مين عيد ميلاده النهاردة؟» / «…امبارح؟» — one day's list    */
 /* ------------------------------------------------------------------ */
 
-function getBirthdaysDayAnswer(
-  db: DatabaseSync,
+async function getBirthdaysDayAnswer(
+  db: Db,
   user: AuthUser,
   dateISO: string,
   label: 'today' | 'yesterday'
-): BirthdayAnswer {
+): Promise<BirthdayAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich(label);
   const dateLabel = dayMonthLabel(dateISO);
   common.date = today;
@@ -617,7 +618,7 @@ function getBirthdaysDayAnswer(
   const notes = [READONLY_NOTE, PRIVACY_NOTE, SCOPE_NOTE];
   common.notes = notes;
 
-  const rows = buildBirthdayList(db, pid, dateISO, dateISO, today);
+  const rows = await buildBirthdayList(db, pid, dateISO, dateISO, today);
   common.birthdays = rows;
   common.total = rows.length;
   common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
@@ -639,24 +640,24 @@ function getBirthdaysDayAnswer(
   return { answer: lines.join('\n'), sources, refused: false, rich: common };
 }
 
-export function getBirthdaysTodayAnswer(db: DatabaseSync, user: AuthUser): BirthdayAnswer {
-  const today = todayInPropertyTimezone(db, user.propertyId);
-  return getBirthdaysDayAnswer(db, user, today, 'today');
+export async function getBirthdaysTodayAnswer(db: Db, user: AuthUser): Promise<BirthdayAnswer> {
+  const today = await todayInPropertyTimezone(db, user.propertyId);
+  return await getBirthdaysDayAnswer(db, user, today, 'today');
 }
 
-export function getBirthdaysYesterdayAnswer(db: DatabaseSync, user: AuthUser): BirthdayAnswer {
-  const today = todayInPropertyTimezone(db, user.propertyId);
-  return getBirthdaysDayAnswer(db, user, addDaysISO(today, -1), 'yesterday');
+export async function getBirthdaysYesterdayAnswer(db: Db, user: AuthUser): Promise<BirthdayAnswer> {
+  const today = await todayInPropertyTimezone(db, user.propertyId);
+  return await getBirthdaysDayAnswer(db, user, addDaysISO(today, -1), 'yesterday');
 }
 
 /* ------------------------------------------------------------------ */
 /* 2. «مين عيد ميلاده الأسبوع ده؟» — the week's birthdays          */
 /* ------------------------------------------------------------------ */
 
-export function getBirthdaysWeekAnswer(db: DatabaseSync, user: AuthUser, nextWeek = false): BirthdayAnswer {
+export async function getBirthdaysWeekAnswer(db: Db, user: AuthUser, nextWeek = false): Promise<BirthdayAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('week');
   const startISO = nextWeek ? addDaysISO(today, 7) : today;
   const endISO = nextWeek ? addDaysISO(today, 13) : addDaysISO(today, 6);
@@ -667,7 +668,7 @@ export function getBirthdaysWeekAnswer(db: DatabaseSync, user: AuthUser, nextWee
   const notes = [READONLY_NOTE, PRIVACY_NOTE, SCOPE_NOTE];
   common.notes = notes;
 
-  const rows = buildBirthdayList(db, pid, startISO, endISO, today);
+  const rows = await buildBirthdayList(db, pid, startISO, endISO, today);
   common.birthdays = rows;
   common.total = rows.length;
   common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
@@ -705,14 +706,14 @@ export function getBirthdaysWeekAnswer(db: DatabaseSync, user: AuthUser, nextWee
 /* 3. «الضيف في غرفة 101 عيد ميلاده امتى؟» — one guest            */
 /* ------------------------------------------------------------------ */
 
-export function getBirthdayGuestAnswer(
-  db: DatabaseSync,
+export async function getBirthdayGuestAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): BirthdayAnswer {
+): Promise<BirthdayAnswer> {
   const pid = user.propertyId;
-  const today = todayInPropertyTimezone(db, pid);
-  const sources = sourcesFor(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const sources = await sourcesFor(db, pid);
   const common = baseRich('guest');
   const notes = [READONLY_NOTE, PRIVACY_NOTE, SCOPE_NOTE];
   common.notes = notes;
@@ -722,7 +723,7 @@ export function getBirthdayGuestAnswer(
   // --- No target: ask which guest, with today's birthdays as
   //     candidates (the prep track's no-name pattern). ---
   if (!opts.query && !opts.roomNumber && !opts.bookingNumber) {
-    const rows = buildBirthdayList(db, pid, today, today, today);
+    const rows = await buildBirthdayList(db, pid, today, today, today);
     common.birthdays = rows;
     common.total = rows.length;
     common.knownGuests = rows.map((r) => ({ id: r.guestId, name: r.guestName }));
@@ -736,14 +737,14 @@ export function getBirthdayGuestAnswer(
     return { answer: lines.join('\n'), sources, refused: false, rich: { ...common, notFound: 'no-name' } };
   }
 
-  const allGuests = listAllGuests(db, pid);
+  const allGuests = await listAllGuests(db, pid);
   let guestId: number | null = null;
   let guestName = '';
 
   // --- Room lookup: the guest in that room. ---
   if (opts.roomNumber) {
     const room = String(opts.roomNumber);
-    const roomExists = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
+    const roomExists = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, room) !== undefined;
     if (!roomExists) {
       return {
         answer: `مفيش غرفة برقم ${room} في الفندق — اتأكد من الرقم.`,
@@ -752,7 +753,7 @@ export function getBirthdayGuestAnswer(
         rich: { ...common, notFound: room }
       };
     }
-    const stay = stayForRoom(db, pid, room, today);
+    const stay = await stayForRoom(db, pid, room, today);
     if (!stay) {
       return {
         answer: `الغرفة ${room} مفيش فيها وصول قادم ولا نزيل حالي — فمفيش ضيف أسأل عن عيد ميلاده لها.`,
@@ -768,7 +769,7 @@ export function getBirthdayGuestAnswer(
   // --- Booking lookup. ---
   if (guestId === null && opts.bookingNumber) {
     const bk = opts.bookingNumber.toUpperCase();
-    const booking = db.prepare(
+    const booking = await db.prepare(
       'SELECT id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?'
     ).get(pid, bk) as { id: number } | undefined;
     if (!booking) {
@@ -779,7 +780,7 @@ export function getBirthdayGuestAnswer(
         rich: { ...common, notFound: bk }
       };
     }
-    const stay = stayForBooking(db, pid, bk, today);
+    const stay = await stayForBooking(db, pid, bk, today);
     if (!stay) {
       return {
         answer: `الحجز ${bk} موجود بس مفيش فيه إقامة قادمة ولا مقيم حالي — راجع الحجز من صفحة الحجوزات.`,
@@ -816,8 +817,8 @@ export function getBirthdayGuestAnswer(
   }
 
   // guestId is set here (every branch above either returns or sets it).
-  const guest = guestRow(db, pid, guestId!);
-  const stay = stayForGuest(db, pid, guestId!, today);
+  const guest = await guestRow(db, pid, guestId!);
+  const stay = await stayForGuest(db, pid, guestId!, today);
   const name = guestName || String(guest?.full_name_ar || '');
   const dob = String(guest?.date_of_birth || '');
   const monthDay = monthDayOf(dob);

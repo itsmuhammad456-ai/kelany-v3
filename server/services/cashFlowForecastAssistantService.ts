@@ -68,7 +68,7 @@
  * only. The answer always shows the resolved date range explicitly.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
@@ -323,7 +323,7 @@ interface ForecastStayRow {
   check_out_date: string;
   total_room_amount: number;
   status: string;
-  pay_later: number;
+  pay_later: number | boolean;
   pay_later_note: string;
   full_name: string;
   full_name_ar: string;
@@ -381,20 +381,20 @@ function payrollStatusAr(status: string): string {
  * below render it. `todayOverride` exists for tests (planted scenarios
  * are computed against a fixed hotel date).
  */
-export function computeCashFlowForecast(
-  db: DatabaseSync,
+export async function computeCashFlowForecast(
+  db: Db,
   pid: number,
   days: number,
   startOffset: number,
   todayOverride?: string
-): CashFlowForecastData {
-  const today = todayOverride || todayInPropertyTimezone(db, pid);
-  const base = getBaseCurrency(db, pid);
+): Promise<CashFlowForecastData> {
+  const today = todayOverride || (await todayInPropertyTimezone(db, pid));
+  const base = await getBaseCurrency(db, pid);
   const startDate = addDaysISO(today, startOffset);
   const endDate = addDaysISO(today, startOffset + days - 1);
 
   // --- opening position: the cash page's own grand total --------------
-  const boxes = enrichCashBoxes(db, pid);
+  const boxes = await enrichCashBoxes(db, pid);
   const totals = computeCashTotals(boxes, base);
   const openingBalance = roundMoney(Number(totals.grand_total || 0));
   const fxUnconvertedBoxNames = boxes
@@ -406,7 +406,7 @@ export function computeCashFlowForecast(
   // not channel-collected), but INCLUDING FULL bookings and CONFIRMED
   // stays before arrival — the monitor only shows today, the forecast
   // shows every day of the window.
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id, s.booking_id, s.check_in_date, s.check_out_date, s.total_room_amount, s.status,
               r.room_number, b.booking_number, b.currency, b.payment_schedule, b.pay_later, b.pay_later_note,
@@ -429,10 +429,10 @@ export function computeCashFlowForecast(
     byBooking.set(s.booking_id, list);
   }
   const finCache = new Map<number, { netCollected: number; guestDue: number; pendingApprovalAmount: number }>();
-  const finFor = (bookingId: number) => {
+  const finFor = async (bookingId: number) => {
     const hit = finCache.get(bookingId);
     if (hit) return hit;
-    const fin = getBookingFinancialSummary(db, bookingId);
+    const fin = await getBookingFinancialSummary(db, bookingId);
     const v = {
       netCollected: fin.netCollected,
       guestDue: fin.guestDue,
@@ -445,12 +445,12 @@ export function computeCashFlowForecast(
   const expected: ExpectedIn[] = [];
   const payLaterItems: Array<{ amount: number; currency: string }> = [];
   for (const [bookingId, bookingStays] of byBooking) {
-    const fin = finFor(bookingId);
+    const fin = await finFor(bookingId);
     const guestDue = roundMoney(fin.guestDue);
     if (guestDue <= 0.005) continue;
     const currency = String(bookingStays[0]?.currency || base);
     const schedule = normalizePaymentSchedule(bookingStays[0]?.payment_schedule || '');
-    const payLater = Number(bookingStays[0]?.pay_later || 0) === 1;
+    const payLater = Boolean(bookingStays[0]?.pay_later);
     const minCheckIn = bookingStays.reduce((m, s) => (s.check_in_date < m ? s.check_in_date : m), bookingStays[0].check_in_date);
     const maxCheckOut = bookingStays.reduce((m, s) => (s.check_out_date > m ? s.check_out_date : m), bookingStays[0].check_out_date);
     const roomOf = (stayId: number) => bookingStays.find((s) => s.id === stayId)?.room_number || bookingStays[0].room_number;
@@ -555,10 +555,10 @@ export function computeCashFlowForecast(
 
   // --- expected outflows per day -------------------------------------
   // Scheduled expenses (templates, base currency only).
-  const templates = db
+  const templates = await db
     .prepare(
       `SELECT id, name_ar, amount, day_of_month FROM expense_templates
-       WHERE property_id = ? AND active = 1 ORDER BY day_of_month ASC, id ASC`
+       WHERE property_id = ? AND active = true ORDER BY day_of_month ASC, id ASC`
     )
     .all(pid) as Array<{ id: number; name_ar: string; amount: number; day_of_month: number }>;
   interface Outflow {
@@ -579,7 +579,7 @@ export function computeCashFlowForecast(
       const day = Math.min(Number(tpl.day_of_month || 1), daysInMonthOf(month));
       const dueDate = `${month}-${String(day).padStart(2, '0')}`;
       if (dueDate > endDate) continue;
-      const gen = db
+      const gen = await db
         .prepare(
           `SELECT id, amount, expense_date, status FROM expenses
            WHERE property_id = ? AND generated_from_template_id = ? AND generated_month = ?
@@ -600,7 +600,7 @@ export function computeCashFlowForecast(
   // Supplier payables (2101) + channel commission payable (2110) — the
   // deeper-money payables query, verbatim. No due date exists, so they
   // count as due NOW (day 0), itemised by party.
-  const payableRows = db
+  const payableRows = await db
     .prepare(
       `SELECT coa.code AS code, jl.party_type AS party_type, jl.party_id AS party_id,
               COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
@@ -612,11 +612,11 @@ export function computeCashFlowForecast(
     )
     .all(pid) as Array<{ code: string; party_type: string | null; party_id: number | null; bal: number }>;
   const supplierNames = new Map<number, string>();
-  for (const s of db.prepare('SELECT id, name FROM suppliers WHERE property_id = ?').all(pid) as Array<{ id: number; name: string }>) {
+  for (const s of await db.prepare('SELECT id, name FROM suppliers WHERE property_id = ?').all(pid) as Array<{ id: number; name: string }>) {
     supplierNames.set(Number(s.id), String(s.name));
   }
   const channelNames = new Map<number, string>();
-  for (const c of db.prepare('SELECT id, name_ar FROM channels WHERE property_id = ?').all(pid) as Array<{ id: number; name_ar: string }>) {
+  for (const c of await db.prepare('SELECT id, name_ar FROM channels WHERE property_id = ?').all(pid) as Array<{ id: number; name_ar: string }>) {
     channelNames.set(Number(c.id), String(c.name_ar));
   }
   for (const r of payableRows) {
@@ -638,7 +638,7 @@ export function computeCashFlowForecast(
 
   // Pending-approval expenses that are NOT template-generated: not
   // committed, may be rejected — note only, never in the figures.
-  const pendingRow = db
+  const pendingRow = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS t FROM expenses
        WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND generated_from_template_id IS NULL`
@@ -647,7 +647,7 @@ export function computeCashFlowForecast(
   const pendingExpensesTotal = roundMoney(Number(pendingRow?.t || 0));
 
   // Payroll runs: period + status ONLY — amounts are never read.
-  const payrollRuns = db
+  const payrollRuns = await db
     .prepare(
       `SELECT period_month, status FROM payroll_runs
        WHERE property_id = ? AND status IN ('DRAFT','PENDING_APPROVAL','APPROVED')
@@ -676,8 +676,8 @@ export function computeCashFlowForecast(
     // the accumulation, the same convention as the collections monitor.
     const dayExpected = expected.filter((e) => (e.date < today ? date === today : e.date === date));
     const dayOutflows = outflows.filter((o) => (o.date < today ? date === today : o.date === date));
-    const inConv = sumInBaseCurrency(db, pid, dayExpected.map((e) => ({ amount: e.amount, currency: e.currency })));
-    const outConv = sumInBaseCurrency(db, pid, dayOutflows.map((o) => ({ amount: o.amount, currency: base })));
+    const inConv = await sumInBaseCurrency(db, pid, dayExpected.map((e) => ({ amount: e.amount, currency: e.currency })));
+    const outConv = await sumInBaseCurrency(db, pid, dayOutflows.map((o) => ({ amount: o.amount, currency: base })));
     for (const c of inConv.unconvertedCurrencies) unconverted.add(c);
     for (const c of outConv.unconvertedCurrencies) unconverted.add(c);
     const expectedIn = roundMoney(inConv.total);
@@ -686,10 +686,12 @@ export function computeCashFlowForecast(
     cumOut = roundMoney(cumOut + expectedOut);
     const projected = roundMoney(openingBalance + cumIn - cumOut);
     const overdueIn = roundMoney(
-      sumInBaseCurrency(
-        db,
-        pid,
-        dayExpected.filter((e) => e.overdue).map((e) => ({ amount: e.amount, currency: e.currency }))
+      (
+        await sumInBaseCurrency(
+          db,
+          pid,
+          dayExpected.filter((e) => e.overdue).map((e) => ({ amount: e.amount, currency: e.currency }))
+        )
       ).total
     );
     if (date < startDate) {
@@ -727,11 +729,11 @@ export function computeCashFlowForecast(
   for (const e of expected) {
     if (e.date > endDate && e.date >= today) beyondItems.push({ amount: e.amount, currency: e.currency });
   }
-  const beyondConv = sumInBaseCurrency(db, pid, beyondItems);
+  const beyondConv = await sumInBaseCurrency(db, pid, beyondItems);
   const beyondWindowTotal = roundMoney(beyondConv.total);
   for (const c of beyondConv.unconvertedCurrencies) unconverted.add(c);
 
-  const payLaterConv = sumInBaseCurrency(db, pid, payLaterItems);
+  const payLaterConv = await sumInBaseCurrency(db, pid, payLaterItems);
   for (const c of payLaterConv.unconvertedCurrencies) unconverted.add(c);
 
   const daysOut = allDays.slice(startOffset);
@@ -842,13 +844,13 @@ const FORECAST_SOURCES = (start: string, end: string) =>
   `المصادر: جدول التحصيلات (حجوزات قادمة) • قوالب المصروفات الشهرية • ذمم الموردين (2101) وعمولات القنوات (2110) • رصيد الخزنة الحالي — الفترة ${formatDateAr(start)} لحد ${formatDateAr(end)}`;
 
 /** The main forecast / collections / outflows / shortage answer. */
-export function getCashFlowForecastAnswer(
-  db: DatabaseSync,
+export async function getCashFlowForecastAnswer(
+  db: Db,
   pid: number,
   detected: CashFlowForecastDetected,
   todayOverride?: string
-): { answer: string; rich: CashFlowForecastRich; sources: string[] } {
-  const data = computeCashFlowForecast(db, pid, detected.days, detected.startOffset, todayOverride);
+): Promise<{ answer: string; rich: CashFlowForecastRich; sources: string[] }> {
+  const data = await computeCashFlowForecast(db, pid, detected.days, detected.startOffset, todayOverride);
   const section: CashFlowForecastSection =
     detected.intent === 'cashflow_collections'
       ? 'collections'
@@ -946,18 +948,18 @@ export function getCashFlowForecastAnswer(
 }
 
 /** What is due from a named channel (Booking.com / Airbnb) — no demand for payment. */
-export function getCashFlowChannelAnswer(
-  db: DatabaseSync,
+export async function getCashFlowChannelAnswer(
+  db: Db,
   pid: number,
   channelCode: 'BOOKING_COM' | 'AIRBNB'
-): { answer: string; rich: CashFlowForecastRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
-  const channel = db
+): Promise<{ answer: string; rich: CashFlowForecastRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
+  const channel = await db
     .prepare('SELECT id, name_ar FROM channels WHERE property_id = ? AND code = ?')
     .get(pid, channelCode) as { id: number; name_ar: string } | undefined;
   const channelName = channel?.name_ar || (channelCode === 'AIRBNB' ? 'Airbnb' : 'Booking.com');
-  const data = computeCashFlowForecast(db, pid, 7, 0);
+  const data = await computeCashFlowForecast(db, pid, 7, 0);
   const rich = emptyRich('channel', data);
   rich.days = [];
   rich.channelName = channelName;
@@ -973,7 +975,7 @@ export function getCashFlowChannelAnswer(
   // Same formula as getChannelOutstanding, aggregated per channel and
   // split by stay state: checked-out stays are settlement-due now,
   // stays still in house are not due yet.
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT s.id AS stay_id, s.status AS stay_status, s.channel_net_receivable, b.currency
        FROM stays s JOIN bookings b ON b.id = s.booking_id
@@ -985,10 +987,10 @@ export function getCashFlowChannelAnswer(
   let dueLater = 0;
   const unconverted = new Set<string>();
   for (const r of rows) {
-    const received = (db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE stay_id = ?').get(r.stay_id) as { t: number }).t;
+    const received = ((await db.prepare('SELECT COALESCE(SUM(received),0) AS t FROM channel_settlement_lines WHERE stay_id = ?').get(r.stay_id)) as { t: number }).t;
     const outstanding = Math.max(0, roundMoney(Number(r.channel_net_receivable || 0) - Number(received || 0)));
     if (outstanding <= 0.005) continue;
-    const conv = sumInBaseCurrency(db, pid, [{ amount: outstanding, currency: String(r.currency || base) }]);
+    const conv = await sumInBaseCurrency(db, pid, [{ amount: outstanding, currency: String(r.currency || base) }]);
     for (const c of conv.unconvertedCurrencies) unconverted.add(c);
     if (String(r.stay_status) === 'CHECKED_OUT') dueNow = roundMoney(dueNow + conv.total);
     else dueLater = roundMoney(dueLater + conv.total);
@@ -1016,22 +1018,22 @@ export function getCashFlowChannelAnswer(
 }
 
 /** What is due from a named guest — the expected days, without demanding payment. */
-export function getCashFlowGuestAnswer(
-  db: DatabaseSync,
+export async function getCashFlowGuestAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   guestQuery: string,
   detected: CashFlowForecastDetected,
   todayOverride?: string
-): { answer: string; rich: CashFlowForecastRich; sources: string[] } {
-  const base = getBaseCurrency(db, pid);
-  const today = todayOverride || todayInPropertyTimezone(db, pid);
-  const data = computeCashFlowForecast(db, pid, detected.days, detected.startOffset, todayOverride);
+): Promise<{ answer: string; rich: CashFlowForecastRich; sources: string[] }> {
+  const base = await getBaseCurrency(db, pid);
+  const today = todayOverride || (await todayInPropertyTimezone(db, pid));
+  const data = await computeCashFlowForecast(db, pid, detected.days, detected.startOffset, todayOverride);
   const rich = emptyRich('guest', data);
   rich.days = [];
   const sources = [`حساب الضيف • ${formatDateAr(today)}`];
 
-  const candidates = findGuestCandidates(db, pid, guestQuery, guestCrmSeeAll(user), user.id);
+  const candidates = await findGuestCandidates(db, pid, guestQuery, guestCrmSeeAll(user), user.id);
   if (candidates.length === 0) {
     return {
       answer: `مش لاقي ضيف بالاسم «${guestQuery}» — اتأكد من الاسم أو جرّب رقم التليفون.`,
@@ -1052,13 +1054,13 @@ export function getCashFlowGuestAnswer(
   rich.guestCode = guest.code;
 
   // The guest's bookings (primary guest = the payer) and their dues.
-  const bookings = db
+  const bookings = await db
     .prepare(
       `SELECT id, booking_number, currency, payment_schedule, pay_later, pay_later_note FROM bookings
        WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')
        ORDER BY id ASC`
     )
-    .all(pid, guest.id) as Array<{ id: number; booking_number: string; currency: string; payment_schedule: string; pay_later: number; pay_later_note: string }>;
+    .all(pid, guest.id) as Array<{ id: number; booking_number: string; currency: string; payment_schedule: string; pay_later: number | boolean; pay_later_note: string }>;
   if (bookings.length === 0) {
     return {
       answer: `الضيف ${rich.guestName} (${guest.code}) معندوش أي حجوزات عليها مستحق.`,
@@ -1071,13 +1073,13 @@ export function getCashFlowGuestAnswer(
   let payLaterDue = 0;
   const unconverted = new Set<string>();
   for (const b of bookings) {
-    const fin = getBookingFinancialSummary(db, b.id);
+    const fin = await getBookingFinancialSummary(db, b.id);
     const due = roundMoney(fin.guestDue);
     if (due <= 0.005) continue;
-    const conv = sumInBaseCurrency(db, pid, [{ amount: due, currency: String(b.currency || base) }]);
+    const conv = await sumInBaseCurrency(db, pid, [{ amount: due, currency: String(b.currency || base) }]);
     for (const c of conv.unconvertedCurrencies) unconverted.add(c);
     totalDue = roundMoney(totalDue + conv.total);
-    if (Number(b.pay_later || 0) === 1) payLaterDue = roundMoney(payLaterDue + conv.total);
+    if (Boolean(b.pay_later)) payLaterDue = roundMoney(payLaterDue + conv.total);
   }
   // The expected days for this guest: the forecast's day items, filtered
   // to this guest's booking numbers.

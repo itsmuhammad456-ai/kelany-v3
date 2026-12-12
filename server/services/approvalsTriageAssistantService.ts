@@ -49,7 +49,7 @@
  * (rule 9) unchanged.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { ApprovalError } from './approvalService.ts';
 import {
@@ -62,6 +62,7 @@ import { resolveFxRate } from './fxCurrencyAssistantService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { daysAr, getPendingAgingSettings, pendingOperationLabel } from './pendingAgingService.ts';
 import { addDaysISO, roundMoney } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -349,34 +350,34 @@ function serverMethodAr(method: string | null | undefined): string {
  * Convert an amount to the base currency at the STORED rate only —
  * never 1:1. Returns null when the currency has no stored rate.
  */
-export function amountToBase(
-  db: DatabaseSync,
+export async function amountToBase(
+  db: Db,
   propertyId: number,
   amount: number,
   currency: string,
   base: string
-): number | null {
+): Promise<number | null> {
   if (String(currency || '').toUpperCase() === base.toUpperCase()) {
     return roundMoney(Number(amount || 0));
   }
-  const resolved = resolveFxRate(db, propertyId, String(currency || ''), base);
+  const resolved = await resolveFxRate(db, propertyId, String(currency || ''), base);
   if (resolved.rate === null) return null;
   return roundMoney(Number(amount || 0) * resolved.rate);
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`مركز الموافقات • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`مركز الموافقات • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
-function baseRich(
-  db: DatabaseSync,
+async function baseRich(
+  db: Db,
   propertyId: number,
   section: ApprSection,
   scope: 'all' | 'own',
   tier1Days: number,
   tier2Days: number
-): Omit<ApprRich, 'rows' | 'totalCount' | 'totalBase' | 'totalsByCurrency' | 'groups' | 'urgent' | 'urgentReason' | 'detail' | 'notFoundNumber'> {
-  return { kind: 'appr', section, baseCurrency: getBaseCurrency(db, propertyId), scope, tier1Days, tier2Days };
+): Promise<Omit<ApprRich, 'rows' | 'totalCount' | 'totalBase' | 'totalsByCurrency' | 'groups' | 'urgent' | 'urgentReason' | 'detail' | 'notFoundNumber'>> {
+  return { kind: 'appr', section, baseCurrency: await getBaseCurrency(db, propertyId), scope, tier1Days, tier2Days };
 }
 
 /* ------------------------------------------------------------------ */
@@ -459,14 +460,14 @@ interface PendingListResult {
  * the display method. Amounts are NOT converted here except for the
  * `amountBase` comparison field (stored rate only).
  */
-export function getVisiblePending(db: DatabaseSync, user: AuthUser): PendingListResult {
+export async function getVisiblePending(db: Db, user: AuthUser): Promise<PendingListResult> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const settings = getPendingAgingSettings(db, pid);
-  const today = todayInPropertyTimezone(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const settings = await getPendingAgingSettings(db, pid);
+  const today = await todayInPropertyTimezone(db, pid);
   const scopeAll = seesAllApprovals(user);
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT ar.*, u1.full_name AS requester_name, bk.booking_number,
               bk.status AS booking_status,
@@ -477,7 +478,7 @@ export function getVisiblePending(db: DatabaseSync, user: AuthUser): PendingList
        JOIN users u1 ON u1.id = ar.requested_by
        LEFT JOIN bookings bk ON bk.id = ar.booking_id
        LEFT JOIN guests g ON g.id = ar.guest_id
-       LEFT JOIN payments pay ON pay.id = CAST(ar.entity_id AS INTEGER) AND ar.entity_type = 'PAYMENT'
+       LEFT JOIN payments pay ON CAST(pay.id AS TEXT) = ar.entity_id AND ar.entity_type = 'PAYMENT'
        LEFT JOIN cash_containers cc ON cc.id = pay.container_id
        WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
        ${scopeAll ? '' : 'AND ar.requested_by = ?'}
@@ -485,7 +486,7 @@ export function getVisiblePending(db: DatabaseSync, user: AuthUser): PendingList
     )
     .all(pid, ...(scopeAll ? [] : [user.id])) as Array<Record<string, unknown>>;
 
-  const enriched: ApprRow[] = rows.map((r) => {
+  const enriched: ApprRow[] = await Promise.all(rows.map(async (r) => {
     const currency = String(r.currency || base);
     const amount = roundMoney(Number(r.amount || 0));
     const ageDays = ageDaysOf(String(r.requested_at || ''));
@@ -500,7 +501,7 @@ export function getVisiblePending(db: DatabaseSync, user: AuthUser): PendingList
       typeLabel: pendingOperationLabel(String(r.operation_type || '')),
       amount,
       currency,
-      amountBase: amountToBase(db, pid, amount, currency, base),
+      amountBase: await amountToBase(db, pid, amount, currency, base),
       requesterName: String(r.requester_name || ''),
       requestedAt: String(r.requested_at || ''),
       ageDays,
@@ -514,7 +515,7 @@ export function getVisiblePending(db: DatabaseSync, user: AuthUser): PendingList
       checkoutDate,
       tier2Days: settings.tier2Days
     };
-  });
+  }));
 
   // Flags: old (age >= settings tier-2) and largest (max base-
   // converted amount among the rows that convert).
@@ -592,12 +593,12 @@ function emptyAnswer(scope: 'all' | 'own'): string {
 /* ------------------------------------------------------------------ */
 
 /** «إيه الموافقات المعلقة؟» — oldest first, flags on each row. */
-export function getApprListAnswer(db: DatabaseSync, user: AuthUser): ApprAnswer {
+export async function getApprListAnswer(db: Db, user: AuthUser): Promise<ApprAnswer> {
   const pid = user.propertyId;
   const scope = seesAllApprovals(user) ? 'all' : 'own';
-  const sources = sourcesFor(db, pid);
-  const list = getVisiblePending(db, user);
-  const common = baseRich(db, pid, 'list', scope, list.tier1Days, list.tier2Days);
+  const sources = await sourcesFor(db, pid);
+  const list = await getVisiblePending(db, user);
+  const common = await baseRich(db, pid, 'list', scope, list.tier1Days, list.tier2Days);
 
   if (list.totalCount === 0) {
     return {
@@ -625,12 +626,12 @@ export function getApprListAnswer(db: DatabaseSync, user: AuthUser): ApprAnswer 
 }
 
 /** «إيه أهم موافقة معلقة؟» — the single most urgent, with its reason. */
-export function getApprUrgentAnswer(db: DatabaseSync, user: AuthUser): ApprAnswer {
+export async function getApprUrgentAnswer(db: Db, user: AuthUser): Promise<ApprAnswer> {
   const pid = user.propertyId;
   const scope = seesAllApprovals(user) ? 'all' : 'own';
-  const sources = sourcesFor(db, pid);
-  const list = getVisiblePending(db, user);
-  const common = baseRich(db, pid, 'urgent', scope, list.tier1Days, list.tier2Days);
+  const sources = await sourcesFor(db, pid);
+  const list = await getVisiblePending(db, user);
+  const common = await baseRich(db, pid, 'urgent', scope, list.tier1Days, list.tier2Days);
 
   if (list.totalCount === 0) {
     return {
@@ -671,12 +672,12 @@ export function getApprUrgentAnswer(db: DatabaseSync, user: AuthUser): ApprAnswe
 }
 
 /** «الموافقات المعلقة من مين؟» — grouped by requester. */
-export function getApprByRequesterAnswer(db: DatabaseSync, user: AuthUser): ApprAnswer {
+export async function getApprByRequesterAnswer(db: Db, user: AuthUser): Promise<ApprAnswer> {
   const pid = user.propertyId;
   const scope = seesAllApprovals(user) ? 'all' : 'own';
-  const sources = sourcesFor(db, pid);
-  const list = getVisiblePending(db, user);
-  const common = baseRich(db, pid, 'by_requester', scope, list.tier1Days, list.tier2Days);
+  const sources = await sourcesFor(db, pid);
+  const list = await getVisiblePending(db, user);
+  const common = await baseRich(db, pid, 'by_requester', scope, list.tier1Days, list.tier2Days);
 
   if (list.totalCount === 0) {
     return {
@@ -734,12 +735,12 @@ export function getApprByRequesterAnswer(db: DatabaseSync, user: AuthUser): Appr
 /* detail — one approval, full detail before decision                  */
 /* ------------------------------------------------------------------ */
 
-function buildApprDetail(
-  db: DatabaseSync,
+async function buildApprDetail(
+  db: Db,
   pid: number,
   row: Record<string, unknown>,
-  resolved: ReturnType<typeof getApprovalDetail>
-): ApprDetail {
+  resolved: Awaited<ReturnType<typeof getApprovalDetail>>
+): Promise<ApprDetail> {
   const { request, detail } = resolved as {
     request: Record<string, unknown>;
     detail: Record<string, unknown>;
@@ -751,7 +752,7 @@ function buildApprDetail(
     typeLabel: pendingOperationLabel(String(row.operation_type || '')),
     kind: String(detail.kind || 'GENERIC'),
     amount: roundMoney(Number(row.amount || 0)),
-    currency: String(row.currency || getBaseCurrency(db, pid)),
+    currency: String(row.currency || await getBaseCurrency(db, pid)),
     paymentMethod: request.payment_method ? String(request.payment_method) : null,
     methodDisplay: null,
     cashBoxName: request.cash_box_name ? String(request.cash_box_name) : null,
@@ -995,15 +996,15 @@ function buildApprDetail(
 }
 
 /** «الموافقة APR-2026-0001 دي بتاعت إيه؟» — full detail before decision. */
-export function getApprDetailAnswer(db: DatabaseSync, user: AuthUser, approvalNumber: string): ApprAnswer {
+export async function getApprDetailAnswer(db: Db, user: AuthUser, approvalNumber: string): Promise<ApprAnswer> {
   const pid = user.propertyId;
   const scope = seesAllApprovals(user) ? 'all' : 'own';
-  const sources = sourcesFor(db, pid);
+  const sources = await sourcesFor(db, pid);
   const number = String(approvalNumber || '').toUpperCase();
-  const settings = getPendingAgingSettings(db, pid);
-  const common = baseRich(db, pid, 'detail', scope, settings.tier1Days, settings.tier2Days);
+  const settings = await getPendingAgingSettings(db, pid);
+  const common = await baseRich(db, pid, 'detail', scope, settings.tier1Days, settings.tier2Days);
 
-  const row = db
+  const row = await db
     .prepare(`SELECT * FROM approval_requests WHERE property_id = ? AND request_number = ?`)
     .get(pid, number) as Record<string, unknown> | undefined;
   if (!row) {
@@ -1026,9 +1027,9 @@ export function getApprDetailAnswer(db: DatabaseSync, user: AuthUser, approvalNu
     };
   }
 
-  let resolved: ReturnType<typeof getApprovalDetail>;
+  let resolved: Awaited<ReturnType<typeof getApprovalDetail>>;
   try {
-    resolved = getApprovalDetail(db, pid, Number(row.id), user);
+    resolved = await getApprovalDetail(db, pid, Number(row.id), user);
   } catch (e) {
     if (e instanceof ApprovalError) {
       return {
@@ -1040,7 +1041,7 @@ export function getApprDetailAnswer(db: DatabaseSync, user: AuthUser, approvalNu
     }
     throw e;
   }
-  const detail = buildApprDetail(db, pid, row, resolved);
+  const detail = await buildApprDetail(db, pid, row, resolved);
 
   const lines: string[] = [];
   const statusLine =

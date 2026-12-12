@@ -77,7 +77,7 @@
  *   through to the normal router (unknown).
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 
@@ -372,8 +372,8 @@ export function detectLearningIntent(rawQuestion: string): LearnDetected | null 
 
 /** ACTIVE learned mappings for the property, longest label first so a
     longer label wins over a prefix of it. */
-export function loadLearnedMappings(db: DatabaseSync, propertyId: number): LearnedMapping[] {
-  const rows = db
+export async function loadLearnedMappings(db: Db, propertyId: number): Promise<LearnedMapping[]> {
+  const rows = await db
     .prepare(
       `SELECT kind, subject, from_text, to_text FROM assistant_corrections
        WHERE property_id = ? AND status = 'ACTIVE' AND kind IN ('ALIAS', 'INTERPRETATION')
@@ -443,9 +443,9 @@ export function applyLearnedMappings(
 
 // ---------------------------------------------------------------- validation
 
-function roomExists(db: DatabaseSync, propertyId: number, roomNumber: string): boolean {
-  const row = db
-    .prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ? AND is_active = 1')
+async function roomExists(db: Db, propertyId: number, roomNumber: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ? AND is_active')
     .get(propertyId, roomNumber) as { id: number } | undefined;
   return !!row;
 }
@@ -458,17 +458,17 @@ function looseWords(s: string): string {
     .join(' ');
 }
 
-function findDishOrItem(
-  db: DatabaseSync,
+async function findDishOrItem(
+  db: Db,
   propertyId: number,
   name: string,
   target: 'dish' | 'item'
-): string | null {
+): Promise<string | null> {
   const q = normAr(name);
   const looseQ = looseWords(q);
   const table = target === 'dish' ? 'menu_items' : 'inventory_items';
-  const rows = db
-    .prepare(`SELECT name_ar, name_en FROM ${table} WHERE property_id = ? AND is_active = 1`)
+  const rows = await db
+    .prepare(`SELECT name_ar, name_en FROM ${table} WHERE property_id = ? AND is_active`)
     .all(propertyId) as { name_ar: string; name_en: string }[];
   for (const r of rows) {
     if (normAr(r.name_ar) === q || looseWords(normAr(r.name_ar)) === looseQ) return normAr(r.name_ar);
@@ -482,25 +482,25 @@ function findDishOrItem(
   return null;
 }
 
-function supersedeSameLabel(db: DatabaseSync, propertyId: number, kind: string, fromText: string): void {
-  db.prepare(
+async function supersedeSameLabel(db: Db, propertyId: number, kind: string, fromText: string): Promise<void> {
+  await db.prepare(
     `UPDATE assistant_corrections SET status = 'SUPERSEDED'
      WHERE property_id = ? AND kind = ? AND from_text = ? AND status = 'ACTIVE'`
   ).run(propertyId, kind, fromText);
 }
 
-function insertCorrection(
-  db: DatabaseSync,
+async function insertCorrection(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   det: LearnDetected,
   correctionText: string,
   originalAnswer: string
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO assistant_corrections
        (property_id, user_id, kind, subject, from_text, to_text, correction_text, original_answer, claimed_value, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', datetime('now'))`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)`
   ).run(
     propertyId,
     user.id,
@@ -510,7 +510,8 @@ function insertCorrection(
     det.toText || '',
     correctionText.slice(0, 500),
     (originalAnswer || '').slice(0, 1000),
-    det.claimedValue ?? null
+    det.claimedValue ?? null,
+    new Date().toISOString()
   );
 }
 
@@ -528,28 +529,28 @@ export interface CorrectionCaptureResult {
  * label, store the row, and acknowledge in Astro's voice. A money
  * dispute is stored as a flag — the live figure is never touched.
  */
-export function getCorrectionCapturedAnswer(
-  db: DatabaseSync,
+export async function getCorrectionCapturedAnswer(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   det: LearnDetected,
   rawQuestion: string,
   lastAnswer?: string
-): CorrectionCaptureResult {
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<CorrectionCaptureResult> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const src = [`التصحيحات • ${dayMonthLabel(today)}`];
 
   if (det.kind === 'ALIAS' && det.aliasTarget === 'room') {
     const roomNumber = det.subject || '';
-    if (!roomExists(db, propertyId, roomNumber)) {
+    if (!(await roomExists(db, propertyId, roomNumber))) {
       return {
         stored: false,
         sources: src,
         answer: `مش لاقي غرفة برقم ${roomNumber} — اتأكد من الرقم وقولي تاني، وما سجلتش حاجة.`
       };
     }
-    supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
-    insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
     return {
       stored: true,
       sources: src,
@@ -558,7 +559,7 @@ export function getCorrectionCapturedAnswer(
   }
 
   if (det.kind === 'ALIAS' && (det.aliasTarget === 'dish' || det.aliasTarget === 'item')) {
-    const canonical = findDishOrItem(db, propertyId, det.subject || '', det.aliasTarget);
+    const canonical = await findDishOrItem(db, propertyId, det.subject || '', det.aliasTarget);
     if (!canonical) {
       const what = det.aliasTarget === 'dish' ? 'طبق' : 'صنف';
       return {
@@ -568,8 +569,8 @@ export function getCorrectionCapturedAnswer(
       };
     }
     const fixed: LearnDetected = { ...det, subject: canonical, toText: canonical };
-    supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
-    insertCorrection(db, propertyId, user, fixed, rawQuestion, lastAnswer || '');
+    await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
+    await insertCorrection(db, propertyId, user, fixed, rawQuestion, lastAnswer || '');
     const what = det.aliasTarget === 'dish' ? 'طبق' : 'صنف';
     return {
       stored: true,
@@ -579,8 +580,8 @@ export function getCorrectionCapturedAnswer(
   }
 
   if (det.kind === 'INTERPRETATION') {
-    supersedeSameLabel(db, propertyId, 'INTERPRETATION', det.fromText || '');
-    insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    await supersedeSameLabel(db, propertyId, 'INTERPRETATION', det.fromText || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
     return {
       stored: true,
       sources: src,
@@ -589,7 +590,7 @@ export function getCorrectionCapturedAnswer(
   }
 
   if (det.kind === 'MONEY_DISPUTE') {
-    insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
     return {
       stored: true,
       sources: src,
@@ -600,7 +601,7 @@ export function getCorrectionCapturedAnswer(
   // OTHER — a fact correction about system data (room type, a name, …):
   // recorded for the manager; the data itself is only changed from its
   // own page, never from chat.
-  insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+  await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
   return {
     stored: true,
     sources: src,
@@ -616,20 +617,20 @@ const KIND_LABEL: Record<string, string> = {
 };
 
 /** The corrections list — structured fields only, never raw text. */
-export function getCorrectionsListAnswer(db: DatabaseSync, propertyId: number, user: AuthUser): { answer: string; sources: string[] } {
-  const today = todayInPropertyTimezone(db, propertyId);
+export async function getCorrectionsListAnswer(db: Db, propertyId: number, user: AuthUser): Promise<{ answer: string; sources: string[] }> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const src = [`التصحيحات • ${dayMonthLabel(today)}`];
   const seeAll = canSeeAllCorrections(user);
   const rows = (
     seeAll
-      ? db.prepare(
+      ? await db.prepare(
           `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at,
                   COALESCE(u.full_name, u.username, '') AS user_name
            FROM assistant_corrections c LEFT JOIN users u ON u.id = c.user_id
            WHERE c.property_id = ? AND c.status = 'ACTIVE'
            ORDER BY c.created_at DESC, c.id DESC LIMIT 10`
         ).all(propertyId)
-      : db.prepare(
+      : await db.prepare(
           `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at,
                   COALESCE(u.full_name, u.username, '') AS user_name
            FROM assistant_corrections c LEFT JOIN users u ON u.id = c.user_id
@@ -696,10 +697,10 @@ const MONEY_INTENTS = new Set([
  * the intent is not a money intent or no dispute matches the
  * question's metric words.
  */
-export function disputeNoteFor(db: DatabaseSync, propertyId: number, question: string, intent: string): string | null {
+export async function disputeNoteFor(db: Db, propertyId: number, question: string, intent: string): Promise<string | null> {
   if (!MONEY_INTENTS.has(intent)) return null;
   const q = normAr(question);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT subject, claimed_value FROM assistant_corrections
        WHERE property_id = ? AND status = 'ACTIVE' AND kind = 'MONEY_DISPUTE'

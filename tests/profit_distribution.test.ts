@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import { postJournalEntry, closeFiscalPeriod, getTrialBalance } from '../server/services/accountingService.ts';
 import { applyContainerDelta, getPortionBalance } from '../server/services/cashContainerService.ts';
 
@@ -57,34 +57,34 @@ async function loginAs(username: string): Promise<string> {
   return String(res.json.token);
 }
 
-function userId(username: string): number {
-  return (getDb().prepare('SELECT id FROM users WHERE username = ?').get(username) as { id: number }).id;
+async function userId(username: string): Promise<number> {
+  return (await getDb().prepare('SELECT id FROM users WHERE username = ?').get(username) as { id: number }).id;
 }
 
-function accountId(code: string): number {
-  return (getDb().prepare('SELECT id FROM chart_of_accounts WHERE code = ?').get(code) as { id: number }).id;
+async function accountId(code: string): Promise<number> {
+  return (await getDb().prepare('SELECT id FROM chart_of_accounts WHERE code = ?').get(code) as { id: number }).id;
 }
 
-function trialTotals(): { debit: number; credit: number } {
+async function trialTotals(): Promise<{ debit: number; credit: number }> {
   // Net-balance totals (Σ debit_balance / Σ credit_balance) — the
   // figures the GL page shows and design §7 quotes. totals.total_debit
   // / total_credit are GROSS column sums (every balanced journal adds
   // its amount to both), so they grow with activity even when the net
   // balances do not.
-  const tb = getTrialBalance(getDb(), 1);
+  const tb = await getTrialBalance(getDb(), 1);
   const debit = tb.accounts.reduce((s, a) => s + Number((a as any).debit_balance || 0), 0);
   const credit = tb.accounts.reduce((s, a) => s + Number((a as any).credit_balance || 0), 0);
   return { debit: Math.round(debit * 100) / 100, credit: Math.round(credit * 100) / 100 };
 }
 
-function assertBalanced(expected: number, label: string) {
-  const t = trialTotals();
+async function assertBalanced(expected: number, label: string) {
+  const t = await trialTotals();
   assert.equal(t.debit, expected, `${label}: trial balance debit ${t.debit} != ${expected}`);
   assert.equal(t.credit, expected, `${label}: trial balance credit ${t.credit} != ${expected}`);
 }
 
-function accountBalance(code: string): number {
-  const row = getDb()
+async function accountBalance(code: string): Promise<number> {
+  const row = await getDb()
     .prepare(
       `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
        JOIN journal_entries je ON je.id = jl.journal_entry_id
@@ -95,8 +95,8 @@ function accountBalance(code: string): number {
   return Math.round(Number(row.net) * 100) / 100;
 }
 
-function journalLines(entryId: number): Array<{ code: string; debit: number; credit: number }> {
-  return getDb()
+async function journalLines(entryId: number): Promise<Array<{ code: string; debit: number; credit: number }>> {
+  return await getDb()
     .prepare(
       `SELECT coa.code AS code, jl.debit, jl.credit FROM journal_lines jl
        JOIN chart_of_accounts coa ON coa.id = jl.account_id WHERE jl.journal_entry_id = ? ORDER BY jl.id`
@@ -104,41 +104,41 @@ function journalLines(entryId: number): Array<{ code: string; debit: number; cre
     .all(entryId) as Array<{ code: string; debit: number; credit: number }>;
 }
 
-function periodId(name: string): number {
-  return (getDb().prepare(`SELECT id FROM fiscal_periods WHERE period_name = ? AND property_id = 1`).get(name) as { id: number }).id;
+async function periodId(name: string): Promise<number> {
+  return (await getDb().prepare(`SELECT id FROM fiscal_periods WHERE period_name = ? AND property_id = 1`).get(name) as { id: number }).id;
 }
 
-function cashContainer(code: string): any {
-  return getDb().prepare('SELECT * FROM cash_containers WHERE code = ?').get(code) as any;
+async function cashContainer(code: string): Promise<any> {
+  return await getDb().prepare('SELECT * FROM cash_containers WHERE code = ?').get(code) as any;
 }
 
 /** Plant one §7 activity journal (POSTED) + its container portion move. */
-function plantJournal(
+async function plantJournal(
   entryDate: string,
   description: string,
   lines: Array<{ code: string; debit: number; credit: number }>,
   containerDelta?: { amount: number; boxId: number }
 ) {
   const db = getDb();
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId: 1,
     entryDate,
     sourceModule: 'TEST_PLANT',
     description,
-    createdBy: userId('admin'),
-    approvedBy: userId('admin'),
+    createdBy: await userId('admin'),
+    approvedBy: await userId('admin'),
     status: 'POSTED',
-    lines: lines.map((l) => ({ accountId: accountId(l.code), debit: l.debit, credit: l.credit, description }))
+    lines: await Promise.all(lines.map(async (l) => ({ accountId: await accountId(l.code), debit: l.debit, credit: l.credit, description })))
   });
   if (containerDelta) {
     // tx_type CHECK constraint allows only the seeded set — planting
     // uses DEPOSIT (cash in) / WITHDRAWAL (cash out).
-    applyContainerDelta(db, 1, cashContainer('CNT-CB-FB'), containerDelta.amount, {
+    await applyContainerDelta(db, 1, await cashContainer('CNT-CB-FB'), containerDelta.amount, {
       txType: containerDelta.amount >= 0 ? 'DEPOSIT' : 'WITHDRAWAL',
       description,
       journalEntryId: je.id,
       boxId: containerDelta.boxId,
-      userId: userId('admin')
+      userId: await userId('admin')
     });
   }
   return je.id;
@@ -156,7 +156,7 @@ test.after(async () => {
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  closeDatabase();
+  await closeDatabase();
   for (const suffix of ['', '-wal', '-shm']) {
     if (fs.existsSync(testDbPath + suffix)) {
       try {
@@ -174,9 +174,9 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
 
   // Seed baseline: TB 503,000 = 503,000, monthly periods exist (043).
   assertBalanced(503000, 'seed');
-  assert.equal(accountBalance('3102'), 0, 'no retained earnings before close');
-  const novId = periodId('2026-11');
-  const decId = periodId('2026-12');
+  assert.equal(await accountBalance('3102'), 0, 'no retained earnings before close');
+  const novId = await periodId('2026-11');
+  const decId = await periodId('2026-12');
   assert.ok(novId > 0 && decId > 0, 'monthly periods seeded by migration 043');
 
   // Partners: synthetic test names only — «أ» 60% / «ب» 40%.
@@ -201,8 +201,8 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
   assert.equal(openPeriod.json.error, 'PERIOD_NOT_CLOSED');
 
   // Rejection: no distributable profit — close empty 2026-10 first.
-  const octId = periodId('2026-10');
-  const closeOct = closeFiscalPeriod(getDb(), 1, octId, userId('admin'), 'admin');
+  const octId = await periodId('2026-10');
+  const closeOct = await closeFiscalPeriod(getDb(), 1, octId, await userId('admin'), 'admin');
   assert.equal(closeOct.netIncome, 0, 'empty October has zero net income');
   const noProfit = await api('/api/profit-distributions', {
     method: 'POST', token: admin, body: { periodId: octId }
@@ -212,40 +212,40 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
 
   // §7.1 — November activity (8 journals, all POSTED, dated 2026-11).
   // Box ids: CB-FD = 2 (revenue cash in), CB-MAIN = 1 (expense cash out).
-  plantJournal('2026-11-10', 'A1 إيراد غرف (ذمم نزلاء)', [
+  await plantJournal('2026-11-10', 'A1 إيراد غرف (ذمم نزلاء)', [
     { code: '1201', debit: 120000, credit: 0 }, { code: '4101', debit: 0, credit: 120000 }
   ]);
-  plantJournal('2026-11-11', 'A2 إيراد بوفيه (ذمم نزلاء)', [
+  await plantJournal('2026-11-11', 'A2 إيراد بوفيه (ذمم نزلاء)', [
     { code: '1201', debit: 18000, credit: 0 }, { code: '4201', debit: 0, credit: 18000 }
   ]);
-  plantJournal('2026-11-12', 'A3 إيراد لاندري نقدًا', [
+  await plantJournal('2026-11-12', 'A3 إيراد لاندري نقدًا', [
     { code: '1103', debit: 2000, credit: 0 }, { code: '4301', debit: 0, credit: 2000 }
   ], { amount: 2000, boxId: 2 });
-  plantJournal('2026-11-15', 'A4 تحصيل نقدي من النزلاء (استقبال)', [
+  await plantJournal('2026-11-15', 'A4 تحصيل نقدي من النزلاء (استقبال)', [
     { code: '1103', debit: 100000, credit: 0 }, { code: '1201', debit: 0, credit: 100000 }
   ], { amount: 100000, boxId: 2 });
-  plantJournal('2026-11-16', 'A5 تكلفة بوفيه (مشتريات)', [
+  await plantJournal('2026-11-16', 'A5 تكلفة بوفيه (مشتريات)', [
     { code: '5101', debit: 9000, credit: 0 }, { code: '1103', debit: 0, credit: 9000 }
   ], { amount: -9000, boxId: 1 });
-  plantJournal('2026-11-17', 'A6 صيانة', [
+  await plantJournal('2026-11-17', 'A6 صيانة', [
     { code: '5201', debit: 5000, credit: 0 }, { code: '1103', debit: 0, credit: 5000 }
   ], { amount: -5000, boxId: 1 });
-  plantJournal('2026-11-18', 'A7 كهرباء ومياه', [
+  await plantJournal('2026-11-18', 'A7 كهرباء ومياه', [
     { code: '5202', debit: 4000, credit: 0 }, { code: '1103', debit: 0, credit: 4000 }
   ], { amount: -4000, boxId: 1 });
-  plantJournal('2026-11-20', 'A8 استحقاق رواتب نوفمبر (لم تُصرف بعد)', [
+  await plantJournal('2026-11-20', 'A8 استحقاق رواتب نوفمبر (لم تُصرف بعد)', [
     { code: '5301', debit: 20000, credit: 0 }, { code: '2302', debit: 0, credit: 20000 }
   ]);
 
   // §7.2 — TB 663,000 = 663,000; portions: FD 18,000 → 120,000,
   // MAIN 100,000 → 82,000 (§7.5).
   assertBalanced(663000, 'after November activity');
-  assert.equal(accountBalance('1103'), 207000, 'shared cash 207,000');
-  assert.equal(accountBalance('1201'), 38000, 'guest receivables 38,000');
-  const cash = cashContainer('CNT-CB-FB');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 2), 120000, 'FD portion 120,000');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 82000, 'MAIN portion 82,000');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 3), 5000, 'FB portion unchanged 5,000');
+  assert.equal(await accountBalance('1103'), 207000, 'shared cash 207,000');
+  assert.equal(await accountBalance('1201'), 38000, 'guest receivables 38,000');
+  const cash = await cashContainer('CNT-CB-FB');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 2), 120000, 'FD portion 120,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 82000, 'MAIN portion 82,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 3), 5000, 'FB portion unchanged 5,000');
 
   // Rejection: shares must sum to 100 — break partner B to 30% first.
   const breakShares = await api(`/api/profit-distributions/partners/${partnerB}`, {
@@ -260,15 +260,15 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
   assert.equal(closeNovPreview.json.error, 'PERIOD_NOT_CLOSED');
 
   // §7.3 — close 2026-11 (CLS-2026-11, net income 102,000).
-  const closeNov = closeFiscalPeriod(getDb(), 1, novId, userId('admin'), 'admin');
+  const closeNov = await closeFiscalPeriod(getDb(), 1, novId, await userId('admin'), 'admin');
   assert.equal(closeNov.netIncome, 102000, 'November net income 102,000');
   assert.match(closeNov.journalNumber || '', /^JE-2026-/);
-  const closeRef = (getDb().prepare('SELECT reference_number FROM journal_entries WHERE id = ?').get(closeNov.journalEntryId) as { reference_number: string }).reference_number;
+  const closeRef = (await getDb().prepare('SELECT reference_number FROM journal_entries WHERE id = ?').get(closeNov.journalEntryId) as { reference_number: string }).reference_number;
   assert.equal(closeRef, 'CLS-2026-11', 'closing journal reference CLS-2026-11');
   assertBalanced(625000, 'after close');
-  assert.equal(accountBalance('3102'), -102000, '3102 credit balance 102,000 (net is debit-credit)');
-  assert.equal(accountBalance('4101'), 0, 'revenue zeroed by close');
-  assert.equal(accountBalance('5301'), 0, 'expense zeroed by close');
+  assert.equal(await accountBalance('3102'), -102000, '3102 credit balance 102,000 (net is debit-credit)');
+  assert.equal(await accountBalance('4101'), 0, 'revenue zeroed by close');
+  assert.equal(await accountBalance('5301'), 0, 'expense zeroed by close');
 
   // Shares ≠ 100 now surfaces at creation on the closed period.
   const badShares = await api('/api/profit-distributions', {
@@ -320,14 +320,14 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
   assert.equal(approve.status, 200, JSON.stringify(approve.json));
   const jeId = (approve.json.executionResult as { journalEntryId: number }).journalEntryId;
   assert.ok(jeId > 0, 'distribution journal posted on approval');
-  const distLines = journalLines(jeId);
+  const distLines = await journalLines(jeId);
   assert.ok(distLines.some((l) => l.code === '3102' && l.debit === 102000), 'Dr 3102 102,000');
   assert.ok(distLines.some((l) => l.code === '2305' && l.credit === 61200), 'Cr 2305 61,200 partner A');
   assert.ok(distLines.some((l) => l.code === '2305' && l.credit === 40800), 'Cr 2305 40,800 partner B');
   assert.equal(distLines.reduce((s, l) => s + l.debit, 0), distLines.reduce((s, l) => s + l.credit, 0), 'distribution journal balanced');
   assertBalanced(625000, 'after distribution (no cash moved)');
-  assert.equal(accountBalance('3102'), 0, '3102 fully distributed');
-  assert.equal(accountBalance('2305'), -102000, '2305 payable 102,000');
+  assert.equal(await accountBalance('3102'), 0, '3102 fully distributed');
+  assert.equal(await accountBalance('2305'), -102000, '2305 payable 102,000');
 
   // Report §8.3: sides equal (2305 credits == approved distributions;
   // 2305 payable == partners' remaining sum).
@@ -356,12 +356,12 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
   });
   assert.equal(w1Approve.status, 200, JSON.stringify(w1Approve.json));
   const wjeId = (w1Approve.json.executionResult as { journalEntryId: number }).journalEntryId;
-  const wLines = journalLines(wjeId);
+  const wLines = await journalLines(wjeId);
   assert.ok(wLines.some((l) => l.code === '2305' && l.debit === 25000), 'Dr 2305 25,000');
   assert.ok(wLines.some((l) => l.code === '1103' && l.credit === 25000), 'Cr 1103 25,000');
   assertBalanced(600000, 'after 25,000 withdrawal');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 57000, 'MAIN portion 82,000 → 57,000');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 2), 120000, 'FD portion untouched 120,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 57000, 'MAIN portion 82,000 → 57,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 2), 120000, 'FD portion untouched 120,000');
   const balA2 = await api(`/api/profit-distributions/partners/${partnerA}/balance`, { token: admin });
   assert.equal(balA2.json.balance.available, 36200);
   assert.equal(balA2.json.balance.withdrawn, 25000);
@@ -386,8 +386,8 @@ test('PD1. §7 full scenario: 503,000 → 663,000 → close → 625,000 → dist
 test('PD2. SoD: manager cannot approve his own withdrawal; SYSTEM_ADMIN self-approval is allowed and flagged', async () => {
   const admin = await loginAs('admin');
   const mgr = await loginAs('manager');
-  const cash = cashContainer('CNT-CB-FB');
-  const partnerB = (getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
+  const cash = await cashContainer('CNT-CB-FB');
+  const partnerB = (await getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
 
   // Manager records a withdrawal for partner B (40,800 available).
   const w = await api('/api/profit-distributions/withdrawals', {
@@ -419,7 +419,7 @@ test('PD2. SoD: manager cannot approve his own withdrawal; SYSTEM_ADMIN self-app
     method: 'POST', token: admin, body: { decision: 'APPROVED' }
   });
   assert.equal(adminApprove.status, 200, JSON.stringify(adminApprove.json));
-  const flag = getDb()
+  const flag = await getDb()
     .prepare(`SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'SELF_APPROVAL_BY_SYSTEM_ADMIN' AND entity_id = ?`)
     .get(String(w2.json.approvalRequestId)) as { n: number };
   assert.ok(flag.n >= 1, 'SYSTEM_ADMIN self-approval is audit-flagged');
@@ -429,13 +429,13 @@ test('PD2. SoD: manager cannot approve his own withdrawal; SYSTEM_ADMIN self-app
 test('PD3. Executor backstop: cash drained between creation and approval → approval refused INSUFFICIENT_CASH, no journal', async () => {
   const admin = await loginAs('admin');
   const mgr = await loginAs('manager');
-  const cash = cashContainer('CNT-CB-FB');
-  const partnerB = (getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
+  const cash = await cashContainer('CNT-CB-FB');
+  const partnerB = (await getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
   // Partner B: distributed 40,800, withdrawn 5,000 (PD2) → 35,800 left.
   // MAIN portion: 57,000 − 5,000 (PD2) = 52,000.
   const bal = await api(`/api/profit-distributions/partners/${partnerB}/balance`, { token: admin });
   assert.equal(bal.json.balance.available, 35800);
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 52000);
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 52000);
 
   // Create a 35,000 withdrawal (passes creation: balance 35,800 ✓,
   // portion 52,000 ✓) — it now only reserves the balance.
@@ -453,7 +453,7 @@ test('PD3. Executor backstop: cash drained between creation and approval → app
     body: { amount: 40000, recipient: 'مالك آخر', reason: 'سحب مالك يفرغ حصة الخزينة قبل الاعتماد', cashBoxId: 1 }
   });
   assert.equal(drain.status, 200, JSON.stringify(drain.json));
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 12000);
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 12000);
   // Net TB is UNCHANGED by the drawing (cash 1103 −40,000, drawings
   // 3201 +40,000 — both debit balances): 595,000 stays 595,000.
   assertBalanced(595000, 'after 40,000 owner drawing');
@@ -465,7 +465,7 @@ test('PD3. Executor backstop: cash drained between creation and approval → app
   });
   assert.equal(approve.status, 409, JSON.stringify(approve.json));
   assert.equal(approve.json.error, 'INSUFFICIENT_CASH');
-  const row = getDb().prepare('SELECT status, journal_entry_id FROM partner_withdrawals WHERE id = ?').get(w.json.withdrawal.id) as {
+  const row = await getDb().prepare('SELECT status, journal_entry_id FROM partner_withdrawals WHERE id = ?').get(w.json.withdrawal.id) as {
     status: string; journal_entry_id: number | null;
   };
   assert.equal(row.status, 'PENDING_APPROVAL');
@@ -483,7 +483,7 @@ test('PD3. Executor backstop: cash drained between creation and approval → app
 
 test('PD4. 3201 old path: registered partner is refused, non-partner owner still works', async () => {
   const admin = await loginAs('admin');
-  const cash = cashContainer('CNT-CB-FB');
+  const cash = await cashContainer('CNT-CB-FB');
   // Registered partner name «أ» → 409 USE_PARTNER_WITHDRAWAL.
   const blocked = await api(`/api/cash/containers/${cash.id}/profit-withdrawal`, {
     method: 'POST', token: admin,
@@ -504,17 +504,17 @@ test('PD4. 3201 old path: registered partner is refused, non-partner owner still
     body: { amount: 1000, recipient: 'مالك آخر', reason: 'سحب مالك غير شريك', cashBoxId: 1 }
   });
   assert.equal(ok.status, 200, JSON.stringify(ok.json));
-  const lines = journalLines(ok.json.journalEntryId as number);
+  const lines = await journalLines(ok.json.journalEntryId as number);
   assert.ok(lines.some((l) => l.code === '3201' && l.debit === 1000), 'Dr 3201 1,000 for non-partner owner');
   assertBalanced(595000, 'after 1,000 owner drawing (net TB unchanged: 1103 −1,000, 3201 +1,000)');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 11000, 'MAIN portion 12,000 (PD3 drain) − 1,000 = 11,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 11000, 'MAIN portion 12,000 (PD3 drain) − 1,000 = 11,000');
 });
 
 test('PD5. Withdrawal reversal returns cash to the CB-MAIN portion and restores the partner balance', async () => {
   const admin = await loginAs('admin');
   const mgr = await loginAs('manager');
-  const cash = cashContainer('CNT-CB-FB');
-  const partnerB = (getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
+  const cash = await cashContainer('CNT-CB-FB');
+  const partnerB = (await getDb().prepare(`SELECT id FROM partners WHERE name_ar = 'ب'`).get() as { id: number }).id;
   const before = await api(`/api/profit-distributions/partners/${partnerB}/balance`, { token: admin });
   assert.equal(before.json.balance.available, 35800);
 
@@ -536,7 +536,7 @@ test('PD5. Withdrawal reversal returns cash to the CB-MAIN portion and restores 
   });
   assert.equal(reverse.status, 200, JSON.stringify(reverse.json));
   assertBalanced(595000, 'after withdrawal reversal');
-  assert.equal(getPortionBalance(getDb(), 1, cash.id, 1), 11000, 'MAIN portion restored to 11,000');
+  assert.equal(await getPortionBalance(getDb(), 1, cash.id, 1), 11000, 'MAIN portion restored to 11,000');
   const after = await api(`/api/profit-distributions/partners/${partnerB}/balance`, { token: admin });
   assert.equal(after.json.balance.available, 35800, 'partner balance restored');
 });

@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 
 /**
  * Foreign-exchange helpers + half-day pricing.
@@ -23,57 +23,57 @@ export type FxRateResult = {
   unknown?: boolean;
 };
 
-export function getSetting(db: DatabaseSync, propertyId: number, key: string, defaultValue: string): string {
-  const row = db
+export async function getSetting(db: Db, propertyId: number, key: string, defaultValue: string): Promise<string> {
+  const row = await db
     .prepare('SELECT setting_value FROM hotel_settings WHERE property_id = ? AND setting_key = ?')
     .get(propertyId, key) as { setting_value: string } | undefined;
   return row ? row.setting_value : defaultValue;
 }
 
-export function setSetting(db: DatabaseSync, propertyId: number, key: string, value: string, userId?: number): void {
-  db.prepare(
+export async function setSetting(db: Db, propertyId: number, key: string, value: string, userId?: number): Promise<void> {
+  await db.prepare(
     `INSERT INTO hotel_settings (property_id, setting_key, setting_value, updated_by, updated_at)
-     VALUES (?, ?, ?, ?, datetime('now'))
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(property_id, setting_key) DO UPDATE
-       SET setting_value = excluded.setting_value, updated_by = excluded.updated_by, updated_at = datetime('now')`
-  ).run(propertyId, key, value, userId ?? null);
+       SET setting_value = excluded.setting_value, updated_by = excluded.updated_by, updated_at = excluded.updated_at`
+  ).run(propertyId, key, value, userId ?? null, new Date().toISOString());
 }
 
-export function getBaseCurrency(db: DatabaseSync, propertyId: number): string {
-  const row = db.prepare('SELECT currency FROM properties WHERE id = ?').get(propertyId) as
+export async function getBaseCurrency(db: Db, propertyId: number): Promise<string> {
+  const row = await db.prepare('SELECT currency FROM properties WHERE id = ?').get(propertyId) as
     | { currency: string }
     | undefined;
   return (row?.currency || 'EGP').toUpperCase();
 }
 
-export function getActiveCurrencies(db: DatabaseSync, propertyId: number): string[] {
-  const raw = getSetting(db, propertyId, 'active_currencies', '');
+export async function getActiveCurrencies(db: Db, propertyId: number): Promise<string[]> {
+  const raw = await getSetting(db, propertyId, 'active_currencies', '');
   const list = raw
     .split(',')
     .map((c) => c.trim().toUpperCase())
     .filter(Boolean);
   const active = list.length > 0 ? list : [...ACTIVE_CURRENCIES];
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   if (!active.includes(base)) active.unshift(base);
   return [...new Set(active)];
 }
 
-export function getFxStaleHours(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'fx_stale_hours', '24'));
+export async function getFxStaleHours(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'fx_stale_hours', '24'));
   return Number.isFinite(raw) && raw > 0 ? raw : 24;
 }
 
-export function getStoredRate(
-  db: DatabaseSync,
+export async function getStoredRate(
+  db: Db,
   propertyId: number,
   from: string,
   to: string
-): { rate: number; source: string; fetchedAt: string } | null {
-  const row = db
+): Promise<{ rate: number; source: string; fetchedAt: string } | null> {
+  const row = await db
     .prepare(
       `SELECT rate, source, fetched_at FROM exchange_rates
        WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+       ORDER BY fetched_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, from.toUpperCase(), to.toUpperCase()) as
     | { rate: number; source: string; fetched_at: string }
@@ -85,11 +85,11 @@ export function getStoredRate(
   // every USD→EGP conversion on a fresh install silently fell back to
   // `?? 1` at the call sites and added dollars 1:1 to pounds. The
   // inverted rate is the same rate, not an estimate.
-  const reverse = db
+  const reverse = await db
     .prepare(
       `SELECT rate, source, fetched_at FROM exchange_rates
        WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+       ORDER BY fetched_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, to.toUpperCase(), from.toUpperCase()) as
     | { rate: number; source: string; fetched_at: string }
@@ -107,17 +107,17 @@ export function getStoredRate(
  * null instead of silently converting 1:1 (the audit leftover: every
  * `getStoredRate(...)?.rate ?? 1` call site did exactly that).
  */
-export function storedRateOrNull(
-  db: DatabaseSync,
+export async function storedRateOrNull(
+  db: Db,
   propertyId: number,
   from: string,
   to: string
-): number | null {
+): Promise<number | null> {
   const f = String(from || '').toUpperCase();
   const t = String(to || '').toUpperCase();
   if (!f || !t) return null;
   if (f === t) return 1;
-  return getStoredRate(db, propertyId, f, t)?.rate ?? null;
+  return (await getStoredRate(db, propertyId, f, t))?.rate ?? null;
 }
 
 export type BaseTotal = { total: number; unconvertedCurrencies: string[] };
@@ -129,19 +129,19 @@ export type BaseTotal = { total: number; unconvertedCurrencies: string[] };
  * currency is reported in `unconvertedCurrencies`, so the caller can
  * show a "no rate" warning instead of a wrong total.
  */
-export function sumInBaseCurrency(
-  db: DatabaseSync,
+export async function sumInBaseCurrency(
+  db: Db,
   propertyId: number,
   items: Array<{ amount: number; currency: string }>
-): BaseTotal {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<BaseTotal> {
+  const base = await getBaseCurrency(db, propertyId);
   let total = 0;
   const unconverted = new Set<string>();
   for (const it of items) {
     const cur = String(it.currency || base).toUpperCase();
     const amount = Number(it.amount || 0);
     if (amount === 0) continue;
-    const rate = storedRateOrNull(db, propertyId, cur, base);
+    const rate = await storedRateOrNull(db, propertyId, cur, base);
     if (rate === null) {
       unconverted.add(cur);
       continue;
@@ -151,18 +151,18 @@ export function sumInBaseCurrency(
   return { total, unconvertedCurrencies: [...unconverted].sort() };
 }
 
-function storeRate(
-  db: DatabaseSync,
+async function storeRate(
+  db: Db,
   propertyId: number,
   from: string,
   to: string,
   rate: number,
   source: string,
   fetchedAt: string
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at, is_manual)
-     VALUES (?, ?, ?, ?, ?, ?, 0)`
+     VALUES (?, ?, ?, ?, ?, ?, false)`
   ).run(propertyId, from.toUpperCase(), to.toUpperCase(), rate, source, fetchedAt);
 }
 
@@ -172,18 +172,18 @@ function storeRate(
  * live-fetched rates; later live refreshes append new rows and the
  * latest row wins, so a manual rate never silently rewrites history.
  */
-export function storeManualRate(
-  db: DatabaseSync,
+export async function storeManualRate(
+  db: Db,
   propertyId: number,
   from: string,
   to: string,
   rate: number,
   userId?: number
-): { rate: number; source: string; fetchedAt: string } {
+): Promise<{ rate: number; source: string; fetchedAt: string }> {
   const fetchedAt = new Date().toISOString();
-  db.prepare(
+  await db.prepare(
     `INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at, is_manual, updated_by)
-     VALUES (?, ?, ?, ?, 'MANUAL', ?, 1, ?)`
+     VALUES (?, ?, ?, ?, 'MANUAL', ?, true, ?)`
   ).run(propertyId, from.toUpperCase(), to.toUpperCase(), rate, fetchedAt, userId ?? null);
   return { rate, source: 'MANUAL', fetchedAt };
 }
@@ -193,33 +193,33 @@ export function storeManualRate(
  * manual flag — the Cash page FX strip reads stored rates only, so it
  * never triggers a live fetch just by opening the page.
  */
-export function getStoredRateDetail(
-  db: DatabaseSync,
+export async function getStoredRateDetail(
+  db: Db,
   propertyId: number,
   from: string,
   to: string
-): { rate: number; source: string; fetchedAt: string; isManual: boolean } | null {
-  const row = db
+): Promise<{ rate: number; source: string; fetchedAt: string; isManual: boolean } | null> {
+  const row = await db
     .prepare(
       `SELECT rate, source, fetched_at, is_manual FROM exchange_rates
        WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+       ORDER BY fetched_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, from.toUpperCase(), to.toUpperCase()) as
     | { rate: number; source: string; fetched_at: string; is_manual: number }
     | undefined;
-  if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at, isManual: row.is_manual === 1 };
-  const reverse = db
+  if (row) return { rate: row.rate, source: row.source, fetchedAt: row.fetched_at, isManual: Boolean(row.is_manual) };
+  const reverse = await db
     .prepare(
       `SELECT rate, source, fetched_at, is_manual FROM exchange_rates
        WHERE property_id = ? AND currency_from = ? AND currency_to = ?
-       ORDER BY datetime(fetched_at) DESC, id DESC LIMIT 1`
+       ORDER BY fetched_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, to.toUpperCase(), from.toUpperCase()) as
     | { rate: number; source: string; fetched_at: string; is_manual: number }
     | undefined;
   if (reverse && Number(reverse.rate) > 0) {
-    return { rate: 1 / Number(reverse.rate), source: `${reverse.source} (inverted)`, fetchedAt: reverse.fetched_at, isManual: reverse.is_manual === 1 };
+    return { rate: 1 / Number(reverse.rate), source: `${reverse.source} (inverted)`, fetchedAt: reverse.fetched_at, isManual: Boolean(reverse.is_manual) };
   }
   return null;
 }
@@ -266,7 +266,7 @@ const FX_PROVIDERS: Record<string, { url: (from: string, to: string) => string; 
 export async function fetchLiveRate(
   from: string,
   to: string,
-  db?: DatabaseSync,
+  db?: Db,
   propertyId?: number
 ): Promise<{ rate: number; source: string; fetchedAt: string } | null> {
   const fromU = from.toUpperCase();
@@ -275,7 +275,7 @@ export async function fetchLiveRate(
   let order = ['open.er-api.com', 'frankfurter'];
   if (db && propertyId !== undefined) {
     try {
-      const row = db.prepare('SELECT fx_source_primary, fx_source_fallback FROM properties WHERE id = ?').get(propertyId) as
+      const row = await db.prepare('SELECT fx_source_primary, fx_source_fallback FROM properties WHERE id = ?').get(propertyId) as
         | { fx_source_primary: string; fx_source_fallback: string }
         | undefined;
       const wanted = [row?.fx_source_primary, row?.fx_source_fallback].filter((s): s is string => !!s && !!FX_PROVIDERS[s]);
@@ -305,7 +305,7 @@ export async function fetchLiveRate(
       if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) continue;
       if (db && propertyId !== undefined) {
         try {
-          storeRate(db, propertyId, fromU, toU, rate, attempt.source, fetchedAt);
+          await storeRate(db, propertyId, fromU, toU, rate, attempt.source, fetchedAt);
         } catch {
           // Caching must never break pricing.
         }
@@ -320,7 +320,7 @@ export async function fetchLiveRate(
 }
 
 export async function getExchangeRate(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   from: string,
   to: string,
@@ -336,7 +336,7 @@ export async function getExchangeRate(
     const live = await fetchLiveRate(fromU, toU, db, propertyId);
     if (live) return { rate: live.rate, source: live.source, fetchedAt: live.fetchedAt, stale: false };
   }
-  const stored = getStoredRate(db, propertyId, fromU, toU);
+  const stored = await getStoredRate(db, propertyId, fromU, toU);
   if (stored) {
     // Stale means OLDER than the configured threshold (fx_stale_hours,
     // default 24) — a rate fetched 5 minutes ago is NOT stale just because
@@ -348,7 +348,7 @@ export async function getExchangeRate(
       rate: stored.rate,
       source: stored.source,
       fetchedAt: stored.fetchedAt,
-      stale: ageHours > getFxStaleHours(db, propertyId),
+      stale: ageHours > await getFxStaleHours(db, propertyId),
       staleHours: ageHours
     };
   }
@@ -377,7 +377,7 @@ export type ConversionResult = {
  * from a USD due: every conversion goes through a real rate.
  */
 export async function convertAmountToCurrency(
-  db: DatabaseSync,
+  db: Db,
   propertyId: number,
   amount: number,
   from: string,
@@ -399,7 +399,7 @@ export async function convertAmountToCurrency(
       staleHours: direct.staleHours
     };
   }
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   if (fromU !== base && toU !== base) {
     const leg1 = await getExchangeRate(db, propertyId, fromU, base);
     const leg2 = await getExchangeRate(db, propertyId, base, toU);
@@ -420,8 +420,8 @@ export async function convertAmountToCurrency(
 
 // ===== Half-day =====
 
-export function getHalfDayPercent(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'half_day_percent', '50'));
+export async function getHalfDayPercent(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'half_day_percent', '50'));
   if (!Number.isFinite(raw)) return 50;
   return Math.min(100, Math.max(0, raw));
 }

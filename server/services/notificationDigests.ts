@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { getBookingFinancialSummary } from './reservationService.ts';
+import type { Db } from '../db/database.ts';
 import { computeCollections, getWindowState } from './collectionService.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getStoredRate, rateAgeHours } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
@@ -62,9 +62,9 @@ export interface DigestResult {
  * on the same day refreshes (never duplicates) the same rows.
  * Returns the type codes of rows created or refreshed this call.
  */
-export function runNotificationDigests(db: DatabaseSync, propertyId: number): DigestResult {
+export async function runNotificationDigests(db: Db, propertyId: number): Promise<DigestResult> {
   const created: string[] = [];
-  const prop = db.prepare('SELECT timezone, check_out_time FROM properties WHERE id = ?').get(propertyId) as
+  const prop = await db.prepare('SELECT timezone, check_out_time FROM properties WHERE id = ?').get(propertyId) as
     | { timezone: string; check_out_time: string }
     | undefined;
   const timezone = prop?.timezone || 'Africa/Cairo';
@@ -72,14 +72,14 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   const today = todayInTimezone(timezone);
   const tomorrow = addDaysISO(today, 1);
   const expiresAt = expiresIn48h();
-  const baseCurrency = getBaseCurrency(db, propertyId);
+  const baseCurrency = await getBaseCurrency(db, propertyId);
 
   const note = (type: string, ids: number[]) => {
     if (ids.length > 0) created.push(type);
   };
 
   // --- Arrivals today (one row: count + first room) ---
-  const arrivals = db
+  const arrivals = await db
     .prepare(
       `SELECT s.id, s.room_id, r.room_number, b.booking_number
        FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -88,7 +88,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     )
     .get(propertyId, today) as { room_number: string; booking_number: string } | undefined;
   const arrivalsCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CONFIRMED' AND check_in_date = ?`
       )
@@ -97,7 +97,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   if (arrivalsCount > 0 && arrivals) {
     note(
       'ARRIVALS_TODAY',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'ARRIVALS_TODAY',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -116,7 +116,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   }
 
   // --- Departures today (count + how many still owe money) ---
-  const depRows = db
+  const depRows = await db
     .prepare(
       `SELECT DISTINCT s.booking_id, r.room_number, b.booking_number
        FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -127,7 +127,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     let withBalance = 0;
     let withPendingOnly = 0;
     for (const row of depRows) {
-      const fin = getBookingFinancialSummary(db, row.booking_id);
+      const fin = await getBookingFinancialSummary(db, row.booking_id);
       // Guest view: a departure counts as "owing" only when the guest
       // still owes real money (guestDue). A booking covered only by
       // pending payments is counted separately — the guest is not
@@ -138,7 +138,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     const first = depRows[0];
     note(
       'DEPARTURES_TODAY',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'DEPARTURES_TODAY',
         severity: withBalance > 0 ? 'warning' : 'info',
@@ -169,7 +169,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
 
   // --- Overdue checkout: still CHECKED_IN past checkout time ---
   const nowTime = timeInTimezone(timezone);
-  const overdue = db
+  const overdue = await db
     .prepare(
       `SELECT s.id, s.check_out_date, r.room_number, b.booking_number
        FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -186,7 +186,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     const first = overdue[0];
     note(
       'OVERDUE_CHECKOUT',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'OVERDUE_CHECKOUT',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -209,7 +209,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // 2026-12-03), so this is a collection heads-up, not a "will block"
   // warning. Amounts come from getBookingFinancialSummary — the same
   // source the booking card uses.
-  const depBookings = db
+  const depBookings = await db
     .prepare(
       `SELECT DISTINCT b.id, b.booking_number, b.currency
        FROM bookings b JOIN stays s ON s.booking_id = b.id
@@ -220,7 +220,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     .all(propertyId, today, tomorrow) as Array<{ id: number; booking_number: string; currency: string }>;
   const unpaid: Array<{ booking_number: string; remaining: number; currency: string; bookingId: number }> = [];
   for (const b of depBookings) {
-    const fin = getBookingFinancialSummary(db, b.id);
+    const fin = await getBookingFinancialSummary(db, b.id);
     if (fin.depositExpected > 0 && fin.depositRemaining > 0.01) {
       unpaid.push({ booking_number: b.booking_number, remaining: fin.depositRemaining, currency: fin.currency, bookingId: b.id });
     }
@@ -229,7 +229,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     const worst = unpaid.sort((a, b) => b.remaining - a.remaining)[0];
     note(
       'DEPOSIT_UNPAID',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'DEPOSIT_UNPAID',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -248,7 +248,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   }
 
   // --- No-show: CONFIRMED, check-in date passed, never checked in ---
-  const noShows = db
+  const noShows = await db
     .prepare(
       `SELECT s.id, r.room_number, b.booking_number
        FROM stays s JOIN rooms r ON r.id = s.room_id JOIN bookings b ON b.id = s.booking_id
@@ -257,7 +257,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     )
     .get(propertyId, today) as { room_number: string; booking_number: string } | undefined;
   const noShowCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CONFIRMED' AND check_in_date < ?`
       )
@@ -266,7 +266,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   if (noShowCount > 0 && noShows) {
     note(
       'NO_SHOW',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'NO_SHOW',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -288,17 +288,17 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // One row per currency per day. Sync only (getStoredRate +
   // rateAgeHours + getFxStaleHours): the digest only judges the stored
   // rate, never the network — no live fetch here.
-  const active = getActiveCurrencies(db, propertyId).filter((c) => c !== baseCurrency);
-  const staleThreshold = getFxStaleHours(db, propertyId);
+  const active = (await getActiveCurrencies(db, propertyId)).filter((c) => c !== baseCurrency);
+  const staleThreshold = await getFxStaleHours(db, propertyId);
   for (const cur of active) {
-    const stored = getStoredRate(db, propertyId, cur, baseCurrency);
+    const stored = await getStoredRate(db, propertyId, cur, baseCurrency);
     const missing = stored === null;
     const staleHours = stored ? rateAgeHours(stored.fetchedAt) : null;
     const stale = missing || (staleHours !== null && staleHours > staleThreshold);
     if (!stale) continue;
     note(
       'FX_STALE',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'FX_STALE',
         severity: missing ? 'error' : 'warning',
@@ -327,12 +327,12 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // the window/monitor — one source of truth, approved payments only.
   // The digest NEVER stamps last_reminder_at: only a shown window does
   // (recordWindowShown), so the bell and the window stay one event.
-  const collections = computeCollections(db, propertyId, today);
+  const collections = await computeCollections(db, propertyId, today);
   if (collections.overdueRows.length > 0) {
     const worst = collections.overdueRows.sort((a, b) => b.daysLate - a.daysLate || b.overdue - a.overdue)[0];
     note(
       'COLLECTION_OVERDUE',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'COLLECTION_OVERDUE',
         audience: { roleCodes: ['HOTEL_MANAGER', 'FRONT_DESK_MANAGER'] },
@@ -350,12 +350,12 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
     );
   }
   const dueTodayRows = collections.rows.filter((r) => r.dueToday > 0.005);
-  const windowState = getWindowState(db, propertyId, dueTodayRows.length, today);
+  const windowState = await getWindowState(db, propertyId, dueTodayRows.length, today);
   if (dueTodayRows.length > 0 && windowState.show) {
     const first = dueTodayRows[0];
     note(
       'COLLECTION_DUE_TODAY',
-      emitNotification(db, {
+      await emitNotification(db, {
         propertyId,
         type: 'COLLECTION_DUE_TODAY',
         audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER'] },
@@ -383,7 +383,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // digest runs never re-send. Thresholds / master switch are
   // management settings (pending_aging_*); the digest never stamps
   // anything else here.
-  const aging = runPendingAgingEscalations(db, propertyId, today);
+  const aging = await runPendingAgingEscalations(db, propertyId, today);
   for (const t of aging.created) created.push(t);
 
   // --- Proactive morning briefing (wave 2, item 7): bell-only, 08:00+.
@@ -392,7 +392,7 @@ export function runNotificationDigests(db: DatabaseSync, propertyId: number): Di
   // first login after 08:00 delivers the briefing instead of losing
   // it. Before 08:00 it is a no-op; after 08:00 the dedup key keeps
   // it to one row per role per day.
-  const briefing = runMorningBriefing(db, propertyId);
+  const briefing = await runMorningBriefing(db, propertyId);
   if (briefing.created) created.push('MORNING_BRIEFING');
 
   return { created, checkedAt: new Date().toISOString() };

@@ -137,7 +137,7 @@ export async function cropUnwarpedStrip(
   const angleDeg = stripTopEdgeAngleDeg(corners);
   // A straight strip needs no rotation (and no pointless resample).
   if (Math.abs(angleDeg) < 0.25) {
-    return sharp(aabb)
+    return await sharp(aabb)
       .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
       .greyscale()
       .png()
@@ -169,7 +169,7 @@ export async function cropUnwarpedStrip(
   const mx1 = Math.min(newW, Math.ceil(Math.max(...mapped.map((p) => p.x)) + 2));
   const my1 = Math.min(newH, Math.ceil(Math.max(...mapped.map((p) => p.y)) + 2));
   if (mx1 - mx0 < 10 || my1 - my0 < 10) throw new Error('unwarpedStrip: rotated strip region too small');
-  return sharp(rotated)
+  return await sharp(rotated)
     .extract({ left: mx0, top: my0, width: mx1 - mx0, height: my1 - my0 })
     .resize({ width: 1600, withoutEnlargement: true, kernel: 'lanczos3' })
     .greyscale()

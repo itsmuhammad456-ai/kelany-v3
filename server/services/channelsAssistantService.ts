@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import {
   getChannelByCode,
@@ -10,6 +10,13 @@ import {
 import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
 import { MONTH_NAMES_AR, formatDateAr } from './availabilityAssistantService.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+
+/** First day of the month after `month` (YYYY-MM) — for dialect-neutral month ranges. */
+function nextMonthStart(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+}
+
 
 /**
  * Channels for the Kelany assistant (read-only).
@@ -274,16 +281,16 @@ function lineStatus(received: number, net: number): ChannelStayItem['status'] {
 }
 
 /** Received so far for one stay, from the settlement lines (money actually arrived). */
-function receivedForStay(db: DatabaseSync, stayId: number): number {
-  const row = db
+async function receivedForStay(db: Db, stayId: number): Promise<number> {
+  const row = await db
     .prepare('SELECT COALESCE(SUM(received), 0) AS t FROM channel_settlement_lines WHERE stay_id = ?')
     .get(stayId) as { t: number };
   return roundMoney(Number(row.t || 0));
 }
 
 /** True when a stay has any settlement line at all (a settlement was generated for it). */
-function stayHasSettlement(db: DatabaseSync, stayId: number): boolean {
-  const row = db.prepare('SELECT 1 AS x FROM channel_settlement_lines WHERE stay_id = ? LIMIT 1').get(stayId) as
+async function stayHasSettlement(db: Db, stayId: number): Promise<boolean> {
+  const row = await db.prepare('SELECT 1 AS x FROM channel_settlement_lines WHERE stay_id = ? LIMIT 1').get(stayId) as
     | { x: number }
     | undefined;
   return !!row;
@@ -299,32 +306,32 @@ interface MonthStayRow {
  * whose check-out falls in the month — the exact set
  * generateMonthlySettlement rebuilds from. Scoped when createdBy is set.
  */
-function monthStayIds(
-  db: DatabaseSync,
+async function monthStayIds(
+  db: Db,
   pid: number,
   channelId: number,
   periodMonth: string,
   createdBy: number | null
-): MonthStayRow[] {
-  const rows = db
+): Promise<MonthStayRow[]> {
+  const rows = await db
     .prepare(
       `SELECT s.id, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
        FROM stays s JOIN bookings b ON b.id = s.booking_id
        LEFT JOIN guests g ON g.id = b.primary_guest_id
        WHERE s.property_id = ? AND b.channel_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED'
          AND s.extension_of_stay_id IS NULL AND s.status = 'CHECKED_OUT'
-         AND substr(s.check_out_date, 1, 7) = ?
+         AND s.check_out_date >= ? AND s.check_out_date < ?
          ${createdBy !== null ? 'AND b.created_by = ?' : ''}
        ORDER BY s.check_out_date ASC, s.id ASC`
     )
-    .all(pid, channelId, periodMonth, ...(createdBy !== null ? [createdBy] : [])) as Array<{ id: number; guest_name: string }>;
+    .all(pid, channelId, `${periodMonth}-01`, nextMonthStart(periodMonth), ...(createdBy !== null ? [createdBy] : [])) as Array<{ id: number; guest_name: string }>;
   return rows.map((r) => ({ id: Number(r.id), guestName: String(r.guest_name || '') }));
 }
 
-function stayItem(db: DatabaseSync, pid: number, stayId: number, guestName: string): ChannelStayItem | null {
-  const m = stayChannelMoney(db, pid, stayId);
+async function stayItem(db: Db, pid: number, stayId: number, guestName: string): Promise<ChannelStayItem | null> {
+  const m = await stayChannelMoney(db, pid, stayId);
   if (!m) return null;
-  const received = receivedForStay(db, stayId);
+  const received = await receivedForStay(db, stayId);
   const remaining = roundMoney(Math.max(0, m.net - received));
   const status = lineStatus(received, m.net);
   return {
@@ -343,7 +350,7 @@ function stayItem(db: DatabaseSync, pid: number, stayId: number, guestName: stri
     status,
     statusAr: LINE_STATUS_AR[status],
     currency: m.currency,
-    hasSettlement: stayHasSettlement(db, stayId)
+    hasSettlement: await stayHasSettlement(db, stayId)
   };
 }
 
@@ -356,19 +363,18 @@ interface Totals {
   unconvertedCurrencies: string[];
 }
 
-function totalsOf(db: DatabaseSync, pid: number, items: ChannelStayItem[], base: string): Totals {
-  const sum = (key: 'gross' | 'commission' | 'net' | 'received'): { total: number; unconvertedCurrencies: string[] } => {
-    const converted = sumInBaseCurrency(
-      db,
+async function totalsOf(db: Db, pid: number, items: ChannelStayItem[], base: string): Promise<Totals> {
+  const sum = async (key: 'gross' | 'commission' | 'net' | 'received'): Promise<{ total: number; unconvertedCurrencies: string[] }> => {
+    const converted = await sumInBaseCurrency(db,
       pid,
       items.map((i) => ({ amount: Number(i[key] || 0), currency: i.currency || base }))
     );
     return converted;
   };
-  const gross = sum('gross');
-  const commission = sum('commission');
-  const net = sum('net');
-  const received = sum('received');
+  const gross = await sum('gross');
+  const commission = await sum('commission');
+  const net = await sum('net');
+  const received = await sum('received');
   const unconverted = [...new Set([...gross.unconvertedCurrencies, ...commission.unconvertedCurrencies, ...net.unconvertedCurrencies, ...received.unconvertedCurrencies])].sort();
   return {
     gross: gross.total,
@@ -380,13 +386,13 @@ function totalsOf(db: DatabaseSync, pid: number, items: ChannelStayItem[], base:
   };
 }
 
-function storedMonthlySettlement(
-  db: DatabaseSync,
+async function storedMonthlySettlement(
+  db: Db,
   pid: number,
   channelId: number,
   periodMonth: string
-): StoredSettlementInfo | null {
-  const row = db
+): Promise<StoredSettlementInfo | null> {
+  const row = await db
     .prepare(
       `SELECT id, status, net_expected, received_total, variance FROM channel_settlements
        WHERE property_id = ? AND channel_id = ? AND period_month = ? AND stay_id IS NULL`
@@ -406,14 +412,14 @@ function storedMonthlySettlement(
   };
 }
 
-function richBase(
-  db: DatabaseSync,
+async function richBase(
+  db: Db,
   pid: number,
   section: ChannelsRich['section'],
   periodMonth: string,
   channel: ChannelRow | null,
   scope: Scope
-): Omit<ChannelsRich, 'summary' | 'stays' | 'staysTotal' | 'settlement' | 'channels' | 'booking' | 'unconvertedCurrencies'> {
+): Promise<Omit<ChannelsRich, 'summary' | 'stays' | 'staysTotal' | 'settlement' | 'channels' | 'booking' | 'unconvertedCurrencies'>> {
   return {
     kind: 'channels',
     section,
@@ -421,7 +427,7 @@ function richBase(
     periodLabel: monthLabel(periodMonth),
     channelCode: channel ? String(channel.code) : null,
     channelNameAr: channel ? String(channel.name_ar) : null,
-    baseCurrency: getBaseCurrency(db, pid),
+    baseCurrency: await getBaseCurrency(db, pid),
     ownOnly: !scope.seeAll
   };
 }
@@ -432,21 +438,21 @@ function sourcesFor(periodMonth: string): string[] {
 
 /* ------------------------- monthly (Booking.com) ------------------------- */
 
-export function getChannelsMonthlyAnswer(
-  db: DatabaseSync,
+export async function getChannelsMonthlyAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   opts: { channelCode?: string | null; periodMonth?: string }
-): { answer: string; rich: ChannelsRich; sources: string[] } | null {
+): Promise<{ answer: string; rich: ChannelsRich; sources: string[] } | null> {
   if (!canSeeChannels(user)) return null;
   const scope = scopeFor(user);
   const periodMonth = opts.periodMonth || formatDateISO().slice(0, 7);
-  const channel = getChannelByCode(db, pid, opts.channelCode || MONTHLY_CHANNEL_CODE) || getChannelByCode(db, pid, MONTHLY_CHANNEL_CODE);
+  const channel = await getChannelByCode(db, pid, opts.channelCode || MONTHLY_CHANNEL_CODE) || await getChannelByCode(db, pid, MONTHLY_CHANNEL_CODE);
   if (!channel) {
     return {
       answer: 'لا توجد قناة بوكينج دوت كوم مسجلة في النظام.',
       rich: {
-        ...richBase(db, pid, 'monthly', periodMonth, null, scope),
+        ...await richBase(db, pid, 'monthly', periodMonth, null, scope),
         summary: { gross: 0, commission: 0, net: 0, received: 0, remaining: 0, staysCount: 0, settledCount: 0, openCount: 0, commissionRate: null },
         stays: [],
         staysTotal: 0,
@@ -458,20 +464,20 @@ export function getChannelsMonthlyAnswer(
       sources: sourcesFor(periodMonth)
     };
   }
-  const stayRows = monthStayIds(db, pid, channel.id, periodMonth, scope.createdBy);
-  const items = stayRows.map((r) => stayItem(db, pid, r.id, r.guestName)).filter((x): x is ChannelStayItem => x !== null);
-  const totals = totalsOf(db, pid, items, getBaseCurrency(db, pid));
+  const stayRows = await monthStayIds(db, pid, channel.id, periodMonth, scope.createdBy);
+  const items = (await Promise.all(stayRows.map(async (r) => await stayItem(db, pid, r.id, r.guestName)))).filter((x): x is ChannelStayItem => x !== null);
+  const totals = await totalsOf(db, pid, items, await getBaseCurrency(db, pid));
   const settledCount = items.filter((i) => i.status === 'RECEIVED').length;
   const openCount = items.length - settledCount;
-  const stored = storedMonthlySettlement(db, pid, channel.id, periodMonth);
+  const stored = await storedMonthlySettlement(db, pid, channel.id, periodMonth);
   if (stored) {
     stored.storedStale = Math.abs(stored.netExpected - totals.net) > 0.005 || Math.abs(stored.receivedTotal - totals.received) > 0.005;
   }
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const fmt = (n: number) => `${n.toLocaleString('en-US')} ${base}`;
   const ownPart = scope.seeAll ? '' : ' (حجوزاتك فقط)';
   const rich: ChannelsRich = {
-    ...richBase(db, pid, 'monthly', periodMonth, channel, scope),
+    ...await richBase(db, pid, 'monthly', periodMonth, channel, scope),
     summary: {
       gross: totals.gross,
       commission: totals.commission,
@@ -524,28 +530,28 @@ export function getChannelsMonthlyAnswer(
 
 /* ------------------------- commission ------------------------- */
 
-export function getChannelCommissionAnswer(
-  db: DatabaseSync,
+export async function getChannelCommissionAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   opts: { channelCode?: string | null; periodMonth?: string }
-): { answer: string; rich: ChannelsRich; sources: string[] } | null {
+): Promise<{ answer: string; rich: ChannelsRich; sources: string[] } | null> {
   if (!canSeeChannels(user)) return null;
   const scope = scopeFor(user);
   const periodMonth = opts.periodMonth || formatDateISO().slice(0, 7);
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const fmt = (n: number) => `${n.toLocaleString('en-US')} ${base}`;
   const ownPart = scope.seeAll ? '' : ' (حجوزاتك فقط)';
-  const channels = db
-    .prepare('SELECT * FROM channels WHERE property_id = ? AND is_active = 1 ORDER BY id ASC')
+  const channels = await db
+    .prepare('SELECT * FROM channels WHERE property_id = ? AND is_active ORDER BY id ASC')
     .all(pid) as unknown as ChannelRow[];
   const wanted = opts.channelCode ? channels.filter((c) => String(c.code).toUpperCase() === String(opts.channelCode).toUpperCase()) : channels;
   const rows: ChannelCommissionRow[] = [];
   for (const ch of wanted) {
-    const stayRows = monthStayIds(db, pid, ch.id, periodMonth, scope.createdBy);
-    const items = stayRows.map((r) => stayItem(db, pid, r.id, r.guestName)).filter((x): x is ChannelStayItem => x !== null);
-    const totals = totalsOf(db, pid, items, base);
-    const allTime = db
+    const stayRows = await monthStayIds(db, pid, ch.id, periodMonth, scope.createdBy);
+    const items = (await Promise.all(stayRows.map(async (r) => await stayItem(db, pid, r.id, r.guestName)))).filter((x): x is ChannelStayItem => x !== null);
+    const totals = await totalsOf(db, pid, items, base);
+    const allTime = await db
       .prepare('SELECT COALESCE(SUM(commission_total), 0) AS t FROM channel_settlements WHERE property_id = ? AND channel_id = ?')
       .get(pid, ch.id) as { t: number };
     rows.push({
@@ -568,7 +574,7 @@ export function getChannelCommissionAnswer(
   const monthGross = roundMoney(rows.reduce((s, r) => s + r.monthGross, 0));
   const first = wanted[0] || null;
   const rich: ChannelsRich = {
-    ...richBase(db, pid, 'commission', periodMonth, first, scope),
+    ...await richBase(db, pid, 'commission', periodMonth, first, scope),
     summary: {
       gross: monthGross,
       commission: monthCommission,
@@ -608,24 +614,24 @@ export function getChannelCommissionAnswer(
 
 /* ------------------------- Airbnb (per reservation) ------------------------- */
 
-export function getChannelAirbnbAnswer(
-  db: DatabaseSync,
+export async function getChannelAirbnbAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   opts: { periodMonth?: string }
-): { answer: string; rich: ChannelsRich; sources: string[] } | null {
+): Promise<{ answer: string; rich: ChannelsRich; sources: string[] } | null> {
   if (!canSeeChannels(user)) return null;
   const scope = scopeFor(user);
   const periodMonth = opts.periodMonth || formatDateISO().slice(0, 7);
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const fmt = (n: number) => `${n.toLocaleString('en-US')} ${base}`;
   const ownPart = scope.seeAll ? '' : ' (حجوزاتك فقط)';
-  const channel = getChannelByCode(db, pid, PER_RESERVATION_CHANNEL_CODE);
+  const channel = await getChannelByCode(db, pid, PER_RESERVATION_CHANNEL_CODE);
   if (!channel) {
     return {
       answer: 'لا توجد قناة إير بي إن بي مسجلة في النظام.',
       rich: {
-        ...richBase(db, pid, 'airbnb', periodMonth, null, scope),
+        ...await richBase(db, pid, 'airbnb', periodMonth, null, scope),
         summary: { gross: 0, commission: 0, net: 0, received: 0, remaining: 0, staysCount: 0, settledCount: 0, openCount: 0, commissionRate: null },
         stays: [],
         staysTotal: 0,
@@ -638,7 +644,7 @@ export function getChannelAirbnbAnswer(
     };
   }
   // Stored per-reservation settlements (stay_id set), optionally for one month.
-  const storedRows = db
+  const storedRows = await db
     .prepare(
       `SELECT cs.id AS settlement_id, cs.status AS settlement_status, s.id AS stay_id,
               COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
@@ -647,11 +653,11 @@ export function getChannelAirbnbAnswer(
        JOIN bookings b ON b.id = s.booking_id
        LEFT JOIN guests g ON g.id = b.primary_guest_id
        WHERE cs.property_id = ? AND cs.channel_id = ? AND cs.stay_id IS NOT NULL
-         ${opts.periodMonth ? 'AND substr(s.check_out_date, 1, 7) = ?' : ''}
+         ${opts.periodMonth ? 'AND s.check_out_date >= ? AND s.check_out_date < ?' : ''}
          ${scope.createdBy !== null ? 'AND b.created_by = ?' : ''}
        ORDER BY s.check_out_date ASC, s.id ASC`
     )
-    .all(pid, channel.id, ...(opts.periodMonth ? [opts.periodMonth] : []), ...(scope.createdBy !== null ? [scope.createdBy] : [])) as Array<{
+    .all(pid, channel.id, ...(opts.periodMonth ? [`${opts.periodMonth}-01`, nextMonthStart(opts.periodMonth)] : []), ...(scope.createdBy !== null ? [scope.createdBy] : [])) as Array<{
     settlement_id: number;
     settlement_status: string;
     stay_id: number;
@@ -660,7 +666,7 @@ export function getChannelAirbnbAnswer(
   const items: ChannelStayItem[] = [];
   const settledIds = new Set<number>();
   for (const row of storedRows) {
-    const item = stayItem(db, pid, Number(row.stay_id), String(row.guest_name || ''));
+    const item = await stayItem(db, pid, Number(row.stay_id), String(row.guest_name || ''));
     if (item) {
       items.push(item);
       settledIds.add(Number(row.stay_id));
@@ -670,8 +676,8 @@ export function getChannelAirbnbAnswer(
   // way, shown as «بلا تسوية مسجلة». With no month filter this covers
   // every checked-out stay, not just this month's.
   const unsettledRows = opts.periodMonth
-    ? monthStayIds(db, pid, channel.id, opts.periodMonth, scope.createdBy)
-    : (db
+    ? await monthStayIds(db, pid, channel.id, opts.periodMonth, scope.createdBy)
+    : (await db
         .prepare(
           `SELECT s.id, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
            FROM stays s JOIN bookings b ON b.id = s.booking_id
@@ -687,14 +693,14 @@ export function getChannelAirbnbAnswer(
       }));
   for (const r of unsettledRows) {
     if (settledIds.has(r.id)) continue;
-    const item = stayItem(db, pid, r.id, r.guestName);
+    const item = await stayItem(db, pid, r.id, r.guestName);
     if (item) items.push(item);
   }
   items.sort((a, b) => (a.checkOut < b.checkOut ? -1 : a.checkOut > b.checkOut ? 1 : a.stayId - b.stayId));
-  const totals = totalsOf(db, pid, items, base);
+  const totals = await totalsOf(db, pid, items, base);
   const settledCount = items.filter((i) => i.status === 'RECEIVED').length;
   const rich: ChannelsRich = {
-    ...richBase(db, pid, 'airbnb', periodMonth, channel, scope),
+    ...await richBase(db, pid, 'airbnb', periodMonth, channel, scope),
     summary: {
       gross: totals.gross,
       commission: totals.commission,
@@ -743,32 +749,32 @@ export function getChannelAirbnbAnswer(
 
 /* ------------------------- collection status ------------------------- */
 
-export function getChannelCollectionAnswer(
-  db: DatabaseSync,
+export async function getChannelCollectionAnswer(
+  db: Db,
   pid: number,
   user: AuthUser,
   opts: { channelCode?: string | null; bookingNumber?: string | null; roomNumber?: string | null }
-): { answer: string; rich: ChannelsRich; sources: string[] } | null {
+): Promise<{ answer: string; rich: ChannelsRich; sources: string[] } | null> {
   if (!canSeeChannels(user)) return null;
   const scope = scopeFor(user);
   const periodMonth = formatDateISO().slice(0, 7);
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const fmt = (n: number) => `${n.toLocaleString('en-US')} ${base}`;
   const ownPart = scope.seeAll ? '' : ' (حجوزاتك فقط)';
 
   // One booking: resolve by booking number, else by room's current/staying channel booking.
   let bookingId: number | null = null;
   if (opts.bookingNumber) {
-    const row = db
+    const row = await db
       .prepare('SELECT id FROM bookings WHERE property_id = ? AND booking_number = ?')
       .get(pid, String(opts.bookingNumber).toUpperCase()) as { id: number } | undefined;
     bookingId = row ? Number(row.id) : null;
   } else if (opts.roomNumber) {
-    const room = db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, String(opts.roomNumber)) as
+    const room = await db.prepare('SELECT id FROM rooms WHERE property_id = ? AND room_number = ?').get(pid, String(opts.roomNumber)) as
       | { id: number }
       | undefined;
     if (room) {
-      const row = db
+      const row = await db
         .prepare(
           `SELECT s.booking_id AS id FROM stays s JOIN bookings b ON b.id = s.booking_id
            WHERE s.property_id = ? AND s.room_id = ? AND b.channel_id IS NOT NULL
@@ -781,7 +787,7 @@ export function getChannelCollectionAnswer(
   }
 
   if (bookingId !== null) {
-    const booking = db
+    const booking = await db
       .prepare(
         `SELECT b.*, c.name_ar AS channel_name_ar, c.code AS channel_code
          FROM bookings b LEFT JOIN channels c ON c.id = b.channel_id
@@ -794,7 +800,7 @@ export function getChannelCollectionAnswer(
       return {
         answer: `الحجز ${opts.bookingNumber || `غرفة ${opts.roomNumber}`} ليس حجز قناة — لا يوجد مستحق من قناة عليه.`,
         rich: {
-          ...richBase(db, pid, 'collection', periodMonth, null, scope),
+          ...await richBase(db, pid, 'collection', periodMonth, null, scope),
           summary: { gross: 0, commission: 0, net: 0, received: 0, remaining: 0, staysCount: 0, settledCount: 0, openCount: 0, commissionRate: null },
           stays: [],
           staysTotal: 0,
@@ -810,7 +816,7 @@ export function getChannelCollectionAnswer(
       return {
         answer: 'الحجز ده مش من حجوزاتك — اسأل المدير عن تحصيله.',
         rich: {
-          ...richBase(db, pid, 'collection', periodMonth, null, scope),
+          ...await richBase(db, pid, 'collection', periodMonth, null, scope),
           summary: { gross: 0, commission: 0, net: 0, received: 0, remaining: 0, staysCount: 0, settledCount: 0, openCount: 0, commissionRate: null },
           stays: [],
           staysTotal: 0,
@@ -822,8 +828,8 @@ export function getChannelCollectionAnswer(
         sources: sourcesFor(periodMonth)
       };
     }
-    const channel = getChannelById(db, pid, booking.channel_id);
-    const stays = db
+    const channel = await getChannelById(db, pid, booking.channel_id);
+    const stays = await db
       .prepare(
         `SELECT s.id, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
          FROM stays s JOIN bookings b ON b.id = s.booking_id
@@ -833,11 +839,11 @@ export function getChannelCollectionAnswer(
          ORDER BY s.id ASC`
       )
       .all(bookingId) as Array<{ id: number; guest_name: string }>;
-    const items = stays.map((r) => stayItem(db, pid, Number(r.id), String(r.guest_name || ''))).filter((x): x is ChannelStayItem => x !== null);
-    const totals = totalsOf(db, pid, items, base);
-    const { outstanding } = getChannelOutstanding(db, pid, bookingId);
+    const items = (await Promise.all(stays.map(async (r) => await stayItem(db, pid, Number(r.id), String(r.guest_name || ''))))).filter((x): x is ChannelStayItem => x !== null);
+    const totals = await totalsOf(db, pid, items, base);
+    const { outstanding } = await getChannelOutstanding(db, pid, bookingId);
     const collected = items.length > 0 && outstanding <= 0.005;
-    const payouts = db
+    const payouts = await db
       .prepare(
         `SELECT p.reference, p.received_date, SUM(a.amount) AS amount, p.currency
          FROM channel_payout_allocations a
@@ -860,7 +866,7 @@ export function getChannelCollectionAnswer(
       payouts: payouts.map((p) => ({ reference: String(p.reference), receivedDate: String(p.received_date), amount: roundMoney(Number(p.amount || 0)), currency: String(p.currency) }))
     };
     const rich: ChannelsRich = {
-      ...richBase(db, pid, 'collection', periodMonth, channel || null, scope),
+      ...await richBase(db, pid, 'collection', periodMonth, channel || null, scope),
       summary: {
         gross: totals.gross,
         commission: totals.commission,
@@ -898,14 +904,14 @@ export function getChannelCollectionAnswer(
   }
 
   // No single booking: per-channel collection status (all in-scope channel bookings).
-  const channel = opts.channelCode ? getChannelByCode(db, pid, opts.channelCode) : null;
-  const channels = db
-    .prepare('SELECT * FROM channels WHERE property_id = ? AND is_active = 1 ORDER BY id ASC')
+  const channel = opts.channelCode ? await getChannelByCode(db, pid, opts.channelCode) : null;
+  const channels = await db
+    .prepare('SELECT * FROM channels WHERE property_id = ? AND is_active ORDER BY id ASC')
     .all(pid) as unknown as ChannelRow[];
   const wanted = channel ? channels.filter((c) => c.id === channel.id) : channels;
   const allItems: ChannelStayItem[] = [];
   for (const ch of wanted) {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT s.id, COALESCE(g.full_name_ar, g.full_name, '') AS guest_name
          FROM stays s JOIN bookings b ON b.id = s.booking_id
@@ -917,14 +923,14 @@ export function getChannelCollectionAnswer(
       )
       .all(pid, ch.id, ...(scope.createdBy !== null ? [scope.createdBy] : [])) as Array<{ id: number; guest_name: string }>;
     for (const r of rows) {
-      const item = stayItem(db, pid, Number(r.id), String(r.guest_name || ''));
+      const item = await stayItem(db, pid, Number(r.id), String(r.guest_name || ''));
       if (item) allItems.push(item);
     }
   }
-  const totals = totalsOf(db, pid, allItems, base);
+  const totals = await totalsOf(db, pid, allItems, base);
   const settledCount = allItems.filter((i) => i.status === 'RECEIVED').length;
   const rich: ChannelsRich = {
-    ...richBase(db, pid, 'collection', periodMonth, channel || null, scope),
+    ...await richBase(db, pid, 'collection', periodMonth, channel || null, scope),
     summary: {
       gross: totals.gross,
       commission: totals.commission,

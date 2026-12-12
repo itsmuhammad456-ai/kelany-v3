@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import { getBookingFinancialSummary, getAvailableRooms } from './reservationService.ts';
@@ -231,7 +231,7 @@ function emptyRich(
     vipLevel: String(guest.vip_level || 'STANDARD'),
     vipLabel: vipLabel(String(guest.vip_level || 'STANDARD')),
     vipReason: String(guest.vip_reason || ''),
-    isBlacklisted: Number(guest.is_blacklisted || 0) === 1,
+    isBlacklisted: Boolean(guest.is_blacklisted),
     blacklistReason: String(guest.blacklist_reason || ''),
     roomNumber: target.roomNumber,
     bookingNumber: String(target.bookingNumber || ''),
@@ -295,8 +295,8 @@ interface GuestRow {
   preferences_json: string | null;
 }
 
-function loadGuest(db: DatabaseSync, pid: number, guestId: number): GuestRow | null {
-  const row = db
+async function loadGuest(db: Db, pid: number, guestId: number): Promise<GuestRow | null> {
+  const row = await db
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone, vip_level, vip_reason,
               is_blacklisted, blacklist_reason, preferences_json
@@ -312,17 +312,17 @@ function loadGuest(db: DatabaseSync, pid: number, guestId: number): GuestRow | n
  * Own-only users see only bookings they created — anything else is
  * «not found», never a leak.
  */
-export function resolveFolioTarget(
-  db: DatabaseSync,
+export async function resolveFolioTarget(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): { status: 'ok'; target: FolioTarget } | { status: 'not-found'; message: string } | { status: 'ambiguous'; candidates: GuestCandidate[] } {
+): Promise<{ status: 'ok'; target: FolioTarget } | { status: 'not-found'; message: string } | { status: 'ambiguous'; candidates: GuestCandidate[] }> {
   const pid = user.propertyId;
   const seeAll = folioSeeAll(user);
   const userId = user.id;
 
-  const buildTarget = (bookingId: number): FolioTarget | null => {
-    const b = db
+  const buildTarget = async (bookingId: number): Promise<FolioTarget | null> => {
+    const b = await db
       .prepare(
         `SELECT b.id, b.booking_number, b.status, b.currency, b.primary_guest_id, b.created_by
          FROM bookings b WHERE b.id = ? AND b.property_id = ? AND b.status NOT IN ('CANCELLED','NO_SHOW')`
@@ -334,7 +334,7 @@ export function resolveFolioTarget(
     if (!seeAll && Number(b.created_by) !== userId) return null;
     // Current stay first (CHECKED_IN, then CONFIRMED), else the most
     // recent stay — the folio to explain is the stay the guest is on.
-    const stay = db
+    const stay = await db
       .prepare(
         `SELECT s.id, s.room_id, s.check_in_date, s.check_out_date, s.status, s.collection_mode,
                 r.room_number
@@ -363,17 +363,17 @@ export function resolveFolioTarget(
   };
 
   if (opts.bookingNumber) {
-    const row = db
+    const row = await db
       .prepare('SELECT id FROM bookings WHERE property_id = ? AND UPPER(booking_number) = ?')
       .get(pid, String(opts.bookingNumber).toUpperCase()) as { id: number } | undefined;
     if (!row) return { status: 'not-found', message: `لم أجد حجزًا برقم ${opts.bookingNumber}.` };
-    const target = buildTarget(Number(row.id));
+    const target = await buildTarget(Number(row.id));
     if (!target) return { status: 'not-found', message: `لم أجد حجزًا برقم ${opts.bookingNumber}.` };
     return { status: 'ok', target };
   }
 
   if (opts.roomNumber) {
-    const row = db
+    const row = await db
       .prepare(
         `SELECT b.id AS booking_id
          FROM stays s
@@ -386,14 +386,14 @@ export function resolveFolioTarget(
       )
       .get(pid, opts.roomNumber) as { booking_id: number } | undefined;
     if (!row) return { status: 'not-found', message: `لم أجد ضيفًا مقيمًا في غرفة ${opts.roomNumber} حاليًا.` };
-    const target = buildTarget(Number(row.booking_id));
+    const target = await buildTarget(Number(row.booking_id));
     if (!target) return { status: 'not-found', message: `لم أجد ضيفًا مقيمًا في غرفة ${opts.roomNumber} حاليًا.` };
     return { status: 'ok', target };
   }
 
   const q = String(opts.query || '').trim();
   if (!q) return { status: 'not-found', message: 'حدد الضيف باسمه أو برقم غرفته أو برقم الحجز.' };
-  const candidates = findGuestCandidates(db, pid, q, seeAll, userId);
+  const candidates = await findGuestCandidates(db, pid, q, seeAll, userId);
   if (candidates.length === 0) return { status: 'not-found', message: `لم أجد ضيفًا باسم «${q}».` };
   let guestId: number | null = null;
   if (candidates.length > 1) {
@@ -414,7 +414,7 @@ export function resolveFolioTarget(
   const scope = seeAll ? '' : 'AND b.created_by = ?';
   const params: Array<number | string> = [pid, guestId];
   if (!seeAll) params.push(userId);
-  const bk = db
+  const bk = await db
     .prepare(
       `SELECT b.id FROM bookings b
        WHERE b.property_id = ? AND b.primary_guest_id = ? AND b.status NOT IN ('CANCELLED','NO_SHOW') ${scope}
@@ -424,25 +424,25 @@ export function resolveFolioTarget(
     )
     .get(...params) as { id: number } | undefined;
   if (!bk) return { status: 'not-found', message: `الضيف «${q}» ليس له أي حجز — أو أن حجوزاته ليست من حجوزاتك.` };
-  const target = buildTarget(Number(bk.id));
+  const target = await buildTarget(Number(bk.id));
   if (!target) return { status: 'not-found', message: `الضيف «${q}» ليس له أي حجز — أو أن حجوزاته ليست من حجوزاتك.` };
   return { status: 'ok', target };
 }
 
 /** Fill a rich view with the folio figures from getBookingFinancialSummary (the booking card's own totals). */
-function fillFolioFigures(
-  db: DatabaseSync,
+async function fillFolioFigures(
+  db: Db,
   pid: number,
   rich: FolioRich,
   target: FolioTarget
-): { fin: ReturnType<typeof getBookingFinancialSummary>; chargeRows: FolioChargeRow[]; chargesTruncated: number; payments: FolioPaymentRow[] } {
-  const fin = getBookingFinancialSummary(db, target.bookingId);
+): Promise<{ fin: Awaited<ReturnType<typeof getBookingFinancialSummary>>; chargeRows: FolioChargeRow[]; chargesTruncated: number; payments: FolioPaymentRow[] }> {
+  const fin = await getBookingFinancialSummary(db, target.bookingId);
   const base = rich.baseCurrency;
   const bookingCur = String(fin.currency || target.currency || base);
 
   // Charge lines — the booking detail endpoint's own rows (POSTED only,
   // so the lines reconcile with the summary totals exactly).
-  const chargeAll = db
+  const chargeAll = await db
     .prepare(
       `SELECT charge_type, description, total_amount FROM folio_charges
        WHERE booking_id = ? AND status = 'POSTED' ORDER BY created_at ASC, id ASC`
@@ -458,8 +458,8 @@ function fillFolioFigures(
   // Payments — the booking detail endpoint's own rows. Amounts in the
   // BOOKING currency, with the same frozen/legacy rule as the summary
   // (never 1:1, never a guessed conversion).
-  const legacyRate = storedRateOrNull(db, pid, base, bookingCur);
-  const payRows = db
+  const legacyRate = await storedRateOrNull(db, pid, base, bookingCur);
+  const payRows = await db
     .prepare(
       `SELECT payment_method, status, direction, currency, created_at,
               COALESCE(amount_booking_currency,
@@ -514,7 +514,7 @@ function fillFolioFigures(
   // guest's — say so plainly instead of showing a guest due for it.
   if (target.collectionMode === 'CHANNEL_COLLECTED') {
     rich.isChannelCollected = true;
-    const ch = db
+    const ch = await db
       .prepare(
         `SELECT ch.name_ar FROM stays s
          JOIN bookings b ON b.id = s.booking_id
@@ -527,7 +527,7 @@ function fillFolioFigures(
 
   // Guest credit balance (base currency) — the booking card's own
   // source, shown separately from revenue and from the folio due.
-  const credit = getGuestCreditBalance(db, pid, target.guestId);
+  const credit = await getGuestCreditBalance(db, pid, target.guestId);
   rich.creditBalance = roundMoney(Number(credit.balance || 0));
   rich.creditAvailable = roundMoney(Number(credit.available || 0));
   rich.pendingTopUp = roundMoney(Number(credit.pendingTopUp || 0));
@@ -599,25 +599,25 @@ function folioTotalsLines(rich: FolioRich): string[] {
  * card's own sources. Returns null when the caller may not see guests
  * at all — the handler refuses then.
  */
-export function getFolioExplainAnswer(
-  db: DatabaseSync,
+export async function getFolioExplainAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): FolioResult | null {
+): Promise<FolioResult | null> {
   if (!canSeeGuestFolio(user)) return null;
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const resolved = resolveFolioTarget(db, user, opts);
+  const base = await getBaseCurrency(db, pid);
+  const resolved = await resolveFolioTarget(db, user, opts);
   if (resolved.status !== 'ok') {
     return resolved.status === 'ambiguous'
       ? { status: 'ambiguous', candidates: resolved.candidates }
       : { status: 'not-found', message: resolved.message };
   }
   const target = resolved.target;
-  const guest = loadGuest(db, pid, target.guestId);
+  const guest = await loadGuest(db, pid, target.guestId);
   if (!guest) return { status: 'not-found', message: 'لم أجد ملف الضيف.' };
   const rich = emptyRich('explain', target, guest, base);
-  fillFolioFigures(db, pid, rich, target);
+  await fillFolioFigures(db, pid, rich, target);
   const lines: string[] = [];
   const warn = blacklistLine(rich);
   if (warn) lines.push(warn);
@@ -654,25 +654,25 @@ export function getFolioExplainAnswer(
  * «ليه الضيف ده عليه كذا؟» — the same figures, explained line by line
  * so the due is never a mystery number.
  */
-export function getFolioWhyDueAnswer(
-  db: DatabaseSync,
+export async function getFolioWhyDueAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): FolioResult | null {
+): Promise<FolioResult | null> {
   if (!canSeeGuestFolio(user)) return null;
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const resolved = resolveFolioTarget(db, user, opts);
+  const base = await getBaseCurrency(db, pid);
+  const resolved = await resolveFolioTarget(db, user, opts);
   if (resolved.status !== 'ok') {
     return resolved.status === 'ambiguous'
       ? { status: 'ambiguous', candidates: resolved.candidates }
       : { status: 'not-found', message: resolved.message };
   }
   const target = resolved.target;
-  const guest = loadGuest(db, pid, target.guestId);
+  const guest = await loadGuest(db, pid, target.guestId);
   if (!guest) return { status: 'not-found', message: 'لم أجد ملف الضيف.' };
   const rich = emptyRich('why_due', target, guest, base);
-  fillFolioFigures(db, pid, rich, target);
+  await fillFolioFigures(db, pid, rich, target);
   const cur = rich.currency;
   const lines: string[] = [];
   const warn = blacklistLine(rich);
@@ -715,22 +715,22 @@ export function getFolioWhyDueAnswer(
  * gives away. The assistant never moves anyone; the change happens
  * from the Reservations page.
  */
-export function getFolioUpgradeAnswer(
-  db: DatabaseSync,
+export async function getFolioUpgradeAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): FolioResult | null {
+): Promise<FolioResult | null> {
   if (!canSeeGuestFolio(user)) return null;
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const resolved = resolveFolioTarget(db, user, opts);
+  const base = await getBaseCurrency(db, pid);
+  const resolved = await resolveFolioTarget(db, user, opts);
   if (resolved.status !== 'ok') {
     return resolved.status === 'ambiguous'
       ? { status: 'ambiguous', candidates: resolved.candidates }
       : { status: 'not-found', message: resolved.message };
   }
   const target = resolved.target;
-  const guest = loadGuest(db, pid, target.guestId);
+  const guest = await loadGuest(db, pid, target.guestId);
   if (!guest) return { status: 'not-found', message: 'لم أجد ملف الضيف.' };
   const rich = emptyRich('upgrade', target, guest, base);
   const lines: string[] = [];
@@ -745,7 +745,7 @@ export function getFolioUpgradeAnswer(
   }
 
   // The current room + its effective nightly rate (override ?? type base).
-  const current = db
+  const current = await db
     .prepare(
       `SELECT r.id AS room_id, r.room_number, r.base_rate_override, rt.name_ar AS type_name,
               COALESCE(r.base_rate_override, rt.base_rate) AS nightly_rate, rt.max_adults
@@ -777,7 +777,7 @@ export function getFolioUpgradeAnswer(
 
   // Free rooms for the stay dates (the wizard's own source), own stay
   // excluded so the guest's own room does not count as free.
-  const free = getAvailableRooms(db, pid, target.checkIn, target.checkOut, undefined, target.stayId) as Array<Record<string, unknown>>;
+  const free = await getAvailableRooms(db, pid, target.checkIn, target.checkOut, undefined, target.stayId) as Array<Record<string, unknown>>;
   const candidates: FolioUpgradeCandidate[] = [];
   for (const r of free) {
     if (Number(r.id) === Number(current.room_id)) continue;
@@ -839,22 +839,22 @@ export function getFolioUpgradeAnswer(
  * sources, ALL of them — not the CRM card's cap of 3) + open REQUEST
  * notes + visit history + open complaints count.
  */
-export function getFolioPreferencesAnswer(
-  db: DatabaseSync,
+export async function getFolioPreferencesAnswer(
+  db: Db,
   user: AuthUser,
   opts: { query?: string; roomNumber?: string; bookingNumber?: string }
-): FolioResult | null {
+): Promise<FolioResult | null> {
   if (!canSeeGuestFolio(user)) return null;
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const resolved = resolveFolioTarget(db, user, opts);
+  const base = await getBaseCurrency(db, pid);
+  const resolved = await resolveFolioTarget(db, user, opts);
   if (resolved.status !== 'ok') {
     return resolved.status === 'ambiguous'
       ? { status: 'ambiguous', candidates: resolved.candidates }
       : { status: 'not-found', message: resolved.message };
   }
   const target = resolved.target;
-  const guest = loadGuest(db, pid, target.guestId);
+  const guest = await loadGuest(db, pid, target.guestId);
   if (!guest) return { status: 'not-found', message: 'لم أجد ملف الضيف.' };
   const rich = emptyRich('preferences', target, guest, base);
 
@@ -870,7 +870,7 @@ export function getFolioPreferencesAnswer(
   } catch {
     // A malformed preferences blob is ignored — notes below still answer.
   }
-  const prefNotes = db
+  const prefNotes = await db
     .prepare(
       `SELECT title, details FROM guest_notes
        WHERE guest_id = ? AND note_type = 'PREFERENCE' AND status IN ('OPEN','IN_PROGRESS')
@@ -881,7 +881,7 @@ export function getFolioPreferencesAnswer(
     const v = String(n.details || '').trim();
     preferences.push({ label: String(n.title || ''), value: v, source: 'note' });
   }
-  const reqNotes = db
+  const reqNotes = await db
     .prepare(
       `SELECT title, details FROM guest_notes
        WHERE guest_id = ? AND note_type = 'REQUEST' AND status IN ('OPEN','IN_PROGRESS')
@@ -901,7 +901,7 @@ export function getFolioPreferencesAnswer(
     ? ''
     : `AND EXISTS (SELECT 1 FROM bookings b WHERE b.id = s.booking_id AND b.created_by = ?)`;
   const scopeParams: Array<number> = seeAll ? [] : [user.id];
-  const visitsRow = db
+  const visitsRow = await db
     .prepare(
       `SELECT COUNT(*) AS n, MAX(s.check_in_date) AS last_visit
        FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id
@@ -912,7 +912,7 @@ export function getFolioPreferencesAnswer(
   rich.lastVisitLabel = visitsRow.last_visit ? formatDateAr(visitsRow.last_visit) : '—';
 
   const complaintCount = (
-    db
+    await db
       .prepare(
         `SELECT COUNT(*) AS n FROM guest_notes
          WHERE guest_id = ? AND note_type = 'COMPLAINT' AND status IN ('OPEN','IN_PROGRESS')`

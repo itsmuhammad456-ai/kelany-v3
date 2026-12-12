@@ -36,7 +36,7 @@
  *   folio/debt lives on the booking, so only booking-linked stays
  *   count (the count of such guests is reported as a note when > 0).
  * - folioTotal = the folio total of the linked bookings
- *   (`getBookingFinancialSummary().totalAmount`, posted + planned
+ *   (`(await getBookingFinancialSummary()).totalAmount`, posted + planned
  *   CONFIRMED stays − discount, same as the booking card).
  * - charged = APPROVED CORPORATE_AR inbound payments (minus
  *   CORPORATE_AR refunds) — the amount formally charged to the
@@ -78,7 +78,7 @@
  * شركة النيل» is a corporate question, not a guest search.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import {
   getBaseCurrency,
@@ -91,6 +91,7 @@ import {
 } from './collectionService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { roundMoney } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -373,19 +374,19 @@ function fmt(n: number): string {
   return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`أرصدة الشركات • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`أرصدة الشركات • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
-function baseRich(
-  db: DatabaseSync,
+async function baseRich(
+  db: Db,
   propertyId: number,
   section: CorpSection
-): CorpRich {
+): Promise<CorpRich> {
   return {
     kind: 'corp',
     section,
-    baseCurrency: getBaseCurrency(db, propertyId),
+    baseCurrency: await getBaseCurrency(db, propertyId),
     company: null,
     companies: [],
     totalFolioBase: null,
@@ -410,11 +411,11 @@ function baseRich(
 
 /** All ACTIVE corporate accounts (few rows — resolved in JS so a
  * partial name («النيل») matches the stored full name). */
-function listAccounts(db: DatabaseSync, propertyId: number): CorpAccount[] {
-  const rows = db
+async function listAccounts(db: Db, propertyId: number): Promise<CorpAccount[]> {
+  const rows = await db
     .prepare(
       `SELECT id, code, name, contact_person, credit_limit, discount_percent
-       FROM corporate_accounts WHERE property_id = ? AND is_active = 1 ORDER BY name`
+       FROM corporate_accounts WHERE property_id = ? AND is_active ORDER BY name`
     )
     .all(propertyId) as Array<{
     id: number;
@@ -438,12 +439,12 @@ function listAccounts(db: DatabaseSync, propertyId: number): CorpAccount[] {
  * name contains the whole query → any query token (≥ 2 chars) in the
  * name. Exactly one match wins; several → candidates; none →
  * notFound. No match is ever invented. */
-function resolveCompany(
-  db: DatabaseSync,
+async function resolveCompany(
+  db: Db,
   propertyId: number,
   query?: string
-): { company?: CorpAccount; candidates: CorpAccount[]; notFound: string | null; known: CorpAccount[] } {
-  const known = listAccounts(db, propertyId);
+): Promise<{ company?: CorpAccount; candidates: CorpAccount[]; notFound: string | null; known: CorpAccount[] }> {
+  const known = await listAccounts(db, propertyId);
   if (!query) return { candidates: [], notFound: null, known };
   const qNorm = normAr(query);
   const qUpper = String(query).toUpperCase();
@@ -478,8 +479,8 @@ interface LinkedBookingRow {
 /** Bookings linked to the company — directly, or as members of a
  * group whose corporate_account_id is set. One row per booking
  * (a booking with several stays lists all its rooms). */
-function linkedBookings(db: DatabaseSync, propertyId: number, accountId: number): LinkedBookingRow[] {
-  const rows = db
+async function linkedBookings(db: Db, propertyId: number, accountId: number): Promise<LinkedBookingRow[]> {
+  const rows = await db
     .prepare(
       `SELECT b.id, b.booking_number, b.currency, b.status,
               g.full_name AS guestName,
@@ -536,24 +537,24 @@ function linkedBookings(db: DatabaseSync, propertyId: number, accountId: number)
  * from `getBookingFinancialSummary` (the booking card's own source,
  * converted at the STORED rate only); the payment splits come from
  * the payments rows themselves (`amount` IS the base amount). */
-function bookingCorpFigures(
-  db: DatabaseSync,
+async function bookingCorpFigures(
+  db: Db,
   propertyId: number,
   bk: LinkedBookingRow
-): CorpBookingRow {
-  const summary = getBookingFinancialSummary(db, bk.id);
+): Promise<CorpBookingRow> {
+  const summary = await getBookingFinancialSummary(db, bk.id);
   const base = summary.baseCurrency;
-  const toBase = (amount: number, currency: string): number | null => {
-    const r = sumInBaseCurrency(db, propertyId, [{ amount, currency }]);
+  const toBase = async (amount: number, currency: string): Promise<number | null> => {
+    const r = await sumInBaseCurrency(db, propertyId, [{ amount, currency }]);
     return r.unconvertedCurrencies.length > 0 ? null : r.total;
   };
-  const folioTotalBase = toBase(summary.totalAmount, summary.currency);
-  const balanceDueBase = toBase(summary.balanceDue, summary.currency);
-  const guestDueBase = toBase(summary.guestDue, summary.currency);
+  const folioTotalBase = await toBase(summary.totalAmount, summary.currency);
+  const balanceDueBase = await toBase(summary.balanceDue, summary.currency);
+  const guestDueBase = await toBase(summary.guestDue, summary.currency);
   const fxUnknown =
     folioTotalBase === null || balanceDueBase === null || guestDueBase === null;
 
-  const split = db
+  const split = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' AND gateway_status != 'PENDING_GATEWAY' AND payment_method = 'CORPORATE_AR' THEN amount ELSE 0 END), 0) AS charged_in,
@@ -599,13 +600,13 @@ function bookingCorpFigures(
 /** One company's full balance row (base currency). Bookings in a
  * currency with no stored rate are excluded from the base totals and
  * named in fxUnknownCurrencies — never converted 1:1. */
-function companyBalance(
-  db: DatabaseSync,
+async function companyBalance(
+  db: Db,
   propertyId: number,
   account: CorpAccount
-): CorpCompanyRow {
-  const bookings = linkedBookings(db, propertyId, account.id).map((bk) =>
-    bookingCorpFigures(db, propertyId, bk)
+): Promise<CorpCompanyRow> {
+  const bookings = await Promise.all(
+    (await linkedBookings(db, propertyId, account.id)).map(async (bk) => await bookingCorpFigures(db, propertyId, bk))
   );
 
   const fxUnknownCurrencies = [...new Set(bookings.filter((b) => b.fxUnknown).map((b) => b.currency))].sort();
@@ -619,7 +620,7 @@ function companyBalance(
   const balanceDueBase = sum((b) => b.balanceDueBase || 0);
   const guestDueBase = sum((b) => b.guestDueBase || 0);
 
-  const guestLinked = db
+  const guestLinked = await db
     .prepare('SELECT COUNT(*) AS cnt FROM guests WHERE property_id = ? AND company_id = ?')
     .get(propertyId, account.id) as { cnt: number };
 
@@ -660,12 +661,12 @@ function monthRange(year: number, month0: number): { start: string; end: string 
   return { start, end };
 }
 
-function periodRange(
+async function periodRange(
   period: CorpPeriod,
-  db: DatabaseSync,
+  db: Db,
   propertyId: number
-): { start: string; end: string; label: string } {
-  const today = todayInPropertyTimezone(db, propertyId);
+): Promise<{ start: string; end: string; label: string }> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const [y, m] = today.split('-').map(Number);
   if (period === 'today') {
     return { start: today, end: today, label: `النهاردة (${today})` };
@@ -721,16 +722,16 @@ function fxNote(currencies: string[]): string | null {
 /* 1. «شركة النيل عليها كام؟» — one company's balance                */
 /* ------------------------------------------------------------------ */
 
-export function getCorpBalanceAnswer(
-  db: DatabaseSync,
+export async function getCorpBalanceAnswer(
+  db: Db,
   user: AuthUser,
   query?: string
-): CorpAnswer {
+): Promise<CorpAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'balance');
-  const resolved = resolveCompany(db, pid, query);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'balance');
+  const resolved = await resolveCompany(db, pid, query);
   common.knownCompanies = resolved.known.map((a) => ({ id: a.id, code: a.code, name: a.name }));
 
   if (resolved.known.length === 0) {
@@ -769,7 +770,7 @@ export function getCorpBalanceAnswer(
     };
   }
 
-  const row = companyBalance(db, pid, resolved.company);
+  const row = await companyBalance(db, pid, resolved.company);
   common.company = row;
   common.companies = [row];
   common.fxUnknownCurrencies = row.fxUnknownCurrencies;
@@ -832,12 +833,12 @@ export function getCorpBalanceAnswer(
 /* 2. «إيه أرصدة الشركات؟» — every company and its balance           */
 /* ------------------------------------------------------------------ */
 
-export function getCorpAllAnswer(db: DatabaseSync, user: AuthUser): CorpAnswer {
+export async function getCorpAllAnswer(db: Db, user: AuthUser): Promise<CorpAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'all');
-  const accounts = listAccounts(db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'all');
+  const accounts = await listAccounts(db, pid);
   common.knownCompanies = accounts.map((a) => ({ id: a.id, code: a.code, name: a.name }));
 
   if (accounts.length === 0) {
@@ -849,7 +850,7 @@ export function getCorpAllAnswer(db: DatabaseSync, user: AuthUser): CorpAnswer {
     };
   }
 
-  const rows = accounts.map((a) => companyBalance(db, pid, a));
+  const rows = await Promise.all(accounts.map(async (a) => await companyBalance(db, pid, a)));
   // Largest balance first — the manager sees the biggest debtor first.
   rows.sort((a, b) => b.balanceDueBase - a.balanceDueBase);
   common.companies = rows;
@@ -899,21 +900,21 @@ export function getCorpAllAnswer(db: DatabaseSync, user: AuthUser): CorpAnswer {
  *    Pending is shown on its own line, never counted.               */
 /* ------------------------------------------------------------------ */
 
-export function getCorpPaidAnswer(
-  db: DatabaseSync,
+export async function getCorpPaidAnswer(
+  db: Db,
   user: AuthUser,
   query?: string,
   period: CorpPeriod = 'month'
-): CorpAnswer {
+): Promise<CorpAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'paid');
-  const range = periodRange(period, db, pid);
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'paid');
+  const range = await periodRange(period, db, pid);
   common.periodLabel = periodLabelFor(period);
   common.periodStart = range.start;
   common.periodEnd = range.end;
-  const resolved = resolveCompany(db, pid, query);
+  const resolved = await resolveCompany(db, pid, query);
   common.knownCompanies = resolved.known.map((a) => ({ id: a.id, code: a.code, name: a.name }));
 
   if (resolved.known.length === 0) {
@@ -953,8 +954,8 @@ export function getCorpPaidAnswer(
   }
 
   const account = resolved.company;
-  const tz = propertyTimezone(db, pid);
-  const linked = linkedBookings(db, pid, account.id);
+  const tz = await propertyTimezone(db, pid);
+  const linked = await linkedBookings(db, pid, account.id);
   const paidRows: CorpPaidRow[] = [];
   let paidIn = 0;
   let chargedIn = 0;
@@ -964,7 +965,7 @@ export function getCorpPaidAnswer(
 
   if (linked.length > 0) {
     const placeholders = linked.map(() => '?').join(',');
-    const payments = db
+    const payments = await db
       .prepare(
         `SELECT p.payment_number, p.booking_id, p.payment_method, p.direction, p.status,
                 p.amount, p.currency, p.original_amount, p.created_at, p.approved_at, p.gateway_status,
@@ -1052,7 +1053,7 @@ export function getCorpPaidAnswer(
   const paidTotal = roundMoney(paidIn - refundReal);
   const chargedTotal = roundMoney(chargedIn - refundCorp);
   const refundTotal = roundMoney(refundReal + refundCorp);
-  const row = companyBalance(db, pid, account);
+  const row = await companyBalance(db, pid, account);
   common.company = row;
   common.companies = [row];
   common.paidRows = paidRows;

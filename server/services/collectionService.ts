@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { getBaseCurrency, getSetting, sumInBaseCurrency } from './fxService.ts';
 import { getBookingFinancialSummary, normalizePaymentSchedule, clampReminderInterval } from './reservationService.ts';
 import type { PaymentSchedule } from './reservationService.ts';
@@ -47,8 +47,8 @@ export { normalizePaymentSchedule, clampReminderInterval } from './reservationSe
 /** Management frequency setting: how many times the window appears. */
 export type CollectionFrequency = { mode: 'day' | 'shift'; times: number; raw: string };
 
-export function getCollectionReminderFrequency(db: DatabaseSync, propertyId: number): CollectionFrequency {
-  const raw = getSetting(db, propertyId, 'collection_reminder_frequency', 'day2').trim();
+export async function getCollectionReminderFrequency(db: Db, propertyId: number): Promise<CollectionFrequency> {
+  const raw = (await getSetting(db, propertyId, 'collection_reminder_frequency', 'day2')).trim();
   const m = /^(day|shift)([123])$/.exec(raw);
   if (!m) return { mode: 'day', times: 2, raw: 'day2' };
   return { mode: m[1] as 'day' | 'shift', times: Number(m[2]), raw };
@@ -68,8 +68,8 @@ export function collectionFrequencyLabel(raw: string, lang: 'ar' | 'en'): string
   return lang === 'ar' ? opt.labelAr : opt.labelEn;
 }
 
-export function todayInPropertyTimezone(db: DatabaseSync, propertyId: number): string {
-  const prop = db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+export async function todayInPropertyTimezone(db: Db, propertyId: number): Promise<string> {
+  const prop = await db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
     | { timezone: string }
     | undefined;
   const timezone = prop?.timezone || 'Africa/Cairo';
@@ -83,8 +83,8 @@ export function todayInPropertyTimezone(db: DatabaseSync, propertyId: number): s
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
-export function propertyTimezone(db: DatabaseSync, propertyId: number): string {
-  const prop = db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+export async function propertyTimezone(db: Db, propertyId: number): Promise<string> {
+  const prop = await db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
     | { timezone: string }
     | undefined;
   return prop?.timezone || 'Africa/Cairo';
@@ -231,16 +231,16 @@ interface StayRow {
   phone: string;
 }
 
-export function computeCollections(
-  db: DatabaseSync,
+export async function computeCollections(
+  db: Db,
   propertyId: number,
   todayOverride?: string,
   opts?: { createdBy?: number }
-): CollectionsResult {
-  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
-  const baseCurrency = getBaseCurrency(db, propertyId);
-  const timezone = propertyTimezone(db, propertyId);
-  const frequency = getCollectionReminderFrequency(db, propertyId);
+): Promise<CollectionsResult> {
+  const today = todayOverride || await todayInPropertyTimezone(db, propertyId);
+  const baseCurrency = await getBaseCurrency(db, propertyId);
+  const timezone = await propertyTimezone(db, propertyId);
+  const frequency = await getCollectionReminderFrequency(db, propertyId);
 
   // Optional scope: a receptionist sees only bookings HE created
   // (created_by = me) — the same own-only rule as the pending-approval
@@ -251,7 +251,7 @@ export function computeCollections(
   // (hidden from receptionists, visible to managers) — the safe
   // direction, never a leak.
   const scoped = opts?.createdBy != null;
-  const stays = db
+  const stays = await db
     .prepare(
       `SELECT s.id, s.booking_id, s.check_in_date, s.check_out_date, s.total_room_amount, s.status,
               r.room_number, b.booking_number, b.currency, b.payment_schedule,
@@ -273,10 +273,10 @@ export function computeCollections(
   // as the booking card — pending payments never reduce the OFFICIAL due
   // (balanceDue), but they do reduce the GUEST due (guestDue).
   const finCache = new Map<number, { netCollected: number; balanceDue: number; guestDue: number; pendingApprovalAmount: number; pendingCoveredDue: number }>();
-  const finFor = (bookingId: number) => {
+  const finFor = async (bookingId: number) => {
     const hit = finCache.get(bookingId);
     if (hit) return hit;
-    const fin = getBookingFinancialSummary(db, bookingId);
+    const fin = await getBookingFinancialSummary(db, bookingId);
     const v = { netCollected: fin.netCollected, balanceDue: fin.balanceDue, guestDue: fin.guestDue, pendingApprovalAmount: fin.pendingApprovalAmount, pendingCoveredDue: fin.pendingCoveredDue };
     finCache.set(bookingId, v);
     return v;
@@ -331,7 +331,7 @@ export function computeCollections(
       all.push(...list);
     }
     all.sort((a, b) => (a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : a.stayId - b.stayId));
-    let remaining = Math.max(0, finFor(bookingId).netCollected);
+    let remaining = Math.max(0, (await finFor(bookingId)).netCollected);
     for (const inst of all) {
       if (remaining <= 0) break;
       inst.covered = Math.min(inst.amount, roundMoney(remaining));
@@ -342,7 +342,7 @@ export function computeCollections(
     // the recorded payment already counts as paid, so the receptionist
     // must not be asked to collect the same night twice. `covered` stays
     // approved-only (the official view); `pendingCovered` is the guest view.
-    let pendingRemaining = Math.max(0, finFor(bookingId).pendingApprovalAmount);
+    let pendingRemaining = Math.max(0, (await finFor(bookingId)).pendingApprovalAmount);
     for (const inst of all) {
       if (pendingRemaining <= 0) break;
       const unpaid = roundMoney(Math.max(0, inst.amount - inst.covered));
@@ -362,11 +362,11 @@ export function computeCollections(
 
   for (const s of stays) {
     const schedule = normalizePaymentSchedule(s.payment_schedule);
-    const fin = finFor(s.booking_id);
+    const fin = await finFor(s.booking_id);
     const balanceDue = roundMoney(fin.balanceDue);
     const intervalDays = clampReminderInterval(s.reminder_interval_days);
     const remindable = isRemindable(s.last_reminder_at, intervalDays);
-    const payLater = Number(s.pay_later || 0) === 1;
+    const payLater = Boolean(s.pay_later);
 
     // Trusted / pay-later: never a receptionist collection row. It
     // becomes a manager follow-up (balance stays real and visible).
@@ -510,9 +510,9 @@ export function computeCollections(
   const overdueRows = rows.filter((r) => r.overdue > 0.005);
 
   // --- Manager monitor (base currency, stored rates only) ---
-  const toBase = (items: Array<{ amount: number; currency: string }>) => sumInBaseCurrency(db, propertyId, items);
-  const expectedConv = toBase(rows.map((r) => ({ amount: r.dueToday, currency: r.currency })));
-  const overdueConv = toBase(rows.map((r) => ({ amount: r.overdue, currency: r.currency })));
+  const toBase = async (items: Array<{ amount: number; currency: string }>) => await sumInBaseCurrency(db, propertyId, items);
+  const expectedConv = await toBase(rows.map((r) => ({ amount: r.dueToday, currency: r.currency })));
+  const overdueConv = await toBase(rows.map((r) => ({ amount: r.overdue, currency: r.currency })));
   // Remaining = whole GUEST due on every in-scope booking (collection
   // rows + trusted follow-ups + PER_DAY bookings with no due today),
   // each booking once. A pending-covered booking owes nothing more on
@@ -520,22 +520,29 @@ export function computeCollections(
   // is what remains.
   const remainingBookings = new Map<number, { amount: number; currency: string }>();
   for (const [bid, v] of monitorBookings) remainingBookings.set(bid, v);
-  for (const r of rows) remainingBookings.set(r.bookingId, { amount: roundMoney(finFor(r.bookingId).guestDue), currency: r.currency });
+  for (const r of rows) remainingBookings.set(r.bookingId, { amount: roundMoney((await finFor(r.bookingId)).guestDue), currency: r.currency });
   for (const p of pendingRows) {
-    if (!remainingBookings.has(p.bookingId)) remainingBookings.set(p.bookingId, { amount: roundMoney(finFor(p.bookingId).guestDue), currency: p.currency });
+    if (!remainingBookings.has(p.bookingId)) remainingBookings.set(p.bookingId, { amount: roundMoney((await finFor(p.bookingId)).guestDue), currency: p.currency });
   }
   for (const f of followUpRows) {
-    if (!remainingBookings.has(f.bookingId)) remainingBookings.set(f.bookingId, { amount: roundMoney(finFor(f.bookingId).guestDue), currency: f.currency });
+    if (!remainingBookings.has(f.bookingId)) remainingBookings.set(f.bookingId, { amount: roundMoney((await finFor(f.bookingId)).guestDue), currency: f.currency });
   }
-  const remainingConv = toBase([...remainingBookings.values()]);
+  const remainingConv = await toBase([...remainingBookings.values()]);
   // Pending awaiting confirmation (guest view): the official due already
   // covered by pending-approval payments on in-scope bookings, in base
   // currency. This is NOT collected money — collectedToday stays
   // approved-only below.
-  const pendingConv = toBase(
-    [...remainingBookings.entries()].map(([bid, v]) => ({ amount: roundMoney(finFor(bid).pendingCoveredDue), currency: v.currency }))
+  const pendingConv = await toBase(
+    await Promise.all(
+      await Promise.all([...remainingBookings.entries()].map(async ([bid, v]) => ({ amount: roundMoney((await finFor(bid)).pendingCoveredDue), currency: v.currency })))
+    )
   );
-  const pendingCount = [...remainingBookings.keys()].filter((bid) => finFor(bid).pendingCoveredDue > 0.01).length;
+  // NOTE: an async filter predicate would keep every row (a Promise is
+  // truthy) — resolve the dues first, then filter synchronously.
+  const pendingCoveredDues = await Promise.all(
+    await Promise.all([...remainingBookings.keys()].map(async (bid) => (await finFor(bid)).pendingCoveredDue))
+  );
+  const pendingCount = pendingCoveredDues.filter((d) => d > 0.01).length;
   const unconverted = [...new Set([...expectedConv.unconvertedCurrencies, ...overdueConv.unconvertedCurrencies, ...remainingConv.unconvertedCurrencies, ...pendingConv.unconvertedCurrencies])];
 
   // Collected today: APPROVED, settled, INBOUND payments created today
@@ -545,15 +552,19 @@ export function computeCollections(
   if (inScopeBookingIds.length > 0) {
     const utcToday = formatDateISO();
     const placeholders = inScopeBookingIds.map(() => '?').join(',');
-    const pays = db
+    const pays = await db
       .prepare(
         `SELECT p.original_amount, p.amount_booking_currency, p.currency, p.created_at, b.currency AS booking_currency
          FROM payments p JOIN bookings b ON b.id = p.booking_id
          WHERE p.property_id = ? AND p.booking_id IN (${placeholders})
            AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'
-           AND date(p.created_at) BETWEEN date(?, '-1 day') AND date(?, '+1 day')`
+           AND p.created_at >= ? AND p.created_at < ?`
       )
-      .all(propertyId, ...inScopeBookingIds, utcToday, utcToday) as Array<{
+      // +/-1 day is a loose prefilter only (created_at is UTC; the
+      // precise property-timezone filter runs in JS below). Range
+      // form of date(p.created_at) BETWEEN utcToday-1 AND utcToday+1
+      // (date() wrapping is not portable).
+      .all(propertyId, ...inScopeBookingIds, addDaysISO(utcToday, -1), addDaysISO(utcToday, 2)) as Array<{
       original_amount: number | null;
       amount_booking_currency: number | null;
       currency: string;
@@ -576,7 +587,7 @@ export function computeCollections(
         currency: p.booking_currency
       }))
       .filter((i) => i.amount > 0);
-    const collectedConv = toBase(items);
+    const collectedConv = await toBase(items);
     collectedToday = roundMoney(collectedConv.total);
     for (const c of collectedConv.unconvertedCurrencies) if (!unconverted.includes(c)) unconverted.push(c);
   }
@@ -606,9 +617,9 @@ export function computeCollections(
 }
 
 /** Currently open front-desk shift id (fd_shifts), or null. */
-export function getCurrentOpenShiftId(db: DatabaseSync, propertyId: number): number | null {
+export async function getCurrentOpenShiftId(db: Db, propertyId: number): Promise<number | null> {
   try {
-    const row = db
+    const row = await db
       .prepare(`SELECT id FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1`)
       .get(propertyId) as { id: number } | undefined;
     return row ? Number(row.id) : null;
@@ -618,10 +629,10 @@ export function getCurrentOpenShiftId(db: DatabaseSync, propertyId: number): num
 }
 
 /** Period key the management count is tracked against. */
-export function currentPeriodKey(db: DatabaseSync, propertyId: number, today: string): string {
-  const freq = getCollectionReminderFrequency(db, propertyId);
+export async function currentPeriodKey(db: Db, propertyId: number, today: string): Promise<string> {
+  const freq = await getCollectionReminderFrequency(db, propertyId);
   if (freq.mode === 'shift') {
-    const shiftId = getCurrentOpenShiftId(db, propertyId);
+    const shiftId = await getCurrentOpenShiftId(db, propertyId);
     if (shiftId !== null) return `SHIFT:${shiftId}`;
   }
   return `DAY:${today}`;
@@ -636,11 +647,11 @@ export interface WindowState {
   rowsCount: number;
 }
 
-export function getWindowState(db: DatabaseSync, propertyId: number, rowsCount: number, todayOverride?: string): WindowState {
-  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
-  const freq = getCollectionReminderFrequency(db, propertyId);
-  const periodKey = currentPeriodKey(db, propertyId, today);
-  const row = db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
+export async function getWindowState(db: Db, propertyId: number, rowsCount: number, todayOverride?: string): Promise<WindowState> {
+  const today = todayOverride || await todayInPropertyTimezone(db, propertyId);
+  const freq = await getCollectionReminderFrequency(db, propertyId);
+  const periodKey = await currentPeriodKey(db, propertyId, today);
+  const row = await db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
     | { period_key: string; shown_count: number }
     | undefined;
   const shownCount = row && row.period_key === periodKey ? Number(row.shown_count || 0) : 0;
@@ -660,24 +671,25 @@ export function getWindowState(db: DatabaseSync, propertyId: number, rowsCount: 
  * changed. Also stamps last_reminder_at = today on the shown bookings,
  * which drives their per-booking reminder interval.
  */
-export function recordWindowShown(db: DatabaseSync, propertyId: number, bookingIds: number[], todayOverride?: string): WindowState {
-  const today = todayOverride || todayInPropertyTimezone(db, propertyId);
-  const periodKey = currentPeriodKey(db, propertyId, today);
-  const freq = getCollectionReminderFrequency(db, propertyId);
-  const row = db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
+export async function recordWindowShown(db: Db, propertyId: number, bookingIds: number[], todayOverride?: string): Promise<WindowState> {
+  const today = todayOverride || await todayInPropertyTimezone(db, propertyId);
+  const periodKey = await currentPeriodKey(db, propertyId, today);
+  const freq = await getCollectionReminderFrequency(db, propertyId);
+  const row = await db.prepare('SELECT period_key, shown_count FROM collection_reminder_state WHERE property_id = ?').get(propertyId) as
     | { period_key: string; shown_count: number }
     | undefined;
   const nextCount = row && row.period_key === periodKey ? Number(row.shown_count || 0) + 1 : 1;
-  db.prepare(
+  await db.prepare(
     `INSERT INTO collection_reminder_state (property_id, period_key, shown_count, last_shown_at, updated_at)
-     VALUES (?, ?, ?, datetime('now'), datetime('now'))
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(property_id) DO UPDATE
        SET period_key = excluded.period_key, shown_count = excluded.shown_count,
-           last_shown_at = excluded.last_shown_at, updated_at = datetime('now')`
-  ).run(propertyId, periodKey, nextCount);
+           last_shown_at = excluded.last_shown_at, updated_at = excluded.updated_at
+     RETURNING property_id`
+  ).run(propertyId, periodKey, nextCount, new Date().toISOString(), new Date().toISOString());
   const uniqueIds = [...new Set(bookingIds.map(Number).filter((n) => Number.isFinite(n)))];
   for (const bid of uniqueIds) {
-    db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ? AND property_id = ?').run(today, bid, propertyId);
+    await db.prepare('UPDATE bookings SET last_reminder_at = ? WHERE id = ? AND property_id = ?').run(today, bid, propertyId);
   }
   return { show: nextCount < freq.times, periodKey, shownCount: nextCount, times: freq.times, mode: freq.mode, rowsCount: 0 };
 }

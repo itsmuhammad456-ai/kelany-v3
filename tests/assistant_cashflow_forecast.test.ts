@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
 import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { getDb as getAsyncDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { todayInPropertyTimezone } from '../server/services/collectionService.ts';
 import { addDaysISO } from '../server/utils/crypto.ts';
@@ -411,7 +412,7 @@ test('cash-flow forecast as manager: every figure matches the hand-computed scen
   try {
     const api = makeApi(baseUrl);
     const ids = seedIds();
-    const today = todayInPropertyTimezone(ids.db, ids.pid);
+    const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
     const end = addDaysISO(today, 6);
 
     const bk1 = seedStay(ids, { roomNumber: '103', checkIn: addDaysISO(today, -1), checkOut: addDaysISO(today, 2), status: 'CHECKED_IN', paymentSchedule: 'PER_DAY', totalRoomAmount: 3000, nightlyRate: 1000 });
@@ -536,7 +537,7 @@ test('cash-flow forecast: a projected-shortage day is flagged plainly with the g
   try {
     const api = makeApi(baseUrl);
     const ids = seedIds();
-    const today = todayInPropertyTimezone(ids.db, ids.pid);
+    const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
     const end = addDaysISO(today, 6);
     const loanDay = dayOfMonth(addDaysISO(today, 1));
     plantTemplate(ids, { name: 'قسط قرض', amount: 600000, day: loanDay });
@@ -610,7 +611,7 @@ test('cash-flow forecast: what is due from a named channel and a named guest', a
   try {
     const api = makeApi(baseUrl);
     const ids = seedIds();
-    const today = todayInPropertyTimezone(ids.db, ids.pid);
+    const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
     const bkCom = ids.channelId('BOOKING_COM');
     seedStay(ids, {
       roomNumber: '102', checkIn: addDaysISO(today, -3), checkOut: today, status: 'CHECKED_OUT',

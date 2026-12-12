@@ -33,7 +33,7 @@
  * (the caller checks reviewReplyWord first).
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
@@ -50,6 +50,7 @@ import {
 } from './currencyExchangeService.ts';
 import { getPortionBalance } from './cashContainerService.ts';
 import { roundMoney } from '../utils/crypto.ts';
+
 
 /* ------------------------------------------------------------------ */
 /* types                                                               */
@@ -354,12 +355,12 @@ interface ResolvedFxRate {
  * rate through the base currency (from → base → to). Returns
  * rate null when nothing stored is known.
  */
-export function resolveFxRate(db: DatabaseSync, propertyId: number, from: string, to: string): ResolvedFxRate {
-  const staleLimit = getFxStaleHours(db, propertyId);
+export async function resolveFxRate(db: Db, propertyId: number, from: string, to: string): Promise<ResolvedFxRate> {
+  const staleLimit = await getFxStaleHours(db, propertyId);
   if (from.toUpperCase() === to.toUpperCase()) {
     return { rate: 1, source: '', fetchedAt: '', stale: false, staleHours: 0, isManual: false, cross: false };
   }
-  const direct = getStoredRateDetail(db, propertyId, from, to);
+  const direct = await getStoredRateDetail(db, propertyId, from, to);
   if (direct) {
     const age = rateAgeHours(direct.fetchedAt);
     return {
@@ -372,10 +373,10 @@ export function resolveFxRate(db: DatabaseSync, propertyId: number, from: string
       cross: false
     };
   }
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   if (from.toUpperCase() !== base.toUpperCase() && to.toUpperCase() !== base.toUpperCase()) {
-    const leg1 = getStoredRateDetail(db, propertyId, from, base);
-    const leg2 = getStoredRateDetail(db, propertyId, base, to);
+    const leg1 = await getStoredRateDetail(db, propertyId, from, base);
+    const leg2 = await getStoredRateDetail(db, propertyId, base, to);
     if (leg1 && leg2) {
       const age1 = rateAgeHours(leg1.fetchedAt);
       const age2 = rateAgeHours(leg2.fetchedAt);
@@ -401,12 +402,12 @@ function staleWarning(resolved: ResolvedFxRate, staleLimit: number): string {
   return `\n⚠️ تحذير: السعر ده قديم — آخر تحديث ${formatFxAgeAr(resolved.staleHours)}، والحد المسموح في الإعدادات ${staleLimit} ساعة. حدّث الأسعار من صفحة الخزنة (شريط أسعار الصرف) قبل ما تعتمد عليه في دفع أو صرافة.`;
 }
 
-function baseRich(db: DatabaseSync, propertyId: number, section: FxSection): Omit<FxRich, 'fromCurrency' | 'toCurrency' | 'rate' | 'rateSource' | 'rateFetchedAt' | 'rateAgeLabel' | 'stale' | 'staleHours' | 'isManual' | 'cross' | 'amount' | 'convertedAmount' | 'rows' | 'direction' | 'drawerNote' | 'unknown'> {
-  return { kind: 'fx', section, baseCurrency: getBaseCurrency(db, propertyId) };
+async function baseRich(db: Db, propertyId: number, section: FxSection): Promise<Omit<FxRich, 'fromCurrency' | 'toCurrency' | 'rate' | 'rateSource' | 'rateFetchedAt' | 'rateAgeLabel' | 'stale' | 'staleHours' | 'isManual' | 'cross' | 'amount' | 'convertedAmount' | 'rows' | 'direction' | 'drawerNote' | 'unknown'>> {
+  return { kind: 'fx', section, baseCurrency: await getBaseCurrency(db, propertyId) };
 }
 
-function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
-  return [`أسعار الصرف • ${todayInPropertyTimezone(db, propertyId)}`];
+async function sourcesFor(db: Db, propertyId: number): Promise<string[]> {
+  return [`أسعار الصرف • ${await todayInPropertyTimezone(db, propertyId)}`];
 }
 
 /* ------------------------------------------------------------------ */
@@ -414,19 +415,19 @@ function sourcesFor(db: DatabaseSync, propertyId: number): string[] {
 /* ------------------------------------------------------------------ */
 
 /** «سعر الدولار كام النهاردة؟» — stored rate + source + time. */
-export function getFxRateAnswer(
-  db: DatabaseSync,
+export async function getFxRateAnswer(
+  db: Db,
   user: AuthUser,
   opts: { from?: string; to?: string }
-): FxAnswer {
+): Promise<FxAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
+  const base = await getBaseCurrency(db, pid);
   const from = (opts.from || base).toUpperCase();
   const to = (opts.to || base).toUpperCase();
-  const staleLimit = getFxStaleHours(db, pid);
-  const resolved = resolveFxRate(db, pid, from, to);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'rate');
+  const staleLimit = await getFxStaleHours(db, pid);
+  const resolved = await resolveFxRate(db, pid, from, to);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'rate');
 
   if (from === to) {
     const answer =
@@ -463,15 +464,15 @@ export function getFxRateAnswer(
 
 /** «حوّل 100 دولار لكام جنيه؟» — stored rate only; refuses instead
  * of 1:1 when no rate is known. */
-export function getFxConvertAnswer(
-  db: DatabaseSync,
+export async function getFxConvertAnswer(
+  db: Db,
   user: AuthUser,
   opts: { amount?: number; from?: string; to?: string }
-): FxAnswer {
+): Promise<FxAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'convert');
+  const base = await getBaseCurrency(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'convert');
   const emptyRich = (fromCurrency: string | null, toCurrency: string | null): FxRich => ({
     ...common, fromCurrency, toCurrency, rate: null, rateSource: '', rateFetchedAt: '', rateAgeLabel: '', stale: false, staleHours: null, isManual: false, cross: false, amount: opts.amount ?? null, convertedAmount: null, rows: [], direction: null, drawerNote: '', unknown: false
   });
@@ -499,8 +500,8 @@ export function getFxConvertAnswer(
       rich: emptyRich(from, to)
     };
   }
-  const staleLimit = getFxStaleHours(db, pid);
-  const resolved = resolveFxRate(db, pid, from, to);
+  const staleLimit = await getFxStaleHours(db, pid);
+  const resolved = await resolveFxRate(db, pid, from, to);
   if (resolved.rate === null) {
     return {
       answer: `مفيش سعر صرف مخزّن معروف من ${fxCurrencyNameAr(from)} (${from}) إلى ${fxCurrencyNameAr(to)} (${to}) — مش هقدر أحوّل ${fmtFxMoney(opts.amount, from)}. حدّث أسعار الصرف من صفحة الخزنة الأول (شريط أسعار الصرف — زر التحديث)، وبعدها اسألني تاني. أنا مش بستخدم 1:1 أبدًا من غير سعر معروف.`,
@@ -523,19 +524,19 @@ export function getFxConvertAnswer(
 }
 
 /** «إيه عملات الفندق؟» — configured currencies + their stored rates. */
-export function getFxCurrenciesAnswer(db: DatabaseSync, user: AuthUser): FxAnswer {
+export async function getFxCurrenciesAnswer(db: Db, user: AuthUser): Promise<FxAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const staleLimit = getFxStaleHours(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'currencies');
+  const base = await getBaseCurrency(db, pid);
+  const staleLimit = await getFxStaleHours(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'currencies');
 
-  const rows: FxRateRow[] = getActiveCurrencies(db, pid).map((code) => {
+  const rows: FxRateRow[] = await Promise.all((await getActiveCurrencies(db, pid)).map(async (code) => {
     const c = code.toUpperCase();
     if (c === base.toUpperCase()) {
       return { code: c, nameAr: fxCurrencyNameAr(c), rate: 1, source: 'العملة الأساسية', fetchedAt: '', ageLabel: '', stale: false, staleHours: 0, isManual: false, known: true, isBase: true };
     }
-    const resolved = resolveFxRate(db, pid, c, base);
+    const resolved = await resolveFxRate(db, pid, c, base);
     return {
       code: c,
       nameAr: fxCurrencyNameAr(c),
@@ -549,7 +550,7 @@ export function getFxCurrenciesAnswer(db: DatabaseSync, user: AuthUser): FxAnswe
       known: resolved.rate !== null,
       isBase: false
     };
-  });
+  }));
 
   const lines = rows.map((r) => {
     if (r.isBase) return `• ${r.nameAr} (${r.code}): العملة الأساسية للفندق`;
@@ -578,16 +579,16 @@ export function getFxCurrenciesAnswer(db: DatabaseSync, user: AuthUser): FxAnswe
  * exchange itself happens from the Exchange page — the assistant
  * only quotes and checks whether the drawer can cover the payout.
  */
-export function getFxExchangeAnswer(
-  db: DatabaseSync,
+export async function getFxExchangeAnswer(
+  db: Db,
   user: AuthUser,
   opts: { amount?: number; fromCurrency?: string; toCurrency?: string }
-): FxAnswer {
+): Promise<FxAnswer> {
   const pid = user.propertyId;
-  const base = getBaseCurrency(db, pid);
-  const staleLimit = getFxStaleHours(db, pid);
-  const sources = sourcesFor(db, pid);
-  const common = baseRich(db, pid, 'exchange');
+  const base = await getBaseCurrency(db, pid);
+  const staleLimit = await getFxStaleHours(db, pid);
+  const sources = await sourcesFor(db, pid);
+  const common = await baseRich(db, pid, 'exchange');
   const emptyRich = (foreign: string | null, direction: ExchangeDirection | null): FxRich => ({
     ...common, fromCurrency: foreign, toCurrency: base, rate: null, rateSource: '', rateFetchedAt: '', rateAgeLabel: '', stale: false, staleHours: null, isManual: false, cross: false, amount: opts.amount ?? null, convertedAmount: null, rows: [], direction, drawerNote: '', unknown: false
   });
@@ -615,7 +616,7 @@ export function getFxExchangeAnswer(
   const direction: ExchangeDirection =
     fromCode === base.toUpperCase() && toCode && toCode !== base.toUpperCase() ? 'BASE_TO_FOREIGN' : 'FOREIGN_TO_BASE';
   const foreign = direction === 'BASE_TO_FOREIGN' ? (toCode as string) : fromCode;
-  const resolved = resolveFxRate(db, pid, foreign, base);
+  const resolved = await resolveFxRate(db, pid, foreign, base);
 
   if (resolved.rate === null) {
     return {
@@ -635,11 +636,11 @@ export function getFxExchangeAnswer(
   // payout in the currency the hotel hands over?
   let drawerNote = '';
   try {
-    const containers = resolveExchangeContainers(db, pid, foreign);
+    const containers = await resolveExchangeContainers(db, pid, foreign);
     const giveContainer = direction === 'FOREIGN_TO_BASE' ? containers.baseContainer : containers.foreignContainer;
     const giveCurrency = direction === 'FOREIGN_TO_BASE' ? base : foreign;
     const giveAmount = direction === 'FOREIGN_TO_BASE' ? baseAmount : foreignAmount;
-    const portion = getPortionBalance(db, pid, giveContainer.id, containers.fdBoxId);
+    const portion = await getPortionBalance(db, pid, giveContainer.id, containers.fdBoxId);
     drawerNote =
       portion >= giveAmount
         ? `الدرج (${containers.fdBoxNameAr || 'الاستقبال'}) فيه ${fmtFxMoney(portion, giveCurrency)} — يكفي المبلغ ده.`

@@ -92,8 +92,8 @@ export class OcrWorkerPool {
 
   private armIdleTimer(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      void this.shutdown().catch(() => undefined);
+    this.idleTimer = setTimeout(async () => {
+      void await this.shutdown().catch(() => undefined);
     }, IDLE_MS);
     // Never hold the process / test runner open for the idle timer alone.
     (this.idleTimer as unknown as { unref?: () => void }).unref?.();
@@ -246,7 +246,7 @@ export class OcrWorkerPool {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    await Promise.all(this.slots.map((s) => this.terminateSlot(s)));
+    await Promise.all(this.slots.map(async (s) => await this.terminateSlot(s)));
     this.shuttingDown = false;
   }
 }

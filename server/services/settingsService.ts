@@ -1,6 +1,12 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getHalfDayPercent, getSetting, setSetting } from './fxService.ts';
+
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
+function nowSql(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
 
 /**
  * Settings Center engine — one place that reads and writes every hotel
@@ -67,14 +73,14 @@ function bool(v: unknown, fallback = false): boolean {
   return v === 1 || v === true || v === '1' || v === 'true';
 }
 
-export function getPropertyRow(db: DatabaseSync, propertyId: number): PropertyRow {
-  const row = db.prepare('SELECT * FROM properties WHERE id = ?').get(propertyId) as PropertyRow | undefined;
+export async function getPropertyRow(db: Db, propertyId: number): Promise<PropertyRow> {
+  const row = await db.prepare('SELECT * FROM properties WHERE id = ?').get(propertyId) as PropertyRow | undefined;
   if (!row) throw new Error('PROPERTY_NOT_FOUND');
   return row;
 }
 
-export function getTaxPolicy(db: DatabaseSync, propertyId: number): TaxPolicy {
-  const p = getPropertyRow(db, propertyId);
+export async function getTaxPolicy(db: Db, propertyId: number): Promise<TaxPolicy> {
+  const p = await getPropertyRow(db, propertyId);
   return {
     taxEnabled: bool(p.tax_enabled, false),
     taxRate: num(p.tax_rate, 0),
@@ -86,15 +92,15 @@ export function getTaxPolicy(db: DatabaseSync, propertyId: number): TaxPolicy {
   };
 }
 
-export function getBookingPolicy(db: DatabaseSync, propertyId: number): BookingPolicy {
-  const p = getPropertyRow(db, propertyId);
+export async function getBookingPolicy(db: Db, propertyId: number): Promise<BookingPolicy> {
+  const p = await getPropertyRow(db, propertyId);
   return {
     depositPercent: num(p.deposit_percent, 0),
     depositBlockCheckin: bool(p.deposit_block_checkin, true),
     cancelFreeDays: num(p.cancel_free_days, 1),
     cancelFeeNights: num(p.cancel_fee_nights, 1),
     noShowFeeNights: num(p.no_show_fee_nights, 1),
-    halfDayPercent: getHalfDayPercent(db, propertyId),
+    halfDayPercent: await getHalfDayPercent(db, propertyId),
     halfDayCheckinTime: String(p.half_day_checkin_time || '08:00'),
     halfDayCheckoutTime: String(p.half_day_checkout_time || '18:00'),
     defaultAdults: num(p.default_adults, 2),
@@ -104,14 +110,14 @@ export function getBookingPolicy(db: DatabaseSync, propertyId: number): BookingP
   };
 }
 
-export function getFxPolicy(db: DatabaseSync, propertyId: number): FxPolicy {
-  const p = getPropertyRow(db, propertyId);
+export async function getFxPolicy(db: Db, propertyId: number): Promise<FxPolicy> {
+  const p = await getPropertyRow(db, propertyId);
   return {
     primary: String(p.fx_source_primary || 'open.er-api.com'),
     fallback: String(p.fx_source_fallback || 'frankfurter'),
-    staleHours: getFxStaleHours(db, propertyId),
-    activeCurrencies: getActiveCurrencies(db, propertyId),
-    baseCurrency: getBaseCurrency(db, propertyId)
+    staleHours: await getFxStaleHours(db, propertyId),
+    activeCurrencies: await getActiveCurrencies(db, propertyId),
+    baseCurrency: await getBaseCurrency(db, propertyId)
   };
 }
 
@@ -161,17 +167,17 @@ export const SENSITIVE_BUTTONS_OFF: SensitiveButtonPolicy = {
   showLaundryDelete: false
 };
 
-export function getSensitiveButtonPolicy(db: DatabaseSync, propertyId: number): SensitiveButtonPolicy {
+export async function getSensitiveButtonPolicy(db: Db, propertyId: number): Promise<SensitiveButtonPolicy> {
   return {
-    showVoid: getSetting(db, propertyId, 'show_void_button', '0') === '1',
-    showHardDelete: getSetting(db, propertyId, 'show_hard_delete_button', '0') === '1',
-    showCorrectPaymentMethod: getSetting(db, propertyId, 'show_correct_payment_method_button', '0') === '1',
-    showLaundryDelete: getSetting(db, propertyId, 'show_laundry_delete_button', '0') === '1'
+    showVoid: await getSetting(db, propertyId, 'show_void_button', '0') === '1',
+    showHardDelete: await getSetting(db, propertyId, 'show_hard_delete_button', '0') === '1',
+    showCorrectPaymentMethod: await getSetting(db, propertyId, 'show_correct_payment_method_button', '0') === '1',
+    showLaundryDelete: await getSetting(db, propertyId, 'show_laundry_delete_button', '0') === '1'
   };
 }
 
-export function getEnabledPaymentMethods(db: DatabaseSync, propertyId: number): string[] {
-  const raw = getSetting(db, propertyId, 'payment_methods_enabled', '');
+export async function getEnabledPaymentMethods(db: Db, propertyId: number): Promise<string[]> {
+  const raw = await getSetting(db, propertyId, 'payment_methods_enabled', '');
   if (!raw) return [...ALL_PAYMENT_METHODS];
   try {
     const list = JSON.parse(raw) as string[];
@@ -182,8 +188,8 @@ export function getEnabledPaymentMethods(db: DatabaseSync, propertyId: number): 
   }
 }
 
-export function getOnboardingCompleted(db: DatabaseSync, propertyId: number): boolean {
-  return getSetting(db, propertyId, 'onboarding_completed', '1') === '1';
+export async function getOnboardingCompleted(db: Db, propertyId: number): Promise<boolean> {
+  return await getSetting(db, propertyId, 'onboarding_completed', '1') === '1';
 }
 
 /**
@@ -192,13 +198,13 @@ export function getOnboardingCompleted(db: DatabaseSync, propertyId: number): bo
  * above the threshold; the receptionist cap is the largest single expense
  * a receptionist may record (above it needs a manager).
  */
-export function getExpenseReceiptThreshold(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
+export async function getExpenseReceiptThreshold(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
   return Number.isFinite(raw) && raw >= 0 ? raw : 1000;
 }
 
-export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
+export async function getExpenseReceptionistCap(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
   return Number.isFinite(raw) && raw >= 0 ? raw : 500;
 }
 
@@ -208,8 +214,8 @@ export function getExpenseReceptionistCap(db: DatabaseSync, propertyId: number):
  * never hard-coded. Values: 'day1' | 'day2' | 'day3' | 'shift1' |
  * 'shift2'. Default 'day2' (twice per day).
  */
-export function getCollectionReminderFrequencySetting(db: DatabaseSync, propertyId: number): string {
-  const raw = getSetting(db, propertyId, 'collection_reminder_frequency', 'day2').trim();
+export async function getCollectionReminderFrequencySetting(db: Db, propertyId: number): Promise<string> {
+  const raw = (await getSetting(db, propertyId, 'collection_reminder_frequency', 'day2')).trim();
   return /^(day|shift)[123]$/.test(raw) ? raw : 'day2';
 }
 
@@ -220,24 +226,24 @@ export function getCollectionReminderFrequencySetting(db: DatabaseSync, property
  * set e.g. 2,000 later in Settings; the float applies to the base-
  * currency cash container only, never to wallets/bank.
  */
-export function getShiftDrawerFloat(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'shift_drawer_float', '0'));
+export async function getShiftDrawerFloat(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'shift_drawer_float', '0'));
   return Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
 /** Everything the Settings page needs, in one call. */
-export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
-  const property = getPropertyRow(db, propertyId);
+export async function getEffectiveSettings(db: Db, propertyId: number) {
+  const property = await getPropertyRow(db, propertyId);
   const settings: Record<string, string> = {};
-  for (const row of db
+  for (const row of await db
     .prepare('SELECT setting_key, setting_value FROM hotel_settings WHERE property_id = ?')
     .all(propertyId) as Array<{ setting_key: string; setting_value: string }>) {
     settings[row.setting_key] = row.setting_value;
   }
-  const approvalRules = db
+  const approvalRules = await db
     .prepare('SELECT * FROM approval_rules WHERE property_id = ? ORDER BY operation_type ASC')
     .all(propertyId);
-  const cashBoxes = db
+  const cashBoxes = await db
     .prepare('SELECT id, code, name_ar, name_en, box_type, currency, current_balance, is_active FROM cash_boxes WHERE property_id = ? ORDER BY id ASC')
     .all(propertyId);
   return {
@@ -323,10 +329,10 @@ export function getEffectiveSettings(db: DatabaseSync, propertyId: number) {
       show_correct_payment_method_button: settings.show_correct_payment_method_button ?? '0',
       show_laundry_delete_button: settings.show_laundry_delete_button ?? '0'
     },
-    taxPolicy: getTaxPolicy(db, propertyId),
-    bookingPolicy: getBookingPolicy(db, propertyId),
-    fxPolicy: getFxPolicy(db, propertyId),
-    paymentMethods: getEnabledPaymentMethods(db, propertyId),
+    taxPolicy: await getTaxPolicy(db, propertyId),
+    bookingPolicy: await getBookingPolicy(db, propertyId),
+    fxPolicy: await getFxPolicy(db, propertyId),
+    paymentMethods: await getEnabledPaymentMethods(db, propertyId),
     approvalRules,
     cashBoxes
   };
@@ -387,13 +393,13 @@ function validateTime(v: string, field: string): string {
  * Validates every value; old bookings are untouched — these values only
  * steer future pricing, because stays store their own amounts.
  */
-export function updateEffectiveSettings(
-  db: DatabaseSync,
+export async function updateEffectiveSettings(
+  db: Db,
   propertyId: number,
   body: Record<string, unknown>,
   user: { id: number; username: string }
 ) {
-  const before = getPropertyRow(db, propertyId);
+  const before = await getPropertyRow(db, propertyId);
   const updates: Record<string, unknown> = {};
   for (const f of PROPERTY_FIELDS) {
     if (body[f] === undefined || body[f] === null) continue;
@@ -425,7 +431,7 @@ export function updateEffectiveSettings(
     throw new Error('INVALID_SETTING_fx_source_fallback');
   }
   for (const f of ['tax_enabled', 'service_charge_enabled', 'city_tax_enabled', 'pos_tax_enabled', 'deposit_block_checkin', 'require_gateway_settlement_for_card', 'enable_separation_of_duties', 'allow_negative_stock'] as const) {
-    if (updates[f] !== undefined) updates[f] = updates[f] ? 1 : 0;
+    if (updates[f] !== undefined) updates[f] = updates[f] ? true : false;
   }
   // Turning tax off must also zero nothing — the rate stays stored so the
   // hotel can turn it back on without re-typing it. The toggle is the
@@ -462,8 +468,8 @@ export function updateEffectiveSettings(
   // not only when both arrive in the same PUT — otherwise setting
   // tier 2 to 1 day while tier 1 is stored as 2 would slip through.
   if (kv.pending_aging_tier1_days !== undefined || kv.pending_aging_tier2_days !== undefined) {
-    const t1 = Number(kv.pending_aging_tier1_days ?? getSetting(db, propertyId, 'pending_aging_tier1_days', '2'));
-    const t2 = Number(kv.pending_aging_tier2_days ?? getSetting(db, propertyId, 'pending_aging_tier2_days', '5'));
+    const t1 = Number(kv.pending_aging_tier1_days ?? await getSetting(db, propertyId, 'pending_aging_tier1_days', '2'));
+    const t2 = Number(kv.pending_aging_tier2_days ?? await getSetting(db, propertyId, 'pending_aging_tier2_days', '5'));
     if (t1 > 0 && t2 > 0 && t2 <= t1) throw new Error('INVALID_SETTING_pending_aging_tier2_days');
   }
   if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
@@ -539,20 +545,21 @@ export function updateEffectiveSettings(
 
   if (Object.keys(updates).length > 0) {
     const sets = Object.keys(updates).map((k) => `${k} = ?`).join(', ');
-    db.prepare(`UPDATE properties SET ${sets}, updated_at = datetime('now') WHERE id = ?`).run(
+    await db.prepare(`UPDATE properties SET ${sets}, updated_at = ? WHERE id = ?`).run(
       ...(Object.values(updates) as Array<string | number | null>),
+      nowSql(),
       propertyId
     );
   }
   for (const [k, v] of Object.entries(kv)) {
-    setSetting(db, propertyId, k, v, user.id);
+    await setSetting(db, propertyId, k, v, user.id);
   }
   // Approval rules: [{id, min_amount, required_levels, approver_role_code, second_approver_role_code, is_active}]
   const rules = (body.approvalRules ?? body.approval_rules) as Array<Record<string, unknown>> | undefined;
   if (Array.isArray(rules)) {
     for (const r of rules) {
       if (r.id === undefined) continue;
-      db.prepare(
+      await db.prepare(
         `UPDATE approval_rules SET min_amount = COALESCE(?, min_amount), required_levels = COALESCE(?, required_levels),
            approver_role_code = COALESCE(?, approver_role_code), second_approver_role_code = ?,
            is_active = COALESCE(?, is_active) WHERE id = ? AND property_id = ?`
@@ -561,14 +568,14 @@ export function updateEffectiveSettings(
         r.required_levels !== undefined ? clamp(Math.round(Number(r.required_levels)), 1, 2, 'approval_levels') : null,
         r.approver_role_code !== undefined ? String(r.approver_role_code) : null,
         r.second_approver_role_code !== undefined ? String(r.second_approver_role_code) : null,
-        r.is_active !== undefined ? (r.is_active ? 1 : 0) : null,
+        r.is_active !== undefined ? (r.is_active ? true : false) : null,
         Number(r.id),
         propertyId
       );
     }
   }
-  const after = getPropertyRow(db, propertyId);
-  writeAuditLog(db, {
+  const after = await getPropertyRow(db, propertyId);
+  await writeAuditLog(db, {
     propertyId,
     userId: user.id,
     username: user.username,
@@ -578,5 +585,5 @@ export function updateEffectiveSettings(
     before,
     after
   });
-  return getEffectiveSettings(db, propertyId);
+  return await getEffectiveSettings(db, propertyId);
 }

@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
-import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { closeDatabase, getDb } from '../server/db/database.ts';
 import {
   runMorningBriefing,
   shouldRunBriefingAt,
@@ -79,7 +79,7 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const close = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) {
         try {
@@ -129,11 +129,11 @@ function cairoDate(hour: number, minute = 0): Date {
   return new Date(Date.UTC(2026, 11, 9, hour - 2, minute, 0));
 }
 
-function briefingRows(dateISO: string): Array<Record<string, any>> {
+async function briefingRows(dateISO: string): Promise<Array<Record<string, any>>> {
   // emitNotification stores the dedup key with a role suffix:
   // `MORNING_BRIEFING:<date>:R<ROLE>`.
   const db = getDb();
-  return db
+  return await db
     .prepare(
       `SELECT * FROM notifications WHERE category = 'MORNING_BRIEFING' AND dedup_key LIKE ? ORDER BY user_id`
     )
@@ -144,13 +144,13 @@ test('1. Before 08:00 Cairo nothing is emitted, even on repeated calls', async (
   const { close } = await bootFresh();
   try {
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
-    const r1 = runMorningBriefing(db, 1, cairoDate(7, 30));
+    const today = await todayInPropertyTimezone(db, 1);
+    const r1 = await runMorningBriefing(db, 1, cairoDate(7, 30));
     assert.equal(r1.created, false, 'Nothing before 08:00');
     assert.deepEqual(r1.roles, []);
-    const r2 = runMorningBriefing(db, 1, cairoDate(7, 59));
+    const r2 = await runMorningBriefing(db, 1, cairoDate(7, 59));
     assert.equal(r2.created, false, 'Nothing at 07:59 either');
-    assert.equal(briefingRows(today).length, 0, 'No briefing rows before 08:00');
+    assert.equal((await briefingRows(today)).length, 0, 'No briefing rows before 08:00');
   } finally {
     await close();
   }
@@ -160,11 +160,11 @@ test('2. At/after 08:00: one row per role, correct type/dedup/link/severity, ide
   const { close } = await bootFresh();
   try {
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
-    const res = runMorningBriefing(db, 1, cairoDate(8, 30));
+    const today = await todayInPropertyTimezone(db, 1);
+    const res = await runMorningBriefing(db, 1, cairoDate(8, 30));
     assert.equal(res.created, true);
     assert.deepEqual([...res.roles].sort(), [...MORNING_BRIEFING_ROLES].sort());
-    const rows = briefingRows(today);
+    const rows = await briefingRows(today);
     assert.equal(rows.length, 3, `Expected 3 briefing rows, got ${rows.length}`);
     for (const row of rows) {
       assert.equal(row.category, 'MORNING_BRIEFING');
@@ -181,9 +181,9 @@ test('2. At/after 08:00: one row per role, correct type/dedup/link/severity, ide
       assert.equal(data.date, today);
     }
     // Idempotent: a second call the same day refreshes, never duplicates.
-    const res2 = runMorningBriefing(db, 1, cairoDate(9, 15));
+    const res2 = await runMorningBriefing(db, 1, cairoDate(9, 15));
     assert.equal(res2.created, true, 'Second call still reports the roles (refresh in place)');
-    assert.equal(briefingRows(today).length, 3, 'Row count must stay 3 after a second call');
+    assert.equal((await briefingRows(today)).length, 3, 'Row count must stay 3 after a second call');
   } finally {
     await close();
   }
@@ -194,7 +194,7 @@ test('3. Bell-only for every role (the push drain skips it) — including SYSTEM
   try {
     const db = getDb();
     for (const role of ['HOTEL_MANAGER', 'FRONT_DESK_MANAGER', 'RECEPTIONIST', 'SYSTEM_ADMIN']) {
-      assert.equal(getEffectiveChannel(db, 1, 'MORNING_BRIEFING', role), 'bell', `${role} must be bell-only`);
+      assert.equal(await getEffectiveChannel(db, 1, 'MORNING_BRIEFING', role), 'bell', `${role} must be bell-only`);
       assert.equal(getDefaultChannel(role, 'MORNING_BRIEFING'), 'bell', `${role} default must be bell`);
     }
   } finally {
@@ -206,11 +206,11 @@ test('4. Content matches the live briefing numbers (manager role)', async () => 
   const { close } = await bootFresh();
   try {
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
-    const mgr = roleUser(db, 1, 'HOTEL_MANAGER');
+    const today = await todayInPropertyTimezone(db, 1);
+    const mgr = await roleUser(db, 1, 'HOTEL_MANAGER');
     assert.ok(mgr, 'Manager role user must build');
-    const briefing = getDailyBriefing(db, mgr, today);
-    const summary = buildMorningBriefingSummary(db, 1, today, 'HOTEL_MANAGER');
+    const briefing = await getDailyBriefing(db, mgr, today);
+    const summary = await buildMorningBriefingSummary(db, 1, today, 'HOTEL_MANAGER');
     assert.ok(summary, 'Manager summary must build');
     const data = summary.data as Record<string, unknown>;
     assert.equal(data.arrivals, briefing.arrivals ? briefing.arrivals.count : null);
@@ -220,7 +220,7 @@ test('4. Content matches the live briefing numbers (manager role)', async () => 
     assert.equal(data.remaining, briefing.collections ? briefing.collections.remaining : null);
     assert.equal(data.overdueTotal, briefing.collections ? briefing.collections.overdueTotal : null);
     assert.equal(data.approvalsCount, briefing.approvals.count, 'Manager sees ALL pending approvals');
-    const hk = getHousekeepingData(db, 1);
+    const hk = await getHousekeepingData(db, 1);
     assert.equal(data.dirtyCount, hk.dirtyCount, 'Dirty rooms must match the housekeeping source');
     // Seed expectations (guard against a silently-changed seed).
     assert.ok(Number(data.arrivals) >= 1, 'Seed has at least one arrival today (Elena)');
@@ -235,8 +235,8 @@ test('5. Reception: approvals section omitted entirely (never a misleading zero)
   const { close } = await bootFresh();
   try {
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
-    const summary = buildMorningBriefingSummary(db, 1, today, 'RECEPTIONIST');
+    const today = await todayInPropertyTimezone(db, 1);
+    const summary = await buildMorningBriefingSummary(db, 1, today, 'RECEPTIONIST');
     assert.ok(summary, 'Reception summary must build');
     assert.equal(summary.data.approvalsCount, null, 'Reception data must carry no approvals count');
     assert.ok(!summary.bodyAr.includes('الموافقات'), `Reception body must not mention approvals, got: ${summary.bodyAr}`);
@@ -253,13 +253,13 @@ test('6. Seed-only briefing: no salaries anywhere; pending figure matches the li
   const { close } = await bootFresh();
   try {
     const db = getDb();
-    const today = todayInPropertyTimezone(db, 1);
-    runMorningBriefing(db, 1, cairoDate(8, 30));
-    const rows = briefingRows(today);
+    const today = await todayInPropertyTimezone(db, 1);
+    await runMorningBriefing(db, 1, cairoDate(8, 30));
+    const rows = await briefingRows(today);
     assert.equal(rows.length, 3);
-    const mgr = roleUser(db, 1, 'HOTEL_MANAGER');
+    const mgr = await roleUser(db, 1, 'HOTEL_MANAGER');
     assert.ok(mgr, 'Manager role user must build');
-    const briefing = getDailyBriefing(db, mgr, today);
+    const briefing = await getDailyBriefing(db, mgr, today);
     for (const row of rows) {
       const hay = `${row.title_ar} ${row.body_ar} ${row.title_en} ${row.body_en} ${row.data_json}`;
       for (const leak of SALARY_LEAKS) {
@@ -297,9 +297,9 @@ function addDaysISO(iso: string, n: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function seedUserId(username: string): number {
+async function seedUserId(username: string): Promise<number> {
   const db = getDb();
-  const row = db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
+  const row = await db.prepare('SELECT id FROM users WHERE property_id = 1 AND username = ?').get(username) as { id: number };
   assert.ok(row, `seed user ${username} must exist`);
   return Number(row.id);
 }
@@ -346,14 +346,14 @@ test('6b. Planted pending: in-scope pending money is named as pending, never cou
     // as the seed's Khaled payment — a payments row, no approval row
     // needed for the finance sums).
     const db = getDb();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO payments (
          property_id, payment_number, direction, booking_id, stay_id, guest_id, cash_box_id,
          payment_method, amount, currency, status, gateway_status, notes, recorded_by
        ) VALUES (1, ?, 'INBOUND', ?, ?, 1, (SELECT id FROM cash_boxes WHERE code='CB-FD' AND property_id=1), 'CASH', ?, 'EGP', 'PENDING_APPROVAL', 'NOT_APPLICABLE', ?, ?)`
-    ).run(`PAY-TEST-${Date.now()}`, stay.bookingId, stay.stayId, stay.rate, 'pending test payment', seedUserId('reception'));
+    ).run(`PAY-TEST-${Date.now()}`, stay.bookingId, stay.stayId, stay.rate, 'pending test payment', await seedUserId('reception'));
 
-    const summary = buildMorningBriefingSummary(db, 1, today, 'HOTEL_MANAGER');
+    const summary = await buildMorningBriefingSummary(db, 1, today, 'HOTEL_MANAGER');
     assert.ok(summary, 'Manager summary must build');
     const data = summary.data as Record<string, unknown>;
     assert.equal(data.pendingAwaitingConfirmation, stay.rate, 'One pending night must be the pending figure');
@@ -367,9 +367,9 @@ test('6b. Planted pending: in-scope pending money is named as pending, never cou
     );
     // And it must NOT be counted as collected: this scenario has zero
     // approved payments today, so collectedToday must be exactly 0.
-    const mgr = roleUser(db, 1, 'HOTEL_MANAGER');
+    const mgr = await roleUser(db, 1, 'HOTEL_MANAGER');
     assert.ok(mgr, 'Manager role user must build');
-    const briefing = getDailyBriefing(db, mgr, today);
+    const briefing = await getDailyBriefing(db, mgr, today);
     assert.equal(briefing.collections!.collectedToday, 0, 'Pending money must not leak into collectedToday');
     assert.ok(
       summary.bodyAr.includes(`تم تحصيل ${fmtMoney(0, 'EGP')}`),

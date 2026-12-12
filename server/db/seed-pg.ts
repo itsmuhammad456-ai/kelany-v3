@@ -142,7 +142,7 @@ export const PERMISSIONS_SEED = [
   { code: 'notifications.manage', module: 'notifications', name_ar: 'إدارة إعدادات الإشعارات والتوجيه', name_en: 'Manage Notification Settings & Routing' }
 ] as const;
 
-const ROLE_PERMISSION_MAP: Record<string, string[]> = {
+export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   SYSTEM_ADMIN: PERMISSIONS_SEED.map((p) => p.code),
   // The MANAGER has ALL permissions open by default (migration 012
   // backfills this for existing DBs). The manager decides who can do
@@ -1028,5 +1028,505 @@ export async function seedPgDatabase(): Promise<void> {
       ) VALUES (?, 'HOTEL_MANAGER', 'APPROVAL', 'warning', 'دفعة جديدة بانتظار الاعتماد', 'New Payment Pending Approval', 'طلب اعتماد دفعة نقدية بقيمة 2000 EGP للحجز BK-2026-0001', 'Cash payment of 2000 EGP for BK-2026-0001 awaits approval', '/approvals', 'APPROVAL_REQUEST', ?)
     `).run(propertyId, String(arRes.lastInsertRowid));
     void tomorrow;
+  });
+}
+
+/**
+ * Skeleton-only seed for a FRESH (empty) Postgres database.
+ *
+ * Mirrors seedPgDatabase sections 1-4 / 6 (warehouses + catalog) / 8
+ * + settings + housekeeping templates, plus the schema-c §5 backfill
+ * rows (GL 2305, 2 approval rules, 2 permissions + grants, 16
+ * notification-routing rows, 12 monthly fiscal periods) — and NOTHING
+ * else. In particular it never creates:
+ * - rooms / buildings / floors (real data is loaded separately),
+ * - employees, suppliers, tours, menu items / recipes,
+ * - guests, bookings, stays, payments, journals, stock balances,
+ *   maintenance requests, notifications, approval requests.
+ * Every money balance is ZERO (cash boxes, containers, GL): this is
+ * the "zero test data" start — the system skeleton only.
+ *
+ * Boot policy (server/db/bootSeed.ts): this runs ONLY when the DB has
+ * no properties row at all. A populated DB (e.g. the cloud project,
+ * which already has skeleton + real rooms/employees) is never seeded.
+ * Idempotent the same way seedPgDatabase is: returns immediately when
+ * a property row already exists.
+ *
+ * NOTE: the data arrays below deliberately duplicate the seed's
+ * (same rows, same values, zero amounts for money). If the seed data
+ * changes, update both functions — and re-verify the counts in
+ * ~/workspace/supabase-cutover/REPORT.md (skeleton verification).
+ */
+export async function seedPgSkeleton(): Promise<void> {
+  const db = getDb();
+  const existingProp = await db.prepare('SELECT id FROM properties LIMIT 1').get() as { id: number } | undefined;
+  if (existingProp) return;
+
+  await withTransaction(db, async () => {
+    // 1. Property (same placeholder details as the full seed — the
+    // real hotel details are updated in Settings after first login).
+    const propRes = await db.prepare(`
+      INSERT INTO properties (
+        code, name_ar, name_en, currency, tax_rate, service_charge_rate, city_tax_rate,
+        timezone, check_in_time, check_out_time, address, phone, email, tax_number,
+        require_gateway_settlement_for_card, enable_separation_of_duties, allow_negative_stock
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true, true, false)
+    `).run(
+      'KELANY-MAIN',
+      'فندق ومنتجع كيلاني',
+      'Kelany Grand Hotel & Resort',
+      'EGP',
+      0.0,
+      0.0,
+      0.0,
+      'Africa/Cairo',
+      '14:00',
+      '12:00',
+      'كورنيش النيل، القاهرة',
+      '+20-2-555-0100',
+      'info@kelanyhotel.example',
+      '100-450-890'
+    );
+    const propertyId = Number(propRes.lastInsertRowid);
+
+    // 2. Roles & Permissions (shared constants with the full seed).
+    const roleIds: Record<string, number> = {};
+    for (const r of ROLES_SEED) {
+      const res = await db.prepare('INSERT INTO roles (code, name_ar, name_en) VALUES (?, ?, ?)').run(
+        r.code,
+        r.name_ar,
+        r.name_en
+      );
+      roleIds[r.code] = Number(res.lastInsertRowid);
+    }
+
+    const permIds: Record<string, number> = {};
+    for (const p of PERMISSIONS_SEED) {
+      const existing = await db.prepare('SELECT id FROM permissions WHERE code = ?').get(p.code) as { id: number } | undefined;
+      if (existing) {
+        permIds[p.code] = existing.id;
+        continue;
+      }
+      const res = await db.prepare(
+        'INSERT INTO permissions (code, module, name_ar, name_en) VALUES (?, ?, ?, ?)'
+      ).run(p.code, p.module, p.name_ar, p.name_en);
+      permIds[p.code] = Number(res.lastInsertRowid);
+    }
+
+    const insertRP = db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?) RETURNING role_id');
+    for (const [roleCode, perms] of Object.entries(ROLE_PERMISSION_MAP)) {
+      const rid = roleIds[roleCode];
+      for (const pCode of perms) {
+        if (permIds[pCode]) {
+          await insertRP.run(rid, permIds[pCode]);
+        }
+      }
+    }
+
+    // 3. Users (same synthetic operational accounts as the full seed).
+    // They share one test password — change it before real use.
+    const defaultPwdHash = hashPassword('Kelany@2026');
+    const usersSeed = [
+      { username: 'admin', fullName: 'أحمد الكيلاني (مدير النظام)', role: 'SYSTEM_ADMIN', dept: 'management' },
+      { username: 'manager', fullName: 'طارق منصور (مدير الفندق)', role: 'HOTEL_MANAGER', dept: 'management' },
+      { username: 'fd_manager', fullName: 'سارة حسن (مدير الاستقبال)', role: 'FRONT_DESK_MANAGER', dept: 'frontdesk' },
+      { username: 'reception', fullName: 'عمر خالد (موظف استقبال)', role: 'RECEPTIONIST', dept: 'frontdesk' },
+      { username: 'acc_manager', fullName: 'هدى سالم (مدير الحسابات)', role: 'ACCOUNTING_MANAGER', dept: 'accounting' },
+      { username: 'accountant', fullName: 'يوسف نبيل (محاسب)', role: 'ACCOUNTANT', dept: 'accounting' },
+      { username: 'treasurer', fullName: 'محمود فوزي (أمين الخزنة)', role: 'TREASURER', dept: 'cash' },
+      { username: 'storekeeper', fullName: 'كريم عادل (أمين المخزن)', role: 'STOREKEEPER', dept: 'inventory' },
+      { username: 'fb_manager', fullName: 'شريف رمزي (مدير المطعم)', role: 'RESTAURANT_MANAGER', dept: 'fb' },
+      { username: 'buffet', fullName: 'منى علي (موظفة البوفيه)', role: 'BUFFET_STAFF', dept: 'fb' },
+      { username: 'laundry', fullName: 'نادية إبراهيم (مسؤولة اللاندري)', role: 'LAUNDRY_STAFF', dept: 'laundry' },
+      { username: 'tours', fullName: 'رامي سعيد (مسؤول الرحلات)', role: 'TOURS_STAFF', dept: 'tours' },
+      { username: 'maintenance', fullName: 'مصطفى بدر (فني الصيانة)', role: 'MAINTENANCE_STAFF', dept: 'maintenance' },
+      { username: 'housekeeping', fullName: 'فاطمة السيد (مشرفة النظافة)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
+      { username: 'hr', fullName: 'دينا شوقي (الموارد البشرية)', role: 'HR_STAFF', dept: 'hr' }
+    ];
+
+    const userIds: Record<string, number> = {};
+    for (const u of usersSeed) {
+      const res = await db.prepare(`
+        INSERT INTO users (property_id, username, password_hash, full_name, role_id, department, preferred_lang)
+        VALUES (?, ?, ?, ?, ?, ?, 'ar')
+      `).run(propertyId, u.username, defaultPwdHash, u.fullName, roleIds[u.role], u.dept);
+      userIds[u.username] = Number(res.lastInsertRowid);
+    }
+
+    // 4. Chart of Accounts (same 63 accounts as the full seed).
+    const coaSeed = [
+      { code: '1000', name_ar: 'الأصول', name_en: 'Assets', type: 'ASSET', postable: 0, role: '' },
+      { code: '1101', name_ar: 'الخزينة الرئيسية', name_en: 'Main Cash Box', type: 'ASSET', postable: 1, role: 'CASH_MAIN' },
+      { code: '1102', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Box', type: 'ASSET', postable: 1, role: 'CASH_FRONT_DESK' },
+      { code: '1103', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'ASSET', postable: 1, role: '' },
+      { code: '1104', name_ar: 'خزينة اللاندري', name_en: 'Laundry Cash Box', type: 'ASSET', postable: 1, role: '' },
+      { code: '1105', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'ASSET', postable: 1, role: '' },
+      { code: '1111', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', type: 'ASSET', postable: 1, role: '' },
+      { code: '1112', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', type: 'ASSET', postable: 1, role: '' },
+      { code: '1113', name_ar: 'ماكينة فوري', name_en: 'Fawry Machine', type: 'ASSET', postable: 1, role: '' },
+      { code: '1110', name_ar: 'البنك الأهلي المصري', name_en: 'National Bank Account', type: 'ASSET', postable: 1, role: 'BANK_MAIN' },
+      { code: '1120', name_ar: 'ذمم تسوية البطاقات', name_en: 'Card Gateway Clearing', type: 'ASSET', postable: 1, role: 'CARD_CLEARING' },
+      { code: '1121', name_ar: 'دولار نقدي', name_en: 'USD Cash', type: 'ASSET', postable: 1, role: '' },
+      { code: '1122', name_ar: 'يورو نقدي', name_en: 'EUR Cash', type: 'ASSET', postable: 1, role: '' },
+      { code: '1123', name_ar: 'دولار بنكي', name_en: 'USD Bank', type: 'ASSET', postable: 1, role: '' },
+      { code: '1201', name_ar: 'ذمم النزلاء (Guest Ledger)', name_en: 'Guest Accounts Receivable', type: 'ASSET', postable: 1, role: 'GUEST_AR' },
+      { code: '1202', name_ar: 'ذمم الشركات (City Ledger)', name_en: 'Corporate Receivable', type: 'ASSET', postable: 1, role: 'CORPORATE_AR' },
+      { code: '1203', name_ar: 'ذمم الموظفين (بوفيه)', name_en: 'Staff Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'STAFF_AR' },
+      { code: '1207', name_ar: 'سلف الموظفين', name_en: 'Staff Advances', type: 'ASSET', postable: 1, role: 'STAFF_ADVANCES' },
+      { code: '1204', name_ar: 'ذمم عملاء البوفيه الآجلين', name_en: 'Credit Customer Receivable (Buffet)', type: 'ASSET', postable: 1, role: 'CREDIT_AR' },
+      { code: '1205', name_ar: 'ذمم بوكينج دوت كوم', name_en: 'Booking.com Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_BOOKING_COM' },
+      { code: '1206', name_ar: 'ذمم إير بي إن بي', name_en: 'Airbnb Receivable', type: 'ASSET', postable: 1, role: 'CHANNEL_AR_AIRBNB' },
+      { code: '1301', name_ar: 'المخزون السلعي والغذائي', name_en: 'Inventory Asset', type: 'ASSET', postable: 1, role: 'INVENTORY' },
+      { code: '2000', name_ar: 'الالتزامات', name_en: 'Liabilities', type: 'LIABILITY', postable: 0, role: '' },
+      { code: '2101', name_ar: 'ذمم الموردين', name_en: 'Accounts Payable', type: 'LIABILITY', postable: 1, role: 'SUPPLIER_AP' },
+      { code: '2110', name_ar: 'عمولات قنوات مستحقة', name_en: 'Channel Commission Payable', type: 'LIABILITY', postable: 1, role: 'CHANNEL_COMMISSION_PAYABLE' },
+      { code: '2302', name_ar: 'رواتب مستحقة للموظفين', name_en: 'Salaries Payable', type: 'LIABILITY', postable: 1, role: 'SALARY_PAYABLE' },
+      { code: '2201', name_ar: 'ضريبة القيمة المضافة المستحقة', name_en: 'VAT Payable', type: 'LIABILITY', postable: 1, role: 'VAT_PAYABLE' },
+      { code: '2202', name_ar: 'رسوم الخدمة المستحقة', name_en: 'Service Charge Payable', type: 'LIABILITY', postable: 1, role: 'SERVICE_PAYABLE' },
+      { code: '2203', name_ar: 'ضريبة المدينة المستحقة', name_en: 'City Tax Payable', type: 'LIABILITY', postable: 1, role: 'CITY_TAX_PAYABLE' },
+      { code: '2301', name_ar: 'تأمينات وعربون النزلاء', name_en: 'Guest Deposits', type: 'LIABILITY', postable: 1, role: 'GUEST_DEPOSITS' },
+      { code: '2304', name_ar: 'أرصدة ائتمانية للضيوف', name_en: 'Guest Credit Balances', type: 'LIABILITY', postable: 1, role: 'GUEST_CREDIT' },
+      { code: '3000', name_ar: 'حقوق الملكية', name_en: 'Equity', type: 'EQUITY', postable: 0, role: '' },
+      { code: '3101', name_ar: 'رأس المال والأرصدة الافتتاحية', name_en: 'Opening Capital', type: 'EQUITY', postable: 1, role: 'CAPITAL' },
+      { code: '3201', name_ar: 'مسحوبات الأرباح', name_en: 'Owner Drawings / Profit Withdrawals', type: 'EQUITY', postable: 1, role: 'OWNER_DRAWINGS' },
+      { code: '4000', name_ar: 'الإيرادات', name_en: 'Revenues', type: 'REVENUE', postable: 0, role: '' },
+      { code: '4101', name_ar: 'إيرادات الغرف والإقامة', name_en: 'Room Revenue', type: 'REVENUE', postable: 1, role: 'REV_ROOM' },
+      { code: '4201', name_ar: 'إيرادات البوفيه والمطعم', name_en: 'F&B Revenue', type: 'REVENUE', postable: 1, role: 'REV_FB' },
+      { code: '4301', name_ar: 'إيرادات اللاندري', name_en: 'Laundry Revenue', type: 'REVENUE', postable: 1, role: 'REV_LAUNDRY' },
+      { code: '4401', name_ar: 'إيرادات الرحلات والأنشطة', name_en: 'Tours Revenue', type: 'REVENUE', postable: 1, role: 'REV_TOURS' },
+      { code: '4901', name_ar: 'إيرادات أخرى ورسوم إلغاء', name_en: 'Other & Cancellation Revenue', type: 'REVENUE', postable: 1, role: 'REV_OTHER' },
+      { code: '5000', name_ar: 'المصروفات والتكاليف', name_en: 'Expenses & COGS', type: 'EXPENSE', postable: 0, role: '' },
+      { code: '5101', name_ar: 'تكلفة مبيعات البوفيه والمطعم', name_en: 'F&B Cost of Goods Sold', type: 'EXPENSE', postable: 1, role: 'COGS_FB' },
+      { code: '5102', name_ar: 'تكاليف اللاندري والرحلات', name_en: 'Laundry & Tours Cost', type: 'EXPENSE', postable: 1, role: 'COGS_SERVICES' },
+      { code: '5201', name_ar: 'مصروفات الصيانة والتشغيل', name_en: 'Maintenance & Operations Expense', type: 'EXPENSE', postable: 1, role: 'EXP_MAINTENANCE' },
+      { code: '5202', name_ar: 'مصروفات الكهرباء والمياه', name_en: 'Utilities Expense', type: 'EXPENSE', postable: 1, role: 'EXP_UTILITIES' },
+      { code: '5203', name_ar: 'مصروفات الإيجار', name_en: 'Rent Expense', type: 'EXPENSE', postable: 1, role: 'EXP_RENT' },
+      { code: '5204', name_ar: 'مصروفات الإنترنت والاشتراكات', name_en: 'Internet & Subscriptions Expense', type: 'EXPENSE', postable: 1, role: 'EXP_INTERNET' },
+      { code: '5205', name_ar: 'عمولات قنوات الحجز', name_en: 'Channel Commission Expense', type: 'EXPENSE', postable: 1, role: 'EXP_CHANNEL_COMMISSION' },
+      { code: '5290', name_ar: 'فروقات تسوية القنوات', name_en: 'Channel Settlement Differences', type: 'EXPENSE', postable: 1, role: 'EXP_CHANNEL_VARIANCE' },
+      { code: '5301', name_ar: 'الرواتب والأجور', name_en: 'Payroll Expense', type: 'EXPENSE', postable: 1, role: 'EXP_PAYROLL' },
+      { code: '5401', name_ar: 'الهالك والتالف وفروق الجرد', name_en: 'Waste & Inventory Variance', type: 'EXPENSE', postable: 1, role: 'EXP_WASTE' },
+      { code: '5901', name_ar: 'خصومات مسموح بها', name_en: 'Allowed Discounts', type: 'EXPENSE', postable: 1, role: 'EXP_DISCOUNT' },
+      { code: '4910', name_ar: 'أرباح فروقات صرف العملات', name_en: 'FX Gains', type: 'REVENUE', postable: 1, role: 'FX_GAIN' },
+      { code: '5910', name_ar: 'خسائر فروقات صرف العملات', name_en: 'FX Losses', type: 'EXPENSE', postable: 1, role: 'FX_LOSS' },
+      { code: '3102', name_ar: 'أرباح محتجزة', name_en: 'Retained Earnings', type: 'EQUITY', postable: 1, role: 'RETAINED_EARNINGS' },
+      { code: '4911', name_ar: 'زيادة جرد الخزينة', name_en: 'Cash Count Overage', type: 'REVENUE', postable: 1, role: 'CASH_COUNT_GAIN' },
+      { code: '1302', name_ar: 'مصروفات مدفوعة مقدمًا', name_en: 'Prepaid Expenses', type: 'ASSET', postable: 1, role: 'PREPAID_EXPENSES' },
+      { code: '1510', name_ar: 'أصول ثابتة — معدات وأثاث', name_en: 'Fixed Assets — Equipment & Furniture', type: 'ASSET', postable: 1, role: 'FIXED_ASSETS' },
+      { code: '1511', name_ar: 'مجمع إهلاك الأصول الثابتة', name_en: 'Accumulated Depreciation', type: 'ASSET', postable: 1, role: 'ACCUM_DEPRECIATION' },
+      { code: '2303', name_ar: 'مصروفات مستحقة', name_en: 'Accrued Expenses', type: 'LIABILITY', postable: 1, role: 'ACCRUED_EXPENSES' },
+      { code: '1999', name_ar: 'حساب وسيط — معلقات', name_en: 'Suspense Account', type: 'ASSET', postable: 1, role: 'SUSPENSE' },
+      { code: '5911', name_ar: 'مصروف الإهلاك', name_en: 'Depreciation Expense', type: 'EXPENSE', postable: 1, role: 'EXP_DEPRECIATION' },
+      { code: '5912', name_ar: 'عجز جرد الخزينة', name_en: 'Cash Count Shortage', type: 'EXPENSE', postable: 1, role: 'CASH_COUNT_SHORTAGE' }
+    ];
+
+    const coaIds: Record<string, number> = {};
+    for (const acc of coaSeed) {
+      const res = await db.prepare(`
+        INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, is_postable, system_role)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(propertyId, acc.code, acc.name_ar, acc.name_en, acc.type, acc.postable === 1, acc.role);
+      coaIds[acc.code] = Number(res.lastInsertRowid);
+    }
+
+    // GL 2305 (schema-c §5 backfill): partner profit distributions payable.
+    const coa2305 = await db.prepare(`
+      INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable, system_role)
+      VALUES (?, '2305', 'أرباح مستحقة للشركاء', 'Partner Profit Distributions Payable', 'LIABILITY', ?, true, 'PARTNER_PAYABLE')
+    `).run(propertyId, coaIds['2000']);
+    coaIds['2305'] = Number(coa2305.lastInsertRowid);
+
+    // Expense categories (same 12 as the full seed).
+    const expenseCategoriesSeed: Array<[string, string, string]> = [
+      ['BUFFET', 'مشتريات خضار/لحوم', '5101'],
+      ['BUFFET', 'غداء من الخارج', '5101'],
+      ['BUFFET', 'غاز وأنابيب', '5101'],
+      ['BUFFET', 'مستلزمات بوفيه', '5101'],
+      ['OPERATIONS', 'صيانة', '5201'],
+      ['OPERATIONS', 'كهرباء ومياه', '5202'],
+      ['OPERATIONS', 'نظافة', '5201'],
+      ['OPERATIONS', 'أدوات ومستلزمات', '5201'],
+      ['FIXED', 'إيجار', '5203'],
+      ['FIXED', 'مرتبات', '5301'],
+      ['FIXED', 'إنترنت', '5204'],
+      ['FIXED', 'اشتراكات', '5204']
+    ];
+    for (const [section, nameAr, glCode] of expenseCategoriesSeed) {
+      await db.prepare(
+        'INSERT INTO expense_categories (property_id, section, name_ar, gl_account_id) VALUES (?, ?, ?, ?)'
+      ).run(propertyId, section, nameAr, coaIds[glCode]);
+    }
+
+    // Cost Centers (same 5 as the full seed).
+    const ccSeed = [
+      { code: 'CC-ROOMS', name_ar: 'مركز تكلفة الغرف', name_en: 'Rooms Division' },
+      { code: 'CC-FB', name_ar: 'مركز تكلفة البوفيه والمطعم', name_en: 'Food & Beverage' },
+      { code: 'CC-LAUNDRY', name_ar: 'مركز تكلفة اللاندري', name_en: 'Laundry' },
+      { code: 'CC-TOURS', name_ar: 'مركز تكلفة الرحلات', name_en: 'Tours & Activities' },
+      { code: 'CC-ADMIN', name_ar: 'الإدارة والصيانة', name_en: 'Admin & Maintenance' }
+    ];
+    for (const cc of ccSeed) {
+      await db.prepare('INSERT INTO cost_centers (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)').run(
+        propertyId, cc.code, cc.name_ar, cc.name_en
+      );
+    }
+
+    // Fiscal Period: the current-year annual row (OPEN) + the 12
+    // monthly rows for the same year (schema-c §5 backfill).
+    const today = formatDateISO();
+    const currentYear = today.slice(0, 4);
+    await db.prepare(`
+      INSERT INTO fiscal_periods (property_id, period_name, start_date, end_date, status)
+      VALUES (?, ?, ?, ?, 'OPEN')
+    `).run(propertyId, `FY ${currentYear}`, `${currentYear}-01-01`, `${currentYear}-12-31`);
+    for (let m = 0; m < 12; m++) {
+      const mm = String(m + 1).padStart(2, '0');
+      const start = `${currentYear}-${mm}-01`;
+      const lastDay = new Date(Number(currentYear), m + 1, 0).getDate();
+      const end = `${currentYear}-${mm}-${String(lastDay).padStart(2, '0')}`;
+      await db.prepare(`
+        INSERT INTO fiscal_periods (property_id, period_name, start_date, end_date, status)
+        VALUES (?, ?, ?, ?, 'OPEN')
+        ON CONFLICT (property_id, start_date, end_date) DO NOTHING
+      `).run(propertyId, `${currentYear}-${mm}`, start, end);
+    }
+
+    // Cash Boxes — the 4-box model, ALL BALANCES ZERO (skeleton: no
+    // opening money at all; the full seed's 480,000 / 18,000 / 5,000
+    // opening balances are test data and are never seeded here).
+    const cashBoxes = [
+      { code: 'CB-MAIN', name_ar: 'الخزينة الرئيسية', name_en: 'Main Treasury', type: 'CASH', acc: '1101', dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
+      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
+      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', dept: 'FB', provider: '', shared: 0, links: [['FB', 1]] as Array<[string, number]> },
+      { code: 'CB-TOURS', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'CASH', acc: '1105', dept: 'TOURS', provider: '', shared: 0, links: [['TOURS', 1]] as Array<[string, number]> }
+    ];
+    const cashBoxIds: Record<string, number> = {};
+    for (const cb of cashBoxes) {
+      const res = await db.prepare(`
+        INSERT INTO cash_boxes (property_id, code, name_ar, name_en, box_type, currency, account_id, opening_balance, current_balance, parent_box_id, department, provider, account_ref, is_shared)
+        VALUES (?, ?, ?, ?, ?, 'EGP', ?, 0, 0, ?, ?, ?, '', ?)
+      `).run(propertyId, cb.code, cb.name_ar, cb.name_en, cb.type, coaIds[cb.acc], null, cb.dept, cb.provider, cb.shared === 1);
+      const boxId = Number(res.lastInsertRowid);
+      cashBoxIds[cb.code] = boxId;
+      for (const [dept, isDefault] of cb.links) {
+        await db.prepare('INSERT INTO cash_box_departments (property_id, cash_box_id, department, is_default) VALUES (?, ?, ?, ?)').run(
+          propertyId, boxId, dept, isDefault === 1
+        );
+      }
+    }
+
+    // Cash containers — the 9-container catalog, ALL PORTIONS ZERO.
+    // (The full seed's portions sum to 503,000 of test money; here
+    // every portion is 0, so no OPENING container transactions exist.)
+    const ALL_BOX_CODES = ['CB-MAIN', 'CB-FD', 'CB-FB', 'CB-TOURS'];
+    const containersSeed: Array<{
+      code: string; name_ar: string; name_en: string; kind: string; currency: string;
+      acc: string; primary: string; provider: string; shared: number;
+    }> = [
+      { code: 'CNT-CB-FB', name_ar: 'النقدية المشتركة', name_en: 'Shared Cash', kind: 'CASH', currency: 'EGP', acc: '1103', primary: 'CB-FB', provider: '', shared: 1 },
+      { code: 'CNT-CB-BANK', name_ar: 'الحساب البنكي الرئيسي', name_en: 'Main Bank Account', kind: 'BANK', currency: 'EGP', acc: '1110', primary: 'CB-MAIN', provider: '', shared: 0 },
+      { code: 'CNT-CB-INSTAPAY', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', kind: 'INSTAPAY', currency: 'EGP', acc: '1111', primary: 'CB-MAIN', provider: 'INSTAPAY', shared: 0 },
+      { code: 'CNT-CB-VODACASH', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', kind: 'WALLET', currency: 'EGP', acc: '1112', primary: 'CB-MAIN', provider: 'VODAFONE_CASH', shared: 0 },
+      { code: 'CNT-CB-POS', name_ar: 'حساب تسوية البطاقات', name_en: 'Card Terminal Clearing', kind: 'OTHER', currency: 'EGP', acc: '1120', primary: 'CB-MAIN', provider: '', shared: 0 },
+      { code: 'CNT-FAWRY', name_ar: 'ماكينة فوري', name_en: 'Fawry Machine', kind: 'FAWRY', currency: 'EGP', acc: '1113', primary: 'CB-MAIN', provider: 'FAWRY', shared: 0 },
+      { code: 'CNT-USD-CASH', name_ar: 'دولار نقدي', name_en: 'USD Cash', kind: 'CASH', currency: 'USD', acc: '1121', primary: 'CB-MAIN', provider: '', shared: 0 },
+      { code: 'CNT-EUR-CASH', name_ar: 'يورو نقدي', name_en: 'EUR Cash', kind: 'CASH', currency: 'EUR', acc: '1122', primary: 'CB-MAIN', provider: '', shared: 0 },
+      { code: 'CNT-USD-BANK', name_ar: 'دولار بنكي', name_en: 'USD Bank', kind: 'BANK', currency: 'USD', acc: '1123', primary: 'CB-MAIN', provider: '', shared: 0 }
+    ];
+    for (const cnt of containersSeed) {
+      const res = await db.prepare(`
+        INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, '', ?, false)
+      `).run(
+        propertyId, cnt.code, cnt.name_ar, cnt.name_en, cnt.kind, cnt.currency,
+        coaIds[cnt.acc], cashBoxIds[cnt.primary], cnt.provider, cnt.shared === 1
+      );
+      const containerId = Number(res.lastInsertRowid);
+      for (const boxCode of ALL_BOX_CODES) {
+        await db.prepare('INSERT INTO cash_box_containers (property_id, cash_box_id, container_id, balance) VALUES (?, ?, ?, 0)').run(propertyId, cashBoxIds[boxCode], containerId);
+      }
+    }
+
+    // Approval Rules (same 13 as the full seed) + the 2 schema-c §5
+    // rules (PROFIT_DISTRIBUTION + PARTNER_WITHDRAWAL).
+    const rules = [
+      { op: 'PAYMENT_RECEIPT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'EXPENSE_PAYMENT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'CURRENCY_EXCHANGE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'REFUND', min: 0, max: null, levels: 2, r1: 'FRONT_DESK_MANAGER', r2: 'ACCOUNTING_MANAGER', sod: 1 },
+      { op: 'EXCEPTIONAL_DISCOUNT', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'INVOICE_VOID', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
+      { op: 'RATE_OVERRIDE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'CASH_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
+      { op: 'INVENTORY_ADJUSTMENT', min: 0, max: null, levels: 1, r1: 'ACCOUNTING_MANAGER', r2: null, sod: 1 },
+      { op: 'BOOKING_CANCEL_FEE', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
+      { op: 'SALARY_ADVANCE', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'PAYROLL_RUN', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'LEAVE_REQUEST', min: 0, max: null, levels: 1, r1: 'FRONT_DESK_MANAGER', r2: null, sod: 1 },
+      { op: 'PROFIT_DISTRIBUTION', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 },
+      { op: 'PARTNER_WITHDRAWAL', min: 0, max: null, levels: 1, r1: 'HOTEL_MANAGER', r2: null, sod: 1 }
+    ];
+    for (const r of rules) {
+      await db.prepare(`
+        INSERT INTO approval_rules (
+          property_id, operation_type, min_amount, max_amount, required_levels,
+          approver_role_code, second_approver_role_code, require_sod
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(propertyId, r.op, r.min, r.max, r.levels, r.r1, r.r2, r.sod === 1);
+    }
+
+    // Schema-c §5 permissions + grants (not in the frozen 042 seed).
+    const extraPerms: Array<{ code: string; module: string; name_ar: string; name_en: string; roles: string[] }> = [
+      { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners', roles: ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'ACCOUNTING_MANAGER', 'ACCOUNTANT'] },
+      { code: 'tours.settle', module: 'tours', name_ar: 'سداد شركات الرحلات', name_en: 'Settle Tour Suppliers', roles: ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'ACCOUNTING_MANAGER', 'TREASURER'] }
+    ];
+    for (const p of extraPerms) {
+      let pid = permIds[p.code];
+      if (!pid) {
+        const res = await db.prepare(
+          'INSERT INTO permissions (code, module, name_ar, name_en) VALUES (?, ?, ?, ?) ON CONFLICT (code) DO NOTHING RETURNING id'
+        ).run(p.code, p.module, p.name_ar, p.name_en);
+        pid = Number(res.lastInsertRowid);
+        if (!pid) {
+          const row = await db.prepare('SELECT id FROM permissions WHERE code = ?').get(p.code) as { id: number };
+          pid = row.id;
+        }
+        permIds[p.code] = pid;
+      }
+      for (const roleCode of p.roles) {
+        await db.prepare(
+          'INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?) ON CONFLICT DO NOTHING'
+        ).run(roleIds[roleCode], pid);
+      }
+    }
+
+    // Schema-c §5 notification routing rows (16: the DEFAULT_ROUTING
+    // matrix for the four profit-distribution / partner-withdrawal types).
+    const routingRows: Array<[string, string, string]> = [
+      ['PROFIT_DISTRIBUTION_AWAITING_APPROVAL', 'SYSTEM_ADMIN', 'both'],
+      ['PROFIT_DISTRIBUTION_AWAITING_APPROVAL', 'HOTEL_MANAGER', 'both'],
+      ['PROFIT_DISTRIBUTION_AWAITING_APPROVAL', 'FRONT_DESK_MANAGER', 'bell'],
+      ['PROFIT_DISTRIBUTION_AWAITING_APPROVAL', 'RECEPTIONIST', 'bell'],
+      ['PROFIT_DISTRIBUTION_DECIDED', 'SYSTEM_ADMIN', 'bell'],
+      ['PROFIT_DISTRIBUTION_DECIDED', 'HOTEL_MANAGER', 'bell'],
+      ['PROFIT_DISTRIBUTION_DECIDED', 'FRONT_DESK_MANAGER', 'bell'],
+      ['PROFIT_DISTRIBUTION_DECIDED', 'RECEPTIONIST', 'bell'],
+      ['PARTNER_WITHDRAWAL_AWAITING_APPROVAL', 'SYSTEM_ADMIN', 'both'],
+      ['PARTNER_WITHDRAWAL_AWAITING_APPROVAL', 'HOTEL_MANAGER', 'both'],
+      ['PARTNER_WITHDRAWAL_AWAITING_APPROVAL', 'FRONT_DESK_MANAGER', 'bell'],
+      ['PARTNER_WITHDRAWAL_AWAITING_APPROVAL', 'RECEPTIONIST', 'bell'],
+      ['PARTNER_WITHDRAWAL_DECIDED', 'SYSTEM_ADMIN', 'bell'],
+      ['PARTNER_WITHDRAWAL_DECIDED', 'HOTEL_MANAGER', 'bell'],
+      ['PARTNER_WITHDRAWAL_DECIDED', 'FRONT_DESK_MANAGER', 'bell'],
+      ['PARTNER_WITHDRAWAL_DECIDED', 'RECEPTIONIST', 'bell']
+    ];
+    for (const [type, roleCode, channel] of routingRows) {
+      await db.prepare(
+        'INSERT INTO notification_routing_rules (property_id, type, target_role_code, channel) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'
+      ).run(propertyId, type, roleCode, channel);
+    }
+
+    // Warehouses (4) + item categories (3) + inventory catalog (16).
+    // Catalog only: NO stock_balances rows (on-hand stays zero until
+    // counted/received) and NO suppliers (test data in the full seed).
+    const whMain = Number((await db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-MAIN', 'المخزن الرئيسي', 'Main Store', 'GENERAL')).lastInsertRowid);
+    const whFB = Number((await db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-FB', 'مخزن المطبخ والبوفيه', 'Kitchen & Buffet Store', 'FB')).lastInsertRowid);
+    await db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-FRIDGE', 'ثلاجة البوفيه', 'Buffet Fridge', 'FB');
+    const whMaint = Number((await db.prepare('INSERT INTO warehouses (property_id, code, name_ar, name_en, department) VALUES (?, ?, ?, ?, ?)').run(propertyId, 'WH-MAINT', 'مخزن الصيانة وقطع الغيار', 'Maintenance Store', 'MAINTENANCE')).lastInsertRowid);
+
+    const catFood = Number((await db.prepare('INSERT INTO item_categories (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)').run(propertyId, 'FOOD', 'مواد غذائية', 'Food Supplies')).lastInsertRowid);
+    const catBev = Number((await db.prepare('INSERT INTO item_categories (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)').run(propertyId, 'BEV', 'مشروبات وقهوة', 'Beverages')).lastInsertRowid);
+    const catParts = Number((await db.prepare('INSERT INTO item_categories (property_id, code, name_ar, name_en) VALUES (?, ?, ?, ?)').run(propertyId, 'PARTS', 'قطع غيار ومستلزمات', 'Spare Parts')).lastInsertRowid);
+
+    const itemsSeed = [
+      { sku: 'FOOD-CHICK', bc: '6221001', ar: 'صدور دجاج طازجة', en: 'Fresh Chicken Breast', cat: catFood, uom: 'KG', reorder: 10, cost: 160, packSize: 1, packUnit: '' },
+      { sku: 'FOOD-RICE', bc: '6221002', ar: 'أرز بسمتي فاخر', en: 'Basmati Rice', cat: catFood, uom: 'KG', reorder: 15, cost: 75, packSize: 1, packUnit: '' },
+      { sku: 'BEV-COFFEE', bc: '6221003', ar: 'حبوب قهوة إسبريسو', en: 'Espresso Coffee Beans', cat: catBev, uom: 'KG', reorder: 5, cost: 520, packSize: 1, packUnit: '' },
+      { sku: 'BEV-JUICE', bc: '6221004', ar: 'عصير مانجو طبيعي', en: 'Natural Mango Juice', cat: catBev, uom: 'LITER', reorder: 12, cost: 45, packSize: 1, packUnit: '' },
+      { sku: 'PART-VALVE', bc: '6221005', ar: 'محبس مياه نحاس 1/2 بوصة', en: 'Brass Water Valve 1/2"', cat: catParts, uom: 'UNIT', reorder: 4, cost: 180, packSize: 1, packUnit: '' },
+      { sku: 'HK-TOWEL', bc: '6221006', ar: 'مناشف قطن فندقية', en: 'Hotel Cotton Towels', cat: catParts, uom: 'UNIT', reorder: 20, cost: 220, packSize: 1, packUnit: '' },
+      { sku: 'TEA-BLACK', bc: '6221007', ar: 'شاي أسود', en: 'Black Tea', cat: catBev, uom: 'GRAM', reorder: 500, cost: 0.4, packSize: 1, packUnit: '' },
+      { sku: 'MILK-POWDER', bc: '6221008', ar: 'لبن بودرة', en: 'Milk Powder', cat: catBev, uom: 'GRAM', reorder: 500, cost: 0.9, packSize: 1, packUnit: '' },
+      { sku: 'SUGAR', bc: '6221009', ar: 'سكر', en: 'Sugar', cat: catFood, uom: 'GRAM', reorder: 1000, cost: 0.05, packSize: 1, packUnit: '' },
+      { sku: 'TEA-BAG', bc: '6221010', ar: 'أكياس شاي', en: 'Tea Bags', cat: catBev, uom: 'UNIT', reorder: 20, cost: 2, packSize: 1, packUnit: '' },
+      { sku: 'CHEESE-NESTO', bc: '6221011', ar: 'جبنة نستو', en: 'Nesto Cheese', cat: catFood, uom: 'UNIT', reorder: 24, cost: 8, packSize: 24, packUnit: 'كرتونة' },
+      { sku: 'JUICE-BOX', bc: '6221012', ar: 'عصير علبة', en: 'Juice Box', cat: catBev, uom: 'UNIT', reorder: 12, cost: 12, packSize: 12, packUnit: 'كرتونة' },
+      { sku: 'PATTY', bc: '6221013', ar: 'باتيه', en: 'Patty', cat: catFood, uom: 'UNIT', reorder: 12, cost: 10, packSize: 12, packUnit: 'كرتونة' },
+      { sku: 'FINO', bc: '6221014', ar: 'عيش فينو', en: 'Fino Bread', cat: catFood, uom: 'UNIT', reorder: 10, cost: 3, packSize: 10, packUnit: 'كيس' },
+      { sku: 'JAM', bc: '6221015', ar: 'مربى', en: 'Jam', cat: catFood, uom: 'UNIT', reorder: 12, cost: 5, packSize: 12, packUnit: 'كرتونة' },
+      { sku: 'CAN-SODA', bc: '6221016', ar: 'كانز مشروب غازي', en: 'Soda Can', cat: catBev, uom: 'UNIT', reorder: 24, cost: 15, packSize: 24, packUnit: 'باكيت' }
+    ];
+    for (const it of itemsSeed) {
+      await db.prepare(`
+        INSERT INTO inventory_items (property_id, sku, barcode, name_ar, name_en, category_id, uom, reorder_level, avg_cost, pack_size, pack_unit)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(propertyId, it.sku, it.bc, it.ar, it.en, it.cat, it.uom, it.reorder, it.cost, it.packSize, it.packUnit);
+    }
+    void whMain;
+    void whFB;
+    void whMaint;
+
+    // Laundry services (same 3 as the full seed).
+    await db.prepare(`INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, 'LND-SHIRT', 'غسيل وكوي قميص', 'Shirt Wash & Iron', 65, 15)`).run(propertyId);
+    await db.prepare(`INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, 'LND-SUIT', 'تنظيف جاف بدلة كاملة', 'Full Suit Dry Clean', 220, 55)`).run(propertyId);
+    await db.prepare(`INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, 'LND-DRESS', 'غسيل وكوي فستان', 'Dress Wash & Press', 180, 45)`).run(propertyId);
+
+    // Settings: housekeeping points/flow defaults (21) + HR defaults (31).
+    const hkDefaults: Array<[string, string]> = [
+      ['hk_points_enabled', '1'], ['hk_points_checkout_clean', '10'], ['hk_points_stayover', '4'],
+      ['hk_points_deep_clean', '20'], ['hk_points_turnover', '15'], ['hk_points_touch_up', '3'],
+      ['hk_points_blocking_bonus', '5'], ['hk_points_early_bonus', '2'], ['hk_points_early_minutes', '30'],
+      ['hk_points_score_bonus', '3'], ['hk_points_score_threshold', '90'], ['hk_points_fail_penalty', '5'],
+      ['hk_points_late_penalty', '2'], ['hk_points_cover_bonus', '3'], ['hk_inspection_required', '1'],
+      ['hk_inspection_pass_score', '70'], ['hk_max_rooms_per_housekeeper_per_shift', '12'],
+      ['hk_default_deadline_time', '14:00'], ['hk_sla_minutes_turnover', '120'], ['hk_zones', '[]'],
+      ['hk_require_clean_for_checkin', '1']
+    ];
+    const insHk = db.prepare(`INSERT INTO hotel_settings (property_id, setting_key, setting_value) VALUES (?, ?, ?) ON CONFLICT (property_id, setting_key) DO NOTHING`);
+    for (const [k, v] of hkDefaults) await insHk.run(propertyId, k, v);
+
+    const hrDefaults: Array<[string, string]> = [
+      ['hr_pay_day', '28'], ['hr_workdays_per_month', '30'], ['hr_late_grace_minutes', '15'],
+      ['hr_late_deduction_mode', 'per_minute'], ['hr_late_deduction_per_minute', '0.5'],
+      ['hr_late_deduction_per_hour', '25'], ['hr_late_flat_amount', '50'], ['hr_late_max_per_day', '200'],
+      ['hr_absence_deduction_per_day', ''], ['hr_overtime_enabled', '0'], ['hr_overtime_rate_per_hour', '30'],
+      ['hr_advance_max_months', '1'], ['hr_advance_max_installments', '3'], ['hr_advance_allow_multiple', '0'],
+      ['hr_qr_token_days', '90'], ['hr_self_scan_enabled', '0'], ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_auto_checkout_time', '23:59'], ['hr_buffet_settle_default', 'payroll'],
+      ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
+      ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],
+      ['hr_shift_start_EVENING', '16:00'], ['hr_shift_end_EVENING', '00:00'],
+      ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00'],
+      ['hotel_latitude', ''], ['hotel_longitude', ''], ['hotel_geofence_radius_m', '150'],
+      ['hr_employee_sees_own_salary', '1']
+    ];
+    for (const [k, v] of hrDefaults) await insHk.run(propertyId, k, v);
+
+    // Housekeeping checklist templates (same 18 as the full seed).
+    const hkTplSeed: Array<[string, string, string, number, number]> = [
+      ['CHECKOUT_CLEAN', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['CHECKOUT_CLEAN', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['CHECKOUT_CLEAN', 'فحص المفقودات', 'Check for lost items', 1, 3],
+      ['CHECKOUT_CLEAN', 'فحص الميني بار', 'Check minibar', 0, 4],
+      ['CHECKOUT_CLEAN', 'ترتيب الستائر والأثاث', 'Arrange curtains & furniture', 0, 5],
+      ['TURNOVER', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['TURNOVER', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['TURNOVER', 'فحص المفقودات', 'Check for lost items', 1, 3],
+      ['TURNOVER', 'فحص الميني بار', 'Check minibar', 0, 4],
+      ['STAYOVER', 'ترتيب السرير', 'Make the bed', 1, 1],
+      ['STAYOVER', 'تغيير المناشف', 'Change towels', 1, 2],
+      ['STAYOVER', 'إفراغ سلة المهملات', 'Empty bins', 0, 3],
+      ['DEEP_CLEAN', 'تغيير الملاءات', 'Change bed linen', 1, 1],
+      ['DEEP_CLEAN', 'تعقيم الحمام', 'Sanitise bathroom', 1, 2],
+      ['DEEP_CLEAN', 'تنظيف عميق للأرضيات والسجاد', 'Deep clean floors & carpet', 1, 3],
+      ['DEEP_CLEAN', 'غسيل الستائر', 'Wash curtains', 0, 4],
+      ['DEEP_CLEAN', 'فحص التكييف والإضاءة', 'Check AC & lighting', 0, 5],
+      ['DEEP_CLEAN', 'فحص المفقودات', 'Check for lost items', 1, 6]
+    ];
+    const insTpl = db.prepare(
+      `INSERT INTO housekeeping_checklist_templates (property_id, task_type, item_label_ar, item_label_en, is_required, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const [tt, ar, en, req, ord] of hkTplSeed) await insTpl.run(propertyId, tt, ar, en, req === 1, ord);
   });
 }

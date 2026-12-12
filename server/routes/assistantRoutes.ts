@@ -1,5 +1,5 @@
 import { Router, type Response } from 'express';
-import { getDb } from '../db/connection.ts';
+import { getDb } from '../db/database.ts';
 import { requireAuth, requirePermission, type AuthedRequest } from '../middleware/auth.ts';
 import {
   answerQuestion,
@@ -53,7 +53,7 @@ function askResponse(
 // POST /api/assistant/ask — deterministic read-only answers. No
 // POST/PATCH/DELETE is ever issued from the assistant; a money-action
 // question is answered with a polite refusal instead.
-assistantRouter.post('/assistant/ask', requireAuth, (req: AuthedRequest, res) => {
+assistantRouter.post('/assistant/ask', requireAuth, async (req: AuthedRequest, res) => {
   const raw = typeof req.body?.question === 'string' ? req.body.question : '';
   const question = raw.trim().slice(0, MAX_QUESTION_CHARS);
   if (!question) {
@@ -73,14 +73,14 @@ assistantRouter.post('/assistant/ask', requireAuth, (req: AuthedRequest, res) =>
   // and never trusted for anything but the record.
   const lastAnswer =
     typeof req.body?.lastAnswer === 'string' ? req.body.lastAnswer.trim().slice(0, 2000) : undefined;
-  const result = answerQuestion(getDb(), req.user!, question, incoming, currentPage, lastAnswer);
+  const result = await answerQuestion(getDb(), req.user!, question, incoming, currentPage, lastAnswer);
   askResponse(res, result, incoming);
 });
 
 // GET /api/assistant/my-pending — the caller's own pending approval
 // requests only (requested_by = me). No names or amounts of others.
-assistantRouter.get('/assistant/my-pending', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ items: getMyPending(getDb(), req.user!) });
+assistantRouter.get('/assistant/my-pending', requireAuth, async (req: AuthedRequest, res) => {
+  res.json({ items: await getMyPending(getDb(), req.user!) });
 });
 
 // GET /api/assistant/late-today — hr.view only.
@@ -88,8 +88,8 @@ assistantRouter.get(
   '/assistant/late-today',
   requireAuth,
   requirePermission('hr.view'),
-  (req: AuthedRequest, res) => {
-    res.json(getLateToday(getDb(), req.user!.propertyId));
+  async (req: AuthedRequest, res) => {
+    res.json(await getLateToday(getDb(), req.user!.propertyId));
   }
 );
 
@@ -99,7 +99,7 @@ assistantRouter.get(
   '/assistant/anomaly-flags',
   requireAuth,
   requirePermission('reports.view', 'approvals.view'),
-  (req: AuthedRequest, res) => {
-    res.json({ flags: getAnomalyFlags(getDb(), req.user!.propertyId) });
+  async (req: AuthedRequest, res) => {
+    res.json({ flags: await getAnomalyFlags(getDb(), req.user!.propertyId) });
   }
 );

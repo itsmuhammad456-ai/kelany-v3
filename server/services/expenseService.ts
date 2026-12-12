@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import {
@@ -63,8 +63,8 @@ export type ExpenseRow = {
   updated_at: string;
 };
 
-export function getExpenseOrThrow(db: DatabaseSync, propertyId: number, expenseId: number): ExpenseRow {
-  const row = db.prepare('SELECT * FROM expenses WHERE id = ? AND property_id = ?').get(expenseId, propertyId) as
+export async function getExpenseOrThrow(db: Db, propertyId: number, expenseId: number): Promise<ExpenseRow> {
+  const row = await db.prepare('SELECT * FROM expenses WHERE id = ? AND property_id = ?').get(expenseId, propertyId) as
     | ExpenseRow
     | undefined;
   if (!row) throw new AccountingError('NOT_FOUND', 'المصروف غير موجود', 404);
@@ -77,14 +77,14 @@ export function canPostDirectly(user: AuthUser): boolean {
 }
 
 /** Per-expense cap for non-manager recorders (base currency). */
-export function getReceptionistCap(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
+export async function getReceptionistCap(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
   return Number.isFinite(raw) && raw > 0 ? raw : 500;
 }
 
 /** At/above this amount a receipt photo is a hard block. */
-export function getReceiptThreshold(db: DatabaseSync, propertyId: number): number {
-  const raw = Number(getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
+export async function getReceiptThreshold(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
   return Number.isFinite(raw) && raw > 0 ? raw : 1000;
 }
 
@@ -95,10 +95,10 @@ export function getReceiptThreshold(db: DatabaseSync, propertyId: number): numbe
  * concurrent records can never take the same number. A gap after a
  * rolled-back transaction is an exception, never reused.
  */
-export function nextVoucherNumber(db: DatabaseSync, propertyId: number): string {
+export async function nextVoucherNumber(db: Db, propertyId: number): Promise<string> {
   const year = new Date().getFullYear();
   const prefix = `EXP-${year}-`;
-  const rows = db
+  const rows = await db
     .prepare('SELECT voucher_number FROM expenses WHERE property_id = ? AND voucher_number LIKE ?')
     .all(propertyId, `${prefix}%`) as Array<{ voucher_number: string }>;
   let max = 0;
@@ -110,8 +110,8 @@ export function nextVoucherNumber(db: DatabaseSync, propertyId: number): string 
 }
 
 /** Duplicate warning (not a block): same amount + category + date, not rejected. */
-export function findDuplicate(db: DatabaseSync, propertyId: number, categoryId: number, amount: number, expenseDate: string): boolean {
-  const row = db
+export async function findDuplicate(db: Db, propertyId: number, categoryId: number, amount: number, expenseDate: string): Promise<boolean> {
+  const row = await db
     .prepare(
       `SELECT id FROM expenses
        WHERE property_id = ? AND category_id = ? AND amount = ? AND expense_date = ? AND status != 'REJECTED'
@@ -121,12 +121,12 @@ export function findDuplicate(db: DatabaseSync, propertyId: number, categoryId: 
   return Boolean(row);
 }
 
-export function getCategoryOrThrow(
-  db: DatabaseSync,
+export async function getCategoryOrThrow(
+  db: Db,
   propertyId: number,
   categoryId: number
-): { id: number; section: string; name_ar: string; gl_account_id: number; is_active: number } {
-  const row = db.prepare('SELECT * FROM expense_categories WHERE id = ? AND property_id = ?').get(categoryId, propertyId) as
+): Promise<{ id: number; section: string; name_ar: string; gl_account_id: number; is_active: number }> {
+  const row = await db.prepare('SELECT * FROM expense_categories WHERE id = ? AND property_id = ?').get(categoryId, propertyId) as
     | { id: number; section: string; name_ar: string; gl_account_id: number; is_active: number }
     | undefined;
   if (!row) throw new AccountingError('CATEGORY_NOT_FOUND', 'فئة المصروف غير موجودة', 404);
@@ -141,12 +141,12 @@ export function getCategoryOrThrow(
  * when the expense is not PENDING_APPROVAL (double execution).
  * Caller owns the transaction — on any throw nothing is written.
  */
-export function executeExpensePosting(
-  db: DatabaseSync,
+export async function executeExpensePosting(
+  db: Db,
   propertyId: number,
   expense: ExpenseRow,
   approver: AuthUser
-): { journalEntryId: number; journalNumber: string } {
+): Promise<{ journalEntryId: number; journalNumber: string }> {
   if (expense.status !== 'PENDING_APPROVAL') {
     throw new AccountingError(
       'INVALID_EXPENSE_STATE',
@@ -154,7 +154,7 @@ export function executeExpensePosting(
       409
     );
   }
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   if (String(expense.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError(
       'CURRENCY_MISMATCH',
@@ -162,8 +162,8 @@ export function executeExpensePosting(
       409
     );
   }
-  const category = getCategoryOrThrow(db, propertyId, expense.category_id);
-  const container: ContainerRow = getContainerOrThrow(db, propertyId, expense.container_id);
+  const category = await getCategoryOrThrow(db, propertyId, expense.category_id);
+  const container: ContainerRow = await getContainerOrThrow(db, propertyId, expense.container_id);
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError(
       'CURRENCY_MISMATCH',
@@ -177,14 +177,14 @@ export function executeExpensePosting(
   // the container belongs to). The sufficiency check is against
   // THAT portion — money sitting in another box's portion is not in
   // this drawer.
-  const portionBoxId = resolvePortionBoxId(db, propertyId, container, null);
+  const portionBoxId = await resolvePortionBoxId(db, propertyId, container, null);
   if (!portionBoxId) {
     throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${container.name_ar} غير مرتبطة بأي خزنة`, 404);
   }
-  const box = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(portionBoxId, propertyId) as
+  const box = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(portionBoxId, propertyId) as
     | { name_ar: string }
     | undefined;
-  const portion = getPortionBalance(db, propertyId, container.id, portionBoxId);
+  const portion = await getPortionBalance(db, propertyId, container.id, portionBoxId);
   if (portion < amount) {
     throw new AccountingError(
       'INSUFFICIENT_CASH',
@@ -193,7 +193,7 @@ export function executeExpensePosting(
     );
   }
 
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'EXPENSES',
@@ -203,12 +203,12 @@ export function executeExpensePosting(
     createdBy: expense.recorded_by,
     approvedBy: approver.id,
     lines: [
-      { accountId: category.gl_account_id, debit: amount, credit: 0, description: `${category.name_ar} — ${expense.payee || ''}`, costCenterId: getCostCenterIdByCode(db, propertyId, category.section === 'BUFFET' ? 'CC-FB' : 'CC-ADMIN') },
+      { accountId: category.gl_account_id, debit: amount, credit: 0, description: `${category.name_ar} — ${expense.payee || ''}`, costCenterId: await getCostCenterIdByCode(db, propertyId, category.section === 'BUFFET' ? 'CC-FB' : 'CC-ADMIN') },
       { accountId: container.account_id, debit: 0, credit: amount, description: expense.voucher_number }
     ]
   });
 
-  applyContainerDelta(db, propertyId, container, -amount, {
+  await applyContainerDelta(db, propertyId, container, -amount, {
     txType: 'WITHDRAWAL',
     boxTxType: 'PAYMENT',
     description: `سند صرف ${expense.voucher_number} — ${category.name_ar} — ${expense.payee || ''}`,
@@ -219,18 +219,18 @@ export function executeExpensePosting(
     userId: approver.id
   });
 
-  const upd = db
+  const upd = await db
     .prepare(
       `UPDATE expenses
-       SET status = 'APPROVED', approved_by = ?, journal_entry_id = ?, updated_at = datetime('now')
+       SET status = 'APPROVED', approved_by = ?, journal_entry_id = ?, updated_at = ?
        WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`
     )
-    .run(approver.id, je.id, expense.id, propertyId);
+    .run(approver.id, je.id, new Date().toISOString(), expense.id, propertyId);
   if (upd.changes !== 1) {
     throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة المصروف أثناء الاعتماد', 409);
   }
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,

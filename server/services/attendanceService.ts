@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import {
@@ -45,16 +45,16 @@ export interface AttendanceEventRow {
 
 // ---------- approved leave days ----------
 
-export function getApprovedLeaveDays(
-  db: DatabaseSync,
+export async function getApprovedLeaveDays(
+  db: Db,
   propertyId: number,
   employeeId: number,
   startDate: string,
   endDate: string
-): { paid: Set<string>; unpaid: Set<string> } {
+): Promise<{ paid: Set<string>; unpaid: Set<string> }> {
   const paid = new Set<string>();
   const unpaid = new Set<string>();
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT leave_type, start_date, end_date FROM leave_requests
        WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
@@ -101,14 +101,14 @@ export interface MonthAttendance {
   overtimeHoursTotal: number;
 }
 
-function eventsInRange(
-  db: DatabaseSync,
+async function eventsInRange(
+  db: Db,
   propertyId: number,
   employeeId: number,
   fromDate: string,
   toDate: string
-): AttendanceEventRow[] {
-  return db
+): Promise<AttendanceEventRow[]> {
+  return await db
     .prepare(
       `SELECT * FROM attendance_events
        WHERE property_id = ? AND employee_id = ? AND event_date >= ? AND event_date <= ?
@@ -130,22 +130,22 @@ function addDays(dateStr: string, days: number): string {
  * no weekly-off calendar in the system yet, so the month itself is
  * the schedule — divisor hr_workdays_per_month stays 30 by default).
  */
-export function computeMonthAttendance(
-  db: DatabaseSync,
+export async function computeMonthAttendance(
+  db: Db,
   propertyId: number,
   employeeId: number,
   periodMonth: string,
   settings?: HrSettings
-): MonthAttendance {
-  const s = settings || getHrSettings(db, propertyId);
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+): Promise<MonthAttendance> {
+  const s = settings || await getHrSettings(db, propertyId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const totalDays = daysInMonth(periodMonth);
   const start = monthStart(periodMonth);
   const end = monthEnd(periodMonth);
-  const { paid: paidLeave, unpaid: unpaidLeave } = getApprovedLeaveDays(db, propertyId, employeeId, start, end);
+  const { paid: paidLeave, unpaid: unpaidLeave } = await getApprovedLeaveDays(db, propertyId, employeeId, start, end);
   // Sessions: pair each IN with the next OUT (an OUT at 02:00 closes
   // the previous day's IN — the summary day is the IN's day).
-  const events = eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
+  const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
   interface Session {
     inEvent: AttendanceEventRow;
     outEvent: AttendanceEventRow | null;
@@ -240,15 +240,15 @@ export function computeMonthAttendance(
 }
 
 /** Keep the derived daily summary (attendance_logs) in sync with the event log. */
-export function syncAttendanceLogs(
-  db: DatabaseSync,
+export async function syncAttendanceLogs(
+  db: Db,
   propertyId: number,
   employeeId: number,
   periodMonth: string,
   computed?: MonthAttendance
-): void {
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
-  const att = computed || computeMonthAttendance(db, propertyId, employeeId, periodMonth);
+): Promise<void> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const att = computed || await computeMonthAttendance(db, propertyId, employeeId, periodMonth);
   const upsert = db.prepare(
     `INSERT INTO attendance_logs (property_id, employee_id, work_date, shift_name, check_in_at, check_out_at, status, notes)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -264,7 +264,7 @@ export function syncAttendanceLogs(
         : day.status === 'LATE'
           ? `متأخر ${day.lateMinutes} دقيقة`
           : '';
-    upsert.run(propertyId, employeeId, day.date, emp.shift_name, day.checkInAt, day.checkOutAt, day.status, notes);
+    await upsert.run(propertyId, employeeId, day.date, emp.shift_name, day.checkInAt, day.checkOutAt, day.status, notes);
   }
 }
 
@@ -322,15 +322,15 @@ interface RecordEventOpts {
  * Used by the QR/device scan and by the manual desk fallback — the
  * only difference is the method recorded on the row.
  */
-export function recordAttendanceEvent(
-  db: DatabaseSync,
+export async function recordAttendanceEvent(
+  db: Db,
   propertyId: number,
   employeeId: number,
   actor: AuthUser | null,
   opts: RecordEventOpts
-): ScanResult {
-  const settings = getHrSettings(db, propertyId);
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+): Promise<ScanResult> {
+  const settings = await getHrSettings(db, propertyId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw attError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
@@ -339,7 +339,7 @@ export function recordAttendanceEvent(
   const eventAtIso = eventAt.toISOString();
 
   // IN/OUT auto-detect: an open IN (latest event is IN) closes with OUT.
-  const latest = db
+  const latest = await db
     .prepare(
       `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? ORDER BY event_at DESC, id DESC LIMIT 1`
     )
@@ -365,7 +365,7 @@ export function recordAttendanceEvent(
     }
   }
 
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, device_id, device_label, token_id, recorded_by, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -383,8 +383,8 @@ export function recordAttendanceEvent(
   // the IN's month too (a 02:00 OUT belongs to the previous day).
   const months = new Set([eventDate.slice(0, 7)]);
   if (latest && latest.event_type === 'IN') months.add(latest.event_date.slice(0, 7));
-  for (const m of months) syncAttendanceLogs(db, propertyId, employeeId, m);
-  const event = db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(eventId) as unknown as AttendanceEventRow;
+  for (const m of months) await syncAttendanceLogs(db, propertyId, employeeId, m);
+  const event = await db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(eventId) as unknown as AttendanceEventRow;
   return {
     event,
     employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
@@ -404,12 +404,12 @@ export function recordAttendanceEvent(
  * This is NOT a correction — waiving lateness or rewriting history
  * stays in POST /hr/attendance/correct (manager/HR only).
  */
-export function manualCheckIn(
-  db: DatabaseSync,
+export async function manualCheckIn(
+  db: Db,
   propertyId: number,
   input: { employeeId?: unknown; eventType?: unknown; reason?: unknown },
   actor: AuthUser | null
-): ScanResult {
+): Promise<ScanResult> {
   if (!actor) throw attError('UNAUTHENTICATED', 'التسجيل اليدوي يتطلب مستخدمًا مسجلًا دخوله', 401);
   const employeeId = Number(input.employeeId);
   if (!employeeId) throw attError('VALIDATION_ERROR', 'employeeId مطلوب', 400);
@@ -420,7 +420,7 @@ export function manualCheckIn(
     forcedEventType = t;
   }
   const reason = String(input.reason || '').trim();
-  const out = recordAttendanceEvent(db, propertyId, employeeId, actor, {
+  const out = await recordAttendanceEvent(db, propertyId, employeeId, actor, {
     method: 'MANUAL',
     deviceId: 'MANUAL',
     forcedEventType,
@@ -429,7 +429,7 @@ export function manualCheckIn(
   // Audit (item 6): the row already carries recorded_by + notes, but
   // the audit trail needs a searchable audit_logs entry — who recorded
   // whom, when, and why.
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,
     action: 'ATTENDANCE_MANUAL_RECORDED', entityType: 'ATTENDANCE_EVENT', entityId: out.event.id,
     reason,
@@ -438,13 +438,13 @@ export function manualCheckIn(
   return out;
 }
 
-export function scanAttendance(
-  db: DatabaseSync,
+export async function scanAttendance(
+  db: Db,
   propertyId: number,
   input: ScanInput,
   actor: AuthUser | null
-): ScanResult {
-  const settings = getHrSettings(db, propertyId);
+): Promise<ScanResult> {
+  const settings = await getHrSettings(db, propertyId);
   let employeeId: number;
   let method: string;
   let tokenId: number | null = null;
@@ -458,7 +458,7 @@ export function scanAttendance(
     if (!actor && !settings.selfScanEnabled) {
       throw attError('SELF_SCAN_DISABLED', 'المسح الذاتي معطّل — يتم تسجيل الحضور من مكتب الاستقبال', 403);
     }
-    const verified = verifyQrToken(db, propertyId, input.token);
+    const verified = await verifyQrToken(db, propertyId, input.token);
     employeeId = verified.employeeId;
     tokenId = verified.tokenId;
     method = 'QR';
@@ -476,7 +476,7 @@ export function scanAttendance(
     throw attError('VALIDATION_ERROR', 'token أو employeeId مطلوب', 400);
   }
 
-  const emp = getEmployeeOrThrow(db, propertyId, employeeId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw attError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
@@ -495,7 +495,7 @@ export function scanAttendance(
       }
     }
   }
-  const out = recordAttendanceEvent(db, propertyId, employeeId, actor, {
+  const out = await recordAttendanceEvent(db, propertyId, employeeId, actor, {
     method,
     deviceId,
     deviceLabel,
@@ -503,25 +503,25 @@ export function scanAttendance(
     eventAt,
     notes: clockNote
   });
-  if (tokenId && !out.isDuplicate) markTokenUsed(db, tokenId);
+  if (tokenId && !out.isDuplicate) await markTokenUsed(db, tokenId);
   return out;
 }
 
 // ---------- today board ----------
 
-export function todayBoard(db: DatabaseSync, propertyId: number) {
+export async function todayBoard(db: Db, propertyId: number) {
   const today = cairoToday();
   const periodMonth = today.slice(0, 7);
-  const employees = db
+  const employees = await db
     .prepare(
-      `SELECT * FROM employees WHERE property_id = ? AND is_active = 1 AND employment_status = 'ACTIVE' ORDER BY full_name`
+      `SELECT * FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY full_name`
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; job_title: string; shift_name: string }>;
-  const settings = getHrSettings(db, propertyId);
-  const rows = employees.map((emp) => {
-    const month = computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+  const settings = await getHrSettings(db, propertyId);
+  const rows = await Promise.all(employees.map(async (emp) => {
+    const month = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
     const day = month.days.find((d) => d.date === today)!;
-    const { paid } = getApprovedLeaveDays(db, propertyId, emp.id, today, today);
+    const { paid } = await getApprovedLeaveDays(db, propertyId, emp.id, today, today);
     const onLeave = paid.size > 0 || day.status === 'LEAVE';
     return {
       employeeId: emp.id,
@@ -537,7 +537,7 @@ export function todayBoard(db: DatabaseSync, propertyId: number) {
       missingCheckout: day.missingCheckout,
       method: day.method
     };
-  });
+  }));
   const counts = {
     present: rows.filter((r) => r.status === 'PRESENT' || r.status === 'LATE').length,
     late: rows.filter((r) => r.status === 'LATE').length,
@@ -550,27 +550,27 @@ export function todayBoard(db: DatabaseSync, propertyId: number) {
 
 // ---------- manual correction ----------
 
-export function correctAttendance(
-  db: DatabaseSync,
+export async function correctAttendance(
+  db: Db,
   propertyId: number,
   input: { employeeId: number; eventDate: string; eventType: 'IN' | 'OUT'; eventAt: string; reason: string; correctsEventId?: number | null },
   verifier: AuthUser
-): AttendanceEventRow {
-  const emp = getEmployeeOrThrow(db, propertyId, input.employeeId);
+): Promise<AttendanceEventRow> {
+  const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
   if (!input.reason || !String(input.reason).trim()) {
     throw attError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.eventDate)) throw attError('VALIDATION_ERROR', 'eventDate must be YYYY-MM-DD', 400);
   // A closed month (migration 044) never takes corrections: reopen
   // it first (manager, reason required, audited).
-  assertMonthOpen(db, propertyId, input.eventDate.slice(0, 7));
+  await assertMonthOpen(db, propertyId, input.eventDate.slice(0, 7));
   if (input.eventType !== 'IN' && input.eventType !== 'OUT') throw attError('VALIDATION_ERROR', 'eventType must be IN or OUT', 400);
   const at = new Date(input.eventAt);
   if (!Number.isFinite(at.getTime())) throw attError('VALIDATION_ERROR', 'eventAt is not a valid timestamp', 400);
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, recorded_by, verified_by, verification_note, is_correction, corrects_event_id, notes)
-       VALUES (?, ?, ?, ?, ?, 'MANUAL', ?, ?, ?, 1, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, 'MANUAL', ?, ?, ?, true, ?, ?)`
     )
     .run(
       propertyId, emp.id, at.toISOString(), input.eventDate, input.eventType,
@@ -581,35 +581,35 @@ export function correctAttendance(
   // Audit (item 6): the row carries verified_by + verification_note +
   // is_correction + corrects_event_id, but the searchable audit trail
   // also needs an audit_logs entry — who corrected whom, when, why.
-  writeAuditLog(db, {
+  await writeAuditLog(db, {
     propertyId, userId: verifier.id, username: verifier.username,
     action: 'ATTENDANCE_CORRECTED', entityType: 'ATTENDANCE_EVENT', entityId: id,
     reason: String(input.reason).trim(),
     before: { correctsEventId: input.correctsEventId ? Number(input.correctsEventId) : null },
     after: { employeeId: emp.id, eventType: input.eventType, eventDate: input.eventDate, eventAt: at.toISOString() }
   });
-  syncAttendanceLogs(db, propertyId, emp.id, input.eventDate.slice(0, 7));
-  return db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as unknown as AttendanceEventRow;
+  await syncAttendanceLogs(db, propertyId, emp.id, input.eventDate.slice(0, 7));
+  return await db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as unknown as AttendanceEventRow;
 }
 
 // ---------- auto-checkout (nightly job, same pattern as fbAutoArchive) ----------
 
-export function autoCheckoutOpenSessions(
-  db: DatabaseSync,
+export async function autoCheckoutOpenSessions(
+  db: Db,
   propertyId: number,
   actor: AuthUser | null
-): { closed: number; employeeIds: number[] } {
-  const settings = getHrSettings(db, propertyId);
+): Promise<{ closed: number; employeeIds: number[] }> {
+  const settings = await getHrSettings(db, propertyId);
   const today = cairoToday();
   // Employees whose latest event is an open IN from a previous day.
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT e.id AS employee_id, e.shift_name, ev.event_at AS in_at, ev.event_date AS in_date
        FROM employees e
        JOIN attendance_events ev ON ev.id = (
          SELECT id FROM attendance_events WHERE property_id = ? AND employee_id = e.id ORDER BY event_at DESC, id DESC LIMIT 1
        )
-       WHERE e.property_id = ? AND e.is_active = 1 AND ev.event_type = 'IN' AND ev.event_date < ?`
+       WHERE e.property_id = ? AND e.is_active = true AND ev.event_type = 'IN' AND ev.event_date < ?`
     )
     .all(propertyId, propertyId, today) as Array<{ employee_id: number; shift_name: string; in_at: string; in_date: string }>;
   const closedIds: number[] = [];
@@ -623,18 +623,18 @@ export function autoCheckoutOpenSessions(
     const endDate = new Date(`${row.in_date}T00:00:00Z`);
     if (timeToMinutes(shiftEnd) <= timeToMinutes(shiftStart)) endDate.setUTCDate(endDate.getUTCDate() + 1);
     const outAt = new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate(), hh, mm, 0));
-    db.prepare(
+    await db.prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, recorded_by, verification_note, is_correction, notes)
-       VALUES (?, ?, ?, ?, 'OUT', 'MANUAL', ?, ?, 1, 'AUTO_CHECKOUT')`
+       VALUES (?, ?, ?, ?, 'OUT', 'MANUAL', ?, ?, true, 'AUTO_CHECKOUT')`
     ).run(
       propertyId, row.employee_id, outAt.toISOString(), row.in_date,
       actor ? actor.id : null, 'خروج تلقائي — لم يسجل الموظف خروجه'
     );
-    syncAttendanceLogs(db, propertyId, row.employee_id, row.in_date.slice(0, 7));
+    await syncAttendanceLogs(db, propertyId, row.employee_id, row.in_date.slice(0, 7));
     closedIds.push(row.employee_id);
   }
   if (closedIds.length > 0) {
-    emitNotification(db, {
+    await emitNotification(db, {
       propertyId,
       type: 'HR_ATTENDANCE_MISSING_CHECKOUT',
       severity: 'warning',

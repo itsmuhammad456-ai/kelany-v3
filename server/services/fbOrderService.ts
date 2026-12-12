@@ -8,8 +8,7 @@
 // (same pricing, stock deduction, journal, folio charge, cash move)
 // when the manager approves. The route file keeps importing the four
 // helpers below, so every other handler is untouched.
-import type { DatabaseSync } from 'node:sqlite';
-import { getDb } from '../db/connection.ts';
+import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
@@ -19,14 +18,15 @@ import { recordStockMovement } from './inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, getBoxIdByDepartment, resolveCashTarget, type ResolvedCashTarget } from './cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
 
+
 export type FbOrderUser = AuthUser;
 
 // Every buffet operation is written to fb_operations_log (date, type,
 // amount, Arabic description, the employee who did it) — the operations
 // log Muhammad's first system showed. The audit log is per-entity; this
 // log is the buffet's own day book.
-export function logFbOperation(
-  db: ReturnType<typeof getDb>,
+export async function logFbOperation(
+  db: Db,
   params: {
     propertyId: number;
     type: 'ORDER' | 'STAFF_PAYMENT' | 'STAFF_SETTLEMENT' | 'BUFFET_SETTLEMENT' | 'STOCK' | 'WASTE' | 'EXPENSE' | 'CREDIT_PAYMENT';
@@ -35,8 +35,8 @@ export function logFbOperation(
     descriptionAr: string;
     userId?: number | null;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `INSERT INTO fb_operations_log (property_id, operation_type, reference_number, amount, description_ar, employee_id)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).run(params.propertyId, params.type, params.reference, roundMoney(params.amount), params.descriptionAr, params.userId ?? null);
@@ -51,15 +51,15 @@ export function logFbOperation(
 // known instead of silently mis-adding. The journal entry stays in
 // base currency (the GL is base-denominated) — only the folio row is
 // converted, because the folio is read in the booking currency.
-export function folioAmountInBookingCurrency(
-  db: ReturnType<typeof getDb>,
+export async function folioAmountInBookingCurrency(
+  db: Db,
   pid: number,
   bookingCurrency: string,
   baseAmount: number
-): number {
-  const base = getBaseCurrency(db, pid);
+): Promise<number> {
+  const base = await getBaseCurrency(db, pid);
   if (!bookingCurrency || bookingCurrency.toUpperCase() === base.toUpperCase()) return roundMoney(baseAmount);
-  const stored = getStoredRate(db, pid, base, bookingCurrency);
+  const stored = await getStoredRate(db, pid, base, bookingCurrency);
   if (!stored) {
     throw new ReservationError(
       'FX_RATE_UNKNOWN',
@@ -70,13 +70,13 @@ export function folioAmountInBookingCurrency(
   return roundMoney(baseAmount * stored.rate);
 }
 
-export function deductFbStock(
-  db: ReturnType<typeof getDb>,
+export async function deductFbStock(
+  db: Db,
   params: { propertyId: number; itemId: number; quantity: number; menuItemName: string; preferredWarehouseId?: number | null; sourceId?: string; user: Parameters<typeof recordStockMovement>[1]['user'] }
-): number {
+): Promise<number> {
   const qty = roundMoney(params.quantity);
   if (qty <= 0) return 0;
-  const warehouses = db
+  const warehouses = await db
     .prepare(
       `SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB'
        ORDER BY CASE WHEN code = 'WH-FRIDGE' THEN 0 WHEN code = 'WH-FB' THEN 1 ELSE 2 END, id`
@@ -88,13 +88,13 @@ export function deductFbStock(
   }
   let total = 0;
   for (const w of ordered) {
-    const bal = db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
+    const bal = await db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
       | { quantity: number }
       | undefined;
     total = roundMoney(total + (bal?.quantity || 0));
   }
   if (total < qty) {
-    const item = db.prepare('SELECT name_ar FROM inventory_items WHERE id = ?').get(params.itemId) as { name_ar: string } | undefined;
+    const item = await db.prepare('SELECT name_ar FROM inventory_items WHERE id = ?').get(params.itemId) as { name_ar: string } | undefined;
     throw new ReservationError(
       'NEGATIVE_STOCK_BLOCKED',
       `الرصيد غير كافٍ من ${item?.name_ar || ''} في كل مواقع البوفيه (المتاح: ${total}، المطلوب: ${qty})`,
@@ -105,12 +105,12 @@ export function deductFbStock(
   let totalCost = 0;
   for (const w of ordered) {
     if (remaining <= 0) break;
-    const bal = db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
+    const bal = await db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(w.id, params.itemId) as
       | { quantity: number }
       | undefined;
     const take = Math.min(remaining, bal?.quantity || 0);
     if (take <= 0) continue;
-    const mov = recordStockMovement(db, {
+    const mov = await recordStockMovement(db, {
       propertyId: params.propertyId,
       warehouseId: w.id,
       itemId: params.itemId,
@@ -136,12 +136,12 @@ export function deductFbStock(
 // while the store never moves. Refuse 409 with a clear Arabic message
 // so the manager fixes the recipe/link instead of the stock drifting.
 // Called by createFbOrder AND the PATCH edit path (same rule twice).
-export function assertMenuItemStockLinked(
-  db: ReturnType<typeof getDb>,
+export async function assertMenuItemStockLinked(
+  db: Db,
   mi: { id: number; name_ar: string; item_type: string; inventory_item_id: number | null }
-): void {
+): Promise<void> {
   if (mi.item_type === 'RECIPE') {
-    const n = db.prepare('SELECT COUNT(*) AS c FROM recipe_ingredients WHERE menu_item_id = ?').get(mi.id) as { c: number };
+    const n = await db.prepare('SELECT COUNT(*) AS c FROM recipe_ingredients WHERE menu_item_id = ?').get(mi.id) as { c: number };
     if (Number(n?.c || 0) === 0) {
       throw new ReservationError(
         'RECIPE_MISSING',
@@ -161,12 +161,12 @@ export function assertMenuItemStockLinked(
 // Last confirmed (non-voided) ROOM_CHARGE order of a booking, with its
 // lines — the source of "repeat last order". Archived orders count:
 // a closed card's last order is still the guest's last order.
-export function getLastFbOrderForBooking(
-  db: ReturnType<typeof getDb>,
+export async function getLastFbOrderForBooking(
+  db: Db,
   propertyId: number,
   bookingId: number
-): { id: number; orderNumber: string; totalAmount: number; createdAt: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } | null {
-  const ord = db
+): Promise<{ id: number; orderNumber: string; totalAmount: number; createdAt: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } | null> {
+  const ord = await db
     .prepare(
       `SELECT id, order_number, total_amount, created_at FROM pos_orders
        WHERE property_id = ? AND booking_id = ? AND order_type = 'ROOM_CHARGE' AND payment_status != 'VOIDED'
@@ -174,7 +174,7 @@ export function getLastFbOrderForBooking(
     )
     .get(propertyId, bookingId) as { id: number; order_number: string; total_amount: number; created_at: string } | undefined;
   if (!ord) return null;
-  const lines = db
+  const lines = await db
     .prepare(
       `SELECT pol.menu_item_id, pol.quantity, pol.unit_price, mi.name_ar, mi.name_en
        FROM pos_order_lines pol JOIN menu_items mi ON mi.id = pol.menu_item_id
@@ -200,13 +200,13 @@ export function getLastFbOrderForBooking(
 // order). A menu item that was deleted or deactivated since the last
 // order refuses 409 naming it, instead of silently dropping a line
 // the guest expects.
-export function repeatLastFbOrder(
-  db: DatabaseSync,
+export async function repeatLastFbOrder(
+  db: Db,
   pid: number,
   user: FbOrderUser,
   bookingId: number
-): { statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean; repeatedFromOrderNumber: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } } {
-  const last = getLastFbOrderForBooking(db, pid, bookingId);
+): Promise<{ statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean; repeatedFromOrderNumber: string; lines: Array<{ menuItemId: number; nameAr: string; nameEn: string; quantity: number; unitPrice: number }> } }> {
+  const last = await getLastFbOrderForBooking(db, pid, bookingId);
   if (!last || last.lines.length === 0) {
     throw new ReservationError(
       'NO_PREVIOUS_ORDER',
@@ -215,8 +215,8 @@ export function repeatLastFbOrder(
     );
   }
   for (const line of last.lines) {
-    const mi = db.prepare('SELECT id, name_ar, is_active FROM menu_items WHERE id = ? AND property_id = ?').get(line.menuItemId, pid) as
-      | { id: number; name_ar: string; is_active: number }
+    const mi = await db.prepare('SELECT id, name_ar, is_active FROM menu_items WHERE id = ? AND property_id = ?').get(line.menuItemId, pid) as
+      | { id: number; name_ar: string; is_active: boolean }
       | undefined;
     if (!mi) {
       throw new ReservationError(
@@ -225,7 +225,7 @@ export function repeatLastFbOrder(
         409
       );
     }
-    if (Number(mi.is_active || 0) === 0) {
+    if (!mi.is_active) {
       throw new ReservationError(
         'REPEAT_ITEM_UNAVAILABLE',
         `لا يمكن تكرار الطلب — الصنف «${line.nameAr}» موقوف حالياً في القائمة — فعّله المدير أو بدّله من القائمة الحالية`,
@@ -233,10 +233,10 @@ export function repeatLastFbOrder(
       );
     }
   }
-  const stay = db.prepare("SELECT id FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' ORDER BY id DESC LIMIT 1").get(bookingId) as
+  const stay = await db.prepare("SELECT id FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' ORDER BY id DESC LIMIT 1").get(bookingId) as
     | { id: number }
     | undefined;
-  const created = createFbOrder(db, pid, user, {
+  const created = await createFbOrder(db, pid, user, {
     orderType: 'ROOM_CHARGE',
     bookingId,
     stayId: stay ? stay.id : null,
@@ -252,14 +252,14 @@ export function repeatLastFbOrder(
 // computed from posted orders minus recorded payments — never stored,
 // so it can never drift from the ledger. remaining = total ordered
 // (not voided) − total paid. A card is OPEN until remaining hits 0.
-export function creditBalance(db: ReturnType<typeof getDb>, propertyId: number, customerId: number): { total: number; paid: number; remaining: number } {
-  const tot = db
+export async function creditBalance(db: Db, propertyId: number, customerId: number): Promise<{ total: number; paid: number; remaining: number }> {
+  const tot = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
        WHERE property_id = ? AND credit_customer_id = ? AND payment_status != 'VOIDED'`
     )
     .get(propertyId, customerId) as { t: number };
-  const paid = db
+  const paid = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments
        WHERE property_id = ? AND customer_id = ?`
@@ -270,12 +270,12 @@ export function creditBalance(db: ReturnType<typeof getDb>, propertyId: number, 
   return { total, paid: paidAmt, remaining: roundMoney(total - paidAmt) };
 }
 
-export function createFbOrder(
-  db: DatabaseSync,
+export async function createFbOrder(
+  db: Db,
   pid: number,
   user: FbOrderUser,
   body: Record<string, unknown>
-): { statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean } } {
+): Promise<{ statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean } }> {
   const b = body as Record<string, any>;
   const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = b;
   if (!Array.isArray(items) || items.length === 0) {
@@ -288,7 +288,7 @@ export function createFbOrder(
   const isCredit = orderType === 'CREDIT';
   let creditCustomer: { id: number; name_ar: string; phone: string; credit_limit: number } | undefined;
   if (isCredit) {
-    creditCustomer = db.prepare("SELECT id, name_ar, phone, credit_limit FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
+    creditCustomer = await db.prepare("SELECT id, name_ar, phone, credit_limit FROM fb_credit_customers WHERE id = ? AND property_id = ? AND status = 'OPEN'").get(Number(creditCustomerId), pid) as
       | { id: number; name_ar: string; phone: string; credit_limit: number }
       | undefined;
     if (!creditCustomer) {
@@ -308,7 +308,7 @@ export function createFbOrder(
   const staffOnAccount = isStaff && (payMode || 'ON_ACCOUNT') === 'ON_ACCOUNT';
   let staffEmployee: { id: number; full_name: string } | undefined;
   if (isStaff) {
-    staffEmployee = db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = 1').get(Number(staffEmployeeId), pid) as
+    staffEmployee = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(Number(staffEmployeeId), pid) as
       | { id: number; full_name: string }
       | undefined;
     if (!staffEmployee) throw new Error('Valid staffEmployeeId required for STAFF orders');
@@ -318,9 +318,9 @@ export function createFbOrder(
   // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
   // it in Settings (pos_tax_enabled) AND the cashier ticked the VAT box
   // on this order. applyTax absent = old behaviour (tax when enabled).
-  const prop = db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
+  const prop = await db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: boolean };
   const taxWanted = applyTax === undefined ? true : Boolean(applyTax);
-  const defaultWh = db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
+  const defaultWh = await db.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
 
   let subtotal = 0;
   let totalCost = 0;
@@ -339,10 +339,10 @@ export function createFbOrder(
   // restores each item to the exact warehouse it was drawn from
   // (fridge vs store), instead of dumping everything into the
   // item's default warehouse.
-  const orderNumber = nextSequenceNumber(db, 'pos_orders', 'order_number', 'POS', pid);
+  const orderNumber = await nextSequenceNumber(db, 'pos_orders', 'order_number', 'POS', pid);
 
   for (const line of items) {
-    const mi = db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
+    const mi = await db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
       | {
           id: number;
           name_ar: string;
@@ -360,7 +360,7 @@ export function createFbOrder(
     subtotal = roundMoney(subtotal + lineTotal);
     // A recipe/stock item with no link must never sell silently with
     // no deduction (see assertMenuItemStockLinked).
-    assertMenuItemStockLinked(db, mi);
+    await assertMenuItemStockLinked(db, mi);
 
     // Stock deduction, by item type (migration 012), across ALL
     // buffet locations (fridge first, then the kitchen store):
@@ -369,14 +369,14 @@ export function createFbOrder(
     // - NON_STOCK: deduct nothing; cost comes from cost_price.
     // deductFbStock blocks overselling (NEGATIVE_STOCK_BLOCKED 409)
     // — a sale can never drive stock negative.
-    const ingredients = db.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{
+    const ingredients = await db.prepare('SELECT * FROM recipe_ingredients WHERE menu_item_id = ?').all(mi.id) as Array<{
       inventory_item_id: number;
       quantity: number;
     }>;
     const whId = mi.warehouse_id || defaultWh?.id || 1;
     let lineRecipeCost = 0;
     if (mi.item_type === 'STOCK' && mi.inventory_item_id) {
-      lineRecipeCost = deductFbStock(db, {
+      lineRecipeCost = await deductFbStock(db, {
         propertyId: pid,
         itemId: mi.inventory_item_id,
         quantity: roundMoney(Number(mi.stock_qty_per_sale || 1) * qty),
@@ -389,7 +389,7 @@ export function createFbOrder(
       for (const ing of ingredients) {
         lineRecipeCost = roundMoney(
           lineRecipeCost +
-            deductFbStock(db, {
+            await deductFbStock(db, {
               propertyId: pid,
               itemId: ing.inventory_item_id,
               quantity: roundMoney(ing.quantity * qty),
@@ -445,7 +445,7 @@ export function createFbOrder(
   // is refused — the manager raises the limit instead of the debt
   // growing without bound.
   if (isCredit && creditCustomer && Number(creditCustomer.credit_limit || 0) > 0) {
-    const balBefore = creditBalance(db, pid, creditCustomer.id);
+    const balBefore = await creditBalance(db, pid, creditCustomer.id);
     if (roundMoney(balBefore.remaining + totalAmount) > Number(creditCustomer.credit_limit)) {
       throw new ReservationError(
         'CREDIT_LIMIT_EXCEEDED',
@@ -459,7 +459,7 @@ export function createFbOrder(
   let fbBookingNumber = '';
   let fbBookingCurrency = '';
   if (orderType === 'ROOM_CHARGE') {
-    const bk = db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+    const bk = await db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
       | { primary_guest_id: number; booking_number: string; currency: string }
       | undefined;
     if (!bk) throw new Error('Valid bookingId required for ROOM_CHARGE');
@@ -471,7 +471,7 @@ export function createFbOrder(
     // only CONFIRMED (booked, not yet arrived) or already CHECKED_OUT
     // must never appear in the picker — and even a forged request is
     // rejected here, not only hidden in the UI.
-    const inHouse = db.prepare("SELECT 1 AS ok FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' LIMIT 1").get(Number(bookingId)) as
+    const inHouse = await db.prepare("SELECT 1 AS ok FROM stays WHERE booking_id = ? AND status = 'CHECKED_IN' LIMIT 1").get(Number(bookingId)) as
       | { ok: number }
       | undefined;
     if (!inHouse) {
@@ -503,11 +503,11 @@ export function createFbOrder(
   // misstates it.
   let effectiveCashTarget: ResolvedCashTarget | null = null;
   if (payStatus === 'PAID_DIRECT') {
-    const fbBoxId = getBoxIdByDepartment(db, pid, 'FB');
-    effectiveCashTarget = resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
+    const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
+    effectiveCashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!effectiveCashTarget) throw new Error('A cash box is required for direct payment');
-    if (effectiveCashTarget.container) assertContainerCurrency(db, pid, effectiveCashTarget.container, getBaseCurrency(db, pid));
-    else assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
+    if (effectiveCashTarget.container) await assertContainerCurrency(db, pid, effectiveCashTarget.container, await getBaseCurrency(db, pid));
+    else await assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
   }
   const effectiveCashBox = effectiveCashTarget?.box;
   const effectiveContainer = effectiveCashTarget?.container ?? null;
@@ -515,11 +515,11 @@ export function createFbOrder(
   // Accounting Journal: Debit Guest AR / Staff AR / Credit AR / Cash
   // Box -> Credit F&B Rev + VAT; plus COGS -> Inventory.
   const debitAccountId = isCredit
-    ? getAccountIdByRole(db, pid, 'CREDIT_AR')
+    ? await getAccountIdByRole(db, pid, 'CREDIT_AR')
     : isStaff && staffOnAccount
-      ? getAccountIdByRole(db, pid, 'STAFF_AR')
+      ? await getAccountIdByRole(db, pid, 'STAFF_AR')
       : orderType === 'ROOM_CHARGE'
-        ? getAccountIdByRole(db, pid, 'GUEST_AR')
+        ? await getAccountIdByRole(db, pid, 'GUEST_AR')
         : effectiveCashTarget!.cashAccountId;
 
   // A fully-discounted (free/comped) order has total 0: posting a
@@ -539,23 +539,23 @@ export function createFbOrder(
     });
   }
   if (netSub > 0) {
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}`, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') });
+    jeLines.push({ accountId: await getAccountIdByRole(db, pid, 'REV_FB'), debit: 0, credit: netSub, description: `مبيعات بوفيه/مطعم ${orderNumber}`, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-FB') });
   }
   if (taxAmount > 0) {
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
+    jeLines.push({ accountId: await getAccountIdByRole(db, pid, 'VAT_PAYABLE'), debit: 0, credit: taxAmount, description: 'ضريبة مبيعات مطعم', partyType: '', partyId: null });
   }
   // COGS is posted ONLY for stocked cost (recipe ingredients / stock
   // items actually taken out of inventory). NON_STOCK cost was already
   // expensed at external purchase time — posting it here too would
   // double-count it.
   if (stockedCost > 0) {
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${orderNumber}`, partyType: '', partyId: null, costCenterId: getCostCenterIdByCode(db, pid, 'CC-FB') });
-    jeLines.push({ accountId: getAccountIdByRole(db, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${orderNumber}`, partyType: '', partyId: null });
+    jeLines.push({ accountId: await getAccountIdByRole(db, pid, 'COGS_FB'), debit: stockedCost, credit: 0, description: `تكلفة خامات ${orderNumber}`, partyType: '', partyId: null, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-FB') });
+    jeLines.push({ accountId: await getAccountIdByRole(db, pid, 'INVENTORY'), debit: 0, credit: stockedCost, description: `خصم مخزون مطعم ${orderNumber}`, partyType: '', partyId: null });
   }
 
   const je =
     jeLines.length > 0
-      ? postJournalEntry(db, {
+      ? await postJournalEntry(db, {
           propertyId: pid,
           entryDate: formatDateISO(),
           sourceModule: 'FB_POS',
@@ -569,8 +569,8 @@ export function createFbOrder(
   // Staff on-account orders stay OPEN (not archived) until the staff
   // balance is collected/settled; pay-now staff and walk-in orders are
   // paid at the till, so their card is archived from birth.
-  const archivedNow = orderType === 'WALK_IN' || (isStaff && !staffOnAccount) ? 1 : 0;
-  const ordRes = db
+  const archivedNow = orderType === 'WALK_IN' || (isStaff && !staffOnAccount) ? true : false;
+  const ordRes = await db
     .prepare(
       `INSERT INTO pos_orders (
         property_id, order_number, order_type, booking_id, stay_id, guest_id, customer_name,
@@ -578,7 +578,7 @@ export function createFbOrder(
         buyer_type, staff_employee_id, staff_pay_status, credit_customer_id, credit_pay_status,
         is_archived, archived_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`
+        ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -604,12 +604,12 @@ export function createFbOrder(
       isCredit ? creditCustomer!.id : null,
       isCredit ? 'ON_ACCOUNT' : 'SETTLED',
       archivedNow,
-      archivedNow
+      archivedNow ? new Date().toISOString() : null
     );
 
   const orderId = Number(ordRes.lastInsertRowid);
   for (const rl of resolvedLines) {
-    db.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
+    await db.prepare('INSERT INTO pos_order_lines (pos_order_id, menu_item_id, quantity, unit_price, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?)').run(
       orderId,
       rl.menuItemId,
       rl.qty,
@@ -622,10 +622,10 @@ export function createFbOrder(
   if (orderType === 'ROOM_CHARGE' && bookingId) {
     // Folio amounts are in the BOOKING currency (converted from the
     // base-currency order total) — see folioAmountInBookingCurrency.
-    const folioUnit = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, netSub);
-    const folioTax = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, taxAmount);
-    const folioTotal = folioAmountInBookingCurrency(db, pid, fbBookingCurrency, totalAmount);
-    db.prepare(
+    const folioUnit = await folioAmountInBookingCurrency(db, pid, fbBookingCurrency, netSub);
+    const folioTax = await folioAmountInBookingCurrency(db, pid, fbBookingCurrency, taxAmount);
+    const folioTotal = await folioAmountInBookingCurrency(db, pid, fbBookingCurrency, totalAmount);
+    await db.prepare(
       `INSERT INTO folio_charges (
         property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
         description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
@@ -646,7 +646,7 @@ export function createFbOrder(
     );
     // Arabic audit on the booking, so the buffet charge shows in the
     // booking's audit view.
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: user.id,
       username: user.username,
@@ -670,7 +670,7 @@ export function createFbOrder(
     // The box is always resolved now (front-desk box when the caller
     // picked none), so the balance and the GL move together.
     if (effectiveContainer) {
-      applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
+      await applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
         description: `مبيعات POS ${orderNumber}`,
         journalEntryId: je ? je.id : null, boxId: effectiveCashBox!.id, userId: user.id,
@@ -678,8 +678,8 @@ export function createFbOrder(
       });
     } else {
       const newBal = roundMoney(effectiveCashBox!.current_balance + totalAmount);
-      db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
-      db.prepare(
+      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
+      await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'POS_ORDER', ?, ?, ?, ?)`
       ).run(pid, effectiveCashBox!.id, totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, user.id);
@@ -695,7 +695,7 @@ export function createFbOrder(
       : orderType === 'ROOM_CHARGE'
         ? `نزيل: ${fbBookingNumber}`
         : 'عميل عام';
-  logFbOperation(db, {
+  await logFbOperation(db, {
     propertyId: pid,
     type: 'ORDER',
     reference: orderNumber,
@@ -704,7 +704,7 @@ export function createFbOrder(
     userId: user.id
   });
   if (isCredit) {
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: user.id,
       username: user.username,
@@ -717,7 +717,7 @@ export function createFbOrder(
     });
   }
   if (isStaff) {
-    writeArabicAuditLog(db, {
+    await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: user.id,
       username: user.username,

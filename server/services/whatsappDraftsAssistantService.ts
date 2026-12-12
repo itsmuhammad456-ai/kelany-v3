@@ -25,7 +25,7 @@
  * - Salaries never appear here; the service never touches money.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -169,8 +169,8 @@ type StayRow = {
 };
 
 /** Current or upcoming stay in a room (CHECKED_IN first, then CONFIRMED). */
-function findGuestByRoomCurrent(db: DatabaseSync, propertyId: number, roomNumber: string): { guest: GuestRow; stay: StayRow } | null {
-  const row = db
+async function findGuestByRoomCurrent(db: Db, propertyId: number, roomNumber: string): Promise<{ guest: GuestRow; stay: StayRow } | null> {
+  const row = await db
     .prepare(
       `SELECT g.*, s.id AS stay_id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status AS stay_status, b.created_by
@@ -211,8 +211,8 @@ function findGuestByRoomCurrent(db: DatabaseSync, propertyId: number, roomNumber
 }
 
 /** Most recent stay in a room (CHECKED_OUT first — for the thank-you draft). */
-function findGuestByRoomRecent(db: DatabaseSync, propertyId: number, roomNumber: string): { guest: GuestRow; stay: StayRow } | null {
-  const row = db
+async function findGuestByRoomRecent(db: Db, propertyId: number, roomNumber: string): Promise<{ guest: GuestRow; stay: StayRow } | null> {
+  const row = await db
     .prepare(
       `SELECT g.*, s.id AS stay_id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status AS stay_status, b.created_by
@@ -253,8 +253,8 @@ function findGuestByRoomRecent(db: DatabaseSync, propertyId: number, roomNumber:
   };
 }
 
-function getGuestStays(db: DatabaseSync, propertyId: number, guestId: number): StayRow[] {
-  return db
+async function getGuestStays(db: Db, propertyId: number, guestId: number): Promise<StayRow[]> {
+  return await db
     .prepare(
       `SELECT s.id, s.booking_id, b.booking_number, r.room_number,
               s.check_in_date, s.check_out_date, s.status, b.created_by
@@ -281,26 +281,26 @@ type Suggestion = {
 };
 
 /** Guests with a live balance due (for the payment reminder's «لمين؟»). */
-function listDebtors(db: DatabaseSync, propertyId: number, user: AuthUser, seeAll: boolean): Suggestion[] {
+async function listDebtors(db: Db, propertyId: number, user: AuthUser, seeAll: boolean): Promise<Suggestion[]> {
   const scope = seeAll ? '' : 'AND b.created_by = ?';
   const params: Array<string | number> = [propertyId];
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT b.id AS booking_id, COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name,
-              r.room_number
+              MIN(r.room_number) AS room_number
        FROM bookings b
        JOIN guests g ON g.id = b.primary_guest_id
        JOIN stays s ON s.booking_id = b.id
        JOIN rooms r ON r.id = s.room_id
        WHERE b.property_id = ? AND b.status NOT IN ('CANCELLED', 'NO_SHOW') ${scope}
-       GROUP BY b.id
+       GROUP BY b.id, g.full_name_ar, g.full_name
        ORDER BY MAX(s.check_in_date) DESC`
     )
     .all(...params) as Array<{ booking_id: number; guest_name: string; room_number: string }>;
   const out: Suggestion[] = [];
   for (const row of rows) {
-    const fin = getBookingFinancialSummary(db, row.booking_id);
+    const fin = await getBookingFinancialSummary(db, row.booking_id);
     if (fin.guestDue > 0.01) {
       out.push({
         guestName: row.guest_name,
@@ -316,30 +316,30 @@ function listDebtors(db: DatabaseSync, propertyId: number, user: AuthUser, seeAl
   return out.slice(0, 5);
 }
 
-function listSuggestionStays(
-  db: DatabaseSync,
+async function listSuggestionStays(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   seeAll: boolean,
   kind: 'arrivals_today' | 'upcoming' | 'recent_checkouts'
-): Suggestion[] {
+): Promise<Suggestion[]> {
   const scope = seeAll ? '' : 'AND b.created_by = ?';
   const params: Array<string | number> = [propertyId];
   let where = '';
   if (kind === 'arrivals_today') {
     where = `AND s.status = 'CONFIRMED' AND s.check_in_date = ?`;
-    params.push(todayInPropertyTimezone(db, propertyId));
+    params.push(await todayInPropertyTimezone(db, propertyId));
   } else if (kind === 'upcoming') {
     where = `AND s.status = 'CONFIRMED' AND s.check_in_date >= ?`;
-    params.push(todayInPropertyTimezone(db, propertyId));
+    params.push(await todayInPropertyTimezone(db, propertyId));
   } else {
     where = `AND s.status = 'CHECKED_OUT' AND s.check_out_date <= ?`;
-    params.push(todayInPropertyTimezone(db, propertyId));
+    params.push(await todayInPropertyTimezone(db, propertyId));
   }
   const order =
     kind === 'recent_checkouts' ? 's.check_out_date DESC' : 's.check_in_date ASC';
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name,
               r.room_number, s.check_in_date, s.check_out_date
@@ -359,18 +359,18 @@ function listSuggestionStays(
   }));
 }
 
-function listBirthdaysToday(db: DatabaseSync, propertyId: number, user: AuthUser, seeAll: boolean): Suggestion[] {
-  const today = todayInPropertyTimezone(db, propertyId);
+async function listBirthdaysToday(db: Db, propertyId: number, user: AuthUser, seeAll: boolean): Promise<Suggestion[]> {
+  const today = await todayInPropertyTimezone(db, propertyId);
   const mmdd = today.slice(5);
   const scope = seeAll ? '' : 'AND EXISTS (SELECT 1 FROM bookings b WHERE b.property_id = g.property_id AND b.primary_guest_id = g.id AND b.created_by = ?)';
-  const params: Array<string | number> = [propertyId, mmdd];
+  const params: Array<string | number> = [propertyId, '%-' + mmdd];
   if (!seeAll) params.push(user.id);
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT COALESCE(NULLIF(g.full_name_ar, ''), g.full_name) AS guest_name, g.date_of_birth
        FROM guests g
        WHERE g.property_id = ? AND g.date_of_birth IS NOT NULL AND g.date_of_birth != ''
-         AND substr(g.date_of_birth, 6) = ? ${scope}
+         AND g.date_of_birth LIKE ? ${scope}
        ORDER BY g.full_name_ar LIMIT 5`
     )
     .all(...params) as Array<{ guest_name: string; date_of_birth: string }>;
@@ -512,8 +512,8 @@ const TEMPLATE_AR: Record<WaDraftTemplate, string> = {
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
-export function getWhatsAppDraftAnswer(
-  db: DatabaseSync,
+export async function getWhatsAppDraftAnswer(
+  db: Db,
   user: AuthUser,
   opts: {
     template: WaDraftTemplate;
@@ -521,7 +521,7 @@ export function getWhatsAppDraftAnswer(
     guestQuery?: string;
     roomNumber?: string;
   }
-): WaDraftAnswer {
+): Promise<WaDraftAnswer> {
   // Defense in depth (the dispatch gates too): no guests.view, no draft.
   if (!canSeeWhatsApp(user)) {
     return {
@@ -531,12 +531,12 @@ export function getWhatsAppDraftAnswer(
     };
   }
   const propertyId = user.propertyId;
-  const today = todayInPropertyTimezone(db, propertyId);
+  const today = await todayInPropertyTimezone(db, propertyId);
   const seeAll = waSeeAll(user);
   const ownOnly = !seeAll;
   const sources = ['guests', 'stays', 'bookings', 'payments', 'ocr_documents'];
 
-  const hotel = db
+  const hotel = await db
     .prepare('SELECT name_ar, name_en FROM properties WHERE id = ?')
     .get(propertyId) as { name_ar: string; name_en: string } | undefined;
   const hotelAr = hotel?.name_ar || 'فندق كيلاني';
@@ -553,15 +553,15 @@ export function getWhatsAppDraftAnswer(
             ? 'debtors'
             : 'arrivals_today';
 
-  const suggestionBlock = (): string => {
+  const suggestionBlock = async (): Promise<string> => {
     if (suggestionsKind === 'birthdays') {
-      return formatSuggestions(listBirthdaysToday(db, propertyId, user, seeAll), 'birthdays');
+      return formatSuggestions(await listBirthdaysToday(db, propertyId, user, seeAll), 'birthdays');
     }
     if (suggestionsKind === 'debtors') {
-      return formatSuggestions(listDebtors(db, propertyId, user, seeAll), 'debtors');
+      return formatSuggestions(await listDebtors(db, propertyId, user, seeAll), 'debtors');
     }
     return formatSuggestions(
-      listSuggestionStays(db, propertyId, user, seeAll, suggestionsKind),
+      await listSuggestionStays(db, propertyId, user, seeAll, suggestionsKind),
       suggestionsKind
     );
   };
@@ -573,8 +573,8 @@ export function getWhatsAppDraftAnswer(
   if (opts.roomNumber) {
     const found =
       opts.template === 'thankyou'
-        ? findGuestByRoomRecent(db, propertyId, opts.roomNumber)
-        : findGuestByRoomCurrent(db, propertyId, opts.roomNumber);
+        ? await findGuestByRoomRecent(db, propertyId, opts.roomNumber)
+        : await findGuestByRoomCurrent(db, propertyId, opts.roomNumber);
     if (found) {
       // Reception scope: a room whose booking she did not create is
       // simply «not found» — no name, no totals leak.
@@ -586,11 +586,11 @@ export function getWhatsAppDraftAnswer(
     if (!guest) {
       const answer =
         `لم أجد ضيفًا في غرفة ${opts.roomNumber} حاليًا.` +
-        `${suggestionBlock()}\nقولي اسم الضيف أو رقم غرفة تانية.`;
+        `${await suggestionBlock()}\nقولي اسم الضيف أو رقم غرفة تانية.`;
       return { answer, rich: null, sources };
     }
   } else if (opts.guestQuery) {
-    let candidates = findGuestCandidates(db, propertyId, opts.guestQuery, seeAll, user.id);
+    let candidates = await findGuestCandidates(db, propertyId, opts.guestQuery, seeAll, user.id);
     let effectiveQuery = opts.guestQuery;
     if (candidates.length === 0) {
       // The Arabic dative «لـ» attaches to the name («لخالد»، «لإيلينا»):
@@ -605,7 +605,7 @@ export function getWhatsAppDraftAnswer(
         })
         .join(' ');
       if (dePrefixed !== opts.guestQuery) {
-        candidates = findGuestCandidates(db, propertyId, dePrefixed, seeAll, user.id);
+        candidates = await findGuestCandidates(db, propertyId, dePrefixed, seeAll, user.id);
         effectiveQuery = dePrefixed;
       }
     }
@@ -614,9 +614,9 @@ export function getWhatsAppDraftAnswer(
       (c) => normalizeAr(c.nameAr) === qn || normalizeAr(c.name) === qn
     );
     if (exact) {
-      guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(exact.id) as GuestRow;
+      guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(exact.id) as GuestRow;
     } else if (candidates.length === 1) {
-      guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(candidates[0].id) as GuestRow;
+      guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(candidates[0].id) as GuestRow;
     } else if (candidates.length > 1) {
       const list = candidates
         .map((c: GuestCandidate) => `• ${c.nameAr || c.name} (${c.code})`)
@@ -630,14 +630,14 @@ export function getWhatsAppDraftAnswer(
     } else {
       return {
         answer:
-          `لم أجد ضيفًا باسم «${opts.guestQuery}».${suggestionBlock()}\nقولي الاسم كامل أو رقم الغرفة.`,
+          `لم أجد ضيفًا باسم «${opts.guestQuery}».${await suggestionBlock()}\nقولي الاسم كامل أو رقم الغرفة.`,
         rich: null,
         sources,
       };
     }
   } else {
     return {
-      answer: `لمين أجهز ${TEMPLATE_AR[opts.template]}؟${suggestionBlock()}\nقولي اسم الضيف أو رقم الغرفة.`,
+      answer: `لمين أجهز ${TEMPLATE_AR[opts.template]}؟${await suggestionBlock()}\nقولي اسم الضيف أو رقم الغرفة.`,
       rich: null,
       sources,
     };
@@ -648,7 +648,7 @@ export function getWhatsAppDraftAnswer(
   }
 
   /* ---- stays, balance, documents, birthday ---- */
-  const stays = getGuestStays(db, propertyId, guest.id);
+  const stays = await getGuestStays(db, propertyId, guest.id);
   const currentStay = stays.find((s) => s.status === 'CHECKED_IN');
   const upcomingStay = stays.find((s) => s.status === 'CONFIRMED' && s.check_in_date >= today);
   const lastCheckout = stays.find((s) => s.status === 'CHECKED_OUT' && s.check_out_date <= today);
@@ -663,9 +663,9 @@ export function getWhatsAppDraftAnswer(
   // guest's open booking with the largest guestDue. guestDue is the
   // live figure from the bookings page — pending payments already
   // count as paid on the guest's account, so they are never demanded.
-  const openBookings = db
+  const openBookings = await db
     .prepare(
-      `SELECT b.id, r.room_number
+      `SELECT b.id, MIN(r.room_number) AS room_number
        FROM bookings b
        JOIN stays s ON s.booking_id = b.id
        JOIN rooms r ON r.id = s.room_id
@@ -674,21 +674,19 @@ export function getWhatsAppDraftAnswer(
        ORDER BY MAX(s.check_in_date) DESC`
     )
     .all(propertyId, guest.id) as Array<{ id: number; room_number: string }>;
-  const dues = openBookings
-    .map((ob) => ({ id: ob.id, roomNumber: ob.room_number, fin: getBookingFinancialSummary(db, ob.id) }))
-    .filter((d) => d.fin.guestDue > 0.01);
+  const dues = (await Promise.all(openBookings.map(async (ob) => ({ id: ob.id, roomNumber: ob.room_number, fin: await getBookingFinancialSummary(db, ob.id) })))).filter((d) => d.fin.guestDue > 0.01);
   const primary =
     (stay ? dues.find((d) => d.id === stay.booking_id) : undefined) ||
     [...dues].sort((a, b) => b.fin.guestDue - a.fin.guestDue)[0];
   const bookingId = primary?.id ?? stay?.booking_id;
-  const fin = primary?.fin ?? (bookingId !== undefined ? getBookingFinancialSummary(db, bookingId) : null);
+  const fin = primary?.fin ?? (bookingId !== undefined ? await getBookingFinancialSummary(db, bookingId) : null);
   const otherDues = dues
     .filter((d) => d.id !== bookingId)
     .map((d) => ({ roomNumber: d.roomNumber, amount: d.fin.guestDue, currency: d.fin.currency }));
   const amountDue = fin ? fin.guestDue : 0;
   const pendingAmount = fin ? fin.pendingApprovalAmount : 0;
-  const currency = fin ? fin.currency : getBaseCurrency(db, propertyId);
-  const baseCurrency = getBaseCurrency(db, propertyId);
+  const currency = fin ? fin.currency : await getBaseCurrency(db, propertyId);
+  const baseCurrency = await getBaseCurrency(db, propertyId);
   const hasDue = amountDue > 0.01;
 
   // A payment reminder with nothing due is an honest non-answer, not
@@ -702,7 +700,7 @@ export function getWhatsAppDraftAnswer(
     };
   }
 
-  const docs = db
+  const docs = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END), 0) AS approved,
@@ -759,7 +757,7 @@ export function getWhatsAppDraftAnswer(
     checkOut,
     checkInLabel,
     checkOutLabel,
-    isBlacklisted: guest.is_blacklisted === 1,
+    isBlacklisted: Boolean(guest.is_blacklisted),
     blacklistReason: guest.blacklist_reason || '',
     vipLabel: vipLabelText,
     isForeign,

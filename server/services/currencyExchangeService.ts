@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import {
@@ -73,8 +73,8 @@ export type CurrencyExchangeRow = {
   created_at: string;
 };
 
-export function getExchangeOrThrow(db: DatabaseSync, propertyId: number, exchangeId: number): CurrencyExchangeRow {
-  const row = db
+export async function getExchangeOrThrow(db: Db, propertyId: number, exchangeId: number): Promise<CurrencyExchangeRow> {
+  const row = await db
     .prepare('SELECT * FROM currency_exchanges WHERE id = ? AND property_id = ?')
     .get(exchangeId, propertyId) as CurrencyExchangeRow | undefined;
   if (!row) throw new AccountingError('NOT_FOUND', 'عملية الصرافة غير موجودة', 404);
@@ -163,8 +163,8 @@ export function serializeExchange(
   };
 }
 
-export function nextExchangeNumber(db: DatabaseSync, propertyId: number): string {
-  return nextSequenceNumber(db, 'currency_exchanges', 'exchange_number', 'EXC', propertyId);
+export async function nextExchangeNumber(db: Db, propertyId: number): Promise<string> {
+  return await nextSequenceNumber(db, 'currency_exchanges', 'exchange_number', 'EXC', propertyId);
 }
 
 /**
@@ -173,18 +173,18 @@ export function nextExchangeNumber(db: DatabaseSync, propertyId: number): string
  * currency that is shared (CNT-CB-FB); foreign cash = the single
  * CASH-kind container in the foreign currency.
  */
-export function resolveExchangeContainers(
-  db: DatabaseSync,
+export async function resolveExchangeContainers(
+  db: Db,
   propertyId: number,
   foreignCurrency: string
-): { baseContainer: ContainerRow; foreignContainer: ContainerRow; fdBoxId: number; fdBoxNameAr: string } {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<{ baseContainer: ContainerRow; foreignContainer: ContainerRow; fdBoxId: number; fdBoxNameAr: string }> {
+  const base = await getBaseCurrency(db, propertyId);
   const foreign = String(foreignCurrency || '').toUpperCase();
 
-  const baseContainer = db
+  const baseContainer = await db
     .prepare(
       `SELECT * FROM cash_containers
-       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = 1 AND is_active = 1
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_shared = true AND is_active = true
        ORDER BY id ASC LIMIT 1`
     )
     .get(propertyId, base) as ContainerRow | undefined;
@@ -192,10 +192,10 @@ export function resolveExchangeContainers(
     throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية مشتركة بالعملة الأساسية (${base})`, 404);
   }
 
-  const foreignContainer = db
+  const foreignContainer = await db
     .prepare(
       `SELECT * FROM cash_containers
-       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = 1
+       WHERE property_id = ? AND kind = 'CASH' AND UPPER(currency) = ? AND is_active = true
        ORDER BY id ASC LIMIT 1`
     )
     .get(propertyId, foreign) as ContainerRow | undefined;
@@ -203,11 +203,11 @@ export function resolveExchangeContainers(
     throw new AccountingError('CONTAINER_NOT_FOUND', `لا توجد حاوية نقدية بعملة ${foreign} — لا يمكن صرف هذه العملة`, 404);
   }
 
-  const fdBoxId = getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
+  const fdBoxId = await getBoxIdByDepartment(db, propertyId, 'FRONT_DESK');
   if (!fdBoxId) {
     throw new AccountingError('CASH_BOX_NOT_FOUND', 'لا توجد خزنة استقبال (FRONT_DESK) لتنفيذ الصرافة منها', 404);
   }
-  const fdBox = db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, propertyId) as
+  const fdBox = await db.prepare('SELECT name_ar FROM cash_boxes WHERE id = ? AND property_id = ?').get(fdBoxId, propertyId) as
     | { name_ar: string }
     | undefined;
 
@@ -229,14 +229,14 @@ export function exchangeSides(
  * Quote an exchange at the STORED foreign→base rate. Refuses (never
  * 1:1) when no rate is known.
  */
-export function computeExchangeQuote(
-  db: DatabaseSync,
+export async function computeExchangeQuote(
+  db: Db,
   propertyId: number,
   direction: ExchangeDirection,
   foreignCurrency: string,
   foreignAmount: number
-): { fxRate: number; fxSource: string; fxRateAt: string; baseAmount: number; baseCurrency: string } {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<{ fxRate: number; fxSource: string; fxRateAt: string; baseAmount: number; baseCurrency: string }> {
+  const base = await getBaseCurrency(db, propertyId);
   const foreign = String(foreignCurrency || '').toUpperCase();
   if (!['FOREIGN_TO_BASE', 'BASE_TO_FOREIGN'].includes(direction)) {
     throw new AccountingError('INVALID_DIRECTION', 'اتجاه الصرافة غير صحيح', 400);
@@ -245,7 +245,7 @@ export function computeExchangeQuote(
   if (!Number.isFinite(amt) || amt <= 0) {
     throw new AccountingError('AMOUNT_INVALID', 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر', 400);
   }
-  const stored = getStoredRate(db, propertyId, foreign, base);
+  const stored = await getStoredRate(db, propertyId, foreign, base);
   if (!stored) {
     throw new AccountingError(
       'FX_RATE_UNKNOWN',
@@ -269,15 +269,15 @@ export function computeExchangeQuote(
  * is known. This is the GL valuation of a container movement, NOT the
  * quoted amount the guest was promised.
  */
-function valueInBaseCurrency(
-  db: DatabaseSync,
+async function valueInBaseCurrency(
+  db: Db,
   propertyId: number,
   currency: string,
   amount: number
-): number {
-  const base = getBaseCurrency(db, propertyId);
+): Promise<number> {
+  const base = await getBaseCurrency(db, propertyId);
   if (String(currency).toUpperCase() === base.toUpperCase()) return roundMoney(amount);
-  const stored = getStoredRate(db, propertyId, currency, base);
+  const stored = await getStoredRate(db, propertyId, currency, base);
   if (!stored) {
     throw new AccountingError(
       'FX_RATE_UNKNOWN',
@@ -297,13 +297,13 @@ function valueInBaseCurrency(
  * amount) when the FD source portion cannot cover the frozen
  * from-amount. No auto-cover: the drawer is the drawer.
  */
-export function executeExchangeTransfer(
-  db: DatabaseSync,
+export async function executeExchangeTransfer(
+  db: Db,
   propertyId: number,
   exchange: CurrencyExchangeRow,
   approver: AuthUser
-): { journalEntryId: number; journalNumber: string } {
-  const { baseContainer, foreignContainer, fdBoxId, fdBoxNameAr } = resolveExchangeContainers(
+): Promise<{ journalEntryId: number; journalNumber: string }> {
+  const { baseContainer, foreignContainer, fdBoxId, fdBoxNameAr } = await resolveExchangeContainers(
     db,
     propertyId,
     exchange.foreign_currency
@@ -317,7 +317,7 @@ export function executeExchangeTransfer(
     exchange.direction === 'FOREIGN_TO_BASE' ? roundMoney(exchange.foreign_amount) : roundMoney(exchange.base_amount);
 
   // Strict FD-portion sufficiency, no auto-cover.
-  const sourcePortion = getPortionBalance(db, propertyId, from.id, fdBoxId);
+  const sourcePortion = await getPortionBalance(db, propertyId, from.id, fdBoxId);
   if (sourcePortion < fromAmount) {
     throw new AccountingError(
       'INSUFFICIENT_CASH',
@@ -332,13 +332,13 @@ export function executeExchangeTransfer(
   // movements are worth now, or the foreign container's GL account
   // drifts from its real balance by the spread. The spread itself is
   // a real FX gain/loss (4910/5910), never absorbed into a container.
-  const valueGivenBase = valueInBaseCurrency(db, propertyId, from.currency, fromAmount);
-  const valueReceivedBase = valueInBaseCurrency(db, propertyId, to.currency, toAmount);
+  const valueGivenBase = await valueInBaseCurrency(db, propertyId, from.currency, fromAmount);
+  const valueReceivedBase = await valueInBaseCurrency(db, propertyId, to.currency, toAmount);
   const fxGainLoss = roundMoney(valueReceivedBase - valueGivenBase);
 
   // from→to stored rate for the movement rows (falls back to the
   // frozen quote, inverted when the quote runs the other way).
-  const storedFx = getStoredRate(db, propertyId, from.currency, to.currency);
+  const storedFx = await getStoredRate(db, propertyId, from.currency, to.currency);
   const fxRate =
     storedFx?.rate ??
     (exchange.direction === 'FOREIGN_TO_BASE' ? 1 / exchange.fx_rate : exchange.fx_rate);
@@ -350,21 +350,21 @@ export function executeExchangeTransfer(
   ];
   if (fxGainLoss > 0) {
     jeLines.push({
-      accountId: getAccountIdByRole(db, propertyId, 'FX_GAIN'),
+      accountId: await getAccountIdByRole(db, propertyId, 'FX_GAIN'),
       debit: 0,
       credit: fxGainLoss,
       description: `أرباح فرق صرف — سعر التنفيذ ${exchange.fx_rate} مقابل السعر المخزّن`
     });
   } else if (fxGainLoss < 0) {
     jeLines.push({
-      accountId: getAccountIdByRole(db, propertyId, 'FX_LOSS'),
+      accountId: await getAccountIdByRole(db, propertyId, 'FX_LOSS'),
       debit: Math.abs(fxGainLoss),
       credit: 0,
       description: `خسائر فرق صرف — سعر التنفيذ ${exchange.fx_rate} مقابل السعر المخزّن`
     });
   }
 
-  const je = postJournalEntry(db, {
+  const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
     sourceModule: 'CURRENCY_EXCHANGE',
@@ -377,7 +377,7 @@ export function executeExchangeTransfer(
   });
 
   const outDescription = `صرافة ${exchange.exchange_number} — ${fromAmount} ${from.currency} = ${toAmount} ${to.currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — الضيف ${exchange.guest_name}`;
-  applyContainerDelta(db, propertyId, from, -fromAmount, {
+  await applyContainerDelta(db, propertyId, from, -fromAmount, {
     txType: 'TRANSFER_OUT',
     boxTxType: 'TRANSFER_OUT',
     description: outDescription,
@@ -391,7 +391,7 @@ export function executeExchangeTransfer(
     referenceId: String(exchange.id),
     userId: approver.id
   });
-  applyContainerDelta(db, propertyId, to, toAmount, {
+  await applyContainerDelta(db, propertyId, to, toAmount, {
     txType: 'TRANSFER_IN',
     boxTxType: 'TRANSFER_IN',
     description: `صرافة ${exchange.exchange_number} — ${fromAmount} ${from.currency} = ${toAmount} ${to.currency} بسعر ${exchange.fx_rate} (${exchange.fx_source}) — الضيف ${exchange.guest_name}`,
@@ -406,7 +406,7 @@ export function executeExchangeTransfer(
     userId: approver.id
   });
 
-  writeArabicAuditLog(db, {
+  await writeArabicAuditLog(db, {
     propertyId,
     userId: approver.id,
     username: approver.username,

@@ -1,9 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import { getFinancialStatements, getMonthlyPnL } from './accountingService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+
 
 /** Local money formatter — same shape as assistantService.fmtMoney (kept local to avoid a circular import). */
 function fmtMoney(n: number, currency: string): string {
@@ -18,7 +19,7 @@ function fmtMoney(n: number, currency: string): string {
  * with numbers matching the GL page exactly:
  * - Monthly P&L detail: revenue/expense by GL account
  *   (`getMonthlyPnL` — the monthly-pnl endpoint's own source).
- * - Cash flow in/out: `getFinancialStatements(...).cashFlow` — the
+ * - Cash flow in/out: `(await getFinancialStatements(...)).cashFlow` — the
  *   statements endpoint's own cash-flow summary (cash_box_transactions,
  *   transfers between boxes excluded, FX at the latest stored rate,
  *   never 1:1) — plus a per-box breakdown from the same table.
@@ -195,17 +196,17 @@ function emptyRich(
 }
 
 /** «إيرادات الشهر ده كام؟ ومصروفاته؟» / «كسبنا كام الشهر ده بالتفصيل؟» — monthly P&L by GL account. */
-export function getPnlDetailAnswer(
-  db: DatabaseSync,
+export async function getPnlDetailAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { month: string }
-): MoneyAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<MoneyAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const month = opts.month;
   const label = monthLabelAr(month);
   const sources = [`تقرير الربح/الخسارة الشهري • ${month}`];
-  const pnl = getMonthlyPnL(db, pid, 2);
+  const pnl = await getMonthlyPnL(db, pid, 2);
   const row = pnl.months.find((m) => m.month === month) || { month, revenue: 0, expense: 0, netIncome: 0 };
   const revenueRows: MoneyAccountRow[] = pnl.accounts
     .filter((a) => a.account_type === 'REVENUE')
@@ -251,36 +252,36 @@ export function getPnlDetailAnswer(
 }
 
 /** «الفلوس الداخلة والخارجة النهاردة/الشهر ده؟» — cash flow in/out, totals + per box. */
-export function getCashFlowAnswer(
-  db: DatabaseSync,
+export async function getCashFlowAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { start: string; end: string; periodLabel: string }
-): MoneyAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<MoneyAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const { start, end, periodLabel } = opts;
   const sources = [`قائمة التدفق النقدي • ${periodLabel}`];
   // Headline totals: the statements endpoint's own cash-flow summary —
   // the GL page shows these exact figures.
-  const st = getFinancialStatements(db, pid, start, end);
+  const st = await getFinancialStatements(db, pid, start, end);
   const cashIn = roundMoney(st.cashFlow.cashInflows);
   const cashOut = roundMoney(st.cashFlow.cashOutflows);
   const netCash = roundMoney(st.cashFlow.netCashFlow);
   const unconverted = new Set<string>(st.cashFlow.fxUnconvertedCurrencies || []);
   // Per-box breakdown from the same table (transfers between boxes
   // excluded, exactly like the statements query).
-  const boxRowsRaw = db
+  const boxRowsRaw = await db
     .prepare(
       `SELECT cb.id AS box_id, cb.name_ar AS box_name, COALESCE(cb.currency, ?) AS currency,
               COALESCE(SUM(CASE WHEN cbt.signed_amount > 0 AND cbt.tx_type != 'TRANSFER_IN' THEN cbt.signed_amount ELSE 0 END), 0) AS inflow,
               COALESCE(SUM(CASE WHEN cbt.signed_amount < 0 AND cbt.tx_type != 'TRANSFER_OUT' THEN ABS(cbt.signed_amount) ELSE 0 END), 0) AS outflow
        FROM cash_box_transactions cbt
        JOIN cash_boxes cb ON cb.id = cbt.cash_box_id
-       WHERE cbt.property_id = ? AND date(cbt.created_at) >= ? AND date(cbt.created_at) <= ?
+       WHERE cbt.property_id = ? AND cbt.created_at >= ? AND cbt.created_at < ?
        GROUP BY cb.id, cb.name_ar, COALESCE(cb.currency, ?)
        ORDER BY cb.name_ar ASC`
     )
-    .all(base, pid, start, end, base) as Array<{
+    .all(base, pid, start, addDaysISO(end, 1), base) as Array<{
     box_id: number;
     box_name: string;
     currency: string;
@@ -290,9 +291,9 @@ export function getCashFlowAnswer(
   const boxRows: MoneyBoxRow[] = [];
   // Local per-amount converter — same rule as sumInBaseCurrency
   // (amount × stored rate cur → base; no rate → excluded + named).
-  const toBaseAmount = (amount: number, cur: string): number => {
+  const toBaseAmount = async (amount: number, cur: string): Promise<number> => {
     if (!(amount > 0)) return 0;
-    const rate = storedRateOrNull(db, pid, cur, base);
+    const rate = await storedRateOrNull(db, pid, cur, base);
     if (rate === null || !(rate > 0)) {
       unconverted.add(cur);
       return 0;
@@ -304,8 +305,8 @@ export function getCashFlowAnswer(
     const rawIn = Number(r.inflow || 0);
     const rawOut = Number(r.outflow || 0);
     if (rawIn === 0 && rawOut === 0) continue;
-    const inflow = toBaseAmount(rawIn, cur);
-    const outflow = toBaseAmount(rawOut, cur);
+    const inflow = await toBaseAmount(rawIn, cur);
+    const outflow = await toBaseAmount(rawOut, cur);
     // A box whose whole movement could not convert (no stored rate)
     // contributes nothing to the converted totals — it is excluded
     // here exactly like the statements totals exclude it, and the
@@ -347,18 +348,18 @@ export function getCashFlowAnswer(
 }
 
 /** «أكبر مصروف الشهر ده إيه؟» — biggest GL expense account + biggest single POSTED expense line (payroll excluded). */
-export function getTopExpenseAnswer(
-  db: DatabaseSync,
+export async function getTopExpenseAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser,
   opts: { month: string }
-): MoneyAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<MoneyAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const month = opts.month;
   const label = monthLabelAr(month);
   const { start, end } = monthRange(month);
   const sources = [`تقرير الربح/الخسارة الشهري • ${month}`];
-  const pnl = getMonthlyPnL(db, pid, 2);
+  const pnl = await getMonthlyPnL(db, pid, 2);
   const row = pnl.months.find((m) => m.month === month) || { month, revenue: 0, expense: 0, netIncome: 0 };
   const ranked: MoneyAccountRow[] = pnl.accounts
     .filter((a) => a.account_type === 'EXPENSE' && a.code !== PAYROLL_ACCOUNT_CODE)
@@ -366,7 +367,7 @@ export function getTopExpenseAnswer(
     .filter((a) => a.amount > 0.005)
     .sort((a, b) => b.amount - a.amount);
   const topAccount = ranked.length > 0 ? ranked[0] : null;
-  const topLineRow = db
+  const topLineRow = await db
     .prepare(
       `SELECT je.entry_number, je.entry_date, je.description, jl.debit, coa.name_ar AS account_name
        FROM journal_lines jl
@@ -414,15 +415,15 @@ export function getTopExpenseAnswer(
 }
 
 /** «علينا كام للموردين؟» — 2101 by supplier party + 2110 channel commission payable. */
-export function getPayablesAnswer(
-  db: DatabaseSync,
+export async function getPayablesAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): MoneyAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<MoneyAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const sources = [`ذمم الموردين • ${formatDateAr(today)}`];
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT coa.code AS code, jl.party_type AS party_type, jl.party_id AS party_id,
               COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
@@ -434,13 +435,13 @@ export function getPayablesAnswer(
     )
     .all(pid) as Array<{ code: string; party_type: string | null; party_id: number | null; bal: number }>;
   const supplierNames = new Map<number, string>();
-  for (const s of db
+  for (const s of await db
     .prepare('SELECT id, name FROM suppliers WHERE property_id = ?')
     .all(pid) as Array<{ id: number; name: string }>) {
     supplierNames.set(Number(s.id), String(s.name));
   }
   const channelNames = new Map<number, string>();
-  for (const c of db
+  for (const c of await db
     .prepare('SELECT id, name_ar FROM channels WHERE property_id = ?')
     .all(pid) as Array<{ id: number; name_ar: string }>) {
     channelNames.set(Number(c.id), String(c.name_ar));
@@ -501,15 +502,15 @@ export function getPayablesAnswer(
 }
 
 /** «توزيعات الأرباح وصلت لفين؟» — latest distribution + status + 2305 partner payable. */
-export function getProfitDistributionAnswer(
-  db: DatabaseSync,
+export async function getProfitDistributionAnswer(
+  db: Db,
   pid: number,
   _user: AuthUser
-): MoneyAnswer {
-  const base = getBaseCurrency(db, pid);
+): Promise<MoneyAnswer> {
+  const base = await getBaseCurrency(db, pid);
   const today = formatDateISO();
   const sources = [`توزيع الأرباح • ${formatDateAr(today)}`];
-  const dist = db
+  const dist = await db
     .prepare(
       `SELECT pd.*, fp.period_name, je.entry_number AS journal_entry_number,
               u1.full_name AS created_by_name, u2.full_name AS approved_by_name
@@ -538,7 +539,7 @@ export function getProfitDistributionAnswer(
       }
     | undefined;
   // Partner payable (2305) from the trial balance — the overview's own source.
-  const tb = db
+  const tb = await db
     .prepare(
       `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
        FROM journal_lines jl
@@ -558,7 +559,7 @@ export function getProfitDistributionAnswer(
     }
     return { answer: lines.join('\n'), sources, rich };
   }
-  const distLines = db
+  const distLines = await db
     .prepare(
       `SELECT pdl.share_percent, pdl.amount, p.name_ar AS partner_name
        FROM profit_distribution_lines pdl JOIN partners p ON p.id = pdl.partner_id

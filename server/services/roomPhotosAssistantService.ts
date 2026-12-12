@@ -74,7 +74,7 @@
  *   with no figures and no photos.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 
@@ -179,12 +179,12 @@ export interface RoomPhotoCard {
  * (rooms + room_types + floors, effective rate). Null when the room
  * does not exist for this property (or is inactive).
  */
-export function getRoomPhotoCard(
-  db: DatabaseSync,
+export async function getRoomPhotoCard(
+  db: Db,
   propertyId: number,
   roomNumber: string
-): RoomPhotoCard | null {
-  const row = db
+): Promise<RoomPhotoCard | null> {
+  const row = await db
     .prepare(
       `SELECT r.id, r.room_number, r.status, r.images_json,
               rt.name_ar AS type_name,
@@ -194,7 +194,7 @@ export function getRoomPhotoCard(
        FROM rooms r
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN floors f ON f.id = r.floor_id
-       WHERE r.property_id = ? AND r.room_number = ? AND r.is_active = 1`
+       WHERE r.property_id = ? AND r.room_number = ? AND r.is_active`
     )
     .get(propertyId, roomNumber) as
     | {
@@ -311,13 +311,13 @@ export interface RoomPhotosAnswer {
   rich: RoomPhotosRich | null;
 }
 
-export function getRoomPhotosAnswer(
-  db: DatabaseSync,
+export async function getRoomPhotosAnswer(
+  db: Db,
   propertyId: number,
   roomNumber?: string
-): RoomPhotosAnswer {
+): Promise<RoomPhotosAnswer> {
   const sources = ['صور الغرف'];
-  const base = getBaseCurrency(db, propertyId);
+  const base = await getBaseCurrency(db, propertyId);
   if (!roomNumber) {
     return {
       answer: 'أنهي غرفة؟ قولي رقمها — مثلًا «وريني صور غرفة 102».',
@@ -325,7 +325,7 @@ export function getRoomPhotosAnswer(
       rich: null
     };
   }
-  const card = getRoomPhotoCard(db, propertyId, roomNumber);
+  const card = await getRoomPhotoCard(db, propertyId, roomNumber);
   if (!card) {
     return {
       answer: `لم أجد غرفة برقم ${roomNumber}.`,

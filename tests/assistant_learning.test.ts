@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../server/index.ts';
 import { closeDatabase, getDb } from '../server/db/connection.ts';
+import { getDb as getAsyncDb } from '../server/db/database.ts';
 import { detectIntent } from '../server/services/assistantService.ts';
 import { todayInPropertyTimezone } from '../server/services/collectionService.ts';
 import { formatDateISO } from '../server/utils/crypto.ts';
@@ -297,7 +298,7 @@ test('scenario C: interpretation changes routing only after it is taught', async
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const today = todayInPropertyTimezone(ids.db, ids.pid);
+    const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
     plantBuffet(ids, today, 450);
 
     const before = await ask(api, token, 'الإيراد كام؟');
@@ -330,7 +331,7 @@ test('scenario D: money dispute never changes the live figure, only notes it', a
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'admin');
     const ids = seedIds();
-    const today = todayInPropertyTimezone(ids.db, ids.pid);
+    const today = await todayInPropertyTimezone(getAsyncDb(), ids.pid);
     plantJournal(ids, today, 10000);
 
     const before = await ask(api, token, 'إيرادات الشهر ده كام؟');

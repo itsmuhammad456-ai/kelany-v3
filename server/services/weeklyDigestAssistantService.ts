@@ -8,8 +8,8 @@
  *   totals — incomeStatement.totalRevenue / totalExpense / netIncome),
  *   POSTED/REVERSED journals only, entry_date in the week. The same
  *   totals getReportsData puts in `financial`.
- * - Occupancy: the same overlap SQL as reportsService.getReportsData
- *   (OVERLAP_NIGHTS, statuses CONFIRMED/CHECKED_IN/CHECKED_OUT,
+ * - Occupancy: the same overlap rule as reportsService.getReportsData
+ *   (overlap nights in JS, statuses CONFIRMED/CHECKED_IN/CHECKED_OUT,
  *   roomNights / (totalRooms x 7 days)).
  * - Collections: APPROVED + INBOUND payments in the week, converted
  *   to the base currency with sumInBaseCurrency (latest stored rate
@@ -100,7 +100,7 @@
  *   «فاضية».
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getFinancialStatements } from './accountingService.ts';
 import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
@@ -366,8 +366,8 @@ export function weekStartISO(dateISO: string): string {
 }
 
 /** First day (Saturday) of the current week, from the property date. */
-export function currentWeekStart(db: DatabaseSync, propertyId: number): string {
-  return weekStartISO(todayInPropertyTimezone(db, propertyId));
+export async function currentWeekStart(db: Db, propertyId: number): Promise<string> {
+  return weekStartISO(await todayInPropertyTimezone(db, propertyId));
 }
 
 const METRIC_LABEL_AR: Record<Exclude<WeekMetric, 'all'>, string> = {
@@ -476,8 +476,26 @@ export function detectWeeklyDigestIntent(rawQuestion: string): WeeklyDigestDetec
 
 // ---------------------------------------------------------------- figures
 
-/** The overlap SQL from reportsService.getReportsData, verbatim. */
-const OVERLAP_NIGHTS = `CAST(julianday(MIN(s.check_out_date, date(?, '+1 day'))) - julianday(MAX(s.check_in_date, ?)) AS INTEGER)`;
+/** Whole days from `from` to `to` (YYYY-MM-DD), negative if to < from. */
+function daysBetweenISO(from: string, to: string): number {
+  return Math.round(
+    (new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000
+  );
+}
+
+/**
+ * Nights of a stay overlapping [start, end] (inclusive) — the
+ * reportsService overlap rule, computed in JS (the old date SQL was
+ * SQLite-only): days between max(check_in, start) and
+ * min(check_out, end + 1 day) — identical to the old SQLite
+ * overlap expression it replaces.
+ */
+function overlapNights(checkIn: string, checkOut: string, start: string, end: string): number {
+  const from = checkIn > start ? checkIn : start;
+  const endPlus1 = addDaysISO(end, 1);
+  const to = checkOut < endPlus1 ? checkOut : endPlus1;
+  return daysBetweenISO(from, to);
+}
 
 /**
  * One week's figures, from the same sources as Reports/GL.
@@ -487,55 +505,58 @@ const OVERLAP_NIGHTS = `CAST(julianday(MIN(s.check_out_date, date(?, '+1 day')))
  * SQL. Laundry: laundry_orders by received_date (money settles at
  * creation). Tours: tour_bookings by tour_date.
  */
-export function getWeekFigures(db: DatabaseSync, propertyId: number, weekStart: string): WeekFigures {
+export async function getWeekFigures(db: Db, propertyId: number, weekStart: string): Promise<WeekFigures> {
   const start = weekStart;
   const end = addDaysISO(weekStart, 6);
   const days = 7;
-  const statements = getFinancialStatements(db, propertyId, start, end);
+  const statements = await getFinancialStatements(db, propertyId, start, end);
   const revenue = roundMoney(statements.incomeStatement.totalRevenue);
   const expense = roundMoney(statements.incomeStatement.totalExpense);
   const netIncome = roundMoney(statements.incomeStatement.netIncome);
 
   const totalRooms = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = 1').get(propertyId) as { cnt: number }
+    await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true').get(propertyId) as { cnt: number }
   ).cnt || 0;
-  const stayRows = db
+  const stayRows = await db
     .prepare(
-      `SELECT ${OVERLAP_NIGHTS} AS nights
+      `SELECT s.check_in_date, s.check_out_date
        FROM stays s
        WHERE s.property_id = ? AND s.status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
          AND s.check_in_date <= ? AND s.check_out_date >= ?`
     )
-    .all(end, start, propertyId, end, start) as { nights: number }[];
-  const roomNights = stayRows.reduce((s, x) => s + Math.max(0, Number(x.nights || 0)), 0);
+    .all(propertyId, end, start) as { check_in_date: string; check_out_date: string }[];
+  const roomNights = stayRows.reduce(
+    (sum, x) => sum + Math.max(0, overlapNights(String(x.check_in_date).slice(0, 10), String(x.check_out_date).slice(0, 10), start, end)),
+    0
+  );
   const occupancyPct =
     totalRooms > 0 && days > 0 ? roundMoney((roomNights / (totalRooms * days)) * 100) : 0;
 
-  const payRows = db
+  const payRows = await db
     .prepare(
       `SELECT currency, SUM(amount) AS total FROM payments
        WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND'
-         AND date(created_at) >= ? AND date(created_at) <= ?
+         AND created_at >= ? AND created_at < ?
        GROUP BY currency`
     )
-    .all(propertyId, start, end) as { currency: string; total: number }[];
-  const converted = sumInBaseCurrency(
+    .all(propertyId, start, addDaysISO(end, 1)) as { currency: string; total: number }[];
+  const converted = await sumInBaseCurrency(
     db,
     propertyId,
     payRows.map((r) => ({ currency: r.currency, amount: Number(r.total) }))
   );
   const collections = roundMoney(converted.total);
 
-  const buffet = db
+  const buffet = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS total FROM pos_orders
        WHERE property_id = ? AND payment_status != 'VOIDED'
-         AND date(created_at) >= ? AND date(created_at) <= ?`
+         AND created_at >= ? AND created_at < ?`
     )
-    .get(propertyId, start, end) as { total: number };
+    .get(propertyId, start, addDaysISO(end, 1)) as { total: number };
   const buffetSales = roundMoney(Number(buffet?.total ?? 0));
 
-  const laundry = db
+  const laundry = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS total FROM laundry_orders
        WHERE property_id = ? AND status != 'CANCELLED'
@@ -544,7 +565,7 @@ export function getWeekFigures(db: DatabaseSync, propertyId: number, weekStart: 
     .get(propertyId, start, end) as { total: number };
   const laundrySales = roundMoney(Number(laundry?.total ?? 0));
 
-  const tours = db
+  const tours = await db
     .prepare(
       `SELECT COALESCE(SUM(total_amount), 0) AS total FROM tour_bookings
        WHERE property_id = ? AND status != 'CANCELLED'
@@ -581,23 +602,28 @@ export function getWeekFigures(db: DatabaseSync, propertyId: number, weekStart: 
 
 // ---------------------------------------------------------------- notables
 
-interface BiggestBookingRow {
+interface BiggestBookingStayRow {
+  booking_id: number;
   booking_number: string;
   guest_name: string;
-  rooms: string | null;
-  nights: number;
-  total: number;
+  room_number: string;
+  check_in_date: string;
+  check_out_date: string;
+  total_room_amount: number | null;
 }
 
-/** Biggest booking of the week, by room total (see header). */
-function biggestBooking(db: DatabaseSync, propertyId: number, weekStart: string, weekEnd: string): WeeklyDigestBiggestBooking | null {
-  const row = db
+/**
+ * Biggest booking of the week, by room total (see header). Grouped
+ * in JS — the old grouping/date SQL was SQLite-only; nights are
+ * SUM(check_out - check_in) in whole days, exactly as before.
+ */
+async function biggestBooking(db: Db, propertyId: number, weekStart: string, weekEnd: string): Promise<WeeklyDigestBiggestBooking | null> {
+  const rows = await db
     .prepare(
-      `SELECT b.booking_number AS booking_number,
+      `SELECT b.id AS booking_id, b.booking_number AS booking_number,
               COALESCE(g.full_name_ar, g.full_name, '') AS guest_name,
-              GROUP_CONCAT(r.room_number, '، ') AS rooms,
-              CAST(SUM(julianday(s.check_out_date) - julianday(s.check_in_date)) AS INTEGER) AS nights,
-              COALESCE(SUM(s.total_room_amount), 0) AS total
+              r.room_number AS room_number,
+              s.check_in_date, s.check_out_date, s.total_room_amount
        FROM stays s
        JOIN bookings b ON b.id = s.booking_id
        JOIN rooms r ON r.id = s.room_id
@@ -605,17 +631,30 @@ function biggestBooking(db: DatabaseSync, propertyId: number, weekStart: string,
        WHERE s.property_id = ? AND s.status IN ('CONFIRMED','CHECKED_IN','CHECKED_OUT')
          AND b.status NOT IN ('CANCELLED','NO_SHOW')
          AND s.check_in_date >= ? AND s.check_in_date <= ?
-       GROUP BY b.id
-       ORDER BY total DESC LIMIT 1`
+       ORDER BY b.id ASC, s.id ASC`
     )
-    .get(propertyId, weekStart, weekEnd) as BiggestBookingRow | undefined;
-  if (!row || !(Number(row.total) > 0)) return null;
+    .all(propertyId, weekStart, weekEnd) as BiggestBookingStayRow[];
+  const byBooking = new Map<number, { bookingNumber: string; guestName: string; roomNumbers: string[]; nights: number; total: number }>();
+  for (const r of rows) {
+    const cur =
+      byBooking.get(r.booking_id) ||
+      { bookingNumber: String(r.booking_number || ''), guestName: String(r.guest_name || ''), roomNumbers: [], nights: 0, total: 0 };
+    if (r.room_number) cur.roomNumbers.push(String(r.room_number));
+    cur.nights += daysBetweenISO(String(r.check_in_date).slice(0, 10), String(r.check_out_date).slice(0, 10));
+    cur.total += Number(r.total_room_amount || 0);
+    byBooking.set(r.booking_id, cur);
+  }
+  let best: { bookingNumber: string; guestName: string; roomNumbers: string[]; nights: number; total: number } | null = null;
+  for (const cur of byBooking.values()) {
+    if (!best || cur.total > best.total) best = cur;
+  }
+  if (!best || !(best.total > 0)) return null;
   return {
-    bookingNumber: String(row.booking_number || ''),
-    guestName: String(row.guest_name || ''),
-    roomNumbers: String(row.rooms || '').split('، ').filter(Boolean),
-    nights: Math.max(0, Number(row.nights || 0)),
-    total: roundMoney(Number(row.total || 0)),
+    bookingNumber: best.bookingNumber,
+    guestName: best.guestName,
+    roomNumbers: best.roomNumbers,
+    nights: Math.max(0, best.nights),
+    total: roundMoney(best.total),
     currency: ''
   };
 }
@@ -627,13 +666,13 @@ interface ExpenseAccountRow {
 }
 
 /** Biggest expense account + biggest single POSTED line, week range, no 5301. */
-function biggestExpense(
-  db: DatabaseSync,
+async function biggestExpense(
+  db: Db,
   propertyId: number,
   weekStart: string,
   weekEnd: string
-): WeeklyDigestBiggestExpense | null {
-  const accountRow = db
+): Promise<WeeklyDigestBiggestExpense | null> {
+  const accountRow = await db
     .prepare(
       `SELECT coa.code AS code, coa.name_ar AS name_ar,
               COALESCE(SUM(jl.debit - jl.credit), 0) AS amount
@@ -642,12 +681,12 @@ function biggestExpense(
        JOIN chart_of_accounts coa ON coa.id = jl.account_id
        WHERE je.property_id = ? AND je.status = 'POSTED' AND coa.account_type = 'EXPENSE' AND coa.code != ?
          AND je.entry_date >= ? AND je.entry_date <= ?
-       GROUP BY coa.id
-       HAVING amount > 0.005
+       GROUP BY coa.id, coa.code, coa.name_ar
+       HAVING COALESCE(SUM(jl.debit - jl.credit), 0) > 0.005
        ORDER BY amount DESC LIMIT 1`
     )
     .get(propertyId, PAYROLL_ACCOUNT_CODE, weekStart, weekEnd) as ExpenseAccountRow | undefined;
-  const lineRow = db
+  const lineRow = await db
     .prepare(
       `SELECT je.entry_number, je.entry_date, je.description, jl.debit, coa.name_ar AS account_name
        FROM journal_lines jl
@@ -679,8 +718,8 @@ function biggestExpense(
 }
 
 /** VIP arrivals in the week (pre-arrival service's own rule). */
-function vipArrivals(db: DatabaseSync, propertyId: number, weekStart: string, weekEnd: string): WeeklyDigestVipArrival[] {
-  const rows = db
+async function vipArrivals(db: Db, propertyId: number, weekStart: string, weekEnd: string): Promise<WeeklyDigestVipArrival[]> {
+  const rows = await db
     .prepare(
       `SELECT COALESCE(g.full_name_ar, g.full_name, '') AS guest_name, g.vip_level,
               r.room_number, s.check_in_date, b.booking_number
@@ -711,12 +750,12 @@ function vipArrivals(db: DatabaseSync, propertyId: number, weekStart: string, we
   }));
 }
 
-function alertsForDigest(db: DatabaseSync, user: AuthUser): {
+async function alertsForDigest(db: Db, user: AuthUser): Promise<{
   alerts: WeeklyDigestAlert[];
   total: number;
   highCount: number;
-} {
-  const rich = getAlertsAnswer(db, user);
+}> {
+  const rich = await getAlertsAnswer(db, user);
   if (!rich) return { alerts: [], total: 0, highCount: 0 };
   const items: WeeklyDigestAlert[] = rich.items.map((it: AlertItem) => ({
     rule: String(it.rule),
@@ -869,14 +908,14 @@ function buildRich(
   };
 }
 
-export function getWeekDigestAnswer(
-  db: DatabaseSync,
+export async function getWeekDigestAnswer(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   opts: { weekStart: string; metric: WeekMetric }
-): WeeklyDigestAnswer {
-  const week = getWeekFigures(db, propertyId, opts.weekStart);
-  const base = getBaseCurrency(db, propertyId);
+): Promise<WeeklyDigestAnswer> {
+  const week = await getWeekFigures(db, propertyId, opts.weekStart);
+  const base = await getBaseCurrency(db, propertyId);
   const metric = opts.metric || 'all';
   const notes: string[] = [];
   if (week.unconvertedCurrencies.length > 0) {
@@ -885,13 +924,13 @@ export function getWeekDigestAnswer(
     );
   }
 
-  const overdue = computeCollections(db, propertyId).monitor;
+  const overdue = (await computeCollections(db, propertyId)).monitor;
   const overdueTotal = roundMoney(overdue.overdueTotal || 0);
   const overdueCount = Number(overdue.overdueCount || 0);
-  const bb = week.hasData ? biggestBooking(db, propertyId, week.weekStart, week.weekEnd) : null;
-  const be = week.hasData ? biggestExpense(db, propertyId, week.weekStart, week.weekEnd) : null;
-  const vip = week.hasData ? vipArrivals(db, propertyId, week.weekStart, week.weekEnd) : null;
-  const al = alertsForDigest(db, user);
+  const bb = week.hasData ? await biggestBooking(db, propertyId, week.weekStart, week.weekEnd) : null;
+  const be = week.hasData ? await biggestExpense(db, propertyId, week.weekStart, week.weekEnd) : null;
+  const vip = week.hasData ? await vipArrivals(db, propertyId, week.weekStart, week.weekEnd) : null;
+  const al = await alertsForDigest(db, user);
   const rich = buildRich(
     'digest',
     base,
@@ -988,8 +1027,8 @@ function deltaLine(d: WeekDelta, cur: WeekFigures, prev: WeekFigures, base: stri
   return `${d.labelAr}: الأسبوع ده ${fmtMoney(d.cur, base)}، الأسبوع اللي فات ${fmtMoney(d.prev, base)} — الفرق ${fmtSigned(d.delta, base)} ${pctPart}.`;
 }
 
-export function getWeekCompareAnswer(
-  db: DatabaseSync,
+export async function getWeekCompareAnswer(
+  db: Db,
   propertyId: number,
   user: AuthUser,
   metric: WeekMetric = 'all',
@@ -997,12 +1036,12 @@ export function getWeekCompareAnswer(
       containing the property date — the handler passes the same value
       the digest uses, so the two can never disagree. */
   weekStart?: string
-): WeeklyDigestAnswer {
-  const curStart = weekStart || currentWeekStart(db, propertyId);
+): Promise<WeeklyDigestAnswer> {
+  const curStart = weekStart || (await currentWeekStart(db, propertyId));
   const prevStart = addDaysISO(curStart, -7);
-  const cur = getWeekFigures(db, propertyId, curStart);
-  const prev = getWeekFigures(db, propertyId, prevStart);
-  const base = getBaseCurrency(db, propertyId);
+  const cur = await getWeekFigures(db, propertyId, curStart);
+  const prev = await getWeekFigures(db, propertyId, prevStart);
+  const base = await getBaseCurrency(db, propertyId);
   const deltas = buildDeltas(cur, prev, metric);
   const notes: string[] = [];
   const unconverted = [...new Set([...cur.unconvertedCurrencies, ...prev.unconvertedCurrencies])].sort();
@@ -1017,13 +1056,13 @@ export function getWeekCompareAnswer(
     );
   }
 
-  const overdue = computeCollections(db, propertyId).monitor;
+  const overdue = (await computeCollections(db, propertyId)).monitor;
   const overdueTotal = roundMoney(overdue.overdueTotal || 0);
   const overdueCount = Number(overdue.overdueCount || 0);
-  const bb = cur.hasData ? biggestBooking(db, propertyId, cur.weekStart, cur.weekEnd) : null;
-  const be = cur.hasData ? biggestExpense(db, propertyId, cur.weekStart, cur.weekEnd) : null;
-  const vip = cur.hasData ? vipArrivals(db, propertyId, cur.weekStart, cur.weekEnd) : null;
-  const al = alertsForDigest(db, user);
+  const bb = cur.hasData ? await biggestBooking(db, propertyId, cur.weekStart, cur.weekEnd) : null;
+  const be = cur.hasData ? await biggestExpense(db, propertyId, cur.weekStart, cur.weekEnd) : null;
+  const vip = cur.hasData ? await vipArrivals(db, propertyId, cur.weekStart, cur.weekEnd) : null;
+  const al = await alertsForDigest(db, user);
   const rich = buildRich(
     'compare',
     base,
