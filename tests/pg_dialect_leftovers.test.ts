@@ -22,6 +22,14 @@ import { closeDatabase, getDb } from '../server/db/connection.ts';
  * GROUP BY — plus the sweep fixes (json_extract -> ->>, CAST(entity_id
  * AS INTEGER), RETURNING id on no-id tables, strict GROUP BY/HAVING).
  * Tests 3-7 prove the replacements match the old SQLite semantics.
+ *
+ * Round 4 (live phone scan on the cloud DB): integer writes into
+ * boolean columns — ocr_documents.requires_human_review literal 1
+ * crashed the scan modal on Postgres. Sweep fixed every reachable
+ * site (expense duplicate_warning/active, payments FX flags, COA
+ * is_postable, cash box/container is_shared/is_active/is_mirror
+ * literals + 0/1 fallbacks). Test 8 proves the fixed writes store
+ * the same 0/1 as the old integer writes.
  */
 
 let bootN = 0;
@@ -450,6 +458,156 @@ test('7. no-id table INSERTs carry explicit RETURNING (pg adapter would append R
       const r = await api(path, { token: admin });
       assert.equal(r.status, 200, `${path}: ${JSON.stringify(r.json).slice(0, 200)}`);
     }
+  } finally {
+    await close();
+  }
+});
+
+test('8. boolean-column writes bind JS booleans / true-false literals, storing the same 0/1 as the old integer writes', async () => {
+  const { baseUrl, close } = await bootFresh();
+  try {
+    const api = makeApi(baseUrl);
+    const admin = await loginAs(api, 'admin');
+    const reception = await loginAs(api, 'reception');
+    const db = getDb();
+    const prop = db.prepare('SELECT id, currency FROM properties ORDER BY id LIMIT 1').get() as { id: number; currency: string };
+    const category = db
+      .prepare('SELECT id, section FROM expense_categories WHERE property_id = ? ORDER BY id LIMIT 1')
+      .get(prop.id) as { id: number; section: string };
+    const container = db
+      .prepare('SELECT id FROM cash_containers WHERE property_id = ? AND currency = ? ORDER BY id LIMIT 1')
+      .get(prop.id, prop.currency) as { id: number };
+    const box = db
+      .prepare('SELECT id, is_shared, is_active FROM cash_boxes WHERE property_id = ? ORDER BY id LIMIT 1')
+      .get(prop.id) as { id: number; is_shared: number; is_active: number };
+
+    // OCR document insert (the live phone-scan crash): the fixed
+    // statement's `true` literal stores exactly what the old integer
+    // literal 1 stored; Postgres rejects the integer form outright.
+    const adminRow = db.prepare("SELECT id FROM users WHERE username = 'admin'").get() as { id: number };
+    const ocrIns = db
+      .prepare(
+        `INSERT INTO ocr_documents (
+          property_id, booking_id, document_type, image_path, raw_text, extracted_json,
+          confidence_json, overall_confidence, status, requires_human_review, scanned_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', true, ?)`
+      )
+      .run(prop.id, null, 'NATIONAL_ID_FRONT', 'dialect-test.jpg', '', '{}', '{}', 0.5, adminRow.id);
+    const ocrRow = db
+      .prepare('SELECT requires_human_review, typeof(requires_human_review) AS ty FROM ocr_documents WHERE id = ?')
+      .get(Number(ocrIns.lastInsertRowid)) as { requires_human_review: number; ty: string };
+    assert.equal(ocrRow.requires_human_review, 1);
+    assert.equal(ocrRow.ty, 'integer');
+
+    // Expense duplicate_warning binding: first expense 0, identical
+    // second expense 1 (receptionist path = pending, no posting).
+    const expenseBody = {
+      section: category.section,
+      categoryId: category.id,
+      amount: 37,
+      containerId: container.id,
+      payee: 'Dialect Test Payee',
+      date: '2026-01-15',
+      noReceiptReason: 'dialect test, no receipt available'
+    };
+    const e1 = await api('/api/expenses', { method: 'POST', token: reception, body: expenseBody });
+    assert.equal(e1.status, 201, JSON.stringify(e1.json).slice(0, 300));
+    const e2 = await api('/api/expenses', { method: 'POST', token: reception, body: expenseBody });
+    assert.equal(e2.status, 201, JSON.stringify(e2.json).slice(0, 300));
+    const dupRows = db
+      .prepare('SELECT duplicate_warning FROM expenses WHERE property_id = ? AND amount = 37 ORDER BY id')
+      .all(prop.id) as Array<{ duplicate_warning: number }>;
+    assert.deepEqual(dupRows.map((r) => r.duplicate_warning), [0, 1]);
+
+    // Expense template: create (true literal) -> active 1; update
+    // without `active` (Boolean fallback) keeps 1; explicit false -> 0.
+    const tpl = await api('/api/expenses/templates', {
+      method: 'POST',
+      token: admin,
+      body: { nameAr: 'قالب اختبار', categoryId: category.id, amount: 100, dayOfMonth: 5, containerId: container.id }
+    });
+    assert.equal(tpl.status, 201, JSON.stringify(tpl.json).slice(0, 300));
+    assert.equal(tpl.json.template.active, 1);
+    const tplId = Number(tpl.json.template.id);
+    const tplPut = await api(`/api/expenses/templates/${tplId}`, {
+      method: 'PUT',
+      token: admin,
+      body: { nameAr: 'قالب اختبار 2', categoryId: category.id, amount: 120, dayOfMonth: 6, containerId: container.id }
+    });
+    assert.equal(tplPut.status, 200, JSON.stringify(tplPut.json).slice(0, 300));
+    assert.equal(tplPut.json.template.active, 1, 'omitted active keeps stored value');
+    const tplOff = await api(`/api/expenses/templates/${tplId}`, {
+      method: 'PUT',
+      token: admin,
+      body: { nameAr: 'قالب اختبار 2', categoryId: category.id, amount: 120, dayOfMonth: 6, containerId: container.id, active: false }
+    });
+    assert.equal(tplOff.status, 200);
+    assert.equal(tplOff.json.template.active, 0);
+
+    // Cash container create (is_mirror false literal + GL account
+    // auto-create is_postable true literal), then PATCH without
+    // isActive (Boolean fallback preserves stored 1).
+    const cont = await api('/api/cash/containers', {
+      method: 'POST',
+      token: admin,
+      body: { code: 'CNT-DIALECT', nameAr: 'حاوية اختبار', kind: 'CASH', currency: prop.currency, boxIds: [box.id] }
+    });
+    assert.equal(cont.status, 201, JSON.stringify(cont.json).slice(0, 300));
+    const contRow = db
+      .prepare('SELECT id, is_mirror, is_active, account_id FROM cash_containers WHERE code = ?')
+      .get('CNT-DIALECT') as { id: number; is_mirror: number; is_active: number; account_id: number };
+    assert.equal(contRow.is_mirror, 0);
+    assert.equal(contRow.is_active, 1);
+    const glAcc = db
+      .prepare('SELECT is_postable FROM chart_of_accounts WHERE id = ?')
+      .get(contRow.account_id) as { is_postable: number };
+    assert.equal(glAcc.is_postable, 1, 'auto-created GL account is postable');
+    const contPatch = await api(`/api/cash/containers/${contRow.id}`, {
+      method: 'PATCH',
+      token: admin,
+      body: { nameAr: 'حاوية اختبار معدلة' }
+    });
+    assert.equal(contPatch.status, 200, JSON.stringify(contPatch.json).slice(0, 300));
+    const contAfter = db
+      .prepare('SELECT is_active FROM cash_containers WHERE id = ?')
+      .get(contRow.id) as { is_active: number };
+    assert.equal(contAfter.is_active, 1, 'omitted isActive keeps stored value');
+
+    // Cash box PATCH without isShared/isActive (Boolean fallbacks).
+    const boxPatch = await api(`/api/cash/boxes/${box.id}`, {
+      method: 'PATCH',
+      token: admin,
+      body: {}
+    });
+    assert.equal(boxPatch.status, 200, JSON.stringify(boxPatch.json).slice(0, 300));
+    const boxAfter = db
+      .prepare('SELECT is_shared, is_active FROM cash_boxes WHERE id = ?')
+      .get(box.id) as { is_shared: number; is_active: number };
+    assert.equal(boxAfter.is_shared, box.is_shared);
+    assert.equal(boxAfter.is_active, box.is_active);
+
+    // COA update without isPostable (Boolean fallback preserves 1).
+    const coa = db
+      .prepare('SELECT id, is_postable FROM chart_of_accounts WHERE property_id = ? AND is_postable = true ORDER BY id LIMIT 1')
+      .get(prop.id) as { id: number; is_postable: number };
+    const coaPut = await api(`/api/accounting/coa/${coa.id}`, {
+      method: 'PUT',
+      token: admin,
+      body: {}
+    });
+    assert.equal(coaPut.status, 200, JSON.stringify(coaPut.json).slice(0, 300));
+    const coaAfter = db
+      .prepare('SELECT is_postable FROM chart_of_accounts WHERE id = ?')
+      .get(coa.id) as { is_postable: number };
+    assert.equal(coaAfter.is_postable, coa.is_postable);
+
+    // Payment FX flags are real booleans now (bound into payments
+    // exchange_rate_stale / manual_rate_override boolean columns).
+    const { resolvePaymentFx } = await import('../server/routes/financeRoutes.ts');
+    const { getDb: getAsyncDb } = await import('../server/db/database.ts');
+    const fx = await resolvePaymentFx(getAsyncDb(), prop.id, { permissions: [] }, { currency: prop.currency, amount: 100 });
+    assert.equal(fx.exchangeRateStale, false);
+    assert.equal(fx.manualRateOverride, false);
   } finally {
     await close();
   }

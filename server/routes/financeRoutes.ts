@@ -90,8 +90,8 @@ export type ResolvedFx = {
   exchangeRate: number;
   exchangeRateSource: string;
   exchangeRateAt: string;
-  exchangeRateStale: number;
-  manualRateOverride: number;
+  exchangeRateStale: boolean;
+  manualRateOverride: boolean;
   accountingAmount: number;
   /** Same payment expressed in the booking's currency (frozen at payment time). */
   bookingAmount: number;
@@ -160,8 +160,8 @@ export async function resolvePaymentFx(
       exchangeRate: 1,
       exchangeRateSource: '—',
       exchangeRateAt: '',
-      exchangeRateStale: 0,
-      manualRateOverride: 0,
+      exchangeRateStale: false,
+      manualRateOverride: false,
       accountingAmount: originalAmount,
       bookingAmount: await toBookingAmount(originalAmount),
       bookingCurrency
@@ -212,8 +212,8 @@ export async function resolvePaymentFx(
       exchangeRate: rate,
       exchangeRateSource: 'MANUAL',
       exchangeRateAt: new Date().toISOString(),
-      exchangeRateStale: 0,
-      manualRateOverride: 1,
+      exchangeRateStale: false,
+      manualRateOverride: true,
       accountingAmount,
       bookingAmount: await toBookingAmount(accountingAmount),
       bookingCurrency
@@ -247,8 +247,8 @@ export async function resolvePaymentFx(
     exchangeRate: fx.rate,
     exchangeRateSource: fx.source,
     exchangeRateAt: fx.fetchedAt || '',
-    exchangeRateStale: fx.stale ? 1 : 0,
-    manualRateOverride: 0,
+    exchangeRateStale: fx.stale ? true : false,
+    manualRateOverride: false,
     accountingAmount,
     bookingAmount: await toBookingAmount(accountingAmount),
     bookingCurrency
@@ -1426,7 +1426,7 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
       String(nameAr || '').trim() || acc.name_ar,
       String(nameEn || '').trim() || acc.name_en,
       accountType || acc.account_type,
-      isPostable === undefined ? acc.is_postable : isPostable ? true : false,
+      isPostable === undefined ? Boolean(acc.is_postable) : isPostable ? true : false,
       parent,
       isActive === undefined ? true : isActive ? true : false,
       id,
@@ -2194,7 +2194,7 @@ async function resolveCashBoxGlAccount(db: Db, propertyId: number, body: Record<
   const code = await nextCashGlCode(db, propertyId);
   const header = await db.prepare("SELECT id FROM chart_of_accounts WHERE property_id = ? AND code = '1000'").get(propertyId) as { id: number } | undefined;
   const res = await db.prepare(
-    'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable, system_role) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+    'INSERT INTO chart_of_accounts (property_id, code, name_ar, name_en, account_type, parent_id, is_postable, system_role) VALUES (?, ?, ?, ?, ?, ?, true, ?)'
   ).run(propertyId, code, boxNameAr, boxNameEn, 'ASSET', header?.id ?? null, '');
   return Number(res.lastInsertRowid);
 }
@@ -2420,13 +2420,13 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
     if (finalParentId && !department && !(departments && departments.length > 0)) {
       throw new AccountingError('DEPARTMENT_REQUIRED', 'الخزينة الفرعية تتطلب تحديد القسم التابعة له');
     }
-    const isShared = departments !== null ? (departments.length > 1 ? true : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : box.is_shared))
-      : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : box.is_shared);
+    const isShared = departments !== null ? (departments.length > 1 ? true : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : Boolean(box.is_shared)))
+      : (b.isShared !== undefined || b.is_shared !== undefined ? (b.isShared ?? b.is_shared ? true : false) : Boolean(box.is_shared));
 
     // Activate / deactivate.
     const isActive = b.isActive !== undefined || b.is_active !== undefined
       ? (b.isActive ?? b.is_active ? true : false)
-      : box.is_active;
+      : Boolean(box.is_active);
     if (!isActive && box.is_active) {
       const activeChildren = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE property_id = ? AND parent_box_id = ? AND is_active = true').get(pid, boxId) as { cnt: number }).cnt;
       if (activeChildren > 0) {
@@ -3245,7 +3245,7 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
     const isShared = boxIds.length > 1 || Boolean(b.isShared ?? b.is_shared);
     const ins = await db.prepare(
       `INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false)`
     ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared);
     const containerId = Number(ins.lastInsertRowid);
     for (const box of boxes) {
@@ -3314,7 +3314,7 @@ financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash
     const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : c.name_en;
     if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي مطلوب');
     const accountRef = b.accountRef !== undefined || b.account_ref !== undefined ? String(b.accountRef ?? b.account_ref ?? '') : c.account_ref;
-    const isActive = b.isActive !== undefined || b.is_active !== undefined ? (b.isActive ?? b.is_active ? true : false) : c.is_active;
+    const isActive = b.isActive !== undefined || b.is_active !== undefined ? (b.isActive ?? b.is_active ? true : false) : Boolean(c.is_active);
     if (!isActive && Boolean(c.is_active)) {
       const bal = await containerLiveBalance(db, pid, c);
       if (roundMoney(bal) !== 0) {

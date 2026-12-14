@@ -259,7 +259,7 @@ async function insertExpenseRecord(
       user.id,
       input.generatedFromTemplateId ?? null,
       input.generatedMonth ?? null,
-      duplicateWarning ? 1 : 0
+      duplicateWarning ? true : false
     );
   return { expenseId: Number(ins.lastInsertRowid), duplicateWarning };
 }
@@ -541,7 +541,7 @@ expenseRouter.post('/expenses/templates', requireAuth, requirePermission('expens
     const ins = await db
       .prepare(
         `INSERT INTO expense_templates (property_id, name_ar, category_id, amount, day_of_month, container_id, active)
-         VALUES (?, ?, ?, ?, ?, ?, 1)`
+         VALUES (?, ?, ?, ?, ?, ?, true)`
       )
       .run(req.user!.propertyId, v.nameAr, v.categoryId, v.amount, v.day, v.containerId);
     return await db.prepare('SELECT * FROM expense_templates WHERE id = ?').get(Number(ins.lastInsertRowid));
@@ -566,7 +566,7 @@ expenseRouter.put('/expenses/templates/:id', requireAuth, requirePermission('exp
       name_ar: b.name_ar !== undefined ? b.name_ar : b.nameAr !== undefined ? b.nameAr : tpl.name_ar
     };
     const v = await validateTemplateInput(db, pid, merged);
-    const active = b.active !== undefined ? (b.active ? true : false) : tpl.active;
+    const active = b.active !== undefined ? (b.active ? true : false) : Boolean(tpl.active);
     await db.prepare(
       `UPDATE expense_templates
        SET name_ar = ?, category_id = ?, amount = ?, day_of_month = ?, container_id = ?, active = ?, updated_at = ?

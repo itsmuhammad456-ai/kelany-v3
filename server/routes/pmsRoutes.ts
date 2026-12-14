@@ -1907,7 +1907,7 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       `INSERT INTO ocr_documents (
         property_id, booking_id, document_type, image_path, raw_text, extracted_json,
         confidence_json, overall_confidence, status, requires_human_review, scanned_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', 1, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', true, ?)`
     )
     .run(
       pid,
