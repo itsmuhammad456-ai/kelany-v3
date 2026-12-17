@@ -12,6 +12,8 @@ import { OcrImageLightbox } from './OcrImageLightbox';
 import type { UserZones } from '../lib/ocrUserZones';
 import { StayDocumentsModal } from './StayDocumentsModal';
 import type { WarpPoint } from '../lib/perspectiveWarp';
+import { ImageUploadError, OCR_PROFILE, prepareImageForUpload } from '../lib/imageCompress';
+import { IMAGE_UPLOAD_ERRORS } from '../lib/imageUploadPlan';
 
 /**
  * OcrScanModal — Track 4 (OCR) WP-6 + WP-7.
@@ -273,45 +275,17 @@ function isBareCountryCode(s: string): boolean {
 
 /* ------------------------------------------------------------------ */
 /* Client-side downscale before upload: max dimension ~2000px, JPEG    */
-/* ~0.85 via canvas — keeps weak devices and slow networks usable.    */
+/* ~0.85 via canvas — keeps weak devices and slow networks usable,     */
+/* and (Vercel batch 3) guarantees the upload stays under the 4.5 MB    */
+/* platform body cap via the shared encoder's attempt ladder.          */
 /* ------------------------------------------------------------------ */
 
 export async function downscaleForOcr(file: Blob, maxSize = 2000): Promise<{ blob: Blob; width: number; height: number; downscaled: boolean }> {
-  const MAX = maxSize;
-  try {
-    // imageOrientation 'from-image' (zones mapping fix, 2026-12-06):
-    // the spec default is 'none', so a browser that does not apply
-    // EXIF here would upload stored-orientation pixels while the user
-    // drew boxes on the oriented preview. Chrome applies EXIF anyway,
-    // but the explicit option makes the upload deterministically
-    // oriented on every browser (notably the user's phone).
-    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const scale = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
-    const w = Math.max(1, Math.round(bmp.width * scale));
-    const h = Math.max(1, Math.round(bmp.height * scale));
-    if (scale >= 1) {
-      // Already small enough — still re-encode as JPEG so the server
-      // always receives a predictable image format.
-      const canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) { bmp.close(); return { blob: file, width: w, height: h, downscaled: false }; }
-      ctx.drawImage(bmp, 0, 0, w, h);
-      bmp.close();
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-      return { blob: blob || file, width: w, height: h, downscaled: false };
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) { bmp.close(); return { blob: file, width: bmp.width, height: bmp.height, downscaled: false }; }
-    ctx.drawImage(bmp, 0, 0, w, h);
-    bmp.close();
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-    return { blob: blob || file, width: w, height: h, downscaled: true };
-  } catch {
-    return { blob: file, width: 0, height: 0, downscaled: false };
-  }
+  const { blob, width, height, downscaled } = await prepareImageForUpload(file, {
+    maxEdge: maxSize,
+    quality: OCR_PROFILE.quality
+  });
+  return { blob, width, height, downscaled };
 }
 
 type FieldState = 'verified' | 'check' | 'missing';
@@ -679,7 +653,14 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       }
       setStep('review');
     } catch (err) {
-      setMsg((err as Error).message || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
+      // Client-side preparation failures (HEIC, oversize) carry a
+      // typed code so both languages get a clear retake message
+      // instead of a platform 413 surprise.
+      if (err instanceof ImageUploadError) {
+        setMsg(ar ? IMAGE_UPLOAD_ERRORS[err.code].ar : IMAGE_UPLOAD_ERRORS[err.code].en);
+      } else {
+        setMsg((err as Error).message || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
+      }
     } finally {
       setScanning(false);
     }

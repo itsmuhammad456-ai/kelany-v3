@@ -110,6 +110,17 @@ export function buildApp() {
 
   // Global typed domain error handler
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    // Multer size limit (10 MB server-side; the client compresses to
+    // ~3.5 MB first, so this is a backstop) — clear Arabic message,
+    // never multer's raw English "File too large".
+    const multerCode = (err as { code?: string }).code;
+    if (err.name === 'MulterError' && multerCode === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({
+        error: 'FILE_TOO_LARGE',
+        message: 'حجم الصورة كبير جدًا — صوّر البطاقة من أقرب بحيث تملأ الشاشة، أو قلّل دقة الكاميرا، وحاول تاني'
+      });
+      return;
+    }
     if (
       err instanceof ReservationError ||
       err instanceof ApprovalError ||

@@ -9,6 +9,7 @@ import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { fetchStoredFileObjectUrl, openStoredFile } from '../lib/storedFile';
+import { compressImage } from '../lib/imageCompress';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -126,27 +127,6 @@ function ModalShell({ title, onClose, children, wide }: { title: string; onClose
         <div className="p-4 space-y-2.5 text-xs flex-1">{children}</div>
       </div>
     </div>
-  );
-}
-
-// Compress a receipt photo client-side to ~1280px max dimension JPEG ~70%
-// before upload (same rule as payment proofs: ~200KB each, Supabase
-// Storage bucket later — the DB stores only the path).
-async function compressImage(file: File): Promise<Blob> {
-  const bmp = await createImageBitmap(file);
-  const max = 1280;
-  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
-  const w = Math.max(1, Math.round(bmp.width * scale));
-  const h = Math.max(1, Math.round(bmp.height * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('تعذّر معالجة الصورة');
-  ctx.drawImage(bmp, 0, 0, w, h);
-  bmp.close();
-  return new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('تعذّر ضغط الصورة'))), 'image/jpeg', 0.7)
   );
 }
 

@@ -16,8 +16,11 @@
 - ~~**دفعة 2:** صور البطاقات والمرفقات على تخزين Supabase~~ — خلصت،
   شوف قسم «Buckets» تحت: لازم تنشئ 3 buckets جديدة في Supabase
   (الرابع `ocr-documents` موجود أصلًا) قبل أول نشر.
-- **دفعة 3:** ضغط صورة البطاقة على التليفون قبل الرفع (حد الرفع على
-  Vercel هو 4.5 ميجا للطلب الواحد).
+- ~~**دفعة 3:** ضغط صورة البطاقة على التليفون قبل الرفع (حد الرفع على
+  Vercel هو 4.5 ميجا للطلب الواحد)~~ — خلصت: الصور بتتضغط على
+  الجهاز قبل الرفع لهدف 3.5 ميجا كحد أقصى، وصور البطاقة بتفضل
+  2000 بكسل بجودة 85% زي ما هي (نفس مدخل الـ OCR المتقاس)،
+  وصور الآيفون HEIC بتطلع رسالة واضحة بدل خطأ غامض.
 - **دفعة 4:** المهام المجدولة (ملخص الصبح، تنبيهات التحصيل، إرسال
   الإشعارات) تبقى مواعيد Vercel Cron.
 - **دفعة 5:** التحديثات اللحظية (WebSocket) تعيد الاتصال لوحدها —
@@ -123,6 +126,59 @@ large-functions beta (5 GB), not dropping OCR.
   local fallback + legacy paths, Vercel-without-env refusal, and
   gated proxy downloads with the Supabase backend active.
 
+## What batch 3 changed (technical)
+
+- Problem: Vercel Functions reject request bodies over 4.5 MB
+  before the server sees them. Full-res phone ID photos are
+  3–8 MB, so every image is now re-encoded in the browser to a
+  **3.5 MB target** (~1 MB headroom for multipart framing).
+- `src/lib/imageUploadPlan.ts` — pure decision logic (unit
+  tested): profiles, attempt ladder, scaling, file-kind
+  detection, Arabic/English error texts. `src/lib/imageCompress.ts`
+  — the async browser encoder (`prepareImageForUpload`):
+  `createImageBitmap` with EXIF `imageOrientation: 'from-image'`
+  (img fallback for old Safari), canvas JPEG encode following
+  the ladder (quality steps before dimension steps), yielding
+  to the UI between attempts so a weak reception PC never
+  freezes; callers keep their existing progress states.
+- Profiles: **OCR 2000 px / q0.85** — deliberately unchanged
+  from the measured OCR input, so extraction behaviour does
+  not move in this batch (a card filling a 2000 px frame keeps
+  name/number strokes legible; shrinking further is what kills
+  small print). Receipts/proofs **1280 px / q0.7** (house rule).
+  Size check (sharp proxy in the VM): a synthetic 4032×3024
+  phone photo re-encodes to ~0.41 MB at 2000 px/q85; even pure
+  random noise at 2000×1500/q85 is 2.04 MB — the first ladder
+  attempt passes with wide margin, the ladder is insurance for
+  extreme-noise shots. Still over target after the ladder →
+  clear Arabic retake message, never a platform 413.
+- Sites covered: OCR scan modal (front/back/marriage
+  certificate/passport + zones/crop/perspective all funnel
+  through `downscaleForOcr`, now delegating to the shared
+  encoder), camera frame-check (1280 px), expense receipts
+  (local duplicate removed, shared import), payment proofs.
+  Room-photo upload UI does not exist yet (photos are
+  display-only today) — when it lands it must use
+  `prepareImageForUpload`. Non-images (PDF receipts, allowed
+  server-side) pass through unchanged within target, clear
+  error above it.
+- HEIC: Chrome/Android canvas cannot decode it → typed
+  `HEIC_UNSUPPORTED` error with Arabic guidance (iPhone camera
+  "Most Compatible" / retake as JPEG); Safari decodes it and it
+  becomes JPEG transparently. No HEIC library bundled (would
+  add ~1 MB+ to the reception bundle for an iPhone-only edge).
+  Decode failure on a small JPEG/PNG/WebP uploads the original
+  (server validates content); the server's existing HEIC/type
+  rejection is unchanged.
+- Server: multer limits unchanged (10 MB backstop); the global
+  error handler now maps `LIMIT_FILE_SIZE` to 413 with a clear
+  Arabic retake message instead of multer's raw English.
+- `tests/image_upload_plan.test.ts` — 7 tests pinning target,
+  profiles, scaling, ladder order, decisions, error texts.
+  Actual canvas compression was NOT browser-verified in the VM
+  (no headless browser); sizes above are a sharp proxy. First
+  real check: scan a card from the phone after deploy/pull.
+
 ## Supabase Storage buckets (Muhammad, dashboard — before first deploy)
 
 In the Supabase dashboard for the **kelany** project
@@ -140,9 +196,8 @@ the bucket; nothing is silently lost.
 
 ## Creating the NEW Vercel project (Muhammad, dashboard)
 
-Do this only when told the batches are ready — batches 1–2 alone are
-not a usable deployment yet (compression/schedulers/WS land in
-batches 3–5). Create the Storage buckets below before first deploy.
+Do this only when told the batches are ready — batches 1–3 alone are
+not a usable deployment yet (schedulers/WS land in batches 4–5). Create the Storage buckets below before first deploy.
 
 1. Vercel dashboard → **Add New → Project** → Import
    `itsmuhammad456-ai/kelany-v3`, branch `main`.
@@ -205,7 +260,7 @@ instances, that code change is the fix, not a blind env swap.
 ## Known limits of the Hobby plan (checked 2026-12-14)
 
 - Functions: 2 GB RAM, 1 vCPU, 300 s max per request; request body
-  cap 4.5 MB (batch 3 compresses card photos client-side).
+  cap 4.5 MB (batch 3 compresses images client-side to a 3.5 MB target).
 - WebSocket connections close at 300 s; client reconnect is batch 5.
 - Cron on Hobby: daily (Schedules beta: every 15 min) — batch 4
   designs around it; minute-level reminders cannot fire while no
