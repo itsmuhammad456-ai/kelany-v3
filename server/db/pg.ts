@@ -44,11 +44,21 @@ function getPool(): Pool {
       'DATABASE_URL is not set — set it to the Postgres connection string (e.g. postgresql://postgres@127.0.0.1:5432/kelany) before using the database.'
     );
   }
+  // Serverless (Vercel): many short-lived instances may exist at
+  // once, each with its own pool — keep it tiny so the Supabase
+  // pooler is not exhausted (session pooler caps total sessions).
+  // KELANY_PG_POOL_MAX overrides in both modes; local/always-on
+  // behaviour is unchanged (max 10, 30 s idle).
+  const serverless = Boolean(process.env.VERCEL);
+  const poolMax = Number(process.env.KELANY_PG_POOL_MAX) || (serverless ? 2 : 10);
   pool = new Pool({
     connectionString,
-    max: 10,
-    idleTimeoutMillis: 30000,
+    max: poolMax,
+    idleTimeoutMillis: serverless ? 10000 : 30000,
     connectionTimeoutMillis: 5000,
+    // Let a frozen serverless instance release its sockets instead
+    // of holding pooler sessions open between invocations.
+    allowExitOnIdle: serverless,
     // Session timezone UTC, set at connection startup (no race): the
     // converted code keeps `date(col)` filters and space-format bounds,
     // which match the SQLite (UTC) behaviour only under a UTC session.

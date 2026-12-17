@@ -1,0 +1,151 @@
+# تشغيل كيلاني على Vercel — دليل النشر
+
+## ملخص لمحمد
+
+دي الدفعة الأولى من خمس دفعات لتجهيز كيلاني للشغل على Vercel، عشان
+السيستم يفضل شغال حتى لو كمبيوترك مقفول. الدفعة دي فيها الأساس بس:
+السيرفر بقى يقدر يشتغل كدالة Serverless على Vercel من غير ما يفضل
+صاحي على طول، ولسه ما اتنشرش حاجة.
+
+**قاعدة ثابتة:** النشر هيكون في **مشروع Vercel جديد تمامًا**. مشروع
+`kelany.vercel.app` القديم عليه بيانات حقيقية وممنوع اللمس نهائيًا —
+ما تنشرش فوقه ولا تعدّل فيه.
+
+اللي جاي في الدفعات الجاية قبل ما النشر يبقى جاهز للاستخدام الفعلي:
+
+- **دفعة 2:** صور البطاقات والمرفقات تترفع على تخزين Supabase بدل
+  قرص السيرفر (قرص Vercel مؤقت وبيتمسح).
+- **دفعة 3:** ضغط صورة البطاقة على التليفون قبل الرفع (حد الرفع على
+  Vercel هو 4.5 ميجا للطلب الواحد).
+- **دفعة 4:** المهام المجدولة (ملخص الصبح، تنبيهات التحصيل، إرسال
+  الإشعارات) تبقى مواعيد Vercel Cron.
+- **دفعة 5:** التحديثات اللحظية (WebSocket) تعيد الاتصال لوحدها —
+  الاتصال على Vercel بيقفل بعد 5 دقائق كحد أقصى.
+
+لحد ما الدفعات دي تخلص، التشغيل المحلي على كمبيوترك زي ما هو بالظبط:
+`npm start` على بورت 3001 بالتحديثات اللحظية والمهام المجدولة.
+
+---
+
+## What batch 1 changed (technical)
+
+- `api/index.ts` — serverless entry: lazily builds the Express app
+  once per warm instance (`createAppAsync` on Postgres when
+  `DATABASE_URL` is set) and exports a `(req, res)` handler. No
+  `listen()`, no schedulers, no WebSocket in serverless mode.
+  On Vercel a missing `DATABASE_URL` is a clear 500 config error,
+  never a silent SQLite fallback (read-only/ephemeral filesystem).
+- `vercel.json` — Vite build to `dist/`; `/api/*` rewrites to the
+  function, everything else falls back to the SPA; function
+  `maxDuration` 300 s; region `fra1` (Frankfurt, same city as the
+  Supabase project); `server/assets/**` (tessdata + ONNX models)
+  included in the function bundle; onnxruntime CUDA/TensorRT
+  providers and non-linux-x64 binaries excluded (see bundle size).
+- `server/db/pg.ts` — pool sized for serverless: max 2 per instance
+  on Vercel (10 locally, unchanged), `KELANY_PG_POOL_MAX` overrides.
+- `server/utils/paths.ts` — upload dirs default to
+  `/tmp/kelany-uploads` on Vercel (the deployment filesystem is
+  read-only elsewhere; import-time `mkdir` would crash cold start).
+  Local default `./data/uploads` unchanged. Durable uploads move to
+  Supabase Storage in batch 2.
+- `tests/vercel_serverless.test.ts` — smoke test: handler serves
+  health + login + authenticated read with no `listen()`.
+
+### Function bundle size (estimate, measured on disk)
+
+Limit: **250 MB** uncompressed. Raw `node_modules` would blow it —
+`onnxruntime-node` alone is 566 MB across platforms, and its CUDA
+provider `.so` is 271 MB by itself. With the `excludeFiles` pruning
+in `vercel.json` (CPU-only linux-x64, which is all Vercel runs):
+
+| Part | Size |
+|---|---|
+| onnxruntime CPU (`libonnxruntime.so.1` + binding + JS) | ~46 MB |
+| sharp + libvips (linux-x64) | ~19 MB |
+| tesseract.js + core (wasm variants) | ~31 MB |
+| xlsx, @supabase/supabase-js, pg, express, ws, multer, rest | ~17 MB |
+| `server/` code + assets (tessdata eng+ara, ONNX models, dictionaries) | ~26 MB |
+| **Estimated total** | **~140 MB of 250 MB** |
+
+This is an on-disk estimate of the traced subset, not a Vercel
+build measurement — the first real deploy build log is the proof.
+If it ever exceeds the limit, the fallback is Vercel's
+large-functions beta (5 GB), not dropping OCR.
+
+## Creating the NEW Vercel project (Muhammad, dashboard)
+
+Do this only when told the batches are ready — batch 1 alone is not
+a usable deployment yet (uploads/schedulers/WS land in batches 2–5).
+
+1. Vercel dashboard → **Add New → Project** → Import
+   `itsmuhammad456-ai/kelany-v3`, branch `main`.
+   **Never** select or redeploy the existing `kelany` project.
+2. Project name: something new, e.g. `kelany-v3`. Framework preset:
+   **Vite** (auto-detected; `vercel.json` already sets build command
+   `npm run build` and output `dist/` — leave the defaults).
+3. Region: **Frankfurt (fra1)** — set in `vercel.json`; verify under
+   Project → Settings → Functions after creation.
+4. Environment variables (Production scope) — names below; values
+   are pasted by Muhammad himself in the dashboard, never in chat
+   or the repo.
+5. Deploy, then verify: login page loads, login works, rooms load,
+   one card scan completes, and the function logs show `[Postgres]`
+   behaviour (no SQLite). Check Active CPU usage in the dashboard
+   after the first ~10 scans (Hobby quota: 4 Active-CPU-hours and
+   360 GB-hours per month; ~480 scans/month estimated if a scan
+   burns ~15 CPU-seconds and half the quota is left for the rest).
+
+## Environment variables (verified against code)
+
+Required on Vercel:
+
+| Name | Notes |
+|---|---|
+| `DATABASE_URL` | Supabase Postgres connection string. His existing **session pooler** string works unchanged. See pooler note below. |
+| `SUPABASE_URL` | Supabase project URL (Storage; batch 2 makes uploads depend on it). |
+| `SUPABASE_SERVICE_ROLE_KEY` | Backend-only; never in repo/chat. |
+
+Optional / later:
+
+| Name | Notes |
+|---|---|
+| `CRON_SECRET` | Batch 4: Vercel Cron endpoints check it. Set a long random value when batch 4 lands. |
+| `KELANY_PG_POOL_MAX` | Overrides the serverless pool size (default 2). |
+| `HR_QR_SECRET` | HR QR attendance signing; QR issue/scan stays disabled until set. |
+| `KELANY_VAPID_SUBJECT` | Push contact subject; VAPID keys themselves live in the DB (`push_config`), generated on first use — no env keys needed. |
+| `KELANY_ALLOWED_ORIGINS` | Only for cross-origin frontends. Same-domain Vercel deployment does not need it. |
+| `OCR_ENGINE`, `OCR_WORKERS`, … | OCR tuning knobs already in code; defaults are fine. |
+| `NODE_ENV` | Vercel sets `production` automatically. |
+
+Not needed on Vercel: `PORT` (no listen), `VITE_API_URL` (frontend
+and API share the domain; leave unset), `KELANY_DB_PATH` /
+`KELANY_BACKUP_DIR` (SQLite/local-disk only).
+
+### Pooler note (session vs transaction)
+
+His current `DATABASE_URL` uses the Supabase **session pooler**
+(port 5432) because the code pins the session timezone to UTC at
+connection startup (`options: '-c timezone=UTC'` in
+`server/db/pg.ts`) — date filters depend on it. That keeps working
+on Vercel unchanged, with the pool capped at 2 per instance.
+The **transaction pooler** (port 6543) multiplexes better for
+serverless but does not preserve session-level settings, so the
+UTC pin would silently stop applying — do not switch to 6543
+without a code change to set the timezone per transaction. If
+session-pooler connection caps ever bite under many warm
+instances, that code change is the fix, not a blind env swap.
+
+## Known limits of the Hobby plan (checked 2026-12-14)
+
+- Functions: 2 GB RAM, 1 vCPU, 300 s max per request; request body
+  cap 4.5 MB (batch 3 compresses card photos client-side).
+- WebSocket connections close at 300 s; client reconnect is batch 5.
+- Cron on Hobby: daily (Schedules beta: every 15 min) — batch 4
+  designs around it; minute-level reminders cannot fire while no
+  instance is awake.
+- Quotas: 4 Active-CPU-hours + 360 GB-hours/month. Keep-alive
+  pinging would burn provisioned-memory hours and is **not** used;
+  instances scale to zero and cold-start on demand.
+- Hobby is officially non-commercial/personal use. If Vercel ever
+  enforces that, the fallback is Pro ($20/month) or back to the
+  PC + tunnel setup — data stays on Supabase either way.

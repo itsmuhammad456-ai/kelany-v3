@@ -3,6 +3,7 @@ import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/database.ts';
+import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
@@ -81,8 +82,8 @@ function nowSql(): string {
 }
 
 
-const uploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
-fs.mkdirSync(uploadDir, { recursive: true });
+const uploadDir = kelanyUploadDir();
+ensureDir(uploadDir);
 const upload = multer({
   dest: path.join(uploadDir, 'ocr'),
   limits: { fileSize: 10 * 1024 * 1024 },

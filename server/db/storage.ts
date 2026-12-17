@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { kelanyUploadDir } from '../utils/paths.ts';
 
 // Storage backend: Supabase Storage when SUPABASE_URL +
 // SUPABASE_SERVICE_ROLE_KEY are set, otherwise a local-disk fallback that
@@ -19,7 +20,7 @@ function useLocalStorage(): boolean {
 }
 
 function localBaseDir(): string {
-  return path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads');
+  return kelanyUploadDir();
 }
 
 function localFilePath(bucket: string, filePath: string): string {

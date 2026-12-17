@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { getDb, withTransaction } from '../db/database.ts';
+import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import {
@@ -37,8 +38,8 @@ export const shiftRouter = Router();
 // serves only dist/), so these GETs are the auth-gated file-serving
 // endpoint — including for expense receipts, whose <img> could never
 // resolve against the API server before this change.
-const proofUploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', 'payment-proofs');
-fs.mkdirSync(proofUploadDir, { recursive: true });
+const proofUploadDir = kelanyUploadDir('payment-proofs');
+ensureDir(proofUploadDir);
 const proofUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, proofUploadDir),
@@ -82,7 +83,7 @@ function serveUploadFile(dirName: string, allowedExts: string[]) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
-    const baseDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', dirName);
+    const baseDir = kelanyUploadDir(dirName);
     const full = path.resolve(baseDir, name);
     if (!full.startsWith(baseDir + path.sep) || !fs.existsSync(full)) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });

@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { getDb, withTransaction } from '../db/database.ts';
+import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import {
@@ -464,8 +465,8 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
 // is the field that moves to Supabase Storage (a bucket, e.g.
 // expense-receipts) in the migration phase — no Supabase project
 // exists yet, so the DB stores only this relative path.
-const receiptUploadDir = path.resolve(process.env.KELANY_UPLOAD_DIR || './data/uploads', 'expense-receipts');
-fs.mkdirSync(receiptUploadDir, { recursive: true });
+const receiptUploadDir = kelanyUploadDir('expense-receipts');
+ensureDir(receiptUploadDir);
 const receiptUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, receiptUploadDir),

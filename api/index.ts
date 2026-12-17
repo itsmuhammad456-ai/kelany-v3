@@ -1,0 +1,76 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Express } from 'express';
+import { createApp, createAppAsync } from '../server/index.ts';
+
+/**
+ * Vercel serverless entry (batch 1 of the Vercel adaptation).
+ *
+ * vercel.json rewrites every /api/* request to this function; the
+ * Express app's own router does the real dispatching, exactly as on
+ * the always-on server. There is NO listen() here and NO scheduler:
+ * the morning-briefing scheduler, collection reminders and the push
+ * outbox drain move to Vercel Cron endpoints in batch 4, and the
+ * WebSocket live channel gets its serverless seam in batch 5
+ * (connections close at the 300 s function limit; the client must
+ * reconnect). Local mode is untouched: `npm start` still listens on
+ * PORT (3001) with WebSocket + schedulers, SQLite or Postgres by
+ * DATABASE_URL.
+ *
+ * The app is built lazily on the first request and cached on the
+ * module, so a warm instance reuses it (and its small pg pool);
+ * a cold instance pays DB init + migrations once. Migrations are
+ * idempotent no-ops on an already-migrated database.
+ *
+ * On Vercel, DATABASE_URL (Supabase Postgres) is mandatory: the
+ * filesystem is read-only/ephemeral, so a local SQLite file could
+ * neither persist nor be shared between instances. Missing it is a
+ * configuration error answered with a clear 500, not a crash loop.
+ * Outside Vercel (smoke tests, local parity checks) the handler
+ * falls back to the same SQLite boot as `npm start`.
+ */
+
+let appPromise: Promise<Express> | null = null;
+
+function getApp(): Promise<Express> {
+  if (!appPromise) {
+    appPromise = (async () => {
+      if (process.env.DATABASE_URL) {
+        return createAppAsync();
+      }
+      if (process.env.VERCEL) {
+        throw new Error(
+          'DATABASE_URL is not configured on Vercel — set it to the Supabase Postgres connection string (see VERCEL-DEPLOY.md).'
+        );
+      }
+      return createApp();
+    })();
+    // A failed cold start must not poison the instance forever:
+    // drop the cached promise so the next request retries init.
+    appPromise.catch(() => {
+      appPromise = null;
+    });
+  }
+  return appPromise;
+}
+
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
+  try {
+    const app = await getApp();
+    app(req, res);
+  } catch (err) {
+    console.error('[Kelany HMS] Serverless init failed:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          error: 'SERVERLESS_INIT_FAILED',
+          message: err instanceof Error ? err.message : 'Server initialization failed',
+        })
+      );
+    }
+  }
+}
