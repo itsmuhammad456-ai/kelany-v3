@@ -4,6 +4,16 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/database.ts';
 import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
+import {
+  STORAGE_BUCKETS,
+  StorageError,
+  assertBucketReady,
+  deleteStoredObject,
+  getObject,
+  getStoredObject,
+  parseStoredKey,
+  putObject
+} from '../db/storage.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
@@ -625,16 +635,35 @@ pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.v
     res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
     return;
   }
-  const resolved = path.resolve(uploadDir, paths[index]);
-  if (!resolved.startsWith(uploadDir + path.sep)) {
+  // Durable storage (Vercel batch 2): entries in `room-photos/<name>`
+  // key form resolve through the storage layer (Supabase bucket
+  // `room-photos` or local disk). Legacy entries relative to the
+  // uploads dir (e.g. `rooms/102-1.jpg`) keep resolving locally, and
+  // in Supabase mode are looked up as keys in the room-photos bucket.
+  const entry = paths[index];
+  let imageBytes: Buffer | null = null;
+  try {
+    if (parseStoredKey(entry)) {
+      imageBytes = (await getStoredObject(entry))?.buffer ?? null;
+    } else {
+      const resolved = path.resolve(uploadDir, entry);
+      if (resolved.startsWith(uploadDir + path.sep) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        imageBytes = fs.readFileSync(resolved);
+      } else {
+        imageBytes = (await getObject(STORAGE_BUCKETS.roomPhotos, entry))?.buffer ?? null;
+      }
+    }
+  } catch (err) {
+    if (err instanceof StorageError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
+  if (!imageBytes) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
     return;
   }
-  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
-    return;
-  }
-  const imageBytes = fs.readFileSync(resolved);
   const fmt = detectImageFormat(imageBytes.subarray(0, 12));
   if (!fmt) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
@@ -1672,7 +1701,26 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
   const doc = await db
     .prepare('SELECT image_path FROM ocr_documents WHERE id = ? AND property_id = ?')
     .get(Number(req.params.id), req.user!.propertyId) as { image_path: string } | undefined;
-  if (!doc || !fs.existsSync(doc.image_path)) {
+  if (!doc) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'OCR image not found' });
+    return;
+  }
+  // Durable storage (Vercel batch 2): new scans store an
+  // `ocr-documents/<name>` key served from Supabase Storage (or local
+  // disk in local mode); legacy rows hold a raw filesystem path and
+  // keep resolving locally. Auth + ocr.view_pii gate above unchanged;
+  // no public/signed URLs for guest ID documents.
+  let storedObj;
+  try {
+    storedObj = await getStoredObject(doc.image_path);
+  } catch (err) {
+    if (err instanceof StorageError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
+  if (!storedObj) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'OCR image not found' });
     return;
   }
@@ -1692,9 +1740,9 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
   // a preview). Detect the real format from magic bytes — the upload
   // was validated the same way at scan time — and serve it inline as
   // a real image. The ocr.view_pii gate above is unchanged.
-  const imageBytes = fs.readFileSync(doc.image_path);
+  const imageBytes = storedObj.buffer;
   const fmt = detectImageFormat(imageBytes.subarray(0, 12));
-  res.set('Content-Type', fmt ? `image/${fmt}` : 'application/octet-stream');
+  res.set('Content-Type', fmt ? `image/${fmt}` : storedObj.contentType);
   res.set('Content-Disposition', `inline; filename="ocr-${Number(req.params.id)}.${fmt === 'jpeg' ? 'jpg' : fmt ?? 'bin'}"`);
   res.send(imageBytes);
 });
@@ -1853,6 +1901,19 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // 49-image specimen set (2026-12-04 final comparison) PaddleOCR
   // scored 73.9% field accuracy with 16 false accepts vs Tesseract's
   // 83.9% / 5, at ~2x the single-core time — it did not win the set.
+  // Durable storage pre-flight (Vercel batch 2): in Supabase mode a
+  // missing `ocr-documents` bucket must fail clearly BEFORE the OCR
+  // engine burns CPU, never after a successful scan.
+  try {
+    await assertBucketReady(STORAGE_BUCKETS.ocrDocuments);
+  } catch (err) {
+    try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+    if (err instanceof StorageError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
   const engineSetting = (await getSetting(db, pid, 'ocr_engine', 'tesseract')).trim().toLowerCase();
   let extraction;
   try {
@@ -1893,7 +1954,32 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'OCR engine failed. Please retry.' });
     return;
   }
-  const storedPath = file.path;
+  // Durable save (Vercel batch 2): the scratch upload (multer disk,
+  // /tmp on Vercel) is only for OCR processing. The lasting copy goes
+  // to Supabase Storage bucket `ocr-documents` (or local disk in
+  // local mode) and the DB stores the `ocr-documents/<name>` key.
+  // A storage failure is an honest error with NO DB row — a scan is
+  // never recorded pointing at a file that was not saved.
+  const finalBytes = fs.readFileSync(file.path);
+  const finalFmt = detectImageFormat(finalBytes.subarray(0, 12));
+  const storedName = `${path.basename(file.path)}.${finalFmt === 'jpeg' ? 'jpg' : finalFmt ?? 'bin'}`;
+  let storedPath: string;
+  try {
+    storedPath = await putObject(
+      STORAGE_BUCKETS.ocrDocuments,
+      storedName,
+      finalBytes,
+      finalFmt ? `image/${finalFmt}` : 'application/octet-stream'
+    );
+  } catch (err) {
+    try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+    if (err instanceof StorageError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
+  try { fs.unlinkSync(file.path); } catch { /* scratch cleanup, best effort */ }
 
   // Duplicate check against existing guests
   const idNum = extraction.fields.idNumber.value;
@@ -1990,8 +2076,11 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
   if (focusField === 'husbandName' ? template !== 'EGY_ID_BACK' : template !== 'EGY_ID_FRONT') {
     return res.status(400).json({ error: 'FOCUS_NOT_SUPPORTED', message: `field ${focusField} is not supported for template ${template || 'unknown'}` });
   }
-  const imagePath = row.image_path;
-  if (!fs.existsSync(imagePath)) return res.status(404).json({ error: 'OCR_IMAGE_NOT_FOUND' });
+  const storedObj = await getStoredObject(row.image_path).catch((err) => {
+    if (err instanceof StorageError) return null;
+    throw err;
+  });
+  if (!storedObj) return res.status(404).json({ error: 'OCR_IMAGE_NOT_FOUND' });
   // Drawn zone from a zones scan (validated; invalid stored zones fall
   // back to the template zone rather than failing the re-read).
   let drawnZone;
@@ -2002,7 +2091,7 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
     if (!validateUserZones(candidate)) drawnZone = zones[zoneKey] as { x: number; y: number; width: number; height: number };
   }
   try {
-    const image = fs.readFileSync(imagePath);
+    const image = storedObj.buffer;
     const result = await refocusOcrField(image, focusField, { drawnZone });
     res.json({ documentId: docId, ...result });
   } catch (err) {
@@ -2271,7 +2360,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
   res.json(outcome);
 });
 
-// DELETE an OCR document: removes the row AND its image file from disk.
+// DELETE an OCR document: removes the row AND its stored image
+// (Supabase Storage object or local file).
 // Manager-only (ocr.approve, like review). 404 when the document does
 // not exist. A missing image file never blocks deleting the row.
 pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.approve'), async (req: AuthedRequest, res) => {
@@ -2286,11 +2376,10 @@ pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.appro
     return;
   }
   if (doc.image_path) {
-    try {
-      if (fs.existsSync(doc.image_path)) fs.unlinkSync(doc.image_path);
-    } catch {
-      // best effort: the row delete below still runs
-    }
+    // Durable storage (Vercel batch 2): deletes the bucket object for
+    // key-form paths, the local file for legacy paths. Best effort:
+    // the row delete below still runs.
+    await deleteStoredObject(doc.image_path);
   }
   await db.prepare('DELETE FROM ocr_documents WHERE id = ?').run(docId);
   await writeAuditLog(db, {

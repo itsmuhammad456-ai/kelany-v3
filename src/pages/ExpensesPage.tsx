@@ -8,6 +8,7 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
+import { fetchStoredFileObjectUrl, openStoredFile } from '../lib/storedFile';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -715,7 +716,7 @@ function ExpenseDetailModal({ expense: e, ar, baseCur, onClose }: {
           {ar ? 'الدليل (الإثبات)' : 'Evidence'}
         </div>
         {e.receipt_path ? (
-          <img src={e.receipt_path} alt={ar ? 'صورة الإيصال' : 'Receipt photo'} className="max-h-56 w-full object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
+          <ReceiptImage storageKey={e.receipt_path} ar={ar} />
         ) : (
           <p className="rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-900/60 px-2.5 py-2 text-amber-800 dark:text-amber-200 font-bold">
             {ar ? 'لا يوجد إيصال — السبب المكتوب: ' : 'No receipt — written reason: '}{e.no_receipt_reason || '—'}
@@ -728,6 +729,49 @@ function ExpenseDetailModal({ expense: e, ar, baseCur, onClose }: {
           : 'Approval or rejection happens in the Approvals Center (expense voucher) — this page is for viewing and recording only, and a pending expense never deducts from any balance.'}
       </p>
     </ModalShell>
+  );
+}
+
+// Receipt evidence image: fetched through the auth-gated file proxy
+// (a bare <img src> cannot send the Bearer token). PDFs open in a tab.
+function ReceiptImage({ storageKey, ar }: { storageKey: string; ar: boolean }) {
+  const [url, setUrl] = useState('');
+  const [failed, setFailed] = useState(false);
+  const isPdf = storageKey.toLowerCase().endsWith('.pdf');
+  useEffect(() => {
+    if (isPdf) return;
+    let alive = true;
+    let objectUrl = '';
+    (async () => {
+      try {
+        objectUrl = await fetchStoredFileObjectUrl(storageKey);
+        if (alive) setUrl(objectUrl);
+      } catch {
+        if (alive) setFailed(true);
+      }
+    })();
+    return () => {
+      alive = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [storageKey, isPdf]);
+  if (isPdf) {
+    return (
+      <button
+        type="button"
+        onClick={() => { void openStoredFile(storageKey).catch(() => setFailed(true)); }}
+        className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold inline-flex items-center gap-1"
+      >
+        <FileText className="w-3.5 h-3.5" /> {ar ? 'عرض الإيصال (PDF)' : 'View receipt (PDF)'}
+      </button>
+    );
+  }
+  if (failed) {
+    return <p className="text-rose-600 font-bold">{ar ? 'تعذّر تحميل صورة الإيصال' : 'Receipt photo failed to load'}</p>;
+  }
+  if (!url) return <p className="text-slate-400 font-bold">{ar ? 'جاري تحميل الإيصال...' : 'Loading receipt...'}</p>;
+  return (
+    <img src={url} alt={ar ? 'صورة الإيصال' : 'Receipt photo'} className="max-h-56 w-full object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800" />
   );
 }
 

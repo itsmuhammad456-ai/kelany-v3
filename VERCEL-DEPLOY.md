@@ -13,8 +13,9 @@
 
 اللي جاي في الدفعات الجاية قبل ما النشر يبقى جاهز للاستخدام الفعلي:
 
-- **دفعة 2:** صور البطاقات والمرفقات تترفع على تخزين Supabase بدل
-  قرص السيرفر (قرص Vercel مؤقت وبيتمسح).
+- ~~**دفعة 2:** صور البطاقات والمرفقات على تخزين Supabase~~ — خلصت،
+  شوف قسم «Buckets» تحت: لازم تنشئ 3 buckets جديدة في Supabase
+  (الرابع `ocr-documents` موجود أصلًا) قبل أول نشر.
 - **دفعة 3:** ضغط صورة البطاقة على التليفون قبل الرفع (حد الرفع على
   Vercel هو 4.5 ميجا للطلب الواحد).
 - **دفعة 4:** المهام المجدولة (ملخص الصبح، تنبيهات التحصيل، إرسال
@@ -72,10 +73,76 @@ build measurement — the first real deploy build log is the proof.
 If it ever exceeds the limit, the fallback is Vercel's
 large-functions beta (5 GB), not dropping OCR.
 
+
+## What batch 2 changed (technical)
+
+- `server/db/storage.ts` is now the unified durable-file layer
+  (it was dead code before — nothing imported it). One contract:
+  the DB stores a storage key `<bucket>/<name>`. Backend is
+  Supabase Storage when `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`
+  are set, local disk (`data/uploads/<bucket>/`) otherwise, so
+  local dev / PC + tunnel behave exactly as before. On Vercel
+  without the Supabase env, uploads fail with a clear config error
+  instead of silently saving to ephemeral `/tmp`.
+- Buckets (all PRIVATE, zero policies — the service-role key
+  bypasses RLS and every download goes through the existing
+  authenticated, permission-gated API proxy; no public URLs, no
+  signed URLs for guest ID documents):
+  `ocr-documents` (guest ID/passport scans — already exists),
+  `expense-receipts`, `payment-proofs`, `room-photos`.
+  A missing bucket is a clear Arabic/English error naming the
+  bucket; the OCR scan route checks the bucket BEFORE running the
+  engine, so a missing bucket never burns OCR CPU or records a
+  scan pointing at a file that was not saved.
+- Upload sites moved: `POST /api/ocr/scan` (scratch file only for
+  OCR processing, durable copy to `ocr-documents`, DB stores the
+  key), `POST /api/expenses/receipts`, `POST /api/payments/proofs`
+  (both memory-buffered now, no disk). Download sites moved:
+  `GET /api/ocr/image/:id` (ocr.view_pii + audit, unchanged),
+  `GET /api/files/payment-proofs/:name`,
+  `GET /api/files/expense-receipts/:name`,
+  `GET /api/rooms/:id/image/:index`, OCR focus-field re-read and
+  document delete. Content-Type and filename are preserved.
+- Legacy values keep resolving in local mode: old OCR rows hold a
+  raw filesystem path, old receipt/proof rows hold
+  `data/uploads/<bucket>/<name>` — both normalise to key form on
+  read. In Supabase mode those old files still live on the PC disk,
+  not in the cloud, so old rows 404 until re-uploaded/re-scanned
+  (they are test-era files; new scans/uploads are durable).
+  Room-photo entries in `rooms.images_json` may be
+  `room-photos/<name>` keys or legacy uploads-relative paths.
+- Frontend: expense receipt display and the approval-detail
+  "view receipt" button now fetch through the auth-gated proxy
+  (a bare `<img src>`/`<a href>` could never send the Bearer
+  token, so receipts never displayed before).
+- Not file-backed, unchanged: xlsx/ICS exports stream from memory;
+  DB backups stay SQLite-only (501 on Postgres); OCR language packs
+  ship bundled in git (on-demand download writes are local-only).
+- `tests/storage_supabase.test.ts` — mocked Supabase client
+  (no network/credentials): round-trip, missing-bucket error,
+  local fallback + legacy paths, Vercel-without-env refusal, and
+  gated proxy downloads with the Supabase backend active.
+
+## Supabase Storage buckets (Muhammad, dashboard — before first deploy)
+
+In the Supabase dashboard for the **kelany** project
+(`qpjrtylbfxqiehptwlbl`) → **Storage → New bucket**, create each of
+these as **Private** (public OFF), with **no policies** — the
+server accesses them with the service-role key only:
+
+1. `expense-receipts` — expense receipt photos/PDFs
+2. `payment-proofs` — transfer proof photos
+3. `room-photos` — room photos
+
+`ocr-documents` already exists (private, 0 policies) — leave it
+as is. If a bucket is missing, uploads fail with an error naming
+the bucket; nothing is silently lost.
+
 ## Creating the NEW Vercel project (Muhammad, dashboard)
 
-Do this only when told the batches are ready — batch 1 alone is not
-a usable deployment yet (uploads/schedulers/WS land in batches 2–5).
+Do this only when told the batches are ready — batches 1–2 alone are
+not a usable deployment yet (compression/schedulers/WS land in
+batches 3–5). Create the Storage buckets below before first deploy.
 
 1. Vercel dashboard → **Add New → Project** → Import
    `itsmuhammad456-ai/kelany-v3`, branch `main`.
@@ -102,7 +169,7 @@ Required on Vercel:
 | Name | Notes |
 |---|---|
 | `DATABASE_URL` | Supabase Postgres connection string. His existing **session pooler** string works unchanged. See pooler note below. |
-| `SUPABASE_URL` | Supabase project URL (Storage; batch 2 makes uploads depend on it). |
+| `SUPABASE_URL` | Supabase project URL. Required: uploads depend on it (batch 2). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend-only; never in repo/chat. |
 
 Optional / later:

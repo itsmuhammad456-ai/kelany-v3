@@ -12,9 +12,10 @@ import path from 'node:path';
  * pointing the default at ./data/uploads there would crash the
  * function on cold start (EROFS) before any request is served. So on
  * Vercel the default base is /tmp/kelany-uploads. Files there are
- * EPHEMERAL (lost when the instance is recycled): durable uploads
- * move to Supabase Storage in Vercel batch 2; until then /tmp only
- * has to survive a single request (e.g. an OCR scan temp file).
+ * EPHEMERAL (lost when the instance is recycled): since Vercel
+ * batch 2 durable uploads live in Supabase Storage
+ * (server/db/storage.ts) and /tmp only holds per-request scratch
+ * (e.g. the OCR scan temp file while the engine reads it).
  * An explicit KELANY_UPLOAD_DIR always wins.
  */
 export function kelanyUploadDir(...segments: string[]): string {

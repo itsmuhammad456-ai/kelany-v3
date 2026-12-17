@@ -1,4 +1,5 @@
 import { roundMoney } from '../utils/crypto.ts';
+import { normalizeStoredKey } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { ApprovalError } from './approvalService.ts';
@@ -444,7 +445,7 @@ export async function getApprovalDetail(db: Db, propertyId: number, approvalId: 
       detail.expense = {
         category: cat?.name_ar || '',
         payee: exp.payee,
-        receipt_url: exp.receipt_path,
+        receipt_url: normalizeStoredKey(exp.receipt_path),
         no_receipt_reason: exp.no_receipt_reason || undefined,
         recorded_by: await userName(db, exp.recorded_by)
       };

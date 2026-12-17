@@ -1,11 +1,10 @@
 import { Router, type Response } from 'express';
 import type { Db } from '../db/database.ts';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { getDb, withTransaction } from '../db/database.ts';
-import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
+import { STORAGE_BUCKETS, StorageError, getObject, putObject } from '../db/storage.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import {
@@ -29,24 +28,18 @@ import {
 export const shiftRouter = Router();
 
 // ------------------------------------------------------------------ files
-// Payment-proof photos (migration 033): local disk for now,
-// data/uploads/payment-proofs/. The DB stores only the relative path —
-// the Supabase Storage move (bucket `payment-proofs`) is a later
-// migration. Same pattern as expense receipts.
+// Payment-proof photos (migration 033) + expense receipts: durable
+// storage (Vercel batch 2) — Supabase Storage buckets `payment-proofs`
+// / `expense-receipts` when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY
+// are set, local disk (data/uploads/<bucket>/) otherwise. The DB
+// stores only the storage key `<bucket>/<name>`.
 //
-// There is NO static route serving data/uploads/ (server/index.ts
-// serves only dist/), so these GETs are the auth-gated file-serving
-// endpoint — including for expense receipts, whose <img> could never
-// resolve against the API server before this change.
-const proofUploadDir = kelanyUploadDir('payment-proofs');
-ensureDir(proofUploadDir);
+// There is NO static route serving uploads (server/index.ts serves
+// only dist/) and no public/signed storage URLs: these GETs are the
+// auth-gated proxy that streams the bytes from whichever backend
+// holds them, permission checks unchanged.
 const proofUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, proofUploadDir),
-    filename: (_req, _file, cb) => {
-      cb(null, `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`);
-    }
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith('image/')) cb(null, true);
@@ -59,21 +52,35 @@ shiftRouter.post(
   requireAuth,
   requirePermission('payments.record'),
   proofUpload.single('file'),
-  (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
+  async (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الصورة مطلوب (حقل file)' });
       return;
     }
-    const rel = path.relative(path.resolve('.'), req.file.path).split(path.sep).join('/');
-    res.status(201).json({ path: rel });
+    const name = `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`;
+    try {
+      const key = await putObject(
+        STORAGE_BUCKETS.paymentProofs,
+        name,
+        req.file.buffer,
+        req.file.mimetype || 'image/jpeg'
+      );
+      res.status(201).json({ path: key });
+    } catch (err) {
+      if (err instanceof StorageError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
+      throw err;
+    }
   }
 );
 
-function serveUploadFile(dirName: string, allowedExts: string[]) {
-  return (req: AuthedRequest, res: Response) => {
+function serveUploadFile(bucket: string, allowedExts: string[]) {
+  return async (req: AuthedRequest, res: Response) => {
     const name = String(req.params.name || '');
-    // Resolve the name strictly INSIDE the uploads dir: reject
-    // traversal, absolute paths and unexpected extensions.
+    // Bare filename only: reject traversal, absolute paths and
+    // unexpected extensions before touching storage.
     if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
@@ -83,13 +90,23 @@ function serveUploadFile(dirName: string, allowedExts: string[]) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
-    const baseDir = kelanyUploadDir(dirName);
-    const full = path.resolve(baseDir, name);
-    if (!full.startsWith(baseDir + path.sep) || !fs.existsSync(full)) {
+    let obj;
+    try {
+      obj = await getObject(bucket, name);
+    } catch (err) {
+      if (err instanceof StorageError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
+      throw err;
+    }
+    if (!obj) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
-    res.sendFile(full);
+    res.set('Content-Type', obj.contentType);
+    res.set('Content-Disposition', `inline; filename="${name}"`);
+    res.send(obj.buffer);
   };
 }
 
@@ -97,14 +114,14 @@ shiftRouter.get(
   '/files/payment-proofs/:name',
   requireAuth,
   requirePermission('payments.view', 'shifts.view'),
-  serveUploadFile('payment-proofs', ['.jpg', '.jpeg', '.png', '.webp'])
+  serveUploadFile(STORAGE_BUCKETS.paymentProofs, ['.jpg', '.jpeg', '.png', '.webp'])
 );
 
 shiftRouter.get(
   '/files/expense-receipts/:name',
   requireAuth,
   requirePermission('expenses.view'),
-  serveUploadFile('expense-receipts', ['.jpg', '.jpeg', '.png', '.webp', '.pdf'])
+  serveUploadFile(STORAGE_BUCKETS.expenseReceipts, ['.jpg', '.jpeg', '.png', '.webp', '.pdf'])
 );
 
 // ------------------------------------------------------------------ shifts

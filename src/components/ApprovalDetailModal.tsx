@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { openStoredFile } from '../lib/storedFile';
 import { fmtMoney } from '../i18n';
 import { SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 
@@ -663,9 +664,9 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                       {det.expense.recorded_by && <KV label={ar ? 'سجّلها' : 'Recorded by'} value={det.expense.recorded_by} />}
                       {det.expense.receipt_url ? (
                         <div className="pt-1">
-                          <a href={det.expense.receipt_url} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold inline-flex items-center gap-1">
+                          <button type="button" onClick={() => { void openStoredFile(det.expense!.receipt_url!).catch(() => {}); }} className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold inline-flex items-center gap-1">
                             <Receipt className="w-3.5 h-3.5" /> {ar ? 'عرض الإيصال' : 'View receipt'}
-                          </a>
+                          </button>
                         </div>
                       ) : (
                         <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-semibold">

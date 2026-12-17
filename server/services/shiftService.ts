@@ -21,6 +21,7 @@ import { getBaseCurrency, getStoredRate } from './fxService.ts';
 import { getShiftDrawerFloat } from './settingsService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { normalizeStoredKey } from '../db/storage.ts';
 
 /**
  * Front-desk shifts (migration 033) — the digital envelope.
@@ -636,7 +637,7 @@ export async function buildEnvelope(db: Db, propertyId: number, shift: ShiftRow)
       container_name_ar: (r.container_name_ar as string | null) ?? null,
       container_kind: (r.container_kind as string | null) ?? null,
       gateway_reference: String(r.gateway_reference || ''),
-      proof_photo_path: (r.proof_photo_path as string | null) ?? null,
+      proof_photo_path: normalizeStoredKey(r.proof_photo_path as string | null),
       receipt_number: String(r.receipt_number || ''),
       payment_status: String(r.payment_status || ''),
       payee: (r.payee as string | null) ?? null,

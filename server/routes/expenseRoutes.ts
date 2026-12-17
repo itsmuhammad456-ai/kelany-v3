@@ -2,10 +2,9 @@ import { Router } from 'express';
 import type { Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
-import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { getDb, withTransaction } from '../db/database.ts';
-import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
+import { STORAGE_BUCKETS, StorageError, normalizeStoredKey, putObject } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import {
@@ -124,7 +123,7 @@ async function shapeExpense(db: Db, propertyId: number, expenseId: number): Prom
     payee: row.payee,
     expense_date: row.expense_date,
     notes: row.notes,
-    receipt_path: row.receipt_path,
+    receipt_path: normalizeStoredKey(row.receipt_path),
     no_receipt_reason: row.no_receipt_reason,
     status: row.status,
     recorded_by: row.recorded_by,
@@ -461,20 +460,13 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
 });
 
 // ===== RECEIPT UPLOAD =====
-// Local disk for now: data/uploads/expense-receipts/. This local dir
-// is the field that moves to Supabase Storage (a bucket, e.g.
-// expense-receipts) in the migration phase — no Supabase project
-// exists yet, so the DB stores only this relative path.
-const receiptUploadDir = kelanyUploadDir('expense-receipts');
-ensureDir(receiptUploadDir);
+// Durable storage (Vercel batch 2): Supabase Storage bucket
+// `expense-receipts` when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are
+// set, local disk (data/uploads/expense-receipts/) otherwise. The DB
+// stores only the storage key `expense-receipts/<name>`; downloads go
+// through the auth-gated GET /api/files/expense-receipts/:name proxy.
 const receiptUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, receiptUploadDir),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').toLowerCase().slice(0, 10) || '';
-      cb(null, `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
-    }
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith('image/') || file.mimetype === 'application/pdf') cb(null, true);
@@ -487,13 +479,28 @@ expenseRouter.post(
   requireAuth,
   requirePermission('expenses.record'),
   receiptUpload.single('file'),
-  (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
+  async (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الإيصال مطلوب (حقل file)' });
       return;
     }
-    const rel = path.relative(path.resolve('.'), req.file.path).split(path.sep).join('/');
-    res.status(201).json({ path: rel });
+    const ext = path.extname(req.file.originalname || '').toLowerCase().slice(0, 10) || '';
+    const name = `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+    try {
+      const key = await putObject(
+        STORAGE_BUCKETS.expenseReceipts,
+        name,
+        req.file.buffer,
+        req.file.mimetype || 'application/octet-stream'
+      );
+      res.status(201).json({ path: key });
+    } catch (err) {
+      if (err instanceof StorageError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
+      throw err;
+    }
   }
 );
 
