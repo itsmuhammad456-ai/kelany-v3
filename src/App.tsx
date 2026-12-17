@@ -43,6 +43,7 @@ const MyDevicesPage = lazy(() => import('./pages/MyDevicesPage').then((m) => ({ 
 const MyBoardPage = lazy(() => import('./pages/MyBoardPage').then((m) => ({ default: m.MyBoardPage })));
 const CheckInPage = lazy(() => import('./pages/CheckInPage').then((m) => ({ default: m.CheckInPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
+import { LiveSyncController, type LiveState } from './lib/liveSync';
 
 /** Shown while a lazy page chunk loads (first navigation to a route). */
 const PageLoading: React.FC = () => (
@@ -75,9 +76,10 @@ export default function App() {
   });
   const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [wsConnected, setWsConnected] = useState(false);
-  // 'connected' | 'reconnecting' (retrying with back-off) | 'failed'
-  // (AUTH_FAILED — the token is revoked/expired, retrying is pointless).
-  const [wsState, setWsState] = useState<'connected' | 'reconnecting' | 'failed'>('reconnecting');
+  // 'connected' | 'reconnecting' (retrying with back-off) | 'polling'
+  // (no socket server — Vercel — updates arrive by 45 s polling) |
+  // 'failed' (AUTH_FAILED — token revoked/expired, retrying pointless).
+  const [wsState, setWsState] = useState<LiveState>('reconnecting');
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
@@ -220,13 +222,17 @@ export default function App() {
       .finally(() => setBooting(false));
   }, []);
 
-  // Real-time WebSocket sync across devices & browser tabs.
-  // Notification events go to the notifications store (the bell updates
-  // live with no navigation and no page refresh); every other event
-  // keeps today's refreshSignal behaviour.
-  // Reconnect uses exponential back-off (3.5s → 7s → 15s → 30s cap,
-  // ±20% jitter) and STOPS after AUTH_FAILED — retrying forever on a
-  // revoked token used to spin the socket pointlessly.
+  // Real-time live sync across devices & browser tabs (Vercel batch 5).
+  // Local mode: WebSocket pushes instantly; reconnect uses capped
+  // exponential back-off + jitter, stops after AUTH_FAILED, and
+  // resyncs bell + live views so a dropped socket never leaves a
+  // stale screen. Vercel mode: no shared socket server exists, the
+  // handshake fails, and the controller falls back to polling
+  // /api/live/version every 45 s (DB-backed change counter), resyncing
+  // the same views when it moves — honest degradation, pill shows
+  // «تحديث دوري». Polling runs only while the socket is down and the
+  // tab is visible; a healthy local socket means zero polling.
+  // Logic lives in src/lib/liveSync.ts (unit-tested, fake timers).
   useEffect(() => {
     if (!user) return;
     const token = getStoredToken();
@@ -238,69 +244,32 @@ export default function App() {
     // socket goes to VITE_API_URL when set (WS_URL); same-origin fallback
     // keeps local dev and the all-in-one server working unchanged.
     const wsUrl = WS_URL || `${proto}//${window.location.host}/ws`;
-    const BACKOFF_MS = [3500, 7000, 15000, 30000];
-    let ws: WebSocket | null = null;
-    let alive = true;
-    let authFailed = false;
-    let attempt = 0;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const connect = () => {
-      if (!alive || authFailed) return;
-      setWsState('reconnecting');
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'AUTH', token }));
-      };
-      ws.onclose = () => {
-        setWsConnected(false);
-        if (!alive || authFailed) return;
-        // Exponential back-off with jitter, capped at 30s.
-        const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
-        attempt += 1;
-        const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-        setWsState('reconnecting');
-        reconnectTimer = setTimeout(connect, delay);
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === 'CONNECTED') {
-            setWsConnected(true);
-            setWsState('connected');
-            attempt = 0;
-            // Missed-event resync: the server stays stateless, the
-            // client re-fetches the bell list on every (re)connect.
-            notificationsStore.resync();
-            return;
-          }
-          if (msg.type === 'AUTH_FAILED') {
-            // The session is revoked/expired: stop retrying. The user
-            // must sign in again; the pill shows the session state.
-            authFailed = true;
-            setWsConnected(false);
-            setWsState('failed');
-            ws?.close();
-            return;
-          }
-          if (msg.type === 'NOTIFICATION_CREATED' && msg.payload?.notification) {
-            notificationsStore.prepend(msg.payload.notification as NotificationItem);
-            return;
-          }
-          if (msg.type && msg.type !== 'PONG') {
-            setRefreshSignal((s) => s + 1);
-          }
-        } catch {
-          // ignore
-        }
-      };
-    };
-
-    connect();
+    const controller = new LiveSyncController({
+      wsUrl,
+      token,
+      fetchVersion: async () => {
+        const res = await apiFetch<{ version: number }>('/api/live/version');
+        return res.version;
+      },
+      onEvent: () => setRefreshSignal((s) => s + 1),
+      onNotification: (n) => notificationsStore.prepend(n as NotificationItem),
+      onBellResync: () => notificationsStore.resync(),
+      onViewsResync: () => setRefreshSignal((s) => s + 1),
+      onState: (state) => {
+        setWsState(state);
+        setWsConnected(state === 'connected');
+      },
+    });
+    const onVisibility = () => controller.setVisible(document.visibilityState === 'visible');
+    const onOnline = () => controller.notifyOnline();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    controller.setVisible(document.visibilityState === 'visible');
+    controller.start();
     return () => {
-      alive = false;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      ws?.close();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      controller.stop();
     };
   }, [user]);
 

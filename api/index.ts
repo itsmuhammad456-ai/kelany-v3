@@ -12,9 +12,14 @@ import { createApp, createAppAsync } from '../server/index.ts';
  * push outbox drain) runs through the CRON_SECRET-gated,
  * idempotent GET|POST /api/cron/tick endpoint (batch 4, see
  * server/services/cronService.ts and the crons entry in
- * vercel.json), and the WebSocket live channel gets its serverless
- * seam in batch 5 (connections close at the 300 s function limit;
- * the client must reconnect). Local mode is untouched: `npm start`
+ * vercel.json), and live updates degrade to honest polling
+ * (batch 5): no WebSocket is wired here because instances don't
+ * share memory — a socket would look connected while silently
+ * going stale, and holding one open pins a 2 GB instance against
+ * the 360 GB-hours/month Hobby quota. Instead every broadcast
+ * increments a DB counter (migration 052) and socket-less clients
+ * poll GET /api/live/version every 45 s, resyncing when it moves.
+ * Local mode is untouched: `npm start`
  * still listens on PORT (3001) with WebSocket + in-process
  * schedulers, SQLite or Postgres by DATABASE_URL.
  *

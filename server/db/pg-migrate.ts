@@ -45,6 +45,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-e.sql',
     ids: ['051'],
   },
+  {
+    // Migration 052 (live_version, Vercel batch 5) ships separately
+    // for the same reason: the live cloud ledger holds 001-051, so
+    // 052 must apply alone (see schema-f.sql header).
+    file: 'schema-f.sql',
+    name: 'schema-f.sql',
+    ids: ['052'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

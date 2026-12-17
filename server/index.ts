@@ -25,6 +25,7 @@ import { opsRouter } from './routes/operationsRoutes.ts';
 import { shiftRouter } from './routes/shiftRoutes.ts';
 import { assistantRouter } from './routes/assistantRoutes.ts';
 import { cronRouter } from './routes/cronRoutes.ts';
+import { liveRouter } from './routes/liveRoutes.ts';
 import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
@@ -103,6 +104,9 @@ export function buildApp() {
   // cadence-agnostic scheduled work. Harmless locally — refuses
   // until CRON_SECRET is set; in-process schedulers unchanged.
   app.use('/api', cronRouter);
+  // Live-update polling marker (Vercel batch 5): authenticated,
+  // one PK lookup; the safety net when no WebSocket is healthy.
+  app.use('/api', liveRouter);
 
   // Serve built frontend in production if dist/ exists
   const distDir = path.resolve('./dist');

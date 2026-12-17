@@ -69,7 +69,7 @@ interface LayoutProps {
   onLogout: () => void;
   online: boolean;
   wsConnected: boolean;
-  wsState: 'connected' | 'reconnecting' | 'failed';
+  wsState: 'connected' | 'reconnecting' | 'polling' | 'failed';
   installPrompt: Event | null;
   onInstallPwa: () => void;
   /** Assistant group-draft handoff: open the booking wizard prefilled. */
@@ -382,15 +382,19 @@ export const Layout: React.FC<LayoutProps> = ({
           )}
 
           {/* Connection status — shows the live-sync state, including
-              "reconnecting…" while the socket retries with back-off and
-              "session ended" after AUTH_FAILED (retrying is pointless). */}
+              "reconnecting…" while the socket retries with back-off,
+              «تحديث دوري» when there is no socket server (Vercel) and
+              updates arrive by 45 s polling, and "session ended"
+              after AUTH_FAILED (retrying is pointless). */}
           <div
             className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium ${
               online && wsConnected
                 ? 'bg-emerald-400/20 text-emerald-300'
                 : wsState === 'failed'
                   ? 'bg-rose-400/20 text-rose-300'
-                  : 'bg-amber-400/20 text-amber-300'
+                  : online && wsState === 'polling'
+                    ? 'bg-sky-400/20 text-sky-300'
+                    : 'bg-amber-400/20 text-amber-300'
             }`}
           >
             {online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
@@ -403,9 +407,13 @@ export const Layout: React.FC<LayoutProps> = ({
                     ? lang === 'ar'
                       ? 'انتهت الجلسة — سجّل الدخول مجدداً'
                       : 'Session ended — sign in again'
-                    : lang === 'ar'
-                      ? 'إعادة الاتصال…'
-                      : 'Reconnecting…'}
+                    : wsState === 'polling'
+                      ? lang === 'ar'
+                        ? 'تحديث دوري'
+                        : 'Periodic updates'
+                      : lang === 'ar'
+                        ? 'إعادة الاتصال…'
+                        : 'Reconnecting…'}
             </span>
           </div>
 

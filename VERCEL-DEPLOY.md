@@ -27,11 +27,14 @@
   `vercel.json` الساعة 06:00 UTC (08:00 القاهرة شتاءً، 09:00 صيفًا).
   لازم تحط `CRON_SECRET` في متغيرات Vercel قبل النشر، شوف قسم
   «Cron» تحت.
-- **دفعة 5:** التحديثات اللحظية (WebSocket) تعيد الاتصال لوحدها —
-  الاتصال على Vercel بيقفل بعد 5 دقائق كحد أقصى.
+- ~~**دفعة 5:** التحديثات اللحظية (WebSocket) تعيد الاتصال لوحدها —
+  الاتصال على Vercel بيقفل بعد 5 دقائق كحد أقصى~~ — خلصت، بس
+  بصراحة: على Vercel مفيش تحديث لحظي، فيه تحديث دوري كل 45 ثانية
+  (الشريط فوق هيقول «تحديث دوري»). على كمبيوترك التحديث اللحظي
+  زي ما هو بالظبط. السبب تحت في قسم «Live updates».
 
-لحد ما الدفعات دي تخلص، التشغيل المحلي على كمبيوترك زي ما هو بالظبط:
-`npm start` على بورت 3001 بالتحديثات اللحظية والمهام المجدولة.
+**الدفعات الخمسة خلصت.** اللي فاضل قبل النشر خطواتك انت في
+اللوحات، مجمّعة في قائمة واحدة تحت: «Final pre-deploy checklist».
 
 ---
 
@@ -200,8 +203,9 @@ the bucket; nothing is silently lost.
 
 ## Creating the NEW Vercel project (Muhammad, dashboard)
 
-Do this only when told the batches are ready — batches 1–4 alone are
-not a usable deployment yet (WS reconnect lands in batch 5). Create the Storage buckets below before first deploy, and set
+Do this only when told the batches are ready — **all five batches
+are now done**; work through the «Final pre-deploy checklist» at
+the end of this file. Create the Storage buckets below before first deploy, and set
 `CRON_SECRET` (below) with the other env vars.
 
 1. Vercel dashboard → **Add New → Project** → Import
@@ -346,7 +350,10 @@ scheduler and login catch-up; the tick endpoint refuses until
 
 - Functions: 2 GB RAM, 1 vCPU, 300 s max per request; request body
   cap 4.5 MB (batch 3 compresses images client-side to a 3.5 MB target).
-- WebSocket connections close at 300 s; client reconnect is batch 5.
+- WebSocket connections would close at 300 s — and are not used on
+  Vercel at all (batch 5): live updates there are 45 s polling
+  against a DB change counter, honestly labelled «تحديث دوري».
+  Local mode keeps instant socket push. See «Live updates» below.
 - Cron on Hobby: daily (Schedules beta: every 15 min) — batch 4
   designs around it; minute-level reminders cannot fire while no
   instance is awake. See the Cron section below for the honest
@@ -357,3 +364,130 @@ scheduler and login catch-up; the tick endpoint refuses until
 - Hobby is officially non-commercial/personal use. If Vercel ever
   enforces that, the fallback is Pro ($20/month) or back to the
   PC + tunnel setup — data stays on Supabase either way.
+
+## What batch 5 changed (technical) — live updates
+
+**Verdict: no WebSocket on Vercel; honest polling instead.**
+Wiring the socket into the function was rejected for three reasons,
+in order of weight:
+
+1. **Cross-instance silence.** The broadcast client set lives in one
+   process's memory. On Vercel an event emitted on instance A never
+   reaches a client connected to instance B — the socket would look
+   connected while the screen silently goes stale. That is worse
+   than no socket.
+2. **Quota.** A held socket pins a 2 GB instance provisioned. The
+   Hobby quota is 360 GB-hours/month ≈ 180 instance-hours; one
+   reception tab connected around the clock burns it in about a
+   week, work-hours-only in about two. Polling costs almost
+   nothing (below).
+3. **Plumbing.** The function entry is an Express `(req, res)`
+   handler with no `http.Server` upgrade event for the `ws`
+   library to attach to; Vercel's socket model does not map
+   cleanly onto it.
+
+Design — the DB-backed twin of the broadcast:
+
+- **Migration 052** (`live_version`, SQLite + PG schema-f): one row
+  per property, a monotonic counter. Every `broadcastEvent` /
+  `broadcastNotification` — the exact 80 call sites that push to
+  local sockets — also increments it (fire-and-forget upsert,
+  identical syntax on both dialects; a marker failure never breaks
+  the mutation behind the broadcast).
+- **`GET /api/live/version`** (authenticated, any signed-in user of
+  the property): returns `{ version }`, one PK lookup. Reveals only
+  that something changed, never what.
+- **Client controller** (`src/lib/liveSync.ts`, unit-tested with
+  fake timers): socket first with the existing capped exponential
+  back-off (3.5 s → 30 s, ±20% jitter) and AUTH_FAILED terminal
+  state; **live-view resync on reconnect** (previously only the
+  bell resynced — a gap could leave rooms/dashboard stale);
+  polling **only while the socket is down and the tab is visible**;
+  hidden tab suspends timers, visible/online catches up
+  immediately; after 6 consecutive failures the socket probe
+  stretches to every 5 minutes (no reconnect storm on the weak
+  reception device; on Vercel the `/ws` handshake just fails
+  against the SPA fallback and costs no function invocation).
+- **Poll interval 45 s**: worst-case staleness under a minute at
+  the front desk; 80 tiny requests/hour/client, negligible Active
+  CPU against the 4 h/month quota even with several clients. The
+  first poll after a drop is a baseline read (no spurious resync);
+  a moved marker resyncs bell + live views. Poll 401 is terminal,
+  same as socket AUTH_FAILED.
+- **Pill honesty**: connected = «متصل» (emerald), transient retry =
+  «إعادة الاتصال…» (amber), settled polling = «تحديث دوري»
+  (sky), dead session = rose. Reception can tell instant from
+  periodic at a glance.
+- No presence/typing features exist in the codebase, so nothing
+  ephemeral needed degrading.
+- Local mode unchanged: instant socket push, zero polling while
+  healthy. One intentional micro-change: the `AUTH_REQUIRED`
+  handshake frame no longer bumps the refresh signal (it was a
+  spurious refetch at every connect).
+
+Honest behaviour comparison:
+
+| | Local (PC + tunnel) | Vercel |
+|---|---|---|
+| Booking/room change on another device | Instant | Within 45 s |
+| Notification bell | Instant | Within 45 s |
+| After a disconnect | Reconnect + full resync | Polling resync on marker move |
+| Cost while idle | PC electricity | ~0 (scale to zero) |
+
+## Final pre-deploy checklist (all batches)
+
+Muhammad's dashboard steps, in order. Nothing here touches
+`kelany.vercel.app` — new project only.
+
+1. **Supabase buckets** (kelany project `qpjrtylbfxqiehptwlbl` →
+   Storage): create `expense-receipts`, `payment-proofs`,
+   `room-photos` — each **Private**, **no policies**.
+   `ocr-documents` already exists; leave it.
+2. **New Vercel project**: Add New → Project → import
+   `itsmuhammad456-ai/kelany-v3`, branch `main`, name e.g.
+   `kelany-v3`, framework Vite (defaults from `vercel.json`).
+   Verify region **Frankfurt (fra1)** under Settings → Functions.
+3. **Environment variables** (Production scope; values pasted by
+   Muhammad in the dashboard, never in chat/repo):
+   `DATABASE_URL` (existing session-pooler string, unchanged —
+   do NOT switch to port 6543, see pooler note), `SUPABASE_URL`,
+   `SUPABASE_SERVICE_ROLE_KEY`, `CRON_SECRET` (long random value;
+   without it scheduled work refuses with 503).
+   Optional: `HR_QR_SECRET` (QR attendance), `KELANY_PG_POOL_MAX`.
+   Not needed: `PORT`, `VITE_API_URL`, `KELANY_DB_PATH`.
+4. **Cron**: nothing to configure — `vercel.json` already carries
+   the daily `0 6 * * *` UTC tick (08:00 Cairo winter / 09:00
+   summer; the endpoint's Cairo due-window absorbs DST). Optional
+   tightening later: Schedules beta every 15 min, or a free
+   external pinger on `/api/cron/tick` with the `CRON_SECRET`
+   Bearer header (see Cron section).
+5. **First deploy verification**: build log shows the function
+   bundle under the 250 MB limit (estimate ~140 MB); login page
+   loads; login works; rooms/employees load (real 28/29, money
+   zero); function logs show Postgres behaviour, never SQLite;
+   pill reads «تحديث دوري» (polling — expected on Vercel); a
+   change made on the phone appears on another device within
+   ~45 s; morning briefing arrives after 08:00 Cairo (or on first
+   login).
+6. **Trial protocol — the decision numbers**: with the PC **off**,
+   scan **10 ID cards** from the phone (front, real cards, normal
+   reception pace). Record: each scan's wall time, name + national
+   number read correctly or not, any error. Then read **Active
+   CPU** and **GB-hours** in the Vercel dashboard (Usage) and
+   divide by 10 → cost per scan. Thresholds: Hobby gives
+   4 Active-CPU-hours/month; the pre-trial estimate was ~15
+   CPU-seconds/scan → ~480 scans/month with half the quota left
+   for everything else (~16/day). If measured cost keeps the hotel
+   comfortably inside quota at real scan volume → stay on Vercel
+   Hobby. If scans alone would eat the quota, or scan wall time
+   is unusable at reception → decision point: Vercel Pro
+   ($20/month), or back to PC + tunnel (data on Supabase either
+   way, nothing to migrate back).
+7. **Security before real use**: the seed/test users with the
+   repo-public password must not front a public Vercel URL with
+   real data — change the manager/admin passwords (or remove test
+   users) before the trial link is shared with anyone. Same rule
+   as the tunnel.
+8. **Rollback**: stop using the Vercel URL; restart server +
+   tunnel on the PC. Database and uploaded files are already in
+   Supabase, so both modes see the same data.

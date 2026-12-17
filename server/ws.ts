@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { getDb } from './db/database.ts';
+import { bumpLiveVersionQuietly } from './services/liveVersionService.ts';
 
 interface ClientMeta {
   ws: WebSocket;
@@ -76,6 +77,10 @@ export function broadcastEvent(
   eventType: string,
   payload: Record<string, unknown> = {}
 ): void {
+  // DB-backed twin of this push (Vercel batch 5): socket-less clients
+  // poll the counter and resync when it moves. Fire-and-forget — a
+  // marker failure never breaks the mutation behind the broadcast.
+  bumpLiveVersionQuietly(propertyId);
   const message = JSON.stringify({
     type: eventType,
     propertyId,
@@ -114,6 +119,9 @@ export function broadcastNotification(
   audience: NotificationAudience,
   notification: Record<string, unknown>
 ): void {
+  // Same DB-backed marker as broadcastEvent: a polling client
+  // resyncs its bell (audience-scoped server-side) when it moves.
+  bumpLiveVersionQuietly(propertyId);
   const message = JSON.stringify({
     type: 'NOTIFICATION_CREATED',
     propertyId,
