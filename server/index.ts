@@ -24,6 +24,7 @@ import { channelRouter } from './routes/channelRoutes.ts';
 import { opsRouter } from './routes/operationsRoutes.ts';
 import { shiftRouter } from './routes/shiftRoutes.ts';
 import { assistantRouter } from './routes/assistantRoutes.ts';
+import { cronRouter } from './routes/cronRoutes.ts';
 import { ReservationError } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
@@ -98,6 +99,10 @@ export function buildApp() {
   app.use('/api', opsRouter);
   app.use('/api', shiftRouter);
   app.use('/api', assistantRouter);
+  // Cron tick (Vercel batch 4): CRON_SECRET-gated, idempotent,
+  // cadence-agnostic scheduled work. Harmless locally — refuses
+  // until CRON_SECRET is set; in-process schedulers unchanged.
+  app.use('/api', cronRouter);
 
   // Serve built frontend in production if dist/ exists
   const distDir = path.resolve('./dist');

@@ -597,10 +597,11 @@ export async function correctAttendance(
 export async function autoCheckoutOpenSessions(
   db: Db,
   propertyId: number,
-  actor: AuthUser | null
+  actor: AuthUser | null,
+  now: Date = new Date()
 ): Promise<{ closed: number; employeeIds: number[] }> {
   const settings = await getHrSettings(db, propertyId);
-  const today = cairoToday();
+  const today = cairoDateString(now);
   // Employees whose latest event is an open IN from a previous day.
   const rows = await db
     .prepare(

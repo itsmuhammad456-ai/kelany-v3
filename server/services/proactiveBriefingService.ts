@@ -71,8 +71,8 @@ async function propertyTimezone(db: Db, propertyId: number): Promise<string> {
   return row?.timezone || 'Africa/Cairo';
 }
 
-function expiresIn48h(): string {
-  return new Date(Date.now() + 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+function expiresIn48h(now: Date): string {
+  return new Date(now.getTime() + 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 /**
@@ -266,7 +266,7 @@ export async function runMorningBriefing(
       entityId: today,
       data: summary.data,
       dedupKey: `MORNING_BRIEFING:${today}`,
-      expiresAt: expiresIn48h()
+      expiresAt: expiresIn48h(now)
     });
     if (ids.length > 0) roles.push(roleCode);
   }

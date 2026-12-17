@@ -21,8 +21,12 @@
   الجهاز قبل الرفع لهدف 3.5 ميجا كحد أقصى، وصور البطاقة بتفضل
   2000 بكسل بجودة 85% زي ما هي (نفس مدخل الـ OCR المتقاس)،
   وصور الآيفون HEIC بتطلع رسالة واضحة بدل خطأ غامض.
-- **دفعة 4:** المهام المجدولة (ملخص الصبح، تنبيهات التحصيل، إرسال
-  الإشعارات) تبقى مواعيد Vercel Cron.
+- ~~**دفعة 4:** المهام المجدولة (ملخص الصبح، تنبيهات التحصيل، إرسال
+  الإشعارات) تبقى مواعيد Vercel Cron~~ — خلصت: نقطة واحدة
+  `/api/cron/tick` محمية بـ `CRON_SECRET`، وجدول يومي في
+  `vercel.json` الساعة 06:00 UTC (08:00 القاهرة شتاءً، 09:00 صيفًا).
+  لازم تحط `CRON_SECRET` في متغيرات Vercel قبل النشر، شوف قسم
+  «Cron» تحت.
 - **دفعة 5:** التحديثات اللحظية (WebSocket) تعيد الاتصال لوحدها —
   الاتصال على Vercel بيقفل بعد 5 دقائق كحد أقصى.
 
@@ -196,8 +200,9 @@ the bucket; nothing is silently lost.
 
 ## Creating the NEW Vercel project (Muhammad, dashboard)
 
-Do this only when told the batches are ready — batches 1–3 alone are
-not a usable deployment yet (schedulers/WS land in batches 4–5). Create the Storage buckets below before first deploy.
+Do this only when told the batches are ready — batches 1–4 alone are
+not a usable deployment yet (WS reconnect lands in batch 5). Create the Storage buckets below before first deploy, and set
+`CRON_SECRET` (below) with the other env vars.
 
 1. Vercel dashboard → **Add New → Project** → Import
    `itsmuhammad456-ai/kelany-v3`, branch `main`.
@@ -231,7 +236,7 @@ Optional / later:
 
 | Name | Notes |
 |---|---|
-| `CRON_SECRET` | Batch 4: Vercel Cron endpoints check it. Set a long random value when batch 4 lands. |
+| `CRON_SECRET` | **Required for scheduled work** (batch 4): long random value; Vercel Cron sends it as `Authorization: Bearer …` automatically once set. Without it the cron endpoint refuses (503) and no briefing/digests/push-drain ever fire on Vercel. |
 | `KELANY_PG_POOL_MAX` | Overrides the serverless pool size (default 2). |
 | `HR_QR_SECRET` | HR QR attendance signing; QR issue/scan stays disabled until set. |
 | `KELANY_VAPID_SUBJECT` | Push contact subject; VAPID keys themselves live in the DB (`push_config`), generated on first use — no env keys needed. |
@@ -257,6 +262,86 @@ without a code change to set the timezone per transaction. If
 session-pooler connection caps ever bite under many warm
 instances, that code change is the fix, not a blind env swap.
 
+## Cron / scheduled work (batch 4)
+
+Serverless has no always-on process, so scheduled work runs
+through one endpoint: **`GET|POST /api/cron/tick`**, gated by
+`CRON_SECRET` (Bearer token; unset secret = 503 refusal, never
+open — including locally, because the local server is reachable
+through the Cloudflare tunnel). The tick is cadence-agnostic and
+idempotent: the caller decides how often, the jobs decide what is
+due from the **Africa/Cairo** wall clock, and date-scoped dedup
+keys + atomic push-outbox claims mean duplicate calls in the same
+window send nothing twice. Each run is logged in `cron_runs`
+(migration 051; applies automatically on first boot, both
+dialects).
+
+What one tick does, per active property:
+
+1. **Notification digests** — arrivals/departures today, overdue
+   checkout, deposit unpaid, no-show, FX stale, collection
+   due/overdue, pending-aging escalation, and the **08:00 morning
+   briefing** (bell only, never a phone push; a no-op before 08:00
+   Cairo). The same code the login/front-desk trigger already
+   runs, so cron + login can never double-deliver.
+2. **Attendance auto-checkout** — closes still-open check-ins from
+   previous Cairo days at scheduled shift end (the existing
+   nightly-job function; previously manual-endpoint only).
+3. **Push outbox drain** — sends queued phone pushes with the
+   existing urgent-only routing. Runs after digests so this
+   tick's own notifications push in the same invocation. This is
+   the safety net for the fire-and-forget drain after each emit,
+   which a scaled-to-zero instance may freeze mid-flight.
+
+Not scheduled, by design: the weekly owner digest is an assistant
+answer on request (no delivery job exists to move), collection
+reminder windows are shown/stamped by the reception UI, and OCR
+worker cleanup is in-process only.
+
+### Schedule in vercel.json (Hobby daily)
+
+```json
+"crons": [{ "path": "/api/cron/tick", "schedule": "0 6 * * *" }]
+```
+
+06:00 UTC = **08:00 Cairo in winter** (UTC+2) and **09:00 in
+summer** (UTC+3, Egypt DST). The endpoint's Cairo due-window check
+absorbs the shift: the briefing can never fire before 08:00 Cairo
+or twice in a day — worst case it lands an hour late in summer,
+or earlier via the login catch-up. Vercel Cron sends the
+`CRON_SECRET` Bearer automatically once the env var exists;
+nothing else to configure for the daily schedule.
+
+### Honest cadence limits + the 15-minute options
+
+With **daily cron only**, anything that becomes due after the
+08:00/09:00 tick waits: an overdue-checkout alert for a 12:00
+checkout, or a phone push whose in-request drain froze, is
+delivered at the next tick or the next login/front-desk digest
+run — whichever comes first. Minute-level reminders cannot fire
+while no instance is awake; that is a Hobby-plan fact, not a code
+gap. Two ways to tighten it, **no code change needed** (the tick
+is idempotent at any cadence):
+
+- **Vercel Schedules beta** (if available on the project):
+  enable it in the Vercel dashboard and set the tick schedule to
+  every 15 minutes (`*/15 * * * *`). Check the project's
+  Schedules settings for the exact beta opt-in; if the beta is
+  not offered, use the pinger below.
+- **External pinger** (free): create a monitor on cron-job.org or
+  UptimeRobot hitting `https://<your-new-project>.vercel.app/api/cron/tick`
+  every 10–15 minutes with header
+  `Authorization: Bearer <CRON_SECRET>`. Note each ping wakes an
+  instance and spends a little Active CPU; 15-minute cadence is
+  ~96 short invocations/day, small next to OCR scans, but watch
+  the Hobby quota (4 Active-CPU-hours/month) in the dashboard
+  during the trial.
+
+Local mode is unchanged: `npm start` keeps the in-process 08:00
+scheduler and login catch-up; the tick endpoint refuses until
+`CRON_SECRET` is set in the local environment too.
+
+
 ## Known limits of the Hobby plan (checked 2026-12-14)
 
 - Functions: 2 GB RAM, 1 vCPU, 300 s max per request; request body
@@ -264,7 +349,8 @@ instances, that code change is the fix, not a blind env swap.
 - WebSocket connections close at 300 s; client reconnect is batch 5.
 - Cron on Hobby: daily (Schedules beta: every 15 min) — batch 4
   designs around it; minute-level reminders cannot fire while no
-  instance is awake.
+  instance is awake. See the Cron section below for the honest
+  cadence limits and the 15-minute options.
 - Quotas: 4 Active-CPU-hours + 360 GB-hours/month. Keep-alive
   pinging would burn provisioned-memory hours and is **not** used;
   instances scale to zero and cold-start on demand.

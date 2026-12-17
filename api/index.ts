@@ -7,14 +7,16 @@ import { createApp, createAppAsync } from '../server/index.ts';
  *
  * vercel.json rewrites every /api/* request to this function; the
  * Express app's own router does the real dispatching, exactly as on
- * the always-on server. There is NO listen() here and NO scheduler:
- * the morning-briefing scheduler, collection reminders and the push
- * outbox drain move to Vercel Cron endpoints in batch 4, and the
- * WebSocket live channel gets its serverless seam in batch 5
- * (connections close at the 300 s function limit; the client must
- * reconnect). Local mode is untouched: `npm start` still listens on
- * PORT (3001) with WebSocket + schedulers, SQLite or Postgres by
- * DATABASE_URL.
+ * the always-on server. There is NO listen() here and NO timer:
+ * scheduled work (morning briefing, digests, collection reminders,
+ * push outbox drain) runs through the CRON_SECRET-gated,
+ * idempotent GET|POST /api/cron/tick endpoint (batch 4, see
+ * server/services/cronService.ts and the crons entry in
+ * vercel.json), and the WebSocket live channel gets its serverless
+ * seam in batch 5 (connections close at the 300 s function limit;
+ * the client must reconnect). Local mode is untouched: `npm start`
+ * still listens on PORT (3001) with WebSocket + in-process
+ * schedulers, SQLite or Postgres by DATABASE_URL.
  *
  * The app is built lazily on the first request and cached on the
  * module, so a warm instance reuses it (and its small pg pool);

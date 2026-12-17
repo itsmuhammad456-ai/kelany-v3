@@ -20,24 +20,24 @@ import { roundMoney } from '../utils/crypto.ts';
  * unread. No scheduler, no background job, no business writes.
  */
 
-function todayInTimezone(timezone: string): string {
+function todayInTimezone(timezone: string, now: Date): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
-  }).formatToParts(new Date());
+  }).formatToParts(now);
   const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
-function timeInTimezone(timezone: string): string {
+function timeInTimezone(timezone: string, now: Date): string {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: timezone,
     hour: '2-digit',
     minute: '2-digit',
     hour12: false
-  }).formatToParts(new Date());
+  }).formatToParts(now);
   const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
   return `${get('hour')}:${get('minute')}`;
 }
@@ -48,8 +48,8 @@ function addDaysISO(dateStr: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function expiresIn48h(): string {
-  return new Date(Date.now() + 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+function expiresIn48h(now: Date): string {
+  return new Date(now.getTime() + 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 export interface DigestResult {
@@ -62,16 +62,20 @@ export interface DigestResult {
  * on the same day refreshes (never duplicates) the same rows.
  * Returns the type codes of rows created or refreshed this call.
  */
-export async function runNotificationDigests(db: Db, propertyId: number): Promise<DigestResult> {
+export async function runNotificationDigests(
+  db: Db,
+  propertyId: number,
+  now: Date = new Date()
+): Promise<DigestResult> {
   const created: string[] = [];
   const prop = await db.prepare('SELECT timezone, check_out_time FROM properties WHERE id = ?').get(propertyId) as
     | { timezone: string; check_out_time: string }
     | undefined;
   const timezone = prop?.timezone || 'Africa/Cairo';
   const checkOutTime = prop?.check_out_time || '12:00';
-  const today = todayInTimezone(timezone);
+  const today = todayInTimezone(timezone, now);
   const tomorrow = addDaysISO(today, 1);
-  const expiresAt = expiresIn48h();
+  const expiresAt = expiresIn48h(now);
   const baseCurrency = await getBaseCurrency(db, propertyId);
 
   const note = (type: string, ids: number[]) => {
@@ -168,7 +172,7 @@ export async function runNotificationDigests(db: Db, propertyId: number): Promis
   }
 
   // --- Overdue checkout: still CHECKED_IN past checkout time ---
-  const nowTime = timeInTimezone(timezone);
+  const nowTime = timeInTimezone(timezone, now);
   const overdue = await db
     .prepare(
       `SELECT s.id, s.check_out_date, r.room_number, b.booking_number
@@ -392,8 +396,8 @@ export async function runNotificationDigests(db: Db, propertyId: number): Promis
   // first login after 08:00 delivers the briefing instead of losing
   // it. Before 08:00 it is a no-op; after 08:00 the dedup key keeps
   // it to one row per role per day.
-  const briefing = await runMorningBriefing(db, propertyId);
+  const briefing = await runMorningBriefing(db, propertyId, now);
   if (briefing.created) created.push('MORNING_BRIEFING');
 
-  return { created, checkedAt: new Date().toISOString() };
+  return { created, checkedAt: now.toISOString() };
 }
