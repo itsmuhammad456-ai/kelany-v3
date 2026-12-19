@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Express } from 'express';
-import { createApp, createAppAsync } from '../server/index.ts';
+import { createApp, createAppAsync } from './index.ts';
 
 /**
  * Vercel serverless entry (batch 1 of the Vercel adaptation).

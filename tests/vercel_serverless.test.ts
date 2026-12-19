@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Vercel batch 1 smoke test: the serverless handler in api/index.ts
+ * Vercel batch 1 smoke test: the serverless handler in server/vercelEntry.ts (bundled to dist-server/index.js for Vercel, see api/index.js shim)
  * must serve requests WITHOUT listen(), schedulers or WebSocket —
  * health, login, and one authenticated read — against a throwaway
  * SQLite test DB (the handler's non-Vercel fallback boot; on Vercel
@@ -27,7 +27,7 @@ test('vercel serverless handler: health + login + authenticated read, no listen(
   delete process.env.VERCEL;
   process.env.KELANY_DB_PATH = dbPath;
 
-  const { default: handler } = await import('../api/index.ts');
+  const { default: handler } = await import('../server/vercelEntry.ts');
   const server = http.createServer((req, res) => {
     void handler(req, res);
   });

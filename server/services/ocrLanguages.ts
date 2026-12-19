@@ -12,7 +12,7 @@
 // chi_sim 13.1 MB, chi_tra 13 MB.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolveServerPath } from '../utils/paths.ts';
 
 export type LanguageSetId = 'core' | 'core-accurate' | 'cjk-sim' | 'cjk-tra' | 'cjk-accurate';
 
@@ -55,7 +55,7 @@ export const BUNDLED_FAST_SIZES: Record<string, number> = { eng: 4113088, ara: 1
  * pull with an empty data/tessdata/ and no network at all.
  */
 export function bundledTessdataDir(tier: 'fast' | 'standard' = 'fast'): string {
-  return fileURLToPath(new URL(`../assets/tessdata/${tier}`, import.meta.url));
+  return resolveServerPath('assets', 'tessdata', tier);
 }
 
 function downloadUrls(lang: string, tier: 'fast' | 'standard'): string[] {

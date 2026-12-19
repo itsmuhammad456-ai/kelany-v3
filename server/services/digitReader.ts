@@ -30,6 +30,7 @@
 import fs from 'node:fs';
 import sharp from 'sharp';
 import { EGYPT_GOVERNORATES, parseEgyptianNationalId } from './egyptianId.ts';
+import { resolveServerPath } from '../utils/paths.ts';
 
 export const DIGIT_READER_VERSION = 'template-v9';
 
@@ -47,7 +48,7 @@ export const DIGIT_READER_VERSION = 'template-v9';
  * here are ~4.5x upscales, not production input).
  */
 export const DIGIT_GATE_MSE = 0.1;
-const BANK_PATH = new URL('../assets/digit-templates/bank-v5.json', import.meta.url);
+const BANK_PATH = resolveServerPath('assets', 'digit-templates', 'bank-v5.json');
 const GLYPH_W = 20;
 const GLYPH_H = 28;
 const GLYPH_N = GLYPH_W * GLYPH_H;

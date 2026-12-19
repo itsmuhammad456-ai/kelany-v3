@@ -21,6 +21,7 @@
 
 import fs from 'node:fs';
 import { TrigramIndex, levenshteinWeighted, substitutionCostFromGroups, type NameIndexEntry } from './nameIndex.ts';
+import { resolveServerPath } from '../utils/paths.ts';
 
 export interface LatinNameCorrection {
   corrected: string;
@@ -52,7 +53,7 @@ interface RawLatinDictionary {
   family: string[];
 }
 
-const LATIN_DICTIONARY_PATH = new URL('../assets/latin-names.json', import.meta.url);
+const LATIN_DICTIONARY_PATH = resolveServerPath('assets', 'latin-names.json');
 
 let cachedRaw: RawLatinDictionary | null = null;
 let cachedIndex: NameIndexEntry[] | null = null;

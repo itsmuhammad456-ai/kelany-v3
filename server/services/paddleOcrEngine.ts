@@ -33,14 +33,14 @@
 //   small skew is already handled by the deskew step in ocrPreprocess.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import * as ort from 'onnxruntime-node';
 import { OcrEngineError, type OcrJobResult, type RecognizeOptions } from './ocrWorkerPool.ts';
+import { resolveServerPath } from '../utils/paths.ts';
 
 /** Models bundled with the repo (like server/assets/tessdata/fast/). */
 export function onnxModelDir(): string {
-  return fileURLToPath(new URL('../assets/onnx', import.meta.url));
+  return resolveServerPath('assets', 'onnx');
 }
 
 /** Pinned on-disk sizes (bytes). A size mismatch means the file on disk

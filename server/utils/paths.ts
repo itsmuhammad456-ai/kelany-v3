@@ -1,5 +1,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * Resolve a file/dir inside the repo's server/ tree (assets,
+ * migrations-pg SQL) in every runtime layout:
+ *  - local `node server/index.ts`: this module is server/utils/, so
+ *    ../<segments> is server/<segments>;
+ *  - Vercel: server code is esbuild-bundled into dist-server/index.js
+ *    (scripts/build-vercel-api.mjs), so import.meta.url points there
+ *    and ../server/<segments> is the copy shipped via includeFiles
+ *    in vercel.json; cwd is the function root (/var/task) too.
+ * Plain `new URL('../assets/...', import.meta.url)` at call sites
+ * broke under bundling, hence this helper. First existing candidate
+ * wins; if none exists the cwd-based path is returned so error
+ * messages name the expected location.
+ */
+export function resolveServerPath(...segments: string[]): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(process.cwd(), 'server', ...segments),
+    path.resolve(moduleDir, '..', 'server', ...segments),
+    path.resolve(moduleDir, '..', ...segments),
+    path.resolve(moduleDir, '..', '..', 'server', ...segments),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
 
 /**
  * Upload base directory.

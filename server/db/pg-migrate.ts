@@ -1,11 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { getDb } from './pg.ts';
+import { resolveServerPath } from '../utils/paths.ts';
 
-const MIGRATIONS_DIR = fileURLToPath(
-  new URL('./migrations-pg/', import.meta.url)
-);
+const MIGRATIONS_DIR = resolveServerPath('db', 'migrations-pg');
 
 interface PgMigrationFile {
   file: string;

@@ -22,6 +22,7 @@
 
 import fs from 'node:fs';
 import { TrigramIndex, levenshteinWeighted, substitutionCostFromGroups, type NameIndexEntry } from './nameIndex.ts';
+import { resolveServerPath } from '../utils/paths.ts';
 
 export interface NameCorrection {
   /** Canonical dictionary spelling (joined for multi-word names). */
@@ -56,7 +57,7 @@ interface RawDictionary {
   family: string[];
 }
 
-const DICTIONARY_PATH = new URL('../assets/egyptian-names.json', import.meta.url);
+const DICTIONARY_PATH = resolveServerPath('assets', 'egyptian-names.json');
 
 let cachedRaw: RawDictionary | null = null;
 let cachedIndex: Array<{ norm: string; canonical: string }> | null = null;

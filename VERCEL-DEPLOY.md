@@ -40,7 +40,13 @@
 
 ## What batch 1 changed (technical)
 
-- `api/index.ts` — serverless entry: lazily builds the Express app
+- `api/index.js` — committed shim re-exporting the esbuild bundle
+  `dist-server/index.js` (built from `server/vercelEntry.ts` by
+  `scripts/build-vercel-api.mjs` in buildCommand; app code bundled,
+  packages external so nft traces node_modules). Importing the .ts
+  source directly crashed the function: @vercel/node transpiles only
+  the entry and nft cannot parse the .ts graph. The entry lazily
+  builds the Express app
   once per warm instance (`createAppAsync` on Postgres when
   `DATABASE_URL` is set) and exports a `(req, res)` handler. No
   `listen()`, no schedulers, no WebSocket in serverless mode.
