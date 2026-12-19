@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText } from 'lucide-react';
+import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText, Minus, Plus } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
+import { rankRoomsForGuests, roomCapacity, roomFit, suggestionSummary } from '../../lib/roomSuggestions';
 import { addDaysISO as wizardAddDaysISO } from '../../lib/dates';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
@@ -153,6 +154,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [ocrOpen, setOcrOpen] = useState(false);
   const [checkIn, setCheckIn] = useState(todayStr);
   const [checkOut, setCheckOut] = useState(tomorrowStr);
+  // Guest count sits next to the dates (Muhammad, 2026-12-19): rooms are
+  // suggested exact-capacity first, then the next size up.
+  const [guestCount, setGuestCount] = useState(2);
   const [availRooms, setAvailRooms] = useState<RoomOption[]>([]);
   const [availSuites, setAvailSuites] = useState<SuiteOption[]>([]);
   const [availLoading, setAvailLoading] = useState(false);
@@ -250,6 +254,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setStep(1);
       setCheckIn(initialCheckInDate ?? todayStr);
       setCheckOut(initialCheckOutDate ?? tomorrowStr);
+      setGuestCount(2);
       setAvailRooms([]);
       setAvailSuites([]);
       setFetchedRange(null);
@@ -482,7 +487,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           roomTypeName: ar ? r.room_type_name_ar : r.room_type_name_en,
           checkInDate: checkIn,
           checkOutDate: checkOut,
-          adults: 1,
+          // Pre-fill occupancy from the requested guest count, capped by
+          // the room's adult capacity; per-room config stays editable.
+          adults: Math.max(1, Math.min(guestCount, r.max_adults || guestCount)),
           children: 0,
           guestIds: []
         }
@@ -798,7 +805,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               per-room configuration appears below once rooms are picked. */}
           {step === 1 && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
                 <div>
                   <label className="label">{ar ? 'تاريخ الوصول' : 'Check-in Date'}</label>
                   <input type="date" value={checkIn} onChange={e => setCheckIn(e.target.value)} className="input" />
@@ -807,12 +814,24 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <label className="label">{ar ? 'تاريخ المغادرة' : 'Check-out Date'}</label>
                   <input type="date" value={checkOut} onChange={e => setCheckOut(e.target.value)} className="input" />
                 </div>
+                <div>
+                  <label className="label">{ar ? 'عدد النزلاء' : 'Guests'}</label>
+                  <div className="flex items-center gap-1">
+                    <button type="button" aria-label={ar ? 'تقليل عدد النزلاء' : 'Fewer guests'} onClick={() => setGuestCount(c => Math.max(1, c - 1))} className="btn-secondary px-2 py-2 cursor-pointer disabled:opacity-40" disabled={guestCount <= 1}>
+                      <Minus className="w-4 h-4" />
+                    </button>
+                    <input type="number" min={1} max={50} value={guestCount} onChange={e => setGuestCount(Math.min(50, Math.max(1, Number(e.target.value) || 1)))} className="input text-center font-bold" />
+                    <button type="button" aria-label={ar ? 'زيادة عدد النزلاء' : 'More guests'} onClick={() => setGuestCount(c => Math.min(50, c + 1))} className="btn-secondary px-2 py-2 cursor-pointer">
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
                 <button onClick={() => fetchAvailability()} disabled={availLoading} className="btn-primary flex items-center justify-center gap-2">
                   {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
                 </button>
               </div>
               <p className="text-[11px] text-slate-500">
-                {ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة — اختر غرفة أو أكثر، ثم خصّص كل غرفة بالأسفل.' : 'Only actually available rooms will be shown for this range — pick one or more rooms, then configure each one below.'}
+                {ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة، مرتبة حسب عدد النزلاء: المناسبة بالضبط أولاً ثم الأكبر — اختر غرفة أو أكثر، ثم خصّص كل غرفة بالأسفل.' : 'Only actually available rooms will be shown for this range, ranked by guest count: exact fit first, then larger — pick one or more rooms, then configure each one below.'}
               </p>
               {datesStale && (
                 <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
@@ -848,6 +867,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                           </span>
                         </div>
                         <div className="flex flex-wrap gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
+                          <span className="flex items-center gap-1"><Users className="w-3.5 h-3.5" />{ar ? `يسع ${roomCapacity(suite)}` : `Sleeps ${roomCapacity(suite)}`}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            roomFit(roomCapacity(suite), guestCount) === 'exact' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+                              : roomFit(roomCapacity(suite), guestCount) === 'larger' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                          }`}>
+                            {roomFit(roomCapacity(suite), guestCount) === 'exact' ? (ar ? 'مناسب' : 'Exact fit') : roomFit(roomCapacity(suite), guestCount) === 'larger' ? (ar ? 'أكبر' : 'Larger') : (ar ? 'لا يناسب العدد' : 'Too small')}
+                          </span>
                           <span>{ar ? 'سعر السويت الكامل:' : 'Whole suite:'} <strong className="text-violet-700 dark:text-violet-300">{fmtMoney(suite.whole_rate, baseCurrency)} / {ar ? 'ليلة' : 'night'}</strong></span>
                           <span>{ar ? 'مجموع الغرف:' : 'Rooms sum:'} <strong>{fmtMoney(roomsSum, baseCurrency)}</strong></span>
                           <span className="text-emerald-600 font-bold">{ar ? `وفّر ${fmtMoney(Math.max(roomsSum - suite.whole_rate, 0), baseCurrency)}` : `Save ${fmtMoney(Math.max(roomsSum - suite.whole_rate, 0), baseCurrency)}`}</span>
@@ -886,11 +913,22 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </span>
                 <span className="text-blue-600 font-bold">{ar ? `المختار: ${stays.length}` : `Selected: ${stays.length}`}</span>
               </div>
+              {(() => {
+                const summary = suggestionSummary(availRooms, guestCount);
+                if (summary.exact > 0) return null;
+                return (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+                    {summary.larger > 0
+                      ? (ar ? `لا توجد غرفة بسعة ${guestCount} بالضبط في هذه التواريخ — الأقرب الأكبر معروض أولاً.` : `No room sleeps exactly ${guestCount} for these dates — the next size up is shown first.`)
+                      : (ar ? `لا توجد غرفة تسع ${guestCount} نزلاء في هذه التواريخ — الغرف الأصغر بالأسفل ولا تناسب العدد.` : `No room sleeps ${guestCount} guests for these dates — the smaller rooms below do not fit the count.`)}
+                  </div>
+                );
+              })()}
               {availRooms.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500 border border-dashed rounded-xl">{ar ? 'لا توجد غرف متاحة في هذه التواريخ' : 'No rooms available for selected dates'}</div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
-                  {availRooms.map(r => {
+                  {rankRoomsForGuests(availRooms, guestCount).map(({ room: r, capacity, fit }) => {
                     const selected = stays.some(s => s.roomId === r.id);
                     const inChosenSuite = suiteChoice !== null && r.suite_id === suiteChoice.suiteId;
                     return (
@@ -911,6 +949,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                           <span className="text-xs font-bold text-emerald-600">{fmtMoney(r.base_rate, baseCurrency)}</span>
                         </div>
                         <div className="text-xs text-slate-600 dark:text-slate-300 mt-1">{ar ? r.room_type_name_ar : r.room_type_name_en}</div>
+                        <div className="flex items-center gap-1.5 mt-1">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            fit === 'exact' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+                              : fit === 'larger' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                          }`}>
+                            {fit === 'exact' ? (ar ? 'مناسبة' : 'Exact fit') : fit === 'larger' ? (ar ? 'أكبر' : 'Larger') : (ar ? 'لا تناسب العدد' : 'Too small')}
+                          </span>
+                          <span className="text-[11px] text-slate-500 flex items-center gap-1"><Users className="w-3.5 h-3.5" />{ar ? `تسع ${capacity}` : `Sleeps ${capacity}`}</span>
+                        </div>
                         <div className="text-[11px] text-slate-400 mt-0.5">{r.building_name_ar} • {r.floor_name_ar}</div>
                         {r.suite_id && (
                           <div className="text-[11px] font-bold text-violet-600 mt-1">
