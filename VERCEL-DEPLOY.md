@@ -58,7 +58,7 @@
   Supabase project); `server/assets/**` (tessdata + ONNX models)
   included in the function bundle; onnxruntime CUDA/TensorRT
   providers and non-linux-x64 binaries excluded (see bundle size).
-- `server/db/pg.ts` — pool sized for serverless: max 2 per instance
+- `server/db/pg.ts` — pool sized for serverless: max 1 per instance
   on Vercel (10 locally, unchanged), `KELANY_PG_POOL_MAX` overrides.
 - `server/utils/paths.ts` — upload dirs default to
   `/tmp/kelany-uploads` on Vercel (the deployment filesystem is
@@ -238,7 +238,7 @@ Required on Vercel:
 
 | Name | Notes |
 |---|---|
-| `DATABASE_URL` | Supabase Postgres connection string. His existing **session pooler** string works unchanged. See pooler note below. |
+| `DATABASE_URL` | Supabase Postgres connection string — **transaction pooler** (port 6543) on Vercel. See pooler note below. |
 | `SUPABASE_URL` | Supabase project URL. Required: uploads depend on it (batch 2). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend-only; never in repo/chat. |
 
@@ -247,7 +247,7 @@ Optional / later:
 | Name | Notes |
 |---|---|
 | `CRON_SECRET` | **Required for scheduled work** (batch 4): long random value; Vercel Cron sends it as `Authorization: Bearer …` automatically once set. Without it the cron endpoint refuses (503) and no briefing/digests/push-drain ever fire on Vercel. |
-| `KELANY_PG_POOL_MAX` | Overrides the serverless pool size (default 2). |
+| `KELANY_PG_POOL_MAX` | Overrides the serverless pool size (default 1). |
 | `HR_QR_SECRET` | HR QR attendance signing; QR issue/scan stays disabled until set. |
 | `KELANY_VAPID_SUBJECT` | Push contact subject; VAPID keys themselves live in the DB (`push_config`), generated on first use — no env keys needed. |
 | `KELANY_ALLOWED_ORIGINS` | Only for cross-origin frontends. Same-domain Vercel deployment does not need it. |
@@ -260,17 +260,22 @@ and API share the domain; leave unset), `KELANY_DB_PATH` /
 
 ### Pooler note (session vs transaction)
 
-His current `DATABASE_URL` uses the Supabase **session pooler**
-(port 5432) because the code pins the session timezone to UTC at
-connection startup (`options: '-c timezone=UTC'` in
-`server/db/pg.ts`) — date filters depend on it. That keeps working
-on Vercel unchanged, with the pool capped at 2 per instance.
-The **transaction pooler** (port 6543) multiplexes better for
-serverless but does not preserve session-level settings, so the
-UTC pin would silently stop applying — do not switch to 6543
-without a code change to set the timezone per transaction. If
-session-pooler connection caps ever bite under many warm
-instances, that code change is the fix, not a blind env swap.
+On Vercel, `DATABASE_URL` should use the Supabase **transaction
+pooler** (same host/user/password, port **6543**). The session
+pooler (port 5432) caps total clients at pool_size 15, shared
+with the PC server; concurrent serverless instances exhausted it
+live on 2026-12-19 (`EMAXCONNSESSION`). The codebase was audited
+for transaction-mode compatibility: no session state (no
+`SET`/`LISTEN`/advisory locks/temp tables), transactions pin a
+client only for their duration, pg sends unnamed statements, and
+the UTC timezone pin rides the startup `options` parameter
+(`options: '-c timezone=UTC'` in `server/db/pg.ts`), which
+Supavisor passes in both modes — and Supabase's database default
+timezone is UTC regardless, so `date()` filters behave the same.
+The PC server keeps the session pooler (5432) unchanged; only the
+Vercel env value changes port. Code-side, the serverless pool
+defaults to max 1 per instance with a 5 s idle timeout, and
+connect-refused errors retry with backoff.
 
 ## Cron / scheduled work (batch 4)
 
@@ -455,7 +460,7 @@ Muhammad's dashboard steps, in order. Nothing here touches
    Verify region **Frankfurt (fra1)** under Settings → Functions.
 3. **Environment variables** (Production scope; values pasted by
    Muhammad in the dashboard, never in chat/repo):
-   `DATABASE_URL` (existing session-pooler string, unchanged —
+   `DATABASE_URL` (transaction-pooler string, port 6543 —
    do NOT switch to port 6543, see pooler note), `SUPABASE_URL`,
    `SUPABASE_SERVICE_ROLE_KEY`, `CRON_SECRET` (long random value;
    without it scheduled work refuses with 503).

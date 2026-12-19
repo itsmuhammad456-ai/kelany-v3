@@ -45,16 +45,25 @@ function getPool(): Pool {
     );
   }
   // Serverless (Vercel): many short-lived instances may exist at
-  // once, each with its own pool — keep it tiny so the Supabase
-  // pooler is not exhausted (session pooler caps total sessions).
+  // once, each with its own pool. The Supabase SESSION pooler caps
+  // total clients at pool_size 15, shared with Muhammad's PC
+  // server — concurrent instances at max 2 exhausted it live
+  // (EMAXCONNSESSION, 2026-12-19). Default 1 per instance and a
+  // short idle timeout so frozen instances release clients fast.
+  // The durable fix is the TRANSACTION pooler (same host, port
+  // 6543) for the Vercel DATABASE_URL: this codebase keeps no
+  // session state (no SET/LISTEN/advisory locks/temp tables;
+  // timezone rides the startup `options` parameter, which
+  // Supavisor passes in both modes; pg sends unnamed statements),
+  // so transaction mode is compatible — see VERCEL-DEPLOY.md.
   // KELANY_PG_POOL_MAX overrides in both modes; local/always-on
   // behaviour is unchanged (max 10, 30 s idle).
   const serverless = Boolean(process.env.VERCEL);
-  const poolMax = Number(process.env.KELANY_PG_POOL_MAX) || (serverless ? 2 : 10);
+  const poolMax = Number(process.env.KELANY_PG_POOL_MAX) || (serverless ? 1 : 10);
   pool = new Pool({
     connectionString,
     max: poolMax,
-    idleTimeoutMillis: serverless ? 10000 : 30000,
+    idleTimeoutMillis: serverless ? 5000 : 30000,
     connectionTimeoutMillis: 5000,
     // Let a frozen serverless instance release its sockets instead
     // of holding pooler sessions open between invocations.
@@ -64,7 +73,58 @@ function getPool(): Pool {
     // which match the SQLite (UTC) behaviour only under a UTC session.
     options: '-c timezone=UTC',
   });
+  // An idle client error (pooler restart, network drop) must never
+  // crash the function process: pg emits 'error' on the pool and an
+  // unhandled emission throws. Log and let the pool replace it.
+  pool.on('error', (err) => {
+    console.error('[Kelany HMS] pg pool idle client error:', err.message);
+  });
   return pool;
+}
+
+/**
+ * Errors that happen BEFORE a statement executes — the pooler
+ * refused the connection (EMAXCONNSESSION / SQLSTATE 53300) or the
+ * pool could not hand out a client in time. Retrying these is safe
+ * for any statement, including writes: nothing ran. Mid-query
+ * failures (ECONNRESET etc.) are deliberately NOT retried — the
+ * outcome of the statement would be unknown.
+ */
+export function isConnectRefusedError(err: unknown): boolean {
+  const e = err as { message?: string; code?: string } | null;
+  const msg = e?.message ?? '';
+  return (
+    e?.code === '53300' ||
+    msg.includes('EMAXCONNSESSION') ||
+    msg.includes('max clients reached') ||
+    msg.includes('timeout expired when trying to connect')
+  );
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Run `fn`, retrying connect-refused errors with backoff
+ * (250/500/1000/2000 ms + jitter). Only outside an explicit
+ * transaction — inside one the client is already connected and a
+ * retry would corrupt the transaction boundary.
+ */
+export async function withConnectRetry<T>(fn: () => Promise<T>): Promise<T> {
+  const delays = [250, 500, 1000, 2000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (
+        attempt >= delays.length ||
+        txStore.getStore() ||
+        !isConnectRefusedError(err)
+      ) {
+        throw err;
+      }
+      await sleep(delays[attempt] + Math.random() * 100);
+    }
+  }
 }
 
 function getExecutor(): Pool | PoolClient {
@@ -199,15 +259,15 @@ function prepareStatement(sql: string): PreparedStatement {
 
   return {
     async get(...params: unknown[]): Promise<any | undefined> {
-      const res = await getExecutor().query(pgSql, [...params]);
+      const res = await withConnectRetry(() => getExecutor().query(pgSql, [...params]));
       return res.rows[0] ?? undefined;
     },
     async all(...params: unknown[]): Promise<any[]> {
-      const res = await getExecutor().query(pgSql, [...params]);
+      const res = await withConnectRetry(() => getExecutor().query(pgSql, [...params]));
       return res.rows;
     },
     async run(...params: unknown[]): Promise<RunResult> {
-      const res = await getExecutor().query(runSql, [...params]);
+      const res = await withConnectRetry(() => getExecutor().query(runSql, [...params]));
       const changes = res.rowCount ?? 0;
       if (isInsert) {
         const row = res.rows?.[0];
@@ -228,7 +288,7 @@ export function getDb(): PgAdapter {
   return {
     prepare: prepareStatement,
     exec: async (sql: string): Promise<void> => {
-      await getPool().query(sql);
+      await withConnectRetry(() => getPool().query(sql));
     },
   };
 }
@@ -256,7 +316,7 @@ export async function withTransaction<T>(
     }
   }
 
-  const client = await getPool().connect();
+  const client = await withConnectRetry(() => getPool().connect());
   try {
     await client.query('BEGIN');
     const result = await txStore.run({ client, depth: 1 }, fn);
