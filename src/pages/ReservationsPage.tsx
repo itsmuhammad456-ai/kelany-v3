@@ -961,7 +961,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         initialCheckOutDate={wizardDraft?.checkOut}
         initialRoomId={wizardDraft?.roomId ?? null}
         onClose={() => setWizardOpen(false)}
-        onCreated={(newId) => { loadBookings(); loadGroups(); setDetailsBookingId(newId); }}
+        onCreated={(newId, action) => { loadBookings(); loadGroups(); if (action !== 'refresh') setDetailsBookingId(newId); }}
       />
 
       {/* Stay Action Modal */}

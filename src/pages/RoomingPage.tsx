@@ -593,7 +593,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           initialCheckInDate={wizard.checkIn} initialCheckOutDate={wizard.checkOut}
           initialRoomId={wizard.roomId}
           onClose={() => setWizard((w) => ({ ...w, open: false }))}
-          onCreated={(newId) => { setWizard((w) => ({ ...w, open: false })); reloadAll(); if (onOpenBooking) onOpenBooking(newId); }}
+          onCreated={(newId, action) => { reloadAll(); if (action !== 'refresh') { setWizard((w) => ({ ...w, open: false })); if (onOpenBooking) onOpenBooking(newId); } }}
         />
       )}
       {payBooking && (
@@ -622,6 +622,31 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
                   ? `السعر المطبَّق على الليالي المضافة: ${fmtMoney(detail?.stays.find((s) => s.id === extendStay.id)?.nightly_rate ?? selectedRoom?.effective_rate ?? 0, detail?.booking.currency || baseCurrency)} /ليلة — نفس سعر الإقامة الحالي، بلا تغيير سعر.`
                   : `Rate applied to the added nights: ${fmtMoney(detail?.stays.find((s) => s.id === extendStay.id)?.nightly_rate ?? selectedRoom?.effective_rate ?? 0, detail?.booking.currency || baseCurrency)} /night — the stay's current rate, no rate change.`}
               </p>
+              {(() => {
+                const addedNights = nightsBetween(extendStay.check_out_date, extendDate || extendStay.check_out_date);
+                const rate = detail?.stays.find((st) => st.id === extendStay.id)?.nightly_rate ?? selectedRoom?.effective_rate ?? 0;
+                const cur = detail?.booking.currency || baseCurrency;
+                const dueNow = detail ? guestDueOf(detail.financials) : 0;
+                if (addedNights <= 0) return null;
+                return (
+                  <div className="mt-2 p-2.5 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-900/40 font-semibold">
+                    {ar
+                      ? `التمديد: ${addedNights} ليلة × ${fmtMoney(rate, cur)} = ${fmtMoney(addedNights * rate, cur)} — المستحق بعد التمديد تقريبًا ${fmtMoney(dueNow + addedNights * rate, cur)} (قبل أي خصم أو ضريبة مطبقة على الحجز). لو الغرفة محجوزة بعد كده الخادم هيرفض ويقولك.`
+                      : `Extension: ${addedNights} night(s) × ${fmtMoney(rate, cur)} = ${fmtMoney(addedNights * rate, cur)} — due after extension ≈ ${fmtMoney(dueNow + addedNights * rate, cur)} (before any booking discount/tax). If the room is booked afterwards the server refuses and says so.`}
+                  </div>
+                );
+              })()}
+              <div className="flex gap-1.5 mt-2">
+                {[1, 2, 3, 7].map(n => (
+                  <button key={n} type="button" onClick={() => {
+                    const d = new Date(`${extendStay.check_out_date}T12:00:00Z`);
+                    d.setUTCDate(d.getUTCDate() + n);
+                    setExtendDate(d.toISOString().slice(0, 10));
+                  }} className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
+                    {ar ? `+${n} ليلة` : `+${n} night${n > 1 ? 's' : ''}`}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="flex gap-2">
               <button disabled={busy || !extendDate || extendDate <= extendStay.check_out_date} onClick={() => { const s = extendStay; setExtendStay(null); doExtend(s, extendDate); }} className="flex-1 px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-bold disabled:opacity-40">{ar ? 'تأكيد التمديد' : 'Confirm extension'}</button>

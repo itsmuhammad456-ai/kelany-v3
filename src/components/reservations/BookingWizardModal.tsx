@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText, Minus, Plus } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { rankRoomsForGuests, roomCapacity, roomFit, suggestionSummary } from '../../lib/roomSuggestions';
-import { addDaysISO as wizardAddDaysISO } from '../../lib/dates';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
+import { MultiCurrencyPaymentModal } from './MultiCurrencyPaymentModal';
+import { fetchContainers, type ContainerOption } from '../../lib/containers';
+import { guestDueOf } from '../../lib/guestDue';
+import { capacityShortfall, clampOccupancy, discountProblem, shouldOfferCollection, suggestedDepositAmount } from '../../lib/bookingWizardFlow';
 
 interface RoomOption {
   id: number;
@@ -107,7 +110,9 @@ interface BookingWizardModalProps {
   /** Passed through to OcrScanModal for permission gating (ocr.scan / ocr.approve). */
   user?: UserSession;
   onClose: () => void;
-  onCreated: (bookingId: number) => void;
+  /** 'refresh' = booking exists, update lists but keep the wizard's
+   *  success screen open; 'open' = user chose to open the booking. */
+  onCreated: (bookingId: number, action?: 'refresh' | 'open') => void;
 }
 
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
@@ -211,13 +216,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   useEffect(() => {
     if (selectedChannel) setCollectionMode(selectedChannel.default_collection_mode === 'PROPERTY_COLLECTED' ? 'PROPERTY_COLLECTED' : 'CHANNEL_COLLECTED');
   }, [selectedChannel?.id]);
-  const [depositExpected, setDepositExpected] = useState(0);
   const [notes, setNotes] = useState('');
-  // Payment schedule (migration 034): how the guest pays — in full,
-  // deposit + balance at checkout, or one night per day (due each
-  // morning, reminded by the collections window). First-class: shown
-  // on the booking card, editable later.
-  const [paymentSchedule, setPaymentSchedule] = useState<'FULL' | 'DEPOSIT_BALANCE' | 'PER_DAY'>('FULL');
+  // Payment belongs AFTER creation (Muhammad, 2026-12-19): the wizard
+  // creates the booking first; the success screen then offers
+  // «تحصيل دفعة الآن» / «لاحقًا». Deposit expectation + payment
+  // schedule stay editable afterwards in BookingEditModal, and the
+  // hotel-default deposit % only prefills the post-booking collection.
   // Per-booking reminder rhythm (days): 1 = every day. A 3-day booking
   // reminded yesterday is not nagged again until the rhythm elapses.
   const [reminderIntervalDays, setReminderIntervalDays] = useState(1);
@@ -234,9 +238,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [suitePreview, setSuitePreview] = useState<PricingPreview | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  /** Booking created at the standard rate with a pending RATE_OVERRIDE
-      request (§4.4): show the APR numbers instead of closing silently. */
-  const [createdApproval, setCreatedApproval] = useState<{ bookingId: number; numbers: string[]; message: string } | null>(null);
+  /** Post-booking success screen: the booking EXISTS; payment is an
+   *  optional next action here, never a creation step. Carries the
+   *  rate-approval notice when a cut went to the manager (§4.4). */
+  const [createdBooking, setCreatedBooking] = useState<{
+    bookingId: number; bookingNumber: string; stayId?: number;
+    guestDue: number; currency: string; channelCollected: boolean;
+    approvalNumbers: string[]; approvalMessage: string;
+  } | null>(null);
+  const [paymentOpen, setPaymentOpen] = useState(false);
+  const [paymentDone, setPaymentDone] = useState(false);
+  const [containers, setContainers] = useState<ContainerOption[]>([]);
+  // Quick guest creation at the desk (walk-in / phone): name + phone,
+  // no leaving the wizard. Full ID data still comes from OCR/guests page.
+  const [quickGuestOpen, setQuickGuestOpen] = useState(false);
+  const [quickGuestName, setQuickGuestName] = useState('');
+  const [quickGuestPhone, setQuickGuestPhone] = useState('');
+  const [quickGuestSaving, setQuickGuestSaving] = useState(false);
   /** Standard nightly rate per room, captured from the server preview
    * while no override is typed (rate plan / channel / FX included, in
    * the booking currency) — the reference the cut is measured against. */
@@ -272,9 +290,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setDiscountType('NONE');
       setDiscountValue(0);
       setApplyTax(false);
-      setDepositExpected(0);
       setNotes('');
-      setPaymentSchedule('FULL');
       setReminderIntervalDays(1);
       setPayLater(false);
       setPayLaterNote('');
@@ -283,7 +299,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setPreviews({});
       setSuitePreview(null);
       setError('');
-      setCreatedApproval(null);
+      setCreatedBooking(null);
+      setPaymentOpen(false);
+      setPaymentDone(false);
+      setQuickGuestOpen(false);
+      setQuickGuestName('');
+      setQuickGuestPhone('');
       setStandardNightly({});
       setRoomTotalInput({});
       setRateReason('');
@@ -356,10 +377,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // crash React with "rendered more hooks than during the previous
   // render" every time the wizard opens.)
 
+  // Fast typing at a busy desk must never show a stale search result:
+  // only the latest query may write the list.
+  const guestSearchSeq = useRef(0);
   const searchGuests = (q: string) => {
     setGuestSearch(q);
+    const seq = ++guestSearchSeq.current;
     apiFetch<{ guests: GuestOption[] }>(`/api/guests${q ? `?q=${encodeURIComponent(q)}` : '?limit=40'}`)
-      .then(d => setGuests(d.guests || []))
+      .then(d => { if (guestSearchSeq.current === seq) setGuests(d.guests || []); })
       .catch(() => {});
   };
 
@@ -373,6 +398,31 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     setGuests((prev) => (prev.some((x) => x.id === g.guestId) ? prev : [opt, ...prev]));
     setPrimaryGuestId(g.guestId);
     searchGuests('');
+  };
+
+  const canCreateGuest = !effectiveUser || effectiveUser.permissions.includes('guests.manage');
+  const canRecordPayment = !effectiveUser || effectiveUser.permissions.includes('payments.record');
+  const createQuickGuest = async () => {
+    const name = quickGuestName.trim();
+    if (!name) { setError(ar ? 'اكتب اسم النزيل أولاً' : 'Enter the guest name first'); return; }
+    setQuickGuestSaving(true);
+    setError('');
+    try {
+      const res = await apiFetch<{ guest: GuestOption }>('/api/guests', {
+        method: 'POST',
+        body: JSON.stringify({ fullName: name, fullNameAr: name, phone: quickGuestPhone.trim() })
+      });
+      const g = res.guest;
+      setGuests(prev => (prev.some(x => x.id === g.id) ? prev : [g, ...prev]));
+      setPrimaryGuestId(g.id);
+      setQuickGuestOpen(false);
+      setQuickGuestName('');
+      setQuickGuestPhone('');
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setQuickGuestSaving(false);
+    }
   };
 
   const fetchAvailability = async (ci: string = checkIn, co: string = checkOut, preselectRoomId?: number) => {
@@ -419,14 +469,24 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
   };
 
-  // Rooming pre-fill: when the wizard opens for a specific room, fetch
-  // availability for the pre-filled dates right away so the room is
-  // already selected (placed after fetchAvailability's definition).
+  // Availability loads by itself when the wizard opens (walk-in at the
+  // desk: no extra «عرض الغرف» tap), pre-selecting the rooming room
+  // when the wizard was opened for one.
   useEffect(() => {
-    if (!open || !initialRoomId) return;
-    fetchAvailability(initialCheckInDate ?? todayStr, initialCheckOutDate ?? tomorrowStr, initialRoomId);
+    if (!open) return;
+    fetchAvailability(initialCheckInDate ?? todayStr, initialCheckOutDate ?? tomorrowStr, initialRoomId ?? undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // Dates edited before any room is picked: refresh the list by itself.
+  // Once rooms are selected we never auto-clear them — the stale-dates
+  // warning asks the receptionist to re-check explicitly.
+  useEffect(() => {
+    if (!open || step !== 1 || !datesStale || stays.length > 0 || availLoading) return;
+    const t = setTimeout(() => { fetchAvailability(checkIn, checkOut); }, 450);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, step, datesStale, stays.length, checkIn, checkOut]);
 
   /** Split the whole-suite nightly rate across its children, to the cent. */
   const splitSuiteRate = (wholeRate: number, count: number): number[] => {
@@ -605,28 +665,43 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     if (!s) return;
     updateStay(roomId, { halfDayOverride: { ...(s.halfDayOverride || {}), [slot]: round2(Math.max(0, value)) } });
   };
-  /** Day-by-day rows: one row per night in the union of the stays'
-   * ranges; the amount is the sum of the nightly rates covering it. */
-  const allDayDates: string[] = (() => {
-    if (stays.length === 0) return [];
-    const minIn = stays.map(s => s.checkInDate).sort()[0];
-    const maxOut = stays.map(s => s.checkOutDate).sort().reverse()[0];
-    const rows: string[] = [];
-    let d = minIn;
-    // Guarded: a non-advancing step must never freeze the tab again.
-    while (d < maxOut && rows.length < 366) { rows.push(d); d = wizardAddDaysISO(d, 1); }
-    return rows;
-  })();
-  const visibleDayRows = allDayDates.slice(0, 12);
-  const hiddenDayCount = allDayDates.length - visibleDayRows.length;
-  const dayAmount = (date: string) =>
-    round2(stays.reduce((acc, s) => acc + (s.checkInDate <= date && date < s.checkOutDate ? effectiveNightly(s) : 0), 0));
+  // Receptionist-eye guards: previews must be in before totals are
+  // trusted, capacity shortfall is warned (never silently booked
+  // undersized), and a mistyped discount is caught here.
+  const previewsReady = stays.length > 0 && (isWholeSuite || stays.every(st => previews[st.roomId] !== undefined));
+  const selectedCapacities = isWholeSuite
+    ? [roomCapacity(availSuites.find(su => su.id === suiteChoice?.suiteId) || { max_adults: 0, max_children: 0 })]
+    : stays.map(st => {
+        const room = availRooms.find(r => r.id === st.roomId);
+        return room ? roomCapacity(room) : st.adults + st.children;
+      });
+  const shortfall = stays.length > 0 ? capacityShortfall(guestCount, selectedCapacities) : 0;
+  const discountIssue = discountProblem(discountType, discountValue, grossTotal);
+  const discountIssueText = discountIssue === 'PERCENT_OVER_100'
+    ? (ar ? 'نسبة الخصم لا يمكن أن تتجاوز 100%' : 'Discount percent cannot exceed 100%')
+    : discountIssue === 'FIXED_OVER_TOTAL'
+      ? (ar ? 'قيمة الخصم أكبر من إجمالي الحجز — راجع الرقم' : 'Discount is larger than the booking total — check the number')
+      : discountIssue === 'NEGATIVE'
+        ? (ar ? 'الخصم لا يمكن أن يكون سالباً' : 'Discount cannot be negative')
+        : '';
+  const selectedGuest = guests.find(g => g.id === primaryGuestId) || null;
+  const wizardDirty = !createdBooking && (stays.length > 0 || primaryGuestId !== null || notes.trim() !== '' || discountValue > 0);
+  const requestClose = () => {
+    if (wizardDirty && !window.confirm(ar ? 'عندك حجز لسه ما اتحفظش — تقفل المعالج وتفقد اللي اخترته؟' : 'This booking is not saved yet — close the wizard and lose your selections?')) return;
+    onClose();
+  };
+  const openCollectNow = async () => {
+    if (containers.length === 0) {
+      try { setContainers(await fetchContainers()); } catch { /* modal shows its own container guidance */ }
+    }
+    setPaymentOpen(true);
+  };
 
   const handleConfirm = async () => {
     if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
-    if (depositExpected < 0) { setError(ar ? 'العربون لا يمكن أن يكون سالباً' : 'Deposit cannot be negative'); return; }
-    if (depositExpected > netTotal) { setError(ar ? `العربون (${fmtMoney(depositExpected, baseCurrency)}) لا يمكن أن يتجاوز الإجمالي (${fmtMoney(netTotal, baseCurrency)})` : `Deposit (${fmtMoney(depositExpected, baseCurrency)}) cannot exceed the total (${fmtMoney(netTotal, baseCurrency)})`); return; }
+    if (discountIssue) { setError(discountIssueText); return; }
+    if (!previewsReady) { setError(ar ? 'الأسعار لسه بتتحسب — استنى لحظة ثم أكّد' : 'Prices are still calculating — wait a moment, then confirm'); return; }
     if (needsRateReason && !isSystemAdmin && !rateReason.trim()) {
       setError(ar ? 'سبب خفض السعر إجباري — اكتبه أسفل سعر الليلة قبل التأكيد' : 'A reason for the rate cut is required — write it under the nightly rate before confirming');
       return;
@@ -636,6 +711,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     try {
       const res = await apiFetch<{
         bookingId: number;
+        bookingNumber?: string;
+        stays?: Array<{ id?: number }>;
+        financials?: { guestDue?: number; balanceDue: number; pendingApprovalAmount?: number; pendingCoveredDue?: number };
         approvalRequired?: boolean;
         rateApprovals?: Array<{ approvalRequestNumber?: string }>;
         message?: string;
@@ -655,10 +733,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           discountType,
           discountValue,
           taxExempt: !applyTax,
-          depositExpected,
+          depositExpected: 0,
           notes,
           halfDayMode,
-          paymentSchedule,
+          paymentSchedule: 'FULL',
           reminderIntervalDays,
           payLater,
           payLaterNote: payLater ? payLaterNote.trim() : '',
@@ -678,32 +756,29 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           }))
         })
       });
-      if (res.approvalRequired) {
-        setCreatedApproval({
-          bookingId: res.bookingId,
-          numbers: (res.rateApprovals || []).map(a => a.approvalRequestNumber || '').filter(Boolean),
-          message: res.message || (ar
+      // Booking first, payment after: land on the success screen
+      // (collect now / open booking / later) instead of closing.
+      const approvalNumbers = (res.rateApprovals || []).map(a => a.approvalRequestNumber || '').filter(Boolean);
+      const approvalMessage = res.approvalRequired
+        ? (res.message || (ar
             ? 'تم إنشاء الحجز بالسعر الأساسي، وطُلب خفض السعر بانتظار اعتماد المدير.'
-            : 'The booking was created at the standard rate; a rate-reduction request awaits manager approval.')
-        });
-        return;
-      }
-      if (needsRateReason && !isSystemAdmin) {
-        // Defensive: a cut was sent but the server did not confirm an
-        // approval request (§4.4 gate lives on POST /bookings). Do not
-        // close silently — show the panel so the desk checks the
-        // Approvals Center before treating the cut rate as in force.
-        setCreatedApproval({
-          bookingId: res.bookingId,
-          numbers: [],
-          message: ar
-            ? 'تم إنشاء الحجز. لم يرد من الخادم تأكيد بأن خفض السعر أُرسل للاعتماد — راجع مركز الاعتماد وتأكد من وجود الطلب قبل اعتبار السعر المخفّض ساريًا.'
-            : 'Booking created. The server did not confirm that the rate cut was sent for approval — check the Approvals Center to confirm the request exists before treating the reduced rate as in force.'
-        });
-        return;
-      }
-      onCreated(res.bookingId);
-      onClose();
+            : 'The booking was created at the standard rate; a rate-reduction request awaits manager approval.'))
+        : (needsRateReason && !isSystemAdmin)
+          ? (ar
+              ? 'تم إنشاء الحجز. لم يرد من الخادم تأكيد بأن خفض السعر أُرسل للاعتماد — راجع مركز الاعتماد وتأكد من وجود الطلب قبل اعتبار السعر المخفّض ساريًا.'
+              : 'Booking created. The server did not confirm that the rate cut was sent for approval — check the Approvals Center to confirm the request exists before treating the reduced rate as in force.')
+          : '';
+      setCreatedBooking({
+        bookingId: res.bookingId,
+        bookingNumber: res.bookingNumber || `#${res.bookingId}`,
+        stayId: res.stays?.[0]?.id,
+        guestDue: guestDueOf(res.financials) || netTotal,
+        currency,
+        channelCollected: Boolean(selectedChannel) && collectionMode === 'CHANNEL_COLLECTED',
+        approvalNumbers,
+        approvalMessage
+      });
+      onCreated(res.bookingId, 'refresh');
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {
@@ -727,14 +802,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         {/* Header */}
         <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div>
-            <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{ar ? 'إنشاء حجز جديد' : 'Create New Reservation'}</h3>
-            <p className="text-xs text-slate-500">{ar ? 'التحقق من التوافر والأسعار يتم مباشرة عبر الخادم' : 'Availability and pricing verified live on server'}</p>
+            <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{createdBooking ? (ar ? 'تم إنشاء الحجز' : 'Booking created') : (ar ? 'إنشاء حجز جديد' : 'Create New Reservation')}</h3>
+            <p className="text-xs text-slate-500">{createdBooking ? createdBooking.bookingNumber : (ar ? 'التحقق من التوافر والأسعار يتم مباشرة عبر الخادم' : 'Availability and pricing verified live on server')}</p>
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
+          <button onClick={requestClose} aria-label={ar ? 'إغلاق' : 'Close'} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
         </div>
 
         {/* 3-Step Stepper */}
-        <div className="px-5 py-2 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
+        {!createdBooking && (<div className="px-5 py-2 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
           {stepsList.map((label, idx) => {
             const num = idx + 1;
             const active = step === num;
@@ -753,13 +828,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               </button>
             );
           })}
-        </div>
+        </div>)}
 
         {/* Pinned price summary — visible on steps 1 and 3 once rooms are
             picked, so the receptionist always sees the money. Hidden on
             step 2: the body already shows the same remaining/total there,
             and the bar costs 37px the no-scroll step-2 layout needs. */}
-        {stays.length > 0 && !datesStale && step !== 2 && (
+        {!createdBooking && stays.length > 0 && !datesStale && step !== 2 && (
           <div className="px-5 py-2 bg-blue-50/80 dark:bg-blue-900/20 border-b border-blue-100 dark:border-blue-900/40 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs">
             <span className="font-bold text-slate-700 dark:text-slate-200">
               {stays.length} {ar ? 'غرفة' : 'room(s)'} • {nights} {ar ? 'ليلة' : 'night(s)'}
@@ -779,12 +854,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               </span>
             )}
             <span>
-              <span className="text-slate-500">{ar ? 'العربون:' : 'Deposit:'}</span>{' '}
-              <strong>{fmtMoney(depositExpected, currency)}</strong>
-            </span>
-            <span>
-              <span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Due after deposit:'}</span>{' '}
-              <strong className="text-rose-600">{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong>
+              <span className="text-slate-500">{ar ? 'المستحق بعد إنشاء الحجز:' : 'Due after booking:'}</span>{' '}
+              <strong className="text-rose-600">{fmtMoney(netTotal, currency)}</strong>
             </span>
           </div>
         )}
@@ -793,7 +864,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             whole step (guest + prices + payment + day schedule) fits
             without scrolling at 1366×900 and 1920×1080; other steps
             stay a single stacked column. */}
-        <div className={step === 2 ? 'p-3 overflow-y-auto flex-1 grid gap-2 lg:grid-cols-2 items-start' : 'p-5 overflow-y-auto flex-1 space-y-4'}>
+        {!createdBooking && (<div className={step === 2 ? 'p-3 overflow-y-auto flex-1 grid gap-2 lg:grid-cols-2 items-start' : 'p-5 overflow-y-auto flex-1 space-y-4'}>
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
@@ -978,14 +1049,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           {/* Step 1 (continued): Room Configuration — per-room dates &
               occupancy, shown once rooms are picked. */}
           {step === 1 && stays.length > 0 && !datesStale && (
-            <div className="space-y-3">
-              <div className="text-xs font-bold text-slate-700 dark:text-slate-300">{ar ? 'تخصيص التواريخ وعدد النزلاء لكل غرفة' : 'Configure dates & occupancy per room'}</div>
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-slate-700 dark:text-slate-300">{ar ? 'تخصيص كل غرفة — افتح الغرفة اللي عايز تعدّلها بس' : 'Configure each room — open only the room you need to change'}</div>
+              {shortfall > 0 && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold">
+                  {ar ? `تنبيه: الغرف المختارة تسع ${guestCount - shortfall} من ${guestCount} نزلاء — ناقص مكان لـ ${shortfall}. الاختيار لسه متاح لو هتضيف سرير أو توزّع النزلاء، بس ما تعتمدش إنها تكفي.` : `Warning: selected rooms sleep ${guestCount - shortfall} of ${guestCount} guests — short by ${shortfall}. You can still book (extra bed / split guests), but do not assume it fits.`}
+                </div>
+              )}
               {stays.map(s => (
-                <div key={s.roomId} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 grid grid-cols-2 sm:grid-cols-5 gap-3 items-end text-xs">
-                  <div>
-                    <div className="font-bold text-sm">#{s.roomNumber}</div>
-                    <div className="text-slate-500">{s.roomTypeName}</div>
-                  </div>
+                <Collapsible key={s.roomId} title={`#${s.roomNumber} — ${s.roomTypeName}`} summary={`${s.checkInDate} → ${s.checkOutDate} • ${s.adults} ${ar ? 'بالغ' : 'adults'}${s.children > 0 ? ` • ${s.children} ${ar ? 'طفل' : 'children'}` : ''}`}>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end text-xs">
                   <div>
                     <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الوصول' : 'Check-in'}</label>
                     <input type="date" value={s.checkInDate} onChange={e => updateStay(s.roomId, { checkInDate: e.target.value })} className="input py-1.5 text-xs" />
@@ -996,13 +1069,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'البالغين' : 'Adults'}</label>
-                    <input type="number" min={1} value={s.adults} onChange={e => updateStay(s.roomId, { adults: Number(e.target.value) })} className="input py-1.5 text-xs" />
+                    <input type="number" min={1} value={s.adults} onChange={e => updateStay(s.roomId, clampOccupancy(Number(e.target.value), s.children))} className="input py-1.5 text-xs" />
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الأطفال' : 'Children'}</label>
-                    <input type="number" min={0} value={s.children} onChange={e => updateStay(s.roomId, { children: Number(e.target.value) })} className="input py-1.5 text-xs" />
+                    <input type="number" min={0} value={s.children} onChange={e => updateStay(s.roomId, clampOccupancy(s.adults, Number(e.target.value)))} className="input py-1.5 text-xs" />
                   </div>
                 </div>
+                </Collapsible>
               ))}
             </div>
           )}
@@ -1029,6 +1103,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
                   <input type="text" value={guestSearch} onChange={e => searchGuests(e.target.value)} placeholder={ar ? 'ابحث بالاسم أو الهاتف أو الهوية...' : 'Search guest...'} className="input ps-9" />
                 </div>
+                {selectedGuest && (
+                  <div className="mb-2 px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2">
+                    <span className="font-bold text-emerald-800 dark:text-emerald-200">{ar ? 'النزيل المختار:' : 'Selected guest:'} {selectedGuest.full_name_ar || selectedGuest.full_name}{selectedGuest.phone ? ` • ${selectedGuest.phone}` : ''}</span>
+                    <button type="button" onClick={() => setPrimaryGuestId(null)} className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer shrink-0">{ar ? 'تغيير' : 'Change'}</button>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2 max-h-[100px] overflow-y-auto">
                   {guests.map(g => (
                     <button key={g.id} type="button" onClick={() => setPrimaryGuestId(g.id)}
@@ -1037,7 +1117,32 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                       <div className="text-[11px] text-slate-500 truncate">{g.guest_code} • {g.phone}</div>
                     </button>
                   ))}
+                  {guests.length === 0 && (
+                    <div className="col-span-2 p-3 text-center text-slate-500 border border-dashed rounded-xl">
+                      {ar ? 'لا يوجد نزيل بهذا البحث — أنشئه بسرعة بالأسفل أو امسح بطاقته.' : 'No guest matches — create one quickly below or scan their ID.'}
+                    </div>
+                  )}
                 </div>
+                {canCreateGuest && !quickGuestOpen && (
+                  <button type="button" onClick={() => { setQuickGuestOpen(true); if (guestSearch.trim() && !/^[0-9+\s-]+$/.test(guestSearch.trim())) setQuickGuestName(guestSearch.trim()); }} className="mt-2 text-xs font-bold text-blue-600 cursor-pointer">
+                    {ar ? '+ نزيل جديد بسرعة (اسم + هاتف)' : '+ New guest quickly (name + phone)'}
+                  </button>
+                )}
+                {canCreateGuest && quickGuestOpen && (
+                  <div className="mt-2 p-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-900/20 space-y-2">
+                    <div className="font-bold">{ar ? 'نزيل جديد — الاسم والهاتف يكفوا دلوقتي، بيانات البطاقة تكمل بعدين' : 'New guest — name and phone are enough now; ID details can follow'}</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input type="text" value={quickGuestName} onChange={e => setQuickGuestName(e.target.value)} placeholder={ar ? 'اسم النزيل *' : 'Guest name *'} className="input" />
+                      <input type="tel" value={quickGuestPhone} onChange={e => setQuickGuestPhone(e.target.value)} placeholder={ar ? 'رقم الهاتف' : 'Phone'} className="input" />
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="button" disabled={quickGuestSaving || !quickGuestName.trim()} onClick={createQuickGuest} className="btn-primary text-xs disabled:opacity-50">
+                        {quickGuestSaving ? (ar ? 'جاري الإنشاء...' : 'Creating...') : (ar ? 'إنشاء واختيار النزيل' : 'Create & select guest')}
+                      </button>
+                      <button type="button" onClick={() => setQuickGuestOpen(false)} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
+                    </div>
+                  </div>
+                )}
               </div>
 
             </div>
@@ -1107,7 +1212,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               {/* Remaining — always visible under the prices. Nothing is
                   paid yet before creation. */}
               <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap gap-x-4 gap-y-1 font-semibold">
-                <span>{ar ? 'المتبقي:' : 'Remaining:'} <strong className="text-rose-600">{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong></span>
+                <span>{ar ? 'المستحق بعد إنشاء الحجز:' : 'Due after booking:'} <strong className="text-rose-600">{fmtMoney(netTotal, currency)}</strong></span>
                 <span>{ar ? 'المدفوع الحالي:' : 'Paid so far:'} <strong>{fmtMoney(0, currency)}</strong></span>
                 <span>{ar ? 'العملة:' : 'Currency:'} <strong>{currency}</strong></span>
               </div>
@@ -1125,105 +1230,19 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
-          {/* Step 2 (continued): Payment method + day-by-day table. The
-              table is computed from the schedule (034) and updates live
-              with the nightly rate / total / nights. Pre-creation every
-              day is "مستحق" — nothing is paid yet. */}
-          {step === 2 && stays.length > 0 && !datesStale && (
-            <div className="space-y-3 text-xs">
-              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'طريقة الدفع' : 'Payment method'}</div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {([
-                  { v: 'FULL', ar: 'دفع كامل', en: 'Pay in full', hintAr: 'كل المبلغ دفعة واحدة', hintEn: 'Everything in one payment' },
-                  { v: 'DEPOSIT_BALANCE', ar: 'عربون + باقي', en: 'Deposit + balance', hintAr: 'عربون الآن والباقي عند المغادرة', hintEn: 'Deposit now, balance at checkout' },
-                  { v: 'PER_DAY', ar: 'دفع يومي', en: 'Pay per day', hintAr: 'قسط كل ليلة يُستحق كل صباح', hintEn: 'One night due each morning' }
-                ] as const).map((o) => (
-                  <button
-                    key={o.v}
-                    type="button"
-                    onClick={() => setPaymentSchedule(o.v)}
-                    className={`px-2 py-1.5 rounded-xl border text-start cursor-pointer ${paymentSchedule === o.v ? 'border-[#c9a227] bg-amber-50 dark:bg-amber-950/30 ring-1 ring-[#c9a227]/40' : 'border-slate-200 dark:border-slate-700'}`}
-                  >
-                    <div className="font-bold">{ar ? o.ar : o.en}</div>
-                  </button>
-                ))}
-              </div>
-              <div className="grid grid-cols-2 gap-3 items-end">
-                <div>
-                  <label className="label">{ar ? 'العربون المتوقع' : 'Expected Deposit'}</label>
-                  <input type="number" step="0.01" value={depositExpected} onChange={e => setDepositExpected(Number(e.target.value))} className="input" />
-                  {depositPercent > 0 && depositExpected === 0 && (
-                    <button type="button" onClick={() => setDepositExpected(Math.round(netTotal * depositPercent) / 100)} className="text-[11px] text-amber-600 font-semibold mt-1">
-                      {ar ? `تطبيق عربون الفندق الافتراضي (${depositPercent}%)` : `Apply hotel default deposit (${depositPercent}%)`}
-                    </button>
-                  )}
-                </div>
-                <div className="text-[11px] text-slate-500 pb-1">
-                  {paymentSchedule === 'FULL' && (ar ? `يُدفع كاملًا دفعة واحدة: ${fmtMoney(netTotal, currency)}` : `Pay in full: ${fmtMoney(netTotal, currency)}`)}
-                  {paymentSchedule === 'DEPOSIT_BALANCE' && (ar ? `عربون ${fmtMoney(depositExpected, currency)} الآن + باقي ${fmtMoney(Math.max(netTotal - depositExpected, 0), currency)} عند المغادرة` : `Deposit ${fmtMoney(depositExpected, currency)} now + balance ${fmtMoney(Math.max(netTotal - depositExpected, 0), currency)} at checkout`)}
-                  {paymentSchedule === 'PER_DAY' && (ar ? 'قسط كل ليلة يُستحق كل صباح' : 'One night due each morning')}
-                </div>
-              </div>
-              <div>
-                <div className="font-bold mb-1">{ar ? 'جدول الدفع يومًا بيوم' : 'Day-by-day payment schedule'} <span className="font-normal text-[11px] text-slate-500">{ar ? '— معاينة قبل الإنشاء' : '— preview before creation'}</span></div>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
-                  <div className="grid grid-cols-3 bg-slate-50 dark:bg-slate-800/60 px-3 py-1.5 font-bold text-slate-600 dark:text-slate-300">
-                    <span>{ar ? 'التاريخ' : 'Date'}</span>
-                    <span>{ar ? 'المبلغ' : 'Amount'}</span>
-                    <span className="text-end">{ar ? 'الحالة' : 'Status'}</span>
-                  </div>
-                  {visibleDayRows.map(d => (
-                    <div key={d} className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
-                      <span>{d}</span>
-                      <span className="font-semibold">{fmtMoney(dayAmount(d), currency)}</span>
-                      <span className="text-end"><span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-bold text-[11px]">{ar ? 'مستحق' : 'Due'}</span></span>
-                    </div>
-                  ))}
-                  {hiddenDayCount > 0 && (
-                    <div className="px-3 py-2 border-t border-slate-100 dark:border-slate-800 text-slate-500">{ar ? `و ${hiddenDayCount} ليلة أخرى — بنفس النمط` : `And ${hiddenDayCount} more nights — same pattern`}</div>
-                  )}
-                  <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40">
-                    <span>{ar ? 'إجمالي الليالي' : 'Nights total'}</span>
-                    <span className="font-bold">{fmtMoney(roomsSubtotal, currency)}</span>
-                    <span />
-                  </div>
-                  {halfDayTotal > 0 && (
-                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
-                      <span className="text-violet-600 font-semibold">{ar ? 'نصف اليوم' : 'Half-day'}</span>
-                      <span className="text-violet-600 font-semibold">{fmtMoney(halfDayTotal, currency)}</span>
-                      <span />
-                    </div>
-                  )}
-                  {(taxTotal + serviceTotal + cityTaxTotal) > 0 && (
-                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
-                      <span>{ar ? 'ضريبة وخدمة' : 'Tax & service'}</span>
-                      <span>{fmtMoney(round2(taxTotal + serviceTotal + cityTaxTotal), currency)}</span>
-                      <span />
-                    </div>
-                  )}
-                  {discountAmt > 0 && (
-                    <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-100 dark:border-slate-800">
-                      <span className="text-emerald-600">{ar ? 'الخصم' : 'Discount'}</span>
-                      <span className="text-emerald-600">−{fmtMoney(discountAmt, currency)}</span>
-                      <span />
-                    </div>
-                  )}
-                  <div className="grid grid-cols-3 px-3 py-1 border-t border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 font-bold">
-                    <span>{ar ? 'الصافي' : 'Net total'}</span>
-                    <span>{fmtMoney(netTotal, currency)}</span>
-                    <span />
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {/* Payment is deliberately NOT a wizard step (Muhammad,
+              2026-12-19): create first, then the success screen offers
+              collect-now / later. Schedule + expected deposit remain
+              editable after creation in BookingEditModal. */}
 
-          {/* Step 2 (continued): ONE "خيارات إضافية" section — every
-              secondary option, folded by default. Nothing was removed:
-              companions, currency, rate plan, source, group, discount,
-              half-day detail, corporate, notes, reminders, pay-later. */}
+          {/* Step 2 (continued): «خيارات إضافية» — EACH option opens
+              by itself (Muhammad, 2026-12-19), closed by default, with
+              its current value in the summary so a changed option is
+              visible without opening it. Nothing was removed. */}
           {step === 2 && (
-            <Collapsible title={ar ? 'خيارات إضافية' : 'More options'} summary={ar ? 'مرافقون • عملة • خطة سعر • خصم • نصف يوم • تذكير التحصيل • ضيف موثوق' : 'Companions • currency • rate plan • discount • half-day • reminders • pay later'}>
+            <div className="space-y-2">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'خيارات إضافية — كل خيار يفتح لوحده' : 'More options — each opens on its own'}</div>
+              <Collapsible title={ar ? 'المرافقون لكل غرفة' : 'Room companions'} summary={stays.some(st => st.guestIds.length > 0) ? (ar ? `مُعيَّن ${stays.reduce((a, st) => a + st.guestIds.length, 0)} مرافق` : `${stays.reduce((a, st) => a + st.guestIds.length, 0)} assigned`) : (ar ? 'اختياري — بدون مرافقين' : 'Optional — none assigned')}>
               {stays.length > 0 && (
                 <div className="space-y-2">
                   <div className="font-bold text-xs">{ar ? 'تعيين مرافقين لكل غرفة (اختياري)' : 'Assign room guests (optional)'}</div>
@@ -1245,7 +1264,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   ))}
                 </div>
               )}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              </Collapsible>
+              <Collapsible title={ar ? 'العملة وخطة السعر' : 'Currency & rate plan'} summary={`${currency}${ratePlanId ? ` • ${ar ? ratePlans.find(rp => rp.id === ratePlanId)?.name_ar : ratePlans.find(rp => rp.id === ratePlanId)?.name_en}` : ` • ${ar ? 'السعر الأساسي' : 'Standard rate'}`}`}>
+              <div className="grid grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'العملة' : 'Currency'}</label>
                   <select value={currency} onChange={e => setCurrency(e.target.value)} className="input">
@@ -1259,6 +1280,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     {ratePlans.map(rp => <option key={rp.id} value={rp.id}>{ar ? rp.name_ar : rp.name_en} ({rp.meal_plan})</option>)}
                   </select>
                 </div>
+              </div>
+              </Collapsible>
+              <Collapsible title={ar ? 'مصدر الحجز والمجموعة' : 'Source & group'} summary={selectedChannel ? (ar ? `قناة: ${selectedChannel.name_ar}` : `Channel: ${selectedChannel.name_en}`) : bookingSourceId ? (ar ? bookingSources.find(bs => bs.id === bookingSourceId)?.name_ar : bookingSources.find(bs => bs.id === bookingSourceId)?.name_en) : (ar ? 'مباشر' : 'Direct')}>
+              <div className="grid grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'مصدر الحجز' : 'Source'}</label>
                   <select value={bookingSourceId ?? ''} onChange={e => setBookingSourceId(e.target.value ? Number(e.target.value) : null)} className="input">
@@ -1300,7 +1325,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   )}
                 </div>
               )}
-
+              </Collapsible>
+              <Collapsible title={ar ? 'الخصم والضريبة' : 'Discount & tax'} summary={discountType !== 'NONE' && discountValue > 0 ? (ar ? `خصم ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + ضريبة وخدمة' : ''}` : `Discount ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + tax & service' : ''}`) : applyTax ? (ar ? 'ضريبة وخدمة مفعّلة' : 'Tax & service on') : (ar ? 'بدون خصم — بدون ضريبة' : 'No discount — no tax')}>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end text-xs">
                 <div>
                   <label className="label">{ar ? 'نوع الخصم' : 'Discount Type'}</label>
@@ -1337,6 +1363,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </label>
                 )}
               </div>
+              {discountIssueText && <p className="text-[11px] text-rose-600 font-bold mt-1">{discountIssueText}</p>}
+              </Collapsible>
+              <Collapsible title={ar ? 'نصف يوم' : 'Half-day'} summary={halfDayMode === 'NONE' ? (ar ? 'بدون نصف يوم' : 'No half-day') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول (دخول مبكر)' : 'Before arrival (early check-in)') : halfDayMode === 'AFTER' ? (ar ? 'بعد المغادرة (خروج متأخر)' : 'After departure (late check-out)') : (ar ? 'قبل الوصول وبعد المغادرة' : 'Before + after')}>
 
               {/* Half-day: independent adjustable line (reference model).
                   Default = none unless requested; each enabled slot has
@@ -1368,13 +1397,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                       <div className="grid grid-cols-2 gap-3">
                         {(halfDayMode === 'BEFORE' || halfDayMode === 'BOTH') && (
                           <div>
-                            <label className="label">{ar ? 'قبل المغادرة (Before Checkout)' : 'Before checkout'}</label>
+                            <label className="label">{ar ? 'قبل الوصول (دخول مبكر)' : 'Before arrival (early check-in)'}</label>
                             <input type="number" step="0.01" min={0} value={ov.before ?? def} onChange={e => setHalfDaySlot(s.roomId, 'before', Number(e.target.value))} className="input" />
                           </div>
                         )}
                         {(halfDayMode === 'AFTER' || halfDayMode === 'BOTH') && (
                           <div>
-                            <label className="label">{ar ? 'بعد المغادرة (After Checkout)' : 'After checkout'}</label>
+                            <label className="label">{ar ? 'بعد المغادرة (خروج متأخر)' : 'After departure (late check-out)'}</label>
                             <input type="number" step="0.01" min={0} value={ov.after ?? def} onChange={e => setHalfDaySlot(s.roomId, 'after', Number(e.target.value))} className="input" />
                           </div>
                         )}
@@ -1392,7 +1421,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 })}
                 {isWholeSuite && hdSlots > 0 && <p className="text-[11px] text-slate-500">{ar ? 'حجز سويت كامل — نصف اليوم يُحسب مرة واحدة على سعر السويت.' : 'Whole-suite booking — half-day is priced once on the suite rate.'}</p>}
               </div>
-
+              </Collapsible>
+              <Collapsible title={ar ? 'حساب شركة وملاحظات' : 'Corporate & notes'} summary={corpId ? corporateAccounts.find(c => c.id === corpId)?.name : notes.trim() ? notes.trim().slice(0, 40) : (ar ? 'فردي — بدون ملاحظات' : 'Individual — no notes')}>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'حساب شركة' : 'Corporate Account'}</label>
@@ -1406,7 +1436,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className="input" placeholder={ar ? 'طلبات خاصة...' : 'Special requests...'} />
                 </div>
               </div>
-
+              </Collapsible>
+              <Collapsible title={ar ? 'تذكير التحصيل والدفع الآجل' : 'Collection reminder & pay later'} summary={payLater ? (ar ? 'دفع آجل — متابعة مدير' : 'Pay later — manager follow-up') : (ar ? `تذكير كل ${reminderIntervalDays} ${reminderIntervalDays === 1 ? 'يوم' : 'أيام'}` : `Remind every ${reminderIntervalDays} day(s)`)}>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end text-xs">
                 <div>
                   <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
@@ -1447,7 +1478,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   />
                 </div>
               )}
-            </Collapsible>
+              </Collapsible>
+            </div>
           )}
 
           {/* Step 3: Review & Confirm */}
@@ -1480,9 +1512,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     <div><span className="text-slate-500">{ar ? 'نصف اليوم:' : 'Half-day:'}</span> <strong className="text-violet-600">{fmtMoney(halfDayTotal, currency)}</strong> <span className="text-slate-400">({halfDayMode === 'BOTH' ? (ar ? 'قبل وبعد' : 'before + after') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول' : 'before arrival') : (ar ? 'بعد المغادرة' : 'after departure')})</span></div>
                   )}
                   <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, currency)}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'العربون المتوقع:' : 'Expected deposit:'}</span> <strong>{fmtMoney(depositExpected, currency)}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'المتبقي بعد العربون:' : 'Remaining after deposit:'}</span> <strong>{fmtMoney(Math.max(netTotal - depositExpected, 0), currency)}</strong></div>
-                  <div><span className="text-slate-500">{ar ? 'طريقة الدفع:' : 'Payment schedule:'}</span> <strong>{paymentSchedule === 'PER_DAY' ? (ar ? 'دفع يومي (قسط كل ليلة)' : 'Pay per day (one night at a time)') : paymentSchedule === 'DEPOSIT_BALANCE' ? (ar ? 'عربون + باقي عند المغادرة' : 'Deposit + balance at checkout') : (ar ? 'دفع كامل' : 'Pay in full')}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'الدفع:' : 'Payment:'}</span> <strong>{ar ? 'بعد إنشاء الحجز — تحصيل الآن أو لاحقًا' : 'After booking — collect now or later'}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'المستحق:' : 'Due:'}</span> <strong className="text-rose-600">{fmtMoney(netTotal, currency)}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'تذكير التحصيل:' : 'Collection reminder:'}</span> <strong>{ar ? `كل ${reminderIntervalDays} ${reminderIntervalDays === 1 ? 'يوم' : 'أيام'}` : `Every ${reminderIntervalDays} day(s)`}</strong></div>
                   {payLater && (
                     <div><span className="text-slate-500">{ar ? 'دفع آجل:' : 'Pay later:'}</span> <strong className="text-amber-600">{payLaterNote || (ar ? 'ضيف موثوق — الدافع غير محدد بعد' : 'Trusted guest — payer not specified yet')}</strong></div>
@@ -1490,6 +1521,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
               </div>
 
+              {shortfall > 0 && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold">
+                  {ar ? `تنبيه أخير قبل التأكيد: الغرف تسع ${guestCount - shortfall} من ${guestCount} نزلاء — ناقص مكان لـ ${shortfall}.` : `Final warning: rooms sleep ${guestCount - shortfall} of ${guestCount} guests — short by ${shortfall}.`}
+                </div>
+              )}
               <div className="space-y-2">
                 {stays.map(s => {
                   const p = previews[s.roomId];
@@ -1549,30 +1585,86 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               </div>
             </div>
           )}
-        </div>
+        </div>)}
 
-        {/* Rate-approval notice after creating at the standard rate (§4.4). */}
-        {createdApproval && (
-          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs space-y-1.5">
-            <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" /> {ar ? 'تم إنشاء الحجز — وطلب خفض السعر بانتظار اعتماد المدير' : 'Booking created — rate-reduction request awaiting manager approval'}</div>
-            <div>{createdApproval.message}</div>
-            {createdApproval.numbers.length > 0 && <div className="font-mono font-bold">{createdApproval.numbers.join(' • ')}</div>}
-            {createdApproval.numbers.length > 0 && <div>{ar ? 'السعر الظاهر في الحجز الآن هو السعر الأساسي — لن يتغيّر إلا بعد اعتماد المدير.' : 'The booking currently shows the standard rate — it changes only after the manager approves.'}</div>}
-            <div className="flex gap-2 pt-1">
-              <button onClick={() => { const id = createdApproval.bookingId; setCreatedApproval(null); onCreated(id); onClose(); }} className="px-3 py-2 rounded-lg bg-[#0d2a45] text-white font-bold">
-                {ar ? 'تم — فتح الحجز' : 'Done — open booking'}
+        {/* Success screen — booking first, payment after (Muhammad,
+            2026-12-19). Collect now opens the existing payment popup
+            for this guest/stay; later leaves the due tracked by the
+            collection reminders. Rate-approval notice (§4.4) rides
+            along here instead of closing silently. */}
+        {createdBooking && (
+          <div className="p-5 space-y-4 text-xs overflow-y-auto">
+            <div className="text-center space-y-1">
+              <CheckCircle2 className="w-12 h-12 mx-auto text-emerald-500" />
+              <div className="font-extrabold text-lg text-slate-900 dark:text-white">{ar ? 'تم إنشاء الحجز' : 'Booking created'}</div>
+              <div className="font-mono font-bold text-slate-500">{createdBooking.bookingNumber}</div>
+              <div className="text-slate-600 dark:text-slate-300">
+                {selectedGuest ? `${selectedGuest.full_name_ar || selectedGuest.full_name} • ` : ''}{stays.map(st => `#${st.roomNumber}`).join('، ')} • {checkIn} → {checkOut}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+              <span className="font-bold">{ar ? 'المستحق على النزيل:' : 'Guest due:'}</span>
+              <strong className="text-rose-600 text-base">{fmtMoney(createdBooking.guestDue, createdBooking.currency)}</strong>
+            </div>
+            {createdBooking.channelCollected && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold">
+                {ar ? 'الحجز ده القناة هي اللي بتحصّله — النزيل لا يدفع سعر الغرفة في الفندق، والمبلغ مستحق من القناة مش من النزيل.' : 'This booking is channel-collected — the guest pays nothing at the hotel for the room; the amount is receivable from the channel, not the guest.'}
+              </div>
+            )}
+            {payLater && !createdBooking.channelCollected && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold">
+                {ar ? `دفع آجل${payLaterNote ? ` — ${payLaterNote}` : ''}: التذكير متابعة مدير، والمستحق يفضل ظاهر.` : `Pay later${payLaterNote ? ` — ${payLaterNote}` : ''}: manager follow-up, due stays visible.`}
+              </div>
+            )}
+            {createdBooking.approvalMessage && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 space-y-1.5">
+                <div className="font-bold flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" /> {ar ? 'طلب خفض السعر بانتظار اعتماد المدير' : 'Rate-reduction request awaiting manager approval'}</div>
+                <div>{createdBooking.approvalMessage}</div>
+                {createdBooking.approvalNumbers.length > 0 && <div className="font-mono font-bold">{createdBooking.approvalNumbers.join(' • ')}</div>}
+                {createdBooking.approvalNumbers.length > 0 && <div>{ar ? 'السعر الظاهر في الحجز الآن هو السعر الأساسي — لن يتغيّر إلا بعد اعتماد المدير.' : 'The booking currently shows the standard rate — it changes only after the manager approves.'}</div>}
+              </div>
+            )}
+            {paymentDone ? (
+              <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 font-bold text-center">
+                {ar ? 'تم تسجيل الدفعة ✓ — لو كانت معلّقة هتظهر «معلّق» لحد تأكيد المدير، ومش هتتطلب من النزيل تاني.' : 'Payment recorded ✓ — if pending it shows as pending until manager confirmation and will not be asked from the guest again.'}
+              </div>
+            ) : shouldOfferCollection({ guestDue: createdBooking.guestDue, channelCollected: createdBooking.channelCollected, canRecordPayment }) && (
+              <div className="space-y-1.5">
+                <button onClick={openCollectNow} className="btn-primary w-full py-3 text-sm">
+                  {ar ? 'تحصيل دفعة الآن' : 'Collect a payment now'}
+                </button>
+                {depositPercent > 0 && (
+                  <p className="text-center text-[11px] text-slate-500">
+                    {ar ? `العربون المقترح حسب سياسة الفندق (${depositPercent}%): ${fmtMoney(suggestedDepositAmount(createdBooking.guestDue, depositPercent), createdBooking.currency)} — هيتعبّى جاهز وقابل للتعديل، أو حصّل أي مبلغ.` : `Suggested deposit per hotel policy (${depositPercent}%): ${fmtMoney(suggestedDepositAmount(createdBooking.guestDue, depositPercent), createdBooking.currency)} — prefilled and editable, or collect any amount.`}
+                  </p>
+                )}
+              </div>
+            )}
+            <div className="flex gap-2">
+              <button onClick={() => { onCreated(createdBooking.bookingId, 'open'); onClose(); }} className="flex-1 px-3 py-2.5 rounded-xl bg-[#0d2a45] text-white font-bold cursor-pointer">
+                {ar ? 'فتح الحجز' : 'Open booking'}
               </button>
-              <button onClick={() => { setCreatedApproval(null); onClose(); }} className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold">
-                {ar ? 'إغلاق' : 'Close'}
+              <button onClick={onClose} className="flex-1 px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">
+                {ar ? 'لاحقًا' : 'Later'}
               </button>
             </div>
+            <p className="text-center text-[11px] text-slate-500">
+              {ar ? 'جدول الدفع (عربون + باقي / دفع يومي) والعربون المتوقع يتظبطوا بعد الحجز من «تعديل الحجز».' : 'Payment schedule (deposit + balance / per day) and expected deposit are set after booking from “Edit booking”.'}
+            </p>
           </div>
         )}
 
         {/* Footer */}
-        <div className="px-5 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
+        {!createdBooking && (<div className="px-5 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
           <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
-            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{fmtMoney(netTotal, currency)}</span>{halfDayTotal > 0 && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}</>}
+            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{previewsReady ? fmtMoney(netTotal, currency) : (ar ? 'بيتحسب...' : 'calculating...')}</span>{halfDayTotal > 0 && previewsReady && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}</>}
+            <span className="block text-[11px] font-semibold text-amber-600">
+              {step === 1 && datesStale && stays.length > 0 ? (ar ? 'التواريخ تغيّرت — أعد فحص التوافر' : 'Dates changed — re-check availability')
+                : step === 1 && stays.length === 0 ? (availLoading ? (ar ? 'جاري عرض الغرف المتاحة...' : 'Loading available rooms...') : (ar ? 'اختر غرفة للمتابعة' : 'Pick a room to continue'))
+                : step === 2 && !primaryGuestId ? (ar ? 'اختر النزيل الرئيسي للمتابعة' : 'Pick the primary guest to continue')
+                : step >= 2 && !previewsReady ? (ar ? 'الأسعار بتتحسب...' : 'Prices calculating...')
+                : ''}
+            </span>
           </div>
           <div className="flex items-center gap-2">
             {step > 1 && (
@@ -1597,6 +1689,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               <button
                 onClick={() => {
                   if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+                  if (discountIssue) { setError(discountIssueText); return; }
                   setError('');
                   setStep(3);
                 }}
@@ -1606,12 +1699,32 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               </button>
             )}
             {step === 3 && (
-              <button onClick={handleConfirm} disabled={saving} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5">
+              <button onClick={handleConfirm} disabled={saving || !previewsReady} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5 disabled:opacity-50">
                 <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
               </button>
             )}
           </div>
-        </div>
+        </div>)}
+
+        {/* Collect-now popup above the success screen — the existing
+            payment flow (containers, FX, pending rules unchanged). */}
+        {paymentOpen && createdBooking && (
+          <MultiCurrencyPaymentModal
+            open={paymentOpen}
+            lang={lang}
+            baseCurrency={baseCurrency}
+            bookingId={createdBooking.bookingId}
+            bookingNumber={createdBooking.bookingNumber}
+            guestId={primaryGuestId ?? undefined}
+            stayId={createdBooking.stayId}
+            balanceDue={createdBooking.guestDue}
+            containers={containers}
+            defaultAmount={suggestedDepositAmount(createdBooking.guestDue, depositPercent) || undefined}
+            canOverrideFx={!!effectiveUser?.permissions.includes('payments.fx_override')}
+            onClose={() => setPaymentOpen(false)}
+            onSuccess={() => { setPaymentOpen(false); setPaymentDone(true); onCreated(createdBooking.bookingId, 'refresh'); }}
+          />
+        )}
       </div>
 
       {/* Track 4 OCR (WP-6): popup modal above the wizard (z-70 > wizard z-50). */}
