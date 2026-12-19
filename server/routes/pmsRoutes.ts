@@ -44,9 +44,11 @@ import {
   getSuiteChildren,
   getSuiteWithChildren,
   halfDayFlagsFromMode,
+  normalizeExtraBeds,
   previewBookingEdit,
   ReservationError,
   resolveExplicitHalfDayAmount,
+  resolveExtraBed,
   splitSuiteRate,
   syncBookingStatus,
   syncGroupStatus,
@@ -4494,11 +4496,38 @@ pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission
 });
 
 pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
-  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode, suiteId, suiteMode, currency, staleRateConfirmed } = req.body || {};
+  const { roomId, ratePlanId, checkInDate, checkOutDate, nightlyRateOverride, taxExempt, halfDayMode, suiteId, suiteMode, currency, staleRateConfirmed, extraBeds } = req.body || {};
   const db = getDb();
   // The quote is in the booking currency: room/suite rates are base
   // currency and convert at the live rate (see resolveBookingFxRate).
   const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, currency, Boolean(staleRateConfirmed));
+  // Extra-bed quote (migration 053): same resolveExtraBed the create
+  // path snapshots, so the wizard's «سرير إضافي» line matches the saved
+  // folio to the piastre, FX included. For a whole suite the wizard
+  // sends the TOTAL beds across its rooms (per-stay cap is enforced at
+  // create), so price is probed with one bed and scaled. When the
+  // setting is off (price 0) the quote reports disabled instead of
+  // failing the whole preview — create still refuses with
+  // EXTRA_BED_DISABLED, and the wizard hides the stepper at price 0.
+  const quoteExtraBed = async (bedsRaw: unknown, nights: number) => {
+    const beds = Math.max(0, Math.floor(Number(bedsRaw) || 0));
+    if (beds === 0) return { extraBeds: 0, extraBedPrice: 0, extraBedAmount: 0, extraBedDisabled: false };
+    if (suiteMode !== 'WHOLE') normalizeExtraBeds(beds);
+    try {
+      const probe = await resolveExtraBed(db, req.user!.propertyId, { beds: 1, nights: 1, fxRate });
+      return {
+        extraBeds: beds,
+        extraBedPrice: probe.price,
+        extraBedAmount: roundMoney(beds * probe.price * nights),
+        extraBedDisabled: false
+      };
+    } catch (e) {
+      if (e instanceof ReservationError && e.code === 'EXTRA_BED_DISABLED') {
+        return { extraBeds: beds, extraBedPrice: 0, extraBedAmount: 0, extraBedDisabled: true };
+      }
+      throw e;
+    }
+  };
   // Whole-suite quote: price the suite ONCE on its whole rate (tax/service
   // computed once on the suite total, distributed across the rooms) so the
   // wizard preview matches the saved booking exactly.
@@ -4517,6 +4546,7 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
       halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
     const halfDayPercent = await getHalfDayPercent(db, req.user!.propertyId);
     const halfDayAmt = halfDayAmount(suitePricing.suiteRate, halfDayPercent, halfDayCount);
+    const suiteExtraBed = await quoteExtraBed(extraBeds, suitePricing.nights);
     res.json({
       nights: suitePricing.nights,
       mealPlan: 'RO',
@@ -4532,7 +4562,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
       halfDayMode: halfDayMode || 'NONE',
       halfDayCount,
       halfDayPercent,
-      halfDayAmount: halfDayAmt
+      halfDayAmount: halfDayAmt,
+      ...suiteExtraBed
     });
     return;
   }
@@ -4552,7 +4583,8 @@ pmsRouter.post('/reservations/calculate', requireAuth, requirePermission('reserv
     halfDayMode === 'BOTH' ? 2 : halfDayMode === 'BEFORE' || halfDayMode === 'AFTER' ? 1 : 0;
   const halfDayPercent = await getHalfDayPercent(db, req.user!.propertyId);
   const halfDayAmt = halfDayAmount(pricing.nightlyRate, halfDayPercent, halfDayCount);
-  res.json({ ...pricing, halfDayMode: halfDayMode || 'NONE', halfDayCount, halfDayPercent, halfDayAmount: halfDayAmt });
+  const stayExtraBed = await quoteExtraBed(extraBeds, pricing.nights);
+  res.json({ ...pricing, halfDayMode: halfDayMode || 'NONE', halfDayCount, halfDayPercent, halfDayAmount: halfDayAmt, ...stayExtraBed });
 });
 
 // Live edit preview — same pricing math as the save, read-only.

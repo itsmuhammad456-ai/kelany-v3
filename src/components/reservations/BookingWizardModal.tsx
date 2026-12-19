@@ -8,7 +8,8 @@ import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
 import { MultiCurrencyPaymentModal } from './MultiCurrencyPaymentModal';
 import { fetchContainers, type ContainerOption } from '../../lib/containers';
 import { guestDueOf } from '../../lib/guestDue';
-import { capacityShortfall, clampOccupancy, discountProblem, shouldOfferCollection, suggestedDepositAmount } from '../../lib/bookingWizardFlow';
+import { activeQuickNights, capacityShortfall, capacityWithExtraBeds, clampExtraBeds, clampOccupancy, discountProblem, normalizeBookingStatus, paginateList, QUICK_NIGHT_OPTIONS, quickNightsCheckout, shouldOfferCollection, suggestedDepositAmount, type WizardBookingStatus } from '../../lib/bookingWizardFlow';
+import { bookingWizardDraftStorage, clearBookingWizardDraft, draftHasContent, loadBookingWizardDraft, saveBookingWizardDraft, type BookingWizardDraft, type DraftGuestSnapshot } from '../../lib/bookingWizardDraft';
 
 interface RoomOption {
   id: number;
@@ -72,6 +73,12 @@ interface PricingPreview {
   halfDayAmount?: number;
   halfDayPercent?: number;
   halfDayCount?: number;
+  /** Extra-bed quote from the server (migration 053): price/night in
+   *  the booking currency + line total; disabled = setting price is 0. */
+  extraBeds?: number;
+  extraBedPrice?: number;
+  extraBedAmount?: number;
+  extraBedDisabled?: boolean;
   suiteMode?: string;
   suiteRate?: number;
   perRoom?: Array<{ roomId: number; nightlyRate: number; subtotalRoom: number; taxAmount: number; serviceChargeAmount: number; totalRoomAmount: number }>;
@@ -91,6 +98,9 @@ interface StayDraft {
    * slot). Sent as halfDayAmountOverride; the server applies it. */
   halfDayOverride?: { before?: number; after?: number };
   guestIds: number[];
+  /** Extra beds for this stay (+1 capacity each, priced per night
+   *  from settings; 0/absent = none). Sent as extraBeds on create. */
+  extraBeds?: number;
 }
 
 interface BookingWizardModalProps {
@@ -230,6 +240,30 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // the balance due stays real and visible everywhere.
   const [payLater, setPayLater] = useState(false);
   const [payLaterNote, setPayLaterNote] = useState('');
+  // Booking status (migration 053): مؤكد default; قيد الانتظار holds the
+  // room but is not confirmed revenue until converted.
+  const [bookingStatus, setBookingStatus] = useState<WizardBookingStatus>('CONFIRMED');
+  // Extra-bed nightly price (base currency, from availability; 0 = off,
+  // stepper hidden entirely).
+  const [extraBedPrice, setExtraBedPrice] = useState(0);
+  // Draft auto-save: a stored draft awaiting the resume/discard choice.
+  // While undecided, auto-save is paused so typing fresh cannot
+  // overwrite the draft before the receptionist decides.
+  const [pendingDraft, setPendingDraft] = useState<BookingWizardDraft | null>(null);
+  // Instant per-room availability check when a room's own dates change:
+  // roomId -> conflict message (server remains the truth at confirm).
+  const [roomConflicts, setRoomConflicts] = useState<Record<number, string>>({});
+  const [roomChecking, setRoomChecking] = useState<Record<number, boolean>>({});
+  // Companions: own search + pagination + quick-create (never first-12).
+  const [companionSearch, setCompanionSearch] = useState('');
+  const [companionResults, setCompanionResults] = useState<GuestOption[]>([]);
+  const [companionPage, setCompanionPage] = useState(1);
+  const [companionKnown, setCompanionKnown] = useState<Record<number, DraftGuestSnapshot>>({});
+  const [companionQuickOpen, setCompanionQuickOpen] = useState(false);
+  const [companionQuickName, setCompanionQuickName] = useState('');
+  const [companionQuickPhone, setCompanionQuickPhone] = useState('');
+  const [companionQuickSaving, setCompanionQuickSaving] = useState(false);
+  const [convertingStatus, setConvertingStatus] = useState(false);
 
   const [previews, setPreviews] = useState<Record<number, PricingPreview>>({});
   // Whole-suite quote, priced ONCE on the suite total by the server
@@ -245,6 +279,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     bookingId: number; bookingNumber: string; stayId?: number;
     guestDue: number; currency: string; channelCollected: boolean;
     approvalNumbers: string[]; approvalMessage: string;
+    status: WizardBookingStatus;
   } | null>(null);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [paymentDone, setPaymentDone] = useState(false);
@@ -310,6 +345,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setRateReason('');
       setGroupId(initialGroupId ?? null);
       setCurrency(baseCurrency);
+      setBookingStatus('CONFIRMED');
+      setExtraBedPrice(0);
+      setRoomConflicts({});
+      setRoomChecking({});
+      setCompanionSearch('');
+      setCompanionResults([]);
+      setCompanionPage(1);
+      setCompanionKnown({});
+      setCompanionQuickOpen(false);
+      setCompanionQuickName('');
+      setCompanionQuickPhone('');
+      setConvertingStatus(false);
+      // Draft auto-save: offer the interrupted booking back (resume /
+      // discard banner). Stale (>24h) or empty drafts never appear —
+      // loadBookingWizardDraft drops them.
+      const storage = bookingWizardDraftStorage();
+      setPendingDraft(storage ? loadBookingWizardDraft(storage) : null);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
       apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number } }>('/api/settings')
         .then(d => {
@@ -332,6 +384,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           checkInDate: s.checkInDate,
           checkOutDate: s.checkOutDate,
           nightlyRateOverride: s.nightlyRateOverride,
+          extraBeds: clampExtraBeds(s.extraBeds || 0),
           halfDayAmountOverride: halfDayOverrideTotal(s),
           taxExempt: !applyTax,
           halfDayMode,
@@ -358,6 +411,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       body: JSON.stringify({
         suiteId,
         suiteMode: 'WHOLE',
+        extraBeds: stays.reduce((a, st) => a + clampExtraBeds(st.extraBeds || 0), 0),
         checkInDate: stays[0].checkInDate,
         checkOutDate: stays[0].checkOutDate,
         taxExempt: !applyTax,
@@ -425,7 +479,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
   };
 
-  const fetchAvailability = async (ci: string = checkIn, co: string = checkOut, preselectRoomId?: number) => {
+  const fetchAvailability = async (ci: string = checkIn, co: string = checkOut, preselectRoomId?: number, opts?: { preserveStays?: boolean }) => {
     if (co <= ci) {
       setError(ar ? 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول' : 'Check-out must be after check-in');
       return;
@@ -433,14 +487,45 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     setError('');
     setAvailLoading(true);
     try {
-      const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[] }>(`/api/reservations/availability?checkInDate=${ci}&checkOutDate=${co}`);
+      const res = await apiFetch<{ rooms: RoomOption[]; suites: SuiteOption[]; extraBedPrice?: number }>(`/api/reservations/availability?checkInDate=${ci}&checkOutDate=${co}`);
       setAvailRooms(res.rooms || []);
       setAvailSuites(res.suites || []);
       setFetchedRange({ in: ci, out: co });
-      setStays([]);
-      setSuiteChoice(null);
-      setSuiteId(null);
-      setSuiteMode('NONE');
+      setRoomConflicts({});
+      // Extra-bed price rides along (0 = off). If it was switched off
+      // since a draft was saved, beds are stripped so creation can
+      // never hit EXTRA_BED_DISABLED from a resumed draft.
+      const bedPrice = Number(res.extraBedPrice) || 0;
+      setExtraBedPrice(bedPrice);
+      if (opts?.preserveStays) {
+        // Draft resume: keep the chosen rooms that are STILL available
+        // for the draft dates; anything taken meanwhile is dropped
+        // with a clear notice, never silently booked.
+        const availableIds = new Set((res.rooms || []).map(r => r.id));
+        // A whole suite resumed after one of its rooms was taken can
+        // no longer be priced as a suite — drop it whole (with the
+        // notice below) rather than keep split rates on part of it.
+        const chosenSuite = suiteChoice ? (res.suites || []).find(su => su.id === suiteChoice.suiteId) : null;
+        const suiteBroken = suiteMode === 'WHOLE' && (!chosenSuite || !chosenSuite.available);
+        const brokenSuiteRoomIds = new Set((chosenSuite?.children || []).map(c => c.room_id));
+        if (suiteBroken) { setSuiteChoice(null); setSuiteId(null); setSuiteMode('NONE'); }
+        setStays(prev => {
+          let kept = prev.filter(st => availableIds.has(st.roomId) && !(suiteBroken && (brokenSuiteRoomIds.size === 0 || brokenSuiteRoomIds.has(st.roomId))));
+          const dropped = prev.length - kept.length;
+          if (bedPrice <= 0) kept = kept.map(st => ({ ...st, extraBeds: 0 }));
+          if (dropped > 0) {
+            setError(ar
+              ? `تنبيه: ${dropped} غرفة من المسودة لم تعد متاحة في هذه التواريخ وتم حذفها — اختر بديلاً من القائمة.`
+              : `Note: ${dropped} room(s) from the draft are no longer available for these dates and were removed — pick a replacement from the list.`);
+          }
+          return kept;
+        });
+      } else {
+        setStays([]);
+        setSuiteChoice(null);
+        setSuiteId(null);
+        setSuiteMode('NONE');
+      }
       // Rooming pre-fill: auto-select the room the wizard was opened
       // for (it is in the available list or the server refused it —
       // either way the list on screen is the truth).
@@ -571,6 +656,238 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     );
   };
 
+  // ---- Draft auto-save (device-local, debounced) ----
+  // Saved as the receptionist types; cleared on successful creation
+  // and on explicit discard. Paused while a stored draft awaits the
+  // resume/discard choice, and after creation (success screen).
+  useEffect(() => {
+    if (!open || createdBooking || pendingDraft) return;
+    const storage = bookingWizardDraftStorage();
+    if (!storage) return;
+    const t = setTimeout(() => {
+      const primary = guests.find(g => g.id === primaryGuestId) || null;
+      const draft: BookingWizardDraft = {
+        version: 1,
+        savedAt: Date.now(),
+        step,
+        checkIn,
+        checkOut,
+        guestCount,
+        stays: stays.map(st => ({ ...st, extraBeds: clampExtraBeds(st.extraBeds || 0) })),
+        suiteChoice,
+        suiteId,
+        suiteMode,
+        primaryGuestId,
+        primaryGuest: primary
+          ? { id: primary.id, name: primary.full_name_ar || primary.full_name, phone: primary.phone || '' }
+          : null,
+        companionGuests: Object.values(companionKnown),
+        ratePlanId,
+        halfDayMode,
+        bookingSourceId,
+        corpId,
+        groupId,
+        currency,
+        discountType,
+        discountValue,
+        applyTax,
+        collectionMode,
+        externalCode,
+        notes,
+        reminderIntervalDays,
+        payLater,
+        payLaterNote,
+        bookingStatus,
+        rateReason,
+      };
+      // Only real work is stored; an untouched wizard leaves no draft.
+      if (draftHasContent(draft)) saveBookingWizardDraft(storage, draft);
+    }, 600);
+    return () => clearTimeout(t);
+  }, [open, createdBooking, pendingDraft, step, checkIn, checkOut, guestCount, stays, suiteChoice, suiteId, suiteMode, primaryGuestId, guests, companionKnown, ratePlanId, halfDayMode, bookingSourceId, corpId, groupId, currency, discountType, discountValue, applyTax, collectionMode, externalCode, notes, reminderIntervalDays, payLater, payLaterNote, bookingStatus, rateReason]);
+
+  const discardDraft = () => {
+    const storage = bookingWizardDraftStorage();
+    if (storage) clearBookingWizardDraft(storage);
+    setPendingDraft(null);
+  };
+
+  const resumeDraft = async () => {
+    const d = pendingDraft;
+    if (!d) return;
+    setPendingDraft(null);
+    setCheckIn(d.checkIn);
+    setCheckOut(d.checkOut);
+    setGuestCount(d.guestCount);
+    setStays(d.stays.map(st => ({ ...st })));
+    setSuiteChoice(d.suiteChoice);
+    setSuiteId(d.suiteId);
+    setSuiteMode(d.suiteMode);
+    setPrimaryGuestId(d.primaryGuestId);
+    setRatePlanId(d.ratePlanId);
+    setHalfDayMode(d.halfDayMode);
+    setBookingSourceId(d.bookingSourceId);
+    setCorpId(d.corpId);
+    setGroupId(d.groupId);
+    if (d.currency) setCurrency(d.currency);
+    setDiscountType(d.discountType);
+    setDiscountValue(d.discountValue);
+    setApplyTax(d.applyTax);
+    setCollectionMode(d.collectionMode);
+    setExternalCode(d.externalCode);
+    setNotes(d.notes);
+    setReminderIntervalDays(d.reminderIntervalDays);
+    setPayLater(d.payLater);
+    setPayLaterNote(d.payLaterNote);
+    setBookingStatus(normalizeBookingStatus(d.bookingStatus));
+    setRateReason(d.rateReason);
+    const known: Record<number, DraftGuestSnapshot> = {};
+    d.companionGuests.forEach(g => { known[g.id] = g; });
+    setCompanionKnown(known);
+    // Make sure the primary guest is displayable even if the fresh
+    // guest list does not contain them yet (name/phone snapshot only).
+    if (d.primaryGuest) {
+      const snap = d.primaryGuest;
+      setGuests(prev => (prev.some(g => g.id === snap.id)
+        ? prev
+        : [{ id: snap.id, guest_code: '', full_name: snap.name, full_name_ar: snap.name, phone: snap.phone, id_number: '' }, ...prev]));
+    }
+    setStep(d.stays.length > 0 ? d.step : 1);
+    setError('');
+    // Re-verify the draft rooms against live availability for the
+    // draft dates (taken rooms drop out with a notice).
+    await fetchAvailability(d.checkIn, d.checkOut, undefined, { preserveStays: true });
+  };
+
+  // ---- Companions: search by name/phone, paginated, quick-create ----
+  const companionSearchSeq = useRef(0);
+  const searchCompanions = (q: string) => {
+    setCompanionSearch(q);
+    setCompanionPage(1);
+    const seq = ++companionSearchSeq.current;
+    apiFetch<{ guests: GuestOption[] }>(`/api/guests${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '?limit=40'}`)
+      .then(d => {
+        if (companionSearchSeq.current !== seq) return;
+        const list = d.guests || [];
+        setCompanionResults(list);
+        setCompanionKnown(prev => {
+          const next = { ...prev };
+          list.forEach(g => { next[g.id] = { id: g.id, name: g.full_name_ar || g.full_name, phone: g.phone || '' }; });
+          return next;
+        });
+      })
+      .catch(() => {});
+  };
+  const createQuickCompanion = async () => {
+    const name = companionQuickName.trim();
+    if (!name) { setError(ar ? 'اكتب اسم المرافق أولاً' : 'Enter the companion name first'); return; }
+    setCompanionQuickSaving(true);
+    setError('');
+    try {
+      const res = await apiFetch<{ guest: GuestOption }>('/api/guests', {
+        method: 'POST',
+        body: JSON.stringify({ fullName: name, fullNameAr: name, phone: companionQuickPhone.trim() })
+      });
+      const g = res.guest;
+      setCompanionKnown(prev => ({ ...prev, [g.id]: { id: g.id, name: g.full_name_ar || g.full_name, phone: g.phone || '' } }));
+      setCompanionResults(prev => (prev.some(x => x.id === g.id) ? prev : [g, ...prev]));
+      setCompanionPage(1);
+      // Assign straight to the first room — reception can move them
+      // with the room chips; one less tap at a busy desk.
+      if (stays.length > 0 && !stays[0].guestIds.includes(g.id)) toggleStayGuest(stays[0].roomId, g.id);
+      setCompanionQuickOpen(false);
+      setCompanionQuickName('');
+      setCompanionQuickPhone('');
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setCompanionQuickSaving(false);
+    }
+  };
+
+  // ---- Instant availability check for a room's own dates ----
+  // Debounced server check the moment a stay's dates differ from the
+  // fetched range: a conflict shows on that room card immediately
+  // instead of failing at confirm. The server still decides at create.
+  const roomCheckSeq = useRef<Record<number, number>>({});
+  useEffect(() => {
+    if (!open || step !== 1 || stays.length === 0 || !fetchedRange) return;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    stays.forEach(st => {
+      if (st.checkInDate === fetchedRange.in && st.checkOutDate === fetchedRange.out) {
+        setRoomConflicts(prev => {
+          if (!(st.roomId in prev)) return prev;
+          const next = { ...prev };
+          delete next[st.roomId];
+          return next;
+        });
+        return;
+      }
+      if (st.checkOutDate <= st.checkInDate) {
+        setRoomConflicts(prev => ({ ...prev, [st.roomId]: ar ? 'تاريخ المغادرة يجب أن يكون بعد الوصول لهذه الغرفة' : 'Check-out must be after check-in for this room' }));
+        return;
+      }
+      const seq = (roomCheckSeq.current[st.roomId] || 0) + 1;
+      roomCheckSeq.current[st.roomId] = seq;
+      timers.push(setTimeout(() => {
+        setRoomChecking(prev => ({ ...prev, [st.roomId]: true }));
+        apiFetch<{ rooms: RoomOption[] }>(`/api/reservations/availability?checkInDate=${st.checkInDate}&checkOutDate=${st.checkOutDate}`)
+          .then(res => {
+            if (roomCheckSeq.current[st.roomId] !== seq) return;
+            const free = (res.rooms || []).some(r => r.id === st.roomId);
+            setRoomConflicts(prev => {
+              const next = { ...prev };
+              if (free) delete next[st.roomId];
+              else next[st.roomId] = ar
+                ? `الغرفة #${st.roomNumber} محجوزة في جزء من هذه التواريخ (${st.checkInDate} ← ${st.checkOutDate}) — غيّر التواريخ أو اختر غرفة تانية`
+                : `Room #${st.roomNumber} is booked for part of these dates (${st.checkInDate} → ${st.checkOutDate}) — change the dates or pick another room`;
+              return next;
+            });
+          })
+          .catch(() => { /* network hiccup: no verdict, server decides at confirm */ })
+          .finally(() => {
+            if (roomCheckSeq.current[st.roomId] === seq) {
+              setRoomChecking(prev => ({ ...prev, [st.roomId]: false }));
+            }
+          });
+      }, 500));
+    });
+    return () => timers.forEach(clearTimeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, step, stays, fetchedRange]);
+
+  const hasRoomConflict = Object.keys(roomConflicts).length > 0;
+
+  /** Extra-bed stepper shared by room configuration (step 1) and the
+   *  price card (step 2). Rendered only when the hotel priced beds. */
+  const extraBedStepper = (s: StayDraft) => {
+    if (extraBedPrice <= 0) return null;
+    const beds = clampExtraBeds(s.extraBeds || 0);
+    const n = Math.max(0, Math.round((new Date(s.checkOutDate).getTime() - new Date(s.checkInDate).getTime()) / 86400000));
+    const previewPrice = previews[s.roomId]?.extraBedPrice;
+    return (
+      <div className="flex flex-wrap items-center gap-2 px-2.5 py-2 rounded-lg bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800 text-xs">
+        <span className="font-bold text-sky-800 dark:text-sky-200">
+          {ar ? 'سرير إضافي' : 'Extra bed'} — {fmtMoney(previewPrice ?? extraBedPrice, previewPrice !== undefined ? currency : baseCurrency)}{ar ? ' /ليلة' : ' /night'}
+        </span>
+        <span className="flex items-center gap-1">
+          <button type="button" aria-label={ar ? 'تقليل الأسرّة الإضافية' : 'Fewer extra beds'} disabled={beds <= 0}
+            onClick={() => updateStay(s.roomId, { extraBeds: clampExtraBeds(beds - 1) })}
+            className="btn-secondary px-2 py-1 cursor-pointer disabled:opacity-40"><Minus className="w-3.5 h-3.5" /></button>
+          <strong className="w-6 text-center">{beds}</strong>
+          <button type="button" aria-label={ar ? 'زيادة الأسرّة الإضافية' : 'More extra beds'} disabled={beds >= 10}
+            onClick={() => updateStay(s.roomId, { extraBeds: clampExtraBeds(beds + 1) })}
+            className="btn-secondary px-2 py-1 cursor-pointer disabled:opacity-40"><Plus className="w-3.5 h-3.5" /></button>
+        </span>
+        {beds > 0 && (
+          <span className="text-sky-700 dark:text-sky-300 font-semibold">
+            {ar ? `+${beds} مكان نوم • الإجمالي ${fmtMoney(previews[s.roomId]?.extraBedAmount ?? beds * extraBedPrice * n, previews[s.roomId]?.extraBedAmount !== undefined ? currency : baseCurrency)}` : `+${beds} sleeping place(s) • total ${fmtMoney(previews[s.roomId]?.extraBedAmount ?? beds * extraBedPrice * n, previews[s.roomId]?.extraBedAmount !== undefined ? currency : baseCurrency)}`}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   // Totals: for a whole-suite booking the suite quote (priced once on the
   // suite total) is the source of truth; otherwise the per-room previews.
   // Tax/service are OPT-IN (applyTax): when off, tax and service are 0
@@ -594,7 +911,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const halfDayTotal = isWholeSuite
     ? (suitePreview.halfDayAmount || 0)
     : stays.reduce((acc, s) => acc + (previews[s.roomId]?.halfDayAmount || 0), 0);
-  const grossTotal = Math.round((rawTotal + halfDayTotal) * 100) / 100;
+  // Extra beds: own breakdown line «سرير إضافي» (like half-day, no
+  // tax), priced by the server preview so FX matches the saved folio.
+  const extraBedTotal = isWholeSuite
+    ? (suitePreview.extraBedAmount || 0)
+    : stays.reduce((acc, s) => acc + (previews[s.roomId]?.extraBedAmount || 0), 0);
+  const totalExtraBeds = stays.reduce((acc, s) => acc + clampExtraBeds(s.extraBeds || 0), 0);
+  const extraBedDisabled = totalExtraBeds > 0 && (isWholeSuite
+    ? Boolean(suitePreview.extraBedDisabled)
+    : stays.some(s => previews[s.roomId]?.extraBedDisabled));
+  const grossTotal = Math.round((rawTotal + halfDayTotal + extraBedTotal) * 100) / 100;
   const discountAmt = discountType === 'PERCENT' ? Math.round((grossTotal * discountValue) / 100 * 100) / 100 : discountType === 'FIXED' ? discountValue : 0;
   const netTotal = Math.max(0, Math.round((grossTotal - discountAmt) * 100) / 100);
 
@@ -669,11 +995,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // trusted, capacity shortfall is warned (never silently booked
   // undersized), and a mistyped discount is caught here.
   const previewsReady = stays.length > 0 && (isWholeSuite || stays.every(st => previews[st.roomId] !== undefined));
+  // Effective capacity includes +1 per extra bed, so adding a bed
+  // visibly closes the shortfall warning.
   const selectedCapacities = isWholeSuite
-    ? [roomCapacity(availSuites.find(su => su.id === suiteChoice?.suiteId) || { max_adults: 0, max_children: 0 })]
+    ? [capacityWithExtraBeds(roomCapacity(availSuites.find(su => su.id === suiteChoice?.suiteId) || { max_adults: 0, max_children: 0 }), totalExtraBeds)]
     : stays.map(st => {
         const room = availRooms.find(r => r.id === st.roomId);
-        return room ? roomCapacity(room) : st.adults + st.children;
+        return capacityWithExtraBeds(room ? roomCapacity(room) : st.adults + st.children, st.extraBeds || 0);
       });
   const shortfall = stays.length > 0 ? capacityShortfall(guestCount, selectedCapacities) : 0;
   const discountIssue = discountProblem(discountType, discountValue, grossTotal);
@@ -687,8 +1015,29 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const selectedGuest = guests.find(g => g.id === primaryGuestId) || null;
   const wizardDirty = !createdBooking && (stays.length > 0 || primaryGuestId !== null || notes.trim() !== '' || discountValue > 0);
   const requestClose = () => {
-    if (wizardDirty && !window.confirm(ar ? 'عندك حجز لسه ما اتحفظش — تقفل المعالج وتفقد اللي اخترته؟' : 'This booking is not saved yet — close the wizard and lose your selections?')) return;
+    if (wizardDirty && !window.confirm(ar ? 'عندك حجز لسه ما اتحفظش — هيتخزن كمسودة على الجهاز ده وتقدر تكمله لما تفتح المعالج تاني. تقفل دلوقتي؟' : 'This booking is not saved yet — it stays as a draft on this device and you can resume it when you reopen the wizard. Close now?')) return;
     onClose();
+  };
+  /** One-tap «تأكيد الحجز الآن» for a tentative booking, straight
+   *  from the success screen (convert endpoint, reservations.edit). */
+  const confirmTentativeNow = async () => {
+    if (!createdBooking || createdBooking.status !== 'TENTATIVE') return;
+    setConvertingStatus(true);
+    setError('');
+    try {
+      await apiFetch(`/api/reservations/bookings/${createdBooking.bookingId}/status`, {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({ status: 'CONFIRMED' })
+      });
+      setCreatedBooking(prev => (prev ? { ...prev, status: 'CONFIRMED' } : prev));
+      setBookingStatus('CONFIRMED');
+      onCreated(createdBooking.bookingId, 'refresh');
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setConvertingStatus(false);
+    }
   };
   const openCollectNow = async () => {
     if (containers.length === 0) {
@@ -702,6 +1051,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
     if (discountIssue) { setError(discountIssueText); return; }
     if (!previewsReady) { setError(ar ? 'الأسعار لسه بتتحسب — استنى لحظة ثم أكّد' : 'Prices are still calculating — wait a moment, then confirm'); return; }
+    if (extraBedDisabled) {
+      setError(ar ? 'السرير الإضافي غير مفعّل حالياً (سعره 0 في الإعدادات) — شيل الأسرّة الإضافية أو حدّد سعرها من الإعدادات ← الحجز' : 'Extra beds are currently disabled (price 0 in settings) — remove the extra beds or set their price in Settings → Booking');
+      return;
+    }
+    if (hasRoomConflict) {
+      setError(ar ? 'في غرفة تواريخها متعارضة مع حجز تاني — راجع التنبيه على بطاقة الغرفة في الخطوة الأولى' : 'A room conflicts with another booking for its dates — see the warning on the room card in step 1');
+      return;
+    }
     if (needsRateReason && !isSystemAdmin && !rateReason.trim()) {
       setError(ar ? 'سبب خفض السعر إجباري — اكتبه أسفل سعر الليلة قبل التأكيد' : 'A reason for the rate cut is required — write it under the nightly rate before confirming');
       return;
@@ -721,6 +1078,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
+          status: normalizeBookingStatus(bookingStatus),
           primaryGuestId,
           bookingGroupId: groupId,
           bookingSourceId,
@@ -751,6 +1109,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             adults: s.adults,
             children: s.children,
             nightlyRateOverride: s.nightlyRateOverride,
+            extraBeds: clampExtraBeds(s.extraBeds || 0),
             halfDayAmountOverride: halfDayOverrideTotal(s),
             guestIds: s.guestIds
           }))
@@ -768,7 +1127,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               ? 'تم إنشاء الحجز. لم يرد من الخادم تأكيد بأن خفض السعر أُرسل للاعتماد — راجع مركز الاعتماد وتأكد من وجود الطلب قبل اعتبار السعر المخفّض ساريًا.'
               : 'Booking created. The server did not confirm that the rate cut was sent for approval — check the Approvals Center to confirm the request exists before treating the reduced rate as in force.')
           : '';
+      // Booking exists — the draft has served its purpose.
+      const draftStorage = bookingWizardDraftStorage();
+      if (draftStorage) clearBookingWizardDraft(draftStorage);
       setCreatedBooking({
+        status: normalizeBookingStatus(bookingStatus),
         bookingId: res.bookingId,
         bookingNumber: res.bookingNumber || `#${res.bookingId}`,
         stayId: res.stays?.[0]?.id,
@@ -830,6 +1193,25 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           })}
         </div>)}
 
+        {/* Draft auto-save: an interrupted booking offered back. */}
+        {!createdBooking && pendingDraft && (
+          <div className="px-5 py-2.5 bg-amber-50 dark:bg-amber-900/30 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-bold text-amber-800 dark:text-amber-200">
+              {ar
+                ? `عندك مسودة حجز لسه ما اكتملتش${pendingDraft.primaryGuest?.name ? ` — ${pendingDraft.primaryGuest.name}` : ''} • ${pendingDraft.checkIn} ← ${pendingDraft.checkOut}${pendingDraft.stays.length > 0 ? ` • ${pendingDraft.stays.length} غرفة (${pendingDraft.stays.map(st => `#${st.roomNumber}`).join('، ')})` : ''}`
+                : `You have an unfinished booking draft${pendingDraft.primaryGuest?.name ? ` — ${pendingDraft.primaryGuest.name}` : ''} • ${pendingDraft.checkIn} → ${pendingDraft.checkOut}${pendingDraft.stays.length > 0 ? ` • ${pendingDraft.stays.length} room(s) (${pendingDraft.stays.map(st => `#${st.roomNumber}`).join(', ')})` : ''}`}
+            </span>
+            <span className="flex gap-2 ms-auto">
+              <button type="button" onClick={resumeDraft} className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold cursor-pointer">
+                {ar ? 'استكمال المسودة' : 'Resume draft'}
+              </button>
+              <button type="button" onClick={discardDraft} className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 font-bold cursor-pointer">
+                {ar ? 'تجاهل المسودة' : 'Discard draft'}
+              </button>
+            </span>
+          </div>
+        )}
+
         {/* Pinned price summary — visible on steps 1 and 3 once rooms are
             picked, so the receptionist always sees the money. Hidden on
             step 2: the body already shows the same remaining/total there,
@@ -851,6 +1233,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             {halfDayTotal > 0 && (
               <span className="text-violet-600 font-semibold">
                 {ar ? 'نصف يوم:' : 'Half-day:'} {fmtMoney(halfDayTotal, currency)}
+              </span>
+            )}
+            {extraBedTotal > 0 && (
+              <span className="text-sky-600 font-semibold">
+                {ar ? 'سرير إضافي:' : 'Extra bed:'} {fmtMoney(extraBedTotal, currency)}
               </span>
             )}
             <span>
@@ -900,6 +1287,23 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 <button onClick={() => fetchAvailability()} disabled={availLoading} className="btn-primary flex items-center justify-center gap-2">
                   {availLoading ? (ar ? 'جاري فحص التوافر...' : 'Checking availability...') : (ar ? 'عرض الغرف المتاحة' : 'Show Available Rooms')}
                 </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-500">{ar ? 'مدة سريعة:' : 'Quick stay:'}</span>
+                {QUICK_NIGHT_OPTIONS.map(n => {
+                  const active = activeQuickNights(checkIn, checkOut) === n;
+                  const label = ar
+                    ? (n === 1 ? 'ليلة' : n === 2 ? 'ليلتين' : n === 3 ? '3 ليالي' : 'أسبوع')
+                    : (n === 1 ? '1 night' : n === 7 ? '1 week' : `${n} nights`);
+                  return (
+                    <button key={n} type="button" aria-pressed={active}
+                      onClick={() => setCheckOut(quickNightsCheckout(checkIn, n))}
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition-colors ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}>
+                      {label}
+                    </button>
+                  );
+                })}
+                <span className="text-[11px] text-slate-500">{nights > 0 ? (ar ? `${nights} ليلة • المغادرة ${checkOut}` : `${nights} night(s) • out ${checkOut}`) : ''}</span>
               </div>
               <p className="text-[11px] text-slate-500">
                 {ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة، مرتبة حسب عدد النزلاء: المناسبة بالضبط أولاً ثم الأكبر — اختر غرفة أو أكثر، ثم خصّص كل غرفة بالأسفل.' : 'Only actually available rooms will be shown for this range, ranked by guest count: exact fit first, then larger — pick one or more rooms, then configure each one below.'}
@@ -1053,11 +1457,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               <div className="text-xs font-bold text-slate-700 dark:text-slate-300">{ar ? 'تخصيص كل غرفة — افتح الغرفة اللي عايز تعدّلها بس' : 'Configure each room — open only the room you need to change'}</div>
               {shortfall > 0 && (
                 <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-semibold">
-                  {ar ? `تنبيه: الغرف المختارة تسع ${guestCount - shortfall} من ${guestCount} نزلاء — ناقص مكان لـ ${shortfall}. الاختيار لسه متاح لو هتضيف سرير أو توزّع النزلاء، بس ما تعتمدش إنها تكفي.` : `Warning: selected rooms sleep ${guestCount - shortfall} of ${guestCount} guests — short by ${shortfall}. You can still book (extra bed / split guests), but do not assume it fits.`}
+                  {ar ? `تنبيه: الغرف المختارة تسع ${guestCount - shortfall} من ${guestCount} نزلاء — ناقص مكان لـ ${shortfall}.${extraBedPrice > 0 ? ' تقدر تضيف سرير إضافي من تخصيص الغرفة بالأسفل.' : ' الاختيار لسه متاح لو هتوزّع النزلاء، بس ما تعتمدش إنها تكفي.'}` : `Warning: selected rooms sleep ${guestCount - shortfall} of ${guestCount} guests — short by ${shortfall}.${extraBedPrice > 0 ? ' You can add an extra bed in the room configuration below.' : ' You can still book (split guests), but do not assume it fits.'}`}
                 </div>
               )}
               {stays.map(s => (
-                <Collapsible key={s.roomId} title={`#${s.roomNumber} — ${s.roomTypeName}`} summary={`${s.checkInDate} → ${s.checkOutDate} • ${s.adults} ${ar ? 'بالغ' : 'adults'}${s.children > 0 ? ` • ${s.children} ${ar ? 'طفل' : 'children'}` : ''}`}>
+                <Collapsible key={s.roomId} title={`#${s.roomNumber} — ${s.roomTypeName}`} summary={`${s.checkInDate} → ${s.checkOutDate} • ${s.adults} ${ar ? 'بالغ' : 'adults'}${s.children > 0 ? ` • ${s.children} ${ar ? 'طفل' : 'children'}` : ''}${clampExtraBeds(s.extraBeds || 0) > 0 ? ` • ${clampExtraBeds(s.extraBeds || 0)} ${ar ? 'سرير إضافي' : 'extra bed(s)'}` : ''}${roomConflicts[s.roomId] ? ` • ⚠ ${ar ? 'تعارض في التواريخ' : 'date conflict'}` : ''}`}>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end text-xs">
                   <div>
                     <label className="text-[11px] text-slate-500 block mb-1">{ar ? 'الوصول' : 'Check-in'}</label>
@@ -1076,6 +1480,17 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     <input type="number" min={0} value={s.children} onChange={e => updateStay(s.roomId, clampOccupancy(s.adults, Number(e.target.value)))} className="input py-1.5 text-xs" />
                   </div>
                 </div>
+                {roomChecking[s.roomId] && !roomConflicts[s.roomId] && (
+                  <p className="text-[11px] text-slate-500 font-semibold mt-2">{ar ? 'جاري فحص توافر الغرفة في التواريخ الجديدة...' : 'Checking this room for the new dates...'}</p>
+                )}
+                {roomConflicts[s.roomId] && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-xs font-bold mt-2 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" /> {roomConflicts[s.roomId]}
+                  </div>
+                )}
+                {extraBedPrice > 0 && (shortfall > 0 || clampExtraBeds(s.extraBeds || 0) > 0) && (
+                  <div className="mt-2">{extraBedStepper(s)}</div>
+                )}
                 </Collapsible>
               ))}
             </div>
@@ -1148,6 +1563,65 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             </div>
           )}
 
+          {/* Step 2 (continued): booking source/channel + booking status
+              are ESSENTIALS (Muhammad, 2026-12-19) — visible here, not
+              buried in additional options. Channel price/collection
+              rules are unchanged; only the group selector stayed folded. */}
+          {step === 2 && (
+            <div className="space-y-3 text-xs">
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'مصدر الحجز وحالته' : 'Booking source & status'}</div>
+              <div>
+                <label className="label">{ar ? 'مصدر الحجز' : 'Booking source'}</label>
+                <select value={bookingSourceId ?? ''} onChange={e => setBookingSourceId(e.target.value ? Number(e.target.value) : null)} className="input">
+                  <option value="">{ar ? 'مباشر (حضور / هاتف)' : 'Direct (walk-in / phone)'}</option>
+                  {bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
+                </select>
+              </div>
+              {selectedChannel && (
+                <div className="rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 text-white px-2 py-0.5 text-xs font-bold">🌐 {ar ? selectedChannel.name_ar : selectedChannel.name_en}</span>
+                    <span className="text-xs text-amber-800 dark:text-amber-200">{ar ? `عمولة القناة ${Math.round(selectedChannel.commission_rate * 100)}% — السعر يسعر بسعر القناة (وليس السعر المباشر)` : `Channel commission ${Math.round(selectedChannel.commission_rate * 100)}% — priced at the channel rate, not the direct rate`}</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1.5">
+                    <div>
+                      <label className="label">{ar ? 'من يحصّل؟' : 'Who collects?'}</label>
+                      <select value={collectionMode} onChange={e => setCollectionMode(e.target.value as typeof collectionMode)} className="input">
+                        <option value="CHANNEL_COLLECTED">{ar ? 'القناة تحصل (الحساب عند القناة)' : 'Channel collects (receivable from channel)'}</option>
+                        <option value="PROPERTY_COLLECTED">{ar ? 'الدفع في الفندق' : 'Pay at property'}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="label">{ar ? 'كود حجز القناة (اختياري)' : 'Channel reservation code (optional)'}</label>
+                      <input value={externalCode} onChange={e => setExternalCode(e.target.value)} className="input" placeholder="BKG-…" />
+                    </div>
+                  </div>
+                  {collectionMode === 'CHANNEL_COLLECTED' && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">{ar ? 'الضيف لا يدفع سعر الغرفة في الفندق — ولا يُعتبر المبلغ «مُحصَّلاً» إلا بعد استلام دفعة القناة فعلياً.' : 'The guest pays nothing at the hotel for the room rate — only “collected” once the channel payout is actually received.'}</p>
+                  )}
+                </div>
+              )}
+              <div>
+                <label className="label">{ar ? 'حالة الحجز' : 'Booking status'}</label>
+                <div className="grid grid-cols-2 gap-2" role="group" aria-label={ar ? 'حالة الحجز' : 'Booking status'}>
+                  <button type="button" aria-pressed={bookingStatus === 'CONFIRMED'} onClick={() => setBookingStatus('CONFIRMED')}
+                    className={`px-3 py-2.5 rounded-xl border font-extrabold cursor-pointer transition-colors ${bookingStatus === 'CONFIRMED' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}>
+                    {ar ? 'مؤكد' : 'Confirmed'}
+                  </button>
+                  <button type="button" aria-pressed={bookingStatus === 'TENTATIVE'} onClick={() => setBookingStatus('TENTATIVE')}
+                    className={`px-3 py-2.5 rounded-xl border font-extrabold cursor-pointer transition-colors ${bookingStatus === 'TENTATIVE' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}>
+                    {ar ? 'قيد الانتظار' : 'Tentative'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {bookingStatus === 'TENTATIVE'
+                    ? (ar ? 'قيد الانتظار يحجز الغرفة ولا يُحسب إيرادًا مؤكدًا — وتقدر تأكده بضغطة واحدة بعد الحفظ أو من صفحة الحجز.' : 'Tentative holds the room and does not count as confirmed revenue — confirm it in one tap after saving or from the booking page.')
+                    : (ar ? 'مؤكد: الحجز نهائي ويُحسب في الإيرادات والتقارير من دلوقتي.' : 'Confirmed: final booking, counted in revenue and reports right away.')}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Step 2 (continued): Nightly rate & total per room — the
               primary price controls. Everything else lives in the single
               "خيارات إضافية" section below (nothing removed, only folded). */}
@@ -1166,6 +1640,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     <div key={s.roomId} className="p-3.5 rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50/50 dark:bg-violet-900/10 space-y-1">
                       <div className="font-bold">#{s.roomNumber} — {s.roomTypeName}</div>
                       <div className="text-slate-500">{ar ? `حصة السويت: ${fmtMoney(per?.nightlyRate ?? eff, currency)} / ليلة — سعر السويت يُحسب مرة واحدة على الإجمالي.` : `Suite share: ${fmtMoney(per?.nightlyRate ?? eff, currency)} / night — the suite is priced once on its total.`}</div>
+                      {extraBedPrice > 0 && (shortfall > 0 || clampExtraBeds(s.extraBeds || 0) > 0) && extraBedStepper(s)}
                     </div>
                   );
                 }
@@ -1206,12 +1681,19 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                           : `Cut of ${fmtMoney(round2(std - eff), currency)} /night (${Math.round(((std - eff) / std) * 100)}%) — ${isSystemAdmin ? 'applies immediately and is recorded under your name.' : 'will be sent to the manager for approval.'}`}
                       </div>
                     )}
+                    {extraBedPrice > 0 && (shortfall > 0 || clampExtraBeds(s.extraBeds || 0) > 0) && extraBedStepper(s)}
                   </div>
                 );
               })}
               {/* Remaining — always visible under the prices. Nothing is
                   paid yet before creation. */}
+              {extraBedDisabled && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-bold">
+                  {ar ? 'السرير الإضافي غير مفعّل حالياً (سعره 0 في الإعدادات) — شيل الأسرّة الإضافية قبل التأكيد.' : 'Extra beds are currently disabled (price 0 in settings) — remove them before confirming.'}
+                </div>
+              )}
               <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap gap-x-4 gap-y-1 font-semibold">
+                {extraBedTotal > 0 && <span>{ar ? 'سرير إضافي:' : 'Extra bed:'} <strong className="text-sky-600">{fmtMoney(extraBedTotal, currency)}</strong></span>}
                 <span>{ar ? 'المستحق بعد إنشاء الحجز:' : 'Due after booking:'} <strong className="text-rose-600">{fmtMoney(netTotal, currency)}</strong></span>
                 <span>{ar ? 'المدفوع الحالي:' : 'Paid so far:'} <strong>{fmtMoney(0, currency)}</strong></span>
                 <span>{ar ? 'العملة:' : 'Currency:'} <strong>{currency}</strong></span>
@@ -1244,24 +1726,85 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'خيارات إضافية — كل خيار يفتح لوحده' : 'More options — each opens on its own'}</div>
               <Collapsible title={ar ? 'المرافقون لكل غرفة' : 'Room companions'} summary={stays.some(st => st.guestIds.length > 0) ? (ar ? `مُعيَّن ${stays.reduce((a, st) => a + st.guestIds.length, 0)} مرافق` : `${stays.reduce((a, st) => a + st.guestIds.length, 0)} assigned`) : (ar ? 'اختياري — بدون مرافقين' : 'Optional — none assigned')}>
               {stays.length > 0 && (
-                <div className="space-y-2">
-                  <div className="font-bold text-xs">{ar ? 'تعيين مرافقين لكل غرفة (اختياري)' : 'Assign room guests (optional)'}</div>
-                  {stays.map(s => (
-                    <div key={s.roomId} className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700">
-                      <div className="font-semibold mb-1.5 text-xs">#{s.roomNumber} ({s.roomTypeName})</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {guests.slice(0, 12).map(g => {
-                          const picked = s.guestIds.includes(g.id);
-                          return (
-                            <button key={g.id} type="button" onClick={() => toggleStayGuest(s.roomId, g.id)}
-                              className={`px-2 py-1 rounded-lg text-[11px] border cursor-pointer ${picked ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'}`}>
-                              {g.full_name_ar || g.full_name}
-                            </button>
-                          );
-                        })}
+                <div className="space-y-2 text-xs">
+                  <div className="font-bold">{ar ? 'تعيين مرافقين لكل غرفة (اختياري) — ابحث بالاسم أو الهاتف' : 'Assign room guests (optional) — search by name or phone'}</div>
+                  {stays.some(st => st.guestIds.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {stays.flatMap(st => st.guestIds.map(gId => (
+                        <span key={`${st.roomId}-${gId}`} className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-200 font-bold text-[11px]">
+                          {companionKnown[gId]?.name || guests.find(g => g.id === gId)?.full_name_ar || guests.find(g => g.id === gId)?.full_name || `#${gId}`} • #{st.roomNumber}
+                          <button type="button" aria-label={ar ? 'إزالة المرافق' : 'Remove companion'} onClick={() => toggleStayGuest(st.roomId, gId)} className="cursor-pointer font-extrabold">×</button>
+                        </span>
+                      )))}
+                    </div>
+                  )}
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
+                    <input type="text" value={companionSearch}
+                      onFocus={() => { if (companionResults.length === 0) searchCompanions(companionSearch); }}
+                      onChange={e => searchCompanions(e.target.value)}
+                      placeholder={ar ? 'ابحث عن مرافق بالاسم أو رقم الهاتف...' : 'Search companion by name or phone...'} className="input ps-9" />
+                  </div>
+                  {(() => {
+                    const { pageItems, page, pages } = paginateList(companionResults, companionPage, 8);
+                    if (companionResults.length === 0) {
+                      return (
+                        <div className="p-3 text-center text-slate-500 border border-dashed rounded-xl">
+                          {companionSearch.trim()
+                            ? (ar ? 'لا يوجد مرافق بهذا البحث — أنشئه بسرعة بالأسفل.' : 'No companion matches — create one quickly below.')
+                            : (ar ? 'اكتب اسم أو هاتف المرافق للبحث.' : 'Type a companion name or phone to search.')}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="space-y-1.5">
+                        {pageItems.map(g => (
+                          <div key={g.id} className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-2">
+                            <span className="font-bold min-w-0 truncate">{g.full_name_ar || g.full_name}</span>
+                            <span className="text-[11px] text-slate-500">{g.phone}</span>
+                            <span className="flex gap-1 ms-auto">
+                              {stays.map(st => {
+                                const picked = st.guestIds.includes(g.id);
+                                return (
+                                  <button key={st.roomId} type="button" aria-pressed={picked} onClick={() => toggleStayGuest(st.roomId, g.id)}
+                                    className={`px-2 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${picked ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'}`}>
+                                    #{st.roomNumber}
+                                  </button>
+                                );
+                              })}
+                            </span>
+                          </div>
+                        ))}
+                        {pages > 1 && (
+                          <div className="flex items-center justify-center gap-2 pt-1">
+                            <button type="button" disabled={page <= 1} onClick={() => setCompanionPage(page - 1)} className="btn-secondary px-2.5 py-1 text-[11px] cursor-pointer disabled:opacity-40">{ar ? 'السابق' : 'Prev'}</button>
+                            <span className="text-[11px] font-bold text-slate-500">{ar ? `صفحة ${page} من ${pages}` : `Page ${page} of ${pages}`}</span>
+                            <button type="button" disabled={page >= pages} onClick={() => setCompanionPage(page + 1)} className="btn-secondary px-2.5 py-1 text-[11px] cursor-pointer disabled:opacity-40">{ar ? 'التالي' : 'Next'}</button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {canCreateGuest && !companionQuickOpen && (
+                    <button type="button" onClick={() => { setCompanionQuickOpen(true); if (companionSearch.trim() && !/^[0-9+\s-]+$/.test(companionSearch.trim())) setCompanionQuickName(companionSearch.trim()); }} className="text-xs font-bold text-blue-600 cursor-pointer">
+                      {ar ? '+ مرافق جديد بسرعة (اسم + هاتف)' : '+ New companion quickly (name + phone)'}
+                    </button>
+                  )}
+                  {canCreateGuest && companionQuickOpen && (
+                    <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-900/20 space-y-2">
+                      <div className="font-bold">{ar ? 'مرافق جديد — الاسم والهاتف يكفوا دلوقتي' : 'New companion — name and phone are enough now'}</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input type="text" value={companionQuickName} onChange={e => setCompanionQuickName(e.target.value)} placeholder={ar ? 'اسم المرافق *' : 'Companion name *'} className="input" />
+                        <input type="tel" value={companionQuickPhone} onChange={e => setCompanionQuickPhone(e.target.value)} placeholder={ar ? 'رقم الهاتف' : 'Phone'} className="input" />
+                      </div>
+                      <div className="flex gap-2">
+                        <button type="button" disabled={companionQuickSaving || !companionQuickName.trim()} onClick={createQuickCompanion} className="btn-primary text-xs disabled:opacity-50">
+                          {companionQuickSaving ? (ar ? 'جاري الإنشاء...' : 'Creating...') : (ar ? 'إنشاء وإضافة للغرفة الأولى' : 'Create & add to first room')}
+                        </button>
+                        <button type="button" onClick={() => setCompanionQuickOpen(false)} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
                       </div>
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
               </Collapsible>
@@ -1282,49 +1825,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
               </div>
               </Collapsible>
-              <Collapsible title={ar ? 'مصدر الحجز والمجموعة' : 'Source & group'} summary={selectedChannel ? (ar ? `قناة: ${selectedChannel.name_ar}` : `Channel: ${selectedChannel.name_en}`) : bookingSourceId ? (ar ? bookingSources.find(bs => bs.id === bookingSourceId)?.name_ar : bookingSources.find(bs => bs.id === bookingSourceId)?.name_en) : (ar ? 'مباشر' : 'Direct')}>
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <div>
-                  <label className="label">{ar ? 'مصدر الحجز' : 'Source'}</label>
-                  <select value={bookingSourceId ?? ''} onChange={e => setBookingSourceId(e.target.value ? Number(e.target.value) : null)} className="input">
-                    <option value="">{ar ? 'مباشر' : 'Direct'}</option>
-                    {bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="label">{ar ? 'المجموعة' : 'Group'}</label>
-                  <select value={groupId ?? ''} onChange={e => setGroupId(e.target.value ? Number(e.target.value) : null)} className="input">
-                    <option value="">{ar ? 'بدون مجموعة' : 'No Group'}</option>
-                    {groups.map(g => <option key={g.id} value={g.id}>{g.group_name} ({g.group_code})</option>)}
-                  </select>
-                </div>
+              <Collapsible title={ar ? 'المجموعة' : 'Group'} summary={groupId ? groups.find(g => g.id === groupId)?.group_name : (ar ? 'بدون مجموعة' : 'No group')}>
+              <div className="text-xs">
+                <label className="label">{ar ? 'المجموعة' : 'Group'}</label>
+                <select value={groupId ?? ''} onChange={e => setGroupId(e.target.value ? Number(e.target.value) : null)} className="input">
+                  <option value="">{ar ? 'بدون مجموعة' : 'No Group'}</option>
+                  {groups.map(g => <option key={g.id} value={g.id}>{g.group_name} ({g.group_code})</option>)}
+                </select>
               </div>
-
-              {/* Channel booking: shown only when the chosen source is a channel */}
-              {selectedChannel && (
-                <div className="mt-1 rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5 text-xs">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 text-white px-2 py-0.5 text-xs font-bold">🌐 {ar ? selectedChannel.name_ar : selectedChannel.name_en}</span>
-                    <span className="text-xs text-amber-800 dark:text-amber-200">{ar ? `عمولة القناة ${Math.round(selectedChannel.commission_rate * 100)}% — السعر يسعر بسعر القناة (وليس السعر المباشر)` : `Channel commission ${Math.round(selectedChannel.commission_rate * 100)}% — priced at the channel rate, not the direct rate`}</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1.5">
-                    <div>
-                      <label className="label">{ar ? 'من يحصّل؟' : 'Who collects?'}</label>
-                      <select value={collectionMode} onChange={e => setCollectionMode(e.target.value as typeof collectionMode)} className="input">
-                        <option value="CHANNEL_COLLECTED">{ar ? 'القناة تحصل (الحساب عند القناة)' : 'Channel collects (receivable from channel)'}</option>
-                        <option value="PROPERTY_COLLECTED">{ar ? 'الدفع في الفندق' : 'Pay at property'}</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="label">{ar ? 'كود حجز القناة (اختياري)' : 'Channel reservation code (optional)'}</label>
-                      <input value={externalCode} onChange={e => setExternalCode(e.target.value)} className="input" placeholder="BKG-…" />
-                    </div>
-                  </div>
-                  {collectionMode === 'CHANNEL_COLLECTED' && (
-                    <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">{ar ? 'الضيف لا يدفع سعر الغرفة في الفندق — ولا يُعتبر المبلغ «مُحصَّلاً» إلا بعد استلام دفعة القناة فعلياً.' : 'The guest pays nothing at the hotel for the room rate — only “collected” once the channel payout is actually received.'}</p>
-                  )}
-                </div>
-              )}
               </Collapsible>
               <Collapsible title={ar ? 'الخصم والضريبة' : 'Discount & tax'} summary={discountType !== 'NONE' && discountValue > 0 ? (ar ? `خصم ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + ضريبة وخدمة' : ''}` : `Discount ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + tax & service' : ''}`) : applyTax ? (ar ? 'ضريبة وخدمة مفعّلة' : 'Tax & service on') : (ar ? 'بدون خصم — بدون ضريبة' : 'No discount — no tax')}>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end text-xs">
@@ -1511,6 +2019,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   {halfDayTotal > 0 && (
                     <div><span className="text-slate-500">{ar ? 'نصف اليوم:' : 'Half-day:'}</span> <strong className="text-violet-600">{fmtMoney(halfDayTotal, currency)}</strong> <span className="text-slate-400">({halfDayMode === 'BOTH' ? (ar ? 'قبل وبعد' : 'before + after') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول' : 'before arrival') : (ar ? 'بعد المغادرة' : 'after departure')})</span></div>
                   )}
+                  {extraBedTotal > 0 && (
+                    <div><span className="text-slate-500">{ar ? 'سرير إضافي:' : 'Extra bed:'}</span> <strong className="text-sky-600">{fmtMoney(extraBedTotal, currency)}</strong> <span className="text-slate-400">({totalExtraBeds} {ar ? 'سرير' : 'bed(s)'})</span></div>
+                  )}
+                  <div><span className="text-slate-500">{ar ? 'مصدر الحجز:' : 'Source:'}</span> <strong>{selectedChannel ? (ar ? selectedChannel.name_ar : selectedChannel.name_en) : bookingSourceId ? (ar ? bookingSources.find(bs => bs.id === bookingSourceId)?.name_ar : bookingSources.find(bs => bs.id === bookingSourceId)?.name_en) : (ar ? 'مباشر (حضور / هاتف)' : 'Direct (walk-in / phone)')}</strong></div>
+                  <div><span className="text-slate-500">{ar ? 'حالة الحجز:' : 'Status:'}</span> <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${bookingStatus === 'TENTATIVE' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}`}>{bookingStatus === 'TENTATIVE' ? (ar ? 'قيد الانتظار — يحجز الغرفة ولا يُحسب إيرادًا مؤكدًا' : 'Tentative — holds the room, not confirmed revenue') : (ar ? 'مؤكد' : 'Confirmed')}</span></div>
                   <div><span className="text-slate-500">{ar ? 'الصافي بعد الخصم:' : 'Net Total:'}</span> <strong className="text-emerald-600 text-sm">{fmtMoney(netTotal, currency)}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'الدفع:' : 'Payment:'}</span> <strong>{ar ? 'بعد إنشاء الحجز — تحصيل الآن أو لاحقًا' : 'After booking — collect now or later'}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'المستحق:' : 'Due:'}</span> <strong className="text-rose-600">{fmtMoney(netTotal, currency)}</strong></div>
@@ -1532,10 +2045,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   // Whole-suite: each room shows its distributed share of the
                   // suite total (split nightly rate + its share of tax/service).
                   const suitePerRoom = isWholeSuite ? suitePreview.perRoom?.find(pr => pr.roomId === s.roomId) : undefined;
+                  const roomExtraBed = suitePerRoom ? 0 : (p?.extraBedAmount || 0);
                   const roomTotal = suitePerRoom
                     ? suitePerRoom.totalRoomAmount
                     : p
-                      ? p.totalRoomAmount + (p.halfDayAmount || 0)
+                      ? p.totalRoomAmount + (p.halfDayAmount || 0) + roomExtraBed
                       : null;
                   const roomHalfDay = suitePerRoom ? 0 : (p?.halfDayAmount || 0);
                   // Standard rate of the room (catalogue, base currency)
@@ -1578,6 +2092,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                       <div className="text-end font-bold">
                         {roomTotal !== null ? fmtMoney(roomTotal, currency) : '…'}
                         {roomHalfDay > 0 && <div className="text-[11px] font-semibold text-violet-600">{ar ? `منها نصف يوم: ${fmtMoney(roomHalfDay, currency)}` : `incl. half-day: ${fmtMoney(roomHalfDay, currency)}`}</div>}
+                        {roomExtraBed > 0 && <div className="text-[11px] font-semibold text-sky-600">{ar ? `منها سرير إضافي: ${fmtMoney(roomExtraBed, currency)}` : `incl. extra bed: ${fmtMoney(roomExtraBed, currency)}`}</div>}
                       </div>
                     </div>
                   );
@@ -1598,10 +2113,25 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               <CheckCircle2 className="w-12 h-12 mx-auto text-emerald-500" />
               <div className="font-extrabold text-lg text-slate-900 dark:text-white">{ar ? 'تم إنشاء الحجز' : 'Booking created'}</div>
               <div className="font-mono font-bold text-slate-500">{createdBooking.bookingNumber}</div>
+              <div>
+                <span className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold ${createdBooking.status === 'TENTATIVE' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'}`}>
+                  {createdBooking.status === 'TENTATIVE' ? (ar ? 'قيد الانتظار — الغرفة محجوزة، والإيراد غير مؤكد' : 'Tentative — room held, revenue not confirmed') : (ar ? 'حجز مؤكد' : 'Confirmed booking')}
+                </span>
+              </div>
               <div className="text-slate-600 dark:text-slate-300">
                 {selectedGuest ? `${selectedGuest.full_name_ar || selectedGuest.full_name} • ` : ''}{stays.map(st => `#${st.roomNumber}`).join('، ')} • {checkIn} → {checkOut}
               </div>
             </div>
+            {error && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+              </div>
+            )}
+            {createdBooking.status === 'TENTATIVE' && (
+              <button onClick={confirmTentativeNow} disabled={convertingStatus} className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-sm cursor-pointer disabled:opacity-50">
+                {convertingStatus ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد الحجز الآن' : 'Confirm booking now')}
+              </button>
+            )}
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
               <span className="font-bold">{ar ? 'المستحق على النزيل:' : 'Guest due:'}</span>
               <strong className="text-rose-600 text-base">{fmtMoney(createdBooking.guestDue, createdBooking.currency)}</strong>
@@ -1657,9 +2187,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         {/* Footer */}
         {!createdBooking && (<div className="px-5 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
           <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
-            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{previewsReady ? fmtMoney(netTotal, currency) : (ar ? 'بيتحسب...' : 'calculating...')}</span>{halfDayTotal > 0 && previewsReady && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}</>}
+            {stays.length > 0 && <>{ar ? 'الإجمالي التقديري:' : 'Est. Total:'} <span className="text-blue-600">{previewsReady ? fmtMoney(netTotal, currency) : (ar ? 'بيتحسب...' : 'calculating...')}</span>{halfDayTotal > 0 && previewsReady && <span className="text-violet-600"> ({ar ? 'يشمل نصف يوم' : 'incl. half-day'} {fmtMoney(halfDayTotal, currency)})</span>}{extraBedTotal > 0 && previewsReady && <span className="text-sky-600"> ({ar ? 'يشمل سرير إضافي' : 'incl. extra bed'} {fmtMoney(extraBedTotal, currency)})</span>}</>}
             <span className="block text-[11px] font-semibold text-amber-600">
-              {step === 1 && datesStale && stays.length > 0 ? (ar ? 'التواريخ تغيّرت — أعد فحص التوافر' : 'Dates changed — re-check availability')
+              {step === 1 && hasRoomConflict ? (ar ? 'تعارض في تواريخ غرفة — عدّلها قبل المتابعة' : 'Room date conflict — fix it before continuing')
+                : step === 1 && datesStale && stays.length > 0 ? (ar ? 'التواريخ تغيّرت — أعد فحص التوافر' : 'Dates changed — re-check availability')
                 : step === 1 && stays.length === 0 ? (availLoading ? (ar ? 'جاري عرض الغرف المتاحة...' : 'Loading available rooms...') : (ar ? 'اختر غرفة للمتابعة' : 'Pick a room to continue'))
                 : step === 2 && !primaryGuestId ? (ar ? 'اختر النزيل الرئيسي للمتابعة' : 'Pick the primary guest to continue')
                 : step >= 2 && !previewsReady ? (ar ? 'الأسعار بتتحسب...' : 'Prices calculating...')
@@ -1677,6 +2208,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 onClick={() => {
                   if (datesStale) { setError(ar ? 'التواريخ تغيّرت — أعد فحص التوافر أولاً' : 'Dates changed — re-check availability first'); return; }
                   if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
+                  if (hasRoomConflict) { setError(ar ? 'في غرفة تواريخها متعارضة — راجع التنبيه الأحمر على بطاقة الغرفة وعدّل التواريخ أو الغرفة' : 'A room conflicts for its dates — see the red warning on the room card and change the dates or room'); return; }
                   setError('');
                   setStep(2);
                 }}
@@ -1700,7 +2232,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             )}
             {step === 3 && (
               <button onClick={handleConfirm} disabled={saving || !previewsReady} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5 disabled:opacity-50">
-                <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
+                <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : bookingStatus === 'TENTATIVE' ? (ar ? 'حفظ كقيد الانتظار' : 'Save as tentative') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
               </button>
             )}
           </div>
