@@ -5,6 +5,7 @@ import { apiFetch, ApiError } from '../lib/api';
 import { downscaleForOcr } from './OcrScanModal';
 import {
   CAMERA_GATE,
+  captureCropRect,
   frameDiff,
   guideAspectForTemplate,
   guideRect,
@@ -221,21 +222,34 @@ export function OcrCameraCapture({ lang, templateId, onAccept, onBack }: OcrCame
     setPhase('checking');
     setMsg('');
     try {
-      const MAX_NATIVE = 1600;
-      const scale = Math.min(1, MAX_NATIVE / Math.max(video.videoWidth, video.videoHeight));
-      const w = Math.max(1, Math.round(video.videoWidth * scale));
-      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      // Crop to exactly the guide rectangle the card was framed in, at
+      // full stream resolution (2026-12-19: this used to draw the whole
+      // frame, so the photo held everything around the card and the
+      // card itself was small — digits unreadable). The stage element
+      // is sized to the stream aspect; clientWidth/Height feed the
+      // cover-fit mapping so the crop stays correct even if the CSS
+      // box and stream aspects ever diverge.
+      const crop = captureCropRect(
+        video.videoWidth,
+        video.videoHeight,
+        guideAspectForTemplate(templateId),
+        video.clientWidth || video.videoWidth,
+        video.clientHeight || video.videoHeight
+      );
       const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
+      canvas.width = crop.w;
+      canvas.height = crop.h;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('canvas unavailable');
-      ctx.drawImage(video, 0, 0, w, h);
-      const nativeBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+      ctx.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
+      const nativeBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
       if (!nativeBlob) throw new Error('capture failed');
       // The check snapshot is 1280px max — detection is scale-tolerant
-      // and the upload stays small on slow networks.
+      // and the upload stays small on slow networks. The blob handed to
+      // the scan is the OCR profile (2000px/q0.85, 3.5MB target), NOT
+      // the small check image.
       const { blob: checkBlob } = await downscaleForOcr(nativeBlob, 1280);
+      const { blob: ocrBlob } = await downscaleForOcr(nativeBlob);
       const fd = new FormData();
       fd.append('image', checkBlob, 'frame.jpg');
       const res = await apiFetch<FrameCheckResponse>('/api/ocr/check-frame', { method: 'POST', body: fd });
@@ -244,12 +258,12 @@ export function OcrCameraCapture({ lang, templateId, onAccept, onBack }: OcrCame
       if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
       const url = URL.createObjectURL(checkBlob);
       setSnapshotUrl(url);
-      setSnapshotBlob(checkBlob);
+      setSnapshotBlob(ocrBlob);
       if (res.verdict === 'GOOD') {
         setPhase('good');
         // Let the receptionist see the green verdict, then scan.
         acceptTimerRef.current = window.setTimeout(() => {
-          if (mountedRef.current) onAccept(checkBlob);
+          if (mountedRef.current) onAccept(ocrBlob);
         }, 700);
       } else {
         setPhase('bad');

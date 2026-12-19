@@ -58,6 +58,50 @@ export function guideRect(frameW: number, frameH: number, aspect: number): Rect 
   return { x: (frameW - w) / 2, y: (frameH - h) / 2, w, h };
 }
 
+/**
+ * Map a rectangle shown over the video element (display CSS pixels)
+ * back to source pixels in the camera stream, for object-fit: cover
+ * (the stream is scaled to fill the element and the overflow is
+ * cropped symmetrically). When the element and stream aspects match
+ * — the camera stage is sized to the stream aspect — this reduces to
+ * a plain proportional scale. Result is integer-clamped inside the
+ * stream. (2026-12-19: capture previously ignored the guide frame
+ * entirely and uploaded the full frame, so the photo contained
+ * everything around the card Muhammad had framed.)
+ */
+export function displayToStreamRect(
+  displayW: number,
+  displayH: number,
+  videoW: number,
+  videoH: number,
+  rect: Rect
+): Rect {
+  const scale = Math.max(displayW / videoW, displayH / videoH);
+  const offsetX = (videoW * scale - displayW) / 2;
+  const offsetY = (videoH * scale - displayH) / 2;
+  const x = Math.max(0, Math.min(videoW - 1, Math.round((rect.x + offsetX) / scale)));
+  const y = Math.max(0, Math.min(videoH - 1, Math.round((rect.y + offsetY) / scale)));
+  const w = Math.max(1, Math.min(videoW - x, Math.round(rect.w / scale)));
+  const h = Math.max(1, Math.min(videoH - y, Math.round(rect.h / scale)));
+  return { x, y, w, h };
+}
+
+/**
+ * Source-pixel crop for a capture: exactly the guide rectangle the
+ * receptionist framed the card in, at full stream resolution.
+ * displayW/displayH are the video element's CSS size; pass the stream
+ * size when unknown (identity mapping).
+ */
+export function captureCropRect(
+  videoW: number,
+  videoH: number,
+  aspect: number,
+  displayW: number = videoW,
+  displayH: number = videoH
+): Rect {
+  return displayToStreamRect(displayW, displayH, videoW, videoH, guideRect(displayW, displayH, aspect));
+}
+
 /** Mean luminance (0..255) of the grayscale buffer inside rect (whole frame when omitted). */
 export function regionBrightness(gray: Uint8Array, width: number, height: number, rect?: Rect): number {
   const r: Rect = rect ?? { x: 0, y: 0, w: width, h: height };

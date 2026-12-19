@@ -18,6 +18,8 @@ import { type DetectedQuad } from '../server/services/cardDetect.ts';
 import { shutdownPaddleEngine } from '../server/services/paddleOcrEngine.ts';
 import {
   CAMERA_GATE,
+  captureCropRect,
+  displayToStreamRect,
   frameDiff,
   guideAspectForTemplate,
   guideRect,
@@ -182,4 +184,56 @@ test('ocrCameraCheck: liveHint order — dark, then soft, then steady', () => {
   assert.equal(liveHint(180, 200, 5.0, 0), 'align');
   assert.equal(liveHint(180, 200, 0.5, 2), 'steady');
   assert.equal(liveHint(180, 200, 0.5, CAMERA_GATE.stableTicks), 'capturing');
+});
+
+// ---- capture crop (2026-12-19: photo held everything around the card) ----
+test('captureCropRect: landscape stream crops exactly the guide box', () => {
+  const aspect = guideAspectForTemplate('EGY_ID_FRONT');
+  const c = captureCropRect(1920, 1080, aspect);
+  // Guide fills 86% of height first here: h=928.8, w=h*aspect.
+  assert.ok(Math.abs(c.h - 1080 * 0.86) <= 1, `h=${c.h}`);
+  assert.ok(Math.abs(c.w / c.h - aspect) < 0.01, 'keeps card aspect');
+  assert.ok(Math.abs(c.x + c.w / 2 - 960) <= 1, 'horizontally centered');
+  assert.ok(Math.abs(c.y + c.h / 2 - 540) <= 1, 'vertically centered');
+  assert.ok(c.x > 0 && c.y > 0 && c.x + c.w < 1920 && c.y + c.h < 1080, 'strictly inside the frame');
+});
+
+test('captureCropRect: portrait phone stream crops the guide box at full width', () => {
+  const aspect = guideAspectForTemplate('EGY_ID_FRONT');
+  const c = captureCropRect(1080, 1920, aspect);
+  assert.ok(Math.abs(c.w - 1080 * 0.86) <= 1, `w=${c.w}`);
+  assert.ok(Math.abs(c.w / c.h - aspect) < 0.01);
+  assert.ok(Math.abs(c.x + c.w / 2 - 540) <= 1);
+  assert.ok(Math.abs(c.y + c.h / 2 - 960) <= 1);
+});
+
+test('captureCropRect: portrait document (marriage cert) in landscape stream', () => {
+  const aspect = guideAspectForTemplate('MARRIAGE_CERT');
+  const c = captureCropRect(1920, 1080, aspect);
+  assert.ok(Math.abs(c.h - 1080 * 0.86) <= 1);
+  assert.ok(Math.abs(c.w / c.h - aspect) < 0.01);
+});
+
+test('displayToStreamRect: cover-fit offsets when display and stream aspects differ', () => {
+  // Stream 1920x1080 shown in a square 400x400 box with object-fit:cover:
+  // scale=400/1080, horizontal overflow cropped symmetrically, so the
+  // visible stream window is x in [420,1500]. A guide rect at display
+  // (40,100,320,200) must map to stream x=420+40/scale=528, w=864.
+  const r = displayToStreamRect(400, 400, 1920, 1080, { x: 40, y: 100, w: 320, h: 200 });
+  assert.equal(r.x, 528);
+  assert.equal(r.w, 864);
+  assert.equal(r.y, 270);
+  assert.equal(r.h, 540);
+  // Portrait stream in a landscape box: vertical overflow cropped.
+  const p = displayToStreamRect(800, 400, 1080, 1920, { x: 80, y: 40, w: 640, h: 320 });
+  assert.equal(p.x, 108);
+  assert.equal(p.w, 864);
+  assert.ok(p.y > 0 && p.y + p.h < 1920, 'inside the stream');
+});
+
+test('captureCropRect: display size does not change the stream crop', () => {
+  const aspect = guideAspectForTemplate('EGY_ID_FRONT');
+  const native = captureCropRect(1920, 1080, aspect);
+  const shown = captureCropRect(1920, 1080, aspect, 640, 360);
+  assert.deepEqual(shown, native);
 });
