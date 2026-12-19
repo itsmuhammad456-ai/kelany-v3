@@ -61,6 +61,8 @@ export const NOTIFICATION_TYPES: NotificationType[] = [
   'RATE_OVERRIDE_AWAITING_APPROVAL',
   'PENDING_AGING_TIER1',
   'PENDING_AGING_TIER2',
+  'TENTATIVE_DEADLINE_WARNING',
+  'TENTATIVE_EXPIRED',
   'SYSTEM',
   'APPROVAL',
   'INVENTORY',
@@ -96,11 +98,18 @@ const MANAGER_BOTH: NotificationType[] = [
   // Pending-aging tier 2 (item 17, GAP §17): the 5-day manager
   // escalation pushes to the manager's phone; tier 1 is a bell-only
   // nudge to the requester, never a phone push.
-  'PENDING_AGING_TIER2'
+  'PENDING_AGING_TIER2',
+  // Tentative deadline (batch C): the warning must reach the manager's
+  // phone in time to confirm, and an auto-release / payment-blocked
+  // expiry is never a silent event.
+  'TENTATIVE_DEADLINE_WARNING',
+  'TENTATIVE_EXPIRED'
 ];
 
 /** Types that push to the front-desk manager's phone. */
 const FRONT_DESK_MANAGER_BOTH: NotificationType[] = [
+  'TENTATIVE_DEADLINE_WARNING',
+  'TENTATIVE_EXPIRED',
   'COLLECTION_DUE_TODAY',
   'COLLECTION_OVERDUE',
   'APPROVAL_PENDING',
@@ -112,6 +121,8 @@ const FRONT_DESK_MANAGER_BOTH: NotificationType[] = [
 
 /** Types that push to the receptionist's phone. */
 const RECEPTIONIST_BOTH: NotificationType[] = [
+  'TENTATIVE_DEADLINE_WARNING',
+  'TENTATIVE_EXPIRED',
   'COLLECTION_DUE_TODAY',
   'CHECKED_OUT_WITH_BALANCE',
   'OVERDUE_CHECKOUT'

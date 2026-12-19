@@ -5,6 +5,8 @@ import {
 import type { Lang, UserSession } from '../../types';
 import { fmtMoney } from '../../i18n';
 import { confirmedCollectedOf, guestDueOf, isGuestSettled } from '../../lib/guestDue';
+import { apiFetch } from '../../lib/api';
+import { tentativeDeadlineLabel } from '../../lib/bookingConfirmation';
 
 export interface PendingRateRequest {
   stayId?: number;
@@ -119,6 +121,10 @@ export interface BookingRow {
   collection_mode?: string | null;
   external_reservation_code?: string | null;
   payment_methods?: string;
+  /** Tentative confirmation deadline (migration 054) — null unless
+      the booking is قيد الانتظار with a live deadline. */
+  tentative_deadline_at?: string | null;
+  tentative_warned_at?: string | null;
   created_at: string;
   notes: string;
   half_day_mode?: 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH' | string;
@@ -176,6 +182,7 @@ export interface BookingRow {
 export const BOOKING_STATUS_META: Record<string, { ar: string; en: string; cls: string }> = {
   DRAFT:       { ar: 'مؤقت',         en: 'Draft',       cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
   CONFIRMED:   { ar: 'مؤكد',         en: 'Confirmed',   cls: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300' },
+  TENTATIVE:   { ar: 'قيد الانتظار', en: 'Tentative',   cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
   PARTIAL_IN:  { ar: 'وصول جزئي',    en: 'Partial In',  cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
   CHECKED_IN:  { ar: 'مقيم',         en: 'Checked In',  cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' },
   PARTIAL_OUT: { ar: 'مغادرة جزئية', en: 'Partial Out', cls: 'bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-300' },
@@ -186,6 +193,7 @@ export const BOOKING_STATUS_META: Record<string, { ar: string; en: string; cls: 
 
 export const STAY_STATUS_META: Record<string, { ar: string; en: string; cls: string }> = {
   CONFIRMED:   { ar: 'مؤكد',    en: 'Confirmed',   cls: 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300' },
+  TENTATIVE:   { ar: 'قيد الانتظار', en: 'Tentative', cls: 'bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300' },
   CHECKED_IN:  { ar: 'مقيم',    en: 'Checked In',  cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300' },
   CHECKED_OUT: { ar: 'غادر',    en: 'Checked Out', cls: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400' },
   CANCELLED:   { ar: 'ملغى',    en: 'Cancelled',   cls: 'bg-rose-50 text-rose-600 dark:bg-rose-900/30 dark:text-rose-300' },
@@ -758,6 +766,8 @@ interface BookingCardProps {
   onOpenEdit?: (b: BookingRow) => void;
   /** Open this booking's buffet card (buffet page). */
   onOpenBuffet?: (b: BookingRow) => void;
+  /** After a one-tap tentative confirm from the card — parent reloads. */
+  onStatusChanged?: (b: BookingRow) => void;
   /**
    * Card size (bookings UX track): the card SHRINKS when the
    * per-page count grows — 'compact' is the 10-per-page card
@@ -797,12 +807,35 @@ interface BookingCardProps {
  *   (h-full + flex column), so the wall reads as a calm table.
  */
 export const BookingCard: React.FC<BookingCardProps> = ({
-  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onPrintStayDocuments, onOpenEdit, onOpenBuffet, variant = 'full'
+  booking, lang, currency, user, onOpenDetails, onStayAction, onOpenPayment, onPrint, onPrintStayDocuments, onOpenEdit, onOpenBuffet, onStatusChanged, variant = 'full'
 }) => {
   const ar = lang === 'ar';
   const perms = new Set(user.permissions);
   const canOperate = perms.has('frontdesk.operate');
   const canPay = perms.has('payments.record');
+  const canEditBooking = perms.has('reservations.edit');
+  const isTentative = booking.status === 'TENTATIVE';
+  const [confirmingTentative, setConfirmingTentative] = useState(false);
+  const [tentativeError, setTentativeError] = useState('');
+  /** One-tap «تأكيد الحجز» for a tentative booking (convert endpoint,
+   *  reservations.edit, audited server-side). Errors surface in
+   *  Arabic on the card — never a silent no-op. */
+  const confirmTentative = async () => {
+    setConfirmingTentative(true);
+    setTentativeError('');
+    try {
+      await apiFetch(`/api/reservations/bookings/${booking.id}/status`, {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({ status: 'CONFIRMED' })
+      });
+      onStatusChanged?.(booking);
+    } catch (e: unknown) {
+      setTentativeError((e as Error).message);
+    } finally {
+      setConfirmingTentative(false);
+    }
+  };
   const compact = variant === 'compact';
   const dense = variant === 'dense';
 
@@ -885,7 +918,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   // instead of hiding inside the drawer. When pay IS the primary
   // action there is nothing extra to add.
   const primaryAction =
-    canOperate && firstConfirmedStay
+    isTentative && canEditBooking
+      ? { kind: 'confirm-tentative' as const, label: confirmingTentative ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد الحجز' : 'Confirm booking'), cls: 'bg-amber-500 hover:bg-amber-600 text-slate-950', icon: <Clock className="w-4 h-4" /> }
+      : canOperate && firstConfirmedStay
       ? { kind: 'checkin' as const, label: ar ? 'تسجيل وصول' : 'Check-in', cls: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: <LogIn className="w-4 h-4" /> }
       : canOperate && firstCheckedInStay
       ? { kind: 'checkout' as const, label: ar ? 'تسجيل مغادرة' : 'Check-out', cls: 'bg-blue-600 hover:bg-blue-700 text-white', icon: <LogOut className="w-4 h-4" /> }
@@ -894,7 +929,8 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       : { kind: 'details' as const, label: ar ? 'التفاصيل' : 'Details', cls: 'bg-[#0d2a45] hover:bg-[#123a5e] text-white', icon: <Eye className="w-4 h-4" /> };
 
   const runPrimary = () => {
-    if (primaryAction.kind === 'checkin' && firstConfirmedStay) onStayAction(booking, firstConfirmedStay, 'checkin');
+    if (primaryAction.kind === 'confirm-tentative') void confirmTentative();
+    else if (primaryAction.kind === 'checkin' && firstConfirmedStay) onStayAction(booking, firstConfirmedStay, 'checkin');
     else if (primaryAction.kind === 'checkout' && firstCheckedInStay) onStayAction(booking, firstCheckedInStay, 'checkout');
     else if (primaryAction.kind === 'pay') onOpenPayment(booking);
     else onOpenDetails(booking);
@@ -933,6 +969,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   if (dense) {
     const st = displayStays[0];
     const shortLabel =
+      primaryAction.kind === 'confirm-tentative' ? (ar ? 'تأكيد' : 'Confirm') :
       primaryAction.kind === 'checkin' ? (ar ? 'وصول' : 'In') :
       primaryAction.kind === 'checkout' ? (ar ? 'مغادرة' : 'Out') :
       primaryAction.kind === 'pay' ? (ar ? 'دفع' : 'Pay') :
@@ -1019,6 +1056,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             {totalGuests > 0 && <span className="shrink-0">• {totalGuests} {ar ? 'ضيوف' : 'guests'}</span>}
           </div>
         )}
+        {isTentative && booking.tentative_deadline_at && (
+          <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300 truncate">
+            {ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(booking.tentative_deadline_at)}` : `Confirm by: ${tentativeDeadlineLabel(booking.tentative_deadline_at)}`}
+          </div>
+        )}
+        {tentativeError && <div className="text-[10px] font-bold text-rose-600 dark:text-rose-400 truncate">{tentativeError}</div>}
         <div className="flex items-baseline gap-1.5">
           <span className="text-[11px] font-medium text-slate-500 shrink-0">{ar ? 'المتبقي' : 'Due'}</span>
           <span className={`text-lg font-black leading-none ${guestDue > 0.01 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
@@ -1077,6 +1120,15 @@ export const BookingCard: React.FC<BookingCardProps> = ({
           <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">{booking.booking_number}</span>
           {booking.phone && <span>• {booking.phone}</span>}
         </div>
+        {isTentative && booking.tentative_deadline_at && (
+          <div className="mt-1 text-[11px] font-bold text-amber-700 dark:text-amber-300 flex items-center gap-1">
+            <Clock className="w-3 h-3 shrink-0" />
+            {ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(booking.tentative_deadline_at)}` : `Confirm by: ${tentativeDeadlineLabel(booking.tentative_deadline_at)}`}
+          </div>
+        )}
+        {tentativeError && (
+          <div className="mt-1 text-[11px] font-bold text-rose-600 dark:text-rose-400">{tentativeError}</div>
+        )}
         {/* One quiet meta line: group / suite / schedule — only when
             present, grey, never a row of coloured pills. The booking
             SOURCE is no longer here: the channel badge row below shows

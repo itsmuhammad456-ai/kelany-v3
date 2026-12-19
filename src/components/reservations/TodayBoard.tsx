@@ -22,6 +22,7 @@ import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import type { BoardData, FrontDeskStay } from '../../pages/frontdesk/types';
 import type { BookingRow } from './BookingCard';
+import { tentativeDeadlineLabel } from '../../lib/bookingConfirmation';
 
 interface TodayBoardProps {
   lang: Lang;
@@ -184,6 +185,7 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
   }, [refreshSignal]);
 
   const waitingCheckIn = (board?.arrivals || []).filter((s) => s.status === 'CONFIRMED');
+  const tentativeArrivals = board?.tentativeArrivals || [];
   const pendingCheckOut = (board?.departures || []).filter((s) => s.status === 'CHECKED_IN');
   const withBalance = board?.checkedOutWithBalance || [];
   // Strip shows the FIRST checked-out row only — resolve its guest due
@@ -245,6 +247,27 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
               return <QueueRow key={s.id} room={s.room_number} guest={s.full_name_ar || s.full_name} due={d.guestDue} pending={d.pending} pendingLabel={ar ? 'معلّق' : 'Pending'} currency={s.balance_currency || currency} onOpen={() => openStayBooking(s)} />;
             })}
           </div>
+          {tentativeArrivals.length > 0 && (
+            <div className="space-y-1 border-t border-slate-100 dark:border-slate-800 pt-1.5">
+              <div className="text-[11px] font-bold text-amber-700 dark:text-amber-300 flex items-center gap-1">
+                <Clock className="w-3 h-3" /> {ar ? 'قيد الانتظار — يحتاج تأكيدًا' : 'Tentative — needs confirmation'} ({tentativeArrivals.length})
+              </div>
+              {tentativeArrivals.slice(0, 2).map((s) => (
+                <button key={s.id} onClick={() => openStayBooking(s)} className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-start cursor-pointer">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="font-black text-slate-800 dark:text-slate-100">#{s.room_number}</span>
+                    <span className="text-xs text-slate-600 dark:text-slate-300 truncate">{s.full_name_ar || s.full_name}</span>
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-extrabold shrink-0">{ar ? 'قيد الانتظار' : 'Tentative'}</span>
+                  </span>
+                  {s.tentative_deadline_at && (
+                    <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                      {ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(s.tentative_deadline_at)}` : `Confirm by: ${tentativeDeadlineLabel(s.tentative_deadline_at)}`}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="space-y-1 border-t border-slate-100 dark:border-slate-800 pt-1.5">
             <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1">
               <LogOut className="w-3 h-3 text-amber-600" /> {ar ? 'بانتظار تسجيل المغادرة' : 'Pending check-out'} ({pendingCheckOut.length})

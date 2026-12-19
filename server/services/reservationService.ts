@@ -6,7 +6,7 @@ import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJour
 import { getDb, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
-import { getBookingPolicy, getExtraBedPrice, getTaxPolicy } from './settingsService.ts';
+import { getBookingPolicy, getExtraBedPrice, getTaxPolicy, getTentativeHoldSettings } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
@@ -69,6 +69,374 @@ export function normalizeBookingStatusInput(raw?: string | null): BookingStatusI
     'حالة الحجز يجب أن تكون CONFIRMED (مؤكد) أو TENTATIVE (قيد الانتظار)',
     400
   );
+}
+
+/**
+ * Tentative confirmation deadline (migration 054 / batch C,
+ * Muhammad's decision 2026-12-19): a TENTATIVE booking holds its
+ * room only until `bookings.tentative_deadline_at`, snapshotted at
+ * creation (and when a confirmed booking is sent back to tentative)
+ * from the `tentative_hold_hours` setting.
+ *
+ * CHOSEN DEFAULT: hold 24 hours from creation, but never past
+ * arrival-day 18:00 Africa/Cairo — a room held for a guest arriving
+ * today must be confirmed or freed the same evening, not tomorrow.
+ * Two floors keep it humane: the deadline is never less than 1 hour
+ * from creation (created 17:50 for today => 18:50, not 18:00), and
+ * if arrival-day 18:00 Cairo is already past (evening walk-in held
+ * as tentative), the deadline is creation + min(hold, 2h) instead
+ * of expiring instantly. Warning default: 4 hours before
+ * (`tentative_warning_hours_before`), once per deadline.
+ *
+ * Past the deadline, processTentativeDeadlines (cron tick +
+ * local 60s scheduler — one shared function) cancels the tentative
+ * stays with reason «انتهت مهلة التأكيد», frees the rooms, audits
+ * as system and notifies — EXCEPT when money was collected on the
+ * booking (approved or pending inbound payment): auto-release is
+ * skipped and the manager is notified instead (money safety; a
+ * human decides). Converting to CONFIRMED clears the deadline, so
+ * a confirmed booking can never expire. Tentative bookings created
+ * before migration 054 have no deadline and are never retroactively
+ * expired — extending one sets its first deadline.
+ */
+
+/** 'YYYY-MM-DD HH:MM:SS' UTC (house format) for an instant. */
+export function sqlTsOf(d: Date): string {
+  return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** Parse a stored timestamp (SQLite space format, PG '+00' suffix,
+ *  or ISO) to epoch ms; NaN when unparseable/absent. */
+export function parseSqlTs(raw: unknown): number {
+  if (!raw) return NaN;
+  const text = String(raw).trim();
+  const iso = text.includes('T') ? text : text.replace(' ', 'T');
+  const withZone = /(Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  return Date.parse(withZone);
+}
+
+/** UTC instant of a wall-clock time in Africa/Cairo on a date.
+ *  Two-pass Intl offset resolution (Egypt observes DST). */
+export function cairoWallTimeUtc(dateISO: string, hour: number, minute = 0): Date {
+  const guess = Date.parse(`${dateISO}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00Z`);
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+  }).formatToParts(new Date(guess));
+  const get = (t: string) => Number(parts.find((x) => x.type === t)?.value || 0);
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
+  return new Date(guess - (asUtc - guess));
+}
+
+/** Pure deadline rule (see block comment). Arrival = earliest stay. */
+export function computeTentativeDeadline(opts: {
+  now: Date;
+  arrivalDate: string;
+  holdHours: number;
+}): Date {
+  const holdMs = Math.max(1, Math.round(opts.holdHours)) * 3600_000;
+  const nowMs = opts.now.getTime();
+  const byHold = nowMs + holdMs;
+  const cap = cairoWallTimeUtc(opts.arrivalDate, 18, 0).getTime();
+  if (cap <= nowMs) {
+    // Arrival-day 18:00 Cairo already passed: short grace, never
+    // an instant expiry and never a full extra day of holding.
+    return new Date(nowMs + Math.min(holdMs, 2 * 3600_000));
+  }
+  return new Date(Math.max(Math.min(byHold, cap), nowMs + 3600_000));
+}
+
+/** «2026-12-20 18:00» in Africa/Cairo, for Arabic messages/UI. */
+export function formatDeadlineCairo(d: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((x) => x.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')} ${String(Number(get('hour')) % 24).padStart(2, '0')}:${get('minute')}`;
+}
+
+/** Arabic remaining-time label: «٣ ساعات» style with western digits. */
+export function remainingLabelAr(ms: number): string {
+  if (ms <= 0) return 'انتهت المهلة';
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `${minutes} دقيقة`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours < 24) return rest > 0 ? `${hours} ساعة و${rest} دقيقة` : `${hours} ساعة`;
+  const days = Math.floor(hours / 24);
+  const restH = hours % 24;
+  return restH > 0 ? `${days} يوم و${restH} ساعة` : `${days} يوم`;
+}
+
+/** Snapshot deadline for a new/back-to-tentative booking. */
+export async function resolveTentativeDeadline(
+  db: Db,
+  propertyId: number,
+  arrivalDate: string,
+  now: Date = new Date()
+): Promise<{ deadlineAt: string; holdHours: number }> {
+  const { holdHours } = await getTentativeHoldSettings(db, propertyId);
+  const deadline = computeTentativeDeadline({ now, arrivalDate, holdHours });
+  return { deadlineAt: sqlTsOf(deadline), holdHours };
+}
+
+export interface TentativeDeadlineResult {
+  warned: number[];
+  released: number[];
+  /** Past deadline but money collected — NOT released, manager told. */
+  blockedByPayment: number[];
+  errors: string[];
+}
+
+/**
+ * The one shared deadline processor: warning once per deadline,
+ * auto-release past it (money safety above). Called by the cron
+ * tick (serverless) and the local 60s scheduler; idempotent —
+ * a released booking is CANCELLED so it never re-enters, a warned
+ * booking carries tentative_warned_at, and the payment-blocked
+ * notice fires once per deadline (warned_at moves past the
+ * deadline; extending resets it). `now` is injectable for tests.
+ */
+export async function processTentativeDeadlines(
+  db: Db,
+  propertyId: number,
+  now: Date = new Date()
+): Promise<TentativeDeadlineResult> {
+  const result: TentativeDeadlineResult = { warned: [], released: [], blockedByPayment: [], errors: [] };
+  const { warningHoursBefore } = await getTentativeHoldSettings(db, propertyId);
+  const rows = await db
+    .prepare(
+      `SELECT id, booking_number, tentative_deadline_at, tentative_warned_at
+       FROM bookings
+       WHERE property_id = ? AND status = 'TENTATIVE' AND tentative_deadline_at IS NOT NULL
+       ORDER BY tentative_deadline_at ASC`
+    )
+    .all(propertyId) as Array<{
+      id: number; booking_number: string;
+      tentative_deadline_at: string; tentative_warned_at: string | null;
+    }>;
+  const nowMs = now.getTime();
+
+  for (const bk of rows) {
+    try {
+      const deadlineMs = parseSqlTs(bk.tentative_deadline_at);
+      if (!Number.isFinite(deadlineMs)) continue;
+      const warnedMs = parseSqlTs(bk.tentative_warned_at);
+      const deadlineLabel = formatDeadlineCairo(new Date(deadlineMs));
+
+      if (deadlineMs > nowMs) {
+        // Warning window: once per deadline.
+        if (!Number.isFinite(warnedMs) && nowMs >= deadlineMs - warningHoursBefore * 3600_000) {
+          const remaining = remainingLabelAr(deadlineMs - nowMs);
+          await emitNotification(db, {
+            propertyId,
+            type: 'TENTATIVE_DEADLINE_WARNING',
+            audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER', 'HOTEL_MANAGER', 'SYSTEM_ADMIN'] },
+            titleAr: `حجز قيد الانتظار ${bk.booking_number} — مهلة التأكيد تقترب`,
+            titleEn: `Tentative booking ${bk.booking_number} — confirmation deadline approaching`,
+            bodyAr: `حجز قيد الانتظار ${bk.booking_number} ينتهي تأكيده خلال ${remaining} (${deadlineLabel} بتوقيت القاهرة) — أكّده أو سيُحرَّر تلقائيًا وتُتاح الغرفة لغيره`,
+            bodyEn: `Tentative booking ${bk.booking_number} must be confirmed within ${remaining} (by ${deadlineLabel} Cairo) or it will be released automatically`,
+            linkRoute: '/reservations',
+            entityType: 'BOOKING',
+            entityId: bk.id,
+            data: { bookingId: bk.id, bookingNumber: bk.booking_number, deadlineAt: bk.tentative_deadline_at },
+            dedupKey: `TENTATIVE_WARN:${bk.id}:${bk.tentative_deadline_at}`
+          });
+          await db.prepare('UPDATE bookings SET tentative_warned_at = ? WHERE id = ?').run(sqlTsOf(now), bk.id);
+          result.warned.push(bk.id);
+        }
+        continue;
+      }
+
+      // Past the deadline. Money safety first: any collected money
+      // (approved, or pending-approval — the guest already handed it
+      // over) blocks auto-release; a human decides.
+      const payments = await db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM payments
+           WHERE booking_id = ? AND status IN ('APPROVED','PENDING_APPROVAL') AND direction = 'INBOUND'`
+        )
+        .get(bk.id) as { cnt: number };
+      if (Number(payments.cnt) > 0) {
+        // Once per deadline: warned_at at/after the deadline means
+        // the manager was already told about THIS deadline.
+        if (!Number.isFinite(warnedMs) || warnedMs < deadlineMs) {
+          await emitNotification(db, {
+            propertyId,
+            type: 'TENTATIVE_EXPIRED',
+            audience: { roleCodes: ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'] },
+            titleAr: `حجز قيد الانتظار ${bk.booking_number} انتهت مهلته وعليه دفعات — لم يُحرَّر`,
+            titleEn: `Tentative booking ${bk.booking_number} expired with payments — NOT released`,
+            bodyAr: `انتهت مهلة تأكيد الحجز ${bk.booking_number} (${deadlineLabel} بتوقيت القاهرة) لكن عليه دفعات مسجلة، فلم يُلغَ تلقائيًا حمايةً للمال — أكّده أو ألغه يدويًا`,
+            bodyEn: `Tentative booking ${bk.booking_number} passed its deadline (${deadlineLabel} Cairo) but has recorded payments, so it was NOT auto-cancelled — confirm or cancel it manually`,
+            linkRoute: '/reservations',
+            entityType: 'BOOKING',
+            entityId: bk.id,
+            data: { bookingId: bk.id, bookingNumber: bk.booking_number, deadlineAt: bk.tentative_deadline_at, blockedByPayment: true },
+            dedupKey: `TENTATIVE_EXPIRED_PAID:${bk.id}:${bk.tentative_deadline_at}`
+          });
+          await db.prepare('UPDATE bookings SET tentative_warned_at = ? WHERE id = ?').run(sqlTsOf(now), bk.id);
+        }
+        result.blockedByPayment.push(bk.id);
+        continue;
+      }
+
+      // Auto-release: cancel the tentative stays (no fee — the guest
+      // never confirmed; this is not a cancellation-fee event), free
+      // the rooms, history + audit + notification. One transaction
+      // per booking so a failure cannot half-release it.
+      await withTransaction(async () => {
+        const stays = await db
+          .prepare(
+            `SELECT s.id, s.stay_number, s.room_id, r.room_number
+             FROM stays s JOIN rooms r ON r.id = s.room_id
+             WHERE s.booking_id = ? AND s.status = 'TENTATIVE' ORDER BY s.id ASC`
+          )
+          .all(bk.id) as Array<{ id: number; stay_number: string; room_id: number; room_number: string }>;
+        for (const st of stays) {
+          await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowSql(), st.id);
+          await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(st.room_id);
+          await db.prepare(
+            `UPDATE housekeeping_tasks SET status = 'CANCELLED'
+             WHERE property_id = ? AND stay_id = ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
+          ).run(propertyId, st.id);
+          await db.prepare(
+            `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
+             VALUES (?, ?, ?, 'CANCELLED', ?, NULL)`
+          ).run(
+            propertyId, bk.id, st.id,
+            `انتهت مهلة التأكيد — حُرّرت غرفة ${st.room_number} تلقائيًا (الحجز كان قيد الانتظار ولم يُؤكَّد قبل ${deadlineLabel} بتوقيت القاهرة)`
+          );
+        }
+        await syncBookingStatus(db, bk.id);
+        await writeArabicAuditLog(db, {
+          propertyId,
+          userId: null,
+          username: 'system',
+          action: 'BOOKING_TENTATIVE_EXPIRED',
+          entityType: 'BOOKING',
+          entityId: bk.id,
+          entityLabel: bk.booking_number,
+          messageAr: `انتهت مهلة التأكيد — أُلغي الحجز ${bk.booking_number} (قيد الانتظار) تلقائيًا وحُرّرت ${stays.length} غرفة بدون رسوم — لم يُؤكَّد قبل ${deadlineLabel} بتوقيت القاهرة ولم تكن عليه دفعات`,
+          reason: 'انتهت مهلة التأكيد',
+          before: { status: 'TENTATIVE', tentativeDeadlineAt: bk.tentative_deadline_at },
+          after: { status: 'CANCELLED', staysReleased: stays.length, automatic: true }
+        });
+        await emitNotification(db, {
+          propertyId,
+          type: 'TENTATIVE_EXPIRED',
+          audience: { roleCodes: ['RECEPTIONIST', 'FRONT_DESK_MANAGER', 'HOTEL_MANAGER', 'SYSTEM_ADMIN'] },
+          titleAr: `حُرّر الحجز ${bk.booking_number} — انتهت مهلة التأكيد`,
+          titleEn: `Booking ${bk.booking_number} released — confirmation deadline passed`,
+          bodyAr: `انتهت مهلة تأكيد الحجز قيد الانتظار ${bk.booking_number} (${deadlineLabel} بتوقيت القاهرة) فأُلغي تلقائيًا وحُرّرت الغرفة — السبب: انتهت مهلة التأكيد`,
+          bodyEn: `Tentative booking ${bk.booking_number} was not confirmed by ${deadlineLabel} Cairo and was auto-cancelled; the room is free again`,
+          linkRoute: '/reservations',
+          entityType: 'BOOKING',
+          entityId: bk.id,
+          data: { bookingId: bk.id, bookingNumber: bk.booking_number, deadlineAt: bk.tentative_deadline_at },
+          dedupKey: `TENTATIVE_EXPIRED:${bk.id}:${bk.tentative_deadline_at}`
+        });
+      });
+      broadcastEvent(propertyId, 'RESERVATION_CHANGED', { bookingId: bk.id, bookingNumber: bk.booking_number, status: 'CANCELLED', reason: 'TENTATIVE_EXPIRED' });
+      result.released.push(bk.id);
+    } catch (err) {
+      // One booking failing must not starve the others.
+      result.errors.push(`${bk.booking_number}: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[tentative-deadline] booking ${bk.booking_number} failed:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return result;
+}
+
+/**
+ * Extend a tentative booking's confirmation deadline by whole hours
+ * (receptionist/manager, reservations.edit at the route, audited).
+ * Extends from the current deadline when it is still ahead, else
+ * from now — «+6h» always buys at least 6 more hours. Resets the
+ * warned flag so the new deadline gets its own warning. A tentative
+ * booking with no deadline (pre-054) gains one from now.
+ */
+export async function extendTentativeDeadline(
+  db: Db,
+  params: { propertyId: number; bookingId: number; hours: number; user: AuthUser }
+) {
+  const hours = Number(params.hours);
+  if (!Number.isFinite(hours) || Math.round(hours) !== hours || hours < 1 || hours > 720) {
+    throw new ReservationError('INVALID_EXTEND_HOURS', 'عدد ساعات التمديد يجب أن يكون عددًا صحيحًا بين 1 و 720', 400);
+  }
+  const booking = await db
+    .prepare('SELECT id, booking_number, status, tentative_deadline_at FROM bookings WHERE id = ? AND property_id = ?')
+    .get(params.bookingId, params.propertyId) as
+    | { id: number; booking_number: string; status: string; tentative_deadline_at: string | null }
+    | undefined;
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
+  const tentative = await db
+    .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE booking_id = ? AND status = 'TENTATIVE'")
+    .get(params.bookingId) as { cnt: number };
+  if (Number(tentative.cnt) === 0) {
+    throw new ReservationError('NOT_TENTATIVE', 'هذا الحجز ليس قيد الانتظار — لا توجد مهلة تأكيد لتمديدها', 409);
+  }
+  const nowMs = Date.now();
+  const currentMs = parseSqlTs(booking.tentative_deadline_at);
+  const baseMs = Number.isFinite(currentMs) && currentMs > nowMs ? currentMs : nowMs;
+  const newDeadline = new Date(baseMs + hours * 3600_000);
+  const newDeadlineAt = sqlTsOf(newDeadline);
+  await db
+    .prepare('UPDATE bookings SET tentative_deadline_at = ?, tentative_warned_at = NULL, updated_at = ? WHERE id = ?')
+    .run(newDeadlineAt, nowSql(), params.bookingId);
+  const stays = await db
+    .prepare("SELECT id FROM stays WHERE booking_id = ? AND status = 'TENTATIVE' ORDER BY id ASC")
+    .all(params.bookingId) as Array<{ id: number }>;
+  for (const st of stays) {
+    await db.prepare(
+      `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
+       VALUES (?, ?, ?, 'TENTATIVE_EXTENDED', ?, ?)`
+    ).run(
+      params.propertyId, params.bookingId, st.id,
+      `مُدّدت مهلة تأكيد الحجز ${booking.booking_number} بمقدار ${hours} ساعة — تنتهي الآن ${formatDeadlineCairo(newDeadline)} بتوقيت القاهرة`,
+      params.user.id
+    );
+  }
+  await writeArabicAuditLog(db, {
+    propertyId: params.propertyId,
+    userId: params.user.id,
+    username: params.user.username,
+    action: 'BOOKING_TENTATIVE_EXTENDED',
+    entityType: 'BOOKING',
+    entityId: params.bookingId,
+    entityLabel: booking.booking_number,
+    messageAr: `مدّد ${params.user.username} مهلة تأكيد الحجز ${booking.booking_number} (قيد الانتظار) بمقدار ${hours} ساعة — تنتهي الآن ${formatDeadlineCairo(newDeadline)} بتوقيت القاهرة`,
+    before: { tentativeDeadlineAt: booking.tentative_deadline_at },
+    after: { tentativeDeadlineAt: newDeadlineAt, extendHours: hours }
+  });
+  broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number, tentativeDeadlineAt: newDeadlineAt });
+  return { bookingId: params.bookingId, bookingNumber: booking.booking_number, tentativeDeadlineAt: newDeadlineAt, extendHours: hours };
+}
+
+/**
+ * Local-mode scheduler: every 60s, run the shared deadline
+ * processor for every active property (serverless uses the cron
+ * tick instead — same function). Started ONLY from the server main
+ * block, like the morning-briefing scheduler; unref'd.
+ */
+export async function startTentativeDeadlineScheduler(db: Db): Promise<ReturnType<typeof setInterval>> {
+  const tick = async () => {
+    try {
+      const props = await db.prepare('SELECT id FROM properties WHERE is_active = ?').all(true) as Array<{ id: number }>;
+      for (const p of props) {
+        await processTentativeDeadlines(db, p.id);
+      }
+    } catch (err) {
+      console.error('[tentative-deadline] scheduler tick failed:', err instanceof Error ? err.message : err);
+    }
+  };
+  await tick();
+  const timer = setInterval(tick, 60_000);
+  if (typeof (timer as unknown as { unref?: unknown }).unref === 'function') {
+    (timer as unknown as { unref: () => void }).unref();
+  }
+  return timer;
 }
 
 /**
@@ -957,6 +1325,17 @@ export async function createBooking(
   const bookingCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = bookingChannel
     ? params.collectionMode || bookingChannel.default_collection_mode
     : 'PROPERTY_COLLECTED';
+  // Tentative deadline (migration 054): snapshotted from settings at
+  // creation — hold hours from now, capped at arrival-day 18:00
+  // Cairo (see computeTentativeDeadline). Confirmed bookings carry
+  // no deadline and can never auto-expire.
+  const tentativeDeadline = bookingStatus === 'TENTATIVE'
+    ? await resolveTentativeDeadline(
+        db,
+        params.propertyId,
+        params.stays.map((st) => st.checkInDate).sort()[0]
+      )
+    : null;
   const bkRes = await db
     .prepare(
       `INSERT INTO bookings (
@@ -964,8 +1343,8 @@ export async function createBooking(
         booking_source_id, corporate_account_id, rate_plan_id, status,
         currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by,
         suite_id, suite_mode, channel_id, collection_mode, external_reservation_code,
-        payment_schedule, reminder_interval_days, pay_later, pay_later_note
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        payment_schedule, reminder_interval_days, pay_later, pay_later_note, tentative_deadline_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -992,7 +1371,8 @@ export async function createBooking(
       normalizePaymentSchedule(params.paymentSchedule),
       clampReminderInterval(params.reminderIntervalDays),
       params.payLater ? true : false,
-      params.payLater && params.payLaterNote ? params.payLaterNote.trim() : ''
+      params.payLater && params.payLaterNote ? params.payLaterNote.trim() : '',
+      tentativeDeadline ? tentativeDeadline.deadlineAt : null
     );
 
   const bookingId = Number(bkRes.lastInsertRowid);
@@ -1321,9 +1701,9 @@ export async function createBooking(
     entityLabel: bookingNumber,
     messageAr:
       bookingStatus === 'TENTATIVE'
-        ? `تم إنشاء الحجز ${bookingNumber} قيد الانتظار بعدد ${createdStays.length} غرفة — الغرف محجوزة ولا يُحتسب إيرادًا مؤكدًا حتى التأكيد`
+        ? `تم إنشاء الحجز ${bookingNumber} قيد الانتظار بعدد ${createdStays.length} غرفة — الغرف محجوزة ولا يُحتسب إيرادًا مؤكدًا حتى التأكيد — مهلة التأكيد تنتهي ${tentativeDeadline ? formatDeadlineCairo(new Date(parseSqlTs(tentativeDeadline.deadlineAt))) : ''} بتوقيت القاهرة وبعدها يُحرَّر تلقائيًا`
         : `تم إنشاء الحجز ${bookingNumber} بعدد ${createdStays.length} غرفة`,
-    after: { bookingNumber, staysCount: createdStays.length, status: bookingStatus }
+    after: { bookingNumber, staysCount: createdStays.length, status: bookingStatus, tentativeDeadlineAt: tentativeDeadline?.deadlineAt ?? null }
   });
 
   // §9 row 2 — direct System Admin rate changes at creation, one row
@@ -1363,7 +1743,7 @@ export async function createBooking(
     titleEn: bookingStatus === 'TENTATIVE' ? `Tentative Reservation ${bookingNumber}` : `New Reservation ${bookingNumber}`,
     bodyAr:
       bookingStatus === 'TENTATIVE'
-        ? `تم إنشاء حجز قيد الانتظار بعدد ${createdStays.length} غرفة — يحتاج تأكيدًا قبل تسجيل الدخول`
+        ? `تم إنشاء حجز قيد الانتظار بعدد ${createdStays.length} غرفة — يحتاج تأكيدًا قبل ${tentativeDeadline ? formatDeadlineCairo(new Date(parseSqlTs(tentativeDeadline.deadlineAt))) : ''} بتوقيت القاهرة وإلا حُرّر تلقائيًا`
         : `تم إنشاء حجز بعدد ${createdStays.length} غرفة`,
     bodyEn: `Created reservation with ${createdStays.length} stay(s)`,
     linkRoute: '/reservations',
@@ -1403,7 +1783,13 @@ export async function createBooking(
   }
 
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId, bookingNumber });
-  return { bookingId, bookingNumber, status: bookingStatus, stays: createdStays };
+  return {
+    bookingId,
+    bookingNumber,
+    status: bookingStatus,
+    tentativeDeadlineAt: tentativeDeadline?.deadlineAt ?? null,
+    stays: createdStays
+  };
 }
 
 export type StayUpdateInput = {
@@ -3786,14 +4172,14 @@ export async function convertBookingStatus(
 ) {
   const target = normalizeBookingStatusInput(params.status);
   const booking = await db
-    .prepare('SELECT id, booking_number, status FROM bookings WHERE id = ? AND property_id = ?')
+    .prepare('SELECT id, booking_number, status, tentative_deadline_at FROM bookings WHERE id = ? AND property_id = ?')
     .get(params.bookingId, params.propertyId) as
-    | { id: number; booking_number: string; status: string }
+    | { id: number; booking_number: string; status: string; tentative_deadline_at: string | null }
     | undefined;
   if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
   const stays = await db
-    .prepare('SELECT id, stay_number, status FROM stays WHERE booking_id = ? ORDER BY id ASC')
-    .all(params.bookingId) as Array<{ id: number; stay_number: string; status: string }>;
+    .prepare('SELECT id, stay_number, status, check_in_date FROM stays WHERE booking_id = ? ORDER BY id ASC')
+    .all(params.bookingId) as Array<{ id: number; stay_number: string; status: string; check_in_date: string }>;
   if (stays.length === 0) throw new ReservationError('STAYS_REQUIRED', 'الحجز بلا إقامات', 409);
 
   let changed: Array<{ id: number; stay_number: string }> = [];
@@ -3847,6 +4233,26 @@ export async function convertBookingStatus(
     }
   }
 
+  // Deadline (migration 054): confirming clears it — a confirmed
+  // booking can never auto-expire; going back to tentative sets a
+  // FRESH deadline from settings, capped at arrival-day 18:00 Cairo.
+  let tentativeDeadlineAt: string | null = null;
+  if (target === 'CONFIRMED') {
+    await db
+      .prepare('UPDATE bookings SET tentative_deadline_at = NULL, tentative_warned_at = NULL WHERE id = ?')
+      .run(params.bookingId);
+  } else {
+    const arrival = changed
+      .map((st) => stays.find((x) => x.id === st.id)?.check_in_date || '')
+      .filter(Boolean)
+      .sort()[0];
+    const resolved = await resolveTentativeDeadline(db, params.propertyId, arrival);
+    tentativeDeadlineAt = resolved.deadlineAt;
+    await db
+      .prepare('UPDATE bookings SET tentative_deadline_at = ?, tentative_warned_at = NULL WHERE id = ?')
+      .run(tentativeDeadlineAt, params.bookingId);
+  }
+
   await syncBookingStatus(db, params.bookingId);
   const after = await db.prepare('SELECT status FROM bookings WHERE id = ?').get(params.bookingId) as { status: string };
   for (const st of changed) {
@@ -3874,13 +4280,13 @@ export async function convertBookingStatus(
     entityLabel: booking.booking_number,
     messageAr:
       target === 'CONFIRMED'
-        ? `أكّد ${params.user.username} الحجز ${booking.booking_number} — كان قيد الانتظار وأصبح مؤكدًا (${changed.length} غرفة)`
-        : `أعاد ${params.user.username} الحجز ${booking.booking_number} إلى قيد الانتظار (${changed.length} غرفة) — لم تكن عليه دفعات ولا رسوم مرحّلة`,
-    before: { status: booking.status },
-    after: { status: after.status, staysChanged: changed.length }
+        ? `أكّد ${params.user.username} الحجز ${booking.booking_number} — كان قيد الانتظار وأصبح مؤكدًا (${changed.length} غرفة) — أُلغيت مهلة التأكيد`
+        : `أعاد ${params.user.username} الحجز ${booking.booking_number} إلى قيد الانتظار (${changed.length} غرفة) — لم تكن عليه دفعات ولا رسوم مرحّلة — مهلة تأكيد جديدة تنتهي ${tentativeDeadlineAt ? formatDeadlineCairo(new Date(parseSqlTs(tentativeDeadlineAt))) : ''} بتوقيت القاهرة`,
+    before: { status: booking.status, tentativeDeadlineAt: booking.tentative_deadline_at },
+    after: { status: after.status, staysChanged: changed.length, tentativeDeadlineAt }
   });
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status });
-  return { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status, staysChanged: changed.length };
+  return { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status, staysChanged: changed.length, tentativeDeadlineAt };
 }
 
 // ===== GROUP OPERATIONS (Track 1 P1) =====

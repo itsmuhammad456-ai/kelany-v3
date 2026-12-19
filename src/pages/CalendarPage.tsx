@@ -6,6 +6,7 @@ import {
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
 import {
   WEEKLY_STATE_META, applyRoomFilters, buildWeeklyWeek, computeWeeklyCell,
   countWeekMovements, weekStartISO,
@@ -42,6 +43,9 @@ interface CalStay {
   /** Guest flags (migration 049), from the calendar stays payload. */
   is_blacklisted?: number | boolean; blacklist_reason?: string;
   vip_level?: string; vip_reason?: string;
+  /** Booking status + tentative deadline (migration 054). */
+  booking_status?: string;
+  tentative_deadline_at?: string | null;
 }
 
 interface CalBlock {
@@ -88,13 +92,14 @@ function fmtMonth(dateStr: string, lang: Lang): string {
 
 const STATUS_COLORS: Record<string, string> = {
   CONFIRMED:   'bg-blue-400 hover:bg-blue-500',
+  TENTATIVE:   'bg-amber-400 hover:bg-amber-500 text-slate-950',
   CHECKED_IN:  'bg-green-500 hover:bg-green-600',
   CHECKED_OUT: 'bg-slate-400 hover:bg-slate-500',
   CANCELLED:   'bg-red-300 hover:bg-red-400 opacity-60',
   NO_SHOW:     'bg-orange-400 hover:bg-orange-500 opacity-70',
 };
 const STATUS_AR: Record<string, string> = {
-  CONFIRMED: 'مؤكد', CHECKED_IN: 'مقيم', CHECKED_OUT: 'غادر', CANCELLED: 'ملغى', NO_SHOW: 'لم يحضر'
+  CONFIRMED: 'مؤكد', TENTATIVE: 'قيد الانتظار', CHECKED_IN: 'مقيم', CHECKED_OUT: 'غادر', CANCELLED: 'ملغى', NO_SHOW: 'لم يحضر'
 };
 const ROOM_STATUS_COLORS: Record<string, string> = {
   AVAILABLE: 'bg-green-100 dark:bg-green-900/30 text-green-700',
@@ -868,6 +873,7 @@ export const CalendarPage: React.FC<{
                               {clipped && '…'}{ar ? (stay.full_name_ar || stay.full_name) : stay.full_name}
                               {stay.suite_id && <span className="ms-1 px-1 py-0.5 rounded bg-white/25 text-[10px] font-bold">{stay.suite_mode === 'WHOLE' ? (ar ? 'سويت كامل' : 'Whole suite') : (ar ? 'سويت' : 'Suite')}</span>}
                               {hasHalfDay(stay) && <span className="ms-1 px-1 py-0.5 rounded bg-white/25 text-[10px] font-bold">{ar ? 'نصف يوم' : 'Half-day'}</span>}
+                              {stay.status === 'TENTATIVE' && <span className="ms-1 px-1 py-0.5 rounded bg-slate-950/25 text-[10px] font-extrabold">{ar ? 'قيد الانتظار' : 'Tentative'}</span>}
                             </div>
                             <div className="opacity-80 truncate">{stay.booking_number}</div>
                           </div>
@@ -931,6 +937,13 @@ export const CalendarPage: React.FC<{
                 <span className="text-xs font-bold text-emerald-600">{fmtMoney(selectedStay.total_room_amount, cur)}</span>
               </div>
               <div className="text-sm mt-1 font-bold text-slate-900 dark:text-white">{ar ? selectedStay.full_name_ar || selectedStay.full_name : selectedStay.full_name}</div>
+              {selectedStay.status === 'TENTATIVE' && (
+                <div className="mt-2 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs font-bold">
+                  {ar
+                    ? `حجز قيد الانتظار — الغرفة محجوزة ولا يُحسب إيرادًا مؤكدًا${selectedStay.tentative_deadline_at ? ` — ينتهي التأكيد: ${tentativeDeadlineLabel(selectedStay.tentative_deadline_at)}` : ''}`
+                    : `Tentative booking — room held, not confirmed revenue${selectedStay.tentative_deadline_at ? ` — confirm by: ${tentativeDeadlineLabel(selectedStay.tentative_deadline_at)}` : ''}`}
+                </div>
+              )}
               {/* Blacklist warning (migration 049): shown in the stay
                   panel before check-in — a warning only; the check-in
                   button below becomes a two-step confirm. */}
@@ -983,6 +996,23 @@ export const CalendarPage: React.FC<{
                   className={`btn-xs flex items-center gap-1 ${selectedStay.is_blacklisted && armedBlacklistStayId === selectedStay.id ? 'bg-red-600 text-white' : 'btn-green'}`}
                 >
                   <LogIn size={13} /> {selectedStay.is_blacklisted && armedBlacklistStayId === selectedStay.id ? (ar ? 'تأكيد تسجيل الوصول رغم التحذير' : 'Confirm check-in despite warning') : selectedStay.is_blacklisted ? (ar ? 'تسجيل وصول — تحذير: قائمة سوداء' : 'Check-in — warning: blacklisted') : (ar ? 'تسجيل وصول' : 'Check-in')}
+                </button>
+              )}
+              {selectedStay.status === 'TENTATIVE' && (
+                <button
+                  onClick={async () => {
+                    try {
+                      await apiFetch(`/api/reservations/bookings/${selectedStay.booking_id}/status`, { method: 'POST', idempotent: true, body: JSON.stringify({ status: 'CONFIRMED' }) });
+                      setFeedback({ type: 'ok', text: ar ? 'تم تأكيد الحجز ✓' : 'Booking confirmed ✓' });
+                      setSelectedStay(null);
+                      load();
+                    } catch (err: unknown) {
+                      setFeedback({ type: 'err', text: (err as Error).message });
+                    }
+                  }}
+                  className="btn-xs bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold flex items-center gap-1"
+                >
+                  {ar ? 'تأكيد الحجز' : 'Confirm booking'}
                 </button>
               )}
               {selectedStay.status === 'CHECKED_IN' && (

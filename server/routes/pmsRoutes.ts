@@ -28,6 +28,7 @@ import {
   checkOutStay,
   computeStandardNightlyRate,
   convertBookingStatus,
+  extendTentativeDeadline,
   createBooking,
   deriveNightlyFromTotal,
   effectiveCapacity,
@@ -2495,7 +2496,8 @@ pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservat
 
   const stays = await db
     .prepare(
-      `SELECT s.*, bk.booking_number, bk.booking_group_id, bk.suite_mode, g.full_name, g.full_name_ar, g.vip_level,
+      `SELECT s.*, bk.booking_number, bk.booking_group_id, bk.suite_mode, bk.status AS booking_status,
+              bk.tentative_deadline_at, g.full_name, g.full_name_ar, g.vip_level,
               g.is_blacklisted, g.blacklist_reason, g.vip_reason,
               su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
        FROM stays s
@@ -3205,6 +3207,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   const booking = await db
     .prepare(
       `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.id_number, g.nationality,
+              g.is_blacklisted, g.blacklist_reason, g.vip_level, g.vip_reason,
               bg.group_code, bg.group_name
        FROM bookings bk
        JOIN guests g ON g.id = bk.primary_guest_id
@@ -4375,6 +4378,20 @@ pmsRouter.post('/reservations/bookings/:id/status', requireAuth, requirePermissi
   }));
 });
 
+// Extend a tentative booking's confirmation deadline (migration
+// 054): +hours from the current deadline (or now), warned flag
+// reset, audited in the service. Same permission as booking edit.
+pmsRouter.post('/reservations/bookings/:id/tentative-extend', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => ({
+    body: await extendTentativeDeadline(db, {
+      propertyId: req.user!.propertyId,
+      bookingId: Number(req.params.id),
+      hours: Number((req.body || {}).hours),
+      user: req.user!
+    })
+  }));
+});
+
 pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => ({
     body: await checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
@@ -4640,6 +4657,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
            COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
            bk.booking_number, bk.currency AS booking_currency, bk.notes AS booking_notes,
+           bk.status AS booking_status, bk.tentative_deadline_at,
            EXISTS(SELECT 1 FROM guest_notes gn WHERE gn.guest_id = g.id) AS has_guest_note,
            g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level,
            g.is_blacklisted, g.blacklist_reason, g.vip_reason
@@ -4720,6 +4738,12 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const tomorrowArrivals = await db
     .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
     .all(pid, tomorrow);
+  // Tentative («قيد الانتظار») arrivals today/tomorrow: visible on
+  // the board with their confirmation deadline, but NOT counted as
+  // confirmed arrivals (batch A semantics) — a separate list.
+  const tentativeArrivals = await db
+    .prepare(`${baseQuery} AND s.check_in_date IN (?, ?) AND s.status = 'TENTATIVE' ORDER BY s.check_in_date, r.room_number`)
+    .all(pid, today, tomorrow);
 
   // Checked out in the last 30 days, still owing money. Oldest
   // check-out first, max 20 — the balance filter runs in JS because the
@@ -5018,6 +5042,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     inHouse: await withBalance(inHouse),
     overdue: await withBalance(overdue),
     tomorrowArrivals: await withBalance(tomorrowArrivals),
+    tentativeArrivals: await withBalance(tentativeArrivals),
     checkedOutWithBalance,
     kpis: {
       arrivalsTotal: arrivals.length,

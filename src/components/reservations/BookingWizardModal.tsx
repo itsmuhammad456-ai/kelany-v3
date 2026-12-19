@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText, Minus, Plus } from 'lucide-react';
+import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText, Minus, Plus, LogIn, Printer, MessageCircle, Clock } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { rankRoomsForGuests, roomCapacity, roomFit, suggestionSummary } from '../../lib/roomSuggestions';
@@ -10,6 +10,9 @@ import { fetchContainers, type ContainerOption } from '../../lib/containers';
 import { guestDueOf } from '../../lib/guestDue';
 import { activeQuickNights, capacityShortfall, capacityWithExtraBeds, clampExtraBeds, clampOccupancy, discountProblem, normalizeBookingStatus, paginateList, QUICK_NIGHT_OPTIONS, quickNightsCheckout, shouldOfferCollection, suggestedDepositAmount, type WizardBookingStatus } from '../../lib/bookingWizardFlow';
 import { bookingWizardDraftStorage, clearBookingWizardDraft, draftHasContent, loadBookingWizardDraft, saveBookingWizardDraft, type BookingWizardDraft, type DraftGuestSnapshot } from '../../lib/bookingWizardDraft';
+import { checkInNowState, tentativeDeadlineLabel, whatsAppConfirmationLink, type ConfirmationData } from '../../lib/bookingConfirmation';
+import { BookingConfirmationModal } from './BookingConfirmationModal';
+import { CheckInNowModal } from './CheckInNowModal';
 
 interface RoomOption {
   id: number;
@@ -264,6 +267,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [companionQuickPhone, setCompanionQuickPhone] = useState('');
   const [companionQuickSaving, setCompanionQuickSaving] = useState(false);
   const [convertingStatus, setConvertingStatus] = useState(false);
+  // Tentative deadline settings (batch C) — helper text + success
+  // screen. Defaults mirror the server (24h hold / 4h warning).
+  const [tentativeHoldHours, setTentativeHoldHours] = useState(24);
+  const [checkInNowOpen, setCheckInNowOpen] = useState(false);
+  const [checkedInNow, setCheckedInNow] = useState(false);
+  const [confirmPrintOpen, setConfirmPrintOpen] = useState(false);
 
   const [previews, setPreviews] = useState<Record<number, PricingPreview>>({});
   // Whole-suite quote, priced ONCE on the suite total by the server
@@ -280,6 +289,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     guestDue: number; currency: string; channelCollected: boolean;
     approvalNumbers: string[]; approvalMessage: string;
     status: WizardBookingStatus;
+    /** Tentative confirmation deadline (migration 054), null when confirmed. */
+    tentativeDeadlineAt: string | null;
+    stayRooms: Array<{ stayId: number; roomNumber: string }>;
+    total: number;
   } | null>(null);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [paymentDone, setPaymentDone] = useState(false);
@@ -357,16 +370,20 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setCompanionQuickName('');
       setCompanionQuickPhone('');
       setConvertingStatus(false);
+      setCheckInNowOpen(false);
+      setCheckedInNow(false);
+      setConfirmPrintOpen(false);
       // Draft auto-save: offer the interrupted booking back (resume /
       // discard banner). Stale (>24h) or empty drafts never appear —
       // loadBookingWizardDraft drops them.
       const storage = bookingWizardDraftStorage();
       setPendingDraft(storage ? loadBookingWizardDraft(storage) : null);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
-      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number } }>('/api/settings')
+      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number; tentativeHoldHours?: number } }>('/api/settings')
         .then(d => {
           setTaxRates({ tax: d.property?.tax_rate ?? 0, service: d.property?.service_charge_rate ?? 0, taxEnabled: d.taxPolicy?.taxEnabled ?? false, serviceEnabled: d.taxPolicy?.serviceEnabled ?? false });
           setDepositPercent(d.bookingPolicy?.depositPercent ?? 0);
+          if (d.bookingPolicy?.tentativeHoldHours) setTentativeHoldHours(d.bookingPolicy.tentativeHoldHours);
         })
         .catch(() => { setTaxRates(null); setDepositPercent(0); });
     }
@@ -1030,7 +1047,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         idempotent: true,
         body: JSON.stringify({ status: 'CONFIRMED' })
       });
-      setCreatedBooking(prev => (prev ? { ...prev, status: 'CONFIRMED' } : prev));
+      setCreatedBooking(prev => (prev ? { ...prev, status: 'CONFIRMED', tentativeDeadlineAt: null } : prev));
       setBookingStatus('CONFIRMED');
       onCreated(createdBooking.bookingId, 'refresh');
     } catch (e: unknown) {
@@ -1069,8 +1086,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       const res = await apiFetch<{
         bookingId: number;
         bookingNumber?: string;
-        stays?: Array<{ id?: number }>;
-        financials?: { guestDue?: number; balanceDue: number; pendingApprovalAmount?: number; pendingCoveredDue?: number };
+        tentativeDeadlineAt?: string | null;
+        stays?: Array<{ id?: number; roomNumber?: string }>;
+        financials?: { guestDue?: number; balanceDue: number; pendingApprovalAmount?: number; pendingCoveredDue?: number; totalAmount?: number };
         approvalRequired?: boolean;
         rateApprovals?: Array<{ approvalRequestNumber?: string }>;
         message?: string;
@@ -1139,7 +1157,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         currency,
         channelCollected: Boolean(selectedChannel) && collectionMode === 'CHANNEL_COLLECTED',
         approvalNumbers,
-        approvalMessage
+        approvalMessage,
+        tentativeDeadlineAt: res.tentativeDeadlineAt ?? null,
+        stayRooms: (res.stays || [])
+          .filter((st) => st.id)
+          .map((st, i) => ({ stayId: Number(st.id), roomNumber: String(st.roomNumber || stays[i]?.roomNumber || '') })),
+        total: res.financials?.totalAmount ?? netTotal
       });
       onCreated(res.bookingId, 'refresh');
     } catch (e: unknown) {
@@ -1615,7 +1638,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
                   {bookingStatus === 'TENTATIVE'
-                    ? (ar ? 'قيد الانتظار يحجز الغرفة ولا يُحسب إيرادًا مؤكدًا — وتقدر تأكده بضغطة واحدة بعد الحفظ أو من صفحة الحجز.' : 'Tentative holds the room and does not count as confirmed revenue — confirm it in one tap after saving or from the booking page.')
+                    ? (ar ? `قيد الانتظار يحجز الغرفة ولا يُحسب إيرادًا مؤكدًا — مهلة التأكيد ${tentativeHoldHours} ساعة من دلوقتي (وبحد أقصى يوم الوصول 6 مساءً بتوقيت القاهرة)، وبعدها يُحرَّر تلقائيًا. تقدر تأكده بضغطة واحدة بعد الحفظ أو من صفحة الحجز.` : `Tentative holds the room and does not count as confirmed revenue — confirmation deadline ${tentativeHoldHours}h from now (at most arrival day 18:00 Cairo), then it is released automatically. Confirm it in one tap after saving or from the booking page.`)
                     : (ar ? 'مؤكد: الحجز نهائي ويُحسب في الإيرادات والتقارير من دلوقتي.' : 'Confirmed: final booking, counted in revenue and reports right away.')}
                 </p>
               </div>
@@ -2128,10 +2151,92 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               </div>
             )}
             {createdBooking.status === 'TENTATIVE' && (
-              <button onClick={confirmTentativeNow} disabled={convertingStatus} className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-sm cursor-pointer disabled:opacity-50">
-                {convertingStatus ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد الحجز الآن' : 'Confirm booking now')}
-              </button>
+              <>
+                {createdBooking.tentativeDeadlineAt && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-bold flex items-center gap-2">
+                    <Clock className="w-4 h-4 shrink-0" />
+                    {ar
+                      ? `ينتهي التأكيد: ${tentativeDeadlineLabel(createdBooking.tentativeDeadlineAt)} — هيوصلك تحذير قبلها، وبعدها يُحرَّر الحجز تلقائيًا ما لم يُؤكَّد`
+                      : `Confirm by: ${tentativeDeadlineLabel(createdBooking.tentativeDeadlineAt)} — you will be warned before, then it is released automatically unless confirmed`}
+                  </div>
+                )}
+                <button onClick={confirmTentativeNow} disabled={convertingStatus} className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-sm cursor-pointer disabled:opacity-50">
+                  {convertingStatus ? (ar ? 'جاري التأكيد...' : 'Confirming...') : (ar ? 'تأكيد الحجز الآن' : 'Confirm booking now')}
+                </button>
+              </>
             )}
+            {/* تسجيل وصول الآن (item 1): only when arrival is today —
+                opens the existing check-in flow with all its warnings.
+                Tentative offers confirm-first above; other states say
+                why instead of a dead button. */}
+            {(() => {
+              const arrival = stays.map(st => st.checkInDate).sort()[0] || checkIn;
+              const state = checkInNowState({ status: createdBooking.status, arrivalDate: arrival, today: todayStr, checkedIn: checkedInNow });
+              if (state.kind === 'ready') {
+                return (
+                  <button onClick={() => setCheckInNowOpen(true)} className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm cursor-pointer flex items-center justify-center gap-2">
+                    <LogIn className="w-4 h-4" />
+                    {ar ? 'تسجيل وصول الآن — النزيل وصل اليوم' : 'Check in now — guest arrives today'}
+                  </button>
+                );
+              }
+              if (state.kind === 'already-in') {
+                return (
+                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 font-bold text-center">
+                    {ar ? 'تم تسجيل وصول النزيل ✓' : 'Guest checked in ✓'}
+                  </div>
+                );
+              }
+              if (state.kind === 'tentative' && arrival === todayStr) {
+                return (
+                  <p className="text-center text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                    {ar ? 'الوصول اليوم — أكّد الحجز الأول من الزر اللي فوق، وبعدها هيظهر تسجيل الوصول.' : 'Arrival is today — confirm the booking first (button above), then check-in appears.'}
+                  </p>
+                );
+              }
+              if (state.kind === 'not-today') {
+                return (
+                  <p className="text-center text-[11px] text-slate-500">
+                    {ar ? `تسجيل الوصول متاح يوم الوصول (${state.arrivalDate}) من صفحة الحجز.` : `Check-in is available on the arrival day (${state.arrivalDate}) from the booking page.`}
+                  </p>
+                );
+              }
+              return null;
+            })()}
+            {/* WhatsApp / print confirmation (item 8): wa.me deep link
+                with a prefilled Arabic message — receptionist sends it
+                himself; hidden when the guest has no usable phone. */}
+            {(() => {
+              const conf: ConfirmationData = {
+                bookingNumber: createdBooking.bookingNumber,
+                guestName: selectedGuest ? (selectedGuest.full_name_ar || selectedGuest.full_name) : '',
+                roomNumbers: stays.map(st => `#${st.roomNumber}`),
+                checkInDate: stays.map(st => st.checkInDate).sort()[0] || checkIn,
+                checkOutDate: stays.map(st => st.checkOutDate).sort().slice(-1)[0] || checkOut,
+                nights,
+                total: createdBooking.total,
+                paid: Math.max(0, createdBooking.total - createdBooking.guestDue),
+                due: createdBooking.guestDue,
+                currency: createdBooking.currency,
+                status: createdBooking.status,
+                tentativeDeadlineAt: createdBooking.tentativeDeadlineAt
+              };
+              const wa = whatsAppConfirmationLink(selectedGuest?.phone, conf);
+              return (
+                <div className="flex gap-2">
+                  {wa && (
+                    <a href={wa} target="_blank" rel="noreferrer" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold flex items-center justify-center gap-2">
+                      <MessageCircle className="w-4 h-4" />
+                      {ar ? 'تأكيد واتساب للنزيل' : 'WhatsApp confirmation'}
+                    </a>
+                  )}
+                  <button onClick={() => setConfirmPrintOpen(true)} className="flex-1 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 font-extrabold cursor-pointer flex items-center justify-center gap-2">
+                    <Printer className="w-4 h-4" />
+                    {ar ? 'طباعة تأكيد الحجز' : 'Print confirmation'}
+                  </button>
+                </div>
+              );
+            })()}
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
               <span className="font-bold">{ar ? 'المستحق على النزيل:' : 'Guest due:'}</span>
               <strong className="text-rose-600 text-base">{fmtMoney(createdBooking.guestDue, createdBooking.currency)}</strong>
@@ -2258,6 +2363,42 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           />
         )}
       </div>
+
+      {/* Check-in now + print confirmation popups above the success screen. */}
+      {createdBooking && (
+        <>
+          <CheckInNowModal
+            open={checkInNowOpen}
+            lang={lang}
+            bookingId={createdBooking.bookingId}
+            bookingNumber={createdBooking.bookingNumber}
+            guestName={selectedGuest ? (selectedGuest.full_name_ar || selectedGuest.full_name) : ''}
+            stays={createdBooking.stayRooms}
+            onClose={() => setCheckInNowOpen(false)}
+            onDone={() => { setCheckedInNow(true); onCreated(createdBooking.bookingId, 'refresh'); }}
+          />
+          <BookingConfirmationModal
+            open={confirmPrintOpen}
+            lang={lang}
+            guestPhone={selectedGuest?.phone}
+            data={{
+              bookingNumber: createdBooking.bookingNumber,
+              guestName: selectedGuest ? (selectedGuest.full_name_ar || selectedGuest.full_name) : '',
+              roomNumbers: stays.map(st => `#${st.roomNumber}`),
+              checkInDate: stays.map(st => st.checkInDate).sort()[0] || checkIn,
+              checkOutDate: stays.map(st => st.checkOutDate).sort().slice(-1)[0] || checkOut,
+              nights,
+              total: createdBooking.total,
+              paid: Math.max(0, createdBooking.total - createdBooking.guestDue),
+              due: createdBooking.guestDue,
+              currency: createdBooking.currency,
+              status: createdBooking.status,
+              tentativeDeadlineAt: createdBooking.tentativeDeadlineAt
+            }}
+            onClose={() => setConfirmPrintOpen(false)}
+          />
+        </>
+      )}
 
       {/* Track 4 OCR (WP-6): popup modal above the wizard (z-70 > wizard z-50). */}
       {ocrOpen && effectiveUser && (

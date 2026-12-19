@@ -10,6 +10,7 @@
 //   handover  — a stay already checked OUT that day, room handed back (تسليم)
 //   staying   — in-house night, status CHECKED_IN (مقيم)
 //   booked    — future night, status CONFIRMED (محجوز)
+//   tentative — future night, status TENTATIVE (قيد الانتظار، الغرفة محجوزة مؤقتًا)
 //   turnover  — one stay leaves AND another arrives the same day
 //   blocked   — channel (iCal) block, no Kelany stay that day (محظور)
 //   free      — nothing that day (متاح)
@@ -25,6 +26,7 @@ export type WeeklyCellState =
   | 'handover'
   | 'staying'
   | 'booked'
+  | 'tentative'
   | 'turnover'
   | 'blocked'
   | 'free';
@@ -84,6 +86,10 @@ export const WEEKLY_STATE_META: Record<
     ar: 'محجوز', en: 'Booked',
     cellClass: 'bg-blue-500 hover:bg-blue-600 text-white',
   },
+  tentative: {
+    ar: 'قيد الانتظار', en: 'Tentative',
+    cellClass: 'bg-amber-400 hover:bg-amber-500 text-slate-950',
+  },
   arrival: {
     ar: 'وصول', en: 'Arrival',
     cellClass: 'bg-teal-500 hover:bg-teal-600 text-white',
@@ -112,7 +118,7 @@ export const WEEKLY_STATE_META: Record<
 
 /** Priority when several stays touch the same room-day (lower wins). */
 const STATE_PRIORITY: Record<string, number> = {
-  arrival: 0, departure: 1, handover: 2, staying: 3, booked: 4,
+  arrival: 0, departure: 1, handover: 2, staying: 3, booked: 4, tentative: 5,
 };
 
 export function addDaysISO(dateStr: string, days: number): string {
@@ -148,7 +154,7 @@ function effectiveRange(stay: WeeklyStay): { effIn: string; effOut: string } {
 export function stayStateOnDay(
   stay: WeeklyStay,
   day: string,
-): 'arrival' | 'departure' | 'handover' | 'staying' | 'booked' | null {
+): 'arrival' | 'departure' | 'handover' | 'staying' | 'booked' | 'tentative' | null {
   if (stay.status === 'CANCELLED' || stay.status === 'NO_SHOW') return null;
   if (day === stay.check_out_date && stay.status === 'CHECKED_OUT') return 'handover';
   if (day === stay.check_in_date) return 'arrival';
@@ -157,6 +163,7 @@ export function stayStateOnDay(
   if (effIn <= day && day < effOut) {
     if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') return 'staying';
     if (stay.status === 'CONFIRMED') return 'booked';
+    if (stay.status === 'TENTATIVE') return 'tentative';
   }
   return null;
 }
@@ -170,7 +177,7 @@ export function computeWeeklyCell<S extends WeeklyStay, B extends WeeklyBlock>(
   stays: S[],
   blocks: B[],
 ): WeeklyCell<S, B> {
-  const hits: Array<{ state: 'arrival' | 'departure' | 'handover' | 'staying' | 'booked'; stay: S }> = [];
+  const hits: Array<{ state: 'arrival' | 'departure' | 'handover' | 'staying' | 'booked' | 'tentative'; stay: S }> = [];
   for (const stay of stays) {
     if (stay.room_id !== roomId) continue;
     const state = stayStateOnDay(stay, day);

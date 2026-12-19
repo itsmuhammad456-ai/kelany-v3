@@ -1,13 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   X, BedDouble, User, CreditCard, History, FileText, LogIn, LogOut,
-  Edit3, XCircle, Printer, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell, ScanText
+  Edit3, XCircle, Printer, Layers, Building2, CheckCircle2, Clock, PenLine, ConciergeBell, ScanText, MessageCircle
 } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal } from '../OcrScanModal';
 import { confirmedCollectedOf, guestDueOf } from '../../lib/guestDue';
+import { tentativeDeadlineLabel, whatsAppConfirmationLink, type ConfirmationData } from '../../lib/bookingConfirmation';
+import { BookingConfirmationModal } from './BookingConfirmationModal';
 import { BOOKING_STATUS_META, STAY_STATUS_META, RateLines, PendingRateBadge, bookingPendingRates, ChannelBadge, ChannelRow, channelStayTotals, channelSettlementStatus, resolveChannel, type BookingRow, type StaySummary, type ChannelSource } from './BookingCard';
 import type { ServicesSummary } from './MultiCurrencyPaymentModal';
 
@@ -57,6 +59,11 @@ interface BookingDetailPayload {
     external_reservation_code?: string | null;
     source_name_ar?: string;
     source_name_en?: string;
+    /** Tentative confirmation deadline (migration 054). */
+    tentative_deadline_at?: string | null;
+    tentative_warned_at?: string | null;
+    is_blacklisted?: number | boolean;
+    blacklist_reason?: string;
   };
   stays: Array<StaySummary & {
     discount_amount: number;
@@ -119,6 +126,12 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   // Track 4 OCR (WP-6): scan an ID/passport for this booking's primary guest.
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrReloadKey, setOcrReloadKey] = useState(0);
+  // Tentative deadline panel (batch C): confirm / extend / reverse,
+  // all through the audited endpoints; errors in Arabic from server.
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [statusError, setStatusError] = useState('');
+  const [extendHours, setExtendHours] = useState('6');
+  const [confirmPrintOpen, setConfirmPrintOpen] = useState(false);
 
   // Escape closes the modal (the X button was the only way out).
   // The OCR scan modal on top handles its own Escape; only close here
@@ -157,6 +170,38 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
       .catch(() => setChannelMoney(null));
   }, [bookingId, refreshKey, ocrReloadKey]);
 
+  const reloadDetail = () => setOcrReloadKey((k) => k + 1);
+  const postStatus = async (status: 'CONFIRMED' | 'TENTATIVE') => {
+    if (!bookingId) return;
+    setStatusBusy(true);
+    setStatusError('');
+    try {
+      await apiFetch(`/api/reservations/bookings/${bookingId}/status`, {
+        method: 'POST', idempotent: true, body: JSON.stringify({ status })
+      });
+      reloadDetail();
+    } catch (e: unknown) {
+      setStatusError((e as Error).message);
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+  const extendDeadline = async (hours: number) => {
+    if (!bookingId) return;
+    setStatusBusy(true);
+    setStatusError('');
+    try {
+      await apiFetch(`/api/reservations/bookings/${bookingId}/tentative-extend`, {
+        method: 'POST', idempotent: true, body: JSON.stringify({ hours })
+      });
+      reloadDetail();
+    } catch (e: unknown) {
+      setStatusError((e as Error).message);
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
   if (!bookingId) return null;
 
   const asBookingRow = (): BookingRow | null => {
@@ -179,6 +224,29 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
   const totalTax = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.tax_amount || 0), 0) : 0;
   const totalSvc = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.service_charge_amount || 0), 0) : 0;
   const totalSub = data ? data.stays.filter(s => s.status !== 'CANCELLED').reduce((s, x) => s + (x.subtotal_room || 0), 0) : 0;
+  const confirmationData = (): ConfirmationData | null => {
+    if (!data) return null;
+    const live = data.stays.filter((x) => x.status !== 'CANCELLED');
+    const minIn = live.map((x) => x.check_in_date).sort()[0] || '';
+    const maxOut = live.map((x) => x.check_out_date).sort().slice(-1)[0] || '';
+    const nights = minIn && maxOut
+      ? Math.max(1, Math.round((new Date(maxOut).getTime() - new Date(minIn).getTime()) / 86400000))
+      : 1;
+    return {
+      bookingNumber: data.booking.booking_number,
+      guestName: data.booking.full_name_ar || data.booking.full_name,
+      roomNumbers: live.map((x) => `#${x.room_number}`),
+      checkInDate: minIn,
+      checkOutDate: maxOut,
+      nights,
+      total: Math.max(data.financials.totalCharges + data.financials.plannedUnpostedRoomAmount, totalRoomSum),
+      paid: finConfirmed + finPending,
+      due: finGuestDue,
+      currency: data.booking.currency || currency,
+      status: data.booking.status,
+      tentativeDeadlineAt: data.booking.tentative_deadline_at ?? null
+    };
+  };
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -225,6 +293,18 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                     <ScanText className="w-3.5 h-3.5" /> {ar ? 'مسح بطاقة' : 'Scan ID'}
                   </button>
                 )}
+                {(() => {
+                  const conf = confirmationData();
+                  const wa = conf ? whatsAppConfirmationLink(data.booking.phone, conf) : null;
+                  return wa ? (
+                    <a href={wa} target="_blank" rel="noreferrer" className="btn-xs bg-emerald-600 text-white flex items-center gap-1">
+                      <MessageCircle className="w-3.5 h-3.5" /> {ar ? 'واتساب' : 'WhatsApp'}
+                    </a>
+                  ) : null;
+                })()}
+                <button onClick={() => setConfirmPrintOpen(true)} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                  <Printer className="w-3.5 h-3.5" /> {ar ? 'تأكيد الحجز' : 'Confirmation'}
+                </button>
                 <button onClick={() => { const b = asBookingRow(); if (b) onPrint(b); }} className="btn-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1">
                   <Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}
                 </button>
@@ -285,6 +365,64 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                   </div>
                 );
               })()}
+              {/* Tentative deadline panel (batch C): deadline countdown,
+                  one-tap confirm, extend, and reverse-to-tentative for
+                  a confirmed booking (server guards surface in Arabic:
+                  payments/posted charges refuse the reverse). */}
+              {(data.booking.status === 'TENTATIVE' || data.booking.status === 'CONFIRMED') && (
+                <div className={`p-3 rounded-xl border text-xs space-y-2 ${data.booking.status === 'TENTATIVE' ? 'bg-amber-50 dark:bg-amber-900/20 border-amber-300 dark:border-amber-800' : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'}`}>
+                  {data.booking.status === 'TENTATIVE' ? (
+                    <>
+                      <div className="font-extrabold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                        <Clock className="w-4 h-4" />
+                        {ar ? 'حجز قيد الانتظار — الغرفة محجوزة ولا يُحسب إيرادًا مؤكدًا' : 'Tentative booking — room held, not confirmed revenue'}
+                      </div>
+                      <div className="font-bold text-amber-700 dark:text-amber-300">
+                        {data.booking.tentative_deadline_at
+                          ? (ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(data.booking.tentative_deadline_at)} — بعدها يُحرَّر الحجز تلقائيًا ما لم يُؤكَّد` : `Confirm by: ${tentativeDeadlineLabel(data.booking.tentative_deadline_at)} — then it is released automatically unless confirmed`)
+                          : (ar ? 'لا توجد مهلة تأكيد مسجلة لهذا الحجز — مدّد المهلة لتحديد واحدة، أو أكّد الحجز.' : 'No confirmation deadline recorded — extend to set one, or confirm the booking.')}
+                      </div>
+                      {canEdit && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button onClick={() => postStatus('CONFIRMED')} disabled={statusBusy} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold cursor-pointer disabled:opacity-50">
+                            {statusBusy ? (ar ? 'جاري التنفيذ...' : 'Working...') : (ar ? 'تأكيد الحجز' : 'Confirm booking')}
+                          </button>
+                          <button onClick={() => extendDeadline(6)} disabled={statusBusy} className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold cursor-pointer disabled:opacity-50">
+                            {ar ? 'تمديد +6 ساعات' : 'Extend +6h'}
+                          </button>
+                          <button onClick={() => extendDeadline(24)} disabled={statusBusy} className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold cursor-pointer disabled:opacity-50">
+                            {ar ? 'تمديد +24 ساعة' : 'Extend +24h'}
+                          </button>
+                          <span className="flex items-center gap-1">
+                            <input
+                              type="number" min={1} max={720} value={extendHours}
+                              onChange={(e) => setExtendHours(e.target.value)}
+                              className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                              aria-label={ar ? 'ساعات التمديد' : 'Extend hours'}
+                            />
+                            <button onClick={() => extendDeadline(Number(extendHours))} disabled={statusBusy} className="px-2.5 py-1.5 rounded-lg border border-amber-400 text-amber-800 dark:text-amber-200 font-bold cursor-pointer disabled:opacity-50">
+                              {ar ? 'تمديد بالساعات' : 'Extend by hours'}
+                            </button>
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    canEdit && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-slate-600 dark:text-slate-300">{ar ? 'حجز مؤكد' : 'Confirmed booking'}</span>
+                        <button onClick={() => postStatus('TENTATIVE')} disabled={statusBusy} className="px-2.5 py-1.5 rounded-lg border border-amber-400 text-amber-800 dark:text-amber-200 font-bold cursor-pointer disabled:opacity-50">
+                          {ar ? 'إعادة إلى قيد الانتظار' : 'Back to tentative'}
+                        </button>
+                        <span className="text-[11px] text-slate-500">
+                          {ar ? 'متاح فقط قبل أي دفعات أو رسوم مرحّلة — وستبدأ مهلة تأكيد جديدة.' : 'Only before any payments or posted charges — a fresh confirmation deadline starts.'}
+                        </span>
+                      </div>
+                    )
+                  )}
+                  {statusError && <div className="font-bold text-rose-600 dark:text-rose-400">{statusError}</div>}
+                </div>
+              )}
               {tab === 'overview' && (
                 <div className="space-y-4">
                   {/* Channel badge row — the booking's source at a glance,
@@ -749,6 +887,15 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Print/WhatsApp booking confirmation (batch C item 8). */}
+      <BookingConfirmationModal
+        open={confirmPrintOpen}
+        lang={lang}
+        data={confirmationData()}
+        guestPhone={data?.booking.phone}
+        onClose={() => setConfirmPrintOpen(false)}
+      />
 
       {/* Track 4 OCR (WP-6): popup modal above the drawer (z-70 > drawer z-50). */}
       {ocrOpen && (

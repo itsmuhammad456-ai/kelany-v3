@@ -48,6 +48,14 @@ export type BookingPolicy = {
   /** Extra-bed nightly price in the BASE currency (migration 053).
    * 0 = feature off/hidden until management sets a price. */
   extraBedPrice: number;
+  /** Tentative («قيد الانتظار») confirmation deadline (batch C):
+   *  hours a tentative booking holds its room before auto-release
+   *  (default 24, capped at arrival-day 18:00 Cairo), and how many
+   *  hours before the deadline the warning notification fires
+   *  (default 4). Snapshotted onto the booking at creation — changing
+   *  these never moves an existing deadline. */
+  tentativeHoldHours: number;
+  tentativeWarningHoursBefore: number;
   halfDayCheckinTime: string;
   halfDayCheckoutTime: string;
   defaultAdults: number;
@@ -97,6 +105,7 @@ export async function getTaxPolicy(db: Db, propertyId: number): Promise<TaxPolic
 
 export async function getBookingPolicy(db: Db, propertyId: number): Promise<BookingPolicy> {
   const p = await getPropertyRow(db, propertyId);
+  const tentative = await getTentativeHoldSettings(db, propertyId);
   return {
     depositPercent: num(p.deposit_percent, 0),
     depositBlockCheckin: bool(p.deposit_block_checkin, true),
@@ -105,6 +114,8 @@ export async function getBookingPolicy(db: Db, propertyId: number): Promise<Book
     noShowFeeNights: num(p.no_show_fee_nights, 1),
     halfDayPercent: await getHalfDayPercent(db, propertyId),
     extraBedPrice: await getExtraBedPrice(db, propertyId),
+    tentativeHoldHours: tentative.holdHours,
+    tentativeWarningHoursBefore: tentative.warningHoursBefore,
     halfDayCheckinTime: String(p.half_day_checkin_time || '08:00'),
     halfDayCheckoutTime: String(p.half_day_checkout_time || '18:00'),
     defaultAdults: num(p.default_adults, 2),
@@ -247,6 +258,30 @@ export async function getExtraBedPrice(db: Db, propertyId: number): Promise<numb
   return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
+/**
+ * Tentative confirmation deadline (batch C, Muhammad 2026-12-19) —
+ * KV settings `tentative_hold_hours` (default 24) and
+ * `tentative_warning_hours_before` (default 4). Whole hours, each
+ * >= 1 (no 0/disabled: a tentative booking always has a deadline —
+ * that is the point of the feature). The deadline itself is
+ * snapshotted onto the booking at creation (capped at arrival-day
+ * 18:00 Africa/Cairo); these settings only steer NEW tentative
+ * bookings and the warning lead time read by the deadline processor.
+ * A stored value outside the sane range falls back to the default
+ * rather than breaking booking creation.
+ */
+export async function getTentativeHoldSettings(
+  db: Db,
+  propertyId: number
+): Promise<{ holdHours: number; warningHoursBefore: number }> {
+  const hold = Number(await getSetting(db, propertyId, 'tentative_hold_hours', '24'));
+  const warn = Number(await getSetting(db, propertyId, 'tentative_warning_hours_before', '4'));
+  return {
+    holdHours: Number.isFinite(hold) && hold >= 1 && hold <= 720 ? Math.round(hold) : 24,
+    warningHoursBefore: Number.isFinite(warn) && warn >= 1 && warn <= 168 ? Math.round(warn) : 4
+  };
+}
+
 /** Everything the Settings page needs, in one call. */
 export async function getEffectiveSettings(db: Db, propertyId: number) {
   const property = await getPropertyRow(db, propertyId);
@@ -267,6 +302,8 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
     settings: {
       half_day_percent: settings.half_day_percent ?? '50',
       extra_bed_price: settings.extra_bed_price ?? '0',
+      tentative_hold_hours: settings.tentative_hold_hours ?? '24',
+      tentative_warning_hours_before: settings.tentative_warning_hours_before ?? '4',
       fx_stale_hours: settings.fx_stale_hours ?? '24',
       active_currencies: settings.active_currencies ?? '',
       payment_methods_enabled: settings.payment_methods_enabled ?? '',
@@ -365,7 +402,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
+const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
   // Pending-aging escalation (program item 17, GAP §17) — without
   // these, PUT /api/settings silently drops the keys and the Settings
   // page controls are no-ops.
@@ -463,6 +500,18 @@ export async function updateEffectiveSettings(
   }
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
   if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(clamp(Number(kv.extra_bed_price), 0, 1000000000, 'extra_bed_price'));
+  // Tentative deadline (batch C): whole hours, each >= 1 — there is
+  // deliberately no 0/disabled value (a tentative booking always
+  // expires). The warning must be strictly before the hold ends, or
+  // it could never fire in time; judged on the EFFECTIVE pair
+  // (stored + incoming), like the pending-aging tiers.
+  if (kv.tentative_hold_hours !== undefined) kv.tentative_hold_hours = String(clamp(Math.round(Number(kv.tentative_hold_hours)), 1, 720, 'tentative_hold_hours'));
+  if (kv.tentative_warning_hours_before !== undefined) kv.tentative_warning_hours_before = String(clamp(Math.round(Number(kv.tentative_warning_hours_before)), 1, 168, 'tentative_warning_hours_before'));
+  if (kv.tentative_hold_hours !== undefined || kv.tentative_warning_hours_before !== undefined) {
+    const hold = Number(kv.tentative_hold_hours ?? await getSetting(db, propertyId, 'tentative_hold_hours', '24'));
+    const warn = Number(kv.tentative_warning_hours_before ?? await getSetting(db, propertyId, 'tentative_warning_hours_before', '4'));
+    if (!(warn < hold)) throw new Error('INVALID_SETTING_tentative_warning_hours_before');
+  }
   if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(clamp(Number(kv.fx_stale_hours), 1, 720, 'fx_stale_hours'));
   if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
   // Collection reminder frequency (migration 034): management sets how

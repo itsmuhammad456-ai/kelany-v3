@@ -51,6 +51,9 @@ export interface FrontDeskStay {
   vip_reason?: string;
   is_blacklisted?: number | boolean;
   blacklist_reason?: string;
+  /** Booking status + tentative deadline (migration 054). */
+  booking_status?: string;
+  tentative_deadline_at?: string | null;
 }
 
 export interface BoardKpis {
@@ -132,6 +135,9 @@ export interface BoardData {
   inHouse: FrontDeskStay[];
   overdue: FrontDeskStay[];
   tomorrowArrivals: FrontDeskStay[];
+  /** Tentative arrivals today/tomorrow — visible with deadline,
+   *  never counted as confirmed arrivals. Optional for old payloads. */
+  tentativeArrivals?: FrontDeskStay[];
   checkedOutWithBalance: CheckedOutBalance[];
   kpis: BoardKpis;
   collectedByMethod: CollectedByMethod[];

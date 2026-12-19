@@ -26,7 +26,7 @@ import { shiftRouter } from './routes/shiftRoutes.ts';
 import { assistantRouter } from './routes/assistantRoutes.ts';
 import { cronRouter } from './routes/cronRoutes.ts';
 import { liveRouter } from './routes/liveRoutes.ts';
-import { ReservationError } from './services/reservationService.ts';
+import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
 import { GuestCreditError } from './services/guestCreditService.ts';
@@ -196,6 +196,11 @@ if (isMainModule) {
       // starts it, so tests importing the app stay deterministic. The
       // scheduler takes the unified db, so it runs in both modes.
       await startMorningBriefingScheduler(getDb());
+      // Tentative confirmation deadlines (batch C, migration 054):
+      // 60s local timer running the same shared processor as the
+      // serverless cron tick — warning once, auto-release past the
+      // deadline (never when money was collected). Main block only.
+      await startTentativeDeadlineScheduler(getDb());
       // OCR fingerprint at startup: proves which build is running AND
       // whether the bundled language packs are present and intact — the
       // two facts needed when a scan reads 0% on some machine.

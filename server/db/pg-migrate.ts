@@ -59,6 +59,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-g.sql',
     ids: ['053'],
   },
+  {
+    // Migration 054 (tentative confirmation deadline, batch C) ships
+    // separately for the same reason: the live cloud ledger holds
+    // 001-053, so 054 must apply alone (see schema-h.sql header).
+    file: 'schema-h.sql',
+    name: 'schema-h.sql',
+    ids: ['054'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

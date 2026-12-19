@@ -51,6 +51,7 @@ import { migration050 } from './050_assistant_corrections.ts';
 import { migration051 } from './051_cron_runs.ts';
 import { migration052 } from './052_live_version.ts';
 import { migration053 } from './053_tentative_extra_bed.ts';
+import { migration054 } from './054_tentative_deadline.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -105,5 +106,6 @@ export const ALL_MIGRATIONS = [
   migration050,
   migration051,
   migration052,
-  migration053
+  migration053,
+  migration054
 ];

@@ -63,6 +63,8 @@ export type NotificationType =
   | 'RATE_OVERRIDE_AWAITING_APPROVAL'
   | 'PENDING_AGING_TIER1'
   | 'PENDING_AGING_TIER2'
+  | 'TENTATIVE_DEADLINE_WARNING'
+  | 'TENTATIVE_EXPIRED'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'
@@ -110,6 +112,8 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   HR_ATTENDANCE_MISSING_CHECKOUT: 'warning',
   PENDING_AGING_TIER1: 'warning',
   PENDING_AGING_TIER2: 'error',
+  TENTATIVE_DEADLINE_WARNING: 'warning',
+  TENTATIVE_EXPIRED: 'error',
   FX_STALE: 'warning',
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',

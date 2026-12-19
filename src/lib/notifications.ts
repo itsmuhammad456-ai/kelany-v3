@@ -65,7 +65,7 @@ export const CATEGORY_GROUPS: Record<string, { labelAr: string; labelEn: string;
   ROOMS: {
     labelAr: 'الغرف والحجوزات',
     labelEn: 'Rooms',
-    categories: ['NEW_BOOKING', 'ARRIVALS_TODAY', 'DEPARTURES_TODAY', 'OVERDUE_CHECKOUT', 'NO_SHOW', 'ROOM_READY_CLEANING', 'RESERVATION', 'HOUSEKEEPING']
+    categories: ['NEW_BOOKING', 'ARRIVALS_TODAY', 'DEPARTURES_TODAY', 'OVERDUE_CHECKOUT', 'NO_SHOW', 'ROOM_READY_CLEANING', 'RESERVATION', 'HOUSEKEEPING', 'TENTATIVE_DEADLINE_WARNING', 'TENTATIVE_EXPIRED']
   },
   STOCK: {
     labelAr: 'المخزون',

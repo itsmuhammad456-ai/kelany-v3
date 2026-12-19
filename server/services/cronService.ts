@@ -2,6 +2,7 @@ import type { Db } from '../db/database.ts';
 import { runNotificationDigests } from './notificationDigests.ts';
 import { autoCheckoutOpenSessions } from './attendanceService.ts';
 import { processPushOutbox, type PushSender } from './pushService.ts';
+import { processTentativeDeadlines } from './reservationService.ts';
 
 /**
  * Cron tick (Vercel batch 4) — the scheduled-work dispatcher for
@@ -29,6 +30,11 @@ import { processPushOutbox, type PushSender } from './pushService.ts';
  *   previous Cairo days at scheduled shift end. Naturally
  *   idempotent (a closed session's latest event is OUT), and its
  *   notification carries a per-day dedup key.
+ * - tentative-deadlines: processTentativeDeadlines — warning once
+ *   per deadline, auto-release past it (skipped + manager notified
+ *   when money was collected). Runs BEFORE digests/push so its
+ *   notifications push in the same invocation. Local mode runs the
+ *   same shared function on a 60s timer (server main block).
  * - push-drain: processPushOutbox with its atomic per-row claim —
  *   concurrent or repeated drains never double-send, and urgent-
  *   only routing is unchanged. Runs AFTER digests so notifications
@@ -55,6 +61,10 @@ export interface CronTickPropertyResult {
   cairoDate: string;
   digestsCreated: string[];
   autoCheckoutClosed: number;
+  /** Tentative deadline processor outcome (migration 054). */
+  tentativeWarned: number[];
+  tentativeReleased: number[];
+  tentativeBlockedByPayment: number[];
   error?: string;
 }
 
@@ -137,9 +147,22 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       propertyId: p.id,
       cairoDate,
       digestsCreated: [],
-      autoCheckoutClosed: 0
+      autoCheckoutClosed: 0,
+      tentativeWarned: [],
+      tentativeReleased: [],
+      tentativeBlockedByPayment: []
     };
     try {
+      const tentative = await processTentativeDeadlines(db, p.id, now);
+      result.tentativeWarned = tentative.warned;
+      result.tentativeReleased = tentative.released;
+      result.tentativeBlockedByPayment = tentative.blockedByPayment;
+      await recordRun(
+        db, p.id, 'tentative-deadlines', cairoDate,
+        `warned:${tentative.warned.length} released:${tentative.released.length} blocked:${tentative.blockedByPayment.length}`,
+        now
+      );
+
       const digests = await runNotificationDigests(db, p.id, now);
       result.digestsCreated = digests.created;
       await recordRun(db, p.id, 'digests', cairoDate, digests.created.join(',') || 'none', now);

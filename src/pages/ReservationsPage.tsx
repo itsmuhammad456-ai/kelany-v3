@@ -20,6 +20,7 @@ import { BookingEditModal } from '../components/reservations/BookingEditModal';
 import { MultiCurrencyPaymentModal } from '../components/reservations/MultiCurrencyPaymentModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { guestDueOf, type PendingWarning } from '../lib/guestDue';
+import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
@@ -846,6 +847,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                   onPrint={(bk) => setPrintBooking(bk)}
                   onPrintStayDocuments={(bk) => setStayDocsBooking(bk)}
                   onOpenBuffet={(bk) => { onOpenBuffetCard?.(bk.id); }}
+                  onStatusChanged={() => { loadBookings(); }}
                 />
               ))}
             </div>
@@ -876,7 +878,14 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                         <td className="p-3">{b.stays[0]?.check_in_date} → {b.stays[0]?.check_out_date}</td>
                         <td className="p-3 font-bold">{fmtMoney(tot, cur)}</td>
                         <td className={`p-3 font-bold ${guestDueOf(b.financials) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{fmtMoney(guestDueOf(b.financials), cur)}</td>
-                        <td className="p-3"><span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span></td>
+                        <td className="p-3">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sm.cls}`}>{ar ? sm.ar : sm.en}</span>
+                          {b.status === 'TENTATIVE' && b.tentative_deadline_at && (
+                            <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300 mt-0.5">
+                              {ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(b.tentative_deadline_at)}` : `Confirm by: ${tentativeDeadlineLabel(b.tentative_deadline_at)}`}
+                            </div>
+                          )}
+                        </td>
                         <td className="p-3 text-end">
                           <div className="inline-flex items-center gap-1">
                             <button onClick={() => setDetailsBookingId(b.id)} className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"><Eye className="w-3.5 h-3.5" /></button>

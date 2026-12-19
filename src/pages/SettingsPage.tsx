@@ -156,6 +156,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, extra_bed_price: data.bookingPolicy.extraBedPrice ?? 0, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
         // Pending-aging escalation (program item 17, GAP §17): master
         // switch + two tier thresholds (defaults on / 2 / 5 days).
+        tentative_hold_hours: Number(s.tentative_hold_hours ?? 24),
+        tentative_warning_hours_before: Number(s.tentative_warning_hours_before ?? 4),
         pending_aging_enabled: s.pending_aging_enabled !== '0',
         pending_aging_tier1_days: Number(s.pending_aging_tier1_days ?? 2),
         pending_aging_tier2_days: Number(s.pending_aging_tier2_days ?? 5) },
@@ -229,6 +231,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       // Pending-aging escalation (program item 17, GAP §17): master
       // switch + tier thresholds in whole days (0 = that tier off;
       // the server rejects tier 2 <= tier 1 when both are on).
+      settings.tentative_hold_hours = String(Math.max(1, Math.min(720, Math.round(Number(form.tentative_hold_hours ?? 24)))));
+      settings.tentative_warning_hours_before = String(Math.max(1, Math.min(168, Math.round(Number(form.tentative_warning_hours_before ?? 4)))));
       settings.pending_aging_enabled = form.pending_aging_enabled ? '1' : '0';
       settings.pending_aging_tier1_days = String(Math.max(0, Math.min(30, Math.round(Number(form.pending_aging_tier1_days ?? 2)))));
       settings.pending_aging_tier2_days = String(Math.max(0, Math.min(30, Math.round(Number(form.pending_aging_tier2_days ?? 5)))));
@@ -623,6 +627,11 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   </select>
                 ))}
                 <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'نافذة منسقة تظهر للاستقبال بغرف عليها تحصيل — يغلقها الموظف بنفسه ولا تعطله عن عمله. بعد استنفاد العدد لا تظهر مجدداً حتى اليوم/الوردية التالية.' : 'A neat window shown to reception for rooms with collection due — the receptionist closes it himself and it never blocks his work. Once the count is reached it stays away until the next day/shift.'}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'مهلة تأكيد الحجز قيد الانتظار (ساعة)' : 'Tentative hold (hours)', <input type="number" min={1} max={720} className={inputCls} value={Number(form.tentative_hold_hours ?? 24)} onChange={(e) => set('tentative_hold_hours', Number(e.target.value))} />)}
+                  {field(ar ? 'تحذير قبل انتهاء المهلة بـ (ساعة)' : 'Warn before deadline (hours)', <input type="number" min={1} max={168} className={inputCls} value={Number(form.tentative_warning_hours_before ?? 4)} onChange={(e) => set('tentative_warning_hours_before', Number(e.target.value))} />)}
+                </div>
+                <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'الحجز «قيد الانتظار» يحجز الغرفة حتى نهاية المهلة — بحد أقصى يوم الوصول 6 مساءً بتوقيت القاهرة — ويصل تحذير قبل انتهائها، وبعدها يُحرَّر تلقائيًا ما لم يُؤكَّد (إلا لو عليه دفعات، ساعتها يتنبّه المدير ولا يُلغى). المهلة تُثبَّت على كل حجز وقت إنشائه، وتغييرها هنا لا يحرّك مهل الحجوزات القائمة. التحذير لازم يكون أقل من المهلة.' : 'A tentative booking holds its room until the deadline — at most arrival day 18:00 Cairo — with a warning before it ends, then it is released automatically unless confirmed (if it has payments, the manager is alerted instead of cancelling). The deadline is snapshotted per booking at creation; changing it here never moves existing deadlines. The warning must be less than the hold.'}</p>
                 {checkField(ar ? 'تفعيل تنبيهات تقادم المعلق' : 'Enable pending-aging alerts', ar ? 'معاملة بلا قرار: تذكير لمسؤولها بعد الدرجة الأولى، وتنبيه أعلى للمدير بعد الدرجة الثانية — كل درجة تُرسل مرة واحدة لكل معاملة.' : 'An undecided transaction: a reminder to its owner after tier 1, a higher manager alert after tier 2 — each tier fires once per transaction.', 'pending_aging_enabled')}
                 <div className="grid grid-cols-2 gap-3">
                   {field(ar ? 'الدرجة الأولى بعد (يوم) — 0 للإيقاف' : 'Tier 1 after (days) — 0 to disable', <input type="number" min={0} max={30} className={inputCls} value={Number(form.pending_aging_tier1_days ?? 2)} onChange={(e) => set('pending_aging_tier1_days', Number(e.target.value))} />)}

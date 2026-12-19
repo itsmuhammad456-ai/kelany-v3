@@ -8,7 +8,8 @@ import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import type { BoardData, FrontDeskStay } from './frontdesk/types';
-import { RateLines, PendingRateBadge, stayPendingRate, ChannelBadge, ChannelRow, ChannelReceivableNote, type PendingRateRequest, type StaySummary, type ChannelSource } from '../components/reservations/BookingCard';
+import { RateLines, PendingRateBadge, stayPendingRate, ChannelBadge, ChannelRow, ChannelReceivableNote, BOOKING_STATUS_META, STAY_STATUS_META, type PendingRateRequest, type StaySummary, type ChannelSource } from '../components/reservations/BookingCard';
+import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
 import { MultiCurrencyPaymentModal, type BookingFinancialsFull } from '../components/reservations/MultiCurrencyPaymentModal';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
@@ -65,6 +66,7 @@ interface Meta { buildings: Array<{ id: number; name_ar: string; name_en: string
 interface ArchiveStay { id: number; room_id: number; room_number: string; status: string; check_in_date: string; check_out_date: string; room_type_name_ar: string; }
 interface ArchiveBooking {
   id: number; booking_number: string; status: string; currency?: string;
+  tentative_deadline_at?: string | null;
   full_name: string; full_name_ar: string; phone: string;
   /** Booking channel (migration 028) — bk.* carries channel_id /
       collection_mode; code/name arrive once the backend joins them. */
@@ -156,6 +158,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   const [floorFilter, setFloorFilter] = useState<number | 'ALL'>('ALL');
   const [expandedFloors, setExpandedFloors] = useState<Record<number, boolean>>({});
   const [archiveTab, setArchiveTab] = useState<'upcoming' | 'current' | 'finished'>('current');
+  const [archiveStatus, setArchiveStatus] = useState('');
   const [archivePage, setArchivePage] = useState(1);
 
   // Popups (operations inside the room page are popups — never drawers).
@@ -282,9 +285,9 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
 
   const roomUpcoming = useMemo(() => {
     if (!selectedRoom) return [];
-    const rows: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource }> = [];
-    archive.forEach((b) => b.stays.filter((s) => s.room_id === selectedRoom.id && s.status === 'CONFIRMED' && s.check_out_date >= today).forEach((s) =>
-      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials ? guestDueOf(b.financials) : 0, currency: b.financials?.currency || b.currency || cur, channel: { channel_id: b.channel_id ?? null, channel_code: b.channel_code ?? null, source_name_ar: b.source_name_ar ?? null, source_name_en: b.source_name_en ?? null, collection_mode: b.collection_mode ?? null } })));
+    const rows: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource; status: string; tentativeDeadlineAt: string | null }> = [];
+    archive.forEach((b) => b.stays.filter((s) => s.room_id === selectedRoom.id && (s.status === 'CONFIRMED' || s.status === 'TENTATIVE') && s.check_out_date >= today).forEach((s) =>
+      rows.push({ guest: b.full_name_ar || b.full_name, phone: b.phone || '', bookingNumber: b.booking_number, bookingId: b.id, in: s.check_in_date, out: s.check_out_date, balance: b.financials ? guestDueOf(b.financials) : 0, currency: b.financials?.currency || b.currency || cur, channel: { channel_id: b.channel_id ?? null, channel_code: b.channel_code ?? null, source_name_ar: b.source_name_ar ?? null, source_name_en: b.source_name_en ?? null, collection_mode: b.collection_mode ?? null }, status: s.status, tentativeDeadlineAt: b.tentative_deadline_at ?? null })));
     return rows.sort((a, b) => (a.in > b.in ? 1 : -1));
   }, [archive, selectedRoom, today]);
 
@@ -376,8 +379,8 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
 
   // ---- Archive tabs -------------------------------------------------
   const archiveLists = useMemo(() => {
-    const upcoming = archive.filter((b) => b.stays.some((s) => s.status === 'CONFIRMED' && s.check_out_date >= today))
-      .sort((a, b) => (a.stays.find((s) => s.status === 'CONFIRMED')?.check_in_date || '') > (b.stays.find((s) => s.status === 'CONFIRMED')?.check_in_date || '') ? 1 : -1);
+    const upcoming = archive.filter((b) => b.stays.some((s) => (s.status === 'CONFIRMED' || s.status === 'TENTATIVE') && s.check_out_date >= today))
+      .sort((a, b) => (a.stays.find((s) => s.status === 'CONFIRMED' || s.status === 'TENTATIVE')?.check_in_date || '') > (b.stays.find((s) => s.status === 'CONFIRMED' || s.status === 'TENTATIVE')?.check_in_date || '') ? 1 : -1);
     const current = archive.filter((b) => b.stays.some((s) => s.status === 'CHECKED_IN'))
       .sort((a, b) => (a.stays.find((s) => s.status === 'CHECKED_IN')?.room_number || '') > (b.stays.find((s) => s.status === 'CHECKED_IN')?.room_number || '') ? 1 : -1);
     const finished = archive.filter((b) => b.stays.length > 0 && b.stays.every((s) => ['CHECKED_OUT', 'CANCELLED', 'NO_SHOW'].includes(s.status)))
@@ -385,7 +388,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
     return { upcoming, current, finished };
   }, [archive, today]);
   const archiveRows = archiveLists[archiveTab];
-  const archiveFiltered = archiveRows.filter((b) => !q || b.booking_number.toLowerCase().includes(q) || (b.full_name_ar || '').toLowerCase().includes(q) || (b.full_name || '').toLowerCase().includes(q) || (b.phone || '').includes(q) || b.stays.some((s) => s.room_number.includes(search.trim())));
+  const archiveFiltered = archiveRows.filter((b) => (!archiveStatus || b.status === archiveStatus) && (!q || b.booking_number.toLowerCase().includes(q) || (b.full_name_ar || '').toLowerCase().includes(q) || (b.full_name || '').toLowerCase().includes(q) || (b.phone || '').includes(q) || b.stays.some((s) => s.room_number.includes(search.trim()))));
   const ARCHIVE_PAGE_SIZE = 8;
   const archivePages = Math.max(1, Math.ceil(archiveFiltered.length / ARCHIVE_PAGE_SIZE));
   const archivePageRows = archiveFiltered.slice((archivePage - 1) * ARCHIVE_PAGE_SIZE, archivePage * ARCHIVE_PAGE_SIZE);
@@ -502,6 +505,12 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
                 {label} ({archiveLists[k].length})
               </button>
             ))}
+            <select value={archiveStatus} onChange={(e) => { setArchiveStatus(e.target.value); setArchivePage(1); }} className="input py-1.5 text-xs w-auto" aria-label={ar ? 'حالة الحجز' : 'Booking status'}>
+              <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
+              {Object.entries(BOOKING_STATUS_META).map(([k, v]) => (
+                <option key={k} value={k}>{ar ? v.ar : v.en}</option>
+              ))}
+            </select>
             <span className="text-[11px] text-slate-500">{ar ? 'اضغط على أي حجز لفتح صفحة غرفته' : 'Click any booking to open its room page'}</span>
           </div>
           <div className="flex-1 min-h-0 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden flex flex-col">
@@ -519,7 +528,10 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
                     <span className="text-xs font-bold">{b.full_name_ar || b.full_name}</span>
                     <span className="text-[11px] text-slate-500">{b.booking_number}</span>
                     <span className="text-[11px] text-slate-500">{firstStay ? `${firstStay.check_in_date} ← ${firstStay.check_out_date}` : ''}</span>
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800">{b.status}</span>
+                    <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${(BOOKING_STATUS_META[b.status] || BOOKING_STATUS_META.CONFIRMED).cls}`}>{ar ? (BOOKING_STATUS_META[b.status] || BOOKING_STATUS_META.CONFIRMED).ar : (BOOKING_STATUS_META[b.status] || BOOKING_STATUS_META.CONFIRMED).en}</span>
+                    {b.status === 'TENTATIVE' && b.tentative_deadline_at && (
+                      <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">{ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(b.tentative_deadline_at)}` : `Confirm by: ${tentativeDeadlineLabel(b.tentative_deadline_at)}`}</span>
+                    )}
                     <ChannelBadge channel={b} ar={ar} />
                     {archiveGuestDue > 0 && <span className="text-[11px] font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(archiveGuestDue, archiveCur)}</span>}
                     {archiveGuestDue <= 0 && <span className="text-[11px] font-bold text-emerald-600">{ar ? 'مدفوعة' : 'Paid'}</span>}
@@ -727,7 +739,7 @@ function RoomPageView(props: {
       channel name/code) — null for direct bookings. */
   channelMoney?: RoomChannelMoney | null;
   pastStays: Array<{ guest: string; phone: string; bookingNumber: string; in: string; out: string; status: string; channel: ChannelSource }>;
-  upcoming: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource }>;
+  upcoming: Array<{ guest: string; phone: string; bookingNumber: string; bookingId: number; in: string; out: string; balance: number; currency: string; channel: ChannelSource; status: string; tentativeDeadlineAt: string | null }>;
   bookDateIn: string; bookDateOut: string; setBookDateIn: (v: string) => void; setBookDateOut: (v: string) => void;
   baseCurrency: string; msg: string; busy: boolean;
   canPay: boolean; canFrontDesk: boolean; canHk: boolean; canBook: boolean;
@@ -947,7 +959,7 @@ function RoomPageView(props: {
                 <ul className="mt-1 space-y-1">
                   {props.pastStays.slice(0, 6).map((p, i) => (
                     <li key={i} className="text-xs flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800">
-                      <span className="font-bold">{p.guest}</span><span className="text-slate-500">{p.in} ← {p.out}</span><span className="text-slate-500">{p.bookingNumber}</span><span className="font-bold text-slate-500">{p.status}</span>
+                      <span className="font-bold">{p.guest}</span><span className="text-slate-500">{p.in} ← {p.out}</span><span className="text-slate-500">{p.bookingNumber}</span><span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${(STAY_STATUS_META[p.status] || STAY_STATUS_META.CONFIRMED).cls}`}>{ar ? (STAY_STATUS_META[p.status] || STAY_STATUS_META.CONFIRMED).ar : (STAY_STATUS_META[p.status] || STAY_STATUS_META.CONFIRMED).en}</span>
                       <ChannelBadge channel={p.channel} ar={ar} />
                     </li>
                   ))}
@@ -960,6 +972,10 @@ function RoomPageView(props: {
                   {props.upcoming.slice(0, 6).map((u) => (
                     <li key={u.bookingId + u.in} className="text-xs flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-900">
                       <span className="font-bold">{u.guest}</span><span className="text-slate-500">{u.in} ← {u.out}</span><span className="text-slate-500">{u.bookingNumber}</span>
+                      <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${(STAY_STATUS_META[u.status] || STAY_STATUS_META.CONFIRMED).cls}`}>{ar ? (STAY_STATUS_META[u.status] || STAY_STATUS_META.CONFIRMED).ar : (STAY_STATUS_META[u.status] || STAY_STATUS_META.CONFIRMED).en}</span>
+                      {u.status === 'TENTATIVE' && u.tentativeDeadlineAt && (
+                        <span className="font-bold text-amber-700 dark:text-amber-300">{ar ? `ينتهي التأكيد: ${tentativeDeadlineLabel(u.tentativeDeadlineAt)}` : `Confirm by: ${tentativeDeadlineLabel(u.tentativeDeadlineAt)}`}</span>
+                      )}
                       <ChannelBadge channel={u.channel} ar={ar} />
                       {u.balance > 0 && <span className="font-bold text-rose-600">{ar ? 'متبقي' : 'Due'} {fmtMoney(u.balance, u.currency)}</span>}
                     </li>
