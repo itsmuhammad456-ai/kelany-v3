@@ -536,7 +536,7 @@ channelRouter.get('/channels/summary', requireAuth, requirePermission('reservati
             COALESCE(SUM(CASE WHEN c.code = 'AIRBNB' THEN s.channel_net_receivable - COALESCE((SELECT SUM(l.received) FROM channel_settlement_lines l WHERE l.stay_id = s.id), 0) ELSE 0 END), 0) AS airbnb
      FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN channels c ON c.id = b.channel_id
      WHERE s.property_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED' AND s.extension_of_stay_id IS NULL
-       AND s.status NOT IN ('CANCELLED','NO_SHOW') AND s.channel_net_receivable > 0`
+       AND s.status NOT IN ('CANCELLED','NO_SHOW','TENTATIVE') AND s.channel_net_receivable > 0`
   ).get(pid) as { total: number; booking_com: number; airbnb: number };
   const openVariance = (await db.prepare("SELECT COALESCE(SUM(variance),0) AS t FROM channel_settlements WHERE property_id = ? AND variance != 0").get(pid) as { t: number }).t;
   res.json({ openConflicts, failingFeeds, neverSynced, receivable, openVariance });

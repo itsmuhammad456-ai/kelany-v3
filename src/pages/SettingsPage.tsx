@@ -16,7 +16,7 @@ type EffectiveSettings = {
   property: HotelProperty & Record<string, unknown>;
   settings: Record<string, string>;
   taxPolicy: { taxEnabled: boolean; taxRate: number; serviceEnabled: boolean; serviceRate: number; cityTaxEnabled: boolean; cityTaxRate: number; posTaxEnabled: boolean };
-  bookingPolicy: { depositPercent: number; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
+  bookingPolicy: { depositPercent: number; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; extraBedPrice: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
   fxPolicy: { primary: string; fallback: string; staleHours: number; activeCurrencies: string[]; baseCurrency: string };
   paymentMethods: string[];
   approvalRules: Array<{ id: number; operation_type: string; min_amount: number; max_amount: number | null; required_levels: number; approver_role_code: string; second_approver_role_code: string | null; require_sod: number; is_active: number }>;
@@ -153,7 +153,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
-      booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
+      booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, extra_bed_price: data.bookingPolicy.extraBedPrice ?? 0, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
         // Pending-aging escalation (program item 17, GAP §17): master
         // switch + two tier thresholds (defaults on / 2 / 5 days).
         pending_aging_enabled: s.pending_aging_enabled !== '0',
@@ -222,6 +222,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         default_adults: Number(form.default_adults ?? 2), default_children: Number(form.default_children ?? 0)
       });
       settings.half_day_percent = String(Number(form.half_day_percent ?? 50));
+      settings.extra_bed_price = String(Math.max(0, Number(form.extra_bed_price ?? 0)));
       // Collection reminder window frequency (migration 034): how many
       // times the window appears, per day or per shift.
       settings.collection_reminder_frequency = String(form.collection_reminder_frequency || 'day2');
@@ -606,6 +607,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? 'رسوم عدم الحضور (ليلة)' : 'No-show fee (nights)', <input type="number" step="0.5" min={0} max={30} className={inputCls} value={Number(form.no_show_fee_nights ?? 1)} onChange={(e) => set('no_show_fee_nights', Number(e.target.value))} />)}
                 </div>
                 {field(ar ? 'نسبة نصف اليوم %' : 'Half-day %', <input type="number" step="0.5" min={0} max={100} className={inputCls} value={Number(form.half_day_percent ?? 50)} onChange={(e) => set('half_day_percent', Number(e.target.value))} />)}
+                {field(ar ? `سعر السرير الإضافي / ليلة (${data.fxPolicy.baseCurrency})` : `Extra bed price / night (${data.fxPolicy.baseCurrency})`, <input type="number" step="0.01" min={0} className={inputCls} value={Number(form.extra_bed_price ?? 0)} onChange={(e) => set('extra_bed_price', Number(e.target.value))} />)}
+                <p className="text-[11px] text-slate-500 -mt-2">{ar ? '0 تعني أن السرير الإضافي غير مفعّل ولا يظهر في الحجز. السعر يُثبَّت على الحجز وقت إنشائه، وتغييره هنا لا يغيّر الحجوزات القائمة.' : '0 means extra beds are off and hidden in booking. The price is snapshotted onto each booking at creation; changing it here never rewrites existing bookings.'}</p>
                 <div className="grid grid-cols-2 gap-3">
                   {field(ar ? 'دخول نصف اليوم' : 'Half-day check-in', <input type="time" className={inputCls} value={String(form.half_day_checkin_time ?? '08:00')} onChange={(e) => set('half_day_checkin_time', e.target.value)} />)}
                   {field(ar ? 'خروج نصف اليوم' : 'Half-day check-out', <input type="time" className={inputCls} value={String(form.half_day_checkout_time ?? '18:00')} onChange={(e) => set('half_day_checkout_time', e.target.value)} />)}

@@ -50,6 +50,7 @@ import { migration049 } from './049_guest_flags_reason.ts';
 import { migration050 } from './050_assistant_corrections.ts';
 import { migration051 } from './051_cron_runs.ts';
 import { migration052 } from './052_live_version.ts';
+import { migration053 } from './053_tentative_extra_bed.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -103,5 +104,6 @@ export const ALL_MIGRATIONS = [
   migration049,
   migration050,
   migration051,
-  migration052
+  migration052,
+  migration053
 ];

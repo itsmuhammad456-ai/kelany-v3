@@ -45,6 +45,9 @@ export type BookingPolicy = {
   cancelFeeNights: number;
   noShowFeeNights: number;
   halfDayPercent: number;
+  /** Extra-bed nightly price in the BASE currency (migration 053).
+   * 0 = feature off/hidden until management sets a price. */
+  extraBedPrice: number;
   halfDayCheckinTime: string;
   halfDayCheckoutTime: string;
   defaultAdults: number;
@@ -101,6 +104,7 @@ export async function getBookingPolicy(db: Db, propertyId: number): Promise<Book
     cancelFeeNights: num(p.cancel_fee_nights, 1),
     noShowFeeNights: num(p.no_show_fee_nights, 1),
     halfDayPercent: await getHalfDayPercent(db, propertyId),
+    extraBedPrice: await getExtraBedPrice(db, propertyId),
     halfDayCheckinTime: String(p.half_day_checkin_time || '08:00'),
     halfDayCheckoutTime: String(p.half_day_checkout_time || '18:00'),
     defaultAdults: num(p.default_adults, 2),
@@ -231,6 +235,18 @@ export async function getShiftDrawerFloat(db: Db, propertyId: number): Promise<n
   return Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
+/**
+ * Extra-bed nightly price (migration 053) — base currency, KV setting
+ * `extra_bed_price`. Default 0: the feature stays off/hidden until
+ * management sets a price in Settings → Booking. The price is
+ * snapshotted onto each stay at booking time, so changing it here
+ * never rewrites an existing booking.
+ */
+export async function getExtraBedPrice(db: Db, propertyId: number): Promise<number> {
+  const raw = Number(await getSetting(db, propertyId, 'extra_bed_price', '0'));
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
 /** Everything the Settings page needs, in one call. */
 export async function getEffectiveSettings(db: Db, propertyId: number) {
   const property = await getPropertyRow(db, propertyId);
@@ -250,6 +266,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
     property,
     settings: {
       half_day_percent: settings.half_day_percent ?? '50',
+      extra_bed_price: settings.extra_bed_price ?? '0',
       fx_stale_hours: settings.fx_stale_hours ?? '24',
       active_currencies: settings.active_currencies ?? '',
       payment_methods_enabled: settings.payment_methods_enabled ?? '',
@@ -348,7 +365,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
+const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
   // Pending-aging escalation (program item 17, GAP §17) — without
   // these, PUT /api/settings silently drops the keys and the Settings
   // page controls are no-ops.
@@ -445,6 +462,7 @@ export async function updateEffectiveSettings(
     kv[k] = String(v);
   }
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
+  if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(clamp(Number(kv.extra_bed_price), 0, 1000000000, 'extra_bed_price'));
   if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(clamp(Number(kv.fx_stale_hours), 1, 720, 'fx_stale_hours'));
   if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
   // Collection reminder frequency (migration 034): management sets how

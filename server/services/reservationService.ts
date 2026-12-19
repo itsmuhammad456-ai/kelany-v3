@@ -6,7 +6,7 @@ import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJour
 import { getDb, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
-import { getBookingPolicy, getTaxPolicy } from './settingsService.ts';
+import { getBookingPolicy, getExtraBedPrice, getTaxPolicy } from './settingsService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
@@ -37,6 +37,104 @@ export function validateDateRange(checkInDate: string, checkOutDate: string): nu
 }
 
 export type HalfDayMode = 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH';
+
+/**
+ * Tentative booking («قيد الانتظار», migration 053 / batch A item 9).
+ * Semantics, implemented exactly:
+ * - A TENTATIVE stay HOLDS its room: availability/conflict queries
+ *   filter NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT'), so it blocks
+ *   exactly like CONFIRMED — a held room never double-books (the
+ *   assistant availability and the iCal channel export include it too).
+ * - It is NOT confirmed revenue/occupancy: reports, dashboard
+ *   arrivals/receivables, front-desk receivables, channel receivable
+ *   and collection reminders select CONFIRMED/CHECKED_IN explicitly,
+ *   so tentative money never enters them as confirmed debt/revenue.
+ *   Its own folio still shows the full total (the price if confirmed).
+ * - Check-in from TENTATIVE is refused (clear Arabic error) until the
+ *   booking is explicitly confirmed via convertBookingStatus — never
+ *   auto-confirmed at the door.
+ * - Cancel / no-show work exactly like CONFIRMED (same fee policy).
+ * - Booking status derives from stays (syncBookingStatus): all
+ *   tentative (or tentative+cancelled) => TENTATIVE; a mix with a
+ *   CONFIRMED stay => CONFIRMED (part of the booking is confirmed;
+ *   the tentative stays still show their own status).
+ */
+export type BookingStatusInput = 'CONFIRMED' | 'TENTATIVE';
+
+export function normalizeBookingStatusInput(raw?: string | null): BookingStatusInput {
+  if (raw === undefined || raw === null || raw === '' || raw === 'CONFIRMED') return 'CONFIRMED';
+  if (raw === 'TENTATIVE') return 'TENTATIVE';
+  throw new ReservationError(
+    'INVALID_BOOKING_STATUS',
+    'حالة الحجز يجب أن تكون CONFIRMED (مؤكد) أو TENTATIVE (قيد الانتظار)',
+    400
+  );
+}
+
+/**
+ * Extra beds (migration 053 / batch A item 7): count per stay, priced
+ * per night from the `extra_bed_price` setting (base currency,
+ * default 0 = feature off). The nightly price is SNAPSHOTTED onto the
+ * stay in the booking currency; the amount (beds × price × nights) is
+ * its own breakdown line, stored apart from total_room_amount exactly
+ * like half_day_amount, with no tax/service on it (half-day
+ * treatment). There is deliberately NO manual per-booking price
+ * override in this batch — the settings price is the only price, so
+ * no rate-override approval path can be bypassed; adding beds at the
+ * settings price needs no approval. Each extra bed adds +1 to the
+ * room's effective capacity for fit warnings.
+ */
+export function normalizeExtraBeds(raw?: number | null): number {
+  if (raw === undefined || raw === null) return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 10 || Math.floor(n) !== n) {
+    throw new ReservationError('INVALID_EXTRA_BEDS', 'عدد الأسرّة الإضافية يجب أن يكون عددًا صحيحًا بين 0 و 10', 400);
+  }
+  return n;
+}
+
+export async function resolveExtraBed(
+  db: Db,
+  propertyId: number,
+  opts: {
+    beds: number;
+    nights: number;
+    /** Base→booking FX rate (1 = booking in base currency). */
+    fxRate?: number;
+    /** Stored snapshot price (booking currency) of an existing stay. */
+    snapshotPrice?: number;
+    /** Keep the snapshot (count unchanged on edit) instead of re-reading settings. */
+    keepSnapshot?: boolean;
+  }
+): Promise<{ price: number; amount: number }> {
+  const beds = normalizeExtraBeds(opts.beds);
+  if (beds === 0) return { price: 0, amount: 0 };
+  let price: number;
+  if (opts.keepSnapshot && Number(opts.snapshotPrice || 0) > 0) {
+    price = roundMoney(Number(opts.snapshotPrice));
+  } else {
+    const settingsPrice = await getExtraBedPrice(db, propertyId);
+    if (settingsPrice <= 0) {
+      if (Number(opts.snapshotPrice || 0) > 0) {
+        price = roundMoney(Number(opts.snapshotPrice));
+      } else {
+        throw new ReservationError(
+          'EXTRA_BED_DISABLED',
+          'السرير الإضافي غير مفعّل — حدّد سعر الليلة من الإعدادات ← الحجز أولًا (السعر الحالي 0)',
+          400
+        );
+      }
+    } else {
+      price = roundMoney(settingsPrice * (opts.fxRate ?? 1));
+    }
+  }
+  return { price, amount: roundMoney(beds * price * opts.nights) };
+}
+
+/** Room capacity for fit warnings: base capacity + 1 per extra bed. */
+export function effectiveCapacity(maxAdults: number, maxChildren: number, extraBeds: number): number {
+  return Math.max(0, Number(maxAdults || 0)) + Math.max(0, Number(maxChildren || 0)) + normalizeExtraBeds(extraBeds);
+}
 
 /**
  * Payment schedule (migration 034 — daily collection reminders).
@@ -645,6 +743,9 @@ export interface StayInput {
   ratePlanId?: number | null;
   adults?: number;
   children?: number;
+  /** Extra beds for this stay (migration 053): priced per night from
+   * the extra_bed_price setting; 0/absent = none. */
+  extraBeds?: number;
   nightlyRateOverride?: number;
   /** Explicit half-day amounts (reference edit model): total for the
    * stay, or per-slot (before/after checkout) amounts — per-slot wins
@@ -741,6 +842,8 @@ export async function createBooking(
     externalReservationCode?: string;
     /** Daily collection reminders (migration 034). */
     paymentSchedule?: PaymentSchedule;
+    /** CONFIRMED (default) or TENTATIVE «قيد الانتظار» (migration 053). */
+    status?: BookingStatusInput | string;
     reminderIntervalDays?: number;
     payLater?: boolean;
     payLaterNote?: string;
@@ -751,6 +854,7 @@ export async function createBooking(
   if (!params.stays || params.stays.length === 0) {
     throw new ReservationError('STAYS_REQUIRED', 'At least one room stay is required');
   }
+  const bookingStatus = normalizeBookingStatusInput(params.status);
 
   // Deposit must be a non-negative amount. The upper bound (<= total) is
   // checked after pricing, once the total planned room amount is known.
@@ -861,7 +965,7 @@ export async function createBooking(
         currency, discount_type, discount_value, deposit_expected, tax_exempt, notes, half_day_mode, created_by,
         suite_id, suite_mode, channel_id, collection_mode, external_reservation_code,
         payment_schedule, reminder_interval_days, pay_later, pay_later_note
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -871,6 +975,7 @@ export async function createBooking(
       params.bookingSourceId ?? bookingChannel?.booking_source_id ?? null,
       params.corporateAccountId ?? null,
       params.ratePlanId ?? null,
+      bookingStatus,
       params.currency || 'EGP',
       params.discountType || 'NONE',
       roundMoney(params.discountValue || 0),
@@ -991,6 +1096,15 @@ export async function createBooking(
           halfDayAfterAmount: st.halfDayAfterAmount
         });
 
+    // Extra beds (migration 053): settings price × beds × nights, its
+    // own line like the half-day. Price 0 in settings = feature off —
+    // resolveExtraBed refuses beds then, with a clear Arabic error.
+    const extraBed = await resolveExtraBed(db, params.propertyId, {
+      beds: normalizeExtraBeds(st.extraBeds),
+      nights: pricing.nights,
+      fxRate: params.fxRate ?? 1
+    });
+
     const stayNumber = `${bookingNumber.replace('BK', 'ST')}-${idx + 1}`;
     // Per-stay channel money snapshot (design §7.2): gross = channel nights
     // × channel nightly rate (ex-tax room rate); commission at the channel's
@@ -1005,7 +1119,7 @@ export async function createBooking(
         : null;
     const isChannelStay = Boolean(stayChannelId) && stayCollectionMode === 'CHANNEL_COLLECTED' && !extensionOfStayId;
     const channelMoney = isChannelStay && bookingChannel
-      ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, bookingChannel.commission_rate)
+      ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount + extraBed.amount, bookingChannel.commission_rate)
       : { gross: 0, commission: 0, net: 0 };
     // Frozen standard rate (migration 042 / design §7.2): the rate the
     // stay WOULD have had without any explicit override — channel rate
@@ -1031,10 +1145,10 @@ export async function createBooking(
           property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
           check_in_date, check_out_date, adults, children, nightly_rate, base_nightly_rate, subtotal_room,
           tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
-          half_day_amount, status, notes, suite_id,
+          half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, suite_id,
           collection_mode, extension_of_stay_id, channel_gross, channel_commission,
           channel_commission_rate, channel_net_receivable
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         params.propertyId,
@@ -1058,6 +1172,10 @@ export async function createBooking(
         hdBefore ? true : false,
         hdAfter ? true : false,
         stayHalfDayAmount,
+        normalizeExtraBeds(st.extraBeds),
+        extraBed.price,
+        extraBed.amount,
+        bookingStatus,
         st.notes || '',
         suite ? suite.id : null,
         stayCollectionMode,
@@ -1122,6 +1240,10 @@ export async function createBooking(
       halfDayBefore: hdBefore,
       halfDayAfter: hdAfter,
       halfDayAmount: stayHalfDayAmount,
+      extraBeds: normalizeExtraBeds(st.extraBeds),
+      extraBedPrice: extraBed.price,
+      extraBedAmount: extraBed.amount,
+      status: bookingStatus,
       suiteId: suite ? suite.id : null,
       suiteMode,
       ...pricing
@@ -1167,7 +1289,8 @@ export async function createBooking(
       (sum, s) =>
         sum +
         Number((s as { totalRoomAmount?: number }).totalRoomAmount || 0) +
-        Number((s as { halfDayAmount?: number }).halfDayAmount || 0),
+        Number((s as { halfDayAmount?: number }).halfDayAmount || 0) +
+        Number((s as { extraBedAmount?: number }).extraBedAmount || 0),
       0
     )
   );
@@ -1196,8 +1319,11 @@ export async function createBooking(
     entityType: 'BOOKING',
     entityId: bookingId,
     entityLabel: bookingNumber,
-    messageAr: `تم إنشاء الحجز ${bookingNumber} بعدد ${createdStays.length} غرفة`,
-    after: { bookingNumber, staysCount: createdStays.length }
+    messageAr:
+      bookingStatus === 'TENTATIVE'
+        ? `تم إنشاء الحجز ${bookingNumber} قيد الانتظار بعدد ${createdStays.length} غرفة — الغرف محجوزة ولا يُحتسب إيرادًا مؤكدًا حتى التأكيد`
+        : `تم إنشاء الحجز ${bookingNumber} بعدد ${createdStays.length} غرفة`,
+    after: { bookingNumber, staysCount: createdStays.length, status: bookingStatus }
   });
 
   // §9 row 2 — direct System Admin rate changes at creation, one row
@@ -1233,9 +1359,12 @@ export async function createBooking(
     propertyId: params.propertyId,
     type: 'NEW_BOOKING',
     audience: { roleCodes: ['FRONT_DESK_MANAGER', 'RECEPTIONIST'] },
-    titleAr: `حجز جديد ${bookingNumber}`,
-    titleEn: `New Reservation ${bookingNumber}`,
-    bodyAr: `تم إنشاء حجز بعدد ${createdStays.length} غرفة`,
+    titleAr: bookingStatus === 'TENTATIVE' ? `حجز قيد الانتظار ${bookingNumber}` : `حجز جديد ${bookingNumber}`,
+    titleEn: bookingStatus === 'TENTATIVE' ? `Tentative Reservation ${bookingNumber}` : `New Reservation ${bookingNumber}`,
+    bodyAr:
+      bookingStatus === 'TENTATIVE'
+        ? `تم إنشاء حجز قيد الانتظار بعدد ${createdStays.length} غرفة — يحتاج تأكيدًا قبل تسجيل الدخول`
+        : `تم إنشاء حجز بعدد ${createdStays.length} غرفة`,
     bodyEn: `Created reservation with ${createdStays.length} stay(s)`,
     linkRoute: '/reservations',
     entityType: 'BOOKING',
@@ -1249,7 +1378,9 @@ export async function createBooking(
   // that money is still owed — the desk collects it, the reminder keeps
   // tracking it, but the door is open. At creation nothing is paid yet,
   // so remaining == expected.
-  if (depositExpected > 0) {
+  // A tentative booking's deposit is not confirmed debt yet — no
+  // deposit-unpaid nag until it is confirmed.
+  if (depositExpected > 0 && bookingStatus === 'CONFIRMED') {
     const earliestCheckIn = params.stays.map((s) => s.checkInDate).sort()[0];
     const todayStr = formatDateISO();
     if (earliestCheckIn <= addDaysISO(todayStr, 1)) {
@@ -1272,7 +1403,7 @@ export async function createBooking(
   }
 
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId, bookingNumber });
-  return { bookingId, bookingNumber, stays: createdStays };
+  return { bookingId, bookingNumber, status: bookingStatus, stays: createdStays };
 }
 
 export type StayUpdateInput = {
@@ -1299,6 +1430,8 @@ export type StayUpdateInput = {
   halfDayAmount?: number;
   halfDayBeforeAmount?: number;
   halfDayAfterAmount?: number;
+  /** Extra beds (migration 053). Absent = keep the stored count. */
+  extraBeds?: number;
   reason?: string;
   user: AuthUser;
   /** Base→booking FX rate resolved by the route (1 = booking in base currency). */
@@ -1327,6 +1460,9 @@ type StayRow = {
   half_day_before: number;
   half_day_after: number;
   half_day_amount: number;
+  extra_beds?: number;
+  extra_bed_price?: number;
+  extra_bed_amount?: number;
   status: string;
   tax_exempt: number;
   /** Booking channel id (joined as booking_channel_id in updateStayCore). */
@@ -1854,6 +1990,20 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
   }
 
+  // Extra beds (migration 053): count absent = keep stored; price is
+  // the stay's snapshot while the count is unchanged (a settings
+  // change never rewrites an existing booking), re-read from settings
+  // when beds are added/changed or the currency changed.
+  const oldExtraBeds = normalizeExtraBeds(stay.extra_beds ?? 0);
+  const targetExtraBeds = params.extraBeds !== undefined ? normalizeExtraBeds(params.extraBeds) : oldExtraBeds;
+  const extraBed = await resolveExtraBed(db, params.propertyId, {
+    beds: targetExtraBeds,
+    nights: pricing.nights,
+    fxRate: params.fxRate ?? 1,
+    snapshotPrice: Number(stay.extra_bed_price || 0),
+    keepSnapshot: !params.forceReprice && targetExtraBeds === oldExtraBeds
+  });
+
   // Frozen base rate (migration 042 / design §7.2): the base moves ONLY
   // when the stay is re-priced from a catalogue price — new room, new
   // rate plan, or currency change (forceReprice). A mere override
@@ -1951,6 +2101,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
          subtotal_room = ?, tax_amount = ?,
          service_charge_amount = ?, city_tax_amount = ?, total_room_amount = ?,
          half_day_before = ?, half_day_after = ?, half_day_amount = ?,
+         extra_beds = ?, extra_bed_price = ?, extra_bed_amount = ?,
          updated_at = ?
      WHERE id = ?`
   ).run(
@@ -1971,6 +2122,9 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     targetHdBefore ? true : false,
     targetHdAfter ? true : false,
     newHalfDayAmount,
+    targetExtraBeds,
+    extraBed.price,
+    extraBed.amount,
     nowSql(),
     stay.id
   );
@@ -1986,7 +2140,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate) > 0
         ? Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate)
         : ((await getChannelById(db, params.propertyId, stay.booking_channel_id!))?.commission_rate ?? 0);
-    const money = computeChannelMoney(roundMoney(pricing.subtotalRoom + newHalfDayAmount), chRate);
+    const money = computeChannelMoney(roundMoney(pricing.subtotalRoom + newHalfDayAmount + extraBed.amount), chRate);
     await db.prepare(
       `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
     ).run(money.gross, money.commission, chRate, money.net, stay.id);
@@ -2105,6 +2259,52 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     );
   }
 
+  // Same for the extra-bed line (migration 053): once the room charge
+  // is posted (checked in), an extra-bed change must move the folio +
+  // GL by the difference — including ADDING beds after check-in when
+  // no extra-bed charge exists yet (gate is the posted ROOM charge,
+  // not a posted extra-bed charge). Before check-in nothing is posted
+  // and the planned amount in the summary carries it. No tax, room
+  // revenue line — half-day treatment.
+  const existingExtraBed = await db
+    .prepare(
+      `SELECT COALESCE(SUM(total_amount), 0) AS posted FROM folio_charges
+       WHERE stay_id = ? AND status = 'POSTED'
+       AND ((charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
+         OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل سرير إضافي%'))`
+    )
+    .get(stay.id) as { posted: number };
+  const ebDiff = roundMoney(extraBed.amount - existingExtraBed.posted);
+  if (existingRoomCharge.posted > 0 && Math.abs(ebDiff) > 0.01) {
+    const ebDesc = `تعديل سرير إضافي إقامة ${stay.stay_number}`;
+    const ebJeId = await postStayAdjustmentJournal(db, {
+      propertyId: params.propertyId,
+      stay,
+      user: params.user,
+      reference: stay.stay_number,
+      description: ebDesc,
+      totalDiff: ebDiff,
+      components: [{ role: 'REV_ROOM', amount: ebDiff }]
+    });
+    await db.prepare(
+      `INSERT INTO folio_charges (
+        property_id, booking_id, stay_id, charge_type, source_module, source_id,
+        description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+      ) VALUES (?, ?, ?, 'ADJUSTMENT', 'RESERVATIONS', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      params.propertyId,
+      stay.booking_id,
+      stay.id,
+      String(stay.id),
+      ebDesc,
+      ebDiff,
+      ebDiff,
+      formatDateISO(),
+      ebJeId,
+      params.user.id
+    );
+  }
+
   return {
     oldStay: stay,
     newRoom,
@@ -2117,6 +2317,9 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     targetHdBefore,
     targetHdAfter,
     newHalfDayAmount,
+    targetExtraBeds,
+    extraBedPrice: extraBed.price,
+    extraBedAmount: extraBed.amount,
     pricing
   };
 }
@@ -2377,6 +2580,9 @@ type CheckInStayRow = {
   half_day_before: number;
   half_day_after: number;
   half_day_amount: number;
+  extra_beds?: number;
+  extra_bed_price?: number;
+  extra_bed_amount?: number;
   status: string;
   suite_id: number | null;
   suite_mode: string;
@@ -2423,7 +2629,12 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
   // charge ('نصف يوم…') and its value joins the room revenue line, so
   // the journal stays balanced. No tax/service charge applies to it.
   const hdAmount = roundMoney(stay.half_day_amount || 0);
-  const roomChargeTotal = roundMoney(stay.total_room_amount + hdAmount);
+  // Extra beds (migration 053) post exactly like the half-day: an
+  // EXTRA folio charge ('سرير إضافي…'), value joins the room revenue
+  // line, no tax/service. Without this the amount would vanish from
+  // the guest balance when the stay leaves CONFIRMED at check-in.
+  const ebAmount = roundMoney(stay.extra_bed_amount || 0);
+  const roomChargeTotal = roundMoney(stay.total_room_amount + hdAmount + ebAmount);
   if (!alreadyPosted) {
     const nights = diffDaysISO(stay.check_in_date, stay.check_out_date);
     const hdCount = (stay.half_day_before ? 1 : 0) + (stay.half_day_after ? 1 : 0);
@@ -2431,7 +2642,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
     // ex-tax room rate; commission at the snapshotted settings rate.
     let channelMoney: { gross: number; commission: number; net: number } | null = null;
     if (isChannelStay && channelRow) {
-      const gross = stay.channel_gross > 0 ? stay.channel_gross : roundMoney(stay.subtotal_room + hdAmount);
+      const gross = stay.channel_gross > 0 ? stay.channel_gross : roundMoney(stay.subtotal_room + hdAmount + ebAmount);
       const rate = stay.channel_commission_rate > 0 ? stay.channel_commission_rate : channelRow.commission_rate;
       channelMoney = computeChannelMoney(gross, rate);
       await db.prepare(
@@ -2444,7 +2655,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
     const lines: JournalLineInput[] = [
       {
         accountId: await getAccountIdByRole(db, propertyId, receivableRole),
-        debit: roundMoney(stay.total_room_amount + hdAmount),
+        debit: roundMoney(stay.total_room_amount + hdAmount + ebAmount),
         credit: 0,
         description: isChannelCollected
           ? `إقامة ${stay.stay_number} - غرفة ${stay.room_number} (مستحق من ${channelRow?.name_ar || 'القناة'})`
@@ -2455,7 +2666,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
       {
         accountId: await getAccountIdByRole(db, propertyId, 'REV_ROOM'),
         debit: 0,
-        credit: roundMoney(stay.subtotal_room + hdAmount),
+        credit: roundMoney(stay.subtotal_room + hdAmount + ebAmount),
         description: `إيراد غرفة ${stay.room_number}`,
         costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS')
       }
@@ -2589,6 +2800,29 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
         user.id
       );
     }
+
+    if (ebAmount > 0) {
+      const beds = normalizeExtraBeds(stay.extra_beds ?? 0);
+      await db.prepare(
+        `INSERT INTO folio_charges (
+          property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+          description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+        ) VALUES (?, ?, ?, ?, 'EXTRA', 'FRONT_DESK', ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      ).run(
+        propertyId,
+        stay.booking_id,
+        stay.id,
+        stay.primary_guest_id,
+        String(stay.id),
+        `سرير إضافي — غرفة ${stay.room_number} (${beds} سرير × ${nights} ليلة) (${stay.stay_number})`,
+        beds * nights,
+        roundMoney(stay.extra_bed_price || 0),
+        ebAmount,
+        formatDateISO(),
+        je.id,
+        user.id
+      );
+    }
     }
   }
 
@@ -2624,6 +2858,13 @@ export async function checkInStay(db: Db, propertyId: number, stayId: number, us
     .get(stayId, propertyId) as CheckInStayRow | undefined;
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (stay.status === 'TENTATIVE') {
+    throw new ReservationError(
+      'BOOKING_TENTATIVE',
+      'هذا الحجز قيد الانتظار — أكّد الحجز أولًا ثم سجّل الدخول',
+      409
+    );
+  }
   if (stay.status !== 'CONFIRMED') {
     throw new ReservationError('INVALID_CHECKIN', `Cannot check in stay with status ${stay.status}`, 409);
   }
@@ -2689,7 +2930,7 @@ export async function checkInStay(db: Db, propertyId: number, stayId: number, us
              FROM stays s
              JOIN rooms r ON r.id = s.room_id
              JOIN bookings b ON b.id = s.booking_id
-             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status IN ('CONFIRMED','TENTATIVE')`
           )
           .all(stay.booking_id, stay.suite_id, stay.id) as CheckInStayRow[])
       : [];
@@ -3143,7 +3384,7 @@ export async function cancelStay(
           .prepare(
             `SELECT s.id, s.stay_number, s.room_id, s.nightly_rate, r.room_number
              FROM stays s JOIN rooms r ON r.id = s.room_id
-             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+             WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status IN ('CONFIRMED','TENTATIVE')`
           )
           .all(stay.booking_id, stay.suite_id, stay.id) as Array<{
           id: number;
@@ -3360,7 +3601,8 @@ export async function markStayNoShow(
   if (stay.status === 'NO_SHOW') {
     throw new ReservationError('ALREADY_NO_SHOW', 'Stay is already marked as no-show', 409);
   }
-  if (stay.status !== 'CONFIRMED') {
+  // TENTATIVE no-shows exactly like CONFIRMED (same fee policy).
+  if (stay.status !== 'CONFIRMED' && stay.status !== 'TENTATIVE') {
     throw new ReservationError('CANNOT_NO_SHOW', `Cannot mark stay in ${stay.status} status as no-show`, 409);
   }
 
@@ -3512,8 +3754,133 @@ export async function syncBookingStatus(db: Db, bookingId: number): Promise<void
   else if (statuses.every((s) => s === 'CHECKED_IN')) nextStatus = 'CHECKED_IN';
   else if (statuses.some((s) => s === 'CHECKED_OUT') && statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_OUT';
   else if (statuses.some((s) => s === 'CHECKED_IN')) nextStatus = 'PARTIAL_IN';
+  // All tentative (or tentative + cancelled): the booking itself is
+  // قيد الانتظار. A mix with CONFIRMED falls through to CONFIRMED —
+  // part of the booking is confirmed (see BookingStatusInput note).
+  else if (
+    statuses.some((s) => s === 'TENTATIVE') &&
+    statuses.every((s) => s === 'TENTATIVE' || s === 'CANCELLED')
+  )
+    nextStatus = 'TENTATIVE';
 
   await db.prepare("UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?").run(nextStatus, nowSql(), bookingId);
+}
+
+/**
+ * One-tap convert between TENTATIVE («قيد الانتظار») and CONFIRMED for
+ * a whole booking (migration 053). Permission is enforced by the
+ * route (reservations.edit — same as booking edit); every conversion
+ * is audited in Arabic + stay_history, never silent.
+ *
+ * - TENTATIVE -> CONFIRMED: every tentative stay confirms. Refused
+ *   when nothing is tentative (already confirmed / closed).
+ * - CONFIRMED -> TENTATIVE: only while nothing has happened yet —
+ *   every live stay still CONFIRMED, no payment recorded (approved or
+ *   pending: money handed over means it is a real booking), and no
+ *   posted folio charge. Anything else is refused with a clear
+ *   Arabic reason instead of quietly un-confirming a live booking.
+ */
+export async function convertBookingStatus(
+  db: Db,
+  params: { propertyId: number; bookingId: number; status: BookingStatusInput | string; user: AuthUser }
+) {
+  const target = normalizeBookingStatusInput(params.status);
+  const booking = await db
+    .prepare('SELECT id, booking_number, status FROM bookings WHERE id = ? AND property_id = ?')
+    .get(params.bookingId, params.propertyId) as
+    | { id: number; booking_number: string; status: string }
+    | undefined;
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
+  const stays = await db
+    .prepare('SELECT id, stay_number, status FROM stays WHERE booking_id = ? ORDER BY id ASC')
+    .all(params.bookingId) as Array<{ id: number; stay_number: string; status: string }>;
+  if (stays.length === 0) throw new ReservationError('STAYS_REQUIRED', 'الحجز بلا إقامات', 409);
+
+  let changed: Array<{ id: number; stay_number: string }> = [];
+  if (target === 'CONFIRMED') {
+    changed = stays.filter((st) => st.status === 'TENTATIVE');
+    if (changed.length === 0) {
+      throw new ReservationError(
+        'NOT_TENTATIVE',
+        'هذا الحجز ليس قيد الانتظار — لا توجد إقامة بانتظار التأكيد',
+        409
+      );
+    }
+    for (const st of changed) {
+      await db.prepare("UPDATE stays SET status = 'CONFIRMED', updated_at = ? WHERE id = ?").run(nowSql(), st.id);
+    }
+  } else {
+    const live = stays.filter((st) => st.status !== 'CANCELLED');
+    if (live.length === 0 || live.some((st) => st.status !== 'CONFIRMED')) {
+      throw new ReservationError(
+        'CANNOT_MAKE_TENTATIVE',
+        'لا يمكن إعادة الحجز إلى قيد الانتظار — توجد إقامة بدأت أو انتهت أو أُلغيت بالفعل',
+        409
+      );
+    }
+    const payments = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM payments
+         WHERE booking_id = ? AND status IN ('APPROVED','PENDING_APPROVAL') AND direction = 'INBOUND'`
+      )
+      .get(params.bookingId) as { cnt: number };
+    if (payments.cnt > 0) {
+      throw new ReservationError(
+        'CANNOT_MAKE_TENTATIVE',
+        'لا يمكن إعادة الحجز إلى قيد الانتظار — تم تسجيل دفعات عليه بالفعل',
+        409
+      );
+    }
+    const charges = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'")
+      .get(params.bookingId) as { cnt: number };
+    if (charges.cnt > 0) {
+      throw new ReservationError(
+        'CANNOT_MAKE_TENTATIVE',
+        'لا يمكن إعادة الحجز إلى قيد الانتظار — توجد رسوم مرحّلة على الفاتورة',
+        409
+      );
+    }
+    changed = live;
+    for (const st of changed) {
+      await db.prepare("UPDATE stays SET status = 'TENTATIVE', updated_at = ? WHERE id = ?").run(nowSql(), st.id);
+    }
+  }
+
+  await syncBookingStatus(db, params.bookingId);
+  const after = await db.prepare('SELECT status FROM bookings WHERE id = ?').get(params.bookingId) as { status: string };
+  for (const st of changed) {
+    await db.prepare(
+      `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(
+      params.propertyId,
+      params.bookingId,
+      st.id,
+      target === 'CONFIRMED' ? 'CONFIRMED' : 'TENTATIVE',
+      target === 'CONFIRMED'
+        ? `تم تأكيد الحجز ${booking.booking_number} (كان قيد الانتظار)`
+        : `أُعيد الحجز ${booking.booking_number} إلى قيد الانتظار`,
+      params.user.id
+    );
+  }
+  await writeArabicAuditLog(db, {
+    propertyId: params.propertyId,
+    userId: params.user.id,
+    username: params.user.username,
+    action: target === 'CONFIRMED' ? 'BOOKING_CONFIRMED' : 'BOOKING_TENTATIVE',
+    entityType: 'BOOKING',
+    entityId: params.bookingId,
+    entityLabel: booking.booking_number,
+    messageAr:
+      target === 'CONFIRMED'
+        ? `أكّد ${params.user.username} الحجز ${booking.booking_number} — كان قيد الانتظار وأصبح مؤكدًا (${changed.length} غرفة)`
+        : `أعاد ${params.user.username} الحجز ${booking.booking_number} إلى قيد الانتظار (${changed.length} غرفة) — لم تكن عليه دفعات ولا رسوم مرحّلة`,
+    before: { status: booking.status },
+    after: { status: after.status, staysChanged: changed.length }
+  });
+  broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status });
+  return { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status, staysChanged: changed.length };
 }
 
 // ===== GROUP OPERATIONS (Track 1 P1) =====
@@ -3566,6 +3933,13 @@ export function deriveGroupStatus(bookingStatuses: string[]): string {
   if (bookingStatuses.every((s) => s === 'CHECKED_OUT' || s === 'CANCELLED')) return 'CHECKED_OUT';
   if (bookingStatuses.some((s) => s === 'CHECKED_IN' || s === 'PARTIAL_IN')) return 'CHECKED_IN';
   if (bookingStatuses.some((s) => s === 'CHECKED_OUT')) return 'CHECKED_IN';
+  // The group enum has no TENTATIVE: a group whose bookings are all
+  // still قيد الانتظار (or cancelled) is merely ACTIVE, not CONFIRMED.
+  if (
+    bookingStatuses.some((s) => s === 'TENTATIVE') &&
+    bookingStatuses.every((s) => s === 'TENTATIVE' || s === 'CANCELLED')
+  )
+    return 'ACTIVE';
   return 'CONFIRMED';
 }
 
@@ -3895,6 +4269,8 @@ export function buildDailySchedule(args: {
     checkOutDate: string;
     totalRoomAmount: number;
     halfDayAmount: number;
+    /** Extra-bed total for the stay (migration 053); spread per night. */
+    extraBedAmount?: number;
     halfDayBefore: boolean;
     halfDayAfter: boolean;
     collectionMode: string;
@@ -3926,6 +4302,7 @@ export function buildDailySchedule(args: {
     const payer: 'GUEST' | 'CHANNEL' =
       s.collectionMode === 'CHANNEL_COLLECTED' && s.channelId && !s.extensionOfStayId ? 'CHANNEL' : 'GUEST';
     const roomAmounts = splitTotalAcrossNights(roundMoney(Number(s.totalRoomAmount || 0)), n);
+    const extraBedAmounts = splitTotalAcrossNights(roundMoney(Number(s.extraBedAmount || 0)), n);
     const hd = roundMoney(Number(s.halfDayAmount || 0));
     // Half-day folds into its adjacent night: before → first night,
     // after → last night (both slots on a 1-night stay land together).
@@ -3933,7 +4310,7 @@ export function buildDailySchedule(args: {
     const afterAmt = s.halfDayAfter ? roundMoney(hd - beforeAmt) : 0;
     const stayNights: Night[] = [];
     for (let i = 0; i < n; i++) {
-      const gross = roundMoney(roomAmounts[i] + (i === 0 ? beforeAmt : 0) + (i === n - 1 ? afterAmt : 0));
+      const gross = roundMoney(roomAmounts[i] + extraBedAmounts[i] + (i === 0 ? beforeAmt : 0) + (i === n - 1 ? afterAmt : 0));
       const date = addDaysISO(s.checkInDate, i);
       const dueDate = schedule === 'PER_DAY' ? date : schedule === 'FULL' ? s.checkInDate : s.checkOutDate;
       stayNights.push({
@@ -4062,7 +4439,7 @@ export async function getBookingDailySchedule(db: Db, propertyId: number, bookin
   if (!booking) return null;
   const stays = await db
     .prepare(
-      `SELECT s.id, s.check_in_date, s.check_out_date, s.total_room_amount, s.half_day_amount,
+      `SELECT s.id, s.check_in_date, s.check_out_date, s.total_room_amount, s.half_day_amount, s.extra_bed_amount,
               s.half_day_before, s.half_day_after, s.collection_mode, s.extension_of_stay_id,
               s.channel_commission_rate,
               b.channel_id, r.room_number
@@ -4078,6 +4455,7 @@ export async function getBookingDailySchedule(db: Db, propertyId: number, bookin
     check_out_date: string;
     total_room_amount: number;
     half_day_amount: number;
+    extra_bed_amount: number;
     half_day_before: number;
     half_day_after: number;
     collection_mode: string;
@@ -4106,6 +4484,7 @@ export async function getBookingDailySchedule(db: Db, propertyId: number, bookin
       checkOutDate: s.check_out_date,
       totalRoomAmount: Number(s.total_room_amount || 0),
       halfDayAmount: Number(s.half_day_amount || 0),
+      extraBedAmount: Number(s.extra_bed_amount || 0),
       halfDayBefore: Boolean(s.half_day_before),
       halfDayAfter: Boolean(s.half_day_after),
       collectionMode: s.collection_mode,
@@ -4157,10 +4536,14 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
                            THEN total_amount ELSE 0 END), 0) AS room_posted,
          COALESCE(SUM(CASE WHEN charge_type IN ('BUFFET','POS','LAUNDRY','TOUR','EXTRA')
                             AND NOT (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+                            AND NOT (charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
                            THEN total_amount ELSE 0 END), 0) AS services_posted,
          COALESCE(SUM(CASE WHEN (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
                             OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل نصف يوم%')
                            THEN total_amount ELSE 0 END), 0) AS half_day_posted,
+         COALESCE(SUM(CASE WHEN (charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
+                            OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل سرير إضافي%')
+                           THEN total_amount ELSE 0 END), 0) AS extra_bed_posted,
          COALESCE(SUM(CASE WHEN charge_type = 'CANCELLATION_FEE' THEN total_amount ELSE 0 END), 0) AS cancellation_fee
        FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'`
     )
@@ -4169,10 +4552,15 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
     room_posted: number;
     services_posted: number;
     half_day_posted: number;
+    extra_bed_posted: number;
     cancellation_fee: number;
   };
 
-  // Planned (not yet posted) room + half-day amounts of CONFIRMED stays.
+  // Planned (not yet posted) room + half-day + extra-bed amounts of
+  // CONFIRMED and TENTATIVE stays. A tentative booking's own folio
+  // shows its full total (the price once confirmed) — it is kept out
+  // of confirmed revenue/receivables/reminders at THOSE queries, not
+  // by zeroing its folio.
   // This is the fix for the zero-due bug: before check-in no ROOM charge
   // is posted, so the due balance must count the planned stay totals.
   // CHANNEL_COLLECTED stays are excluded: the guest owes 0 for the room
@@ -4181,10 +4569,11 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
   const stayPlannedRow = await db
     .prepare(
       `SELECT COALESCE(SUM(total_room_amount), 0) AS planned_rooms,
-              COALESCE(SUM(half_day_amount), 0) AS planned_half_day
-       FROM stays WHERE booking_id = ? AND status = 'CONFIRMED' AND collection_mode != 'CHANNEL_COLLECTED'`
+              COALESCE(SUM(half_day_amount), 0) AS planned_half_day,
+              COALESCE(SUM(extra_bed_amount), 0) AS planned_extra_bed
+       FROM stays WHERE booking_id = ? AND status IN ('CONFIRMED','TENTATIVE') AND collection_mode != 'CHANNEL_COLLECTED'`
     )
-    .get(bookingId) as { planned_rooms: number; planned_half_day: number };
+    .get(bookingId) as { planned_rooms: number; planned_half_day: number; planned_extra_bed: number };
 
   // Approved & settled (non-pending-gateway) inbound payments, expressed
   // in the BOOKING currency. payments.amount is the base-currency
@@ -4263,9 +4652,11 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
   const totalCharges = roundMoney(chargesRow.total_charges);
   const plannedRoom = roundMoney(stayPlannedRow.planned_rooms);
   const plannedHalfDay = roundMoney(stayPlannedRow.planned_half_day);
-  const plannedUnpostedRoomAmount = roundMoney(plannedRoom + plannedHalfDay);
+  const plannedExtraBed = roundMoney(stayPlannedRow.planned_extra_bed);
+  const plannedUnpostedRoomAmount = roundMoney(plannedRoom + plannedHalfDay + plannedExtraBed);
   const roomTotal = roundMoney(chargesRow.room_posted + plannedRoom);
   const halfDayTotal = roundMoney(chargesRow.half_day_posted + plannedHalfDay);
+  const extraBedTotal = roundMoney(chargesRow.extra_bed_posted + plannedExtraBed);
   const servicesTotal = roundMoney(chargesRow.services_posted);
 
   // Room breakdown before tax/service, from the stays themselves (they keep
@@ -4421,6 +4812,7 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
     cityTaxAmount,
     servicesTotal,
     halfDayTotal,
+    extraBedTotal,
     grossTotal,
     cancellationFeeTotal,
     discountAmount,
@@ -4513,6 +4905,7 @@ export async function getBookingServicesSummary(db: Db, bookingId: number) {
        WHERE booking_id = ? AND status = 'POSTED'
          AND charge_type IN ('BUFFET','POS','LAUNDRY','TOUR','EXTRA')
          AND NOT (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+         AND NOT (charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
        ORDER BY charge_date ASC, id ASC`
     )
     .all(bookingId) as Array<{
@@ -4684,7 +5077,8 @@ export async function updateBooking(
           // An explicit half-day amount is a price change.
           entry.halfDayAmount !== undefined ||
           entry.halfDayBeforeAmount !== undefined ||
-          entry.halfDayAfterAmount !== undefined
+          entry.halfDayAfterAmount !== undefined ||
+          (entry.extraBeds !== undefined && normalizeExtraBeds(entry.extraBeds) !== normalizeExtraBeds(old.extra_beds ?? 0))
         ) {
           needsReason = true;
         }
@@ -4695,7 +5089,7 @@ export async function updateBooking(
     }
     const listedIds = new Set(params.stays.filter((s) => s.id).map((s) => s.id as number));
     for (const old of existingStays) {
-      if (old.status === 'CONFIRMED' && !listedIds.has(old.id)) needsReason = true;
+      if ((old.status === 'CONFIRMED' || old.status === 'TENTATIVE') && !listedIds.has(old.id)) needsReason = true;
     }
   }
   if (needsReason && !params.reason?.trim()) {
@@ -5046,7 +5440,7 @@ export async function updateBooking(
         const taxChanged =
           params.taxExempt !== undefined &&
           (params.taxExempt ? true : false) !== Boolean(booking.tax_exempt) &&
-          (old.status === 'CONFIRMED' || old.status === 'CHECKED_IN');
+          (old.status === 'CONFIRMED' || old.status === 'TENTATIVE' || old.status === 'CHECKED_IN');
         const hasChange =
           (entry.roomId !== undefined && entry.roomId !== old.room_id) ||
           (entry.checkInDate !== undefined && entry.checkInDate !== old.check_in_date) ||
@@ -5063,6 +5457,7 @@ export async function updateBooking(
           entry.halfDayAmount !== undefined ||
           entry.halfDayBeforeAmount !== undefined ||
           entry.halfDayAfterAmount !== undefined ||
+          (entry.extraBeds !== undefined && normalizeExtraBeds(entry.extraBeds) !== normalizeExtraBeds(old.extra_beds ?? 0)) ||
           taxChanged ||
           // Currency change: every stay must be re-priced in the new
           // currency (see currencyChanged above).
@@ -5084,6 +5479,7 @@ export async function updateBooking(
           halfDayAmount: entry.halfDayAmount,
           halfDayBeforeAmount: entry.halfDayBeforeAmount,
           halfDayAfterAmount: entry.halfDayAfterAmount,
+          extraBeds: entry.extraBeds,
           reason: params.reason,
           user: params.user,
           fxRate: params.fxRate ?? 1,
@@ -5107,6 +5503,13 @@ export async function updateBooking(
           const mode: HalfDayMode =
             res.targetHdBefore && res.targetHdAfter ? 'BOTH' : res.targetHdBefore ? 'BEFORE' : res.targetHdAfter ? 'AFTER' : 'NONE';
           messages.push(`تم تغيير نصف اليوم إلى: ${halfDayModeLabel(mode)}`);
+        }
+        if (res.targetExtraBeds !== normalizeExtraBeds(old.extra_beds ?? 0)) {
+          messages.push(
+            res.targetExtraBeds > 0
+              ? `تم تعديل الأسرّة الإضافية إلى ${res.targetExtraBeds} سرير بقيمة ${res.extraBedAmount} ${currency}`
+              : 'تم إلغاء الأسرّة الإضافية'
+          );
         }
         if (res.targetAdults !== old.adults || res.targetChildren !== old.children) {
           messages.push(`تم تعديل عدد النزلاء إلى ${res.targetAdults} بالغ و ${res.targetChildren} طفل`);
@@ -5137,7 +5540,7 @@ export async function updateBooking(
           const siblings = await db
             .prepare(
               `SELECT s.*, r.room_number FROM stays s JOIN rooms r ON r.id = s.room_id
-               WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status = 'CONFIRMED'`
+               WHERE s.booking_id = ? AND s.suite_id = ? AND s.id != ? AND s.status IN ('CONFIRMED','TENTATIVE')`
             )
             .all(params.bookingId, booking.suite_id, entry.id) as Array<StayRow & { room_number: string }>;
           for (const sib of siblings) {
@@ -5204,6 +5607,11 @@ export async function updateBooking(
           halfDayBeforeAmount: entry.halfDayBeforeAmount,
           halfDayAfterAmount: entry.halfDayAfterAmount
         });
+        const newExtraBed = await resolveExtraBed(db, pid, {
+          beds: normalizeExtraBeds(entry.extraBeds),
+          nights: pricing.nights,
+          fxRate: params.fxRate ?? 1
+        });
         const stayNumber = `${booking.booking_number.replace('BK', 'ST')}-${existingStays.length + 1}`;
         // Extension nights (design §7.8): an added stay may be DIRECT
         // (channelId null, PROPERTY_COLLECTED, extension_of_stay_id set)
@@ -5215,7 +5623,7 @@ export async function updateBooking(
         const newStayIsChannel = Boolean(newStayChannelId) && newStayMode === 'CHANNEL_COLLECTED' && !entry.extensionOfStayId;
         const newStayChannel = newStayChannelId ? await getChannelById(db, pid, newStayChannelId) : undefined;
         const newStayMoney = newStayIsChannel && newStayChannel
-          ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount, newStayChannel.commission_rate)
+          ? computeChannelMoney(pricing.subtotalRoom + stayHalfDayAmount + newExtraBed.amount, newStayChannel.commission_rate)
           : { gross: 0, commission: 0, net: 0 };
         // Frozen standard rate (migration 042): same rule as createBooking
         // (channel rate for a channel stay, direct standard otherwise —
@@ -5236,9 +5644,9 @@ export async function updateBooking(
               property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan,
               check_in_date, check_out_date, adults, children, nightly_rate, base_nightly_rate, subtotal_room,
               tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
-              half_day_amount, status, notes, collection_mode, extension_of_stay_id,
+              half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, collection_mode, extension_of_stay_id,
               channel_gross, channel_commission, channel_commission_rate, channel_net_receivable
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -5262,6 +5670,12 @@ export async function updateBooking(
             hdBefore ? true : false,
             hdAfter ? true : false,
             stayHalfDayAmount,
+            normalizeExtraBeds(entry.extraBeds),
+            newExtraBed.price,
+            newExtraBed.amount,
+            // A stay added to a tentative booking is tentative too;
+            // syncBookingStatus at the end re-derives the booking.
+            (booking as { status?: string }).status === 'TENTATIVE' ? 'TENTATIVE' : 'CONFIRMED',
             entry.notes || '',
             newStayMode,
             entry.extensionOfStayId ? Number(entry.extensionOfStayId) : null,
@@ -5303,12 +5717,12 @@ export async function updateBooking(
       }
     }
 
-    // Stays present in the DB but absent from the list, still CONFIRMED:
-    // cancel them (never delete).
+    // Stays present in the DB but absent from the list, still CONFIRMED
+    // or TENTATIVE: cancel them (never delete).
     const listedIds = new Set(params.stays.filter((s) => s.id).map((s) => s.id as number));
     for (const old of existingStays) {
       if (addedStayIds.has(old.id)) continue;
-      if (old.status === 'CONFIRMED' && !listedIds.has(old.id)) {
+      if ((old.status === 'CONFIRMED' || old.status === 'TENTATIVE') && !listedIds.has(old.id)) {
         // A whole-suite booking cannot lose a single room: the suite is
         // one unit — cancel the whole booking instead.
         if (booking.suite_mode === 'WHOLE' && (old as unknown as { suite_id?: number | null }).suite_id) {
@@ -5336,7 +5750,7 @@ export async function updateBooking(
     const liveStays = await db
       .prepare(
         `SELECT id, room_id, check_in_date, check_out_date FROM stays
-         WHERE booking_id = ? AND suite_id = ? AND status = 'CONFIRMED' ORDER BY id ASC`
+         WHERE booking_id = ? AND suite_id = ? AND status IN ('CONFIRMED','TENTATIVE') ORDER BY id ASC`
       )
       .all(params.bookingId, booking.suite_id) as Array<{ id: number; room_id: number; check_in_date: string; check_out_date: string }>;
     if (liveStays.length > 0) {
@@ -5483,6 +5897,7 @@ export async function previewBookingEdit(
   let serviceTotal = 0;
   let cityTaxTotal = 0;
   let halfDayTotal = 0;
+  let extraBedTotal = 0;
   let nightsTotal = 0;
   const stayPreviews: Array<{
     stayId?: number;
@@ -5498,6 +5913,8 @@ export async function previewBookingEdit(
     approvalAmount: number;
     subtotal: number;
     halfDayAmount: number;
+    extraBeds: number;
+    extraBedAmount: number;
     total: number;
   }> = [];
   const previewHdBefores: boolean[] = [];
@@ -5615,6 +6032,16 @@ export async function previewBookingEdit(
     // even when the nightly rate itself does not move. A derived
     // half-day at a cut rate is NOT a separate cut — it is the rate
     // cut's own effect (hdAmount == default at the target nightly).
+    const previewExtraBed = await resolveExtraBed(db, pid, {
+      beds: normalizeExtraBeds(entry.extraBeds ?? old?.extra_beds ?? 0),
+      nights: pricing.nights,
+      fxRate: params.fxRate ?? 1,
+      snapshotPrice: Number(old?.extra_bed_price || 0),
+      keepSnapshot:
+        !currencyChanged &&
+        (entry.extraBeds === undefined ||
+          normalizeExtraBeds(entry.extraBeds) === normalizeExtraBeds(old?.extra_beds ?? 0))
+    });
     const defaultHdAmount = halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, pid), hdCount);
     const halfDayCut = old !== undefined && roundMoney(hdAmount) < roundMoney(defaultHdAmount) - 0.01;
     const requiresApproval =
@@ -5639,6 +6066,7 @@ export async function previewBookingEdit(
     serviceTotal = roundMoney(serviceTotal + pricing.serviceCharge);
     cityTaxTotal = roundMoney(cityTaxTotal + (pricing.cityTaxAmount ?? 0));
     halfDayTotal = roundMoney(halfDayTotal + hdAmount);
+    extraBedTotal = roundMoney(extraBedTotal + previewExtraBed.amount);
     nightsTotal += pricing.nights;
     stayPreviews.push({
       stayId: entry.id,
@@ -5651,7 +6079,9 @@ export async function previewBookingEdit(
       approvalAmount,
       subtotal: pricing.subtotalRoom,
       halfDayAmount: hdAmount,
-      total: roundMoney(pricing.totalRoomAmount + hdAmount)
+      extraBeds: normalizeExtraBeds(entry.extraBeds ?? old?.extra_beds ?? 0),
+      extraBedAmount: previewExtraBed.amount,
+      total: roundMoney(pricing.totalRoomAmount + hdAmount + previewExtraBed.amount)
     });
   }
 
@@ -5685,7 +6115,7 @@ export async function previewBookingEdit(
   // the financial summary) — but it IS part of the gross total.
   const cancellationFeeTotal = roundMoney(oldFinancials.cancellationFeeTotal || 0);
   const grossTotal = roundMoney(
-    roomsSubtotal + taxTotal + serviceTotal + cityTaxTotal + halfDayTotal + servicesTotal + cancellationFeeTotal
+    roomsSubtotal + taxTotal + serviceTotal + cityTaxTotal + halfDayTotal + extraBedTotal + servicesTotal + cancellationFeeTotal
   );
   const discountBase = roundMoney(Math.max(grossTotal - cancellationFeeTotal, 0));
   const discountAmount =
@@ -5734,8 +6164,9 @@ export async function previewBookingEdit(
         roomNumber: sp.roomNumber,
         checkInDate: entry.checkInDate ?? old?.check_in_date ?? '',
         checkOutDate: entry.checkOutDate ?? old?.check_out_date ?? '',
-        totalRoomAmount: roundMoney(sp.total - sp.halfDayAmount),
+        totalRoomAmount: roundMoney(sp.total - sp.halfDayAmount - sp.extraBedAmount),
         halfDayAmount: sp.halfDayAmount,
+        extraBedAmount: sp.extraBedAmount,
         halfDayBefore: previewHdBefores[i],
         halfDayAfter: previewHdAfters[i],
         collectionMode: entry.collectionMode ?? oldMode ?? previewBookingCollectionMode,
@@ -5776,6 +6207,7 @@ export async function previewBookingEdit(
       serviceChargeAmount: serviceTotal,
       cityTaxAmount: cityTaxTotal,
       halfDayTotal,
+      extraBedTotal,
       servicesTotal,
       grossTotal,
       cancellationFeeTotal,

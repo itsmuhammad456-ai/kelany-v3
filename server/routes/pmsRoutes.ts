@@ -27,8 +27,10 @@ import {
   markStayNoShow,
   checkOutStay,
   computeStandardNightlyRate,
+  convertBookingStatus,
   createBooking,
   deriveNightlyFromTotal,
+  effectiveCapacity,
   effectiveStayRange,
   getAvailableRooms,
   getBookingBuffetSummary,
@@ -551,6 +553,10 @@ async function enrichBookingPayload(
     const b = badge.stays[Number(st.id)];
     return {
       ...st,
+      // Fit-warning capacity (migration 053): base capacity from the
+      // room type + 1 per extra bed on this stay.
+      capacity: Number(st.max_adults || 0) + Number(st.max_children || 0),
+      effective_capacity: effectiveCapacity(Number(st.max_adults || 0), Number(st.max_children || 0), Number(st.extra_beds || 0)),
       channel_nightly_rate: b?.channelNightlyRate ?? null,
       direct_nightly_rate: b?.directNightlyRate ?? null,
       settlement_status: b?.settlementStatus ?? null,
@@ -780,7 +786,7 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), as
     }
     if (action === 'deactivate') {
       const active = await db
-        .prepare(`SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`)
+        .prepare(`SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')`)
         .get(id) as { c: number };
       if (active.c > 0) {
         failed.push({ roomId: id, roomNumber: rm.room_number, error: 'ROOM_IN_USE', message: 'لا يمكن إيقاف الغرفة — لديها حجوزات نشطة' });
@@ -1100,7 +1106,7 @@ pmsRouter.delete('/rooms/:id', requireAuth, requirePermission('rooms.manage'), a
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'الغرفة غير موجودة' }); return; }
   const active = await db
     .prepare(
-      `SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','CHECKED_IN')`
+      `SELECT COUNT(*) AS c FROM stays WHERE room_id = ? AND status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')`
     )
     .get(id) as { c: number };
   if (active.c > 0) {
@@ -2415,7 +2421,10 @@ pmsRouter.get('/reservations/availability', requireAuth, requirePermission('rese
       return { ...suite, children: avail.children, available: avail.available, blockedRooms: avail.blockedRooms };
     }
   ));
-  res.json({ rooms, suites });
+  // Extra-bed nightly price (migration 053, base currency; 0 = off)
+  // so the booking wizard can show/hide the option without a second call.
+  const extraBedPrice = Number(await getSetting(db, req.user!.propertyId, 'extra_bed_price', '0')) || 0;
+  res.json({ rooms, suites, extraBedPrice });
 });
 
 pmsRouter.get('/reservations/calendar', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
@@ -3040,6 +3049,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
       discountType: 'NONE',
       discountValue: 0,
       taxExempt: true,
+      status: b.status,
       notes: b.notes || '',
       fxRate,
       stays: effectiveQuickStays as unknown as Parameters<typeof createBooking>[1]['stays'],
@@ -3165,6 +3175,7 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
     const stays = await db
       .prepare(
         `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+                rt.max_adults, rt.max_children,
                 COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
                 su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
          FROM stays s
@@ -3207,6 +3218,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   const stays = await db
     .prepare(
       `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              rt.max_adults, rt.max_children,
               COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
               su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
        FROM stays s
@@ -3497,6 +3509,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         ratePlanId: s.ratePlanId ? Number(s.ratePlanId) : undefined,
         adults: s.adults !== undefined ? Number(s.adults) : undefined,
         children: s.children !== undefined ? Number(s.children) : undefined,
+        extraBeds: s.extraBeds !== undefined && s.extraBeds !== null ? Number(s.extraBeds) : undefined,
         nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
         // Reference edit model: nightly ↔ total (either may be sent;
         // the other is derived) + half-day as an independent line.
@@ -3865,7 +3878,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           const created = await db
             .prepare(
               `SELECT id FROM stays WHERE booking_id = ? AND room_id = ? AND check_in_date = ? AND check_out_date = ?
-               AND status = 'CONFIRMED' ORDER BY id DESC LIMIT 1`
+               AND status IN ('CONFIRMED','TENTATIVE') ORDER BY id DESC LIMIT 1`
             )
             .get(bookingId, cut.roomId, cut.checkInDate, cut.checkOutDate) as { id: number } | undefined;
           if (!created || preExistingStayIds.has(created.id)) {
@@ -3989,7 +4002,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
           const created = await db
             .prepare(
               `SELECT id, nightly_rate, total_room_amount, half_day_amount FROM stays
-               WHERE booking_id = ? AND room_id = ? AND check_in_date = ? AND check_out_date = ? AND status = 'CONFIRMED'
+               WHERE booking_id = ? AND room_id = ? AND check_in_date = ? AND check_out_date = ? AND status IN ('CONFIRMED','TENTATIVE')
                ORDER BY id DESC LIMIT 1`
             )
             .get(bookingId, ch.roomId, ch.checkInDate, ch.checkOutDate) as
@@ -4095,7 +4108,8 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       extensionOfStayId: s.extensionOfStayId ? Number(s.extensionOfStayId) : undefined,
       extensionOfStayIndex: s.extensionOfStayIndex !== undefined && s.extensionOfStayIndex !== null ? Number(s.extensionOfStayIndex) : undefined,
       halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
-      halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
+      halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined,
+      extraBeds: s.extraBeds !== undefined && s.extraBeds !== null ? Number(s.extraBeds) : undefined
     }));
     // Create-time rate gate (addendum 2): below-standard cuts by a
     // non-admin are stripped — the booking is created at the standard
@@ -4142,6 +4156,8 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       channelId: b.channelId ? Number(b.channelId) : null,
       collectionMode: b.collectionMode,
       externalReservationCode: b.externalReservationCode ? String(b.externalReservationCode) : '',
+      // CONFIRMED (default) or TENTATIVE «قيد الانتظار» (migration 053).
+      status: b.status,
       // Payment schedule + reminder rhythm + trusted pay-later (034).
       paymentSchedule: b.paymentSchedule,
       reminderIntervalDays: b.reminderIntervalDays !== undefined && b.reminderIntervalDays !== null ? Number(b.reminderIntervalDays) : undefined,
@@ -4340,6 +4356,21 @@ pmsRouter.post('/reservations/stays/:id/guests', requireAuth, requirePermission(
     });
   }
   res.json({ ok: true });
+});
+
+// One-tap convert TENTATIVE («قيد الانتظار») <-> CONFIRMED for a whole
+// booking (migration 053). Same permission as booking edit; audited
+// in the service. CONFIRMED -> TENTATIVE is refused once payments or
+// posted charges exist (see convertBookingStatus).
+pmsRouter.post('/reservations/bookings/:id/status', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => ({
+    body: await convertBookingStatus(db, {
+      propertyId: req.user!.propertyId,
+      bookingId: Number(req.params.id),
+      status: (req.body || {}).status,
+      user: req.user!
+    })
+  }));
 });
 
 pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
@@ -4554,6 +4585,7 @@ pmsRouter.post('/reservations/bookings/:id/preview', requireAuth, requirePermiss
           ratePlanId: s.ratePlanId ? Number(s.ratePlanId) : undefined,
           adults: s.adults !== undefined ? Number(s.adults) : undefined,
           children: s.children !== undefined ? Number(s.children) : undefined,
+          extraBeds: s.extraBeds !== undefined && s.extraBeds !== null ? Number(s.extraBeds) : undefined,
           nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
           halfDayBefore: s.halfDayBefore !== undefined ? Boolean(s.halfDayBefore) : undefined,
           halfDayAfter: s.halfDayAfter !== undefined ? Boolean(s.halfDayAfter) : undefined
@@ -4818,7 +4850,8 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // pendingAmount/pendingCount above, and the guest view per stay is
   // guest_due on the stay rows.
   const receivablesItems: Array<{ amount: number; currency: string }> = await Promise.all((
-    await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>
+    // Tentative bookings are not confirmed receivables (migration 053).
+    await db.prepare("SELECT id, currency FROM bookings WHERE property_id = ? AND status != 'TENTATIVE'").all(pid) as Array<{ id: number; currency: string }>
   ).map(async (b) => ({ amount: await balanceDueFor(b.id), currency: String(b.currency || baseCurrency) })));
   const receivablesConv = await sumInBaseCurrency(db, pid, receivablesItems);
   const receivablesBase = roundMoney(Math.max(0, receivablesConv.total));

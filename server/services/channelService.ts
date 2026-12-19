@@ -257,7 +257,7 @@ export async function detectConflictsForBlock(db: Db, propertyId: number, blockI
     .prepare(
       `SELECT s.id, s.room_id, s.check_in_date, s.check_out_date
        FROM stays s WHERE s.property_id = ? AND s.room_id IN (${placeholders})
-         AND s.status IN ('CONFIRMED','CHECKED_IN')
+         AND s.status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')
          AND s.check_in_date < ? AND s.check_out_date > ?`
     )
     .all(propertyId, ...roomIds, block.end_date, block.start_date) as Array<{ id: number; room_id: number; check_in_date: string; check_out_date: string }>;
@@ -550,7 +550,7 @@ export async function buildExportIcal(db: Db, propertyId: number, listingId: num
       `SELECT s.id, s.stay_number, s.check_in_date, s.check_out_date, s.updated_at, b.booking_number
        FROM stays s JOIN bookings b ON b.id = s.booking_id
        WHERE s.property_id = ? AND s.room_id IN (${placeholders})
-         AND s.status IN ('CONFIRMED','CHECKED_IN')
+         AND s.status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')
        ORDER BY s.check_in_date ASC`
     )
     .all(propertyId, ...roomIds) as Array<{ id: number; stay_number: string; check_in_date: string; check_out_date: string; updated_at: string; booking_number: string }>;

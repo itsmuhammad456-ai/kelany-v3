@@ -284,7 +284,9 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
   // of showing a wrong total.
   const receivablesItems: Array<{ amount: number; currency: string }> = [];
   {
-    const dashBookings = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
+    // Tentative bookings («قيد الانتظار», migration 053) are not
+    // confirmed receivables — excluded from the dashboard figure.
+    const dashBookings = await db.prepare("SELECT id, currency FROM bookings WHERE property_id = ? AND status != 'TENTATIVE'").all(pid) as Array<{ id: number; currency: string }>;
     for (const b of dashBookings) {
       const due = Math.max(0, (await getBookingFinancialSummary(db, b.id)).balanceDue);
       receivablesItems.push({ amount: due, currency: String(b.currency || receivablesBase) });
