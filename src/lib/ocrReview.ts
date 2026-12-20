@@ -164,3 +164,42 @@ export function translateOcrWarnings(warnings: Array<string | null | undefined>)
   }
   return out;
 }
+
+/**
+ * Guest date fields (DOB / issue / expiry) — dialect-safe parsing.
+ *
+ * On Postgres these columns are DATE; on SQLite TEXT. Sending '' for
+ * an empty date (the normal front-of-card case: issue/expiry are
+ * printed on the BACK) is accepted by SQLite but rejected by
+ * Postgres ("invalid input syntax for type date"), which surfaced
+ * live (2026-12-20) as a generic approval failure. So: empty means
+ * NULL, known formats normalize to ISO, and an impossible or
+ * unreadable date is a specific Arabic error naming the field —
+ * never a silent 500.
+ */
+export type GuestDateParse =
+  | { ok: true; value: string | null }
+  | { ok: false; message: string };
+
+export function parseGuestDate(value: unknown, labelAr: string): GuestDateParse {
+  const raw = toWesternDigits(String(value ?? '')).trim();
+  if (!raw) return { ok: true, value: null };
+  let y = 0, m = 0, d = 0;
+  let match = raw.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/);
+  if (match) {
+    y = Number(match[1]); m = Number(match[2]); d = Number(match[3]);
+  } else if ((match = raw.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/))) {
+    d = Number(match[1]); m = Number(match[2]); y = Number(match[3]);
+  } else {
+    return { ok: false, message: `${labelAr} غير مفهوم — اكتبه بصيغة يوم/شهر/سنة أو اتركه فارغًا.` };
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    y < 1900 || y > 2100 ||
+    dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d
+  ) {
+    return { ok: false, message: `${labelAr} غير صحيح — راجع اليوم والشهر والسنة على البطاقة.` };
+  }
+  const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return { ok: true, value: iso };
+}

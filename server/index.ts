@@ -142,8 +142,27 @@ export function buildApp() {
       res.status(err.statusCode).json({ error: err.code, message: err.message });
       return;
     }
-    const status = (err as { statusCode?: number }).statusCode || 400;
-    res.status(status).json({ error: 'SERVER_ERROR', message: err.message || 'Unexpected error' });
+    const status = (err as { statusCode?: number }).statusCode || 500;
+    // Diagnostic log WITHOUT personal data: error code / constraint /
+    // column only — never err.message or err.detail, which can carry
+    // the offending value (e.g. a date or ID number). The code also
+    // rides in the response so reception can report it exactly
+    // instead of «it just failed» (live approval failure 2026-12-20:
+    // a Postgres date error hid behind a generic Arabic message).
+    const pgCode = (err as { code?: string }).code || '';
+    console.error('[Kelany HMS] unhandled error', JSON.stringify({
+      code: pgCode || err.name,
+      constraint: (err as { constraint?: string }).constraint || undefined,
+      column: (err as { column?: string }).column || undefined,
+      table: (err as { table?: string }).table || undefined,
+      path: _req.path,
+      method: _req.method,
+    }));
+    res.status(status).json({
+      error: 'SERVER_ERROR',
+      code: pgCode || err.name,
+      message: 'حدث خطأ في الخادم — لم يتم الحفظ. أبلغ المشرف بكود الخطأ الظاهر.',
+    });
   });
 
   return app;

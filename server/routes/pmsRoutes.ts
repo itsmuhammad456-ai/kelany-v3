@@ -91,11 +91,26 @@ import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
 import { canonicalPhoneDigits, matchesGuestSearch } from '../../src/lib/guestSearch.ts';
-import { egyptianIdError, normalizeIdNumber } from '../../src/lib/ocrReview.ts';
+import { egyptianIdError, normalizeIdNumber, parseGuestDate } from '../../src/lib/ocrReview.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
 function nowSql(): string {
   return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/**
+ * Guest DATE columns (date_of_birth / id_issue_date / id_expiry_date)
+ * are DATE on Postgres, TEXT on SQLite. An empty string is accepted
+ * by SQLite and REJECTED by Postgres — the live approval failure of
+ * 2026-12-20 (front scan: issue/expiry are on the card back, so they
+ * arrive empty). Empty therefore becomes NULL, known formats
+ * normalize to ISO, and an impossible date is a specific Arabic
+ * error naming the field instead of a hidden 500.
+ */
+function guestDateOrThrow(value: unknown, labelAr: string): string | null {
+  const parsed = parseGuestDate(value, labelAr);
+  if (!parsed.ok) throw new ReservationError('INVALID_DATE', parsed.message, 400);
+  return parsed.value;
 }
 
 
@@ -1533,9 +1548,9 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       b.documentType || 'NATIONAL_ID',
       b.idNumber || '',
       b.nationality || '',
-      b.dateOfBirth || '',
-      b.idIssueDate || '',
-      b.idExpiryDate || '',
+      guestDateOrThrow(b.dateOfBirth, 'تاريخ الميلاد'),
+      guestDateOrThrow(b.idIssueDate, 'تاريخ إصدار البطاقة'),
+      guestDateOrThrow(b.idExpiryDate, 'تاريخ انتهاء البطاقة'),
       b.phone || '',
       b.email || '',
       b.address || '',
@@ -2221,6 +2236,12 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     const idNumber = normalizeIdNumber(String(fields.idNumber || ''));
     const isEgyptianIdDoc = storedTemplate === 'EGY_ID_FRONT' || fields.template === 'EGY_ID_FRONT'
       || isMarriageDoc || String(fields.documentType || doc.document_type || '') === 'NATIONAL_ID';
+    // DATE columns: empty -> NULL (Postgres rejects ''), formats
+    // normalize, impossible dates fail with the field named in Arabic.
+    const dateOfBirth = guestDateOrThrow(fields.dateOfBirth, 'تاريخ الميلاد');
+    const issueDate = guestDateOrThrow(fields.issueDate, 'تاريخ إصدار البطاقة');
+    const expiryDate = guestDateOrThrow(fields.expiryDate, 'تاريخ انتهاء البطاقة');
+    const spouseDateOfBirth = guestDateOrThrow(fields.spouseDateOfBirth, 'تاريخ ميلاد الزوجة');
     if (isBackDoc) {
       // A back scan carries no name or ID number — it supplements an
       // existing guest (the front scan created the record). Crop-first
@@ -2294,9 +2315,9 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
            id_number = COALESCE(NULLIF(?, ''), id_number),
            full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
            nationality = COALESCE(NULLIF(?, ''), nationality),
-           date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
-           id_issue_date = COALESCE(NULLIF(?, ''), id_issue_date),
-           id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
+           date_of_birth = COALESCE(?, date_of_birth),
+           id_issue_date = COALESCE(?, id_issue_date),
+           id_expiry_date = COALESCE(?, id_expiry_date),
            gender = COALESCE(NULLIF(?, ''), gender),
            address = COALESCE(NULLIF(?, ''), address),
            spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
@@ -2310,9 +2331,9 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         idNumber,
         fullNameAr,
         fields.nationality || '',
-        fields.dateOfBirth || '',
-        fields.issueDate || '',
-        fields.expiryDate || '',
+        dateOfBirth,
+        issueDate,
+        expiryDate,
         fields.gender || '',
         fields.address || '',
         spouseFullName,
@@ -2373,9 +2394,9 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             fields.documentType || doc.document_type,
             idNumber,
             fields.nationality || '',
-            fields.dateOfBirth || '',
-            fields.issueDate || '',
-            fields.expiryDate || '',
+            dateOfBirth,
+            issueDate,
+            expiryDate,
             fields.phone || '',
             fields.gender || '',
             fields.address || '',
@@ -2406,7 +2427,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       const wifeIdErr = egyptianIdError(spouseIdNumber);
       if (wifeIdErr) throw new ReservationError('INVALID_ID_NUMBER', `الرقم القومي للزوجة: ${wifeIdErr}`);
       const spouseNameAr = /[\u0600-\u06FF]/.test(spouseFullName) ? spouseFullName : '';
-      const spouseDob = String(fields.spouseDateOfBirth || '').trim();
+      const spouseDob = spouseDateOfBirth;
       const spouseNat = String(fields.spouseNationality || '').trim();
       const existingSpouse = await db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
@@ -2419,7 +2440,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
              full_name = COALESCE(NULLIF(?, ''), full_name),
              full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
              nationality = COALESCE(NULLIF(?, ''), nationality),
-             date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
+             date_of_birth = COALESCE(?, date_of_birth),
              gender = COALESCE(NULLIF(?, ''), gender),
              spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
              spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),

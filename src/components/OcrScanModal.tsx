@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
-import { egyptianIdError, nameLooksShort, normalizeIdNumber, translateOcrWarnings } from '../lib/ocrReview';
+import { egyptianIdError, nameLooksShort, normalizeIdNumber, parseGuestDate, translateOcrWarnings } from '../lib/ocrReview';
 import { OcrCropper } from './OcrCropper';
 import { OcrCameraCapture } from './OcrCameraCapture';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
@@ -1089,6 +1089,18 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       }
     }
   }
+  // Date fields: empty is fine (issue/expiry are on the card back),
+  // but a non-empty impossible/unreadable date blocks with the field
+  // named — the same rule the server enforces (parseGuestDate).
+  for (const [key, labelAr] of [
+    ['dateOfBirth', 'تاريخ الميلاد'],
+    ['issueDate', 'تاريخ إصدار البطاقة'],
+    ['expiryDate', 'تاريخ انتهاء البطاقة'],
+    ['spouseDateOfBirth', 'تاريخ ميلاد الزوجة'],
+  ] as const) {
+    const parsed = parseGuestDate(form[key] || '', labelAr);
+    if (!parsed.ok) missingRequired.push(parsed.message);
+  }
   /* Focus track — mandatory manual-review gate: approval is BLOCKED
    * while the name or the national number still needs review and the
    * receptionist has neither edited it nor confirmed it explicitly. */
@@ -1199,17 +1211,28 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       // raw English technical text in front of reception.
       const code = err instanceof ApiError ? err.code : '';
       const serverMsg = (err as Error).message || '';
+      // The server's diagnostic code (e.g. a Postgres SQLSTATE) rides
+      // in the error body — show it next to the button so the exact
+      // failure can be reported, instead of a generic message alone.
+      const diagCode = err instanceof ApiError
+        ? String((err.data as { code?: string } | undefined)?.code || '')
+        : '';
       const arabic = /[\u0600-\u06FF]/.test(serverMsg)
         ? serverMsg
         : code === 'ALREADY_REVIEWED'
           ? 'هذا المستند تمت مراجعته بالفعل — أغلق النافذة وحدّث القائمة.'
           : code === 'NOT_FOUND'
             ? 'المستند أو ملف النزيل غير موجود — أغلق النافذة وحاول من جديد.'
-            : decision === 'APPROVE'
+            : code === 'FORBIDDEN'
+              ? 'حسابك لا يملك صلاحية اعتماد المستندات — اطلب من المدير الاعتماد أو منحك الصلاحية.'
+              : decision === 'APPROVE'
               ? 'تعذّر اعتماد المستند — لم يتم الحفظ. راجع البيانات وحاول مرة أخرى، وإن تكرر الخطأ أبلغ المشرف.'
               : 'تعذّر رفض المستند — حاول مرة أخرى.';
-      setReviewError(ar ? arabic : serverMsg || arabic);
-      setMsg(ar ? arabic : serverMsg || arabic);
+      const withCode = diagCode && !arabic.includes(diagCode)
+        ? `${arabic} (كود الخطأ: ${diagCode})`
+        : arabic;
+      setReviewError(ar ? withCode : serverMsg || withCode);
+      setMsg(ar ? withCode : serverMsg || withCode);
     } finally {
       setBusy(false);
     }
