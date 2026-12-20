@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ScanText, Trash2, Eye, ScanLine } from 'lucide-react';
-import type { Lang, UserSession } from '../types';
+import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest, type OcrExistingDoc } from '../components/OcrScanModal';
@@ -40,7 +40,7 @@ const STATUS_META: Record<string, { labelAr: string; labelEn: string; cls: strin
   REJECTED: { labelAr: 'مرفوض', labelEn: 'Rejected', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300' }
 };
 
-export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed }) => {
+export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, initialAction, onActionConsumed, onNavigate }) => {
   const ar = lang === 'ar';
   const [docs, setDocs] = useState<OcrDocRow[]>([]);
   const [msg, setMsg] = useState('');
@@ -304,6 +304,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
           existingDoc={existingDoc}
           onClose={() => { setModalOpen(false); setExistingDoc(null); }}
           onLinked={handleLinked}
+          onNewBooking={onNavigate ? () => onNavigate('reservations', 'new-booking') : undefined}
         />
       )}
       <OcrImageLightbox open={!!lightbox} onClose={closeLightbox} src={lightbox?.url ?? null} title={lightbox?.label ?? ''} lang={lang} />

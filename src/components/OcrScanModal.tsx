@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
-import { egyptianIdError, nameLooksShort, normalizeIdNumber, parseGuestDate, translateOcrWarnings } from '../lib/ocrReview';
+import { egyptianIdError, groupNationalId, MARITAL_STATUS_OPTIONS, nameLooksShort, normalizeIdNumber, numberStripZone, parseGuestDate, translateOcrWarnings } from '../lib/ocrReview';
 import { OcrCropper } from './OcrCropper';
 import { OcrCameraCapture } from './OcrCameraCapture';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
@@ -130,10 +130,14 @@ export interface OcrConfirmedGuest {
   registrar?: string;
   /** ID-back only: factory number (kept on the document record). */
   factoryNumber?: string;
-  /** Focus track (contract fields, filled by the server later): marital
-   * status and the husband's name from the wife's card back. */
+  /** Batch B: marital status (shown, NEVER required — «اظهر بس مش
+   * مطلوبه») and the husband's name from the wife's card back. */
   maritalStatus?: string;
   husbandName?: string;
+  /** Batch B front→back sequence: which person this approval belongs
+   * to. 'wife' approvals must never replace the primary booking
+   * guest in callers (the booking wizard ignores them). */
+  sequenceRole?: 'primary' | 'wife';
 }
 
 export interface OcrExistingDoc {
@@ -155,6 +159,11 @@ export interface OcrScanModalProps {
   onClose: () => void;
   /** Fired only after the review is APPROVED — never with raw OCR output. */
   onLinked: (g: OcrConfirmedGuest) => void;
+  /** Batch B sequence: «حجز جديد» after the back approval. When the
+   * caller provides it, the done step offers starting a new booking
+   * for the scanned guest; inside a booking already (wizard/drawer)
+   * it is omitted and the button is hidden. */
+  onNewBooking?: (g: OcrConfirmedGuest) => void;
 }
 
 export interface OcrField {
@@ -395,7 +404,7 @@ const EXTRA_REVIEW_FIELDS: Record<'maritalStatus' | 'husbandName', ReviewFieldDe
 };
 
 export const OcrScanModal: React.FC<OcrScanModalProps> = ({
-  open, lang, user, bookingId, guestId, existingDoc, onClose, onLinked
+  open, lang, user, bookingId, guestId, existingDoc, onClose, onLinked, onNewBooking
 }) => {
   const ar = lang === 'ar';
   // Callers that already hold the session pass it; otherwise resolve it here
@@ -456,6 +465,27 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [approvedGuestAction, setApprovedGuestAction] = useState<'created' | 'linked' | null>(null);
   const [approvedSpouseAction, setApprovedSpouseAction] = useState<'created' | 'linked' | null>(null);
   const [approvedWasMarriage, setApprovedWasMarriage] = useState(false);
+  /* Batch B — front→back sequence. After approving the FRONT the done
+   * step offers «امسح الظهر الآن» for the SAME guest (sequenceGuestId
+   * becomes the link target, overriding the guestId prop); after the
+   * BACK it offers حجز جديد / مسح بطاقة الزوجة / انتهى. Every step is
+   * skippable. sequenceRole marks the wife's own front→back run so
+   * her approval never replaces the primary guest in callers. */
+  const [sequenceGuestId, setSequenceGuestId] = useState<number | null>(null);
+  /** True once a sequence scan starts: sequenceGuestId then OVERRIDES
+   * the guestId prop even when null — the wife's front scan must
+   * create/link HER file, never overwrite the primary guest the
+   * modal was opened from. */
+  const [sequenceActive, setSequenceActive] = useState(false);
+  const [sequenceRole, setSequenceRole] = useState<'primary' | 'wife'>('primary');
+  const [approvedTemplate, setApprovedTemplate] = useState<OcrTemplateId | null>(null);
+  const [lastApprovedGuest, setLastApprovedGuest] = useState<OcrConfirmedGuest | null>(null);
+  /** The primary guest of the sequence — «حجز جديد» books for HIM/HER,
+   * even after the wife's card was scanned afterwards. */
+  const [sequencePrimaryGuest, setSequencePrimaryGuest] = useState<OcrConfirmedGuest | null>(null);
+  /** Natural aspect (w/h) of the preview photo — sizes the CSS-cropped
+   * national-number strip exactly (Batch B digit verification). */
+  const [previewAspect, setPreviewAspect] = useState(1.586);
   /** Approval error shown NEXT TO the approve button (the top banner
    * scrolls out of view — a failed approval must never look silent). */
   const [reviewError, setReviewError] = useState('');
@@ -488,6 +518,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setApprovedGuestAction(null);
     setApprovedSpouseAction(null);
     setApprovedWasMarriage(false);
+    setSequenceGuestId(null);
+    setSequenceActive(false);
+    setSequenceRole('primary');
+    setApprovedTemplate(null);
+    setLastApprovedGuest(null);
+    setSequencePrimaryGuest(null);
     setReviewError('');
     sessionDraftRef.current = null;
     setScanMode('full');
@@ -658,7 +694,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         fd.append('cropped', 'true');
       }
       if (bookingId) fd.append('bookingId', String(bookingId));
-      if (guestId) fd.append('guestId', String(guestId));
+      // Batch B sequence: the back scan links to the guest the front
+      // scan just created/linked (sequenceGuestId wins over the prop).
+      const scanGuestId = sequenceActive ? sequenceGuestId : guestId;
+      if (scanGuestId) fd.append('guestId', String(scanGuestId));
       if (sessionDraftRef.current) fd.append('supersedesDocumentId', String(sessionDraftRef.current));
       setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
       await new Promise((r) => setTimeout(r, 150));
@@ -1028,6 +1067,100 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     );
   };
 
+  /* Batch B — marital status: SHOWN and editable, NEVER required
+   * («اظهر بس مش مطلوبه»). A select of the canonical printed values;
+   * a non-canonical extracted value stays selectable so nothing the
+   * machine read is silently dropped. Empty = «غير مسجلة» and never
+   * blocks approval. */
+  const renderMaritalField = () => {
+    const value = (form.maritalStatus || '').trim();
+    const options = (MARITAL_STATUS_OPTIONS as readonly string[]).includes(value) || !value
+      ? [...MARITAL_STATUS_OPTIONS]
+      : [value, ...MARITAL_STATUS_OPTIONS];
+    return (
+      <div>
+        <div className="flex justify-between items-center mb-1 gap-2">
+          <label className="font-bold">{ar ? 'الحالة الاجتماعية' : 'Marital status'}</label>
+          <span className="flex items-center gap-1">
+            {confBadge('maritalStatus')}
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+              {ar ? 'اختياري — لا يوقف الاعتماد' : 'Optional — never blocks approval'}
+            </span>
+          </span>
+        </div>
+        <select
+          value={value}
+          onChange={(e) => setField('maritalStatus', e.target.value)}
+          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs"
+        >
+          <option value="">{ar ? '— غير مسجلة —' : '— not recorded —'}</option>
+          {options.map((o) => <option key={o} value={o}>{o}</option>)}
+        </select>
+        {renderFieldMeta('maritalStatus', false)}
+        <div className="text-[10px] text-slate-500 mt-0.5 font-semibold">
+          {ar
+            ? 'تُقرأ من ظهر البطاقة وتُحفظ في ملف النزيل — اتركها فارغة إن لم تُقرأ، الاعتماد لا يتوقف عليها.'
+            : 'Read from the card back and saved to the guest file — leave it empty if unread; approval never depends on it.'}
+        </div>
+      </div>
+    );
+  };
+
+  /* Batch B — digit-by-digit verification: the number grouped 4-4-4-2
+   * in large boxes + an enlarged CSS crop of the number strip from
+   * the existing preview photo (no server round-trip, weak-device
+   * safe). A flagged (unverified) number is rose and prominent. */
+  const renderGroupedNumber = (value: string, flagged: boolean) => {
+    const groups = groupNationalId(value);
+    if (groups.length === 0) return null;
+    return (
+      <div dir="ltr" className="flex flex-wrap items-center gap-1.5 mt-1.5" aria-label={ar ? 'الرقم القومي مجمّعًا للمقارنة' : 'National ID grouped for comparison'}>
+        {groups.map((g, i) => (
+          <span
+            key={i}
+            className={`px-2 py-1 rounded-lg border-2 font-mono font-extrabold tracking-[0.2em] ${flagged
+              ? 'border-rose-500 bg-rose-100 text-rose-900 dark:bg-rose-950/60 dark:text-rose-100 text-xl'
+              : 'border-slate-300 bg-white text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 text-lg'}`}
+          >
+            {g}
+          </span>
+        ))}
+        <span className={`text-[11px] font-extrabold ${flagged ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500'}`}>
+          {flagged
+            ? (ar ? '⚠ رقم غير مؤكد — قارنه رقمًا برقم مع الشريط المكبّر والبطاقة' : '⚠ Unverified number — compare digit by digit with the enlarged strip and the card')
+            : (ar ? 'قارن المجموعات مع البطاقة' : 'Compare the groups with the card')}
+        </span>
+      </div>
+    );
+  };
+  const renderNumberStrip = (flagged: boolean) => {
+    const zone = numberStripZone(scanResult?.extraction.zones?.number, templateId);
+    if (!previewUrl || !zone) return null;
+    return (
+      <div className="mt-1.5">
+        <div className={`text-[11px] font-extrabold mb-1 ${flagged ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500'}`}>
+          {ar ? '🔍 شريط الرقم القومي مكبّرًا من الصورة — اضغط للتكبير الكامل:' : '🔍 Enlarged national-number strip from the photo — click for full size:'}
+        </div>
+        <div
+          onClick={() => setImageLightbox(true)}
+          title={ar ? 'اضغط للتكبير' : 'Click to enlarge'}
+          className={`relative overflow-hidden rounded-lg border-2 cursor-pointer bg-slate-50 dark:bg-slate-800 ${flagged ? 'border-rose-500' : 'border-slate-300 dark:border-slate-600'}`}
+          style={{ aspectRatio: `${(zone.width * previewAspect) / zone.height}` }}
+        >
+          <img
+            src={previewUrl}
+            alt={ar ? 'شريط الرقم القومي مكبّرًا' : 'Enlarged national number strip'}
+            className="block max-w-none"
+            style={{
+              width: `${100 / zone.width}%`,
+              transform: `translate(${-zone.x * 100}%, ${-zone.y * 100}%)`
+            }}
+          />
+        </div>
+      </div>
+    );
+  };
+
   const isIdBack = templateId === 'EGY_ID_BACK';
   /** Crop-first scope (2026-12-05): ID cards review name + number
    * (front) / husband's name (back) only — the rest of the fields are
@@ -1035,7 +1168,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const isIdCard = templateId === 'EGY_ID_FRONT' || templateId === 'EGY_ID_BACK';
   // Back link target: duplicate match, guestId prop, or the guest the
   // reviewer picked with the back-link search box.
-  const backLinkTarget = scanResult?.duplicateGuest?.id || guestId || backLinkGuest?.id || null;
+  const backLinkTarget = scanResult?.duplicateGuest?.id || (sequenceActive ? sequenceGuestId : guestId) || backLinkGuest?.id || null;
   const searchBackLink = async () => {
     const q = backLinkSearch.trim();
     if (!q) return;
@@ -1158,7 +1291,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
             // server still links by national ID / phone when no
             // explicit target is sent, and reports what it did.
             linkGuestId: decision === 'APPROVE'
-              ? (guestId || (linkChoice === 'link' || isIdBack
+              ? ((sequenceActive ? sequenceGuestId : guestId) || (linkChoice === 'link' || isIdBack
                   ? (scanResult.duplicateGuest?.id || backLinkGuest?.id || null)
                   : null))
               : null,
@@ -1169,6 +1302,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       );
       sessionDraftRef.current = null;
       if (decision === 'REJECT') {
+        // A rejected sequence scan must not re-show the previous
+        // approval's success/choices as if this scan succeeded.
+        setApprovedGuestId(undefined);
+        setApprovedTemplate(null);
         setStep('done');
         return;
       }
@@ -1197,8 +1334,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         registrar: correctedFields.registrar || undefined,
         factoryNumber: correctedFields.factoryNumber || undefined,
         maritalStatus: correctedFields.maritalStatus || undefined,
-        husbandName: correctedFields.husbandName || undefined
+        husbandName: correctedFields.husbandName || undefined,
+        sequenceRole
       };
+      setApprovedTemplate(templateId);
+      setLastApprovedGuest(linked);
+      if (sequenceRole === 'primary') setSequencePrimaryGuest(linked);
       setApprovedGuestId(res.guestId);
       setApprovedSpouseGuestId(res.spouseGuestId);
       setApprovedGuestAction(res.guestAction || (res.guestId ? 'linked' : null));
@@ -1238,13 +1379,51 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     }
   };
 
+  /* Batch B — front→back sequence transitions. Each next scan starts
+   * clean (new photo, empty form) with its template preselected and,
+   * for the back, the same guest as the link target. Skipping the
+   * back/wife scan lands on the next-step choices — never a dead end. */
+  const startSequenceScan = (nextTemplate: OcrTemplateId, role: 'primary' | 'wife', linkGuestId: number | null) => {
+    setSequenceRole(role);
+    setSequenceGuestId(linkGuestId);
+    setSequenceActive(true);
+    setTemplateId(nextTemplate);
+    setScanResult(null);
+    setForm({});
+    setTouched({});
+    setConfirmedFields({});
+    setFile(null);
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setPreviewUrl('');
+    setMsg('');
+    setFocusMsg('');
+    setReviewError('');
+    setShowReject(false);
+    setBackLinkSearch('');
+    setBackLinkResults([]);
+    setBackLinkGuest(null);
+    setScanMode('full');
+    sessionDraftRef.current = null;
+    setStep('pick');
+  };
+  /** In a sequence pick step (back/wife), «تخطي» returns to the
+   * next-step choices instead of forcing the scan. */
+  const inSequencePick = step === 'pick' && lastApprovedGuest !== null;
+  const skipSequenceScan = () => {
+    // Pretend the back step finished so the done step shows the
+    // حجز جديد / مسح بطاقة الزوجة / انتهى choices.
+    setApprovedTemplate('EGY_ID_BACK');
+    setApprovedGuestId(lastApprovedGuest?.guestId);
+    setStep('done');
+  };
+
   const repairs = scanResult?.extraction.repairs || [];
   const overall = scanResult?.extraction.overallConfidence ?? 0;
   const isMarriage = templateId === 'MARRIAGE_CERT';
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-[70] flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 w-full max-w-2xl max-h-[92vh] flex flex-col shadow-2xl rounded-2xl border border-slate-200 dark:border-slate-700">
+      <div className={`bg-white dark:bg-slate-900 w-full ${step === 'review' ? 'max-w-4xl' : 'max-w-2xl'} max-h-[92vh] flex flex-col shadow-2xl rounded-2xl border border-slate-200 dark:border-slate-700`}>
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -1275,6 +1454,29 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
           {/* ============ STEP 1: pick document + capture ============ */}
           {step === 'pick' && (
             <>
+              {/* Batch B sequence: this pick step is the back (or the
+                  wife's front) continuing the same guest — say so, and
+                  let reception skip it without losing the approval. */}
+              {inSequencePick && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2 font-semibold">
+                  <span>
+                    {templateId === 'EGY_ID_BACK'
+                      ? (ar
+                          ? `✓ تم اعتماد الوجه — الآن امسح ظهر بطاقة ${lastApprovedGuest?.fullNameAr || lastApprovedGuest?.fullName || ''} (نفس النزيل، سيُربط بملفه تلقائيًا).`
+                          : `✓ Front approved — now scan the BACK of ${lastApprovedGuest?.fullNameAr || lastApprovedGuest?.fullName || ''}'s card (same guest, linked automatically).`)
+                      : (ar
+                          ? 'مسح بطاقة الزوجة — سيُنشأ ملفها أو يُربط بملفها الموجود.'
+                          : "Scanning the wife's card — her file will be created or linked.")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={skipSequenceScan}
+                    className="px-3 py-1.5 rounded-lg border border-emerald-400 bg-white dark:bg-slate-800 font-extrabold cursor-pointer"
+                  >
+                    {ar ? 'تخطي هذه الخطوة' : 'Skip this step'}
+                  </button>
+                </div>
+              )}
               {!canScan && (
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
                   {ar ? 'لا تملك صلاحية مسح المستندات (ocr.scan).' : 'You do not have permission to scan documents (ocr.scan).'}
@@ -1454,7 +1656,39 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
 
           {/* ============ STEP 3: WP-7 review / confirm ============ */}
           {step === 'review' && scanResult && (
-            <>
+            /* Batch B: the card image stays FIXED beside the fields
+               (sticky column on wide screens, sticky strip on mobile)
+               so digit-by-digit comparison never scrolls it away. */
+            <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-start">
+              <div className="sticky top-0 z-10 bg-white dark:bg-slate-900 pb-1 lg:pb-0">
+                {previewUrl ? (
+                  <div onClick={() => setImageLightbox(true)} title={ar ? 'اضغط للتكبير' : 'Click to enlarge'} className="cursor-pointer">
+                    {scanMode === 'zones' && scanResult?.extraction.zones ? (
+                      <ZoneOverlayPreview imageUrl={previewUrl} zones={scanResult.extraction.zones} lang={lang} />
+                    ) : (
+                      <img
+                        src={previewUrl}
+                        alt="Document preview"
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                            setPreviewAspect(img.naturalWidth / img.naturalHeight);
+                          }
+                        }}
+                        className="w-full max-h-44 lg:max-h-[72vh] object-contain rounded-lg border bg-slate-50 dark:bg-slate-800"
+                      />
+                    )}
+                    <div className="text-[10px] text-slate-500 font-semibold mt-1 text-center">
+                      {ar ? 'صورة البطاقة ثابتة بجانب الحقول — اضغط للتكبير' : 'Card image fixed beside the fields — click to enlarge'}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-600 text-slate-500 font-semibold text-center">
+                    {ar ? 'لا توجد صورة معروضة — قارن البيانات بالبطاقة نفسها.' : 'No image shown — compare against the card itself.'}
+                  </div>
+                )}
+              </div>
+              <div className="space-y-4 min-w-0">
               <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-300 flex items-center gap-2 font-semibold">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
                 <span>
@@ -1570,6 +1804,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         placeholder={state === 'missing' && key !== 'fullName' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
                         className={`w-full px-3 py-2 rounded-lg border text-sm font-bold ${blocked ? 'border-rose-400 bg-rose-50/60 dark:bg-rose-950/20' : meta.ring}`}
                       />
+                      {/* Batch B: digit-by-digit verification — grouped
+                          number + enlarged strip crop under the field. */}
+                      {key === 'idNumber' && renderGroupedNumber(form.idNumber || '', flaggedNumber)}
+                      {key === 'idNumber' && renderNumberStrip(flaggedNumber)}
                       {renderFieldMeta(key, true)}
                       {needs && !resolved && (
                         <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-300 text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
@@ -1658,31 +1896,31 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 </div>
               )}
 
-              {previewUrl && (
-                <div onClick={() => setImageLightbox(true)} title={ar ? 'اضغط للتكبير' : 'Click to enlarge'} className="cursor-pointer">
-                {scanMode === 'zones' && scanResult?.extraction.zones ? (
-                  <ZoneOverlayPreview imageUrl={previewUrl} zones={scanResult.extraction.zones} lang={lang} />
-                ) : (
-                  <img src={previewUrl} alt="Document preview" className="w-full max-h-56 object-contain rounded-lg border bg-slate-50 dark:bg-slate-800" />
-                )}
-                </div>
-              )}
-
               {/* Crop-first scope: ID cards show the priority block
                   (front) / husband's name (back) only — the rest of
                   the fields are not extracted anymore. The grid below
                   renders only when it has something to show. */}
-              {(!isIdCard || (['maritalStatus', 'husbandName'] as const).some((key) => Boolean(scanResult?.extraction.fields?.[key]))) && (
+              {/* Batch B: marital status is ALWAYS shown for an Egyptian
+                  ID (front + back), editable and optional — «اظهر بس مش
+                  مطلوبه». The husband's name always shows on the back
+                  (required only when married — enforced above), and on
+                  the front when extracted or the status is متزوجة.
+                  Other documents keep the old rule: shown only when the
+                  extraction carries them. */}
+              {(() => {
+                const showMarital = isIdCard || Boolean(scanResult?.extraction.fields?.maritalStatus);
+                const showHusband = isIdBack
+                  || Boolean(scanResult?.extraction.fields?.husbandName)
+                  || /متزوجة/.test(form.maritalStatus || '');
+                if (isIdCard && !showMarital && !showHusband) return null;
+                return (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {!isIdCard && REVIEW_FIELDS.filter((d) => !PRIORITY_KEYS.includes(d.key)).map((def) => renderReviewField(def))}
-                {/* Focus track — contract fields the server may send later:
-                    shown only when the extraction actually carries them. */}
-                {(['maritalStatus', 'husbandName'] as const)
-                  .filter((key) => Boolean(scanResult?.extraction.fields?.[key]))
-                  .map((key) => (
-                    <div key={key}>
-                      {renderReviewField(EXTRA_REVIEW_FIELDS[key])}
-                      {key === 'husbandName' && (!(form.husbandName || '').trim() || (fieldNeedsManualReview('husbandName') && !fieldReviewResolved('husbandName'))) && (
+                {showMarital && renderMaritalField()}
+                {showHusband && (
+                    <div>
+                      {renderReviewField(EXTRA_REVIEW_FIELDS.husbandName)}
+                      {(!(form.husbandName || '').trim() || (fieldNeedsManualReview('husbandName') && !fieldReviewResolved('husbandName'))) && (
                         <button
                           type="button"
                           disabled={focusingField !== null}
@@ -1695,9 +1933,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         </button>
                       )}
                     </div>
-                  ))}
+                  )}
               </div>
-              )}
+                );
+              })()}
 
               {isMarriage && (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-3">
@@ -1728,6 +1967,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                         onChange={(e) => setField('spouseIdNumber', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
                       />
+                      {renderGroupedNumber(form.spouseIdNumber || '', false)}
                       {extractionFieldFor('spouseIdNumber') && renderFieldMeta('spouseIdNumber', false, true)}
                     </div>
                     <div>
@@ -1807,12 +2047,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   </div>
                   <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-200 font-semibold">
                     {ar
-                      ? 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — والمطلوب من الظهر اسم الزوج فقط، راجعه على البطاقة نفسها قبل الاعتماد.'
-                      : 'The back barcode (PDF417) is not read in this version — the back only needs the husband’s name; check it against the card itself before approving.'}
+                      ? 'الباركود الخلفي (PDF417) لا يُقرأ في هذه النسخة — من الظهر تُعرض الحالة الاجتماعية (اختيارية، لا توقف الاعتماد) واسم الزوج (مطلوب فقط إن كانت الحالة «متزوجة»).'
+                      : 'The back barcode (PDF417) is not read in this version — the back shows marital status (optional, never blocks approval) and the husband’s name (required only when married).'}
                   </div>
                   {/* Back link: the back has no name/ID, so the reviewer
                       picks the guest these fields belong to. */}
-                  {!(scanResult.duplicateGuest?.id || guestId) && (
+                  {!(scanResult.duplicateGuest?.id || (sequenceActive ? sequenceGuestId : guestId)) && (
                     <div className="space-y-2">
                       <label className="font-bold block">{ar ? 'ربط الظهر بملف نزيل — ابحث بالاسم أو الرقم القومي' : 'Link the back to a guest — search by name or national ID'}</label>
                       {backLinkGuest ? (
@@ -1947,7 +2187,8 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   </button>
                 </div>
               )}
-            </>
+              </div>
+            </div>
           )}
 
           {/* ============ STEP 4: done ============ */}
@@ -1978,14 +2219,50 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   ? (ar ? 'تمت تعبئة بيانات النزيل من القيم المؤكدة فقط — وليس من نص OCR الخام.' : 'Guest data was filled from confirmed values only — never from raw OCR text.')
                   : (ar ? 'يمكن حذف المستند المرفوض من قائمة مستندات OCR.' : 'The rejected document can be deleted from the OCR documents list.')}
               </div>
+              {/* Batch B sequence next steps — every step skippable:
+                  front → «امسح الظهر الآن» (same guest) or انتهى;
+                  back → حجز جديد / مسح بطاقة الزوجة / انتهى. */}
+              {approvedGuestId && approvedTemplate === 'EGY_ID_FRONT' && (
+                <div className="text-slate-600 dark:text-slate-300 font-semibold">
+                  {ar
+                    ? 'الخطوة التالية: امسح ظهر البطاقة لاستكمال الحالة الاجتماعية واسم الزوج (إن وُجد) — أو تخطَّها، الاعتماد محفوظ.'
+                    : 'Next: scan the card back for marital status and husband name (if any) — or skip it; the approval is saved.'}
+                </div>
+              )}
               <div className="flex items-center justify-center gap-2 flex-wrap">
+                {approvedGuestId && approvedTemplate === 'EGY_ID_FRONT' && (
+                  <button
+                    onClick={() => startSequenceScan('EGY_ID_BACK', sequenceRole, approvedGuestId)}
+                    className="px-5 py-2.5 rounded-lg bg-emerald-600 text-white font-extrabold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" /> {ar ? 'امسح الظهر الآن' : 'Scan the back now'}
+                  </button>
+                )}
+                {approvedGuestId && approvedTemplate === 'EGY_ID_BACK' && onNewBooking && sequencePrimaryGuest && (
+                  <button
+                    onClick={() => { onNewBooking(sequencePrimaryGuest); onClose(); }}
+                    className="px-5 py-2.5 rounded-lg bg-emerald-600 text-white font-extrabold cursor-pointer"
+                  >
+                    {ar ? 'حجز جديد' : 'New booking'}
+                  </button>
+                )}
+                {approvedGuestId && approvedTemplate === 'EGY_ID_BACK' && sequenceRole === 'primary' && (
+                  <button
+                    onClick={() => startSequenceScan('EGY_ID_FRONT', 'wife', null)}
+                    className="px-5 py-2.5 rounded-lg bg-amber-500 text-slate-950 font-extrabold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" /> {ar ? 'مسح بطاقة الزوجة' : "Scan the wife's card"}
+                  </button>
+                )}
                 {approvedGuestId && (
                   <button onClick={() => setDocsGuestId(approvedGuestId)} className="px-4 py-2 rounded-lg bg-[#0d2a45] text-white font-bold flex items-center gap-1.5 cursor-pointer">
                     <Printer className="w-4 h-4" /> {ar ? 'طباعة الوثيقة' : 'Print document'}
                   </button>
                 )}
                 <button onClick={onClose} className="px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold cursor-pointer">
-                  {ar ? 'إغلاق' : 'Close'}
+                  {approvedGuestId && (approvedTemplate === 'EGY_ID_FRONT' || approvedTemplate === 'EGY_ID_BACK')
+                    ? (ar ? 'انتهى' : 'Done')
+                    : (ar ? 'إغلاق' : 'Close')}
                 </button>
               </div>
             </div>

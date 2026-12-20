@@ -31,6 +31,59 @@ export function egyptianIdError(s: string): string | null {
   return null;
 }
 
+/**
+ * Marital status (الحالة الاجتماعية) — Batch B. Muhammad: «اظهر بس
+ * مش مطلوبه»: the value is SHOWN (scan review + guest file) and
+ * editable, but it is NEVER required — empty never blocks approval
+ * or saving. Canonical values exactly as printed on the card back
+ * (mirrors MaritalStatusValue in server/services/egyptianIdBack.ts).
+ */
+export const MARITAL_STATUS_OPTIONS = [
+  'أعزب', 'متزوج', 'متزوجة', 'مطلق', 'مطلقة', 'أرمل', 'أرملة'
+] as const;
+
+/**
+ * Digit-by-digit verification (Batch B): group a national ID for
+ * visual comparison against the card — 4-4-4-2 for a full 14-digit
+ * number («2880 5150 1099 99»). Partial input groups what exists so
+ * the receptionist can compare while typing; non-digits are dropped
+ * after Eastern→Western normalization.
+ */
+export function groupNationalId(s: string): string[] {
+  const d = normalizeIdNumber(s).replace(/\D/g, '');
+  if (!d) return [];
+  const groups: string[] = [];
+  let rest = d;
+  for (const size of [4, 4, 4, 2]) {
+    if (!rest) break;
+    groups.push(rest.slice(0, size));
+    rest = rest.slice(size);
+  }
+  if (rest) groups.push(rest);
+  return groups;
+}
+
+/** Relative (0–1) crop zone on the card image. */
+export interface RelativeZone { x: number; y: number; width: number; height: number }
+
+/**
+ * Where the enlarged national-number strip is cropped from in the
+ * review photo (CSS crop of the existing preview — no extra server
+ * work, weak-device safe). The receptionist's own drawn number zone
+ * wins when present (exact); otherwise the Egyptian ID front template
+ * band: the number prints large across the bottom of the card.
+ */
+export const ID_FRONT_NUMBER_STRIP_ZONE: RelativeZone = { x: 0.01, y: 0.7, width: 0.98, height: 0.28 };
+
+export function numberStripZone(
+  drawn: RelativeZone | null | undefined,
+  templateId: string
+): RelativeZone | null {
+  if (drawn && drawn.width > 0 && drawn.height > 0) return drawn;
+  if (templateId === 'EGY_ID_FRONT') return ID_FRONT_NUMBER_STRIP_ZONE;
+  return null;
+}
+
 /** True when a name looks incomplete (< 3 words) — warn, never block. */
 export function nameLooksShort(name: string): boolean {
   const words = String(name || '').trim().split(/\s+/).filter(Boolean);

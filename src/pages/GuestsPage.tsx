@@ -55,6 +55,10 @@ interface GuestRow {
   vip_level: string;
   /** Guest flags (migration 049): VIP reason + blacklist, from GET /api/guests (g.*). */
   vip_reason?: string;
+  /** Batch B (migration 055): marital status from the card back —
+   * shown in the guest file, never required («اظهر بس مش مطلوبه»). */
+  marital_status?: string;
+  spouse_full_name?: string;
   is_blacklisted?: number;
   blacklist_reason?: string;
   total_stays: number;
@@ -603,6 +607,26 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                 <button onClick={() => { setSelected(null); setGuestDocs([]); }} className="px-2 py-1 rounded border">✕</button>
               </div>
             </div>
+            {/* Batch B: marital status + spouse name in the guest file.
+                Shown always; empty marital = «غير مسجلة» (never required). */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                <div className="text-slate-500">{lang === 'ar' ? 'الحالة الاجتماعية' : 'Marital status'}</div>
+                <div className="font-extrabold text-sm pt-0.5">
+                  {selected.guest.marital_status?.trim()
+                    ? selected.guest.marital_status
+                    : (lang === 'ar' ? 'غير مسجلة' : 'Not recorded')}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                <div className="text-slate-500">{lang === 'ar' ? 'اسم الزوج/الزوجة' : 'Spouse name'}</div>
+                <div className="font-extrabold text-sm pt-0.5 break-words">
+                  {selected.guest.spouse_full_name?.trim()
+                    ? selected.guest.spouse_full_name
+                    : '—'}
+                </div>
+              </div>
+            </div>
             <div className="font-bold">{lang === 'ar' ? 'الإقامات السابقة والحالية:' : 'Stays History:'}</div>
             {/* Program item 16 (GAP §16): quick fields on the guest card —
                 visit count, last visit, who created the record. All three
@@ -841,6 +865,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           guestId={ocrGuestId}
           onClose={() => { setOcrOpen(false); setOcrGuestId(null); }}
           onLinked={handleOcrLinked}
+          onNewBooking={onNavigate ? () => onNavigate('reservations', 'new-booking') : undefined}
         />
       )}
 

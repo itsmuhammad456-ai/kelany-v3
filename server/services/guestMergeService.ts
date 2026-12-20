@@ -237,7 +237,7 @@ function mergeVip(src: GuestRow, tgt: GuestRow): { level: string; reason: string
 const FILL_FIELDS = [
   'phone', 'email', 'address', 'id_number', 'document_type', 'nationality',
   'date_of_birth', 'id_issue_date', 'id_expiry_date', 'gender',
-  'spouse_full_name', 'spouse_id_number', 'company_id',
+  'spouse_full_name', 'spouse_id_number', 'company_id', 'marital_status',
 ] as const;
 
 function fieldConflicts(src: GuestRow, tgt: GuestRow, permissions: string[]) {
@@ -246,6 +246,7 @@ function fieldConflicts(src: GuestRow, tgt: GuestRow, permissions: string[]) {
     id_number: 'الرقم القومي', spouse_id_number: 'رقم الزوج/الزوجة القومي',
     date_of_birth: 'تاريخ الميلاد', nationality: 'الجنسية', address: 'العنوان',
     spouse_full_name: 'اسم الزوج/الزوجة', company_id: 'الشركة',
+    marital_status: 'الحالة الاجتماعية',
   };
   const conflicts: Array<{ field: string; labelAr: string; source: string; target: string; resolutionAr: string }> = [];
   const fills: Array<{ field: string; labelAr: string }> = [];

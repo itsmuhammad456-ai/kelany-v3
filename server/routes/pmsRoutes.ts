@@ -1542,8 +1542,9 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
     .prepare(
       `INSERT INTO guests (
         property_id, guest_code, full_name, full_name_ar, document_type, id_number, nationality,
-        date_of_birth, id_issue_date, id_expiry_date, phone, email, address, company_id, vip_level, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        date_of_birth, id_issue_date, id_expiry_date, phone, email, address, company_id, vip_level,
+        marital_status, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -1561,6 +1562,8 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       b.address || '',
       b.companyId ?? null,
       b.vipLevel || 'STANDARD',
+      // Batch B: marital status is shown/persisted, never required.
+      String(b.maritalStatus || '').trim(),
       req.user!.id
     );
   const guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
@@ -2350,6 +2353,14 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     // spouseFullName (the wife) as before.
     const spouseFullName = cleanName(fields.spouseFullName) || (isBackDoc ? cleanName(fields.husbandName) : '');
     const spouseIdNumber = normalizeIdNumber(String(fields.spouseIdNumber || ''));
+    // Batch B — marital status («اظهر بس مش مطلوبه»): shown and
+    // persisted, NEVER required. Empty preserves the stored value on
+    // a linked guest and stores '' on a new one; approval never
+    // blocks on it. A marriage certificate proves the marriage, so
+    // an empty marital status on that document records متزوج for the
+    // husband (the wife's file records متزوجة below).
+    const maritalStatus = String(fields.maritalStatus || '').trim()
+      || (isMarriageDoc ? 'متزوج' : '');
 
     // One update path for every approve that lands on an EXISTING guest
     // (duplicate match or explicit link): corrected fields are applied,
@@ -2384,6 +2395,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
            address = COALESCE(NULLIF(?, ''), address),
            spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
            spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
+           marital_status = COALESCE(NULLIF(?, ''), marital_status),
            updated_at = ?
          WHERE id = ?`
       ).run(
@@ -2400,6 +2412,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         fields.address || '',
         spouseFullName,
         spouseIdNumber,
+        maritalStatus,
         nowSql(),
         gid
       );
@@ -2445,8 +2458,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
               nationality, date_of_birth, id_issue_date, id_expiry_date, phone, gender, address,
-              spouse_full_name, spouse_id_number, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              spouse_full_name, spouse_id_number, marital_status, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -2464,6 +2477,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             fields.address || '',
             spouseFullName,
             spouseIdNumber,
+            maritalStatus,
             req.user!.id
           );
         guestId = Number(gIns.lastInsertRowid);
@@ -2506,9 +2520,10 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
              gender = COALESCE(NULLIF(?, ''), gender),
              spouse_full_name = COALESCE(NULLIF(?, ''), spouse_full_name),
              spouse_id_number = COALESCE(NULLIF(?, ''), spouse_id_number),
+             marital_status = COALESCE(NULLIF(?, ''), marital_status),
              updated_at = ?
            WHERE id = ?`
-        ).run(spouseFullName, spouseNameAr, spouseNat, spouseDob, 'female', fullName, idNumber, nowSql(), spouseGuestId);
+        ).run(spouseFullName, spouseNameAr, spouseNat, spouseDob, 'female', fullName, idNumber, 'متزوجة', nowSql(), spouseGuestId);
       } else {
         const sCode = await nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
         const sIns = await db
@@ -2516,8 +2531,8 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             `INSERT INTO guests (
               property_id, guest_code, full_name, full_name_ar, document_type, id_number,
               nationality, date_of_birth, phone, gender, address,
-              spouse_full_name, spouse_id_number, created_by
-            ) VALUES (?, ?, ?, ?, 'NATIONAL_ID', ?, ?, ?, '', 'female', '', ?, ?, ?)`
+              spouse_full_name, spouse_id_number, marital_status, created_by
+            ) VALUES (?, ?, ?, ?, 'NATIONAL_ID', ?, ?, ?, '', 'female', '', ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -2529,6 +2544,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             spouseDob,
             fullName,
             idNumber,
+            'متزوجة',
             req.user!.id
           );
         spouseGuestId = Number(sIns.lastInsertRowid);

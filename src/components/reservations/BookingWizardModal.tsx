@@ -475,7 +475,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       phone: g.phone, id_number: g.idNumber
     };
     setGuests((prev) => (prev.some((x) => x.id === g.guestId) ? prev : [opt, ...prev]));
-    setPrimaryGuestId(g.guestId);
+    // Batch B sequence: the wife's card scan adds her to the guest
+    // list but must NEVER replace the primary booking guest. A back
+    // scan carries no name/number — it also leaves primary untouched
+    // (it is the same guest the front scan already selected).
+    if (g.sequenceRole !== 'wife' && g.idNumber) setPrimaryGuestId(g.guestId);
     searchGuests('');
   };
 
