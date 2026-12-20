@@ -507,6 +507,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
             if (imgRes.ok) {
               const imgBlob = await imgRes.blob();
               setPreviewUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(imgBlob); });
+              // Keep the stored image as the working file too — preview
+              // alone left «إعادة المسح» with a visible photo but every
+              // scan button disabled (file === null), a silent dead end
+              // Muhammad hit 2026-12-20.
+              setFile(new File([imgBlob], 'stored-document.jpg', { type: imgBlob.type || 'image/jpeg' }));
             }
           } catch { /* keep the empty preview */ }
         })();
@@ -605,7 +610,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
    * ORIGINAL photo is sent, never a crop: the zones are relative 0–1 on it. */
   const handleScan = async (source?: Blob, perspective?: WarpPoint[], cropped?: boolean, zones?: UserZones) => {
     const image = source || file;
-    if (!image) return;
+    if (!image) {
+      // Never a silent no-op: say why and return to the picker.
+      setMsg(ar ? 'لا توجد صورة للمسح — اختر صورة أو صوّر البطاقة أولًا.' : 'No image to scan — choose or capture the card first.');
+      setStep('pick');
+      return;
+    }
     setMsg('');
     setScanMode(zones ? 'zones' : cropped ? 'cropped' : 'full');
     setScanning(true);
@@ -664,6 +674,30 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     } finally {
       setScanning(false);
     }
+  };
+
+  /** «إعادة المسح»: re-run extraction on the SAME image immediately.
+   * The old button only returned to the pick step; for a re-opened
+   * stored document the photo was visible but file was null, so every
+   * scan button stayed disabled and re-scan looked broken
+   * (Muhammad, 2026-12-20). Fall back to fetching the preview blob;
+   * if truly no image exists, say so in Arabic and open the picker. */
+  const handleRescan = async () => {
+    if (file) {
+      void handleScan(file, undefined, scanMode !== 'full' ? true : undefined);
+      return;
+    }
+    if (previewUrl) {
+      try {
+        const blob = await (await fetch(previewUrl)).blob();
+        const f = new File([blob], 'stored-document.jpg', { type: blob.type || 'image/jpeg' });
+        setFile(f);
+        void handleScan(f, undefined, scanMode !== 'full' ? true : undefined);
+        return;
+      } catch { /* fall through to the message below */ }
+    }
+    setMsg(ar ? 'الصورة غير متاحة لإعادة المسح — صوّر البطاقة أو اختر صورتها من جديد.' : 'The image is unavailable for re-scan — capture or choose it again.');
+    setStep('pick');
   };
 
   const setScanning = (v: boolean) => {
@@ -1721,10 +1755,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                     {ar ? 'رفض القراءة' : 'Reject scan'}
                   </button>
                   <button
+                    onClick={() => void handleRescan()}
+                    disabled={busy}
+                    className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" /> {ar ? 'إعادة المسح' : 'Re-scan'}
+                  </button>
+                  <button
                     onClick={() => { setStep('pick'); setScanResult(null); }}
                     className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 cursor-pointer"
                   >
-                    <RotateCcw className="w-4 h-4" /> {ar ? 'إعادة المسح' : 'Re-scan'}
+                    <Camera className="w-4 h-4" /> {ar ? 'صورة جديدة' : 'New image'}
                   </button>
                 </div>
               ) : (
