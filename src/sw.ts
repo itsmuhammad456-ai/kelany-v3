@@ -19,9 +19,24 @@ import { NetworkOnly } from 'workbox-strategies';
  *   or opens a new window.
  * - 'message' { type: 'SKIP_WAITING' } lets the page (virtual:pwa-
  *   register, registerType autoUpdate) activate a waiting update.
+ * - install -> skipWaiting + activate -> clients.claim: REQUIRED with
+ *   registerType autoUpdate + injectManifest. The generated register
+ *   code never sends SKIP_WAITING in auto mode (it only reloads on
+ *   'activated'), so without skipWaiting here a new deploy's worker
+ *   waits forever while any tab stays open and the phone keeps
+ *   running the old bundle indefinitely (2026-12-20: Muhammad's
+ *   phone still ran pre-crop-fix JS a day after the fix deployed).
  */
 
 declare const self: ServiceWorkerGlobalScope;
+
+self.addEventListener('install', () => {
+  void self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
 
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();

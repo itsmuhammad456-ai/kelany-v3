@@ -256,7 +256,9 @@ export function OcrCameraCapture({ lang, templateId, onAccept, onBack }: OcrCame
       if (!mountedRef.current) return;
       setVerdict(res);
       if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
-      const url = URL.createObjectURL(checkBlob);
+      // Preview the EXACT cropped image OCR will receive (not the
+      // smaller check snapshot), so a framing fault is visible.
+      const url = URL.createObjectURL(ocrBlob);
       setSnapshotUrl(url);
       setSnapshotBlob(ocrBlob);
       if (res.verdict === 'GOOD') {
